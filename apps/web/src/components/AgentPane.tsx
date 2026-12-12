@@ -66,7 +66,7 @@ import {
 import { copyText } from '../agent/clipboard.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
-import { PromptBox } from './PromptBox.js';
+import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import {
   extractJiraKeys,
@@ -147,6 +147,9 @@ export interface AgentPaneProps {
   onRestoreNoteChip?: () => void;
   /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
   onPromptSent?: () => void;
+  /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -213,6 +216,8 @@ export function AgentPane({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   vaultRootPath,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -2763,6 +2768,8 @@ export function AgentPane({
         onDismissSelectionChip={onDismissSelectionChip}
         onRestoreNoteChip={onRestoreNoteChip}
         onPromptSent={onPromptSent}
+        pendingInlineImage={pendingInlineImage}
+        onConsumePendingInlineImage={onConsumePendingInlineImage}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled ? (audio) => api.transcribeVoice(sessionId, audio).then((res) => res.text) : undefined

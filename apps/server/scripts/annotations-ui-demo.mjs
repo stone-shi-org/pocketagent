@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global window, document, NodeFilter */
 /**
- * PA-282 / PA-283 / PA-284 (Epic PA-280, Notes Annotations 2/5, 3/5, 4/5)
+ * PA-282 / PA-283 / PA-284 / PA-285 (Epic PA-280, Notes Annotations 2/5–5/5)
  * acceptance criteria in real Chrome at desktop (1440x900) and phone (iPhone 13) viewports:
  * - Read mode: highlight, remark, callout, match-all, inline callout cards, wikilink navigation,
  *   Annotations dock tab, outside-edit re-anchor, rename follow, unanchored re-attach, invalid sidecar
@@ -9,8 +9,13 @@
  * - Live & Source modes (PA-283): CodeMirror 6 marks, widget dots, inline callout block widgets,
  *   no-op byte-identical note & zero sidecar write, annotate in Live, type above and inside a
  *   highlight, save (batched anchor write-back), reload in Read mode confirming identical spans
+ * - Apple Pencil & Freehand Ink (PA-285): CDP pen emulation (`pointerType: 'pen'`) swipe-to-highlight
+ *   + Pencil-mode pill + post-highlight quick pill, diagram markup stroke stored in
+ *   `.annotations/<note>.ink/<id>.json` (main sidecar metadata-only), "Ask AI about marked-up diagram"
+ *   PNG inline image attachment, Sketch callout card, Page Ink, Ink filter chip, Live Preview
+ *   compact "✎ ink" block widget, and Phone narrow-viewport mismatch chip + modal preview
  * - Phone (iPhone 13 / coarse pointer): docked bottom selection bar, highlight creation,
- *   Annotations phone sheet, and plain `<textarea>` edit mode with no CodeMirror mounted
+ *   Annotations phone sheet, narrow-viewport ink chip/modal, and plain `<textarea>` edit mode
  *
  * Self-contained: starts a scratch backend with throwaway data root, workspace,
  * and HOME (never touches prod state; killed strictly by its own pid).
@@ -23,6 +28,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { chromium, devices } from 'playwright';
 
 let step = 0;
@@ -189,6 +195,66 @@ async function signInContext(context) {
   return cookie;
 }
 
+/** Generates a valid minimal RGB PNG buffer (pure Node zlib, zero external deps). */
+function generateDiagramPng(width = 560, height = 240) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0; // filter: none
+    for (let x = 0; x < width; x++) {
+      const px = rowOff + 1 + x * 3;
+      const inBox = x > 60 && x < 220 && y > 60 && y < 180;
+      const inBox2 = x > 340 && x < 500 && y > 60 && y < 180;
+      const onArrow = y >= 116 && y <= 124 && x >= 220 && x <= 340;
+      if (inBox) {
+        raw[px] = 219; raw[px + 1] = 234; raw[px + 2] = 254;
+      } else if (inBox2) {
+        raw[px] = 220; raw[px + 1] = 252; raw[px + 2] = 231;
+      } else if (onArrow) {
+        raw[px] = 51; raw[px + 1] = 65; raw[px + 2] = 85;
+      } else {
+        raw[px] = 248; raw[px + 1] = 250; raw[px + 2] = 252;
+      }
+    }
+  }
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', idat),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
 async function createFixtureVault(cookie) {
   const createRes = await fetch(`${BASE}/api/notes/vaults`, {
     method: 'POST',
@@ -234,6 +300,10 @@ async function createFixtureVault(cookie) {
     '  return Math.floor(n / 2) + 1;',
     '}',
     '```',
+    '',
+    '## Ring Diagram',
+    '',
+    '![[Assets/architecture.png]]',
   ].join('\n');
 
   const replicationMd = [
@@ -250,6 +320,8 @@ async function createFixtureVault(cookie) {
     'This note has an unreadable annotation sidecar on disk.',
   ].join('\n');
 
+  fs.mkdirSync(path.join(vault.path, 'Assets'), { recursive: true });
+  fs.writeFileSync(path.join(vault.path, 'Assets', 'architecture.png'), generateDiagramPng());
   fs.writeFileSync(path.join(vault.path, 'Distributed Systems.md'), consensusMd, 'utf8');
   fs.writeFileSync(path.join(vault.path, 'Replication.md'), replicationMd, 'utf8');
   fs.writeFileSync(path.join(vault.path, 'Broken.md'), brokenMd, 'utf8');
@@ -354,9 +426,13 @@ try {
   const noteUrl = `${BASE}/#/notes/${encodeURIComponent(vault.id)}/${encodeURIComponent('Distributed Systems.md')}`;
   await page.goto(noteUrl, { waitUntil: 'domcontentloaded' });
   check(
-    await until(async () => (await page.locator('article.notes-reader').count()) > 0),
+    await until(async () => {
+      const txt = await page.locator('article.notes-reader').textContent().catch(() => '');
+      return Boolean(txt && txt.includes('see Replication'));
+    }),
     'Note opened in Read mode',
   );
+  await sleep(150);
   const initialNoteBytes = fs.readFileSync(path.join(vault.path, 'Distributed Systems.md'), 'utf8');
 
   // 1. Highlight across a wikilink (`see Replication`)
@@ -537,6 +613,10 @@ try {
     '  return Math.floor(n / 2) + 1;',
     '}',
     '```',
+    '',
+    '## Ring Diagram',
+    '',
+    '![[Assets/architecture.png]]',
   ].join('\n');
   fs.writeFileSync(path.join(vault.path, 'Distributed Systems.md'), editedMd, 'utf8');
 
@@ -948,24 +1028,52 @@ try {
     (a) => a.quote?.exact === 'split votes',
   );
 
-  // Type ABOVE the highlights (click on "# Distributed Systems" heading line, press Home, insert preamble)
+  // Type ABOVE the highlights (scroll to top, settle CM6 viewport, click "# Distributed Systems", press Home, insert preamble)
+  await page.evaluate(() => {
+    const scroller = document.querySelector('.cm-scroller');
+    if (scroller) scroller.scrollTop = 0;
+  });
+  await sleep(200);
   const headingCoords = await page.evaluate(() => {
     const lines = Array.from(document.querySelectorAll('.cm-content .cm-line'));
-    const target = lines.find((l) => (l.textContent || '').includes('Distributed Systems'));
+    const target = lines.find((l) => {
+      const t = l.textContent || '';
+      return t.includes('Distributed Systems') && !t.includes('title:');
+    });
     if (!target) return null;
-    const r = target.getBoundingClientRect();
-    return { x: r.left + 8, y: r.top + r.height / 2 };
+    target.scrollIntoView({ block: 'center' });
+    return true;
   });
-  check(Boolean(headingCoords), 'Located heading line above highlights in Live Preview');
-  if (headingCoords) {
-    await page.mouse.click(headingCoords.x, headingCoords.y);
+  await sleep(150);
+  const headingRect = headingCoords
+    ? await page.evaluate(() => {
+        const lines = Array.from(document.querySelectorAll('.cm-content .cm-line'));
+        const target = lines.find((l) => {
+          const t = l.textContent || '';
+          return t.includes('Distributed Systems') && !t.includes('title:');
+        });
+        if (!target) return null;
+        const r = target.getBoundingClientRect();
+        return { x: r.left + 8, y: r.top + r.height / 2 };
+      })
+    : null;
+  check(Boolean(headingRect), 'Located heading line above highlights in Live Preview');
+  if (headingRect) {
+    await page.mouse.click(headingRect.x, headingRect.y);
   }
   await page.keyboard.press('Home');
   await page.keyboard.type('Live edit preamble line.');
   await page.keyboard.press('Enter');
   await page.keyboard.press('Enter');
+  await sleep(150);
 
   // Now type INSIDE the newly created pink highlight ("transient network partitions" -> "transient brief network partitions")
+  await page.evaluate(() => {
+    const pinks = Array.from(document.querySelectorAll('.cm-content .pa-ann-cm-mark.pa-ann-color-pink'));
+    const pink = pinks.find((el) => (el.textContent || '').includes('transient network partitions'));
+    pink?.scrollIntoView({ block: 'center' });
+  });
+  await sleep(200);
   const insideCoords = await page.evaluate(() => {
     const pinks = Array.from(document.querySelectorAll('.cm-content .pa-ann-cm-mark.pa-ann-color-pink'));
     const pink = pinks.find((el) => (el.textContent || '').includes('transient network partitions'));
@@ -1056,7 +1164,302 @@ try {
   );
   await page.screenshot({ path: path.join(SHOTS, 'pa283-read-after-live-save.png') });
 
-  // 12. Invalid sidecar banner
+  // 12. PA-285: Apple Pencil CDP pen emulation (swipe-to-highlight, diagram ink, sketch card, page ink, Live Preview widget)
+  heading('Desktop (PA-285): CDP Apple Pencil swipe-to-highlight, diagram ink, sketch card, page ink & Live widget');
+  const cdp = await desktopCtx.newCDPSession(page);
+  async function cdpPenStroke(points) {
+    if (points.length < 2) return;
+    const first = points[0];
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: Math.round(first.x),
+      y: Math.round(first.y),
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+      pointerType: 'pen',
+      force: first.force ?? 0.65,
+    });
+    for (let i = 1; i < points.length; i++) {
+      const pt = points[i];
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: Math.round(pt.x),
+        y: Math.round(pt.y),
+        button: 'left',
+        buttons: 1,
+        pointerType: 'pen',
+        force: pt.force ?? 0.75,
+      });
+      await sleep(16);
+    }
+    const last = points[points.length - 1];
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: Math.round(last.x),
+      y: Math.round(last.y),
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+      pointerType: 'pen',
+      force: 0,
+    });
+  }
+
+  // 12a. CDP pen swipe-to-highlight on "without livelock"
+  const penSwipeCoords = await page.evaluate((needle) => {
+    const article = document.querySelector('article.notes-reader');
+    if (!article) return null;
+    const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const p = node.parentElement;
+        if (!p || p.closest('[data-annotation-ui="true"], .code-block-header, .notes-properties-card')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let node;
+    while ((node = walker.nextNode())) {
+      const text = node.textContent || '';
+      const idx = text.indexOf(needle);
+      if (idx >= 0) {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        const el = node.parentElement;
+        el?.scrollIntoView({ block: 'center' });
+        const r = range.getBoundingClientRect();
+        if (r.width > 12 && r.height > 4) {
+          return { x1: r.left + 2, x2: r.right - 2, y: r.top + r.height / 2 };
+        }
+      }
+    }
+    return null;
+  }, 'without livelock');
+  check(Boolean(penSwipeCoords), 'Located "without livelock" for CDP Apple Pencil swipe');
+  if (penSwipeCoords) {
+    const swipePts = [];
+    const steps = 8;
+    for (let i = 0; i <= steps; i++) {
+      swipePts.push({
+        x: penSwipeCoords.x1 + ((penSwipeCoords.x2 - penSwipeCoords.x1) * i) / steps,
+        y: penSwipeCoords.y,
+        force: 0.7,
+      });
+    }
+    await cdpPenStroke(swipePts);
+  }
+  check(
+    await until(async () => await page.locator('[data-testid="notes-pencil-mode-pill"]').isVisible(), 6000),
+    'Pencil-mode pill appeared automatically after first pointerType="pen" event',
+  );
+  check(
+    await until(async () => await page.locator('[data-testid="pa-pencil-quick-pill"]').isVisible(), 6000),
+    'Post-highlight quick pill appeared after Apple Pencil swipe',
+  );
+  check(
+    await until(async () => {
+      const marks = page
+        .locator('article.notes-reader mark[data-pa-ann-mark="1"]')
+        .filter({ hasText: 'without livelock' });
+      return (await marks.count()) >= 1;
+    }, 6000),
+    'Apple Pencil swipe committed highlight on "without livelock"',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa285-pencil-swipe-highlight.png') });
+  await page.locator('[data-testid="pa-pencil-quick-pill"] button[aria-label="Dismiss"]').click();
+
+  // 12b. DiagramInkOverlay over vault image `![[Assets/architecture.png]]` + CDP pen stroke + .ink file check + Ask AI PNG
+  const diagramBoxLoc = page.locator('.pa-diagram-ink-box[data-diagram-target="Assets/architecture.png#0"]');
+  await diagramBoxLoc.scrollIntoViewIfNeeded();
+  check(
+    await until(async () => await diagramBoxLoc.isVisible(), 8000),
+    'DiagramInkOverlay positioned over vault image Assets/architecture.png#0',
+  );
+  await diagramBoxLoc.locator('button', { hasText: 'Markup' }).click();
+  check(
+    await until(async () => await diagramBoxLoc.locator('button', { hasText: 'Done' }).isVisible(), 6000),
+    'Entered Diagram Markup mode (Done badge + Ink palette open)',
+  );
+  const diagramSvgBox = await diagramBoxLoc.locator('svg.pa-ink-svg').boundingBox();
+  check(Boolean(diagramSvgBox && diagramSvgBox.width > 50), 'Diagram InkCanvas SVG measured');
+  if (diagramSvgBox) {
+    await cdpPenStroke([
+      { x: diagramSvgBox.x + diagramSvgBox.width * 0.15, y: diagramSvgBox.y + diagramSvgBox.height * 0.3, force: 0.5 },
+      { x: diagramSvgBox.x + diagramSvgBox.width * 0.35, y: diagramSvgBox.y + diagramSvgBox.height * 0.55, force: 0.75 },
+      { x: diagramSvgBox.x + diagramSvgBox.width * 0.65, y: diagramSvgBox.y + diagramSvgBox.height * 0.45, force: 0.9 },
+      { x: diagramSvgBox.x + diagramSvgBox.width * 0.82, y: diagramSvgBox.y + diagramSvgBox.height * 0.65, force: 0.7 },
+    ]);
+  }
+  check(
+    await until(async () => (await diagramBoxLoc.locator('svg.pa-ink-svg path').count()) >= 1, 6000),
+    'CDP pen stroke rendered SVG ribbon path on diagram overlay',
+  );
+  const inkDirDisk = path.join(vault.path, '.annotations', 'Distributed Systems v2.md.ink');
+  check(
+    await until(async () => {
+      if (!fs.existsSync(inkDirDisk)) return false;
+      const files = fs.readdirSync(inkDirDisk).filter((f) => f.endsWith('.json'));
+      if (files.length === 0) return false;
+      const parsed = JSON.parse(fs.readFileSync(path.join(inkDirDisk, files[0]), 'utf8'));
+      return parsed.mode === 'diagram_overlay' && Array.isArray(parsed.strokes) && parsed.strokes.length >= 1;
+    }, 8000),
+    'Persisted diagram strokes in .annotations/Distributed Systems v2.md.ink/<id>.json',
+  );
+  const mainSidecarAfterDiagram = fs.readFileSync(sidecarDiskPath, 'utf8');
+  check(
+    !mainSidecarAfterDiagram.includes('"strokes"'),
+    'Main .annotations/<note>.json stays metadata-only (no strokes array)',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa285-diagram-ink.png') });
+
+  // "Ask AI about marked-up diagram" composites PNG and attaches to Vault Chat inline image path
+  await diagramBoxLoc.locator('.pa-diagram-ink-ai-btn').click();
+  check(
+    await until(
+      async () =>
+        await page
+          .locator('.vault-chat-panel .attach-preview img[src^="data:image/png;base64,"]')
+          .isVisible(),
+      8000,
+    ),
+    '"Ask AI about marked-up diagram" attached composited PNG inline image to Vault Chat composer',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa285-diagram-ask-ai-png.png') });
+  // Remove pending image & minimize chat so it doesn't obscure the page
+  const removeAttachBtn = page.locator('.vault-chat-panel .attach-remove').first();
+  if (await removeAttachBtn.isVisible().catch(() => false)) await removeAttachBtn.click();
+  const minBtnAfterDiagram = page.locator('button[aria-label="Minimize AI chat"]').first();
+  if (await minBtnAfterDiagram.isVisible().catch(() => false)) await minBtnAfterDiagram.click();
+  await diagramBoxLoc.locator('button', { hasText: 'Done' }).click();
+
+  // 12c. Insert Sketch Callout Card from PencilPalette & draw stroke
+  await page.locator('[data-testid="pa-pencil-palette"] button', { hasText: 'Insert Sketch Card' }).click();
+  let sketchServerId = null;
+  check(
+    await until(async () => {
+      if (!fs.existsSync(inkDirDisk)) return false;
+      const files = fs.readdirSync(inkDirDisk).filter((f) => f.endsWith('.json'));
+      for (const f of files) {
+        const parsed = JSON.parse(fs.readFileSync(path.join(inkDirDisk, f), 'utf8'));
+        if (parsed.mode === 'sketch_card') {
+          const id = f.slice(0, -'.json'.length);
+          const visible = await page
+            .locator(`.pa-sketch-card[data-ann-sketch-id="${id}"]`)
+            .isVisible()
+            .catch(() => false);
+          if (visible) {
+            sketchServerId = id;
+            return true;
+          }
+        }
+      }
+      return false;
+    }, 8000),
+    'SketchCalloutCard inserted inline with dot-grid canvas',
+  );
+  const sketchCardLoc = sketchServerId
+    ? page.locator(`.pa-sketch-card[data-ann-sketch-id="${sketchServerId}"]`)
+    : page.locator('.pa-sketch-card').first();
+  await sketchCardLoc.scrollIntoViewIfNeeded();
+  const sketchSvgBox = await sketchCardLoc.locator('.pa-sketch-pad-wrap svg.pa-ink-svg').boundingBox();
+  if (sketchSvgBox) {
+    await cdpPenStroke([
+      { x: sketchSvgBox.x + 40, y: sketchSvgBox.y + 40, force: 0.6 },
+      { x: sketchSvgBox.x + 140, y: sketchSvgBox.y + 110, force: 0.8 },
+      { x: sketchSvgBox.x + 240, y: sketchSvgBox.y + 70, force: 0.7 },
+    ]);
+  }
+  check(
+    await until(async () => (await sketchCardLoc.locator('svg.pa-ink-svg path').count()) >= 1, 6000),
+    'Drew freehand stroke inside SketchCalloutCard',
+  );
+
+  // 12d. Page Ink (ProseInkOverlay) on desktop wide block (later verified as narrow-viewport chip on phone!)
+  await page.locator('[data-testid="pa-pencil-palette"] button', { hasText: 'Page Ink' }).click();
+  check(
+    await until(async () => await page.locator('.pa-prose-ink-layer.is-active').isVisible(), 6000),
+    'Page Ink overlay activated',
+  );
+  const prefaceBox = await page.evaluate(() => {
+    const ps = Array.from(document.querySelectorAll('article.notes-reader p'));
+    const p = ps.find((el) => (el.textContent || '').includes('brand-new preface paragraph'));
+    if (!p) return null;
+    p.scrollIntoView({ block: 'center' });
+    const r = p.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  });
+  check(Boolean(prefaceBox && prefaceBox.width > 450), 'Located desktop wide paragraph for Page Ink');
+  if (prefaceBox) {
+    await cdpPenStroke([
+      { x: prefaceBox.x + 24, y: prefaceBox.y + prefaceBox.height * 0.5, force: 0.6 },
+      { x: prefaceBox.x + 160, y: prefaceBox.y + prefaceBox.height * 0.65, force: 0.8 },
+      { x: prefaceBox.x + 280, y: prefaceBox.y + prefaceBox.height * 0.45, force: 0.7 },
+    ]);
+  }
+  check(
+    await until(async () => (await page.locator('.pa-prose-ink-box svg.pa-ink-svg path').count()) >= 1, 6000),
+    'Page Ink stroke anchored to wide paragraph block',
+  );
+  // Wait for debounced PATCH to persist all 3 ink files before switching modes
+  check(
+    await until(async () => {
+      if (!fs.existsSync(inkDirDisk)) return false;
+      const files = fs.readdirSync(inkDirDisk).filter((f) => f.endsWith('.json'));
+      if (files.length < 3) return false;
+      return files.every((f) => {
+        const parsed = JSON.parse(fs.readFileSync(path.join(inkDirDisk, f), 'utf8'));
+        return Array.isArray(parsed.strokes) && parsed.strokes.length >= 1;
+      });
+    }, 8000),
+    'All 3 ink annotations (diagram, sketch, prose) persisted to .ink/*.json',
+  );
+  await page.locator('[data-testid="pa-pencil-palette"] button[aria-label="Close Pencil palette"]').click();
+
+  // 12e. Ink filter chip in Annotations dock + SVG thumbnails
+  if (!(await page.locator('[data-testid="pa-ann-docked"]').isVisible().catch(() => false))) {
+    await page.locator('[data-testid="notes-annotations-toggle-btn"]').click();
+    await until(async () => await page.locator('[data-testid="pa-ann-docked"]').isVisible(), 6000);
+  }
+  await page.locator('.pa-ann-filter-chip', { hasText: 'Ink' }).click();
+  check(
+    await until(async () => {
+      const cards = await page.locator('[data-testid="pa-ann-docked"] .pa-ann-card').count();
+      const thumbs = await page.locator('[data-testid="pa-ann-docked"] .pa-ann-card-ink-thumb').count();
+      return cards === 3 && thumbs === 3;
+    }, 6000),
+    'Annotations dock Ink filter chip lists all 3 ink annotations with SVG thumbnails',
+  );
+  await page.locator('.pa-ann-filter-chip', { hasText: /^All/ }).click();
+
+  // 12f. Live Preview shows compact "✎ ink" widgets; clicking opens Read mode
+  await page.locator('[data-note-mode="live"]').click();
+  check(
+    await until(async () => (await page.locator('.cm-content .pa-ann-cm-ink-chip').count()) >= 1, 8000),
+    'Live Preview rendered compact "✎ ink" widget at anchored block',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa285-live-ink-widgets.png') });
+  // Scroll down in CM6 viewport to also verify bottom ink blocks (sketch + diagram) render "✎ ink" chips
+  await page.evaluate(() => {
+    const scroller = document.querySelector('.cm-scroller');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  });
+  check(
+    await until(
+      async () =>
+        (await page.locator('.cm-content .pa-ann-cm-ink-chip', { hasText: 'Diagram Ink' }).count()) >= 1,
+      8000,
+    ),
+    'Live Preview rendered compact "✎ ink" widget at diagram embed block too',
+  );
+  await page.locator('.cm-content .pa-ann-cm-ink-chip').first().click();
+  check(
+    await until(async () => await page.locator('article.notes-reader').isVisible(), 8000),
+    'Clicking "✎ ink" widget in Live Preview opened Read mode',
+  );
+
+  // 13. Invalid sidecar banner
   heading('Desktop: Invalid sidecar state shows read-only banner without overwriting file');
   const brokenBefore = fs.readFileSync(path.join(vault.path, '.annotations', 'Broken.md.json'), 'utf8');
   await page.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/${encodeURIComponent('Broken.md')}`, {
@@ -1089,6 +1492,24 @@ try {
   check(
     await until(async () => (await phonePage.locator('mark[data-pa-ann-mark="1"]').count()) >= 5),
     'Phone Read mode painted existing annotations',
+  );
+
+  // PA-285: Phone narrow viewport shows "Ink markup (drawn on wider screen)" chip -> opens modal preview
+  const narrowChip = phonePage.locator('.pa-prose-ink-mismatch-chip').first();
+  check(
+    await until(async () => await narrowChip.isVisible(), 8000),
+    'Phone narrow viewport showed "Ink markup (drawn on wider screen)" chip for desktop Page Ink',
+  );
+  await narrowChip.click();
+  check(
+    await until(async () => (await phonePage.locator('.pa-prose-ink-modal svg path').count()) >= 1, 6000),
+    'Narrow-viewport chip opened aspect-ratio-preserved Page Ink preview modal',
+  );
+  await phonePage.screenshot({ path: path.join(SHOTS, 'pa285-phone-narrow-ink-modal.png') });
+  await phonePage.locator('.pa-prose-ink-modal button[aria-label="Close preview"]').click();
+  check(
+    await phonePage.locator('[data-testid="notes-ink-palette-toggle-btn"]').isVisible(),
+    'Phone Read mode exposes Ink toolbar button for viewing & drawing',
   );
 
   // Select text on phone -> docked bottom selection bar

@@ -43,6 +43,11 @@ import {
   formatExcerpt,
   type AnchoredRect,
 } from '../components/annotations/helpers.js';
+import {
+  matchBlockFingerprint,
+  normalizeBlockTextForHash,
+  type BlockDescriptor,
+} from './ink-engine.js';
 import type { ExtractedAnchorMeta, ExtractedTextAnchor } from './annotations-dom.js';
 import { findFrontmatterSpan } from './cm-helpers.js';
 import {
@@ -1230,6 +1235,8 @@ export interface EditorAnnotationsContext {
   onSwitchToPopover: (annotation: NoteAnnotation) => void;
   onEdit: (annotation: NoteAnnotation) => void;
   onDelete: (annotation: NoteAnnotation) => void;
+  /** PA-285: Opens an ink annotation in Read mode when its compact Live Preview widget is clicked. */
+  onOpenInkInReadMode?: (annotation: NoteAnnotation) => void;
 }
 
 const DEFAULT_EDITOR_ANNOTATIONS_CONTEXT: EditorAnnotationsContext = {
@@ -1241,6 +1248,7 @@ const DEFAULT_EDITOR_ANNOTATIONS_CONTEXT: EditorAnnotationsContext = {
   onSwitchToPopover: () => undefined,
   onEdit: () => undefined,
   onDelete: () => undefined,
+  onOpenInkInReadMode: () => undefined,
 };
 
 export interface EditorAnnotationsState {
@@ -1781,6 +1789,202 @@ class InlineCalloutBlockWidget extends WidgetType {
   }
 }
 
+/**
+ * PA-285: Compact `"✎ ink"` widget rendered at an ink annotation's block in
+ * Live Preview / Source mode. Drawing is Read-mode only; clicking opens Read
+ * mode focused on this ink annotation.
+ */
+class InkBlockWidget extends WidgetType {
+  constructor(
+    readonly annotation: NoteAnnotation,
+    readonly pulsed: boolean,
+    readonly ctx: EditorAnnotationsContext,
+  ) {
+    super();
+  }
+
+  override eq(other: WidgetType): boolean {
+    return (
+      other instanceof InkBlockWidget &&
+      other.annotation.id === this.annotation.id &&
+      other.annotation.updatedAt === this.annotation.updatedAt &&
+      other.annotation.title === this.annotation.title &&
+      other.annotation.inkData?.mode === this.annotation.inkData?.mode &&
+      (other.annotation.inkData?.strokes.length ?? 0) === (this.annotation.inkData?.strokes.length ?? 0) &&
+      other.pulsed === this.pulsed
+    );
+  }
+
+  override toDOM(): HTMLElement {
+    const ann = this.annotation;
+    const host = document.createElement('div');
+    host.className = `cm-note-block-host pa-ann-cm-ink-host${this.pulsed ? ' pa-ann-pulse' : ''}`;
+    host.setAttribute('data-annotation-ui', 'true');
+    host.setAttribute('data-tts-skip', 'true');
+    host.setAttribute('data-ann-ink-widget-for', ann.id);
+    host.setAttribute('data-cm-block', 'annotation-ink');
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pa-ann-cm-ink-chip';
+    btn.setAttribute('data-annotation-ui', 'true');
+    const kindLabel = formatAnnotationKindLabel(ann);
+    const strokeCount = ann.inkData?.strokes.length ?? 0;
+    const detail = ann.title?.trim()
+      ? ann.title.trim()
+      : strokeCount > 0
+        ? `${kindLabel} · ${strokeCount} ${strokeCount === 1 ? 'stroke' : 'strokes'}`
+        : kindLabel;
+    btn.title = `Open ${detail} in Read mode`;
+    btn.setAttribute('aria-label', `Open ${detail} in Read mode`);
+
+    const badgeSpan = document.createElement('span');
+    badgeSpan.className = 'pa-ann-cm-ink-glyph';
+    badgeSpan.textContent = '✎ ink';
+    btn.appendChild(badgeSpan);
+
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'pa-ann-cm-ink-meta';
+    metaSpan.textContent = formatExcerpt(detail, 48);
+    btn.appendChild(metaSpan);
+
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.ctx.onOpenInkInReadMode?.(ann);
+    });
+
+    host.appendChild(btn);
+    return host;
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function mapMarkedBlockTypeToTag(type: string): string {
+  if (type === 'paragraph') return 'p';
+  if (type === 'list_item') return 'li';
+  if (type === 'blockquote') return 'blockquote';
+  if (type === 'code') return 'pre';
+  if (type === 'table') return 'table';
+  if (type === 'math' || type === 'html') return 'div';
+  return type.toLowerCase();
+}
+
+function resolveDiagramImageLineInDoc(doc: Text, targetRef: string): number | null {
+  const hashIdx = targetRef.lastIndexOf('#');
+  const rawPath = (hashIdx >= 0 ? targetRef.slice(0, hashIdx) : targetRef).replace(/\\/g, '/').trim();
+  const targetOcc = hashIdx >= 0 ? Number.parseInt(targetRef.slice(hashIdx + 1), 10) || 0 : 0;
+  if (!rawPath) return null;
+
+  const lowerPath = rawPath.toLowerCase();
+  const baseName = (lowerPath.split('/').pop() ?? lowerPath).toLowerCase();
+  const wikiImgRe = /!\[\[([^[\]\n]+)\]\]/g;
+  const mdImgRe = /!\[[^\]\n]*\]\(([^)\n]+)\)/g;
+
+  const matches: number[] = [];
+  for (let ln = 1; ln <= doc.lines; ln++) {
+    const lineText = doc.line(ln).text;
+    let m: RegExpExecArray | null;
+    wikiImgRe.lastIndex = 0;
+    while ((m = wikiImgRe.exec(lineText)) !== null) {
+      const inner = parseWikilinkInner(m[1]!).targetPath.replace(/\\/g, '/').trim().toLowerCase();
+      if (inner === lowerPath || inner.endsWith(`/${baseName}`) || inner === baseName) {
+        matches.push(ln);
+      }
+    }
+    mdImgRe.lastIndex = 0;
+    while ((m = mdImgRe.exec(lineText)) !== null) {
+      let href = m[1]!.trim().replace(/^<|>$/g, '').split(/\s+/)[0] ?? '';
+      try {
+        href = decodeURIComponent(href);
+      } catch {
+        // keep raw
+      }
+      const normHref = href.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      if (normHref === lowerPath || normHref.endsWith(`/${baseName}`) || normHref === baseName) {
+        matches.push(ln);
+      }
+    }
+  }
+
+  if (matches.length === 0) return null;
+  return matches[Math.min(targetOcc, matches.length - 1)] ?? matches[0]!;
+}
+
+/**
+ * Resolves the 1-based CM6 line number at which to attach a compact `"✎ ink"`
+ * block widget for an ink annotation (diagram, sketch card, or prose ink).
+ */
+export function resolveInkBlockLineInDoc(
+  doc: Text,
+  srcIndex: SourceMappedPlainTextIndex,
+  ann: NoteAnnotation,
+): number | null {
+  if (doc.lines === 0) return null;
+
+  if (ann.anchorType === 'image' && ann.targetRef) {
+    const imgLine = resolveDiagramImageLineInDoc(doc, ann.targetRef);
+    if (imgLine !== null) return imgLine;
+  }
+
+  if (ann.anchorType === 'text' && ann.quote.exact.trim().length > 0) {
+    const { reanchor, sourceRange } = reanchorAnnotationInSourceIndex(srcIndex, ann);
+    if (sourceRange && reanchor.status !== 'orphaned') {
+      const anchorPos = Math.max(0, Math.min(Math.max(sourceRange.from, sourceRange.to - 1), doc.length));
+      return doc.lineAt(anchorPos).number;
+    }
+  }
+
+  if (ann.anchorType === 'block' && ann.targetRef && srcIndex.blocks.length > 0) {
+    const descriptors: BlockDescriptor[] = srcIndex.blocks.map((blk) => ({
+      headingAnchor: blk.headingAnchor,
+      tagName: mapMarkedBlockTypeToTag(blk.type),
+      textContent: srcIndex.fullText.slice(blk.plainStart, blk.plainEnd),
+    }));
+    const idx = matchBlockFingerprint(descriptors, ann.targetRef);
+    if (idx >= 0) {
+      return Math.max(1, Math.min(srcIndex.blocks[idx]!.endLine, doc.lines));
+    }
+  }
+
+  if (ann.quote.exact.trim().length > 0 && srcIndex.blocks.length > 0) {
+    const needle = normalizeBlockTextForHash(ann.quote.exact).slice(0, 60).toLowerCase();
+    if (needle.length >= 4) {
+      const hit = srcIndex.blocks.find((blk) =>
+        normalizeBlockTextForHash(srcIndex.fullText.slice(blk.plainStart, blk.plainEnd))
+          .toLowerCase()
+          .includes(needle),
+      );
+      if (hit) {
+        return Math.max(1, Math.min(hit.endLine, doc.lines));
+      }
+    }
+  }
+
+  if (ann.headingAnchor) {
+    const headingSlugLower = ann.headingAnchor.toLowerCase();
+    for (let ln = 1; ln <= doc.lines; ln++) {
+      const m = ATX_HEADING_PREFIX_RE.exec(doc.line(ln).text);
+      if (m?.[3] && headingSlug(m[3].trim()).toLowerCase() === headingSlugLower) {
+        return ln;
+      }
+    }
+  }
+
+  const firstBlock = srcIndex.blocks[0];
+  if (firstBlock) {
+    return Math.max(1, Math.min(firstBlock.endLine, doc.lines));
+  }
+  return 1;
+}
+
 // ---------------------------------------------------------------------------
 // Decoration builder (`StateField<DecorationSet>`)
 
@@ -1821,7 +2025,14 @@ function isInsideCollapsedBlockReplace(state: EditorState, pos: number): boolean
  */
 export function buildEditorAnnotationDecorations(state: EditorState): DecorationSet {
   const annState = state.field(editorAnnotationsStateField, false);
-  if (!annState || !annState.visible || annState.tracked.length === 0) {
+  const liveInkAnnotations = annState
+    ? annState.annotations.filter((a) => a.deleted !== true && a.kind === 'ink')
+    : [];
+  if (
+    !annState ||
+    !annState.visible ||
+    (annState.tracked.length === 0 && liveInkAnnotations.length === 0)
+  ) {
     return Decoration.none;
   }
 
@@ -1941,6 +2152,28 @@ export function buildEditorAnnotationDecorations(state: EditorState): Decoration
             pulsedId === annotation.id,
             annState.context,
           ),
+          block: true,
+          side: 10 + blockWidgetOrder++,
+        }).range(blockPos),
+      );
+    }
+  }
+
+  // 3. PA-285: Compact `"✎ ink"` block widgets in Live Preview / Source mode
+  //    (click opens Read-mode view; drawing is Read-mode only).
+  if (liveInkAnnotations.length > 0) {
+    const srcIndex = buildSourceMappedPlainTextIndex(state.doc);
+    for (const inkAnn of liveInkAnnotations) {
+      const lineNum = resolveInkBlockLineInDoc(state.doc, srcIndex, inkAnn);
+      if (lineNum === null) continue;
+      const safeLine = Math.max(1, Math.min(lineNum, state.doc.lines));
+      const containingLine = state.doc.line(safeLine);
+      const collapsedBlockEnd = findEnclosingCollapsedBlockEnd(state, containingLine.to);
+      const blockPos = collapsedBlockEnd !== null ? collapsedBlockEnd : containingLine.to;
+
+      ranges.push(
+        Decoration.widget({
+          widget: new InkBlockWidget(inkAnn, pulsedId === inkAnn.id, annState.context),
           block: true,
           side: 10 + blockWidgetOrder++,
         }).range(blockPos),

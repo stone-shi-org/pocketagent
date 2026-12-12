@@ -1,5 +1,6 @@
 import {
   findHeadingAtOffset,
+  reanchorAnnotation,
   resolveAnnotationsForNote,
   type AnchorHeading,
   type NoteAnnotation,
@@ -8,6 +9,9 @@ import {
   type ResolvedAnnotationEntry,
   type TextRunMeta,
 } from '@pocketagent/protocol';
+import { resolveBlockElementByFingerprint } from './ink-engine.js';
+
+export { resolveBlockElementByFingerprint };
 
 /**
  * PA-282 (Epic PA-280, Notes Annotations 2/5, ported from IQB IN-105 `annotations-dom.ts`):
@@ -585,13 +589,13 @@ export function applyAnnotationsToDom(
     }
   }
 
-  // Mount inline callout portal hosts immediately after the containing block element.
+  // Mount inline callout & sketch card portal hosts immediately after the containing block element.
   const inlineHosts: InlineHostMount[] = [];
   const lastInsertedAfterBlock = new Map<HTMLElement, Node>();
 
   const resolveHostAnchorBlock = (blockEl: HTMLElement | null): HTMLElement | null => {
     if (!blockEl) return null;
-    // If `<pre>` was wrapped by `enhanceCodeBlocks`, mount the inline callout after the wrapper.
+    // If `<pre>` was wrapped by `enhanceCodeBlocks`, mount the inline card after the wrapper.
     if (
       blockEl.tagName === 'PRE' &&
       blockEl.parentNode &&
@@ -603,16 +607,9 @@ export function applyAnnotationsToDom(
     return blockEl;
   };
 
-  for (const entry of resolved) {
-    const ann = entry.annotation;
-    if (ann.kind !== 'callout' || ann.displayMode !== 'inline') continue;
-
-    const lookupOffset = Math.max(entry.reanchor.start, entry.reanchor.end - 1);
-    const seg =
-      findSegmentForOffset(index.segments, lookupOffset) ??
-      findSegmentForOffset(index.segments, entry.reanchor.start);
-    const blockEl = resolveHostAnchorBlock(seg?.blockEl ?? seg?.fallbackBlock ?? null);
-    if (!blockEl || !blockEl.parentNode) continue;
+  const appendInlineHost = (ann: NoteAnnotation, rawBlockEl: HTMLElement | null): boolean => {
+    const blockEl = resolveHostAnchorBlock(rawBlockEl);
+    if (!blockEl || !blockEl.parentNode) return false;
 
     const hostEl = doc.createElement('div');
     hostEl.className = INLINE_HOST_CLASS;
@@ -629,6 +626,76 @@ export function applyAnnotationsToDom(
       annotation: ann,
       hostEl,
     });
+    return true;
+  };
+
+  for (const entry of resolved) {
+    const ann = entry.annotation;
+    if (ann.kind !== 'callout' || ann.displayMode !== 'inline') continue;
+
+    const lookupOffset = Math.max(entry.reanchor.start, entry.reanchor.end - 1);
+    const seg =
+      findSegmentForOffset(index.segments, lookupOffset) ??
+      findSegmentForOffset(index.segments, entry.reanchor.start);
+    appendInlineHost(ann, seg?.blockEl ?? seg?.fallbackBlock ?? null);
+  }
+
+  // PA-285: Mount SketchCalloutCard inline hosts (text-anchored or block-fingerprinted).
+  for (const ann of annotations) {
+    if (ann.deleted === true) continue;
+    const isSketchCard =
+      ann.kind === 'ink' && (ann.inkData?.mode === 'sketch_card' || ann.displayMode === 'inline');
+    if (!isSketchCard) continue;
+    let blockEl: HTMLElement | null = null;
+
+    if (ann.anchorType === 'text' && ann.quote.exact) {
+      const reanchor = reanchorAnnotation(index, {
+        quoteExact: ann.quote.exact,
+        quotePrefix: ann.quote.prefix,
+        quoteSuffix: ann.quote.suffix,
+        startOffset: ann.startOffset,
+        endOffset: ann.endOffset,
+        headingAnchor: ann.headingAnchor,
+      });
+      if (reanchor.status !== 'orphaned') {
+        const lookupOffset = Math.max(reanchor.start, reanchor.end - 1);
+        const seg =
+          findSegmentForOffset(index.segments, lookupOffset) ??
+          findSegmentForOffset(index.segments, reanchor.start);
+        blockEl = seg?.blockEl ?? seg?.fallbackBlock ?? null;
+        if (blockEl) {
+          resolved.push({
+            annotation: ann,
+            reanchor,
+            secondaryMatches: [],
+          });
+        }
+      }
+    } else if (
+      ann.anchorType === 'block' &&
+      ann.targetRef &&
+      typeof bodyEl.querySelectorAll === 'function'
+    ) {
+      blockEl = resolveBlockElementByFingerprint(bodyEl, ann.targetRef);
+      if (blockEl) {
+        resolved.push({
+          annotation: ann,
+          reanchor: {
+            status: 'exact_offset',
+            tier: 1,
+            start: ann.startOffset,
+            end: ann.endOffset,
+            matchedText: ann.quote.exact,
+            similarity: 1,
+          },
+          secondaryMatches: [],
+        });
+      }
+    }
+
+    if (!appendInlineHost(ann, blockEl)) {
+      orphaned.push(ann);
+    }
   }
 
   return {

@@ -29728,3 +29728,500 @@ mark.pa-ann-mark:focus-visible {
   margin: 8px 16px 0;
   flex-shrink: 0;
 }
+
+/* ---- PA-285 (Epic PA-280): Apple Pencil Swipe-to-Highlight & Freehand Ink ---- */
+
+.pa-reader-stage {
+  position: relative;
+}
+
+.pa-pencil-mode-pill {
+  gap: 5px;
+}
+
+.pa-pencil-preview-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 32;
+}
+
+.pa-pencil-preview-rect {
+  position: fixed;
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.pa-pencil-preview-rect.pa-ann-color-yellow {
+  background: rgba(250, 204, 21, 0.36);
+}
+
+.pa-pencil-preview-rect.pa-ann-color-green {
+  background: rgba(74, 222, 128, 0.32);
+}
+
+.pa-pencil-preview-rect.pa-ann-color-blue {
+  background: rgba(96, 165, 250, 0.3);
+}
+
+.pa-pencil-preview-rect.pa-ann-color-pink {
+  background: rgba(244, 114, 182, 0.3);
+}
+
+.pa-pencil-preview-rect.pa-ann-color-purple {
+  background: rgba(167, 139, 250, 0.3);
+}
+
+.pa-pencil-quick-pill {
+  position: fixed;
+  transform: translateX(-50%);
+  z-index: 65;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100vw - 20px);
+  overflow-x: auto;
+  padding: 5px 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.28);
+  font-size: 12px;
+}
+
+.pa-pencil-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 3px;
+}
+
+.pa-pencil-close {
+  margin-left: 2px;
+}
+
+.pa-ink-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pa-ink-svg.is-interactive {
+  cursor: crosshair;
+}
+
+.pa-ink-svg.is-interactive.is-eraser {
+  cursor: cell;
+}
+
+.pa-ann-kind-badge.kind-ink {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.32);
+  color: #2563eb;
+}
+
+.pa-ann-card-ink-thumb {
+  margin: 4px 0 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background-color: #ffffff;
+  background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+  background-size: 12px 12px;
+  padding: 3px;
+}
+
+/* Floating Pencil & Freehand Ink Palette */
+.pa-pencil-palette {
+  position: fixed;
+  left: 50%;
+  bottom: calc(56px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: calc(100vw - 20px);
+  padding: 8px 10px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 14px;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.36);
+  font-size: 12px;
+}
+
+.pa-pencil-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pa-pencil-palette-group,
+.pa-pencil-palette-colors,
+.pa-pencil-palette-widths,
+.pa-pencil-palette-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pa-palette-btn,
+.pa-palette-icon-btn,
+.pa-palette-width-btn,
+.pa-palette-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.85);
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pa-palette-btn:hover:not(:disabled),
+.pa-palette-icon-btn:hover:not(:disabled),
+.pa-palette-width-btn:hover:not(:disabled),
+.pa-palette-chip:hover:not(:disabled) {
+  background: rgba(51, 65, 85, 0.95);
+  color: #ffffff;
+}
+
+.pa-palette-btn.active,
+.pa-palette-width-btn.active,
+.pa-palette-chip.active {
+  background: var(--accent, #2563eb);
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 65%, #ffffff);
+  color: #ffffff;
+}
+
+.pa-palette-icon-btn:disabled,
+.pa-palette-btn:disabled,
+.pa-palette-chip:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.pa-palette-close {
+  margin-left: auto;
+}
+
+.pa-pencil-palette .pa-ann-color-dot.is-selected {
+  box-shadow: 0 0 0 2px #ffffff;
+}
+
+/* Diagram Ink Overlay */
+.pa-diagram-ink-box {
+  pointer-events: none;
+  z-index: 25;
+  border-radius: 8px;
+  transition: box-shadow 0.15s;
+}
+
+.pa-diagram-ink-box.is-editing {
+  pointer-events: auto;
+  box-shadow: 0 0 0 2px var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 4%, transparent);
+}
+
+.pa-diagram-ink-bar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  pointer-events: auto;
+}
+
+.pa-diagram-ink-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(6px);
+  color: #0f172a;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.12);
+}
+
+.pa-diagram-ink-btn:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+}
+
+.pa-diagram-ink-btn.active {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #ffffff;
+}
+
+.pa-diagram-ink-btn.pa-diagram-ink-ai-btn {
+  background: rgba(245, 243, 255, 0.96);
+  border-color: rgba(139, 92, 246, 0.35);
+  color: #6d28d9;
+}
+
+.pa-diagram-ink-btn.danger:hover:not(:disabled) {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.pa-diagram-ink-err {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12px;
+  border: 1px solid #fecaca;
+}
+
+/* Handwritten Sketch Callout Card */
+.pa-sketch-card {
+  background: var(--bg-elev, var(--surface));
+  border-left-color: #2563eb !important;
+}
+
+.pa-sketch-head {
+  gap: 6px;
+}
+
+.pa-sketch-collapse-btn {
+  flex: 0 0 auto;
+  min-width: 24px;
+}
+
+.pa-sketch-title-input {
+  flex: 1;
+  min-width: 120px;
+  padding: 4px 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.pa-sketch-tools {
+  flex-wrap: wrap;
+}
+
+.pa-sketch-ai-btn {
+  background: rgba(139, 92, 246, 0.12);
+  border-color: rgba(139, 92, 246, 0.32);
+  color: #7c3aed;
+}
+
+.pa-sketch-body {
+  margin-top: 8px;
+}
+
+.pa-sketch-pad-wrap {
+  position: relative;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background-color: #ffffff;
+  background-image: radial-gradient(#cbd5e1 1.15px, transparent 1.15px);
+  background-size: 20px 20px;
+  overflow: hidden;
+}
+
+.pa-sketch-empty-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-size: 12.5px;
+  color: #64748b;
+  padding: 12px;
+  text-align: center;
+}
+
+/* Block-Anchored Prose Ink Overlay */
+.pa-prose-ink-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+}
+
+.pa-prose-ink-layer.is-active {
+  cursor: crosshair;
+}
+
+.pa-prose-ink-box {
+  position: absolute;
+  pointer-events: none;
+}
+
+.pa-prose-ink-box.is-draft {
+  outline: 1px dashed color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
+  border-radius: 6px;
+}
+
+.pa-prose-ink-mismatch-anchor {
+  position: absolute;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+  z-index: 22;
+}
+
+.pa-prose-ink-mismatch-chip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.34);
+  background: rgba(239, 246, 255, 0.95);
+  color: #1d4ed8;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+}
+
+.pa-prose-ink-mismatch-chip:hover {
+  background: #dbeafe;
+}
+
+.pa-prose-ink-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(680px, calc(100vw - 24px));
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--bg-elev, var(--bg));
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 20px 52px rgba(15, 23, 42, 0.32);
+}
+
+.pa-prose-ink-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pa-prose-ink-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.pa-prose-ink-modal-canvas {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 8px;
+}
+
+/* Live Preview compact "✎ ink" block widget */
+.cm-content .pa-ann-cm-ink-host {
+  margin: 4px 0 8px;
+  padding: 0;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+}
+
+.pa-ann-cm-ink-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--bg-elev, var(--bg)));
+  color: var(--accent, #2563eb);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.pa-ann-cm-ink-chip:hover,
+.pa-ann-cm-ink-chip:focus-visible {
+  background: color-mix(in srgb, var(--accent, #2563eb) 18%, var(--bg-elev, var(--bg)));
+  border-color: var(--accent, #2563eb);
+  outline: none;
+}
+
+.pa-ann-cm-ink-glyph {
+  letter-spacing: 0.01em;
+}
+
+.pa-ann-cm-ink-meta {
+  font-weight: 500;
+  color: var(--text-dim, var(--text-muted));
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .pa-sketch-title-input {
+    font-size: 16px;
+  }
+
+  .pa-pencil-palette {
+    bottom: calc(62px + env(safe-area-inset-bottom));
+  }
+
+  .pa-palette-btn-label {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .pa-sketch-title-input {
+    font-size: 16px;
+  }
+
+  .pa-pencil-quick-pill .pa-selection-btn,
+  .pa-palette-btn,
+  .pa-palette-icon-btn,
+  .pa-palette-width-btn,
+  .pa-palette-chip,
+  .pa-diagram-ink-btn,
+  .pa-prose-ink-mismatch-chip {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

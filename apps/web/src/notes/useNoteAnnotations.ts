@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -14,7 +15,9 @@ import {
   resolveAnnotationsForNote,
   type BatchNoteAnnotationAnchorPatchItem,
   type NoteAnnotation,
+  type NoteAnnotationAnchorType,
   type NoteAnnotationColor,
+  type NoteAnnotationInkData,
   type NoteAnnotationSidecarState,
   type NoteAnnotationsBatchMutationResponse,
   type NoteAnnotationsListResponse,
@@ -29,6 +32,7 @@ import {
   unwrapAnnotations,
   type InlineHostMount,
 } from './annotations-dom.js';
+import { enforceInkLimits } from './ink-engine.js';
 import type { EditorAnnotationsResolutionSummary } from './cm-annotations.js';
 import type { AnnotationComposerSubmitPayload } from '../components/annotations/AnnotationComposer.js';
 import {
@@ -137,6 +141,22 @@ export interface UseNoteAnnotationsOptions {
   onApiError?: (err: unknown) => void;
 }
 
+export interface UpsertInkAnnotationOptions {
+  existing: NoteAnnotation | null;
+  key: string;
+  anchorType: NoteAnnotationAnchorType;
+  targetRef: string | null;
+  quoteExact: string;
+  quotePrefix?: string;
+  quoteSuffix?: string;
+  startOffset?: number;
+  endOffset?: number;
+  headingAnchor: string | null;
+  inkData: NoteAnnotationInkData;
+  title?: string | null;
+  focusOnCreate?: boolean;
+}
+
 export interface UseNoteAnnotationsReturn {
   annotations: NoteAnnotation[];
   resolved: ResolvedAnnotationEntry[];
@@ -151,12 +171,18 @@ export interface UseNoteAnnotationsReturn {
   popoverState: AnnotationPopoverState | null;
   composerState: AnnotationComposerState | null;
   reattachingAnnotation: NoteAnnotation | null;
+  focusedInkId: string | null;
   refreshAnnotations: () => Promise<NoteAnnotationsListResponse | null>;
   toggleAnnotationsVisible: () => void;
   dismissError: () => void;
-  createHighlight: (color: NoteAnnotationColor, anchor: NoteSelectionAnchor) => Promise<void>;
+  createHighlight: (
+    color: NoteAnnotationColor,
+    anchor: NoteSelectionAnchor,
+  ) => Promise<NoteAnnotation | null>;
+  upsertInkAnnotation: (opts: UpsertInkAnnotationOptions) => void;
+  updateInkTitle: (ann: NoteAnnotation, title: string | null) => void;
   startCompose: (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect) => void;
-  editAnnotation: (ann: NoteAnnotation) => void;
+  editAnnotation: (ann: NoteAnnotation, overrideKind?: 'remark' | 'callout') => void;
   submitComposer: (payload: AnnotationComposerSubmitPayload) => Promise<void>;
   cancelComposer: () => void;
   recolorAnnotation: (ann: NoteAnnotation, color: NoteAnnotationColor) => Promise<void>;
@@ -226,6 +252,7 @@ export function useNoteAnnotations({
   const [composerState, setComposerState] = useState<AnnotationComposerState | null>(null);
   const [reattachingAnnotation, setReattachingAnnotation] = useState<NoteAnnotation | null>(null);
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+  const [focusedInkId, setFocusedInkId] = useState<string | null>(null);
 
   const versionRef = useRef<string | null>(null);
   const annotationsRef = useRef<NoteAnnotation[]>([]);
@@ -236,6 +263,30 @@ export function useNoteAnnotations({
   const hoverCloseTimerRef = useRef<number | null>(null);
   const hoverMarkRef = useRef<Element | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+  const tempInkIdsRef = useRef<Set<string>>(new Set());
+  const inkSaveEntriesRef = useRef<
+    Map<
+      string,
+      {
+        serverId: string | null;
+        tempId: string | null;
+        timer: number | null;
+        latestPatch: { inkData?: NoteAnnotationInkData; title?: string | null } | null;
+        inFlightCreate: Promise<NoteAnnotation | null> | null;
+      }
+    >
+  >(new Map());
+
+  const clearAllInkSaveTimers = useCallback(() => {
+    for (const entry of Array.from(inkSaveEntriesRef.current.values())) {
+      if (entry.timer !== null) {
+        window.clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+    }
+    inkSaveEntriesRef.current.clear();
+    tempInkIdsRef.current.clear();
+  }, []);
 
   const clearHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -251,9 +302,10 @@ export function useNoteAnnotations({
   useEffect(() => {
     return () => {
       clearHoverTimers();
+      clearAllInkSaveTimers();
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
     };
-  }, [clearHoverTimers]);
+  }, [clearHoverTimers, clearAllInkSaveTimers]);
 
   // Sync per-vault visibility preference when vault/host changes.
   useEffect(() => {
@@ -297,9 +349,11 @@ export function useNoteAnnotations({
 
   // Fetch annotations whenever the active Markdown note changes.
   useEffect(() => {
+    clearAllInkSaveTimers();
     setPopoverState(null);
     setComposerState(null);
     setReattachingAnnotation(null);
+    setFocusedInkId(null);
     setError(null);
 
     if (!notePath || !/\.md$/i.test(notePath)) {
@@ -337,10 +391,42 @@ export function useNoteAnnotations({
       });
 
     return () => ctrl.abort();
-  }, [api, vaultId, notePath, applyListResponse, onApiError]);
+  }, [api, vaultId, notePath, applyListResponse, clearAllInkSaveTimers, onApiError]);
 
-  // Apply / unwrap annotations in DOM synchronously before paint whenever Read-mode HTML or annotations change.
-  // Because `renderedHtml` changes on outside `file_changed` reloads, this automatically re-anchors with zero fetch.
+  // Structural fingerprint of annotations that affect DOM `<mark>` wrapping or
+  // inline portal host placement. Deliberately excludes `inkData.strokes`, `title`,
+  // `body`, and `updatedAt` so drawing freehand strokes in a SketchCalloutCard or
+  // editing its title never tears down the portal host or resets InkCanvas undo stacks.
+  const domStructureKey = useMemo(
+    () =>
+      annotations
+        .map((a) =>
+          [
+            a.id,
+            a.kind,
+            a.anchorType,
+            a.color,
+            a.calloutStyle ?? '',
+            a.displayMode,
+            a.matchAll ? '1' : '0',
+            a.startOffset,
+            a.endOffset,
+            a.headingAnchor ?? '',
+            a.targetRef ?? '',
+            a.quote.exact,
+            a.quote.prefix,
+            a.quote.suffix,
+            a.inkData?.mode ?? '',
+            a.deleted ? '1' : '0',
+          ].join('\u001f'),
+        )
+        .join('\u001e'),
+    [annotations],
+  );
+
+  // Apply / unwrap annotations in DOM synchronously before paint whenever Read-mode HTML or
+  // structural annotation state changes. Because `renderedHtml` changes on outside `file_changed`
+  // reloads, this automatically re-anchors with zero fetch.
   useLayoutEffect(() => {
     const el = articleRef.current;
     if (mode !== 'read' || !isMarkdownReadView || !notePath || !el) {
@@ -352,14 +438,15 @@ export function useNoteAnnotations({
     // Ensure code blocks are wrapped before indexing so `.code-block-header` / `.code-copy-btn` are skipped cleanly.
     enhanceCodeBlocks(el);
 
+    const currentAnnotations = annotationsRef.current;
     if (annotationsVisible) {
-      const res = applyAnnotationsToDom(el, annotations);
+      const res = applyAnnotationsToDom(el, currentAnnotations);
       setResolution({ resolved: res.resolved, orphaned: res.orphaned });
       setInlineHosts(res.inlineHosts);
     } else {
       unwrapAnnotations(el);
       const idx = buildPlainTextIndex(el);
-      const res = resolveAnnotationsForNote(idx, annotations);
+      const res = resolveAnnotationsForNote(idx, currentAnnotations);
       setResolution({ resolved: res.resolved, orphaned: res.orphaned });
       setInlineHosts([]);
     }
@@ -367,7 +454,7 @@ export function useNoteAnnotations({
     return () => {
       unwrapAnnotations(el);
     };
-  }, [articleRef, mode, isMarkdownReadView, notePath, renderedHtml, annotations, annotationsVisible]);
+  }, [articleRef, mode, isMarkdownReadView, notePath, renderedHtml, domStructureKey, annotationsVisible]);
 
   const toggleAnnotationsVisible = useCallback(() => {
     setAnnotationsVisible((prev) => {
@@ -393,9 +480,12 @@ export function useNoteAnnotations({
   }, [api, vaultId, applyListResponse]);
 
   const createHighlight = useCallback(
-    async (color: NoteAnnotationColor, anchor: NoteSelectionAnchor): Promise<void> => {
+    async (
+      color: NoteAnnotationColor,
+      anchor: NoteSelectionAnchor,
+    ): Promise<NoteAnnotation | null> => {
       const targetPath = notePathRef.current;
-      if (!targetPath || sidecarState === 'invalid') return;
+      if (!targetPath || sidecarState === 'invalid') return null;
 
       const tempId = generateUlid();
       const nowIso = new Date().toISOString();
@@ -448,21 +538,302 @@ export function useNoteAnnotations({
           refetch: refetchCurrent,
         });
 
-        if (notePathRef.current !== targetPath) return;
+        if (notePathRef.current !== targetPath) return result.annotation;
         versionRef.current = result.version;
         setAnnotations((prev) => {
           const base = retried && freshList ? freshList.annotations : prev.filter((a) => a.id !== tempId);
           return [...base.filter((a) => a.id !== result.annotation.id), result.annotation];
         });
+        return result.annotation;
       } catch (err) {
         if (notePathRef.current === targetPath) {
           setAnnotations(snapshot);
           setError(`Could not save highlight: ${errorMessage(err, 'Unknown error')}`);
         }
         onApiError?.(err);
+        return null;
       }
     },
     [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const scheduleDebouncedInkPatch = useCallback(
+    (
+      key: string,
+      serverId: string,
+      patch: { inkData?: NoteAnnotationInkData; title?: string | null },
+    ) => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || sidecarState === 'invalid') return;
+
+      const existingEntry = inkSaveEntriesRef.current.get(key) ?? {
+        serverId,
+        tempId: null,
+        timer: null,
+        latestPatch: null,
+        inFlightCreate: null,
+      };
+      existingEntry.serverId = serverId;
+      existingEntry.latestPatch = {
+        ...(existingEntry.latestPatch ?? {}),
+        ...patch,
+      };
+      if (existingEntry.timer !== null) {
+        window.clearTimeout(existingEntry.timer);
+      }
+      existingEntry.timer = window.setTimeout(() => {
+        existingEntry.timer = null;
+        const payload = existingEntry.latestPatch;
+        existingEntry.latestPatch = null;
+        if (!payload || notePathRef.current !== targetPath) return;
+
+        const sanitizedInk = payload.inkData ? enforceInkLimits(payload.inkData) : undefined;
+        void runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.updateNoteAnnotation(vaultId, serverId, {
+              path: targetPath,
+              baseVersion,
+              ...(sanitizedInk !== undefined ? { inkData: sanitizedInk } : {}),
+              ...(payload.title !== undefined ? { title: payload.title } : {}),
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === serverId),
+        })
+          .then(({ result, retried, freshList }) => {
+            if (notePathRef.current !== targetPath) return;
+            versionRef.current = result.version;
+            setAnnotations((prev) => {
+              const base = retried && freshList ? freshList.annotations : prev;
+              return base.map((a) =>
+                a.id === result.annotation.id
+                  ? existingEntry.latestPatch?.inkData
+                    ? { ...result.annotation, inkData: a.inkData }
+                    : result.annotation
+                  : a,
+              );
+            });
+          })
+          .catch((err) => {
+            if (notePathRef.current === targetPath) {
+              setError(`Could not save ink annotation: ${errorMessage(err, 'Unknown error')}`);
+            }
+            onApiError?.(err);
+          });
+      }, 420);
+      inkSaveEntriesRef.current.set(key, existingEntry);
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const upsertInkAnnotation = useCallback(
+    (opts: UpsertInkAnnotationOptions) => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || sidecarState === 'invalid') return;
+
+      const boundedInk = enforceInkLimits(opts.inkData);
+
+      if (opts.existing && !tempInkIdsRef.current.has(opts.existing.id)) {
+        const id = opts.existing.id;
+        setError(null);
+        setAnnotations((prev) =>
+          prev.map((a) =>
+            a.id === id
+              ? {
+                  ...a,
+                  inkData: boundedInk,
+                  ...(opts.title !== undefined ? { title: opts.title } : {}),
+                }
+              : a,
+          ),
+        );
+        scheduleDebouncedInkPatch(`id:${id}`, id, {
+          inkData: boundedInk,
+          ...(opts.title !== undefined ? { title: opts.title } : {}),
+        });
+        return;
+      }
+
+      const key = opts.key;
+      let entry = inkSaveEntriesRef.current.get(key);
+      if (!entry && opts.existing && tempInkIdsRef.current.has(opts.existing.id)) {
+        for (const candidate of inkSaveEntriesRef.current.values()) {
+          if (candidate.tempId === opts.existing.id) {
+            entry = candidate;
+            break;
+          }
+        }
+      }
+      if (entry?.serverId) {
+        const id = entry.serverId;
+        setError(null);
+        setAnnotations((prev) =>
+          prev.map((a) =>
+            a.id === id
+              ? {
+                  ...a,
+                  inkData: boundedInk,
+                  ...(opts.title !== undefined ? { title: opts.title } : {}),
+                }
+              : a,
+          ),
+        );
+        scheduleDebouncedInkPatch(key, id, {
+          inkData: boundedInk,
+          ...(opts.title !== undefined ? { title: opts.title } : {}),
+        });
+        return;
+      }
+
+      if (entry?.inFlightCreate) {
+        const tempId = entry.tempId;
+        if (tempId) {
+          setAnnotations((prev) =>
+            prev.map((a) =>
+              a.id === tempId
+                ? {
+                    ...a,
+                    inkData: boundedInk,
+                    ...(opts.title !== undefined ? { title: opts.title } : {}),
+                  }
+                : a,
+            ),
+          );
+        }
+        entry.latestPatch = {
+          ...(entry.latestPatch ?? {}),
+          inkData: boundedInk,
+          ...(opts.title !== undefined ? { title: opts.title } : {}),
+        };
+        return;
+      }
+
+      const tempId = generateUlid();
+      tempInkIdsRef.current.add(tempId);
+      const nowIso = new Date().toISOString();
+      const optimistic: NoteAnnotation = {
+        id: tempId,
+        kind: 'ink',
+        anchorType: opts.anchorType,
+        color: 'blue',
+        calloutStyle: null,
+        displayMode: boundedInk.mode === 'sketch_card' ? 'inline' : 'popover',
+        matchAll: false,
+        title: opts.title ?? null,
+        body: '',
+        quote: {
+          exact: opts.quoteExact,
+          prefix: opts.quotePrefix ?? '',
+          suffix: opts.quoteSuffix ?? '',
+        },
+        startOffset: opts.startOffset ?? 0,
+        endOffset: opts.endOffset ?? 0,
+        headingAnchor: opts.headingAnchor,
+        targetRef: opts.targetRef,
+        source: 'user',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        inkData: boundedInk,
+      };
+      setError(null);
+      setAnnotations((prev) => [...prev, optimistic]);
+
+      entry = {
+        serverId: null,
+        tempId,
+        timer: null,
+        latestPatch: null,
+        inFlightCreate: null,
+      };
+      inkSaveEntriesRef.current.set(key, entry);
+
+      const postPromise = runAnnotationMutationWithRetry({
+        getVersion: () => versionRef.current,
+        mutate: (baseVersion) =>
+          api.createNoteAnnotation(vaultId, {
+            path: targetPath,
+            baseVersion,
+            kind: 'ink',
+            anchorType: opts.anchorType,
+            color: 'blue',
+            displayMode: boundedInk.mode === 'sketch_card' ? 'inline' : 'popover',
+            title: opts.title ?? null,
+            quote: {
+              exact: opts.quoteExact,
+              prefix: opts.quotePrefix ?? '',
+              suffix: opts.quoteSuffix ?? '',
+            },
+            startOffset: opts.startOffset ?? 0,
+            endOffset: opts.endOffset ?? 0,
+            headingAnchor: opts.headingAnchor,
+            targetRef: opts.targetRef,
+            inkData: boundedInk,
+          }),
+        refetch: refetchCurrent,
+      })
+        .then(({ result, retried, freshList }) => {
+          tempInkIdsRef.current.delete(tempId);
+          if (notePathRef.current !== targetPath) return result.annotation;
+          versionRef.current = result.version;
+          entry!.serverId = result.annotation.id;
+          const queuedPatch = entry!.latestPatch;
+          entry!.latestPatch = null;
+          setAnnotations((prev) => {
+            const base =
+              retried && freshList ? freshList.annotations : prev.filter((a) => a.id !== tempId);
+            const merged =
+              queuedPatch?.inkData || queuedPatch?.title !== undefined
+                ? {
+                    ...result.annotation,
+                    ...(queuedPatch.inkData ? { inkData: queuedPatch.inkData } : {}),
+                    ...(queuedPatch.title !== undefined ? { title: queuedPatch.title } : {}),
+                  }
+                : result.annotation;
+            return [...base.filter((a) => a.id !== result.annotation.id), merged];
+          });
+          if (queuedPatch) {
+            scheduleDebouncedInkPatch(key, result.annotation.id, queuedPatch);
+          }
+          if (opts.focusOnCreate) {
+            setPendingFocusId(result.annotation.id);
+          }
+          return result.annotation;
+        })
+        .catch((err) => {
+          tempInkIdsRef.current.delete(tempId);
+          inkSaveEntriesRef.current.delete(key);
+          if (notePathRef.current === targetPath) {
+            setAnnotations((prev) => prev.filter((a) => a.id !== tempId));
+            setError(`Could not save ink annotation: ${errorMessage(err, 'Unknown error')}`);
+          }
+          onApiError?.(err);
+          return null;
+        });
+
+      entry.inFlightCreate = postPromise;
+    },
+    [api, vaultId, sidecarState, refetchCurrent, scheduleDebouncedInkPatch, onApiError],
+  );
+
+  const updateInkTitle = useCallback(
+    (ann: NoteAnnotation, title: string | null) => {
+      if (sidecarState === 'invalid') return;
+      if (tempInkIdsRef.current.has(ann.id)) {
+        for (const candidate of inkSaveEntriesRef.current.values()) {
+          if (candidate.tempId === ann.id) {
+            candidate.latestPatch = { ...(candidate.latestPatch ?? {}), title };
+            break;
+          }
+        }
+        setAnnotations((prev) => prev.map((a) => (a.id === ann.id ? { ...a, title } : a)));
+        return;
+      }
+      setAnnotations((prev) => prev.map((a) => (a.id === ann.id ? { ...a, title } : a)));
+      scheduleDebouncedInkPatch(`id:${ann.id}`, ann.id, { title });
+    },
+    [sidecarState, scheduleDebouncedInkPatch],
   );
 
   const startCompose = useCallback(
@@ -482,8 +853,12 @@ export function useNoteAnnotations({
   );
 
   const editAnnotation = useCallback(
-    (ann: NoteAnnotation) => {
+    (ann: NoteAnnotation, overrideKind?: 'remark' | 'callout') => {
       if (sidecarState === 'invalid') return;
+      if (ann.kind === 'ink') {
+        setPendingFocusId(ann.id);
+        return;
+      }
       setPopoverState(null);
       let anchorRect: AnchoredRect | null = null;
       const el = articleRef.current;
@@ -500,7 +875,7 @@ export function useNoteAnnotations({
       }
       setComposerState({
         mode: 'edit',
-        initialKind: ann.kind === 'callout' ? 'callout' : 'remark',
+        initialKind: overrideKind ?? (ann.kind === 'callout' ? 'callout' : 'remark'),
         quoteExact: ann.quote.exact,
         existing: ann,
         anchorRect,
@@ -723,6 +1098,19 @@ export function useNoteAnnotations({
     async (ann: NoteAnnotation): Promise<void> => {
       const targetPath = notePathRef.current;
       if (!targetPath || sidecarState === 'invalid') return;
+
+      // Cancel any pending debounced ink saves targeting this annotation.
+      for (const [k, v] of Array.from(inkSaveEntriesRef.current.entries())) {
+        if (v.serverId === ann.id || v.tempId === ann.id || k === `id:${ann.id}`) {
+          if (v.timer !== null) window.clearTimeout(v.timer);
+          inkSaveEntriesRef.current.delete(k);
+        }
+      }
+      if (tempInkIdsRef.current.has(ann.id)) {
+        tempInkIdsRef.current.delete(ann.id);
+        setAnnotations((prev) => prev.filter((a) => a.id !== ann.id));
+        return;
+      }
 
       const snapshot = annotationsRef.current;
       setBusy(true);
@@ -1049,7 +1437,11 @@ export function useNoteAnnotations({
   // Execute scroll + pulse + open popover once the mark is painted in the DOM (Read or desktop Live/Source).
   useEffect(() => {
     if (!pendingFocusId || !annotationsVisible) return;
+    const targetAnn = annotations.find((a) => a.id === pendingFocusId) ?? null;
     if (mode !== 'read') {
+      // Ink annotations are displayed & focused in Read mode; keep pendingFocusId
+      // alive across the mode switch until Read mode mounts.
+      if (targetAnn?.kind === 'ink') return;
       if (!isDesktop || !onEditorFocusAnnotation) return;
       const rect = onEditorFocusAnnotation(pendingFocusId);
       if (rect) {
@@ -1068,25 +1460,32 @@ export function useNoteAnnotations({
     const el = articleRef.current;
     if (!el) return;
 
-    const allMarks = Array.from(el.querySelectorAll<HTMLElement>(`mark[${MARK_ATTR}="1"]`));
-    const matchingMarks = allMarks.filter((m) => parseMarkAnnotationIds(m).annIds.includes(pendingFocusId));
-    const primaryMark =
-      matchingMarks.find((m) => m.getAttribute('data-ann-primary') === pendingFocusId) ??
-      matchingMarks[0] ??
-      null;
-    const inlineHostEl = el.querySelector<HTMLElement>(
-      `.pa-ann-inline-host[data-ann-host-for="${CSS.escape(pendingFocusId)}"]`,
-    );
-    const scrollTarget = primaryMark ?? inlineHostEl;
+    const tryFocusInReadMode = (): boolean => {
+      const allMarks = Array.from(el.querySelectorAll<HTMLElement>(`mark[${MARK_ATTR}="1"]`));
+      const matchingMarks = allMarks.filter((m) => parseMarkAnnotationIds(m).annIds.includes(pendingFocusId));
+      const primaryMark =
+        matchingMarks.find((m) => m.getAttribute('data-ann-primary') === pendingFocusId) ??
+        matchingMarks[0] ??
+        null;
+      const inlineHostEl = el.querySelector<HTMLElement>(
+        `.pa-ann-inline-host[data-ann-host-for="${CSS.escape(pendingFocusId)}"]`,
+      );
+      const stageRoot = el.parentElement ?? el;
+      const inkOverlayEl = stageRoot.querySelector<HTMLElement>(
+        `[data-ann-ink-id="${CSS.escape(pendingFocusId)}"]`,
+      );
+      const scrollTarget = primaryMark ?? inlineHostEl ?? inkOverlayEl;
+      if (!scrollTarget) return false;
 
-    if (scrollTarget) {
       scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
       for (const m of matchingMarks) m.classList.add('pa-ann-pulse');
       if (inlineHostEl) inlineHostEl.classList.add('pa-ann-pulse');
+      if (inkOverlayEl) setFocusedInkId(pendingFocusId);
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
       pulseTimerRef.current = window.setTimeout(() => {
         for (const m of matchingMarks) m.classList.remove('pa-ann-pulse');
         inlineHostEl?.classList.remove('pa-ann-pulse');
+        setFocusedInkId((cur) => (cur === pendingFocusId ? null : cur));
       }, 1500);
 
       if (primaryMark) {
@@ -1100,7 +1499,28 @@ export function useNoteAnnotations({
           anchorRect: { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
         });
       }
+      return true;
+    };
+
+    if (tryFocusInReadMode()) {
+      setPendingFocusId(null);
+      return;
     }
+
+    // Diagram and prose ink overlays measure their DOM rects in sibling effects
+    // (or after image load). Retry briefly before clearing pendingFocusId.
+    if (targetAnn?.kind === 'ink') {
+      let attempts = 0;
+      const timer = window.setInterval(() => {
+        attempts += 1;
+        if (tryFocusInReadMode() || attempts >= 8) {
+          window.clearInterval(timer);
+          setPendingFocusId(null);
+        }
+      }, 80);
+      return () => window.clearInterval(timer);
+    }
+
     setPendingFocusId(null);
   }, [
     pendingFocusId,
@@ -1144,10 +1564,13 @@ export function useNoteAnnotations({
     popoverState,
     composerState,
     reattachingAnnotation,
+    focusedInkId,
     refreshAnnotations,
     toggleAnnotationsVisible,
     dismissError,
     createHighlight,
+    upsertInkAnnotation,
+    updateInkTitle,
     startCompose,
     editAnnotation,
     submitComposer,

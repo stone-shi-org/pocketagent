@@ -494,7 +494,7 @@ describe('PA-282: AnnotationsPanel filtering, search, unanchored bucket, and inv
     expect(html).toContain('Callouts');
     expect(html).toContain('Remarks');
     expect(html).toContain('Highlights');
-    expect(html).not.toContain('>Ink<');
+    expect(html).toContain('>Ink<');
     expect(html).toContain('Unanchored (note edited)');
     expect(html).toContain('Re-attach');
     expect(html).toContain('deleted legacy paragraph');

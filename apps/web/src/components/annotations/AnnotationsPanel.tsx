@@ -5,6 +5,7 @@ import type {
   ResolvedAnnotationEntry,
 } from '@pocketagent/protocol';
 import { Icon } from '../Icon.js';
+import { buildInkStrokeSvgPath } from '../../notes/ink-engine.js';
 import {
   ANNOTATION_COLOR_META,
   formatAnnotationKindLabel,
@@ -27,6 +28,7 @@ const FILTER_OPTIONS: Array<{ key: AnnotationFilterKind; label: string }> = [
   { key: 'callout', label: 'Callouts' },
   { key: 'remark', label: 'Remarks' },
   { key: 'highlight', label: 'Highlights' },
+  { key: 'ink', label: 'Ink' },
 ];
 
 export interface AnnotationsPanelProps {
@@ -99,8 +101,8 @@ export function AnnotationsPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [variant, onClose]);
 
-  const textAnnotations = useMemo(
-    () => annotations.filter((a) => a.kind !== 'ink' && a.deleted !== true),
+  const liveAnnotations = useMemo(
+    () => annotations.filter((a) => a.deleted !== true),
     [annotations],
   );
 
@@ -109,10 +111,10 @@ export function AnnotationsPanel({
   const orderedAnchored = useMemo(() => {
     const anchored =
       resolved.length > 0 || orphaned.length > 0
-        ? orderResolvedForPanel(resolved, textAnnotations, orphanedIds)
-        : orderResolvedForPanel([], textAnnotations, orphanedIds);
+        ? orderResolvedForPanel(resolved, liveAnnotations, orphanedIds)
+        : orderResolvedForPanel([], liveAnnotations, orphanedIds);
     return anchored.filter((ann) => matchesAnnotationFilter(ann, filterKind, searchQuery));
-  }, [resolved, orphaned.length, orphanedIds, textAnnotations, filterKind, searchQuery]);
+  }, [resolved, orphaned.length, orphanedIds, liveAnnotations, filterKind, searchQuery]);
 
   const filteredOrphaned = useMemo(
     () => orphaned.filter((ann) => matchesAnnotationFilter(ann, filterKind, searchQuery)),
@@ -120,14 +122,15 @@ export function AnnotationsPanel({
   );
 
   const counts = useMemo(() => {
-    const c = { all: textAnnotations.length, callout: 0, remark: 0, highlight: 0 };
-    for (const a of textAnnotations) {
+    const c = { all: liveAnnotations.length, callout: 0, remark: 0, highlight: 0, ink: 0 };
+    for (const a of liveAnnotations) {
       if (a.kind === 'callout') c.callout++;
       else if (a.kind === 'remark') c.remark++;
       else if (a.kind === 'highlight') c.highlight++;
+      else if (a.kind === 'ink') c.ink++;
     }
     return c;
-  }, [textAnnotations]);
+  }, [liveAnnotations]);
 
   const isInvalid = sidecarState === 'invalid';
   const mutationsDisabled = busy || isInvalid;
@@ -227,18 +230,18 @@ export function AnnotationsPanel({
       </div>
 
       <div className="pa-ann-panel-list">
-        {loading && textAnnotations.length === 0 && (
+        {loading && liveAnnotations.length === 0 && (
           <div className="pa-ann-empty">Loading annotations…</div>
         )}
 
-        {!loading && !isInvalid && textAnnotations.length === 0 && (
+        {!loading && !isInvalid && liveAnnotations.length === 0 && (
           <div className="pa-ann-empty">
-            Select any text in Read mode to add a highlight, remark, or callout.
+            Select any text in Read mode to add a highlight, remark, callout, or sketch, or open Ink tools.
           </div>
         )}
 
         {!loading &&
-          textAnnotations.length > 0 &&
+          liveAnnotations.length > 0 &&
           orderedAnchored.length === 0 &&
           filteredOrphaned.length === 0 && (
             <div className="pa-ann-empty">No annotations match this filter.</div>
@@ -277,8 +280,40 @@ export function AnnotationsPanel({
                 )}
               </div>
               {ann.title && <div className="pa-ann-card-title">{ann.title}</div>}
-              {ann.quote.exact && (
+              {ann.quote.exact ? (
                 <div className="pa-ann-card-quote">“{formatExcerpt(ann.quote.exact, 95)}”</div>
+              ) : ann.kind === 'ink' && ann.inkData ? (
+                <div className="pa-ann-card-quote">
+                  {ann.inkData.strokes.length}{' '}
+                  {ann.inkData.strokes.length === 1 ? 'stroke' : 'strokes'}
+                  {ann.targetRef ? ` · ${formatExcerpt(ann.targetRef, 56)}` : ''}
+                </div>
+              ) : null}
+              {ann.kind === 'ink' && ann.inkData && ann.inkData.strokes.length > 0 && (
+                <div className="pa-ann-card-ink-thumb" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 1 1"
+                    preserveAspectRatio="none"
+                    style={{ width: '100%', height: 42 }}
+                  >
+                    {ann.inkData.strokes.slice(0, 30).map((st) => {
+                      const d = buildInkStrokeSvgPath(
+                        st,
+                        ann.inkData!.refWidth,
+                        ann.inkData!.refHeight,
+                        'normalized',
+                      );
+                      return d ? (
+                        <path
+                          key={st.id}
+                          d={d}
+                          fill={st.color}
+                          fillOpacity={st.opacity}
+                        />
+                      ) : null;
+                    })}
+                  </svg>
+                </div>
               )}
               {ann.body && (
                 <div className="pa-ann-card-body">{formatExcerpt(ann.body, 140)}</div>
@@ -350,29 +385,35 @@ export function AnnotationsPanel({
                           )}
                         </div>
                         {ann.title && <div className="pa-ann-card-title">{ann.title}</div>}
-                        {ann.quote.exact && (
+                        {ann.quote.exact ? (
                           <div className="pa-ann-card-quote">
                             “{formatExcerpt(ann.quote.exact, 95)}”
                           </div>
-                        )}
+                        ) : ann.kind === 'ink' && ann.targetRef ? (
+                          <div className="pa-ann-card-quote">
+                            {formatExcerpt(ann.targetRef, 64)}
+                          </div>
+                        ) : null}
                         {ann.body && (
                           <div className="pa-ann-card-body">{formatExcerpt(ann.body, 140)}</div>
                         )}
-                        <div className="pa-ann-unanchored-actions">
-                          <button
-                            type="button"
-                            className={`pa-ann-reattach-btn${isReattaching ? ' active' : ''}`}
-                            disabled={mutationsDisabled}
-                            onClick={() =>
-                              isReattaching && onCancelReattach
-                                ? onCancelReattach()
-                                : onStartReattach(ann)
-                            }
-                          >
-                            <Icon name="link" size={12} />
-                            <span>{isReattaching ? 'Selecting…' : 'Re-attach'}</span>
-                          </button>
-                        </div>
+                        {ann.anchorType === 'text' && (
+                          <div className="pa-ann-unanchored-actions">
+                            <button
+                              type="button"
+                              className={`pa-ann-reattach-btn${isReattaching ? ' active' : ''}`}
+                              disabled={mutationsDisabled}
+                              onClick={() =>
+                                isReattaching && onCancelReattach
+                                  ? onCancelReattach()
+                                  : onStartReattach(ann)
+                              }
+                            >
+                              <Icon name="link" size={12} />
+                              <span>{isReattaching ? 'Selecting…' : 'Re-attach'}</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                       <div className="pa-ann-card-actions">
                         <button
@@ -451,7 +492,7 @@ export function AnnotationsPanel({
             <div className="notes-outline-title">
               <Icon name="highlighter" size={14} />
               <strong>Annotations</strong>
-              <span className="project-count">{textAnnotations.length}</span>
+              <span className="project-count">{liveAnnotations.length}</span>
             </div>
             {headerControls}
           </div>
@@ -475,11 +516,11 @@ export function AnnotationsPanel({
             <>
               <Icon name="highlighter" size={14} />
               <strong>Annotations</strong>
-              <span className="project-count">{textAnnotations.length}</span>
+              <span className="project-count">{liveAnnotations.length}</span>
             </>
           ) : (
             <span className="notes-outline-subtitle">
-              {textAnnotations.length} {textAnnotations.length === 1 ? 'annotation' : 'annotations'}
+              {liveAnnotations.length} {liveAnnotations.length === 1 ? 'annotation' : 'annotations'}
             </span>
           )}
         </div>

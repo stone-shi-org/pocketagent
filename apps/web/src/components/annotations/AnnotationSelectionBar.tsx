@@ -48,6 +48,8 @@ export interface AnnotationSelectionBarProps {
     anchor: NoteSelectionAnchor,
     triggerRect?: AnchoredRect,
   ) => void;
+  /** PA-285: Insert an inline SketchCalloutCard anchored to the selected text (Read mode only). */
+  onStartSketch?: (anchor: NoteSelectionAnchor) => void;
   /** Hook for 4/5 Ask AI flow (opens vault AI chat with the selected quote in 2/5). */
   onAskAi?: (anchor: NoteSelectionAnchor) => void;
   onConfirmReattach?: (annotation: NoteAnnotation, anchor: NoteSelectionAnchor) => void;
@@ -145,6 +147,7 @@ export function AnnotationSelectionBar({
   reattachingAnnotation = null,
   onQuickHighlight,
   onStartCompose,
+  onStartSketch,
   onAskAi,
   onConfirmReattach,
   onCancelReattach,
@@ -274,6 +277,12 @@ export function AnnotationSelectionBar({
     onStartCompose(kind, anchor, rect);
   };
 
+  const handleStartSketch = (): void => {
+    if (readOnly || !onStartSketch) return;
+    clearNativeAndDismiss();
+    onStartSketch(anchor);
+  };
+
   const handleAskAi = (): void => {
     if (!onAskAi) return;
     clearNativeAndDismiss();
@@ -290,7 +299,7 @@ export function AnnotationSelectionBar({
     lastBarInteractionRef.current = Date.now();
   };
 
-  const canCreate = !readOnly && (Boolean(onQuickHighlight) || Boolean(onStartCompose));
+  const canCreate = !readOnly && (Boolean(onQuickHighlight) || Boolean(onStartCompose) || Boolean(onStartSketch));
   const hasAnyAction = Boolean(reattachingAnnotation && onConfirmReattach) || canCreate || Boolean(onAskAi);
   if (!hasAnyAction) return null;
 
@@ -360,6 +369,31 @@ export function AnnotationSelectionBar({
             >
               <Icon name="callout" size={13} />
               <span>Callout</span>
+            </button>
+            {onStartSketch && (
+              <button
+                type="button"
+                className="pa-selection-btn"
+                onClick={handleStartSketch}
+                title="Insert a handwritten sketch card below this paragraph"
+              >
+                <Icon name="sketch" size={13} />
+                <span>+ Sketch</span>
+              </button>
+            )}
+            {onAskAi && <span className="pa-selection-sep" aria-hidden="true" />}
+          </>
+        )}
+        {!readOnly && !onStartCompose && onStartSketch && (
+          <>
+            <button
+              type="button"
+              className="pa-selection-btn"
+              onClick={handleStartSketch}
+              title="Insert a handwritten sketch card below this paragraph"
+            >
+              <Icon name="sketch" size={13} />
+              <span>+ Sketch</span>
             </button>
             {onAskAi && <span className="pa-selection-sep" aria-hidden="true" />}
           </>

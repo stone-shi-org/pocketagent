@@ -871,4 +871,92 @@ describe('PA-283: CodeMirror 6 annotation decorations & live offset mapping', ()
     expect(reloadedInRead.status).toBe('exact_offset');
     expect(reloadedInRead.matchedText).toBe('quorum fresh reads');
   });
+
+  it('renders compact "✎ ink" block widgets in Live Preview at their anchored blocks without mutating Markdown', () => {
+    const md = [
+      '# Architecture',
+      '',
+      '![[Assets/ring.png]]',
+      '',
+      'Virtual nodes balance partitions evenly across the ring.',
+    ].join('\n');
+
+    const diagramInk = makeAnnotation({
+      kind: 'ink',
+      anchorType: 'image',
+      color: 'blue',
+      calloutStyle: null,
+      displayMode: 'popover',
+      body: '',
+      quote: { exact: 'Assets/ring.png#0', prefix: '', suffix: '' },
+      startOffset: 0,
+      endOffset: 0,
+      headingAnchor: 'architecture',
+      targetRef: 'Assets/ring.png#0',
+      inkData: {
+        version: 1,
+        mode: 'diagram_overlay',
+        refWidth: 640,
+        refHeight: 360,
+        strokes: [
+          {
+            id: 'st_d1',
+            tool: 'pen',
+            color: '#2563eb',
+            width: 3.5,
+            opacity: 1,
+            points: [
+              [0.1, 0.2, 0.5],
+              [0.6, 0.7, 0.8],
+            ],
+          },
+        ],
+      },
+    });
+    const sketchInk = makeAnnotation({
+      kind: 'ink',
+      anchorType: 'text',
+      color: 'blue',
+      calloutStyle: null,
+      displayMode: 'inline',
+      title: 'Ring sketch',
+      body: '',
+      quote: { exact: 'Virtual nodes', prefix: '', suffix: ' balance' },
+      startOffset: 0,
+      endOffset: 13,
+      headingAnchor: 'architecture',
+      targetRef: null,
+      inkData: {
+        version: 1,
+        mode: 'sketch_card',
+        refWidth: 640,
+        refHeight: 220,
+        strokes: [],
+      },
+    });
+
+    const state = createEditorStateWithAnnotations(md, [diagramInk, sketchInk], {
+      livePreview: true,
+    });
+
+    // Markdown bytes strictly untouched
+    expect(serializeEditorDoc(state)).toBe(md);
+
+    const decos = collectDecorations(
+      state.field(editorAnnotationsDecorationsField),
+      state.doc.length,
+    );
+    const blockWidgets = decos.filter((d) => d.block && d.hasWidget);
+    expect(blockWidgets).toHaveLength(2);
+    // Diagram ink widget anchors after line 3 (`![[Assets/ring.png]]`)
+    expect(blockWidgets[0]!.from).toBe(state.doc.line(3).to);
+    // Sketch ink widget anchors after line 5 (`Virtual nodes ...`)
+    expect(blockWidgets[1]!.from).toBe(state.doc.line(5).to);
+
+    expect(blockWidgets.map((w) => w.widgetName)).toEqual(['InkBlockWidget', 'InkBlockWidget']);
+
+    // Ink annotations are never falsely reported as orphaned text annotations
+    const summary = summarizeEditorAnnotationsResolution(state);
+    expect(summary.orphaned).toHaveLength(0);
+  });
 });

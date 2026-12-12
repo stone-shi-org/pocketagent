@@ -17,6 +17,8 @@ import {
   type DocWorkspaceIndexMode,
   type DocWorkspaceTruncationReason,
   type NoteAnnotation,
+  type NoteAnnotationColor,
+  type NoteAnnotationInkData,
   type NoteAttachmentUploadResponse,
   type NoteBacklinksResponse,
   type NoteDocumentResponse,
@@ -55,6 +57,7 @@ import {
 import { VaultActionsMenu } from '../components/VaultActionsMenu.js';
 import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
 import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
+import type { PendingInlineImageAttachment } from '../components/PromptBox.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
@@ -216,8 +219,28 @@ import {
   type SelectionSnapshot,
 } from '../components/annotations/AnnotationSelectionBar.js';
 import { AnnotationsPanel } from '../components/annotations/AnnotationsPanel.js';
+import {
+  DiagramInkOverlay,
+  type DiagramInkBoxRect,
+} from '../components/annotations/DiagramInkOverlay.js';
 import { InlineCalloutCard } from '../components/annotations/InlineCalloutCard.js';
+import type { InkCanvasHistoryState, InkCanvasTool } from '../components/annotations/InkCanvas.js';
+import { PencilHighlightOverlay } from '../components/annotations/PencilHighlightOverlay.js';
+import { PencilPalette, type PencilPaletteTool } from '../components/annotations/PencilPalette.js';
+import { ProseInkOverlay } from '../components/annotations/ProseInkOverlay.js';
+import { SketchCalloutCard } from '../components/annotations/SketchCalloutCard.js';
+import { usePencilHighlight } from '../components/annotations/usePencilHighlight.js';
 import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/annotations/helpers.js';
+import {
+  collectArticleBlockElements,
+  computeElementBlockFingerprint,
+  createEmptyInkData,
+  findEligibleVaultImages,
+  findNearestHeadingAnchorForElement,
+  INK_WIDTH_PRESETS,
+  type EligibleDiagramImage,
+  type InkWidthPreset,
+} from '../notes/ink-engine.js';
 import {
   consumePendingVaultNoteOpenIntent,
   emitVaultRevealFile,
@@ -758,6 +781,8 @@ export function NotesVaultPage({
   const scheduleAnnotationWriteBackRef = useRef<
     (targetPath: string, savedContent: string, opts: { immediate: boolean }) => Promise<void>
   >(async () => undefined);
+  // PA-285: Suppress trailing synthetic click after an Apple Pencil swipe-to-highlight.
+  const pencilShouldSuppressClickRef = useRef<() => boolean>(() => false);
 
   // PA-256: Preserve scroll & cursor/selection position across Read ↔ Live ↔ Source switches.
   const modeRestoreSeqRef = useRef(0);
@@ -3994,6 +4019,7 @@ export function NotesVaultPage({
   };
 
   const handleArticleClick = (e: React.MouseEvent<HTMLElement>): void => {
+    if (pencilShouldSuppressClickRef.current()) return;
     handleCodeBlockClick(e);
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -4524,11 +4550,475 @@ export function NotesVaultPage({
         if (mode !== 'read') {
           void handleSelectMode('read');
         }
+      } else if (ann.kind === 'ink' && mode !== 'read') {
+        void handleSelectMode('read');
       }
       noteAnnotations.focusAnnotation(ann);
     },
     [isDesktop, mode, handleSelectMode, noteAnnotations, setChatPanelOpen],
   );
+
+  // PA-285: Apple Pencil swipe-to-highlight & Freehand Ink (diagram markup, sketch cards, page ink).
+  const [inkPaletteOpen, setInkPaletteOpen] = useState(false);
+  const [inkTool, setInkTool] = useState<PencilPaletteTool>('pen');
+  const [inkColor, setInkColor] = useState<string>('#2563eb');
+  const [inkWidthPreset, setInkWidthPreset] = useState<InkWidthPreset>('M');
+  const [inkPencilOnly, setInkPencilOnly] = useState(false);
+  const inkPencilOnlyManualRef = useRef(false);
+  const [pageInkActive, setPageInkActive] = useState(false);
+  const [activeDiagramTargetRef, setActiveDiagramTargetRef] = useState<string | null>(null);
+  const [diagramTargets, setDiagramTargets] = useState<
+    Array<EligibleDiagramImage & { rect: DiagramInkBoxRect }>
+  >([]);
+  const [inkLayoutTick, setInkLayoutTick] = useState(0);
+  const [inkHistoryState, setInkHistoryState] = useState<InkCanvasHistoryState>({
+    canUndo: false,
+    canRedo: false,
+  });
+  const [inkUndoRedoSignal, setInkUndoRedoSignal] = useState<{
+    type: 'undo' | 'redo';
+    seq: number;
+  } | null>(null);
+  const [orphanedProseIds, setOrphanedProseIds] = useState<string[]>([]);
+  const [pendingInkImage, setPendingInkImage] = useState<PendingInlineImageAttachment | null>(null);
+  const pendingInkImageSeqRef = useRef(0);
+
+  const handlePenDetected = useCallback(() => {
+    if (!inkPencilOnlyManualRef.current) {
+      setInkPencilOnly(true);
+    }
+  }, []);
+
+  // Reset active drawing modes when switching notes or leaving Read mode.
+  useEffect(() => {
+    setActiveDiagramTargetRef(null);
+    setPageInkActive(false);
+    setInkPaletteOpen(false);
+    setOrphanedProseIds([]);
+    setInkHistoryState({ canUndo: false, canRedo: false });
+  }, [doc?.path]);
+
+  useEffect(() => {
+    if (mode !== 'read' || !isMarkdownReadView) {
+      setActiveDiagramTargetRef(null);
+      setPageInkActive(false);
+      setInkPaletteOpen(false);
+      setDiagramTargets([]);
+      setOrphanedProseIds([]);
+    }
+  }, [mode, isMarkdownReadView]);
+
+  const pencil = usePencilHighlight({
+    bodyRef: articleRef,
+    disabled:
+      mode !== 'read' ||
+      !isMarkdownReadView ||
+      noteAnnotations.sidecarState === 'invalid' ||
+      pageInkActive ||
+      activeDiagramTargetRef !== null ||
+      Boolean(noteAnnotations.reattachingAnnotation),
+    vaultId,
+    notePath: doc?.path ?? null,
+    noteTitle: doc?.name ?? '',
+    onPenDetected: handlePenDetected,
+    onCommitHighlight: (color, anchor) => noteAnnotations.createHighlight(color, anchor),
+  });
+  pencilShouldSuppressClickRef.current = pencil.shouldSuppressClick;
+
+  // Measure eligible vault images inside Read-mode article for DiagramInkOverlay.
+  const measureDiagramTargets = useCallback(() => {
+    const articleEl = articleRef.current;
+    if (!articleEl || mode !== 'read' || !isMarkdownReadView) {
+      setDiagramTargets([]);
+      return;
+    }
+    const eligible = findEligibleVaultImages(articleEl);
+    if (eligible.length === 0) {
+      setDiagramTargets([]);
+      return;
+    }
+    const baseRect = articleEl.getBoundingClientRect();
+    const measured: Array<EligibleDiagramImage & { rect: DiagramInkBoxRect }> = [];
+    for (const item of eligible) {
+      const r = item.img.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      measured.push({
+        ...item,
+        rect: {
+          top: Math.round(r.top - baseRect.top),
+          left: Math.round(r.left - baseRect.left),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        },
+      });
+    }
+    setDiagramTargets(measured);
+  }, [mode, isMarkdownReadView]);
+
+  useEffect(() => {
+    if (mode !== 'read' || !isMarkdownReadView || !doc) {
+      setDiagramTargets([]);
+      return;
+    }
+    const articleEl = articleRef.current;
+    if (!articleEl) return;
+
+    const onLayout = (): void => {
+      measureDiagramTargets();
+      setInkLayoutTick((n) => n + 1);
+    };
+
+    onLayout();
+    const imgs = Array.from(articleEl.querySelectorAll('img'));
+    for (const img of imgs) {
+      img.addEventListener('load', onLayout);
+    }
+    window.addEventListener('resize', onLayout);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onLayout);
+      ro.observe(articleEl);
+      if (readerScrollRef.current) ro.observe(readerScrollRef.current);
+    }
+    return () => {
+      for (const img of imgs) {
+        img.removeEventListener('load', onLayout);
+      }
+      window.removeEventListener('resize', onLayout);
+      ro?.disconnect();
+    };
+  }, [mode, isMarkdownReadView, doc, renderedHtml, noteAnnotations.inlineHosts.length, measureDiagramTargets]);
+
+  const activeInkCanvasTool: InkCanvasTool = inkTool === 'text_highlighter' ? 'pen' : inkTool;
+  const activeInkStrokeWidth =
+    INK_WIDTH_PRESETS[activeInkCanvasTool === 'ink_highlighter' ? 'highlighter' : 'pen'][
+      inkWidthPreset
+    ];
+
+  const diagramAnnotationByTargetRef = useMemo(() => {
+    const map = new Map<string, NoteAnnotation>();
+    for (const ann of noteAnnotations.annotations) {
+      if (ann.kind === 'ink' && ann.inkData?.mode === 'diagram_overlay' && ann.targetRef) {
+        map.set(ann.targetRef, ann);
+      }
+    }
+    return map;
+  }, [noteAnnotations.annotations]);
+
+  const handleActivateDiagramMarkup = useCallback(
+    (targetRef: string) => {
+      noteAnnotations.closePopover();
+      setPageInkActive(false);
+      setActiveDiagramTargetRef(targetRef);
+      setInkPaletteOpen(true);
+      setInkTool((cur) => (cur === 'text_highlighter' ? 'pen' : cur));
+    },
+    [noteAnnotations],
+  );
+
+  const handleDeactivateDiagramMarkup = useCallback(() => {
+    setActiveDiagramTargetRef(null);
+    setInkHistoryState({ canUndo: false, canRedo: false });
+  }, []);
+
+  const handleDiagramInkChange = useCallback(
+    (
+      targetRef: string,
+      nextInk: NoteAnnotationInkData,
+      meta: { alt: string; headingAnchor: string | null },
+    ) => {
+      const existing = diagramAnnotationByTargetRef.get(targetRef) ?? null;
+      noteAnnotations.upsertInkAnnotation({
+        existing,
+        key: `diagram:${targetRef}`,
+        anchorType: 'image',
+        targetRef,
+        quoteExact: meta.alt || targetRef,
+        headingAnchor: meta.headingAnchor,
+        inkData: nextInk,
+      });
+    },
+    [diagramAnnotationByTargetRef, noteAnnotations],
+  );
+
+  const handleCreateSketchFromAnchor = useCallback(
+    (anchor: NoteSelectionAnchor) => {
+      setPageInkActive(false);
+      setActiveDiagramTargetRef(null);
+      setInkPaletteOpen(true);
+      setInkTool((cur) => (cur === 'text_highlighter' ? 'pen' : cur));
+      noteAnnotations.upsertInkAnnotation({
+        existing: null,
+        key: `sketch:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        anchorType: 'text',
+        targetRef: null,
+        quoteExact: anchor.exact,
+        quotePrefix: anchor.prefix,
+        quoteSuffix: anchor.suffix,
+        startOffset: anchor.startOffset,
+        endOffset: anchor.endOffset,
+        headingAnchor: anchor.headingAnchor,
+        inkData: createEmptyInkData('sketch_card', 640, 220),
+        focusOnCreate: true,
+      });
+    },
+    [noteAnnotations],
+  );
+
+  const handleInsertSketchCard = useCallback(() => {
+    const articleEl = articleRef.current;
+    if (!articleEl) return;
+    const blocks = collectArticleBlockElements(articleEl);
+    if (blocks.length === 0) return;
+
+    const scrollRect = readerScrollRef.current?.getBoundingClientRect() ?? null;
+    const viewportTop = scrollRect ? scrollRect.top + 24 : 80;
+    let targetBlock: HTMLElement = blocks[0]!;
+    for (const blk of blocks) {
+      const r = blk.getBoundingClientRect();
+      if (r.height > 0 && r.bottom >= viewportTop) {
+        targetBlock = blk;
+        break;
+      }
+    }
+
+    const targetRef = computeElementBlockFingerprint(articleEl, targetBlock);
+    const headingAnchor = findNearestHeadingAnchorForElement(articleEl, targetBlock);
+    const quoteExact = (targetBlock.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+
+    setPageInkActive(false);
+    setActiveDiagramTargetRef(null);
+    setInkTool((cur) => (cur === 'text_highlighter' ? 'pen' : cur));
+    noteAnnotations.upsertInkAnnotation({
+      existing: null,
+      key: `sketch:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      anchorType: 'block',
+      targetRef,
+      quoteExact: quoteExact || 'Sketch',
+      headingAnchor,
+      inkData: createEmptyInkData('sketch_card', 640, 220),
+      focusOnCreate: true,
+    });
+  }, [noteAnnotations]);
+
+  const handleSketchInkChange = useCallback(
+    (ann: NoteAnnotation, nextInk: NoteAnnotationInkData) => {
+      noteAnnotations.upsertInkAnnotation({
+        existing: ann,
+        key: `id:${ann.id}`,
+        anchorType: ann.anchorType,
+        targetRef: ann.targetRef,
+        quoteExact: ann.quote.exact,
+        quotePrefix: ann.quote.prefix,
+        quoteSuffix: ann.quote.suffix,
+        startOffset: ann.startOffset,
+        endOffset: ann.endOffset,
+        headingAnchor: ann.headingAnchor,
+        inkData: nextInk,
+      });
+    },
+    [noteAnnotations],
+  );
+
+  const handleSaveBlockInk = useCallback(
+    (payload: {
+      existing: NoteAnnotation | null;
+      targetRef: string;
+      headingAnchor: string | null;
+      quoteExcerpt: string;
+      inkData: NoteAnnotationInkData;
+    }) => {
+      noteAnnotations.upsertInkAnnotation({
+        existing: payload.existing,
+        key: `prose:${payload.targetRef}`,
+        anchorType: 'block',
+        targetRef: payload.targetRef,
+        quoteExact: payload.quoteExcerpt,
+        headingAnchor: payload.headingAnchor,
+        inkData: payload.inkData,
+      });
+    },
+    [noteAnnotations],
+  );
+
+  const handleSelectPaletteTool = useCallback(
+    (nextTool: PencilPaletteTool) => {
+      setInkTool(nextTool);
+      if (nextTool === 'text_highlighter') {
+        setPageInkActive(false);
+        setActiveDiagramTargetRef(null);
+        pencil.setPencilEnabled(true);
+      }
+    },
+    [pencil],
+  );
+
+  const handleSelectPaletteColor = useCallback(
+    (hex: string) => {
+      setInkColor(hex);
+      if (inkTool === 'text_highlighter') {
+        const mapped: Record<string, NoteAnnotationColor> = {
+          '#eab308': 'yellow',
+          '#16a34a': 'green',
+          '#2563eb': 'blue',
+          '#dc2626': 'pink',
+          '#7c3aed': 'purple',
+        };
+        const hlColor = mapped[hex.toLowerCase()];
+        if (hlColor) pencil.setActiveColor(hlColor);
+      }
+    },
+    [inkTool, pencil],
+  );
+
+  const handleTogglePageInk = useCallback(() => {
+    noteAnnotations.closePopover();
+    setPageInkActive((activeNow) => {
+      const next = !activeNow;
+      if (next) {
+        setActiveDiagramTargetRef(null);
+        setInkPaletteOpen(true);
+        setInkTool((cur) => (cur === 'text_highlighter' ? 'pen' : cur));
+      } else {
+        setInkHistoryState({ canUndo: false, canRedo: false });
+      }
+      return next;
+    });
+  }, [noteAnnotations]);
+
+  const handleTogglePencilOnly = useCallback(() => {
+    inkPencilOnlyManualRef.current = true;
+    setInkPencilOnly((v) => !v);
+  }, []);
+
+  const handleInkUndo = useCallback(() => {
+    setInkUndoRedoSignal((prev) => ({ type: 'undo', seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const handleInkRedo = useCallback(() => {
+    setInkUndoRedoSignal((prev) => ({ type: 'redo', seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const handleReaderPointerDownCapture = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'pen') {
+        handlePenDetected();
+      }
+      if (
+        e.pointerType === 'pen' &&
+        mode === 'read' &&
+        !pageInkActive &&
+        activeDiagramTargetRef === null &&
+        noteAnnotations.sidecarState !== 'invalid'
+      ) {
+        const imgEl = (e.target as HTMLElement | null)?.closest?.('img');
+        if (imgEl) {
+          const match = diagramTargets.find((t) => t.img === imgEl);
+          if (match) {
+            handleActivateDiagramMarkup(match.targetRef);
+          }
+        }
+      }
+    },
+    [
+      handlePenDetected,
+      mode,
+      pageInkActive,
+      activeDiagramTargetRef,
+      noteAnnotations.sidecarState,
+      diagramTargets,
+      handleActivateDiagramMarkup,
+    ],
+  );
+
+  const handleAskAiWithImage = useCallback((file: File, promptHint: string) => {
+    pendingInkImageSeqRef.current += 1;
+    setPendingInkImage({
+      seq: pendingInkImageSeqRef.current,
+      file,
+      promptHint,
+    });
+    setChatPanelOpen(true);
+  }, []);
+
+  const handleConsumePendingInkImage = useCallback((seq: number) => {
+    setPendingInkImage((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handleOpenInkInReadMode = useCallback(
+    (ann: NoteAnnotation) => {
+      if (mode !== 'read') {
+        void handleSelectMode('read');
+      }
+      noteAnnotations.focusAnnotation(ann);
+    },
+    [mode, handleSelectMode, noteAnnotations],
+  );
+
+  const handleFocusAnnotationAnyMode = useCallback(
+    (ann: NoteAnnotation) => {
+      if (ann.kind === 'ink' && mode !== 'read') {
+        void handleSelectMode('read');
+      }
+      noteAnnotations.focusAnnotation(ann);
+    },
+    [mode, handleSelectMode, noteAnnotations],
+  );
+
+  const handleEditAnnotationAnyMode = useCallback(
+    (ann: NoteAnnotation) => {
+      if (ann.kind === 'ink') {
+        if (mode !== 'read') {
+          void handleSelectMode('read');
+        }
+        setInkPaletteOpen(true);
+        setInkTool((cur) => (cur === 'text_highlighter' ? 'pen' : cur));
+        if (ann.inkData?.mode === 'diagram_overlay' && ann.targetRef) {
+          setPageInkActive(false);
+          setActiveDiagramTargetRef(ann.targetRef);
+        } else if (ann.inkData?.mode === 'prose_overlay') {
+          setActiveDiagramTargetRef(null);
+          setPageInkActive(true);
+        }
+        noteAnnotations.focusAnnotation(ann);
+        return;
+      }
+      noteAnnotations.editAnnotation(ann);
+    },
+    [mode, handleSelectMode, noteAnnotations],
+  );
+
+  const combinedOrphaned = useMemo(() => {
+    const byId = new Map<string, NoteAnnotation>();
+    for (const ann of noteAnnotations.orphaned) {
+      byId.set(ann.id, ann);
+    }
+    if (mode === 'read' && isMarkdownReadView && !loadingNote) {
+      const orphanedProseSet = new Set(orphanedProseIds);
+      const diagramRefSet = new Set(diagramTargets.map((d) => d.targetRef));
+      for (const ann of noteAnnotations.annotations) {
+        if (ann.kind !== 'ink') continue;
+        if (ann.inkData?.mode === 'prose_overlay' && orphanedProseSet.has(ann.id)) {
+          byId.set(ann.id, ann);
+        } else if (
+          ann.inkData?.mode === 'diagram_overlay' &&
+          ann.targetRef &&
+          !diagramRefSet.has(ann.targetRef)
+        ) {
+          byId.set(ann.id, ann);
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [
+    noteAnnotations.orphaned,
+    noteAnnotations.annotations,
+    mode,
+    isMarkdownReadView,
+    loadingNote,
+    orphanedProseIds,
+    diagramTargets,
+  ]);
 
   useEffect(() => {
     if (mode !== 'read') return;
@@ -5822,6 +6312,49 @@ export function NotesVaultPage({
           </button>
         )}
 
+        {doc && mode === 'read' && isMarkdownReadView && pencil.pencilDetected && (
+          <button
+            type="button"
+            className={`notes-btn small pa-pencil-mode-pill${pencil.pencilEnabled ? ' primary' : ''}`}
+            data-testid="notes-pencil-mode-pill"
+            aria-pressed={pencil.pencilEnabled}
+            onClick={() => pencil.setPencilEnabled(!pencil.pencilEnabled)}
+            title={
+              pencil.pencilEnabled
+                ? 'Apple Pencil swipe-to-highlight is ON — click to pause'
+                : 'Apple Pencil swipe-to-highlight is OFF — click to enable'
+            }
+          >
+            <Icon name="pen" size={14} />
+            <span>{pencil.pencilEnabled ? 'Pencil: Highlight' : 'Pencil: Off'}</span>
+          </button>
+        )}
+
+        {doc && mode === 'read' && isMarkdownReadView && (
+          <button
+            type="button"
+            className={`notes-btn small${inkPaletteOpen || pageInkActive || activeDiagramTargetRef ? ' primary' : ''}`}
+            data-testid="notes-ink-palette-toggle-btn"
+            aria-expanded={inkPaletteOpen}
+            aria-label="Toggle Ink and Pencil toolbar"
+            title="Freehand ink, diagram markup, and sketch cards"
+            onClick={() => {
+              setInkPaletteOpen((open) => {
+                const next = !open;
+                if (!next) {
+                  setPageInkActive(false);
+                  setActiveDiagramTargetRef(null);
+                  setInkHistoryState({ canUndo: false, canRedo: false });
+                }
+                return next;
+              });
+            }}
+          >
+            <Icon name="pen-tool" size={14} />
+            {showToolbarLabels && <span>Ink</span>}
+          </button>
+        )}
+
         {doc && (
           <button
             type="button"
@@ -6419,40 +6952,131 @@ export function NotesVaultPage({
                           onSelectTag={(tag) => void handleSelectTag(tag)}
                         />
                       )}
-                      <NoteReadContent
-                        registry={defaultNoteViewRegistry}
-                        vaultId={vaultId}
-                        path={doc.path}
-                        markdownBody={parsedFrontmatter.body}
-                        bodyStartLine={bodyStartLine}
-                        renderedFullHtml={renderedHtml}
-                        renderMarkdownHtml={renderNoteMarkdownHtml}
-                        vaultConfig={vaultConfig}
-                        entries={entries}
-                        articleRef={articleRef}
-                        onArticleClick={handleArticleClick}
-                        onArticleAuxClick={handleArticleAuxClick}
-                        onArticleMouseDown={handleArticleMouseDown}
-                        onArticleKeyDown={noteAnnotations.handleMarkKeyDown}
-                        onArticlePointerOver={noteAnnotations.handleMarkPointerOver}
-                        onArticlePointerOut={noteAnnotations.handleMarkPointerOut}
-                        onMouseUp={captureArticleSelection}
-                        onKeyUp={captureArticleSelection}
-                        onNavigateNote={(target, heading) => void handleLinkNavigation(target, heading)}
-                      />
-                      {noteAnnotations.inlineHosts.map((host) => (
-                        <InlineCalloutCard
-                          key={`${host.annotationId}-${host.annotation.updatedAt}`}
-                          annotation={host.annotation}
-                          hostEl={host.hostEl}
-                          busy={noteAnnotations.busy}
-                          readOnly={noteAnnotations.sidecarState === 'invalid'}
-                          noteRenderContext={annotationNoteRenderContext}
-                          onSwitchToPopover={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
-                          onEdit={noteAnnotations.editAnnotation}
-                          onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                      <div
+                        className="pa-reader-stage"
+                        onPointerDownCapture={handleReaderPointerDownCapture}
+                      >
+                        <NoteReadContent
+                          registry={defaultNoteViewRegistry}
+                          vaultId={vaultId}
+                          path={doc.path}
+                          markdownBody={parsedFrontmatter.body}
+                          bodyStartLine={bodyStartLine}
+                          renderedFullHtml={renderedHtml}
+                          renderMarkdownHtml={renderNoteMarkdownHtml}
+                          vaultConfig={vaultConfig}
+                          entries={entries}
+                          articleRef={articleRef}
+                          onArticleClick={handleArticleClick}
+                          onArticleAuxClick={handleArticleAuxClick}
+                          onArticleMouseDown={handleArticleMouseDown}
+                          onArticleKeyDown={noteAnnotations.handleMarkKeyDown}
+                          onArticlePointerOver={noteAnnotations.handleMarkPointerOver}
+                          onArticlePointerOut={noteAnnotations.handleMarkPointerOut}
+                          onMouseUp={captureArticleSelection}
+                          onKeyUp={captureArticleSelection}
+                          onNavigateNote={(target, heading) => void handleLinkNavigation(target, heading)}
                         />
-                      ))}
+                        {diagramTargets.map((target) => {
+                          const diagramAnn = diagramAnnotationByTargetRef.get(target.targetRef) ?? null;
+                          return (
+                            <DiagramInkOverlay
+                              key={target.targetRef}
+                              targetRef={target.targetRef}
+                              alt={target.alt}
+                              headingAnchor={target.headingAnchor}
+                              rect={target.rect}
+                              imgEl={target.img}
+                              annotation={diagramAnn}
+                              editing={activeDiagramTargetRef === target.targetRef}
+                              readOnly={noteAnnotations.sidecarState === 'invalid'}
+                              annotationsVisible={noteAnnotations.annotationsVisible}
+                              focused={Boolean(
+                                diagramAnn && noteAnnotations.focusedInkId === diagramAnn.id,
+                              )}
+                              tool={activeInkCanvasTool}
+                              color={inkColor}
+                              strokeWidth={activeInkStrokeWidth}
+                              pencilOnly={inkPencilOnly}
+                              undoRedoSignal={
+                                activeDiagramTargetRef === target.targetRef
+                                  ? inkUndoRedoSignal
+                                  : null
+                              }
+                              onActivateMarkup={handleActivateDiagramMarkup}
+                              onDeactivateMarkup={handleDeactivateDiagramMarkup}
+                              onChangeInkData={handleDiagramInkChange}
+                              onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                              onAskAiWithImage={handleAskAiWithImage}
+                              onPenDetected={handlePenDetected}
+                              onHistoryStateChange={
+                                activeDiagramTargetRef === target.targetRef
+                                  ? setInkHistoryState
+                                  : undefined
+                              }
+                            />
+                          );
+                        })}
+                        <ProseInkOverlay
+                          bodyRef={articleRef}
+                          annotations={noteAnnotations.annotations}
+                          annotationsVisible={noteAnnotations.annotationsVisible}
+                          pageInkActive={pageInkActive}
+                          readOnly={noteAnnotations.sidecarState === 'invalid'}
+                          focusedAnnotationId={noteAnnotations.focusedInkId}
+                          tool={activeInkCanvasTool}
+                          color={inkColor}
+                          strokeWidth={activeInkStrokeWidth}
+                          pencilOnly={inkPencilOnly}
+                          undoRedoSignal={pageInkActive ? inkUndoRedoSignal : null}
+                          layoutTick={inkLayoutTick}
+                          onPenDetected={handlePenDetected}
+                          onSaveBlockInk={handleSaveBlockInk}
+                          onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                          onHistoryStateChange={pageInkActive ? setInkHistoryState : undefined}
+                          onOrphanedChange={setOrphanedProseIds}
+                        />
+                      </div>
+                      {noteAnnotations.inlineHosts.map((host) => {
+                        const latestAnn =
+                          noteAnnotations.annotations.find((a) => a.id === host.annotationId) ??
+                          host.annotation;
+                        if (latestAnn.kind === 'ink' && latestAnn.inkData?.mode === 'sketch_card') {
+                          return (
+                            <SketchCalloutCard
+                              key={host.annotationId}
+                              annotation={latestAnn}
+                              hostEl={host.hostEl}
+                              busy={noteAnnotations.busy}
+                              readOnly={noteAnnotations.sidecarState === 'invalid'}
+                              focused={noteAnnotations.focusedInkId === latestAnn.id}
+                              tool={activeInkCanvasTool}
+                              color={inkColor}
+                              widthPreset={inkWidthPreset}
+                              pencilOnly={inkPencilOnly}
+                              onSelectTool={(t) => setInkTool(t)}
+                              onPenDetected={handlePenDetected}
+                              onChangeInkData={handleSketchInkChange}
+                              onChangeTitle={noteAnnotations.updateInkTitle}
+                              onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                              onAskAiWithImage={handleAskAiWithImage}
+                            />
+                          );
+                        }
+                        return (
+                          <InlineCalloutCard
+                            key={`${host.annotationId}-${latestAnn.updatedAt}`}
+                            annotation={latestAnn}
+                            hostEl={host.hostEl}
+                            busy={noteAnnotations.busy}
+                            readOnly={noteAnnotations.sidecarState === 'invalid'}
+                            noteRenderContext={annotationNoteRenderContext}
+                            onSwitchToPopover={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
+                            onEdit={noteAnnotations.editAnnotation}
+                            onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                          />
+                        );
+                      })}
                       <AnnotationSelectionBar
                         containerRef={articleRef}
                         vaultId={vaultId}
@@ -6462,9 +7086,90 @@ export function NotesVaultPage({
                         reattachingAnnotation={noteAnnotations.reattachingAnnotation}
                         onQuickHighlight={(color, anchor) => void noteAnnotations.createHighlight(color, anchor)}
                         onStartCompose={noteAnnotations.startCompose}
+                        onStartSketch={handleCreateSketchFromAnchor}
                         onAskAi={handleAskAiFromSelection}
                         onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
                         onCancelReattach={noteAnnotations.cancelReattach}
+                      />
+                      <PencilHighlightOverlay
+                        previewRects={pencil.previewRects}
+                        activeColor={pencil.activeColor}
+                        postHighlight={pencil.postHighlight}
+                        onRecolor={(color) => {
+                          pencil.updatePostHighlightColor(color);
+                          const id = pencil.postHighlight?.annotationId;
+                          const ann = id
+                            ? noteAnnotations.annotations.find((a) => a.id === id)
+                            : undefined;
+                          if (ann) void noteAnnotations.recolorAnnotation(ann, color);
+                        }}
+                        onConvertToRemark={() => {
+                          const post = pencil.postHighlight;
+                          if (!post) return;
+                          pencil.dismissPostHighlight();
+                          const ann = post.annotationId
+                            ? noteAnnotations.annotations.find((a) => a.id === post.annotationId)
+                            : undefined;
+                          if (ann) {
+                            noteAnnotations.editAnnotation(ann, 'remark');
+                          } else {
+                            noteAnnotations.startCompose('remark', post.anchor);
+                          }
+                        }}
+                        onConvertToCallout={() => {
+                          const post = pencil.postHighlight;
+                          if (!post) return;
+                          pencil.dismissPostHighlight();
+                          const ann = post.annotationId
+                            ? noteAnnotations.annotations.find((a) => a.id === post.annotationId)
+                            : undefined;
+                          if (ann) {
+                            noteAnnotations.editAnnotation(ann, 'callout');
+                          } else {
+                            noteAnnotations.startCompose('callout', post.anchor);
+                          }
+                        }}
+                        onAskAi={() => {
+                          const post = pencil.postHighlight;
+                          if (!post) return;
+                          pencil.dismissPostHighlight();
+                          handleAskAiFromSelection(post.anchor);
+                        }}
+                        onUndo={() => {
+                          const post = pencil.postHighlight;
+                          if (!post) return;
+                          pencil.dismissPostHighlight();
+                          const ann = post.annotationId
+                            ? noteAnnotations.annotations.find((a) => a.id === post.annotationId)
+                            : undefined;
+                          if (ann) void noteAnnotations.deleteAnnotation(ann);
+                        }}
+                        onDismiss={pencil.dismissPostHighlight}
+                      />
+                      <PencilPalette
+                        open={inkPaletteOpen}
+                        tool={inkTool}
+                        color={inkColor}
+                        widthPreset={inkWidthPreset}
+                        pencilOnly={inkPencilOnly}
+                        pageInkActive={pageInkActive}
+                        canUndo={inkHistoryState.canUndo}
+                        canRedo={inkHistoryState.canRedo}
+                        readOnly={noteAnnotations.sidecarState === 'invalid'}
+                        onSelectTool={handleSelectPaletteTool}
+                        onSelectColor={handleSelectPaletteColor}
+                        onSelectWidth={setInkWidthPreset}
+                        onTogglePencilOnly={handleTogglePencilOnly}
+                        onUndo={handleInkUndo}
+                        onRedo={handleInkRedo}
+                        onInsertSketchCard={handleInsertSketchCard}
+                        onTogglePageInk={handleTogglePageInk}
+                        onClose={() => {
+                          setInkPaletteOpen(false);
+                          setPageInkActive(false);
+                          setActiveDiagramTargetRef(null);
+                          setInkHistoryState({ canUndo: false, canRedo: false });
+                        }}
                       />
                     </>
                   )}
@@ -6592,8 +7297,9 @@ export function NotesVaultPage({
                       onHoverLeaveAnnotation={noteAnnotations.scheduleHoverClose}
                       onCloseAnnotationPopover={noteAnnotations.closePopover}
                       onSwitchAnnotationToPopover={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
-                      onEditAnnotation={noteAnnotations.editAnnotation}
+                      onEditAnnotation={handleEditAnnotationAnyMode}
                       onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                      onOpenInkAnnotationInReadMode={handleOpenInkInReadMode}
                       buildRenderedPlainTextIndex={buildRenderedPlainTextIndex}
                     />
                   </Suspense>
@@ -6773,7 +7479,7 @@ export function NotesVaultPage({
                 inTabbedDock={inTabbedDock}
                 annotations={noteAnnotations.annotations}
                 resolved={noteAnnotations.resolved}
-                orphaned={noteAnnotations.orphaned}
+                orphaned={combinedOrphaned}
                 annotationsVisible={noteAnnotations.annotationsVisible}
                 sidecarState={noteAnnotations.sidecarState}
                 sidecarError={noteAnnotations.sidecarError}
@@ -6782,10 +7488,8 @@ export function NotesVaultPage({
                 busy={noteAnnotations.busy}
                 reattachingAnnotation={noteAnnotations.reattachingAnnotation}
                 onToggleAnnotationsVisible={noteAnnotations.toggleAnnotationsVisible}
-                onFocusAnnotation={(ann) => {
-                  noteAnnotations.focusAnnotation(ann);
-                }}
-                onEditAnnotation={noteAnnotations.editAnnotation}
+                onFocusAnnotation={handleFocusAnnotationAnyMode}
+                onEditAnnotation={handleEditAnnotationAnyMode}
                 onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
                 onStartReattach={(ann) => {
                   noteAnnotations.startReattach(ann);
@@ -6840,6 +7544,8 @@ export function NotesVaultPage({
                 activeNotePath={doc?.path ?? null}
                 onAnnotationsChanged={noteAnnotations.refreshAnnotations}
                 onFocusAnnotation={handleFocusAnnotationFromChat}
+                pendingInlineImage={pendingInkImage}
+                onConsumePendingInlineImage={handleConsumePendingInkImage}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
                 onClose={() => setChatPanelOpen(false)}
@@ -7064,7 +7770,7 @@ export function NotesVaultPage({
           variant="sheet"
           annotations={noteAnnotations.annotations}
           resolved={noteAnnotations.resolved}
-          orphaned={noteAnnotations.orphaned}
+          orphaned={combinedOrphaned}
           annotationsVisible={noteAnnotations.annotationsVisible}
           sidecarState={noteAnnotations.sidecarState}
           sidecarError={noteAnnotations.sidecarError}
@@ -7075,12 +7781,11 @@ export function NotesVaultPage({
           onToggleAnnotationsVisible={noteAnnotations.toggleAnnotationsVisible}
           onFocusAnnotation={(ann) => {
             setAnnotationsOpen(false);
-            if (mode !== 'read') void handleSelectMode('read');
-            noteAnnotations.focusAnnotation(ann);
+            handleFocusAnnotationAnyMode(ann);
           }}
           onEditAnnotation={(ann) => {
             setAnnotationsOpen(false);
-            noteAnnotations.editAnnotation(ann);
+            handleEditAnnotationAnyMode(ann);
           }}
           onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
           onStartReattach={(ann) => {
@@ -7116,6 +7821,8 @@ export function NotesVaultPage({
           activeNotePath={doc?.path ?? null}
           onAnnotationsChanged={noteAnnotations.refreshAnnotations}
           onFocusAnnotation={handleFocusAnnotationFromChat}
+          pendingInlineImage={pendingInkImage}
+          onConsumePendingInlineImage={handleConsumePendingInkImage}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
           onTurnComplete={handleChatTurnComplete}
@@ -7151,6 +7858,8 @@ export function NotesVaultPage({
             activeNotePath={doc?.path ?? null}
             onAnnotationsChanged={noteAnnotations.refreshAnnotations}
             onFocusAnnotation={handleFocusAnnotationFromChat}
+            pendingInlineImage={pendingInkImage}
+            onConsumePendingInlineImage={handleConsumePendingInkImage}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onClose={() => setChatPanelOpen(false)}

@@ -171,6 +171,8 @@ export interface CodeMirrorNoteEditorProps {
   onSwitchAnnotationToPopover?: (annotation: NoteAnnotation) => void;
   onEditAnnotation?: (annotation: NoteAnnotation) => void;
   onDeleteAnnotation?: (annotation: NoteAnnotation) => void;
+  /** PA-285: Called when clicking a compact `"✎ ink"` widget in Live Preview / Source mode. */
+  onOpenInkAnnotationInReadMode?: (annotation: NoteAnnotation) => void;
   /** Optional helper building Read-mode rendered DOM PlainTextIndex for exact rendered-space offsets. */
   buildRenderedPlainTextIndex?: (markdown: string) => PlainTextIndex | null;
 }
@@ -265,6 +267,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       onSwitchToPopover: (ann) => propsRef.current.onSwitchAnnotationToPopover?.(ann),
       onEdit: (ann) => propsRef.current.onEditAnnotation?.(ann),
       onDelete: (ann) => propsRef.current.onDeleteAnnotation?.(ann),
+      onOpenInkInReadMode: (ann) => propsRef.current.onOpenInkAnnotationInReadMode?.(ann),
     });
 
     const reportResolutionIfChanged = (state: EditorState, force = false): void => {

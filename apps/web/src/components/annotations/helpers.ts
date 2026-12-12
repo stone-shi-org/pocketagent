@@ -45,8 +45,8 @@ export const CALLOUT_STYLE_META: Record<
   question: { label: 'Question', calloutType: 'question' },
 };
 
-/** Phase 2 filter chips (Ink is added in 5/5). */
-export type AnnotationFilterKind = 'all' | 'callout' | 'remark' | 'highlight';
+/** Filter chips in AnnotationsPanel (PA-285 adds Ink). */
+export type AnnotationFilterKind = 'all' | 'callout' | 'remark' | 'highlight' | 'ink';
 
 export interface AnchoredRect {
   top: number;
@@ -132,7 +132,8 @@ export function toNoteSelectionAnchor(
 }
 
 export function formatAnnotationKindLabel(
-  ann: Pick<NoteAnnotation, 'kind' | 'calloutStyle'>,
+  ann: Pick<NoteAnnotation, 'kind' | 'calloutStyle'> &
+    Partial<Pick<NoteAnnotation, 'anchorType' | 'displayMode' | 'inkData'>>,
 ): string {
   if (ann.kind === 'callout') {
     const style =
@@ -143,6 +144,9 @@ export function formatAnnotationKindLabel(
   }
   if (ann.kind === 'remark') return 'Remark';
   if (ann.kind === 'highlight') return 'Highlight';
+  if (ann.inkData?.mode === 'diagram_overlay' || ann.anchorType === 'image') return 'Diagram Ink';
+  if (ann.inkData?.mode === 'sketch_card' || ann.displayMode === 'inline') return 'Sketch';
+  if (ann.inkData?.mode === 'prose_overlay') return 'Page Ink';
   return 'Ink';
 }
 
@@ -157,7 +161,7 @@ export function matchesAnnotationFilter(
   filterKind: AnnotationFilterKind,
   searchQuery: string,
 ): boolean {
-  if (ann.kind === 'ink') return false;
+  if (ann.deleted === true) return false;
   if (filterKind !== 'all' && ann.kind !== filterKind) return false;
   const q = searchQuery.trim().toLowerCase();
   if (!q) return true;
@@ -165,7 +169,8 @@ export function matchesAnnotationFilter(
     ann.quote.exact.toLowerCase().includes(q) ||
     (ann.title ? ann.title.toLowerCase().includes(q) : false) ||
     ann.body.toLowerCase().includes(q) ||
-    (ann.targetRef ? ann.targetRef.toLowerCase().includes(q) : false)
+    (ann.targetRef ? ann.targetRef.toLowerCase().includes(q) : false) ||
+    formatAnnotationKindLabel(ann).toLowerCase().includes(q)
   );
 }
 
@@ -179,12 +184,26 @@ export function orderResolvedForPanel(
   orphanedIds?: ReadonlySet<string>,
 ): NoteAnnotation[] {
   if (resolved.length > 0) {
-    return [...resolved]
-      .sort((a, b) => a.reanchor.start - b.reanchor.start || compareAscii(a.annotation.id, b.annotation.id))
-      .map((entry) => entry.annotation);
+    const seen = new Set<string>();
+    const items: Array<{ ann: NoteAnnotation; sortOffset: number }> = [];
+    for (const entry of resolved) {
+      if (seen.has(entry.annotation.id) || orphanedIds?.has(entry.annotation.id)) continue;
+      seen.add(entry.annotation.id);
+      items.push({ ann: entry.annotation, sortOffset: entry.reanchor.start });
+    }
+    for (const ann of allAnnotations) {
+      if (ann.deleted === true) continue;
+      if (ann.kind === 'ink' && !seen.has(ann.id) && !orphanedIds?.has(ann.id)) {
+        seen.add(ann.id);
+        items.push({ ann, sortOffset: ann.startOffset });
+      }
+    }
+    return items
+      .sort((a, b) => a.sortOffset - b.sortOffset || compareAscii(a.ann.id, b.ann.id))
+      .map((item) => item.ann);
   }
   return [...allAnnotations]
-    .filter((a) => a.kind !== 'ink' && a.deleted !== true && !orphanedIds?.has(a.id))
+    .filter((a) => a.deleted !== true && !orphanedIds?.has(a.id))
     .sort((a, b) => a.startOffset - b.startOffset || compareAscii(a.id, b.id));
 }
 

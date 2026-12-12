@@ -4,6 +4,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import {
   annotationInkDirRelPath,
+  annotationInkStrokeRelPath,
   annotationSidecarRelPath,
   buildAnnotationQuoteExcerpt,
   buildPlainTextIndexFromMarkdown,
@@ -16,13 +17,16 @@ import {
   MAX_ANNOTATION_SIDECAR_BYTES,
   MAX_ANNOTATIONS_LIST_LIMIT,
   MAX_ANNOTATIONS_PER_NOTE,
+  MAX_INK_DATA_BYTES,
   NOTE_ANNOTATIONS_DIR,
   NOTE_ANNOTATIONS_SCHEMA_VERSION,
+  NoteAnnotationInkData,
   noteRelPathFromSidecarPath,
   normalizeCreateNoteAnnotationInput,
   normalizeUpdateNoteAnnotationInput,
   parseAnnotationSidecarJson,
   reanchorAnnotation,
+  serializeAnnotationInkData,
   serializeAnnotationSidecar,
   type BatchUpdateNoteAnnotationsRequest,
   type CreateNoteAnnotationRequest,
@@ -111,6 +115,13 @@ interface RawSidecarRead {
   state: 'ok' | 'invalid';
   version: string | null;
   sidecar: NoteAnnotationSidecar | null;
+  rawBytes: Buffer | null;
+  error?: string;
+}
+
+interface RawInkRead {
+  exists: boolean;
+  inkData: NoteAnnotationInkData | null;
   rawBytes: Buffer | null;
   error?: string;
 }
@@ -429,6 +440,119 @@ export class NoteAnnotationsService {
     }
   }
 
+  private readRawInkFile(
+    vaultRealPath: string,
+    noteRelPath: string,
+    annId: string,
+  ): RawInkRead {
+    const inkRelPath = annotationInkStrokeRelPath(noteRelPath, annId);
+    let absPath: string;
+    try {
+      absPath = this.resolveSafeSidecarAbsPath(vaultRealPath, inkRelPath);
+    } catch (err) {
+      return {
+        exists: true,
+        inkData: null,
+        rawBytes: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const nofollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    let fd: number;
+    try {
+      fd = fs.openSync(absPath, fs.constants.O_RDONLY | nofollow);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return { exists: false, inkData: null, rawBytes: null };
+      }
+      return {
+        exists: true,
+        inkData: null,
+        rawBytes: null,
+        error: `Could not open ink stroke file (${code ?? 'read_error'}).`,
+      };
+    }
+
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        return {
+          exists: true,
+          inkData: null,
+          rawBytes: null,
+          error: 'Ink stroke path is not a regular file.',
+        };
+      }
+      if (st.size > MAX_INK_DATA_BYTES) {
+        return {
+          exists: true,
+          inkData: null,
+          rawBytes: null,
+          error: `Ink stroke file exceeds maximum size (${MAX_INK_DATA_BYTES} bytes).`,
+        };
+      }
+      const buf = fs.readFileSync(fd);
+      if (!isValidUtf8Buffer(buf)) {
+        return {
+          exists: true,
+          inkData: null,
+          rawBytes: buf,
+          error: 'Ink stroke file contains invalid UTF-8 bytes.',
+        };
+      }
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(buf.toString('utf8'));
+      } catch (err) {
+        return {
+          exists: true,
+          inkData: null,
+          rawBytes: buf,
+          error: `Invalid ink JSON: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const validated = NoteAnnotationInkData.safeParse(parsedJson);
+      if (!validated.success) {
+        return {
+          exists: true,
+          inkData: null,
+          rawBytes: buf,
+          error: validated.error.issues[0]?.message ?? 'Invalid ink schema.',
+        };
+      }
+      return { exists: true, inkData: validated.data, rawBytes: buf };
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+
+  private hydrateInkAnnotations(
+    vaultRealPath: string,
+    noteRelPath: string,
+    annotations: readonly NoteAnnotation[],
+  ): NoteAnnotation[] {
+    return annotations.map((ann) => {
+      if (ann.kind !== 'ink' || ann.deleted === true) return ann;
+      const read = this.readRawInkFile(vaultRealPath, noteRelPath, ann.id);
+      if (read.inkData) {
+        return { ...ann, inkData: read.inkData };
+      }
+      if (read.exists && read.error) {
+        this.logger?.warn(
+          { noteRelPath, annId: ann.id, err: read.error },
+          'ignoring unreadable annotation ink file',
+        );
+      }
+      return ann;
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Public Read APIs
 
@@ -453,9 +577,10 @@ export class NoteAnnotationsService {
     }
 
     const live = (read.sidecar?.annotations ?? []).filter((ann) => ann.deleted !== true);
+    const hydrated = this.hydrateInkAnnotations(vaultRealPath, relPath, live);
     return {
       path: relPath,
-      annotations: live,
+      annotations: hydrated,
       version: read.version,
       state: 'ok',
     };
@@ -678,8 +803,13 @@ export class NoteAnnotationsService {
         byId = new Map<string, NoteAnnotation>();
         const read = this.readRawSidecar(vaultRealPath, item.notePath);
         if (read.state === 'ok' && read.sidecar) {
-          for (const ann of read.sidecar.annotations) {
-            if (ann.deleted !== true) byId.set(ann.id, ann);
+          const hydrated = this.hydrateInkAnnotations(
+            vaultRealPath,
+            item.notePath,
+            read.sidecar.annotations.filter((a) => a.deleted !== true),
+          );
+          for (const ann of hydrated) {
+            byId.set(ann.id, ann);
           }
         }
         sidecarCache.set(item.notePath, byId);
@@ -729,9 +859,13 @@ export class NoteAnnotationsService {
     ctx?: AnnotationMutationContext,
   ): Promise<NoteAnnotationMutationResponse> {
     const { vaultRealPath, relPath } = this.requireMarkdownNote(vaultId, input.path);
-    const normalized = normalizeCreateNoteAnnotationInput(input, { allowInk: false });
+    const normalized = normalizeCreateNoteAnnotationInput(input, { allowInk: true });
     if (!normalized.ok) {
-      throw new NoteAnnotationsError(normalized.message, normalized.code, 400);
+      throw new NoteAnnotationsError(
+        normalized.message,
+        normalized.code,
+        normalized.code === 'too_large' ? 413 : 400,
+      );
     }
 
     const sidecarRelPath = annotationSidecarRelPath(relPath);
@@ -772,8 +906,9 @@ export class NoteAnnotationsService {
       }
 
       const fields = normalized.value;
+      const createdId = generateUlid(nowMs);
       const created: NoteAnnotation = {
-        id: generateUlid(nowMs),
+        id: createdId,
         kind: fields.kind,
         anchorType: fields.anchorType,
         color: fields.color,
@@ -800,6 +935,47 @@ export class NoteAnnotationsService {
         annotations: [...existing, created],
       };
 
+      // Validate sidecar + ink payload sizes & safe paths BEFORE mutating either file.
+      const serializedSidecar = serializeAnnotationSidecar(nextSidecar);
+      if (Buffer.byteLength(serializedSidecar, 'utf8') > MAX_ANNOTATION_SIDECAR_BYTES) {
+        throw new NoteAnnotationsError(
+          `Annotation sidecar exceeds maximum size (${MAX_ANNOTATION_SIDECAR_BYTES} bytes).`,
+          'too_large',
+          413,
+        );
+      }
+
+      let stampedInk: NoteAnnotationInkData | null = null;
+      let inkRelPath: string | null = null;
+      let inkAbsPath: string | null = null;
+      let inkBytes: Buffer | null = null;
+      if (fields.kind === 'ink' && fields.inkData) {
+        stampedInk = { ...fields.inkData, updatedAt: nowIso };
+        const serializedInk = serializeAnnotationInkData(stampedInk);
+        inkBytes = Buffer.from(serializedInk, 'utf8');
+        if (inkBytes.byteLength > MAX_INK_DATA_BYTES) {
+          throw new NoteAnnotationsError(
+            `inkData exceeds maximum size (${MAX_INK_DATA_BYTES} bytes).`,
+            'too_large',
+            413,
+          );
+        }
+        inkRelPath = annotationInkStrokeRelPath(relPath, createdId);
+        inkAbsPath = this.resolveSafeSidecarAbsPath(vaultRealPath, inkRelPath);
+      }
+
+      const actor = ctx?.actor ?? 'user';
+      if (inkRelPath && inkAbsPath && inkBytes) {
+        atomicWriteBuffer(inkAbsPath, inkBytes);
+        this.docWorkspaces.recordAnnotationSidecarVersion(vaultId, {
+          relPath: inkRelPath,
+          prevBytes: null,
+          nextBytes: inkBytes,
+          actor,
+          summary: `Added ink strokes for annotation ${createdId} on ${relPath}`,
+        });
+      }
+
       const { version, canonicalSidecar } = this.commitSidecarWrite({
         vaultId,
         vaultRealPath,
@@ -808,12 +984,15 @@ export class NoteAnnotationsService {
         sidecarAbsPath,
         prevBytes: current.rawBytes,
         nextSidecar,
-        actor: ctx?.actor ?? 'user',
+        actor,
         summary: `Added ${created.kind} annotation on ${relPath}`,
       });
 
       const saved = canonicalSidecar.annotations.find((a) => a.id === created.id) ?? created;
-      return { annotation: saved, version };
+      return {
+        annotation: stampedInk ? { ...saved, inkData: stampedInk } : saved,
+        version,
+      };
     });
   }
 
@@ -860,15 +1039,39 @@ export class NoteAnnotationsService {
       }
 
       const existingAnn = current.sidecar.annotations[existingIdx]!;
-      const normalized = normalizeUpdateNoteAnnotationInput(existingAnn, input, { allowInk: false });
+      const existingInkRead =
+        existingAnn.kind === 'ink'
+          ? this.readRawInkFile(vaultRealPath, relPath, annId)
+          : null;
+
+      const normalized = normalizeUpdateNoteAnnotationInput(existingAnn, input, {
+        allowInk: true,
+        existingInkMode: existingInkRead?.inkData?.mode ?? null,
+      });
       if (!normalized.ok) {
-        throw new NoteAnnotationsError(normalized.message, normalized.code, 400);
+        throw new NoteAnnotationsError(
+          normalized.message,
+          normalized.code,
+          normalized.code === 'too_large' ? 413 : 400,
+        );
       }
 
-      const nowMs = ctx?.nowMs ?? Date.now();
+      const prevUpdatedMs = Date.parse(existingAnn.updatedAt);
+      let nowMs = ctx?.nowMs ?? Date.now();
+      if (
+        normalized.value.inkData !== undefined &&
+        Number.isFinite(prevUpdatedMs) &&
+        nowMs <= prevUpdatedMs
+      ) {
+        // Ensure ink-only PATCHes always advance updatedAt and sidecar version once
+        // even when two rapid saves land within the same wall-clock millisecond.
+        nowMs = prevUpdatedMs + 1;
+      }
       const nowIso = new Date(nowMs).toISOString();
+
+      const { inkData: patchedInkData, ...metaFields } = normalized.value;
       const updatedAnn: NoteAnnotation = {
-        ...normalized.value,
+        ...metaFields,
         updatedAt: nowIso,
       };
 
@@ -881,6 +1084,46 @@ export class NoteAnnotationsService {
         annotations: compacted,
       };
 
+      const serializedSidecar = serializeAnnotationSidecar(nextSidecar);
+      if (Buffer.byteLength(serializedSidecar, 'utf8') > MAX_ANNOTATION_SIDECAR_BYTES) {
+        throw new NoteAnnotationsError(
+          `Annotation sidecar exceeds maximum size (${MAX_ANNOTATION_SIDECAR_BYTES} bytes).`,
+          'too_large',
+          413,
+        );
+      }
+
+      let stampedInk: NoteAnnotationInkData | null = null;
+      let inkRelPath: string | null = null;
+      let inkAbsPath: string | null = null;
+      let inkBytes: Buffer | null = null;
+      if (patchedInkData) {
+        stampedInk = { ...patchedInkData, updatedAt: nowIso };
+        const serializedInk = serializeAnnotationInkData(stampedInk);
+        inkBytes = Buffer.from(serializedInk, 'utf8');
+        if (inkBytes.byteLength > MAX_INK_DATA_BYTES) {
+          throw new NoteAnnotationsError(
+            `inkData exceeds maximum size (${MAX_INK_DATA_BYTES} bytes).`,
+            'too_large',
+            413,
+          );
+        }
+        inkRelPath = annotationInkStrokeRelPath(relPath, annId);
+        inkAbsPath = this.resolveSafeSidecarAbsPath(vaultRealPath, inkRelPath);
+      }
+
+      const actor = ctx?.actor ?? 'user';
+      if (inkRelPath && inkAbsPath && inkBytes) {
+        atomicWriteBuffer(inkAbsPath, inkBytes);
+        this.docWorkspaces.recordAnnotationSidecarVersion(vaultId, {
+          relPath: inkRelPath,
+          prevBytes: existingInkRead?.rawBytes ?? null,
+          nextBytes: inkBytes,
+          actor,
+          summary: `Updated ink strokes for annotation ${annId} on ${relPath}`,
+        });
+      }
+
       const { version, canonicalSidecar } = this.commitSidecarWrite({
         vaultId,
         vaultRealPath,
@@ -889,12 +1132,16 @@ export class NoteAnnotationsService {
         sidecarAbsPath,
         prevBytes: current.rawBytes,
         nextSidecar,
-        actor: ctx?.actor ?? 'user',
+        actor,
         summary: `Updated ${updatedAnn.kind} annotation on ${relPath}`,
       });
 
       const saved = canonicalSidecar.annotations.find((a) => a.id === annId) ?? updatedAnn;
-      return { annotation: saved, version };
+      const finalInk = stampedInk ?? existingInkRead?.inkData ?? null;
+      return {
+        annotation: finalInk ? { ...saved, inkData: finalInk } : saved,
+        version,
+      };
     });
   }
 
@@ -981,7 +1228,7 @@ export class NoteAnnotationsService {
             ...(item.endOffset !== undefined ? { endOffset: item.endOffset } : {}),
             ...(item.headingAnchor !== undefined ? { headingAnchor: item.headingAnchor } : {}),
           },
-          { allowInk: false },
+          { allowInk: true },
         );
         if (!normalized.ok) {
           throw new NoteAnnotationsError(normalized.message, normalized.code, 400);
@@ -1007,7 +1254,11 @@ export class NoteAnnotationsService {
       }
 
       if (updatedIds.length === 0) {
-        const live = current.sidecar.annotations.filter((a) => a.deleted !== true);
+        const live = this.hydrateInkAnnotations(
+          vaultRealPath,
+          relPath,
+          current.sidecar.annotations.filter((a) => a.deleted !== true),
+        );
         return {
           annotations: live,
           updatedIds: [],
@@ -1034,7 +1285,11 @@ export class NoteAnnotationsService {
         summary: `Updated ${updatedIds.length} annotation anchor${updatedIds.length === 1 ? '' : 's'} on ${relPath}`,
       });
 
-      const live = canonicalSidecar.annotations.filter((a) => a.deleted !== true);
+      const live = this.hydrateInkAnnotations(
+        vaultRealPath,
+        relPath,
+        canonicalSidecar.annotations.filter((a) => a.deleted !== true),
+      );
       return { annotations: live, updatedIds, version };
     });
   }
@@ -1098,6 +1353,30 @@ export class NoteAnnotationsService {
         annotations: compacted,
       };
 
+      const actor = ctx?.actor ?? 'user';
+      const inkRelPath = annotationInkStrokeRelPath(relPath, annId);
+      try {
+        const inkAbsPath = this.resolveSafeSidecarAbsPath(vaultRealPath, inkRelPath);
+        if (fs.existsSync(inkAbsPath) && fs.lstatSync(inkAbsPath).isFile()) {
+          const prevInkBytes = fs.readFileSync(inkAbsPath);
+          fs.rmSync(inkAbsPath, { force: true });
+          pruneEmptyAnnotationDirs(path.dirname(inkAbsPath), vaultRealPath);
+          this.docWorkspaces.recordAnnotationSidecarVersion(vaultId, {
+            relPath: inkRelPath,
+            prevBytes: prevInkBytes,
+            nextBytes: prevInkBytes,
+            actor,
+            summary: `Deleted ink strokes for annotation ${annId} on ${relPath}`,
+            tombstone: true,
+          });
+        }
+      } catch (err) {
+        this.logger?.warn(
+          { vaultId, inkRelPath, err: err instanceof Error ? err.message : String(err) },
+          'failed deleting annotation ink stroke file',
+        );
+      }
+
       const { version } = this.commitSidecarWrite({
         vaultId,
         vaultRealPath,
@@ -1106,7 +1385,7 @@ export class NoteAnnotationsService {
         sidecarAbsPath,
         prevBytes: current.rawBytes,
         nextSidecar,
-        actor: ctx?.actor ?? 'user',
+        actor,
         summary: `Deleted annotation ${annId} on ${relPath}`,
       });
 
@@ -1205,7 +1484,7 @@ export class NoteAnnotationsService {
           ann.color,
           ann.calloutStyle,
           ann.title,
-          buildAnnotationQuoteExcerpt(ann.quote.exact),
+          buildAnnotationQuoteExcerpt(ann.quote.exact || ann.targetRef || ''),
           ann.updatedAt,
           sidecarSha256,
         );

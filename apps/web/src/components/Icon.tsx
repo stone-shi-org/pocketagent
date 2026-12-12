@@ -92,7 +92,15 @@ export type IconName =
   | 'eye-off'
   | 'layers'
   | 'message-square'
-  | 'alert-triangle';
+  | 'alert-triangle'
+  | 'pen'
+  | 'pen-tool'
+  | 'eraser'
+  | 'undo'
+  | 'redo'
+  | 'sketch'
+  | 'page-ink'
+  | 'monitor-smartphone';
 
 interface Props {
   name: IconName;
@@ -791,6 +799,66 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
       <line x1="12" y1="9" x2="12" y2="13" />
       <line x1="12" y1="17" x2="12.01" y2="17" />
+    </>
+  ),
+  // PA-285: Fine pen nib for freehand ink drawing tool.
+  pen: (
+    <path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5Z" />
+  ),
+  // PA-285: Fountain/marker nib for Ink palette toggle, Diagram markup & Ink Highlighter.
+  'pen-tool': (
+    <>
+      <path d="m12 19 7-7 3 3-7 7-3-3Z" />
+      <path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5Z" />
+      <path d="m2 2 7.586 7.586" />
+      <circle cx="11" cy="11" r="2" />
+    </>
+  ),
+  // PA-285: Stroke eraser for freehand ink canvases.
+  eraser: (
+    <>
+      <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+      <path d="M22 21H7" />
+      <path d="m5 11 9 9" />
+    </>
+  ),
+  // PA-285: Undo arrow for ink stroke history.
+  undo: (
+    <>
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
+    </>
+  ),
+  // PA-285: Redo arrow for ink stroke history.
+  redo: (
+    <>
+      <path d="m15 14 5-5-5-5" />
+      <path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13" />
+    </>
+  ),
+  // PA-285: Sketch pad card glyph for "+ Sketch" / "Insert Sketch Card".
+  sketch: (
+    <>
+      <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+      <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+    </>
+  ),
+  // PA-285: Document with ink line for Page Ink mode toggle.
+  'page-ink': (
+    <>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+      <path d="M8 13h8" />
+      <path d="M8 17c1.5-1 3 1 4.5 0s2.5-1 3.5 0" />
+    </>
+  ),
+  // PA-285: Wider-screen indicator for prose ink viewport width mismatch chip & preview modal.
+  'monitor-smartphone': (
+    <>
+      <path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" />
+      <path d="M10 19v-3.96 3.15" />
+      <path d="M7 19h5" />
+      <rect width="6" height="10" x="16" y="12" rx="2" />
     </>
   ),
 };

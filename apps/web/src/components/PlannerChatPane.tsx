@@ -48,7 +48,7 @@ import {
 } from './BackgroundTasksBar.js';
 import { Transcript } from './Transcript.js';
 import { PinnedNotesPane } from './PinnedNotesPane.js';
-import { PromptBox } from './PromptBox.js';
+import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
@@ -175,6 +175,9 @@ export interface PlannerChatPaneProps {
   onRestoreNoteChip?: () => void;
   /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
   onPromptSent?: () => void;
+  /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** Optional override for empty-chat starter prompt chips. */
   starterPrompts?: readonly { label: string; prompt: string }[];
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -414,6 +417,8 @@ export function PlannerChatPane({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   starterPrompts: starterPromptsOverride,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -2872,6 +2877,8 @@ export function PlannerChatPane({
         onDismissSelectionChip={onDismissSelectionChip}
         onRestoreNoteChip={onRestoreNoteChip}
         onPromptSent={onPromptSent}
+        pendingInlineImage={pendingInlineImage}
+        onConsumePendingInlineImage={onConsumePendingInlineImage}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled

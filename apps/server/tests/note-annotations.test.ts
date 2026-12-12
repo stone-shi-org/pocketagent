@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ANNOTATION_TOMBSTONE_RETENTION_MS,
+  annotationInkDirRelPath,
+  annotationInkStrokeRelPath,
   annotationSidecarRelPath,
   generateUlid,
   MAX_ANNOTATIONS_PER_NOTE,
@@ -14,8 +16,10 @@ import {
   NoteAnnotationsAllResponse,
   NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
+  serializeAnnotationInkData,
   serializeAnnotationSidecar,
   type NoteAnnotation,
+  type NoteAnnotationInkData,
   type NoteVaultEvent,
   type NoteVaultInfo,
   type VaultSyncStatus,
@@ -322,8 +326,8 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
     });
     expect(missingRes.statusCode).toBe(404);
 
-    // Rejects ink kind in API until 5/5.
-    const inkRes = await app.app.inject({
+    // PA-285: ink annotations require valid inkData (missing inkData -> 400).
+    const invalidInkRes = await app.app.inject({
       method: 'POST',
       url: `/api/notes/vaults/${vault.id}/annotations`,
       headers: authHeaders(app.cookie),
@@ -332,11 +336,11 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
         baseVersion: null,
         kind: 'ink',
         anchorType: 'image',
-        targetRef: 'diagram.png',
+        targetRef: 'diagram.png#0',
       },
     });
-    expect(inkRes.statusCode).toBe(400);
-    expect(inkRes.json().error.code).toBe('unsupported_kind');
+    expect(invalidInkRes.statusCode).toBe(400);
+    expect(invalidInkRes.json().error.code).toBe('bad_request');
 
     // 2. Create a callout annotation.
     const createRes = await app.app.inject({
@@ -1427,5 +1431,404 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
       },
     });
     expect(hubBatch.statusCode).toBe(200);
+  });
+
+  it('PA-285: persists ink strokes in .annotations/<note>.ink/<id>.json, enforces validation caps, moves with rename/Trash, and auto-merges .ink conflicts', async () => {
+    const initialMd = '# Architecture\n\n![[Assets/diagram.png]]\n\nVirtual nodes balance load.\n';
+    const { app, vault } = await createVaultWithNotes({
+      'Topics/Arch.md': initialMd,
+      'Assets/diagram.png': 'fake-png-bytes',
+    });
+
+    const baseInk: NoteAnnotationInkData = {
+      version: 1,
+      mode: 'diagram_overlay',
+      refWidth: 800,
+      refHeight: 400,
+      strokes: [
+        {
+          id: 'st_1',
+          tool: 'pen',
+          color: '#2563eb',
+          width: 3.5,
+          opacity: 1,
+          points: [
+            [0.1, 0.2, 0.5],
+            [0.45, 0.55, 0.8],
+          ],
+        },
+      ],
+    };
+
+    // 1. Validation rejections: raw SVG/extra keys, XSS color, HTML stroke id, >500 strokes, >100KB payload, anchor mismatch.
+    const rawSvgRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: { ...baseInk, svg: '<svg><script>alert(1)</script></svg>' },
+      },
+    });
+    expect(rawSvgRes.statusCode).toBe(400);
+
+    const xssColorRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: {
+          ...baseInk,
+          strokes: [{ ...baseInk.strokes[0]!, color: 'red; background:url(javascript:alert(1))' }],
+        },
+      },
+    });
+    expect(xssColorRes.statusCode).toBe(400);
+
+    const htmlIdRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: {
+          ...baseInk,
+          strokes: [{ ...baseInk.strokes[0]!, id: '<img src=x onerror=alert(1)>' }],
+        },
+      },
+    });
+    expect(htmlIdRes.statusCode).toBe(400);
+
+    const tooManyStrokesRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: {
+          ...baseInk,
+          strokes: Array.from({ length: 501 }, (_, i) => ({
+            id: `st_${i}`,
+            tool: 'pen',
+            color: '#0f172a',
+            width: 2,
+            opacity: 1,
+            points: [[0.1, 0.1, 0.5]],
+          })),
+        },
+      },
+    });
+    expect(tooManyStrokesRes.statusCode).toBe(400);
+
+    const oversizedRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: {
+          ...baseInk,
+          strokes: [
+            {
+              id: 'st_big',
+              tool: 'pen',
+              color: '#0f172a',
+              width: 2,
+              opacity: 1,
+              points: Array.from({ length: 10_000 }, (_, i) => [
+                Number((i / 10_000).toFixed(4)),
+                0.5,
+                0.5,
+              ]),
+            },
+          ],
+        },
+      },
+    });
+    expect(oversizedRes.statusCode).toBe(413);
+    expect(oversizedRes.json().error.code).toBe('too_large');
+
+    const anchorMismatchRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'block',
+        targetRef: 'Assets/diagram.png#0',
+        inkData: baseInk,
+      },
+    });
+    expect(anchorMismatchRes.statusCode).toBe(400);
+
+    // 2. Create valid diagram ink annotation -> sidecar keeps metadata ONLY; strokes live in .ink/<id>.json.
+    const createRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: null,
+        kind: 'ink',
+        anchorType: 'image',
+        targetRef: 'Assets/diagram.png#0',
+        headingAnchor: 'architecture',
+        quote: { exact: 'Architecture diagram' },
+        inkData: baseInk,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = NoteAnnotationMutationResponse.parse(createRes.json());
+    expect(created.annotation.kind).toBe('ink');
+    expect(created.annotation.inkData?.strokes).toHaveLength(1);
+    expect(fs.readFileSync(path.join(vault.path, 'Topics/Arch.md'), 'utf8')).toBe(initialMd);
+
+    const sidecarAbs = path.join(vault.path, ...annotationSidecarRelPath('Topics/Arch.md').split('/'));
+    const inkFileAbs = path.join(
+      vault.path,
+      ...annotationInkStrokeRelPath('Topics/Arch.md', created.annotation.id).split('/'),
+    );
+    expect(fs.existsSync(inkFileAbs)).toBe(true);
+    const rawSidecarText = fs.readFileSync(sidecarAbs, 'utf8');
+    expect(rawSidecarText).not.toContain('strokes');
+    expect(rawSidecarText).not.toContain('inkData');
+    const rawInkOnDisk = JSON.parse(fs.readFileSync(inkFileAbs, 'utf8')) as NoteAnnotationInkData;
+    expect(rawInkOnDisk.strokes).toHaveLength(1);
+    expect(typeof rawInkOnDisk.updatedAt).toBe('string');
+
+    // 3. Incremental PATCH updates both files under one version change & GET hydrates strokes.
+    const versionsBeforePatch = app.app.pocket.docWorkspaces.listFileVersions(
+      vault.id,
+      annotationSidecarRelPath('Topics/Arch.md'),
+    ).versions.length;
+
+    const updatedInk: NoteAnnotationInkData = {
+      ...baseInk,
+      strokes: [
+        ...baseInk.strokes,
+        {
+          id: 'st_2',
+          tool: 'highlighter',
+          color: '#f97316',
+          width: 20,
+          opacity: 0.34,
+          points: [
+            [0.2, 0.5, 0.5],
+            [0.8, 0.5, 0.5],
+          ],
+        },
+      ],
+    };
+    const patchRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations/${created.annotation.id}`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: created.version,
+        inkData: updatedInk,
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    const patched = NoteAnnotationMutationResponse.parse(patchRes.json());
+    expect(patched.version).not.toBe(created.version);
+    expect(patched.annotation.inkData?.strokes).toHaveLength(2);
+    expect(
+      app.app.pocket.docWorkspaces.listFileVersions(
+        vault.id,
+        annotationSidecarRelPath('Topics/Arch.md'),
+      ).versions.length,
+    ).toBe(versionsBeforePatch + 1);
+
+    // Cannot switch ink mode on PATCH.
+    const switchModeRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations/${created.annotation.id}`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Topics/Arch.md',
+        baseVersion: patched.version,
+        inkData: { ...updatedInk, mode: 'prose_overlay' },
+      },
+    });
+    expect(switchModeRes.statusCode).toBe(400);
+
+    // GET hydrates inkData onto the returned annotation.
+    const listRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${vault.id}/annotations?path=${encodeURIComponent('Topics/Arch.md')}`,
+      headers: authHeaders(app.cookie),
+    });
+    expect(listRes.statusCode).toBe(200);
+    const listed = NoteAnnotationsListResponse.parse(listRes.json());
+    expect(listed.annotations).toHaveLength(1);
+    expect(listed.annotations[0]!.inkData?.strokes).toHaveLength(2);
+
+    // 4. Rename note -> .ink/<id>.json moves alongside sidecar.
+    const renameRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/rename`,
+      headers: authHeaders(app.cookie),
+      payload: { fromPath: 'Topics/Arch.md', toPath: 'Topics/ArchV2.md', updateLinks: true },
+    });
+    expect(renameRes.statusCode).toBe(200);
+    expect(fs.existsSync(inkFileAbs)).toBe(false);
+    const movedInkAbs = path.join(
+      vault.path,
+      ...annotationInkStrokeRelPath('Topics/ArchV2.md', created.annotation.id).split('/'),
+    );
+    expect(fs.existsSync(movedInkAbs)).toBe(true);
+
+    // 5. Delete note to Trash -> .ink moves out; Restore -> .ink comes back intact.
+    const trashRes = await app.app.inject({
+      method: 'DELETE',
+      url: `/api/doc-workspaces/${vault.id}/files?path=${encodeURIComponent('Topics/ArchV2.md')}`,
+      headers: authHeaders(app.cookie),
+    });
+    expect(trashRes.statusCode).toBe(200);
+    expect(fs.existsSync(movedInkAbs)).toBe(false);
+
+    const trashListRes = await app.app.inject({
+      method: 'GET',
+      url: `/api/doc-workspaces/${vault.id}/trash`,
+      headers: authHeaders(app.cookie),
+    });
+    expect(trashListRes.statusCode).toBe(200);
+    const trashEntries = trashListRes.json().entries as Array<{ versionId: string; relPath: string }>;
+    const archTrash = trashEntries.find((e) => e.relPath === 'Topics/ArchV2.md');
+    expect(archTrash).toBeDefined();
+
+    const restoreRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/doc-workspaces/${vault.id}/trash/${encodeURIComponent(archTrash!.versionId)}/restore`,
+      headers: authHeaders(app.cookie),
+      payload: {},
+    });
+    expect(restoreRes.statusCode).toBe(200);
+    expect(fs.existsSync(movedInkAbs)).toBe(true);
+
+    // 6. Delete ink annotation -> removes .ink/<id>.json and cleans empty .ink/ dir.
+    const listedAfterRestore = NoteAnnotationsListResponse.parse(
+      (
+        await app.app.inject({
+          method: 'GET',
+          url: `/api/notes/vaults/${vault.id}/annotations?path=${encodeURIComponent('Topics/ArchV2.md')}`,
+          headers: authHeaders(app.cookie),
+        })
+      ).json(),
+    );
+    const delRes = await app.app.inject({
+      method: 'DELETE',
+      url: `/api/notes/vaults/${vault.id}/annotations/${created.annotation.id}?path=${encodeURIComponent('Topics/ArchV2.md')}&baseVersion=${encodeURIComponent(listedAfterRestore.version!)}`,
+      headers: authHeaders(app.cookie),
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(fs.existsSync(movedInkAbs)).toBe(false);
+    expect(
+      fs.existsSync(
+        path.join(vault.path, ...annotationInkDirRelPath('Topics/ArchV2.md').split('/')),
+      ),
+    ).toBe(false);
+
+    // 7. Git sync auto-merge of conflicting .ink/<id>.json (per-file whole-record newer-wins).
+    const bareRemote = makeTempDir('pa-ann-ink-bare-');
+    const peerDir = makeTempDir('pa-ann-ink-peer-');
+    const rootsDir = makeTempDir('pa-ann-ink-roots-');
+    tempDirs.push(bareRemote, peerDir, rootsDir);
+
+    git(bareRemote, ['init', '--bare', '-b', 'main']);
+    git(peerDir, ['init', '-b', 'main']);
+    git(peerDir, ['remote', 'add', 'origin', bareRemote]);
+    fs.writeFileSync(path.join(peerDir, 'InkSync.md'), '# Ink Sync\n\n![[arch.png]]\n', 'utf8');
+    const inkId = '01J00000000000000000000099';
+    const baseInkRecord: NoteAnnotationInkData = {
+      version: 1,
+      mode: 'diagram_overlay',
+      refWidth: 800,
+      refHeight: 400,
+      strokes: [baseInk.strokes[0]!],
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    };
+    const peerInkFile = path.join(peerDir, ...annotationInkStrokeRelPath('InkSync.md', inkId).split('/'));
+    fs.mkdirSync(path.dirname(peerInkFile), { recursive: true });
+    fs.writeFileSync(peerInkFile, serializeAnnotationInkData(baseInkRecord), 'utf8');
+    git(peerDir, ['add', '-A']);
+    git(peerDir, ['commit', '-m', 'Initial ink note']);
+    git(peerDir, ['push', '-u', 'origin', 'main']);
+
+    const syncApp = await createTestApp({ workspaceRoots: [rootsDir], enableNotesSync: false });
+    try {
+      const cloneRes = await syncApp.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(syncApp.cookie),
+        payload: { mode: 'clone', remoteUrl: bareRemote, parentDir: rootsDir, folderName: 'ink-sync' },
+      });
+      expect(cloneRes.statusCode).toBe(201);
+      const syncVault = cloneRes.json() as NoteVaultInfo;
+      const localInkFile = path.join(
+        syncVault.path,
+        ...annotationInkStrokeRelPath('InkSync.md', inkId).split('/'),
+      );
+
+      // Remote pushes an older ink edit; local writes a newer ink edit to the same .ink/<id>.json.
+      fs.writeFileSync(
+        peerInkFile,
+        serializeAnnotationInkData({
+          ...baseInkRecord,
+          strokes: [{ ...baseInk.strokes[0]!, id: 'st_remote_older' }],
+          updatedAt: '2026-12-10T01:00:00.000Z',
+        }),
+        'utf8',
+      );
+      git(peerDir, ['add', '-A']);
+      git(peerDir, ['commit', '-m', 'Remote older ink edit']);
+      git(peerDir, ['push', 'origin', 'main']);
+
+      fs.writeFileSync(
+        localInkFile,
+        serializeAnnotationInkData({
+          ...baseInkRecord,
+          strokes: [
+            { ...baseInk.strokes[0]!, id: 'st_local_newer_1' },
+            { ...baseInk.strokes[0]!, id: 'st_local_newer_2' },
+          ],
+          updatedAt: '2026-12-10T03:00:00.000Z',
+        }),
+        'utf8',
+      );
+
+      const inkSyncRes = await syncApp.context.notesSync.syncVault(syncVault.id, 'manual');
+      expect(inkSyncRes.state).toBe('idle');
+      expect(inkSyncRes.conflict).toBeNull();
+      const mergedInk = JSON.parse(fs.readFileSync(localInkFile, 'utf8')) as NoteAnnotationInkData;
+      expect(mergedInk.strokes.map((s) => s.id)).toEqual(['st_local_newer_1', 'st_local_newer_2']);
+      expect(mergedInk.updatedAt).toBe('2026-12-10T03:00:00.000Z');
+    } finally {
+      await syncApp.cleanup();
+    }
   });
 });

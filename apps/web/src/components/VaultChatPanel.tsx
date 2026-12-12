@@ -33,7 +33,7 @@ import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { Icon } from './Icon.js';
 import { PlannerChatPane } from './PlannerChatPane.js';
-import { effortLabel } from './PromptBox.js';
+import { effortLabel, type PendingInlineImageAttachment } from './PromptBox.js';
 import { SelectorRow, type SelectorOption } from './SelectorRow.js';
 import { formatRelative } from './StatusBadge.js';
 
@@ -136,6 +136,9 @@ export interface VaultChatPanelProps {
   onRestoreNoteChip: () => void;
   /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
   onPromptSent?: () => void;
+  /** PA-285: exported ink PNG to attach as inline image in the active chat composer. */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** True only when the vault tab is active AND the chat panel is visible. */
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
@@ -182,6 +185,8 @@ export function VaultChatPanel({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   panelVisible,
   launchRequest = null,
   activeChatStore,
@@ -542,26 +547,29 @@ export function VaultChatPanel({
     return highestDotState(states);
   }, [unifiedRows, activeChat]);
 
-  const openChatRow = (row: UnifiedVaultChatRow): void => {
-    if (row.kind === 'pocket') {
-      setActiveChat({ kind: 'pocket', chatId: row.chat.id });
-      setView('chat');
-      return;
-    }
-    if (row.chat.sessionId) {
-      setActiveChat({ kind: 'coding-session', sessionId: row.chat.sessionId });
-      setView('chat');
-      return;
-    }
-    if (row.chat.conversationId) {
-      setActiveChat({
-        kind: 'coding-preview',
-        conversationId: row.chat.conversationId,
-        cwd: row.chat.cwd,
-      });
-      setView('chat');
-    }
-  };
+  const openChatRow = useCallback(
+    (row: UnifiedVaultChatRow): void => {
+      if (row.kind === 'pocket') {
+        setActiveChat({ kind: 'pocket', chatId: row.chat.id });
+        setView('chat');
+        return;
+      }
+      if (row.chat.sessionId) {
+        setActiveChat({ kind: 'coding-session', sessionId: row.chat.sessionId });
+        setView('chat');
+        return;
+      }
+      if (row.chat.conversationId) {
+        setActiveChat({
+          kind: 'coding-preview',
+          conversationId: row.chat.conversationId,
+          cwd: row.chat.cwd,
+        });
+        setView('chat');
+      }
+    },
+    [setActiveChat],
+  );
 
   const handleToggleAutoApprove = async (next: boolean): Promise<void> => {
     if (togglingAutoApprove || !vault.versionStoreAvailable) return;
@@ -716,6 +724,30 @@ export function VaultChatPanel({
     void refreshChats();
     onTurnComplete?.();
   }, [refreshChats, onTurnComplete]);
+
+  // PA-285: When an exported diagram/sketch PNG arrives while showing the chat
+  // list, switch into the active or most-recent chat so `PromptBox` attaches it
+  // immediately (or open New Chat when the vault has no chats yet).
+  const lastAutoOpenedImageSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!pendingInlineImage || pendingInlineImage.seq === lastAutoOpenedImageSeqRef.current) return;
+    if (view === 'chat' && activeChat) {
+      lastAutoOpenedImageSeqRef.current = pendingInlineImage.seq;
+      return;
+    }
+    if (loadingChats) return;
+    lastAutoOpenedImageSeqRef.current = pendingInlineImage.seq;
+    if (activeChat) {
+      setView('chat');
+      return;
+    }
+    const latest = unifiedRows[0];
+    if (latest) {
+      openChatRow(latest);
+    } else {
+      setView('new');
+    }
+  }, [pendingInlineImage, view, activeChat, loadingChats, unifiedRows, openChatRow]);
 
   const handlePaneBack = useCallback(() => {
     setActiveChat(null);
@@ -1161,6 +1193,8 @@ export function VaultChatPanel({
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
               onPromptSent={onPromptSent}
+              pendingInlineImage={pendingInlineImage}
+              onConsumePendingInlineImage={onConsumePendingInlineImage}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1191,6 +1225,8 @@ export function VaultChatPanel({
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
               onPromptSent={onPromptSent}
+              pendingInlineImage={pendingInlineImage}
+              onConsumePendingInlineImage={onConsumePendingInlineImage}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1220,6 +1256,8 @@ export function VaultChatPanel({
               onDismissSelectionChip={onDismissSelectionChip}
               onRestoreNoteChip={onRestoreNoteChip}
               onPromptSent={onPromptSent}
+              pendingInlineImage={pendingInlineImage}
+              onConsumePendingInlineImage={onConsumePendingInlineImage}
               starterPrompts={VAULT_STARTER_PROMPTS}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}

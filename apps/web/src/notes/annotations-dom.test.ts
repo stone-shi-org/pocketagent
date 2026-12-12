@@ -7,8 +7,10 @@ import {
   extractSelectionAnchor,
   INLINE_HOST_CLASS,
   MARK_ATTR,
+  resolveBlockElementByFingerprint,
   unwrapAnnotations,
 } from './annotations-dom.js';
+import { buildBlockFingerprint } from './ink-engine.js';
 
 /**
  * PA-282 (ported from IQB `learning-annotations-dom.test.ts`):
@@ -209,6 +211,52 @@ class FakeElement extends FakeNode {
       cur = cur.parentNode;
     }
     return false;
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    const parts = selector
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const matchesPart = (node: FakeElement, part: string): boolean => {
+      if (part.includes('.')) {
+        const [tag, cls] = part.split('.');
+        return (!tag || node.tagName === tag.toUpperCase()) && Boolean(cls && node.classList.contains(cls));
+      }
+      if (part.includes('[id]')) {
+        const tag = part.replace('[id]', '');
+        return (!tag || node.tagName === tag.toUpperCase()) && Boolean(node.id);
+      }
+      return node.tagName === part.toUpperCase();
+    };
+    const out: FakeElement[] = [];
+    const walk = (n: FakeElement): void => {
+      for (const c of n.children) {
+        if (parts.some((p) => matchesPart(c, p))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  compareDocumentPosition(other: FakeNode): number {
+    // Walk up to common root and compare pre-order indices (2 = preceding, 4 = following).
+    let root: FakeNode | null = this.parentNode;
+    while (root?.parentNode) root = root.parentNode;
+    const top: FakeNode = root ?? this;
+    const order: FakeNode[] = [];
+    const walk = (n: FakeNode): void => {
+      order.push(n);
+      if (n.nodeType === 1) {
+        for (const c of (n as FakeElement).childNodes) walk(c);
+      }
+    };
+    walk(top);
+    const a = order.indexOf(this);
+    const b = order.indexOf(other);
+    if (a === -1 || b === -1 || a === b) return 0;
+    return b > a ? 4 : 2;
   }
 }
 
@@ -578,5 +626,82 @@ describe('notes annotations DOM engine', () => {
 
     expect(res.inlineHosts).toHaveLength(1);
     expect(codeWrapper.nextElementSibling).toBe(res.inlineHosts[0]!.hostEl as unknown as FakeElement);
+  });
+
+  it('resolves block fingerprints (including heading-rename fallback) and mounts sketch_card inline hosts', () => {
+    const p1 = el('p', ['Overview of consistent hashing.']);
+    const p2 = el('p', ['Virtual nodes reduce variance across shards.']);
+    const body = el('article', [
+      el('h2', { id: 'intro' }, ['Intro']),
+      p1,
+      el('h2', { id: 'ring-balance' }, ['Ring Balance']),
+      p2,
+    ]);
+    const bodyEl = body as unknown as HTMLElement;
+
+    const exactFp = buildBlockFingerprint('ring-balance', 'p', 'Virtual nodes reduce variance across shards.');
+    expect(resolveBlockElementByFingerprint(bodyEl, exactFp)).toBe(p2 as unknown as HTMLElement);
+
+    // Fallback match after heading rename
+    const renamedFp = buildBlockFingerprint('old-ring-heading', 'p', 'Virtual nodes reduce variance across shards.');
+    expect(resolveBlockElementByFingerprint(bodyEl, renamedFp)).toBe(p2 as unknown as HTMLElement);
+
+    // Block-anchored sketch_card mounts inline portal host immediately after p2
+    const idx = buildPlainTextIndex(bodyEl);
+    const termStart = idx.fullText.indexOf('consistent hashing');
+    const blockSketch = makeAnn({
+      id: ULID_1,
+      kind: 'ink',
+      anchorType: 'block',
+      color: 'blue',
+      calloutStyle: null,
+      displayMode: 'inline',
+      title: 'Ring sketch',
+      body: '',
+      quote: { exact: 'Virtual nodes reduce variance', prefix: '', suffix: '' },
+      startOffset: 0,
+      endOffset: 0,
+      headingAnchor: 'ring-balance',
+      targetRef: exactFp,
+      inkData: {
+        version: 1,
+        mode: 'sketch_card',
+        refWidth: 640,
+        refHeight: 220,
+        strokes: [],
+      },
+    });
+    const textSketch = makeAnn({
+      id: ULID_2,
+      kind: 'ink',
+      anchorType: 'text',
+      color: 'blue',
+      calloutStyle: null,
+      displayMode: 'inline',
+      title: 'Term sketch',
+      body: '',
+      quote: { exact: 'consistent hashing', prefix: 'Overview of ', suffix: '.' },
+      startOffset: termStart,
+      endOffset: termStart + 'consistent hashing'.length,
+      headingAnchor: 'intro',
+      targetRef: null,
+      inkData: {
+        version: 1,
+        mode: 'sketch_card',
+        refWidth: 640,
+        refHeight: 220,
+        strokes: [],
+      },
+    });
+
+    const res = applyAnnotationsToDom(bodyEl, [blockSketch, textSketch]);
+    expect(res.orphaned).toHaveLength(0);
+    expect(res.inlineHosts).toHaveLength(2);
+    const blockHost = res.inlineHosts.find((h) => h.annotationId === ULID_1);
+    const textHost = res.inlineHosts.find((h) => h.annotationId === ULID_2);
+    expect(blockHost).toBeDefined();
+    expect(textHost).toBeDefined();
+    expect(p2.nextElementSibling).toBe(blockHost!.hostEl as unknown as FakeElement);
+    expect(p1.nextElementSibling).toBe(textHost!.hostEl as unknown as FakeElement);
   });
 });

@@ -258,7 +258,7 @@ export function noteRelPathFromSidecarPath(relPath: string): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Ink schemas (accepted by schema; rejected by API until 5/5)
+// Ink schemas & validation (PA-285: stored in `.annotations/<note>.ink/<id>.json`)
 
 const INK_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const INK_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
@@ -293,6 +293,126 @@ export const NoteAnnotationInkData = z
   })
   .strict();
 export type NoteAnnotationInkData = z.infer<typeof NoteAnnotationInkData>;
+
+/** Deterministic canonical object for `.annotations/<note>.ink/<id>.json`. */
+export function canonicalizeNoteAnnotationInkData(data: NoteAnnotationInkData): NoteAnnotationInkData {
+  return {
+    version: 1,
+    mode: data.mode,
+    refWidth: data.refWidth,
+    refHeight: data.refHeight,
+    strokes: data.strokes.map((s) => ({
+      id: s.id,
+      tool: s.tool,
+      color: s.color,
+      width: s.width,
+      opacity: s.opacity,
+      points: s.points.map(([x, y, p]) => [x, y, p] as NoteAnnotationInkPoint),
+    })),
+    ...(data.updatedAt ? { updatedAt: data.updatedAt } : {}),
+  };
+}
+
+/**
+ * Serializes `.annotations/<note>.ink/<id>.json` as compact canonical JSON +
+ * trailing newline so serialized byte size matches `MAX_INK_DATA_BYTES` (100 KB)
+ * without 2x indentation inflation on coordinate tuples.
+ */
+export function serializeAnnotationInkData(data: NoteAnnotationInkData): string {
+  return `${JSON.stringify(canonicalizeNoteAnnotationInkData(data))}\n`;
+}
+
+export function validateNoteAnnotationInkData(
+  raw: unknown,
+):
+  | { ok: true; value: NoteAnnotationInkData }
+  | { ok: false; code: 'bad_request' | 'too_large'; message: string } {
+  const parsed = NoteAnnotationInkData.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const loc = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
+    return {
+      ok: false,
+      code: 'bad_request',
+      message: `Invalid inkData (${loc}${issue?.message ?? 'validation failed'})`,
+    };
+  }
+  const canonical = canonicalizeNoteAnnotationInkData(parsed.data);
+  const serializedBytes = new TextEncoder().encode(serializeAnnotationInkData(canonical)).byteLength;
+  if (serializedBytes > MAX_INK_DATA_BYTES) {
+    return {
+      ok: false,
+      code: 'too_large',
+      message: `inkData exceeds maximum size (${MAX_INK_DATA_BYTES} bytes)`,
+    };
+  }
+  return { ok: true, value: canonical };
+}
+
+export function validateInkModeForAnchorType(
+  mode: NoteAnnotationInkMode,
+  anchorType: NoteAnnotationAnchorType,
+  targetRef: string | null,
+  quoteExact: string,
+): { ok: true } | { ok: false; code: 'bad_request'; message: string } {
+  if (mode === 'diagram_overlay') {
+    if (anchorType !== 'image') {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: "inkData.mode 'diagram_overlay' requires anchorType 'image'",
+      };
+    }
+    if (!targetRef) {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: 'targetRef is required for diagram_overlay ink annotations',
+      };
+    }
+    return { ok: true };
+  }
+  if (mode === 'prose_overlay') {
+    if (anchorType !== 'block') {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: "inkData.mode 'prose_overlay' requires anchorType 'block'",
+      };
+    }
+    if (!targetRef) {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: 'targetRef is required for prose_overlay ink annotations',
+      };
+    }
+    return { ok: true };
+  }
+  // sketch_card
+  if (anchorType === 'image') {
+    return {
+      ok: false,
+      code: 'bad_request',
+      message: "inkData.mode 'sketch_card' requires anchorType 'text' or 'block'",
+    };
+  }
+  if (anchorType === 'text' && quoteExact.trim().length === 0) {
+    return {
+      ok: false,
+      code: 'bad_request',
+      message: 'quote.exact is required for text-anchored sketch_card ink annotations',
+    };
+  }
+  if (anchorType === 'block' && !targetRef) {
+    return {
+      ok: false,
+      code: 'bad_request',
+      message: 'targetRef is required for block-anchored sketch_card ink annotations',
+    };
+  }
+  return { ok: true };
+}
 
 // ---------------------------------------------------------------------------
 // Core Annotation & Sidecar schemas
@@ -351,6 +471,12 @@ export const NoteAnnotation = z
     createdAt: z.string().min(1).max(64),
     updatedAt: z.string().min(1).max(64),
     deleted: z.boolean().optional(),
+    /**
+     * PA-285: Hydrated from `.annotations/<note>.ink/<id>.json` on API read/write;
+     * stripped by `canonicalizeNoteAnnotation` so `.annotations/<note>.json` keeps
+     * metadata only and sidecar diffs stay small.
+     */
+    inkData: NoteAnnotationInkData.nullable().optional(),
   })
   .superRefine((ann, ctx) => {
     if (ann.endOffset < ann.startOffset) {
@@ -414,6 +540,7 @@ export const CreateNoteAnnotationRequest = z.object({
   source: NoteAnnotationSource.optional(),
   chatId: z.string().nullable().optional(),
   aiModel: z.string().nullable().optional(),
+  inkData: NoteAnnotationInkData.nullable().optional(),
 });
 export type CreateNoteAnnotationRequest = z.infer<typeof CreateNoteAnnotationRequest>;
 
@@ -439,6 +566,7 @@ export const UpdateNoteAnnotationRequest = z.object({
   startOffset: z.number().int().min(0).max(MAX_INT32).optional(),
   endOffset: z.number().int().min(0).max(MAX_INT32).optional(),
   headingAnchor: z.string().nullable().optional(),
+  inkData: NoteAnnotationInkData.optional(),
 });
 export type UpdateNoteAnnotationRequest = z.infer<typeof UpdateNoteAnnotationRequest>;
 
@@ -561,7 +689,7 @@ export function isAnnotationSource(value: unknown): value is NoteAnnotationSourc
 
 export type AnnotationNormalizationResult<T> =
   | { ok: true; value: T }
-  | { ok: false; code: 'bad_request' | 'unsupported_kind'; message: string };
+  | { ok: false; code: 'bad_request' | 'unsupported_kind' | 'too_large'; message: string };
 
 function normalizeOptionalTrimmed(
   value: unknown,
@@ -704,6 +832,7 @@ export interface NormalizedCreateAnnotationFields {
   source: NoteAnnotationSource;
   chatId: string | null;
   aiModel: string | null;
+  inkData: NoteAnnotationInkData | null;
 }
 
 export function normalizeCreateNoteAnnotationInput(
@@ -875,6 +1004,22 @@ export function normalizeCreateNoteAnnotationInput(
   const aiModelRes = normalizeOptionalTrimmed(input.aiModel, 'aiModel', MAX_ANNOTATION_AI_MODEL_CHARS);
   if (!aiModelRes.ok) return aiModelRes;
 
+  let validatedInkData: NoteAnnotationInkData | null = null;
+  let effectiveDisplayMode = kindFieldsRes.value.displayMode;
+  if (kind === 'ink') {
+    if (input.inkData === undefined || input.inkData === null) {
+      return { ok: false, code: 'bad_request', message: 'inkData is required for ink annotations' };
+    }
+    const inkRes = validateNoteAnnotationInkData(input.inkData);
+    if (!inkRes.ok) return inkRes;
+    const compat = validateInkModeForAnchorType(inkRes.value.mode, anchorType, targetRefRes.value, quoteExact);
+    if (!compat.ok) return compat;
+    validatedInkData = inkRes.value;
+    effectiveDisplayMode = inkRes.value.mode === 'sketch_card' ? 'inline' : 'popover';
+  } else if (input.inkData !== undefined && input.inkData !== null) {
+    return { ok: false, code: 'bad_request', message: 'inkData is only allowed for ink annotations' };
+  }
+
   return {
     ok: true,
     value: {
@@ -882,7 +1027,7 @@ export function normalizeCreateNoteAnnotationInput(
       anchorType,
       color: rawColor,
       calloutStyle: kindFieldsRes.value.calloutStyle,
-      displayMode: kindFieldsRes.value.displayMode,
+      displayMode: effectiveDisplayMode,
       matchAll: kindFieldsRes.value.matchAll,
       title: titleRes.value,
       body: bodyRes.value,
@@ -898,6 +1043,7 @@ export function normalizeCreateNoteAnnotationInput(
       source: rawSource,
       chatId: chatIdRes.value,
       aiModel: aiModelRes.value,
+      inkData: validatedInkData,
     },
   };
 }
@@ -905,7 +1051,7 @@ export function normalizeCreateNoteAnnotationInput(
 export function normalizeUpdateNoteAnnotationInput(
   existing: NoteAnnotation,
   patch: Omit<UpdateNoteAnnotationRequest, 'path' | 'baseVersion'>,
-  opts?: { allowInk?: boolean },
+  opts?: { allowInk?: boolean; existingInkMode?: NoteAnnotationInkMode | null },
 ): AnnotationNormalizationResult<NoteAnnotation> {
   const has = (k: keyof typeof patch) => Object.prototype.hasOwnProperty.call(patch, k);
 
@@ -1054,6 +1200,40 @@ export function normalizeUpdateNoteAnnotationInput(
   });
   if (!kindFieldsRes.ok) return kindFieldsRes;
 
+  let nextInkData: NoteAnnotationInkData | undefined;
+  let nextDisplayMode = kindFieldsRes.value.displayMode;
+  if (has('inkData') && patch.inkData !== undefined) {
+    if (nextKind !== 'ink') {
+      return { ok: false, code: 'bad_request', message: 'inkData is only allowed for ink annotations' };
+    }
+    if (opts?.allowInk !== true) {
+      return {
+        ok: false,
+        code: 'unsupported_kind',
+        message: 'Ink annotations are not yet supported by the API.',
+      };
+    }
+    const inkRes = validateNoteAnnotationInkData(patch.inkData);
+    if (!inkRes.ok) return inkRes;
+    const prevMode = opts?.existingInkMode ?? existing.inkData?.mode ?? null;
+    if (prevMode && inkRes.value.mode !== prevMode) {
+      return {
+        ok: false,
+        code: 'bad_request',
+        message: `Cannot change inkData.mode from '${prevMode}' to '${inkRes.value.mode}'`,
+      };
+    }
+    const compat = validateInkModeForAnchorType(
+      inkRes.value.mode,
+      existing.anchorType,
+      existing.targetRef,
+      nextQuoteExact,
+    );
+    if (!compat.ok) return compat;
+    nextInkData = inkRes.value;
+    nextDisplayMode = inkRes.value.mode === 'sketch_card' ? 'inline' : 'popover';
+  }
+
   return {
     ok: true,
     value: {
@@ -1061,7 +1241,7 @@ export function normalizeUpdateNoteAnnotationInput(
       kind: nextKind,
       color: nextColor,
       calloutStyle: kindFieldsRes.value.calloutStyle,
-      displayMode: kindFieldsRes.value.displayMode,
+      displayMode: nextDisplayMode,
       matchAll: kindFieldsRes.value.matchAll,
       title: nextTitle,
       body: bodyRes.value,
@@ -1073,6 +1253,7 @@ export function normalizeUpdateNoteAnnotationInput(
       startOffset: nextStartOffset,
       endOffset: nextEndOffset,
       headingAnchor: nextHeadingAnchor,
+      ...(nextInkData !== undefined ? { inkData: nextInkData } : {}),
     },
   };
 }
@@ -1353,8 +1534,8 @@ export function mergeAnnotationInkFiles(opts: {
   const theirsParsed = NoteAnnotationInkData.safeParse(theirsJson);
   if (!theirsParsed.success) return { ok: false, reason: 'invalid_theirs_ink_schema' };
 
-  const oursSer = `${JSON.stringify(oursParsed.data, null, 2)}\n`;
-  const theirsSer = `${JSON.stringify(theirsParsed.data, null, 2)}\n`;
+  const oursSer = serializeAnnotationInkData(oursParsed.data);
+  const theirsSer = serializeAnnotationInkData(theirsParsed.data);
   const timeA = oursParsed.data.updatedAt ? Date.parse(oursParsed.data.updatedAt) : Number.NaN;
   const timeB = theirsParsed.data.updatedAt ? Date.parse(theirsParsed.data.updatedAt) : Number.NaN;
 
