@@ -14,7 +14,7 @@ import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
-import { PromptBox } from './PromptBox.js';
+import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import {
   extractJiraKeys,
@@ -54,6 +54,9 @@ export interface ChatPreviewPaneProps {
   onRestoreNoteChip?: () => void;
   /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
   onPromptSent?: () => void;
+  /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   /** PA-191: known cwd for this conversation (e.g. a vault worktree) before metadata loads. */
@@ -79,6 +82,8 @@ export function ChatPreviewPane({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   vaultRootPath,
   initialCwd,
   onOpenChangedFileNote,
@@ -463,6 +468,8 @@ export function ChatPreviewPane({
           onDismissSelectionChip={onDismissSelectionChip}
           onRestoreNoteChip={onRestoreNoteChip}
           onPromptSent={onPromptSent}
+          pendingInlineImage={pendingInlineImage}
+          onConsumePendingInlineImage={onConsumePendingInlineImage}
         />
       )}
     </div>

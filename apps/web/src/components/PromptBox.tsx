@@ -492,12 +492,24 @@ interface Props {
    * re-sends an earlier selection on subsequent turns).
    */
   onPromptSent?: () => void;
+  /**
+   * PA-285: one-shot inline image exported from DiagramInkOverlay or
+   * SketchCalloutCard to attach via the PA-136 inline image path (`readImageFile`).
+   */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** @internal Test-only initial voice recording state (PA-138). */
   initialVoiceRecording?: boolean;
   /** @internal Test-only initial voice RMS level (PA-138). */
   initialVoiceLevel?: number;
   /** @internal Test-only initial voice transcribing state (PA-138). */
   initialTranscribing?: boolean;
+}
+
+export interface PendingInlineImageAttachment {
+  seq: number;
+  file: File;
+  promptHint?: string;
 }
 
 /**
@@ -799,6 +811,8 @@ export function PromptBox({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   initialVoiceRecording = false,
   initialVoiceLevel = 0,
   initialTranscribing = false,
@@ -1019,6 +1033,39 @@ export function PromptBox({
   // still going to be sent.
   const [attachedImage, setAttachedImage] = useState<PromptImage | null>(null);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const lastConsumedInlineImageSeqRef = useRef<number>(0);
+  const textRefForPendingImage = useRef(text);
+  textRefForPendingImage.current = text;
+  const onConsumePendingInlineImageRef = useRef(onConsumePendingInlineImage);
+  onConsumePendingInlineImageRef.current = onConsumePendingInlineImage;
+
+  useEffect(() => {
+    if (!pendingInlineImage) return;
+    if (!supportsImageAttachment) return;
+    if (pendingInlineImage.seq === lastConsumedInlineImageSeqRef.current) return;
+    lastConsumedInlineImageSeqRef.current = pendingInlineImage.seq;
+
+    let cancelled = false;
+    void readImageFile(pendingInlineImage.file)
+      .then((img) => {
+        if (cancelled) return;
+        setAttachedImage(img);
+        setAttachError(null);
+        if (pendingInlineImage.promptHint && textRefForPendingImage.current.trim() === '') {
+          setText(pendingInlineImage.promptHint);
+        }
+        onConsumePendingInlineImageRef.current?.(pendingInlineImage.seq);
+        requestAnimationFrame(() => ref.current?.focus());
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAttachError(err instanceof Error ? err.message : 'Could not attach image.');
+        onConsumePendingInlineImageRef.current?.(pendingInlineImage.seq);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingInlineImage, supportsImageAttachment]);
   // PA-136: files, uploaded as soon as they are attached so Send is not a
   // long wait. Not persisted either, for the same reason as the image.
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);

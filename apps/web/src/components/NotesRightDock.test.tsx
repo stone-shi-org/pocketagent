@@ -29,4 +29,23 @@ describe('NotesRightDock overlay mode', () => {
     expect(html).toContain('notes-right-dock-backdrop');
     expect(html).not.toContain('notes-right-dock-resizer');
   });
+
+  it('renders Annotations as third tab beside Outline and Backlinks', () => {
+    const html = renderToStaticMarkup(
+      <NotesRightDock
+        {...baseProps}
+        showBacklinks
+        showAnnotations
+        activeTab="annotations"
+        backlinksCount={2}
+        annotationsCount={4}
+        renderAnnotations={() => <div>Annotations content</div>}
+      />,
+    );
+    expect(html).toContain('Outline');
+    expect(html).toContain('Backlinks');
+    expect(html).toContain('Annotations');
+    expect(html).toContain('Annotations content');
+    expect(html).not.toContain('Outline content');
+  });
 });

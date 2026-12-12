@@ -8,6 +8,7 @@ import {
   DASHBOARD_AGENT_FORMAT_GUIDE,
   isPlannerChatActive,
   isViewerNavigableUrl,
+  parseNoteContextBlock,
   type BrowserHelpPending,
   stripSpokenSummary,
   stripSpokenSummaryInstruction,
@@ -18,6 +19,7 @@ import {
   type GeminiLiveToolCall,
   type GeminiLiveToolCallResult,
   type GeminiLiveTranscriptRequest,
+  type NoteSelectionAnchor,
   type PageDeltaEvent,
   type PlannerChat,
   type PlannerContextPreviewResponse,
@@ -74,6 +76,7 @@ import type { WebhookService } from '../webhooks/index.js';
 import type { CronService } from '../cron/index.js';
 import type { NotesLinkIndexService } from '../notes/link-index.js';
 import type { NotesTaskIndexService } from '../notes/task-index.js';
+import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
@@ -184,6 +187,7 @@ import {
   lastMessageSummary,
   prepareArtifactCreateApproval,
   prepareDocEditApproval,
+  prepareNoteAnnotationCreateApproval,
   prepareSheetEditApproval,
   toOpenAiToolSpecs,
   type PlannerToolDefinition,
@@ -340,8 +344,10 @@ export function basePlannerSystemPrompt(
                   'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
                   'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
                   'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
-                  'to inspect linked and unlinked mentions pointing to a note, and query_tasks(query?, vault?, limit?) ' +
-                  'to search indexed Markdown tasks across the vault.',
+                  'to inspect linked and unlinked mentions pointing to a note, query_tasks(query?, vault?, limit?) ' +
+                  'to search indexed Markdown tasks across the vault, list_note_annotations(vault?, path?, kind?, limit?) ' +
+                  'to read personal annotations on a note or vault, and create_note_annotation(path, quote, kind, ...) ' +
+                  'to propose a non-destructive personal annotation anchored to an exact quote from the note.',
                 `- ${DASHBOARD_AGENT_FORMAT_GUIDE}`,
               ]
             : []),
@@ -564,6 +570,8 @@ export interface PlannerChatServiceOptions {
   notesLinks?: NotesLinkIndexService;
   /** PA-203 (Notes v2): Server-side derived task index for `query_tasks`. */
   notesTasks?: NotesTaskIndexService;
+  /** PA-284 (Notes Annotations 4/5): Personal non-destructive note annotations store. */
+  noteAnnotations?: NoteAnnotationsService;
   sessions: SessionManager;
   worktrees: WorktreeService;
   historyDeps: SessionHistoryDeps;
@@ -1145,10 +1153,15 @@ export class PlannerChatService {
    */
   private readonly checkBackInScheduledThisTurn = new Set<string>();
   /**
-   * PA-140: Pre-approval validation errors keyed by tool call ID (`sheet_edit`),
+   * PA-140: Pre-approval validation errors keyed by tool call ID (`sheet_edit`,
+   * `doc_edit`, `create_sheet`, `create_doc`, `export_pdf`, `create_note_annotation`),
    * so invalid calls fail before emitting a `permission_request`.
    */
   private readonly preValidationErrors = new Map<string, string>();
+  /** PA-284: Active turn model id per chat for `create_note_annotation` provenance. */
+  private readonly activeModelIdByChat = new Map<string, string>();
+  /** PA-284: Selection anchor metadata for queued prompts until emitted as `user_prompt`. */
+  private readonly queuedSelectionAnchors = new Map<string, NoteSelectionAnchor>();
 
   /**
    * PA-69: how many turns are being driven right now, per chat id.
@@ -2451,7 +2464,12 @@ export class PlannerChatService {
   queuePrompt(
     chatId: string,
     content: string,
-    opts: { image?: PromptImage; attachments?: PromptAttachment[]; voiceMode?: boolean } = {},
+    opts: {
+      image?: PromptImage;
+      attachments?: PromptAttachment[];
+      voiceMode?: boolean;
+      selectionAnchor?: NoteSelectionAnchor;
+    } = {},
   ): QueuedPromptSummary {
     this.requireChat(chatId);
     if (this.isLiveActive(chatId)) {
@@ -2477,6 +2495,9 @@ export class PlannerChatService {
       createdAt: Date.now(),
     };
     insertPlannerQueuedPrompt(this.opts.db, row);
+    if (opts.selectionAnchor) {
+      this.queuedSelectionAnchors.set(row.id, opts.selectionAnchor);
+    }
     this.stalledQueues.delete(chatId);
     this.notifyQueue(chatId);
     this.drainNext(chatId);
@@ -2489,6 +2510,7 @@ export class PlannerChatService {
     const row = readPlannerQueuedPrompts(this.opts.db, chatId).find((r) => r.id === promptId);
     const removed = deletePlannerQueuedPrompt(this.opts.db, chatId, promptId);
     if (removed) {
+      this.queuedSelectionAnchors.delete(promptId);
       // PA-137: the files went into the workspace when the message was
       // queued; cancelled, it will never be sent, so they go too.
       if (row && row.attachments.length > 0) this.removeAttachments(chatId, row.attachments);
@@ -2658,12 +2680,15 @@ export class PlannerChatService {
     for (const row of rows) {
       const stillQueued = readPlannerQueuedPrompts(this.opts.db, chat.id).some((r) => r.id === row.id);
       if (!stillQueued) continue;
+      const selectionAnchor = this.queuedSelectionAnchors.get(row.id);
+      this.queuedSelectionAnchors.delete(row.id);
       yield* this.emit(workspacePath, chat.id, {
         kind: 'user_prompt',
         id: crypto.randomUUID(),
         text: row.content,
         ...(row.image ? { image: row.image } : {}),
         ...(row.attachments.length > 0 ? { attachments: row.attachments } : {}),
+        ...(selectionAnchor ? { selectionAnchor } : {}),
       });
       deletePlannerQueuedPrompt(this.opts.db, chat.id, row.id);
       delivered++;
@@ -3217,6 +3242,7 @@ export class PlannerChatService {
     const workspace = chat.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : undefined;
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id) ?? null : null;
+    const openNoteAnnotationHint = this.buildOpenNoteAnnotationsHint(docWorkspace, events);
     const base = basePlannerSystemPrompt(
       workspacePath,
       { ...hostBrowserTools(), desktopControl: this.opts.desktop?.staticStatus().state === 'ready' },
@@ -3238,6 +3264,16 @@ export class PlannerChatService {
               label: `Workspace brief (${docWorkspace.name} / WORKSPACE.md)`,
               text: brief.content,
               tokens: estimateTokens(brief.content),
+            },
+          ]
+        : []),
+      ...(openNoteAnnotationHint
+        ? [
+            {
+              id: 'noteAnnotationsHint',
+              label: 'Open note annotations hint',
+              text: openNoteAnnotationHint,
+              tokens: estimateTokens(openNoteAnnotationHint),
             },
           ]
         : []),
@@ -3852,6 +3888,9 @@ export class PlannerChatService {
       /** PA-136: files already landed in this chat's workspace — see
           `landAttachments`. */
       attachments?: PromptAttachment[];
+      /** PA-284: Optional Read-mode selection anchor provenance persisted on the
+          `user_prompt` event (never sent to the LLM). */
+      selectionAnchor?: NoteSelectionAnchor;
       signal?: AbortSignal;
       isWake?: boolean;
       voiceMode?: boolean;
@@ -4034,6 +4073,7 @@ export class PlannerChatService {
           text: promptContent,
           ...(opts.image ? { image: opts.image } : {}),
           ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
+          ...(opts.selectionAnchor ? { selectionAnchor: opts.selectionAnchor } : {}),
         };
         if (opts.suppressIfSentinel) {
           deferredUserEvent = userEvent;
@@ -4565,6 +4605,7 @@ export class PlannerChatService {
     this.turnPollChecksByChat.delete(chat.id);
     this.turnStartedAtByChat.delete(chat.id);
     this.turnIdByChat.delete(chat.id);
+    this.activeModelIdByChat.delete(chat.id);
     this.checkBackInScheduledThisTurn.delete(chat.id);
     const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
     this.claimedMailboxTurnByChat.delete(chat.id);
@@ -4610,6 +4651,7 @@ export class PlannerChatService {
     this.turnPollChecksByChat.delete(chat.id);
     this.turnStartedAtByChat.delete(chat.id);
     this.turnIdByChat.delete(chat.id);
+    this.activeModelIdByChat.delete(chat.id);
     this.checkBackInScheduledThisTurn.delete(chat.id);
     const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
     this.claimedMailboxTurnByChat.delete(chat.id);
@@ -5177,6 +5219,7 @@ export class PlannerChatService {
       yield* this.emit(workspacePath, chat.id, { kind: 'text', id: textBlockId, text: narration, interim: true });
     }
 
+    this.activeModelIdByChat.set(chat.id, modelId);
     for (const call of completion.toolCalls) {
       const args =
         completion.finishReason === 'length'
@@ -5935,7 +5978,8 @@ export class PlannerChatService {
       name !== 'doc_edit' &&
       name !== 'create_sheet' &&
       name !== 'create_doc' &&
-      name !== 'export_pdf'
+      name !== 'export_pdf' &&
+      name !== 'create_note_annotation'
     ) {
       return args;
     }
@@ -5945,6 +5989,19 @@ export class PlannerChatService {
     if (!prepared.ok) return args;
     try {
       const deps = this.buildToolDeps(chat, signal, call.id);
+      if (name === 'create_note_annotation') {
+        const prep = prepareNoteAnnotationCreateApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _annotationPreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
       if (name === 'sheet_edit') {
         const prep = await prepareSheetEditApproval(deps, prepared.args);
         if (prep.ok) {
@@ -6004,6 +6061,7 @@ export class PlannerChatService {
       ...(this.opts.docWorkspaces ? { docWorkspaces: this.opts.docWorkspaces } : {}),
       ...(this.opts.notesLinks ? { notesLinks: this.opts.notesLinks } : {}),
       ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
+      ...(this.opts.noteAnnotations ? { noteAnnotations: this.opts.noteAnnotations } : {}),
       docWorkspaceId: docWs?.id ?? null,
       docWorkspacePath: docWs?.path ?? null,
       sessions: this.opts.sessions,
@@ -6132,6 +6190,7 @@ export class PlannerChatService {
       plannerChatId: chat.id,
       plannerTurnId: turnId,
       plannerToolUseId: toolUseId ?? null,
+      plannerModelId: this.activeModelIdByChat.get(chat.id) ?? chat.lastModelId ?? null,
       ...(signal ? { signal } : {}),
       telegram: {
         links:
@@ -6899,6 +6958,7 @@ export class PlannerChatService {
     const workspace = chat.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : undefined;
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id)?.content ?? null : null;
+    const openNoteAnnotationHint = this.buildOpenNoteAnnotationsHint(docWorkspace, events);
     if (opts.providerKind === 'antigravity-oauth') {
       // PA-151: Code Assist returns 429 on large client `systemInstruction` payloads and
       // requires Antigravity's own short system prompt in `systemInstruction`. Move Pocket
@@ -6917,8 +6977,10 @@ export class PlannerChatService {
           this.opts.desktop?.staticStatus().state === 'ready',
         ),
       ).trim();
-      const dynamicMemories =
-        memories.length > 0 ? sanitizeCompetingIdentity(buildMemorySystemMessage(memories)).trim() : '';
+      const dynamicParts: string[] = [];
+      if (memories.length > 0) dynamicParts.push(sanitizeCompetingIdentity(buildMemorySystemMessage(memories)).trim());
+      if (openNoteAnnotationHint) dynamicParts.push(openNoteAnnotationHint);
+      const dynamicMemories = dynamicParts.join('\n\n');
       return injectSystemIntoUserTurns(history, stableSystem, dynamicMemories);
     }
     return [
@@ -6932,10 +6994,56 @@ export class PlannerChatService {
           docWorkspace,
           brief,
           this.opts.desktop?.staticStatus().state === 'ready',
+          openNoteAnnotationHint,
         ),
       },
       ...history,
     ];
+  }
+
+  /**
+   * PA-284: One-line counts-only hint for vault-attached chats when the
+   * currently open note has personal annotations (count > 0); `null` otherwise.
+   */
+  private buildOpenNoteAnnotationsHint(
+    docWorkspace: DocWorkspace | null,
+    events: readonly AgentEvent[],
+  ): string | null {
+    if (!docWorkspace || docWorkspace.kind !== 'notes' || !this.opts.noteAnnotations) return null;
+    let openNotePath: string | null = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]!;
+      if (ev.kind !== 'user_prompt') continue;
+      const shown = stripSpokenSummaryInstruction(ev.text);
+      const parsed = parseNoteContextBlock(shown);
+      openNotePath =
+        parsed.noteContext?.notePath ??
+        parsed.noteContext?.selection?.notePath ??
+        ev.selectionAnchor?.notePath ??
+        null;
+      break;
+    }
+    if (!openNotePath) return null;
+    const summary = this.opts.noteAnnotations.countForNote(docWorkspace.id, openNotePath);
+    if (!summary || summary.total <= 0) return null;
+    const parts: string[] = [];
+    if (summary.byKind.callout > 0) {
+      parts.push(`${summary.byKind.callout} callout${summary.byKind.callout === 1 ? '' : 's'}`);
+    }
+    if (summary.byKind.remark > 0) {
+      parts.push(`${summary.byKind.remark} remark${summary.byKind.remark === 1 ? '' : 's'}`);
+    }
+    if (summary.byKind.highlight > 0) {
+      parts.push(`${summary.byKind.highlight} highlight${summary.byKind.highlight === 1 ? '' : 's'}`);
+    }
+    if (summary.byKind.ink > 0) {
+      parts.push(`${summary.byKind.ink} ink`);
+    }
+    const breakdown = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+    return (
+      `Open note "${summary.notePath}" has ${summary.total} personal annotation${summary.total === 1 ? '' : 's'}` +
+      `${breakdown} — call list_note_annotations to inspect them if relevant.`
+    );
   }
 
   /**
@@ -7698,6 +7806,7 @@ function buildSystemMessage(
   docWorkspace?: DocWorkspace | null,
   workspaceBrief?: string | null,
   desktopControl = false,
+  openNoteAnnotationHint?: string | null,
 ): string {
   const parts = [basePlannerSystemPrompt(workspacePath, { ...hostBrowserTools(), desktopControl }, docWorkspace)];
   const persona = buildPersonaSystemMessage(workspace, settings);
@@ -7706,6 +7815,7 @@ function buildSystemMessage(
     parts.push(`Workspace brief (${docWorkspace.name} / WORKSPACE.md):\n${workspaceBrief}`);
   }
   if (memories.length > 0) parts.push(buildMemorySystemMessage(memories));
+  if (openNoteAnnotationHint) parts.push(openNoteAnnotationHint);
   return parts.join('\n\n');
 }
 

@@ -536,6 +536,20 @@ export const NoteVaultConfigChangedEvent = z.object({
 });
 export type NoteVaultConfigChangedEvent = z.infer<typeof NoteVaultConfigChangedEvent>;
 
+/**
+ * PA-281 (Notes Annotations 1/5): Emitted when a note's annotation sidecar
+ * under `.annotations/` changes (via API, git sync, or external edit) so open
+ * note views refresh annotations with zero `PROTOCOL_VERSION` bump.
+ */
+export const NoteVaultAnnotationsChangedEvent = z.object({
+  type: z.literal('annotations_changed'),
+  vaultId: z.string(),
+  path: z.string(),
+  version: z.string().nullable().optional(),
+  changedAt: z.number().int(),
+});
+export type NoteVaultAnnotationsChangedEvent = z.infer<typeof NoteVaultAnnotationsChangedEvent>;
+
 export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultConnectedEvent,
   NoteVaultFileChangedEvent,
@@ -547,6 +561,7 @@ export const NoteVaultEvent = z.discriminatedUnion('type', [
   NoteVaultSyncStatusEvent,
   NoteVaultWorktreesChangedEvent,
   NoteVaultConfigChangedEvent,
+  NoteVaultAnnotationsChangedEvent,
 ]);
 export type NoteVaultEvent = z.infer<typeof NoteVaultEvent>;
 
@@ -597,6 +612,7 @@ export const NOTES_MCP_TOOL_NAMES = [
   'get_backlinks',
   'read_note',
   'query_tasks',
+  'list_note_annotations',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 

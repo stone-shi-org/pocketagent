@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { VAULT_CONFIG_DIR, type VaultWatcherStatus } from '@pocketagent/protocol';
+import { NOTE_ANNOTATIONS_DIR, VAULT_CONFIG_DIR, type VaultWatcherStatus } from '@pocketagent/protocol';
 
 export const DEFAULT_WATCH_DEBOUNCE_MS = 200;
 export const DEFAULT_WATCH_MAX_WAIT_MS = 750;
@@ -22,6 +22,8 @@ export interface WorkspaceWatchPolicy {
   loadPathIgnoreMatcher?: (rootReal: string) => WorkspacePathIgnoreMatcher;
   /** PA-203: Explicitly watch `.pocketagent-notes/vault.json` despite dot-directory skipping. */
   watchVaultConfig?: boolean;
+  /** PA-281: Explicitly watch `.annotations/` despite dot-directory skipping in Notes vaults. */
+  watchAnnotations?: boolean;
 }
 
 export type WatchFn = (
@@ -53,6 +55,8 @@ export interface WorkspaceWatcherManagerOptions {
   onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
   /** PA-203: Fired (debounced) when `.pocketagent-notes/vault.json` may have changed. */
   onVaultConfigChange?: (workspaceId: string) => void;
+  /** PA-281: Fired (debounced) when files under `.annotations/` may have changed. */
+  onAnnotationsChange?: (workspaceId: string, relPaths: Set<string> | null) => void;
   onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
   logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
 }
@@ -63,6 +67,7 @@ interface WatchedWorkspaceEntry {
   mode: 'recursive' | 'per_dir' | 'polling';
   skipHidden: boolean;
   watchVaultConfig: boolean;
+  watchAnnotations: boolean;
   /** Per-workspace configured depth limit (before any manager-wide test override). */
   configuredMaxWatchDepth?: number;
   /** Effective max nesting depth for this workspace. */
@@ -74,6 +79,11 @@ interface WatchedWorkspaceEntry {
   /** PA-203: Dedicated non-recursive watcher on `<root>/.pocketagent-notes` in `per_dir` mode. */
   vaultConfigWatcher: fs.FSWatcher | null;
   vaultConfigDebounceTimer: ReturnType<typeof setTimeout> | null;
+  /** PA-281: Dedicated non-recursive watchers on `<root>/.annotations/**` in `per_dir` mode. */
+  annotationsWatchers: Map<string, fs.FSWatcher>;
+  annotationsDebounceTimer: ReturnType<typeof setTimeout> | null;
+  annotationsHintedPaths: Set<string>;
+  annotationsHintedOverflow: boolean;
   debounceTimer: ReturnType<typeof setTimeout> | null;
   maxWaitTimer: ReturnType<typeof setTimeout> | null;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -154,6 +164,7 @@ export class WorkspaceWatcherManager {
   private readonly isIgnoredName: (name: string) => boolean;
   private readonly onBatch: (workspaceId: string, hintedPaths: Set<string> | null) => void;
   private readonly onVaultConfigChange?: (workspaceId: string) => void;
+  private readonly onAnnotationsChange?: (workspaceId: string, relPaths: Set<string> | null) => void;
   private readonly onStatusChange?: (workspaceId: string, status: VaultWatcherStatus) => void;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
 
@@ -180,6 +191,7 @@ export class WorkspaceWatcherManager {
     this.isIgnoredName = opts.isIgnoredName;
     this.onBatch = opts.onBatch;
     this.onVaultConfigChange = opts.onVaultConfigChange;
+    this.onAnnotationsChange = opts.onAnnotationsChange;
     this.onStatusChange = opts.onStatusChange;
     this.logger = opts.logger;
   }
@@ -207,6 +219,7 @@ export class WorkspaceWatcherManager {
       mode,
       skipHidden: policy?.skipHidden ?? false,
       watchVaultConfig: policy?.watchVaultConfig ?? false,
+      watchAnnotations: policy?.watchAnnotations ?? false,
       configuredMaxWatchDepth: policy?.maxWatchDepth,
       maxWatchDepth: effectiveMaxWatchDepth,
       loadPathIgnoreMatcher,
@@ -214,6 +227,10 @@ export class WorkspaceWatcherManager {
       dirWatchers: new Map(),
       vaultConfigWatcher: null,
       vaultConfigDebounceTimer: null,
+      annotationsWatchers: new Map(),
+      annotationsDebounceTimer: null,
+      annotationsHintedPaths: new Set(),
+      annotationsHintedOverflow: false,
       debounceTimer: null,
       maxWaitTimer: null,
       pollTimer: null,
@@ -235,6 +252,7 @@ export class WorkspaceWatcherManager {
     if (mode === 'per_dir') {
       this.attachPerDirTree(entry, rootReal, '', 0);
       this.attachVaultConfigWatcherIfPresent(entry);
+      this.attachAnnotationsTreeIfPresent(entry);
     } else {
       this.attachRecursiveRoot(entry);
     }
@@ -280,6 +298,7 @@ export class WorkspaceWatcherManager {
     const beforeCount = entry.dirWatchers.size;
     this.attachPerDirTree(entry, entry.rootPath, '', 0);
     this.attachVaultConfigWatcherIfPresent(entry);
+    this.attachAnnotationsTreeIfPresent(entry);
     if (entry.status.state === 'watching' && (changed || entry.dirWatchers.size !== beforeCount)) {
       entry.status = {
         ...entry.status,
@@ -296,6 +315,14 @@ export class WorkspaceWatcherManager {
     this.attachVaultConfigWatcherIfPresent(entry);
   }
 
+  /** PA-281: Ensures `.annotations/` and its subfolders are watched in `per_dir` mode once created. */
+  syncAnnotationsWatcher(workspaceId: string): void {
+    if (this.closed) return;
+    const entry = this.entries.get(workspaceId);
+    if (!entry || entry.status.state !== 'watching' || entry.mode !== 'per_dir') return;
+    this.attachAnnotationsTreeIfPresent(entry);
+  }
+
   /** Re-attempts live watching for a workspace (e.g. after a degraded period). */
   retry(workspaceId: string, workspacePath: string, policy?: WorkspaceWatchPolicy): VaultWatcherStatus {
     const prev = this.entries.get(workspaceId);
@@ -305,6 +332,7 @@ export class WorkspaceWatcherManager {
         ? {
             skipHidden: prev.skipHidden,
             watchVaultConfig: prev.watchVaultConfig,
+            watchAnnotations: prev.watchAnnotations,
             maxWatchDepth: prev.configuredMaxWatchDepth,
             loadPathIgnoreMatcher: prev.loadPathIgnoreMatcher,
           }
@@ -384,6 +412,13 @@ export class WorkspaceWatcherManager {
           (relPosix === VAULT_CONFIG_DIR || relPosix.startsWith(`${VAULT_CONFIG_DIR}/`))
         ) {
           this.scheduleVaultConfigChange(entry);
+          return;
+        }
+        if (
+          entry.watchAnnotations &&
+          (relPosix === NOTE_ANNOTATIONS_DIR || relPosix.startsWith(`${NOTE_ANNOTATIONS_DIR}/`))
+        ) {
+          this.scheduleAnnotationsChange(entry, relPosix === NOTE_ANNOTATIONS_DIR ? null : relPosix);
           return;
         }
         if (relPosix && this.isIgnoredSegmentPath(entry, relPosix)) return;
@@ -495,6 +530,13 @@ export class WorkspaceWatcherManager {
         if (entry.watchVaultConfig && dirAbs === entry.rootPath && name === VAULT_CONFIG_DIR) {
           this.attachVaultConfigWatcherIfPresent(entry);
           this.scheduleVaultConfigChange(entry);
+          return;
+        }
+        // PA-281: `.annotations` is skipped by normal tree watching, so intercept
+        // root-level creation/removal here to keep annotation sidecars watched.
+        if (entry.watchAnnotations && dirAbs === entry.rootPath && name === NOTE_ANNOTATIONS_DIR) {
+          this.attachAnnotationsTreeIfPresent(entry);
+          this.scheduleAnnotationsChange(entry, null);
           return;
         }
 
@@ -724,10 +766,177 @@ export class WorkspaceWatcherManager {
     entry.vaultConfigDebounceTimer.unref();
   }
 
+  private closeAllAnnotationsWatchers(entry: WatchedWorkspaceEntry): void {
+    for (const watcher of entry.annotationsWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    entry.annotationsWatchers.clear();
+  }
+
+  private pruneRemovedAnnotationDirHandles(entry: WatchedWorkspaceEntry, removedAbs: string): void {
+    const prefix = `${removedAbs}${path.sep}`;
+    for (const [watchedDir, watcher] of [...entry.annotationsWatchers.entries()]) {
+      if (watchedDir === removedAbs || watchedDir.startsWith(prefix)) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        entry.annotationsWatchers.delete(watchedDir);
+      }
+    }
+  }
+
+  private attachAnnotationsTreeIfPresent(entry: WatchedWorkspaceEntry): void {
+    if (!entry.watchAnnotations || this.closed || entry.status.state !== 'watching') return;
+    const annRootAbs = path.join(entry.rootPath, NOTE_ANNOTATIONS_DIR);
+    let isRealDir = false;
+    try {
+      const st = fs.lstatSync(annRootAbs);
+      isRealDir = !st.isSymbolicLink() && st.isDirectory();
+    } catch {
+      isRealDir = false;
+    }
+
+    if (!isRealDir) {
+      this.closeAllAnnotationsWatchers(entry);
+      return;
+    }
+
+    // Close handles for subdirectories that no longer exist on disk.
+    for (const [dirAbs, watcher] of [...entry.annotationsWatchers.entries()]) {
+      if (!fs.existsSync(dirAbs)) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        entry.annotationsWatchers.delete(dirAbs);
+      }
+    }
+
+    this.attachAnnotationsSubtree(entry, annRootAbs, NOTE_ANNOTATIONS_DIR, 1);
+  }
+
+  private attachAnnotationsSubtree(
+    entry: WatchedWorkspaceEntry,
+    dirAbs: string,
+    relPrefix: string,
+    depth: number,
+  ): void {
+    if (this.closed || entry.status.state !== 'watching') return;
+    if (depth > entry.maxWatchDepth) return;
+
+    if (!entry.annotationsWatchers.has(dirAbs)) {
+      if (entry.dirWatchers.size + entry.annotationsWatchers.size >= this.maxWatchedDirs) {
+        return;
+      }
+      try {
+        const watcher = this.watchFn(dirAbs, { recursive: false }, (_eventType, rawName) => {
+          if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+          if (entry.status.state !== 'watching') return;
+
+          const name = rawName ? String(rawName).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
+          const fullRel = name ? `${relPrefix}/${name}` : null;
+
+          if (name) {
+            const childAbs = path.join(dirAbs, name);
+            try {
+              const st = fs.lstatSync(childAbs);
+              if (!st.isSymbolicLink() && st.isDirectory()) {
+                const childDepth = fullRel ? fullRel.split('/').length : depth + 1;
+                this.attachAnnotationsSubtree(entry, childAbs, fullRel!, childDepth);
+                // New subtree may already contain files created before the watch attached.
+                this.scheduleAnnotationsChange(entry, null);
+                return;
+              }
+            } catch {
+              this.pruneRemovedAnnotationDirHandles(entry, childAbs);
+            }
+          }
+
+          this.scheduleAnnotationsChange(entry, fullRel);
+        });
+        watcher.on('error', () => {
+          if (entry.annotationsWatchers.get(dirAbs) === watcher) {
+            try {
+              watcher.close();
+            } catch {
+              // ignore
+            }
+            entry.annotationsWatchers.delete(dirAbs);
+            this.scheduleAnnotationsChange(entry, null);
+          }
+        });
+        entry.annotationsWatchers.set(dirAbs, watcher);
+      } catch {
+        // Non-fatal: periodic scans / rescan will still pick up sidecar changes.
+        return;
+      }
+    }
+
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const d of dirents) {
+      if (this.isIgnoredName(d.name)) continue;
+      if (d.isSymbolicLink() || !d.isDirectory()) continue;
+      const childAbs = path.join(dirAbs, d.name);
+      try {
+        const st = fs.lstatSync(childAbs);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      this.attachAnnotationsSubtree(entry, childAbs, `${relPrefix}/${d.name}`, depth + 1);
+    }
+  }
+
+  private scheduleAnnotationsChange(entry: WatchedWorkspaceEntry, relPath: string | null): void {
+    if (!this.onAnnotationsChange || this.closed) return;
+    if (!relPath) {
+      entry.annotationsHintedOverflow = true;
+    } else if (!entry.annotationsHintedOverflow) {
+      if (entry.annotationsHintedPaths.size >= MAX_HINTED_PATHS) {
+        entry.annotationsHintedOverflow = true;
+        entry.annotationsHintedPaths.clear();
+      } else {
+        entry.annotationsHintedPaths.add(relPath);
+      }
+    }
+    if (entry.annotationsDebounceTimer) {
+      clearTimeout(entry.annotationsDebounceTimer);
+    }
+    entry.annotationsDebounceTimer = setTimeout(() => {
+      entry.annotationsDebounceTimer = null;
+      if (this.closed || this.entries.get(entry.workspaceId) !== entry) return;
+      const hinted =
+        entry.annotationsHintedOverflow || entry.annotationsHintedPaths.size === 0
+          ? null
+          : new Set(entry.annotationsHintedPaths);
+      entry.annotationsHintedPaths.clear();
+      entry.annotationsHintedOverflow = false;
+      this.onAnnotationsChange?.(entry.workspaceId, hinted);
+    }, this.debounceMs);
+    entry.annotationsDebounceTimer.unref();
+  }
+
   private clearEntryTimers(entry: WatchedWorkspaceEntry): void {
     if (entry.vaultConfigDebounceTimer) {
       clearTimeout(entry.vaultConfigDebounceTimer);
       entry.vaultConfigDebounceTimer = null;
+    }
+    if (entry.annotationsDebounceTimer) {
+      clearTimeout(entry.annotationsDebounceTimer);
+      entry.annotationsDebounceTimer = null;
     }
     if (entry.debounceTimer) {
       clearTimeout(entry.debounceTimer);
@@ -752,6 +961,7 @@ export class WorkspaceWatcherManager {
       }
       entry.vaultConfigWatcher = null;
     }
+    this.closeAllAnnotationsWatchers(entry);
     for (const watcher of entry.dirWatchers.values()) {
       try {
         watcher.close();

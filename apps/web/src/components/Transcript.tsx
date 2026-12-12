@@ -4,6 +4,8 @@ import {
   extractSpokenSummary,
   stripSpokenSummary,
   type DocTurnChangedFile,
+  type NoteAnnotation,
+  type NoteSelectionAnchor,
 } from '@pocketagent/protocol';
 import type { TranscriptItem, TranscriptState, TurnNode } from '../agent/transcript.js';
 import { groupIntoTurns } from '../agent/transcript.js';
@@ -31,6 +33,11 @@ import {
   SentNoteContextChips,
   SessionImageHrefContext,
 } from './FileChips.js';
+import { formatExcerpt, type AnchoredRect } from './annotations/helpers.js';
+import {
+  resolveTurnSelectionAnchor,
+  type ResolvedTurnSelectionAnchor,
+} from './annotations/ask-ai-helpers.js';
 
 /**
  * Only the most recent turns' prompts stay pinned at the top as their output
@@ -79,6 +86,12 @@ export function Transcript({
   onOpenChangedFileDiff,
   pinnedNoteKey,
   onPinNotes,
+  activeVaultId,
+  activeNotePath,
+  getLiveTurnSelectionAnchor,
+  annotatedByItemKey,
+  onAnnotateReply,
+  onClickAnnotatedReply,
   busy,
 }: {
   state: TranscriptState;
@@ -107,6 +120,22 @@ export function Transcript({
   pinnedNoteKey?: string | null;
   /** Called when the user clicks "Pin notes" / "Pinned" on an assistant reply. */
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
+  /** PA-284: active vault id and open note path for Ask AI → Annotate follow-up resolution. */
+  activeVaultId?: string | null;
+  activeNotePath?: string | null;
+  /** PA-284: optional live-session selection anchor lookup for coding-agent chats. */
+  getLiveTurnSelectionAnchor?: (turn: TurnNode) => NoteSelectionAnchor | null;
+  /** PA-284: assistant reply keys already annotated during this view, mapping to saved annotation + anchor. */
+  annotatedByItemKey?: Readonly<Record<string, { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }>>;
+  /** PA-284: called when the user clicks "Annotate" on an assistant reply. */
+  onAnnotateReply?: (payload: {
+    itemKey: string;
+    text: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  }) => void;
+  /** PA-284: called when the user clicks "✓ Annotated" on an already-annotated reply. */
+  onClickAnnotatedReply?: (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void;
   /** Disables interactive turn controls (e.g. follow-up chips) while a send is in flight. */
   busy?: boolean;
 }): JSX.Element {
@@ -123,10 +152,25 @@ export function Transcript({
 
   const allTurns = useMemo(() => {
     return [
-      ...historyTurns.map((t) => ({ key: `h_${t.key}`, turn: t })),
-      ...liveTurns.map((t) => ({ key: t.key, turn: t })),
+      ...historyTurns.map((t) => ({ key: `h_${t.key}`, turn: t, isHistory: true })),
+      ...liveTurns.map((t) => ({ key: t.key, turn: t, isHistory: false })),
     ];
   }, [historyTurns, liveTurns]);
+
+  const resolvedTurnAnchors = useMemo(() => {
+    if (!onAnnotateReply) return null;
+    const flatTurns = allTurns.map((entry) => entry.turn);
+    return allTurns.map((_entry, idx) =>
+      resolveTurnSelectionAnchor(flatTurns, idx, {
+        activeVaultId,
+        activeNotePath,
+        getAnchor: (turn, i) => {
+          if (allTurns[i]?.isHistory) return null;
+          return getLiveTurnSelectionAnchor ? getLiveTurnSelectionAnchor(turn) : null;
+        },
+      }),
+    );
+  }, [allTurns, onAnnotateReply, activeVaultId, activeNotePath, getLiveTurnSelectionAnchor]);
 
   const promptTurnIndices = useMemo(() => {
     const indices: number[] = [];
@@ -395,6 +439,10 @@ export function Transcript({
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
+            resolvedTurnAnchor={resolvedTurnAnchors?.[turnIdx] ?? null}
+            annotatedByItemKey={annotatedByItemKey}
+            onAnnotateReply={onAnnotateReply}
+            onClickAnnotatedReply={onClickAnnotatedReply}
             busy={effectiveBusy}
             isLatestTurn={liveTurns.length === 0 && i === historyTurns.length - 1}
           />
@@ -430,6 +478,10 @@ export function Transcript({
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
+            resolvedTurnAnchor={resolvedTurnAnchors?.[turnIdx] ?? null}
+            annotatedByItemKey={annotatedByItemKey}
+            onAnnotateReply={onAnnotateReply}
+            onClickAnnotatedReply={onClickAnnotatedReply}
             busy={effectiveBusy}
             isLatestTurn={i === liveTurns.length - 1}
           />
@@ -703,6 +755,10 @@ function TurnPanel({
   onOpenChangedFileDiff,
   pinnedNoteKey,
   onPinNotes,
+  resolvedTurnAnchor,
+  annotatedByItemKey,
+  onAnnotateReply,
+  onClickAnnotatedReply,
   busy,
   isLatestTurn,
 }: {
@@ -723,6 +779,15 @@ function TurnPanel({
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   pinnedNoteKey?: string | null;
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
+  resolvedTurnAnchor?: ResolvedTurnSelectionAnchor | null;
+  annotatedByItemKey?: Readonly<Record<string, { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }>>;
+  onAnnotateReply?: (payload: {
+    itemKey: string;
+    text: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  }) => void;
+  onClickAnnotatedReply?: (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void;
   busy?: boolean;
   isLatestTurn?: boolean;
 }): JSX.Element {
@@ -865,6 +930,10 @@ function TurnPanel({
             onOpenChangedFileDiff={onOpenChangedFileDiff}
             pinnedNoteKey={pinnedNoteKey}
             onPinNotes={onPinNotes}
+            resolvedTurnAnchor={resolvedTurnAnchor}
+            annotatedEntry={annotatedByItemKey?.[leaf.key] ?? null}
+            onAnnotateReply={onAnnotateReply}
+            onClickAnnotatedReply={onClickAnnotatedReply}
             busy={busy}
             isLatestTurn={isLatestTurn}
           />
@@ -894,6 +963,10 @@ function Item({
   onOpenChangedFileDiff,
   pinnedNoteKey,
   onPinNotes,
+  resolvedTurnAnchor,
+  annotatedEntry,
+  onAnnotateReply,
+  onClickAnnotatedReply,
   busy,
   isLatestTurn,
 }: {
@@ -907,6 +980,15 @@ function Item({
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
   pinnedNoteKey?: string | null;
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
+  resolvedTurnAnchor?: ResolvedTurnSelectionAnchor | null;
+  annotatedEntry?: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor } | null;
+  onAnnotateReply?: (payload: {
+    itemKey: string;
+    text: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  }) => void;
+  onClickAnnotatedReply?: (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void;
   busy?: boolean;
   isLatestTurn?: boolean;
 }): JSX.Element | null {
@@ -915,7 +997,17 @@ function Item({
       // A user-role text item is always a turn's `prompt` — groupIntoTurns
       // pulls it out of the leaves list, so it renders via TurnPanel's
       // header, never through here.
-      return <AssistantText item={item} pinnedNoteKey={pinnedNoteKey} onPinNotes={onPinNotes} />;
+      return (
+        <AssistantText
+          item={item}
+          pinnedNoteKey={pinnedNoteKey}
+          onPinNotes={onPinNotes}
+          resolvedTurnAnchor={resolvedTurnAnchor}
+          annotatedEntry={annotatedEntry}
+          onAnnotateReply={onAnnotateReply}
+          onClickAnnotatedReply={onClickAnnotatedReply}
+        />
+      );
     case 'thinking':
       return <Thinking text={item.text} streaming={item.streaming} />;
     case 'tool':
@@ -1052,10 +1144,23 @@ function AssistantText({
   item,
   pinnedNoteKey,
   onPinNotes,
+  resolvedTurnAnchor,
+  annotatedEntry,
+  onAnnotateReply,
+  onClickAnnotatedReply,
 }: {
   item: TranscriptItem & { type: 'text' };
   pinnedNoteKey?: string | null;
   onPinNotes?: (payload: { key: string; markdown: string }) => void;
+  resolvedTurnAnchor?: ResolvedTurnSelectionAnchor | null;
+  annotatedEntry?: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor } | null;
+  onAnnotateReply?: (payload: {
+    itemKey: string;
+    text: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  }) => void;
+  onClickAnnotatedReply?: (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void;
 }): JSX.Element {
   // `streaming` matters for a finished reply: a `<speak>` the model opened and
   // never closed is hidden only while it may still close, and shown after.
@@ -1097,6 +1202,51 @@ function AssistantText({
             </button>
           )}
           <CopyButton text={shown} label="Copy answer" />
+          {annotatedEntry && onClickAnnotatedReply ? (
+            <button
+              type="button"
+              className="copy-btn ask-ai-annotated-btn"
+              data-testid="ask-ai-annotated-btn"
+              onClick={() => onClickAnnotatedReply(annotatedEntry)}
+              title={`Jump to saved annotation on “${formatExcerpt(annotatedEntry.anchor.exact, 50)}”`}
+            >
+              <Icon name="check" size={14} />
+              <span className="copy-label">✓ Annotated</span>
+            </button>
+          ) : (
+            resolvedTurnAnchor &&
+            onAnnotateReply &&
+            shown.trim().length > 0 && (
+              <button
+                type="button"
+                className="copy-btn ask-ai-annotate-btn"
+                data-testid="ask-ai-annotate-btn"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  onAnnotateReply({
+                    itemKey: item.key,
+                    text: shown,
+                    resolved: resolvedTurnAnchor,
+                    anchorRect: {
+                      top: rect.top,
+                      left: rect.left,
+                      bottom: rect.bottom,
+                      width: rect.width,
+                      height: rect.height,
+                    },
+                  });
+                }}
+                title={
+                  resolvedTurnAnchor.isFollowUp
+                    ? `Attach to “${formatExcerpt(resolvedTurnAnchor.anchor.exact, 50)}” from earlier`
+                    : `Annotate “${formatExcerpt(resolvedTurnAnchor.anchor.exact, 50)}” with this reply`
+                }
+              >
+                <Icon name="highlighter" size={14} />
+                <span className="copy-label">Annotate</span>
+              </button>
+            )
+          )}
           {onPinNotes && shown.trim().length > 0 && (
             <button
               type="button"

@@ -11,7 +11,7 @@ import {
 } from '../browser/controller.js';
 import { formatDesktopErrorForAgent, type DesktopHelperService } from '../desktop/service.js';
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import fsSync, { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import {
   CALL_MCP_TOOL_NAME,
@@ -38,7 +38,18 @@ import {
   isTerminalStatus,
   MAX_IMAGE_BYTES,
   sanitizeUntrustedText,
+  ANNOTATION_CALLOUT_STYLES,
+  ANNOTATION_COLORS,
+  ANNOTATION_DISPLAY_MODES,
+  ANNOTATION_KINDS,
+  PHASE1_ANNOTATION_KINDS,
+  normalizeCreateNoteAnnotationInput,
+  verifyQuoteAgainstMarkdown,
   type AgentEvent,
+  type NoteAnnotationCalloutStyle,
+  type NoteAnnotationColor,
+  type NoteAnnotationDisplayMode,
+  type NoteAnnotationKind,
   type PromptImage,
   type SessionInfo,
 } from '@pocketagent/protocol';
@@ -118,6 +129,7 @@ import {
 } from '../doc-workspaces/index.js';
 import type { NotesLinkIndexService } from '../notes/link-index.js';
 import type { NotesTaskIndexService } from '../notes/task-index.js';
+import type { NoteAnnotationsService } from '../notes/annotations.js';
 import {
   formatDocReadText,
   previewAndApplyDocxEdits,
@@ -367,6 +379,8 @@ export interface PlannerToolDeps {
   /** PA-143: the calling planner turn id and tool_use id, for document workspace version provenance and Undo this turn. */
   plannerTurnId?: string | null;
   plannerToolUseId?: string | null;
+  /** PA-284: active model id of the calling planner chat, recorded as `aiModel` on agent-created annotations. */
+  plannerModelId?: string | null;
   /**
    * PA-74: Configurable cap on how many subagents may be spawned during a
    * single turn. Falls back to `MAX_SUBAGENT_SPAWNS_PER_TURN` if unset.
@@ -390,6 +404,8 @@ export interface PlannerToolDeps {
   notesLinks?: NotesLinkIndexService;
   /** PA-203 (Notes v2): server-side derived Notes task index for `query_tasks`. */
   notesTasks?: NotesTaskIndexService;
+  /** PA-284 (Notes Annotations 4/5): personal non-destructive note annotations store. */
+  noteAnnotations?: NoteAnnotationsService;
   /** PA-198: review-loop orchestration ledger and server-side guards. */
   reviewLoop?: ReviewLoopService | null;
   /** PA-200: epic orchestration ledger and server-side guards. */
@@ -995,7 +1011,11 @@ function resolveRelativeBaseForWrite(deps: PlannerToolDeps, requested: string): 
  * attached document workspace (`DocWorkspaceService`, PA-142). Realpath first,
  * then check containment with the shared `isContained` primitive.
  */
-async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: string): Promise<string> {
+async function resolveExistingPathWithin(
+  deps: PlannerToolDeps,
+  requested: string,
+  opts?: { allowAnnotationRead?: boolean },
+): Promise<string> {
   const plannerBase = deps.workspacePath ?? process.cwd();
   const candidates: string[] = [];
   if (path.isAbsolute(requested)) {
@@ -1026,7 +1046,9 @@ async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: strin
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
   }
   if (deps.docWorkspaces?.isProtectedPath(real)) {
-    throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
+    if (!(opts?.allowAnnotationRead && deps.docWorkspaces.isAnnotationReadAllowedPath(real))) {
+      throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
+    }
   }
   return real;
 }
@@ -1622,6 +1644,210 @@ export async function prepareArtifactCreateApproval(
   };
 }
 
+function resolveNotesVaultForTool(
+  deps: PlannerToolDeps,
+  rawVaultArg: unknown,
+):
+  | { ok: true; vault: NonNullable<ReturnType<NonNullable<PlannerToolDeps['docWorkspaces']>['get']>> }
+  | { ok: false; error: string } {
+  if (!deps.docWorkspaces) {
+    return { ok: false, error: 'Document workspaces service is not available on this server.' };
+  }
+  const rawVault = typeof rawVaultArg === 'string' && rawVaultArg.trim() ? rawVaultArg.trim() : null;
+  if (rawVault) {
+    if (rawVault === '*') {
+      return {
+        ok: false,
+        error: 'A specific vault name or id is required ("*" wildcard is not allowed).',
+      };
+    }
+    try {
+      const matches = deps.docWorkspaces.resolveNotesVaults([rawVault]);
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          error: `Ambiguous Notes vault name "${rawVault}" (matches ids: ${matches.map((v) => v.id).join(', ')}). Specify the vault id instead.`,
+        };
+      }
+      if (!matches[0]) {
+        return { ok: false, error: `Notes vault not found: "${rawVault}".` };
+      }
+      return { ok: true, vault: matches[0] };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+  if (deps.docWorkspaceId) {
+    const attached = deps.docWorkspaces.get(deps.docWorkspaceId);
+    if (attached?.kind === 'notes') {
+      return { ok: true, vault: attached };
+    }
+  }
+  const allVaults = deps.docWorkspaces.list('notes');
+  if (allVaults.length === 1) {
+    return { ok: true, vault: allVaults[0]! };
+  }
+  if (allVaults.length === 0) {
+    return { ok: false, error: 'No Notes vaults are registered on this host.' };
+  }
+  return {
+    ok: false,
+    error:
+      `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). ` +
+      'Pass `vault` to specify which vault to use.',
+  };
+}
+
+export interface NoteAnnotationApprovalPreview {
+  vaultId: string;
+  vaultName: string;
+  path: string;
+  kind: NoteAnnotationKind;
+  calloutStyle: NoteAnnotationCalloutStyle | null;
+  displayMode: NoteAnnotationDisplayMode;
+  color: NoteAnnotationColor;
+  matchAll: boolean;
+  title: string | null;
+  body: string;
+  quote: string;
+  headingAnchor: string | null;
+  headingLabel: string | null;
+}
+
+export type PrepareNoteAnnotationResult =
+  | {
+      ok: true;
+      vault: NonNullable<ReturnType<NonNullable<PlannerToolDeps['docWorkspaces']>['get']>>;
+      relPath: string;
+      sidecarVersion: string | null;
+      verified: NonNullable<ReturnType<typeof verifyQuoteAgainstMarkdown>>;
+      normalized: Extract<ReturnType<typeof normalizeCreateNoteAnnotationInput>, { ok: true }>['value'];
+      preview: NoteAnnotationApprovalPreview;
+    }
+  | { ok: false; error: string };
+
+/**
+ * PA-284: Pre-approval verification for `create_note_annotation`.
+ * Resolves the vault and note, computes rendered plain text, verifies `quote`
+ * exists via the shared anchor engine (rejecting hallucinated quotes with no
+ * approval card), validates all annotation fields, and returns an approval
+ * card preview alongside authoritative anchor offsets/prefix/suffix/heading.
+ */
+export function prepareNoteAnnotationCreateApproval(
+  deps: PlannerToolDeps,
+  args: Record<string, unknown>,
+): PrepareNoteAnnotationResult {
+  if (!deps.noteAnnotations || !deps.docWorkspaces) {
+    return { ok: false, error: 'Note annotations service is not available on this server.' };
+  }
+  const resolvedVault = resolveNotesVaultForTool(deps, args.vault);
+  if (!resolvedVault.ok) {
+    return { ok: false, error: resolvedVault.error };
+  }
+  const vault = resolvedVault.vault;
+
+  const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+  if (!rawPath) {
+    return { ok: false, error: 'A non-empty note `path` is required.' };
+  }
+  const rawQuote = typeof args.quote === 'string' ? args.quote : '';
+  if (!rawQuote.trim()) {
+    return {
+      ok: false,
+      error: 'A non-empty `quote` is required — quote exact text from read_note/read_file.',
+    };
+  }
+
+  let noteInfo: ReturnType<NoteAnnotationsService['readNoteForAnnotation']>;
+  try {
+    noteInfo = deps.noteAnnotations.readNoteForAnnotation(vault.id, rawPath);
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+
+  if (noteInfo.sidecarState === 'invalid') {
+    return {
+      ok: false,
+      error: `Cannot add annotation because the sidecar for "${noteInfo.relPath}" is invalid (${noteInfo.sidecarError ?? 'invalid format'}).`,
+    };
+  }
+
+  const verified = verifyQuoteAgainstMarkdown(noteInfo.markdown, rawQuote);
+  if (!verified) {
+    return {
+      ok: false,
+      error: `Quote not found in "${noteInfo.relPath}". Please quote exact text from read_note/read_file and try again.`,
+    };
+  }
+
+  const rawKind = typeof args.kind === 'string' ? args.kind : undefined;
+  const rawColor =
+    typeof args.color === 'string' && args.color.trim()
+      ? (args.color.trim() as NoteAnnotationColor)
+      : rawKind === 'callout'
+        ? 'blue'
+        : 'yellow';
+
+  const normalized = normalizeCreateNoteAnnotationInput(
+    {
+      kind: rawKind as NoteAnnotationKind | undefined,
+      anchorType: 'text',
+      color: rawColor,
+      calloutStyle:
+        typeof args.calloutStyle === 'string'
+          ? (args.calloutStyle as NoteAnnotationCalloutStyle)
+          : undefined,
+      displayMode:
+        typeof args.displayMode === 'string'
+          ? (args.displayMode as NoteAnnotationDisplayMode)
+          : undefined,
+      matchAll: typeof args.matchAll === 'boolean' ? args.matchAll : undefined,
+      title: typeof args.title === 'string' ? args.title : null,
+      body: typeof args.body === 'string' ? args.body : '',
+      quote: {
+        exact: verified.quoteExact,
+        prefix: verified.quotePrefix,
+        suffix: verified.quoteSuffix,
+      },
+      startOffset: verified.startOffset,
+      endOffset: verified.endOffset,
+      headingAnchor: verified.headingAnchor,
+      source: 'agent',
+      chatId: deps.plannerChatId ?? null,
+      aiModel: deps.plannerModelId ?? null,
+    },
+    { allowInk: false },
+  );
+  if (!normalized.ok) {
+    return { ok: false, error: normalized.message };
+  }
+
+  const v = normalized.value;
+  return {
+    ok: true,
+    vault,
+    relPath: noteInfo.relPath,
+    sidecarVersion: noteInfo.sidecarVersion,
+    verified,
+    normalized: v,
+    preview: {
+      vaultId: vault.id,
+      vaultName: vault.name,
+      path: noteInfo.relPath,
+      kind: v.kind,
+      calloutStyle: v.calloutStyle,
+      displayMode: v.displayMode,
+      color: v.color,
+      matchAll: v.matchAll,
+      title: v.title,
+      body: v.body,
+      quote: verified.quoteExact,
+      headingAnchor: verified.headingAnchor,
+      headingLabel: verified.headingLabel,
+    },
+  };
+}
+
 export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
   // ---- Read-only (PA-6 phase 3) ---------------------------------------------
   {
@@ -1713,7 +1939,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const requested = String(args.path ?? '');
       let real: string;
       try {
-        real = await resolveExistingPathWithin(deps, requested);
+        real = await resolveExistingPathWithin(deps, requested, { allowAnnotationRead: true });
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
@@ -2986,6 +3212,226 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
+    name: 'list_note_annotations',
+    description:
+      'Lists personal non-destructive annotations (highlights, remarks, callouts) on a specific note or across a Notes vault. ' +
+      'Returns id, note path, kind, callout style, display mode, color, title, body, quote, heading, source, and anchor status ' +
+      'with quote/title/body text fenced as untrusted data. Read-only and parallel-safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        path: {
+          type: 'string',
+          description:
+            'Optional vault-relative path to a Markdown note (e.g. "Projects/Roadmap.md"). Omit to list annotations across the vault.',
+        },
+        kind: {
+          type: 'string',
+          enum: [...ANNOTATION_KINDS],
+          description: 'Optional annotation kind filter: highlight, remark, callout, or ink.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of annotations to return (default 50, max 200).',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.noteAnnotations || !deps.docWorkspaces) {
+        return { content: 'Note annotations service is not available on this server.', isError: true };
+      }
+      const resolvedVault = resolveNotesVaultForTool(deps, args.vault);
+      if (!resolvedVault.ok) {
+        return { content: resolvedVault.error, isError: true };
+      }
+      const vaultWs = resolvedVault.vault;
+      const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : null;
+      const rawKind = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim() : null;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+          : 50;
+
+      try {
+        const res = deps.noteAnnotations.listDetailed(vaultWs.id, {
+          ...(rawPath ? { path: rawPath } : {}),
+          ...(rawKind ? { kind: rawKind } : {}),
+          limit,
+        });
+        const pathLabel = res.notePath ? ` | path=${JSON.stringify(res.notePath)}` : '';
+        const kindLabel = rawKind ? ` | kind=${rawKind}` : '';
+        const header =
+          `[list_note_annotations vault=${JSON.stringify(vaultWs.name)}${pathLabel}${kindLabel} | ` +
+          `count=${res.entries.length} | state=${res.sidecarState}]`;
+
+        if (res.sidecarState === 'invalid') {
+          return `${header}\nAnnotation sidecar is invalid and read-only: ${res.sidecarError ?? 'invalid format'}.`;
+        }
+        if (res.entries.length === 0) {
+          return `${header}\nNo matching annotations found.`;
+        }
+
+        const lines: string[] = [];
+        for (const entry of res.entries) {
+          const ann = entry.annotation;
+          const metaParts: string[] = [
+            `id=${ann.id}`,
+            `path=${JSON.stringify(entry.notePath)}`,
+            `kind=${ann.kind}`,
+            `color=${ann.color}`,
+          ];
+          if (ann.calloutStyle) metaParts.push(`style=${ann.calloutStyle}`);
+          if (ann.kind === 'callout') metaParts.push(`display=${ann.displayMode}`);
+          if (ann.matchAll) metaParts.push('matchAll=true');
+          if (ann.headingAnchor) metaParts.push(`heading=#${ann.headingAnchor}`);
+          metaParts.push(`source=${ann.source}`);
+          metaParts.push(`anchor=${entry.anchorStatus}`);
+          lines.push(`- ${metaParts.join(' | ')}`);
+          if (ann.quote.exact) {
+            lines.push(`  quote: ${ann.quote.exact.replace(/\r?\n/g, ' ')}`);
+          }
+          if (ann.title) {
+            lines.push(`  title: ${ann.title.replace(/\r?\n/g, ' ')}`);
+          }
+          if (ann.body) {
+            lines.push(`  body: ${ann.body.replace(/\r?\n/g, ' ')}`);
+          }
+        }
+
+        const fenced = wrapUntrustedFileFence(
+          `annotations:${vaultWs.name}${res.notePath ? `/${res.notePath}` : ''}`,
+          lines.join('\n'),
+          `planner-annotations:${vaultWs.id}:${res.notePath ?? '*'}:${rawKind ?? 'all'}`,
+        );
+        return `${header}\n${fenced}`;
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'create_note_annotation',
+    description:
+      'Creates a personal non-destructive annotation (highlight, remark, or callout) anchored to an exact quote in a ' +
+      'Notes vault Markdown file. Never modifies note Markdown bytes; writes to the git-synced sidecar under .annotations/ ' +
+      'and requires user approval. Always quote exact text from read_note/read_file; the server verifies the quote and ' +
+      'computes offsets/context/heading before asking the user to approve.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        path: {
+          type: 'string',
+          description: 'Vault-relative path to the Markdown note (e.g. "Projects/Roadmap.md").',
+        },
+        quote: {
+          type: 'string',
+          description: 'Exact text quoted from the note (as returned by read_note/read_file) to anchor the annotation to.',
+        },
+        kind: {
+          type: 'string',
+          enum: [...PHASE1_ANNOTATION_KINDS],
+          description: 'Annotation kind: "callout" (definitions/notes/tips/warnings), "remark" (margin note), or "highlight".',
+        },
+        calloutStyle: {
+          type: 'string',
+          enum: [...ANNOTATION_CALLOUT_STYLES],
+          description: 'Callout style when kind="callout": definition (default), note, tip, warning, or question.',
+        },
+        displayMode: {
+          type: 'string',
+          enum: [...ANNOTATION_DISPLAY_MODES],
+          description: 'Display mode when kind="callout": "popover" (default) or "inline" (card below the paragraph).',
+        },
+        matchAll: {
+          type: 'boolean',
+          description:
+            'When kind="callout" and quote is a single-line term (2..80 chars), highlight every occurrence in the note.',
+        },
+        color: {
+          type: 'string',
+          enum: [...ANNOTATION_COLORS],
+          description: 'Highlight/accent color: yellow, green, blue, pink, or purple.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional short title (used for callout headings).',
+        },
+        body: {
+          type: 'string',
+          description: 'Annotation body text in Markdown (required for remark and callout; optional for highlight).',
+        },
+      },
+      required: ['path', 'quote', 'kind'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      const prep = prepareNoteAnnotationCreateApproval(deps, args);
+      if (!prep.ok) {
+        return { content: prep.error, isError: true };
+      }
+      const { vault, relPath, verified, normalized, sidecarVersion } = prep;
+      try {
+        const created = await deps.noteAnnotations!.create(
+          vault.id,
+          {
+            path: relPath,
+            baseVersion: sidecarVersion,
+            kind: normalized.kind,
+            anchorType: 'text',
+            color: normalized.color,
+            calloutStyle: normalized.calloutStyle,
+            displayMode: normalized.displayMode,
+            matchAll: normalized.matchAll,
+            title: normalized.title,
+            body: normalized.body,
+            quote: {
+              exact: verified.quoteExact,
+              prefix: verified.quotePrefix,
+              suffix: verified.quoteSuffix,
+            },
+            startOffset: verified.startOffset,
+            endOffset: verified.endOffset,
+            headingAnchor: verified.headingAnchor,
+            source: 'agent',
+            chatId: deps.plannerChatId ?? null,
+            aiModel: deps.plannerModelId ?? null,
+          },
+          {
+            actor: {
+              kind: 'agent',
+              chatId: deps.plannerChatId ?? null,
+              turnId: deps.plannerTurnId ?? null,
+              toolUseId: deps.plannerToolUseId ?? null,
+            },
+          },
+        );
+        const ann = created.annotation;
+        const stylePart = ann.calloutStyle ? ` (${ann.calloutStyle})` : '';
+        const headingPart = ann.headingAnchor ? ` under #${ann.headingAnchor}` : '';
+        return (
+          `Created ${ann.kind}${stylePart} annotation ${ann.id} on ${relPath}${headingPart} ` +
+          `[vault=${JSON.stringify(vault.name)}, color=${ann.color}, display=${ann.displayMode}` +
+          `${ann.matchAll ? ', matchAll=true' : ''}, source=${ann.source}].`
+        );
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
     name: 'grep_files',
     description:
       'Exact or regex pattern search over file lines under a directory. Uses ripgrep when it is installed (regex ' +
@@ -3096,6 +3542,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '!.pocketagent*',
           '--glob',
           '!.pocketagent*/**',
+          '--glob',
+          '!.annotations',
+          '--glob',
+          '!.annotations/**',
         );
         if (context > 0) argv.push('--context', String(context));
         argv.push('-e', pattern, '.');
@@ -3120,6 +3570,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '--exclude-dir=.obsidian',
           '--exclude-dir=.worktrees',
           '--exclude-dir=.pocketagent*',
+          '--exclude-dir=.annotations',
           '--exclude-dir=node_modules',
           '--exclude=.pocketagent*',
         );
@@ -3310,6 +3761,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '.worktrees',
           '--exclude',
           '.pocketagent*',
+          '--exclude',
+          '.annotations',
           '--color=never',
           '--print0',
         ];
@@ -3340,6 +3793,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '-o',
           '-name',
           '.pocketagent*',
+          '-o',
+          '-name',
+          '.annotations',
           '-o',
           '-name',
           'node_modules',
@@ -6870,6 +7326,36 @@ async function executeShellCommand(
   const stat = await fs.stat(cwd).catch(() => null);
   if (!stat?.isDirectory()) return { content: `${cwd} is not a directory.`, isError: true };
 
+  // PA-281: Refuse shell commands targeting `.annotations/` in or around a
+  // registered doc workspace / Notes vault so sidecar schema & caps cannot be bypassed.
+  if (deps.docWorkspaces) {
+    const normalizedCmd = command.replace(/['"\\]/g, '');
+    const targetsAnnotations =
+      /(?:^|[^A-Za-z0-9_-])\.annotations(?=$|[^A-Za-z0-9_-])/i.test(command) ||
+      /(?:^|[^A-Za-z0-9_-])\.annotations(?=$|[^A-Za-z0-9_-])/i.test(normalizedCmd);
+    if (targetsAnnotations) {
+      const searchFilter = deps.docWorkspaces.createSearchFilter(cwd);
+      const hasDocContext =
+        Boolean(deps.docWorkspaceId) ||
+        searchFilter.hasRelevantWorkspaces ||
+        deps.docWorkspaces.list().some((ws) => {
+          try {
+            const wsReal = fsSync.realpathSync(ws.path);
+            return command.includes(ws.path) || command.includes(wsReal);
+          } catch {
+            return command.includes(ws.path);
+          }
+        });
+      if (hasDocContext) {
+        return {
+          content:
+            'Access to protected workspace metadata path .annotations/ is not allowed from bash/exec_command.',
+          isError: true,
+        };
+      }
+    }
+  }
+
   const configuredTimeoutSec = deps.commandTimeoutSeconds ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
   let timeoutSec = configuredTimeoutSec;
   if (typeof args.timeout === 'number' && Number.isFinite(args.timeout) && args.timeout > 0) {
@@ -8398,6 +8884,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'search_documents',
   'get_backlinks',
   'query_tasks',
+  'list_note_annotations',
   'grep_files',
   'find_files',
   'get_current_time',

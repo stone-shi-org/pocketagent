@@ -478,6 +478,43 @@ export const NOTE_TASK_INDEX_DDL = `
 `;
 
 /**
+ * PA-281 (Epic PA-280, Notes Annotations 1/5): Derived, content-addressed
+ * annotation index per Notes vault. Strictly derived from `<vault>/.annotations/`
+ * sidecar files — holds no data of record, short-circuits on matching sidecar
+ * `sha256`, and cascade-deletes when a vault is removed.
+ */
+export const NOTE_ANNOTATION_INDEX_DDL = `
+  CREATE TABLE IF NOT EXISTS note_annotation_file_state (
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    note_path      TEXT NOT NULL,
+    sidecar_sha256 TEXT NOT NULL,
+    state          TEXT NOT NULL DEFAULT 'ok',
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, note_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_annotation_file_state_ws_sha
+    ON note_annotation_file_state (workspace_id, sidecar_sha256);
+
+  CREATE TABLE IF NOT EXISTS note_annotation_index (
+    workspace_id   TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    note_path      TEXT NOT NULL,
+    id             TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    color          TEXT NOT NULL DEFAULT 'yellow',
+    callout_style  TEXT,
+    title          TEXT,
+    quote_excerpt  TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL,
+    sidecar_sha256 TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, note_path, id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_annotation_index_ws_updated
+    ON note_annotation_index (workspace_id, updated_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_note_annotation_index_ws_kind
+    ON note_annotation_index (workspace_id, kind, updated_at DESC, id DESC);
+`;
+
+/**
  * PA-195 (Notes 8): Persisted quick-capture idempotency ledger and daily-note
  * append hash chain.
  *
@@ -2640,6 +2677,8 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${CLIENT_ERRORS_DDL}
   `,
+  // PA-281 (Notes Annotations 1/5): derived per-vault annotation index tables.
+  NOTE_ANNOTATION_INDEX_DDL,
 ];
 
 /**
@@ -3265,6 +3304,8 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_LINK_INDEX_DDL);
   // PA-203 (Notes v2 Foundation), same positional-migration hazard: ensure task index tables exist.
   db.exec(NOTE_TASK_INDEX_DDL);
+  // PA-281 (Notes Annotations 1/5), same positional-migration hazard: ensure annotation index tables exist.
+  db.exec(NOTE_ANNOTATION_INDEX_DDL);
   const noteLinkColumns = new Set(
     (db.prepare('PRAGMA table_info(note_links)').all() as { name: string }[]).map(
       (column) => column.name,

@@ -107,6 +107,10 @@ export function classifyVaultEvent(event: NoteVaultEvent, state: EditorLiveState
     case 'config_changed':
       return [{ kind: 'refresh_config', version: event.version }];
 
+    case 'annotations_changed':
+      // PA-281: Annotation sidecar updates never modify note Markdown bytes or dirty drafts.
+      return [];
+
     case 'tree_changed':
       return [{ kind: 'refresh_tree' }];
 

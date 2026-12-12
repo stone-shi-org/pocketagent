@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import type { Readable } from 'node:stream';
-import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  BatchUpdateNoteAnnotationsRequest,
   CreateDayPlannerBlockRequest,
+  CreateNoteAnnotationRequest,
   CreateNoteRequest,
   CreateVaultRequest,
   CreateVaultWorktreeRequest,
+  DeleteNoteAnnotationRequest,
   DiscardVaultWorktreeRequest,
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
@@ -24,6 +27,7 @@ import {
   ToggleNoteTaskRequest,
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
+  UpdateNoteAnnotationRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
@@ -43,6 +47,7 @@ import {
 } from '../doc-workspaces/index.js';
 import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
 import { NotesIconError } from '../notes/icons.js';
+import { NoteAnnotationsError } from '../notes/annotations.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
@@ -61,6 +66,30 @@ import { openSseStream } from './sse.js';
 
 function noStore(reply: FastifyReply): FastifyReply {
   return reply.header('cache-control', 'no-store');
+}
+
+/**
+ * PA-281: Note annotation routes accept only browser cookie sessions and bound
+ * Hub credentials (`pah_`). External `pam_` / `pan_` / `phm_` / `pax_` bearer
+ * tokens are rejected with 401 by `app.ts`'s `onRequest` hook; this guard
+ * additionally refuses in-process MCP principals and Page Watch principals
+ * with 403.
+ */
+function refuseDisallowedAnnotationPrincipal(request: FastifyRequest, reply: FastifyReply): boolean {
+  if (
+    request.mcpPrincipal !== undefined ||
+    request.pageWatchPrincipal !== undefined ||
+    (!request.authSession && !request.hubPrincipal)
+  ) {
+    void reply.code(403).send({
+      error: {
+        code: 'forbidden',
+        message: 'Note annotations are only reachable with a browser session or bound Hub credential.',
+      },
+    });
+    return true;
+  }
+  return false;
 }
 
 function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never {
@@ -96,6 +125,15 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
       error: {
         code: err.code,
         message: err.message,
+      },
+    });
+  }
+  if (err instanceof NoteAnnotationsError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
       },
     });
   }
@@ -1095,6 +1133,130 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         confirmConflicts: parsed.data.confirmConflicts,
       });
       return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-281 (Notes Annotations 1/5): Sidecar CRUD & vault index listing ----
+  app.get('/api/notes/vaults/:id/annotations', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: unknown; all?: unknown; kind?: unknown; limit?: unknown };
+    try {
+      const isAll = query.all === '1' || query.all === 'true' || query.all === true;
+      if (isAll) {
+        const kind = typeof query.kind === 'string' && query.kind.trim() ? query.kind.trim() : undefined;
+        let limit: number | undefined;
+        if (query.limit !== undefined && query.limit !== '') {
+          const parsedLimit = Number(query.limit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+            return reply.code(400).send({
+              error: { code: 'bad_request', message: 'limit must be a positive integer.' },
+            });
+          }
+          limit = parsedLimit;
+        }
+        const res = app.pocket.noteAnnotations.listAll(id, { kind, limit });
+        return noStore(reply).send(res);
+      }
+
+      const rawPath = typeof query.path === 'string' ? query.path.trim() : '';
+      if (!rawPath) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Missing required path query parameter (or pass all=1).' },
+        });
+      }
+      const res = app.pocket.noteAnnotations.listForNote(id, rawPath);
+      return noStore(reply).send(res);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post(
+    '/api/notes/vaults/:id/annotations',
+    { bodyLimit: 2_500_000 },
+    async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = CreateNoteAnnotationRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+        });
+      }
+      try {
+        const res = await app.pocket.noteAnnotations.create(id, parsed.data);
+        return noStore(reply).code(201).send(res);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/notes/vaults/:id/annotations',
+    { bodyLimit: 2_500_000 },
+    async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = BatchUpdateNoteAnnotationsRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+        });
+      }
+      try {
+        const res = await app.pocket.noteAnnotations.batchUpdate(id, parsed.data);
+        return noStore(reply).send(res);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/notes/vaults/:id/annotations/:annId',
+    { bodyLimit: 2_500_000 },
+    async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id, annId } = request.params as { id: string; annId: string };
+      const parsed = UpdateNoteAnnotationRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+        });
+      }
+      try {
+        const res = await app.pocket.noteAnnotations.update(id, annId, parsed.data);
+        return noStore(reply).send(res);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  app.delete('/api/notes/vaults/:id/annotations/:annId', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id, annId } = request.params as { id: string; annId: string };
+    const query = (request.query ?? {}) as { path?: unknown; baseVersion?: unknown };
+    const bodyObj =
+      request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+        ? (request.body as { path?: unknown; baseVersion?: unknown })
+        : {};
+    const parsed = DeleteNoteAnnotationRequest.safeParse({
+      path: bodyObj.path ?? query.path,
+      baseVersion: bodyObj.baseVersion ?? query.baseVersion,
+    });
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid delete parameters.' },
+      });
+    }
+    try {
+      const res = await app.pocket.noteAnnotations.remove(id, annId, parsed.data);
+      return noStore(reply).send(res);
     } catch (err) {
       return mapNotesError(reply, err);
     }

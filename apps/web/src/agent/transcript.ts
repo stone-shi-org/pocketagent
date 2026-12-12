@@ -14,6 +14,7 @@ import type {
   EffortLevel,
   ModelInfo,
   NotePromptContext,
+  NoteSelectionAnchor,
   PageBlock,
   PageDeltaSource,
   PageWatchSpeaker,
@@ -71,6 +72,8 @@ export interface TextItem {
   /** PA-191: verbatim prompt text including the trailing note-context block so
       expanding the turn header or copying always shows the exact text sent. */
   rawText?: string;
+  /** PA-284: planner-only Read-mode selection anchor provenance persisted on `user_prompt`. */
+  selectionAnchor?: NoteSelectionAnchor;
 }
 
 export interface PromptFileChip {
@@ -364,6 +367,7 @@ export function applyEvent(state: TranscriptState, event: AgentEvent): Transcrip
             ...(view.files.length > 0 ? { files: view.files } : {}),
             ...(view.noteContext ? { noteContext: view.noteContext } : {}),
             ...(view.rawText !== undefined ? { rawText: view.rawText } : {}),
+            ...(event.selectionAnchor ? { selectionAnchor: event.selectionAnchor } : {}),
           },
         ],
       };

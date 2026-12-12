@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PromptImage } from './prompt-image.js';
 import { PromptAttachment } from './prompt-attachment.js';
 import { PageBlock, PageDeltaSource, PageWatchSpeaker } from './page-watch.js';
+import { NoteSelectionAnchor } from './note-annotations.js';
 
 /**
  * Normalized agent events.
@@ -282,6 +283,10 @@ export const UserPromptEvent = z.object({
   /** PA-136: non-image files the turn attached, as they landed. Metadata
       only — the bytes are on disk at `path`, never in a transcript. */
   attachments: z.array(PromptAttachment).optional(),
+  /** PA-284: planner-only selection anchor provenance captured when a user
+      prompt was sent with Read-mode selection context. Never sent to the LLM;
+      powers the "Annotate" button on assistant replies across reloads. */
+  selectionAnchor: NoteSelectionAnchor.optional(),
 });
 
 /**

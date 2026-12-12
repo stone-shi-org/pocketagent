@@ -4,6 +4,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   appendTimestampedCapture,
+  isAnnotationInkJsonPath,
+  isAnnotationSidecarJsonPath,
+  isAnnotationSidecarOrInkPath,
+  mergeAnnotationInkFiles,
+  mergeAnnotationSidecars,
+  noteRelPathFromSidecarPath,
   VAULT_CONFIG_REL_PATH,
   VAULT_CUSTOM_ICONS_DIR,
   type DocWorkspace,
@@ -117,6 +123,8 @@ export interface NotesSyncServiceOptions {
   sweepTickMs?: number;
   /** Optional callback to invalidate GitStatusTracker cache after sync/merge. */
   onGitChanged?: (vaultRealPath: string) => void;
+  /** PA-281: Optional callback to reconcile annotation sidecar index/SSE after pull/merge. */
+  onAnnotationsSynced?: (vaultId: string) => void;
   /** Extra env overrides for git subprocesses (test seam). */
   gitEnvOverrides?: Record<string, string>;
   logger?: {
@@ -328,6 +336,7 @@ export class NotesSyncService {
   private readonly enableInterval: boolean;
   private readonly sweepTickMs: number;
   private readonly onGitChanged?: (vaultRealPath: string) => void;
+  private readonly onAnnotationsSynced?: (vaultId: string) => void;
   private readonly gitEnvOverrides?: Record<string, string>;
   private readonly logger?: NotesSyncServiceOptions['logger'];
 
@@ -373,6 +382,7 @@ export class NotesSyncService {
     this.enableInterval = opts.enableInterval ?? true;
     this.sweepTickMs = opts.sweepTickMs ?? DEFAULT_SWEEP_TICK_MS;
     this.onGitChanged = opts.onGitChanged;
+    this.onAnnotationsSynced = opts.onAnnotationsSynced;
     this.gitEnvOverrides = opts.gitEnvOverrides;
     this.logger = opts.logger;
   }
@@ -1440,9 +1450,10 @@ export class NotesSyncService {
   private async filterStageablePaths(
     vaultRealPath: string,
     relPaths: readonly string[],
-    opts?: { allowVaultConfig?: boolean },
+    opts?: { allowVaultConfig?: boolean; allowAnnotations?: boolean },
   ): Promise<string[]> {
     const allowVaultConfig = opts?.allowVaultConfig === true;
+    const allowAnnotations = opts?.allowAnnotations !== false;
     const normalized = [
       ...new Set(
         relPaths
@@ -1452,6 +1463,7 @@ export class NotesSyncService {
               p &&
               !isObsidianPath(p) &&
               (!isProtectedWorkspacePath(p) ||
+                (allowAnnotations && isAnnotationSidecarOrInkPath(p)) ||
                 (allowVaultConfig &&
                   (p === VAULT_CONFIG_REL_PATH || p.startsWith(`${VAULT_CUSTOM_ICONS_DIR}/`)))),
           ),
@@ -1500,7 +1512,7 @@ export class NotesSyncService {
     relPaths: readonly string[],
     message: string,
     heldLockToken?: VaultWriteLockToken,
-    opts?: { allowVaultConfig?: boolean },
+    opts?: { allowVaultConfig?: boolean; allowAnnotations?: boolean },
   ): Promise<string | null> {
     const existingRow = readNoteVaultSync(this.db, vaultId);
     if (parseConflictJson(existingRow?.conflict_json ?? null)) {
@@ -1526,6 +1538,7 @@ export class NotesSyncService {
 
           const stageList = await this.filterStageablePaths(vaultRealPath, relPaths, {
             allowVaultConfig: opts?.allowVaultConfig,
+            allowAnnotations: opts?.allowAnnotations,
           });
           if (stageList.length === 0) return null;
 
@@ -2039,7 +2052,7 @@ export class NotesSyncService {
                   const unmerged = inMerge ? await this.listUnmergedPaths(vaultRealPath) : [];
                   if (inMerge && unmerged.length > 0 && remoteSha) {
                     const sortedPaths = [...unmerged].sort();
-                    const autoMerged = await this.tryAutoMergeDailyCaptureConflict(
+                    let autoMerged = await this.tryAutoMergeDailyCaptureConflict(
                       vaultId,
                       vaultRealPath,
                       gitDir,
@@ -2049,6 +2062,18 @@ export class NotesSyncService {
                       remoteSha,
                       baseSha,
                     );
+                    if (!autoMerged) {
+                      autoMerged = await this.tryAutoMergeAnnotationSidecarConflicts(
+                        vaultId,
+                        vaultRealPath,
+                        gitDir,
+                        'merge',
+                        sortedPaths,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                      );
+                    }
                     if (!autoMerged) {
                       const conflictFiles = await this.classifyConflictFiles(
                         vaultRealPath,
@@ -2125,7 +2150,7 @@ export class NotesSyncService {
                       remoteSha,
                     );
                     const allPaths = [...new Set([...unmerged, ...extraPaths])].sort();
-                    const autoMerged = await this.tryAutoMergeDailyCaptureConflict(
+                    let autoMerged = await this.tryAutoMergeDailyCaptureConflict(
                       vaultId,
                       vaultRealPath,
                       gitDir,
@@ -2135,6 +2160,18 @@ export class NotesSyncService {
                       remoteSha,
                       baseSha,
                     );
+                    if (!autoMerged) {
+                      autoMerged = await this.tryAutoMergeAnnotationSidecarConflicts(
+                        vaultId,
+                        vaultRealPath,
+                        gitDir,
+                        'rebase',
+                        allPaths,
+                        localHeadSha,
+                        remoteSha,
+                        baseSha,
+                      );
+                    }
                     if (!autoMerged) {
                       const conflictFiles = await this.classifyConflictFiles(
                         vaultRealPath,
@@ -2204,6 +2241,7 @@ export class NotesSyncService {
         const headAfterPull = gitInfo.status.headOid;
         if (headAfterPull && headAfterPull !== headBeforePull) {
           await this.docWorkspaces.rescanAndRetryWatcher(vaultId).catch(() => undefined);
+          this.onAnnotationsSynced?.(vaultId);
         }
 
         let pushPlan: Phase3PushPlan | null = null;
@@ -2902,6 +2940,171 @@ export class NotesSyncService {
       this.logger?.debug?.(
         { err: cleanGitError(err), vaultId, relPath },
         'daily quick-capture auto-merge fell back to manual conflict resolution',
+      );
+      return false;
+    }
+  }
+
+  /**
+   * PA-281 (Notes Annotations 1/5): Second documented exception to "sync never
+   * auto-resolves conflicts" (after PA-195's `tryAutoMergeDailyCaptureConflict`).
+   *
+   * Auto-merges ONLY when EVERY conflicted path is a valid annotation sidecar
+   * (`.annotations/<note>.json`) or ink stroke file (`.annotations/<note>.ink/<id>.json`).
+   * Any conflict touching even a single non-sidecar path (e.g. a `.md` note)
+   * returns `false` immediately so PA-190's conflict-pause runs unchanged (no
+   * partial auto-merge).
+   *
+   * For each conflicted sidecar: parses ours/theirs/base, unions records by ULID
+   * `id`, resolves same-`id` conflicts by newer `updatedAt` (exact tie:
+   * lexicographically larger canonical serialized record), and resolves tombstone
+   * vs edit by newer `updatedAt`. Invalid JSON, newer schema version, or cap
+   * overflow on ANY side falls back immediately to PA-190's conflict pause.
+   */
+  private async tryAutoMergeAnnotationSidecarConflicts(
+    vaultId: string,
+    vaultRealPath: string,
+    gitDir: string | null,
+    inProgressOp: 'rebase' | 'merge',
+    allPaths: readonly string[],
+    localHeadSha: string,
+    remoteSha: string,
+    baseSha: string | null,
+  ): Promise<boolean> {
+    if (allPaths.length === 0) return false;
+    if (!allPaths.every((p) => isAnnotationSidecarOrInkPath(p))) {
+      return false;
+    }
+
+    const mergedPayloads = new Map<string, string>();
+    const absPaths: string[] = [];
+
+    for (const relPath of allPaths) {
+      let abs: string;
+      try {
+        abs = this.assertContainedRelPath(vaultRealPath, relPath);
+      } catch {
+        return false;
+      }
+
+      const localBuf = await this.readGitBlob(vaultRealPath, localHeadSha, relPath);
+      const remoteBuf = await this.readGitBlob(vaultRealPath, remoteSha, relPath);
+      const baseBuf = baseSha ? await this.readGitBlob(vaultRealPath, baseSha, relPath) : null;
+
+      if (localBuf === null || remoteBuf === null) return false;
+      if (isBinaryBuffer(localBuf) || isBinaryBuffer(remoteBuf)) return false;
+      if (baseBuf !== null && isBinaryBuffer(baseBuf)) return false;
+
+      const oursRaw = localBuf.toString('utf8');
+      const theirsRaw = remoteBuf.toString('utf8');
+      const baseRaw = baseBuf !== null ? baseBuf.toString('utf8') : null;
+
+      if (
+        !Buffer.from(oursRaw, 'utf8').equals(localBuf) ||
+        !Buffer.from(theirsRaw, 'utf8').equals(remoteBuf) ||
+        (baseBuf !== null && baseRaw !== null && !Buffer.from(baseRaw, 'utf8').equals(baseBuf))
+      ) {
+        return false;
+      }
+
+      if (isAnnotationSidecarJsonPath(relPath)) {
+        const noteRelPath = noteRelPathFromSidecarPath(relPath);
+        if (!noteRelPath) return false;
+        const merged = mergeAnnotationSidecars({
+          oursRaw,
+          theirsRaw,
+          baseRaw,
+          noteRelPath,
+          nowMs: Date.now(),
+        });
+        if (!merged.ok) {
+          this.logger?.debug?.(
+            { vaultId, relPath, reason: merged.reason },
+            'annotation sidecar auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        mergedPayloads.set(relPath, merged.serialized);
+        absPaths.push(abs);
+      } else if (isAnnotationInkJsonPath(relPath)) {
+        const merged = mergeAnnotationInkFiles({ oursRaw, theirsRaw });
+        if (!merged.ok) {
+          this.logger?.debug?.(
+            { vaultId, relPath, reason: merged.reason },
+            'annotation ink auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        mergedPayloads.set(relPath, merged.serialized);
+        absPaths.push(abs);
+      } else {
+        return false;
+      }
+    }
+
+    // Abort the failed rebase/merge back to clean `localHeadSha`, then record a
+    // clean 2-parent merge commit with `remoteSha` applying the merged sidecars.
+    await this.runGit(vaultRealPath, [inProgressOp, '--abort']).catch(() => undefined);
+
+    const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
+    let mergeStarted = false;
+    try {
+      try {
+        await this.runGit(vaultRealPath, [...identityArgs, 'merge', '--no-commit', '--no-ff', remoteSha]);
+        mergeStarted = true;
+      } catch {
+        mergeStarted = gitDir !== null && (await pathExists(path.join(gitDir, 'MERGE_HEAD')));
+        if (!mergeStarted) {
+          return false;
+        }
+      }
+
+      const actualUnmerged = await this.listUnmergedPaths(vaultRealPath);
+      if (actualUnmerged.some((p) => !mergedPayloads.has(p))) {
+        await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+        return false;
+      }
+
+      await this.docWorkspaces.withFileMutationLocks(absPaths, vaultId, async () => {
+        for (const [relPath, serialized] of mergedPayloads) {
+          const abs = this.assertContainedRelPath(vaultRealPath, relPath);
+          await fsp.mkdir(path.dirname(abs), { recursive: true });
+          const tmp = `${abs}.merge.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+          try {
+            await fsp.writeFile(tmp, serialized, 'utf8');
+            await fsp.rename(tmp, abs);
+          } catch (ioErr) {
+            await fsp.rm(tmp, { force: true }).catch(() => undefined);
+            throw ioErr;
+          }
+        }
+      });
+
+      await this.runGit(vaultRealPath, ['add', '--', ...mergedPayloads.keys()]);
+
+      const remaining = await this.listUnmergedPaths(vaultRealPath);
+      if (remaining.length > 0) {
+        await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+        return false;
+      }
+
+      await this.commitChanges(
+        vaultRealPath,
+        `Vault sync: merge annotation sidecars (${mergedPayloads.size} ${mergedPayloads.size === 1 ? 'file' : 'files'})`,
+      );
+      this.onAnnotationsSynced?.(vaultId);
+      this.logger?.info?.(
+        { vaultId, mergedCount: mergedPayloads.size },
+        'auto-merged annotation sidecar conflict with remote',
+      );
+      return true;
+    } catch (err) {
+      if (mergeStarted || (gitDir !== null && (await pathExists(path.join(gitDir, 'MERGE_HEAD'))))) {
+        await this.runGit(vaultRealPath, ['merge', '--abort']).catch(() => undefined);
+      }
+      this.logger?.debug?.(
+        { err: cleanGitError(err), vaultId },
+        'annotation sidecar auto-merge fell back to manual conflict resolution',
       );
       return false;
     }

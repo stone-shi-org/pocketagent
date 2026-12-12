@@ -16,6 +16,10 @@ import { renderMarkdown } from '../agent/markdown.js';
 import { planFromToolInput } from '../agent/plan.js';
 import { DocRedlineView } from './DocRedlineView.js';
 import { Icon } from './Icon.js';
+import {
+  annotationPreviewFromToolInput,
+  NoteAnnotationApprovalPreview,
+} from './annotations/NoteAnnotationApprovalPreview.js';
 
 interface Props {
   request: PermissionRequestEvent;
@@ -95,7 +99,9 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
   const badge = isQuestion ? 'Question' : plan ? 'Plan ready' : 'Approval needed';
 
   const redline = isQuestion || plan ? null : redlineFromToolInput(request.toolName, request.input);
-  const diff = isQuestion || plan ? null : diffFromToolInput(request.toolName, request.input);
+  const annotationPreview =
+    isQuestion || plan || redline ? null : annotationPreviewFromToolInput(request.toolName, request.input);
+  const diff = isQuestion || plan || annotationPreview ? null : diffFromToolInput(request.toolName, request.input);
   const lines = diff ? collapseContext(diffLines(diff.before, diff.after), 2) : null;
   const effectiveReason = request.reason ?? lockWarningFromToolInput(request.input);
 
@@ -157,7 +163,11 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
           <DocRedlineView blocks={redline} className="approval-diff" />
         )}
 
-        {!isQuestion && !plan && !redline && lines && (
+        {!isQuestion && !plan && !redline && annotationPreview && (
+          <NoteAnnotationApprovalPreview preview={annotationPreview} />
+        )}
+
+        {!isQuestion && !plan && !redline && !annotationPreview && lines && (
           <div className="approval-diff diff">
             {lines.map((line, index) =>
               line === null ? (
@@ -176,7 +186,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
           </div>
         )}
 
-        {!isQuestion && !plan && !redline && !lines && (
+        {!isQuestion && !plan && !redline && !annotationPreview && !lines && (
           <pre className="approval-input">{JSON.stringify(request.input, null, 2).slice(0, 1200)}</pre>
         )}
 

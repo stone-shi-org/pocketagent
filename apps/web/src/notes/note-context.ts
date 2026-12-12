@@ -2,6 +2,7 @@ import {
   clampSelectionText,
   MAX_NOTE_CONTEXT_SELECTION_CHARS,
   type NotePromptContext,
+  type NoteSelectionAnchor,
   type NoteSelectionContext,
 } from '@pocketagent/protocol';
 
@@ -18,6 +19,8 @@ export interface ActiveNoteContext {
   selection: NoteSelectionContext | null;
   /** Whether the selection chip is attached (can be dismissed before sending). */
   includeSelection: boolean;
+  /** PA-284: Anchored Read-mode selection metadata for Ask AI → Annotate. */
+  selectionAnchor?: NoteSelectionAnchor | null;
 }
 
 /**
@@ -35,6 +38,24 @@ export function buildEffectiveNotePromptContext(
       : null;
   if (!notePath && !selection) return null;
   return { notePath, selection };
+}
+
+/**
+ * PA-284: Returns the active Read-mode `NoteSelectionAnchor` iff the selection
+ * note-context chip is currently attached and matches the active selection.
+ */
+export function buildEffectiveSelectionAnchor(
+  active: ActiveNoteContext | null | undefined,
+): NoteSelectionAnchor | null {
+  if (!active || !active.includeSelection || !active.selection || !active.selection.text.length) {
+    return null;
+  }
+  const anchor = active.selectionAnchor ?? null;
+  if (!anchor || !anchor.exact.trim()) return null;
+  if (active.selection.notePath && anchor.notePath !== active.selection.notePath) {
+    return null;
+  }
+  return anchor;
 }
 
 /**

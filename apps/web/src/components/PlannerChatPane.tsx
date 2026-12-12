@@ -7,6 +7,8 @@ import type {
   DocWorkspaceExtractionProgress,
   EffortLevel,
   ModelInfo,
+  NoteAnnotation,
+  NoteSelectionAnchor,
   PlannerChat,
   PlannerContextPreviewResponse,
   PlannerLiveProvider,
@@ -27,6 +29,7 @@ import {
   effectivePlannerStarterPrompts,
   isPlannerChatActive,
   isPlannerChatWaiting,
+  parseNoteContextBlock,
   plannerModelSupportsImages,
   type PlannerStarterPrompt,
 } from '@pocketagent/protocol';
@@ -45,7 +48,7 @@ import {
 } from './BackgroundTasksBar.js';
 import { Transcript } from './Transcript.js';
 import { PinnedNotesPane } from './PinnedNotesPane.js';
-import { PromptBox } from './PromptBox.js';
+import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
@@ -89,8 +92,22 @@ import { getGeminiLivePref, setGeminiLivePref } from '../agent/voice-prefs.js';
 import { ArtifactHrefContext, AttachmentHrefContext } from './FileChips.js';
 import { DocRedlineView } from './DocRedlineView.js';
 import { diffFromToolInput, diffLines, lockWarningFromToolInput, redlineFromToolInput } from '../agent/diff.js';
-import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
+import {
+  buildEffectiveNotePromptContext,
+  buildEffectiveSelectionAnchor,
+  type ActiveNoteContext,
+} from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
+import { AskAiAnnotatePopover } from './annotations/AskAiAnnotatePopover.js';
+import {
+  annotationPreviewFromToolInput,
+  NoteAnnotationApprovalPreview,
+} from './annotations/NoteAnnotationApprovalPreview.js';
+import {
+  resolveAnnotatedJumpAction,
+  type ResolvedTurnSelectionAnchor,
+} from './annotations/ask-ai-helpers.js';
+import type { AnchoredRect } from './annotations/helpers.js';
 
 
 
@@ -158,10 +175,19 @@ export interface PlannerChatPaneProps {
   onRestoreNoteChip?: () => void;
   /** PA-191: notified when a prompt is sent so one-shot note selection chips clear. */
   onPromptSent?: () => void;
+  /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
+  pendingInlineImage?: PendingInlineImageAttachment | null;
+  onConsumePendingInlineImage?: (seq: number) => void;
   /** Optional override for empty-chat starter prompt chips. */
   starterPrompts?: readonly { label: string; prompt: string }[];
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  /** PA-284: Notes vault Ask AI → Annotate bridge. */
+  activeVaultId?: string | null;
+  activeNotePath?: string | null;
+  onAnnotationsChanged?: () => void;
+  onFocusAnnotation?: (ann: NoteAnnotation) => void;
+  onOpenNoteWithHeading?: (relPath: string, heading?: string | null) => void;
   onUndoTurnCompleted?: () => void;
   onTurnComplete?: () => void;
   onStatusChange?: (info: {
@@ -391,9 +417,16 @@ export function PlannerChatPane({
   onDismissSelectionChip,
   onRestoreNoteChip,
   onPromptSent,
+  pendingInlineImage = null,
+  onConsumePendingInlineImage,
   starterPrompts: starterPromptsOverride,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
+  activeVaultId = null,
+  activeNotePath = null,
+  onAnnotationsChanged,
+  onFocusAnnotation,
+  onOpenNoteWithHeading,
   onUndoTurnCompleted,
   onTurnComplete,
   onStatusChange,
@@ -456,6 +489,20 @@ export function PlannerChatPane({
   const [cancellingTimer, setCancellingTimer] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // PA-284: Ask AI → Annotate popover & per-reply annotated tracking.
+  const [annotatePopover, setAnnotatePopover] = useState<{
+    itemKey: string;
+    body: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  } | null>(null);
+  const [annotatedByItemKey, setAnnotatedByItemKey] = useState<
+    Record<string, { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }>
+  >({});
+  useEffect(() => {
+    setAnnotatePopover(null);
+    setAnnotatedByItemKey({});
+  }, [chatId]);
   // PA-128: Workspace artifacts side panel state
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [artifacts, setArtifacts] = useState<PlannerArtifact[]>([]);
@@ -1545,7 +1592,12 @@ export function PlannerChatPane({
 
   /** PA-122: a message for a busy chat goes into its queue, and is read by
       the agent after its current step (or as the next turn). */
-  const queueMessage = (content: string, image?: PromptImage, attachments?: string[]): boolean => {
+  const queueMessage = (
+    content: string,
+    image?: PromptImage,
+    attachments?: string[],
+    selectionAnchor?: NoteSelectionAnchor | null,
+  ): boolean => {
     setError(null);
     void (async () => {
       try {
@@ -1554,6 +1606,7 @@ export function PlannerChatPane({
           image,
           ...(attachments && attachments.length > 0 ? { attachments } : {}),
           voiceMode: pipelineLiveActive,
+          ...(selectionAnchor ? { selectionAnchor } : {}),
         });
         setQueued(res.queuedPrompts);
       } catch (err) {
@@ -1609,10 +1662,16 @@ export function PlannerChatPane({
       }
     }
     if (!trimmed && !hasMedia) return false;
+    // PA-284: Capture selection anchor provenance whenever this prompt carries
+    // selection note-context (never sent to the LLM; persisted on `user_prompt`).
+    const effectiveSelectionAnchor =
+      parseNoteContextBlock(trimmed).noteContext?.selection
+        ? buildEffectiveSelectionAnchor(noteContext)
+        : null;
     if (isChatBusy || pending !== null) {
       // Slash commands act on the chat now; they are not messages to queue.
       if (!hasMedia && trimmed.startsWith('/')) return false;
-      return queueMessage(trimmed, image, files);
+      return queueMessage(trimmed, image, files, effectiveSelectionAnchor);
     }
 
     // Handle slash commands without sending to LLM:
@@ -1731,6 +1790,7 @@ export function PlannerChatPane({
             voiceMode: pipelineLiveActive,
             effort: chat?.lastEffort ?? undefined,
             thinking: chat?.thinkingEnabled !== false,
+            ...(effectiveSelectionAnchor ? { selectionAnchor: effectiveSelectionAnchor } : {}),
           },
           onActiveStreamEvent,
           controller.signal,
@@ -1749,7 +1809,7 @@ export function PlannerChatPane({
         // PA-122: a turn began on the server first (a subagent waking the
         // chat, say) — queue the message behind it instead of losing it.
         if (err instanceof ApiError && err.code === 'busy') {
-          queueMessage(trimmed, image, files);
+          queueMessage(trimmed, image, files, effectiveSelectionAnchor);
           return;
         }
         onApiError(err);
@@ -2504,6 +2564,30 @@ export function PlannerChatPane({
               onOpenChangedFileDiff={onOpenChangedFileDiff}
               pinnedNoteKey={pinnedNote?.messageKey ?? null}
               onPinNotes={handleTogglePinNotes}
+              activeVaultId={activeVaultId ?? lockedDocWorkspaceId ?? chat?.docWorkspaceId ?? null}
+              activeNotePath={activeNotePath ?? noteContext?.notePath ?? null}
+              annotatedByItemKey={annotatedByItemKey}
+              onAnnotateReply={
+                activeVaultId || lockedDocWorkspaceId || chat?.docWorkspaceId
+                  ? ({ itemKey, text, resolved, anchorRect }) =>
+                      setAnnotatePopover({ itemKey, body: text, resolved, anchorRect })
+                  : undefined
+              }
+              onClickAnnotatedReply={({ annotation, anchor }) => {
+                const action = resolveAnnotatedJumpAction({
+                  annotation,
+                  anchor,
+                  activeVaultId: activeVaultId ?? lockedDocWorkspaceId ?? chat?.docWorkspaceId ?? null,
+                  activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
+                });
+                if (action.type === 'focus') {
+                  onFocusAnnotation?.(action.annotation);
+                } else if (onOpenNoteWithHeading) {
+                  onOpenNoteWithHeading(action.notePath, action.headingAnchor);
+                } else {
+                  onOpenChangedFileNote?.(action.notePath);
+                }
+              }}
             />
           </ArtifactHrefContext.Provider>
         </AttachmentHrefContext.Provider>
@@ -2530,7 +2614,10 @@ export function PlannerChatPane({
 
       {pending && (() => {
         const approvalRedline = redlineFromToolInput(pending.toolName, pending.input);
-        const approvalDiff = diffFromToolInput(pending.toolName, pending.input);
+        const approvalAnnotation = approvalRedline
+          ? null
+          : annotationPreviewFromToolInput(pending.toolName, pending.input);
+        const approvalDiff = approvalRedline || approvalAnnotation ? null : diffFromToolInput(pending.toolName, pending.input);
         const diffLinesList = approvalDiff ? diffLines(approvalDiff.before, approvalDiff.after) : null;
         const approvalWarning = pending.reason ?? lockWarningFromToolInput(pending.input);
         const cleanInput =
@@ -2556,6 +2643,8 @@ export function PlannerChatPane({
             )}
             {approvalRedline && approvalRedline.length > 0 ? (
               <DocRedlineView blocks={approvalRedline} />
+            ) : approvalAnnotation ? (
+              <NoteAnnotationApprovalPreview preview={approvalAnnotation} />
             ) : diffLinesList && diffLinesList.length > 0 ? (
               <div className="approval-diff diff">
                 {diffLinesList.map((l, idx) => (
@@ -2566,7 +2655,9 @@ export function PlannerChatPane({
                 ))}
               </div>
             ) : null}
-            <pre className="planner-approval-args">{JSON.stringify(cleanInput, null, 2)}</pre>
+            {!approvalAnnotation && (
+              <pre className="planner-approval-args">{JSON.stringify(cleanInput, null, 2)}</pre>
+            )}
             <div className="planner-approval-actions">
               <button type="button" className="planner-btn" disabled={sending} onClick={() => decide('allow_once')}>
                 Allow once
@@ -2786,6 +2877,8 @@ export function PlannerChatPane({
         onDismissSelectionChip={onDismissSelectionChip}
         onRestoreNoteChip={onRestoreNoteChip}
         onPromptSent={onPromptSent}
+        pendingInlineImage={pendingInlineImage}
+        onConsumePendingInlineImage={onConsumePendingInlineImage}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled
@@ -2968,6 +3061,29 @@ export function PlannerChatPane({
           busy={deletingArtifact}
           onConfirm={() => void handleDeleteArtifact()}
           onCancel={() => setPendingDeleteArtifact(null)}
+        />
+      )}
+
+      {annotatePopover && (
+        <AskAiAnnotatePopover
+          api={api}
+          anchor={annotatePopover.resolved.anchor}
+          isFollowUp={annotatePopover.resolved.isFollowUp}
+          initialBody={annotatePopover.body}
+          chatId={chatId}
+          aiModel={selectedModel?.modelId ?? chat?.lastModelId ?? null}
+          anchorRect={annotatePopover.anchorRect}
+          onAnnotationsChanged={onAnnotationsChanged}
+          onSaved={(annotation) => {
+            const targetKey = annotatePopover.itemKey;
+            const targetAnchor = annotatePopover.resolved.anchor;
+            setAnnotatedByItemKey((prev) => ({
+              ...prev,
+              [targetKey]: { annotation, anchor: targetAnchor },
+            }));
+            setAnnotatePopover(null);
+          }}
+          onClose={() => setAnnotatePopover(null)}
         />
       )}
 

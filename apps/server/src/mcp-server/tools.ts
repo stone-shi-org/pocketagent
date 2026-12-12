@@ -8,6 +8,7 @@ import {
   MAX_ATTACHMENTS_PER_PROMPT,
   MAX_MCP_ATTACHMENT_BYTES,
   MCP_SERVER_PATH,
+  NoteAnnotationKind,
   type AgentInfo,
   type HostCapabilities,
   type McpDispatchOrigin,
@@ -983,6 +984,103 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
               })),
             }
           : {}),
+      };
+    },
+  },
+  {
+    name: 'list_note_annotations',
+    scope: 'read',
+    title: 'List personal annotations in a Notes vault',
+    description:
+      'List personal non-destructive annotations (highlights, remarks, callouts) on a specific note or across a Notes vault, ' +
+      'including id, note path, kind, callout style, title, body, quote, heading, source, and computed anchor status. ' +
+      'All quote, title, and body text is wrapped in an untrusted-data fence. Read-only: MCP never creates, updates, or deletes annotations.',
+    input: {
+      vault: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Vault id or name from list_vaults / search_notes. Optional when a single Notes vault is registered.'),
+      path: z
+        .string()
+        .trim()
+        .min(1)
+        .max(1024)
+        .optional()
+        .describe('Optional vault-relative path to a Markdown note (e.g. "projects/roadmap.md"). Omit to list across the vault.'),
+      kind: NoteAnnotationKind.optional().describe('Optional kind filter: highlight, remark, callout, or ink.'),
+      limit: limit(200, 50),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      let vaultWs;
+      if (typeof args.vault === 'string' && args.vault.trim()) {
+        vaultWs = deps.pocket.notesVaults.resolveVault(args.vault.trim());
+      } else {
+        const allVaults = deps.pocket.docWorkspaces.list('notes');
+        if (allVaults.length === 1) {
+          vaultWs = allVaults[0]!;
+        } else if (allVaults.length === 0) {
+          throw new Error('No Notes vaults are registered on this host.');
+        } else {
+          throw new Error(
+            `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). Pass "vault" to specify which vault to query.`,
+          );
+        }
+      }
+
+      const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : null;
+      const rawKind = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim() : null;
+      const maxItems = typeof args.limit === 'number' ? args.limit : 50;
+      const res = deps.pocket.noteAnnotations.listDetailed(vaultWs.id, {
+        ...(rawPath ? { path: rawPath } : {}),
+        ...(rawKind ? { kind: rawKind } : {}),
+        limit: maxItems,
+      });
+
+      return {
+        vaultId: vaultWs.id,
+        vault: vaultWs.name,
+        path: res.notePath,
+        sidecarState: res.sidecarState,
+        ...(res.sidecarError ? { sidecarError: res.sidecarError } : {}),
+        annotations: res.entries.map((entry, idx) => {
+          const ann = entry.annotation;
+          return {
+            id: ann.id,
+            notePath: entry.notePath,
+            kind: ann.kind,
+            calloutStyle: ann.calloutStyle,
+            displayMode: ann.displayMode,
+            color: ann.color,
+            matchAll: ann.matchAll,
+            headingAnchor: ann.headingAnchor,
+            source: ann.source,
+            anchorStatus: entry.anchorStatus,
+            updatedAt: ann.updatedAt,
+            quote: wrapUntrustedFileFence(
+              `annotation-quote:${vaultWs.name}/${entry.notePath}:${ann.id}`,
+              ann.quote.exact,
+              `mcp-ann-quote:${vaultWs.id}:${ann.id}:${idx}`,
+            ),
+            title: ann.title
+              ? wrapUntrustedFileFence(
+                  `annotation-title:${vaultWs.name}/${entry.notePath}:${ann.id}`,
+                  ann.title,
+                  `mcp-ann-title:${vaultWs.id}:${ann.id}:${idx}`,
+                )
+              : null,
+            body: ann.body
+              ? wrapUntrustedFileFence(
+                  `annotation-body:${vaultWs.name}/${entry.notePath}:${ann.id}`,
+                  ann.body,
+                  `mcp-ann-body:${vaultWs.id}:${ann.id}:${idx}`,
+                )
+              : '',
+          };
+        }),
       };
     },
   },

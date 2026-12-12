@@ -256,6 +256,16 @@ import type {
   VaultIndexNotesResponse,
   NoteRenamePreviewRequest,
   NoteRenamePreviewResponse,
+  BatchUpdateNoteAnnotationsRequest,
+  CreateNoteAnnotationRequest,
+  DeleteNoteAnnotationRequest,
+  NoteAnnotationDeleteResponse,
+  NoteAnnotationKind,
+  NoteAnnotationMutationResponse,
+  NoteAnnotationsAllResponse,
+  NoteAnnotationsBatchMutationResponse,
+  NoteAnnotationsListResponse,
+  UpdateNoteAnnotationRequest,
   NoteRenameRequest,
   NoteRenameResponse,
   NoteRenamePartialRollbackDetail,
@@ -2537,6 +2547,74 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+
+    /** PA-282 (Notes Annotations 2/5): List annotations and sidecar version/state for one note. */
+    listNoteAnnotations: (id: string, notePath: string, signal?: AbortSignal) =>
+      request<NoteAnnotationsListResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations?path=${encodeURIComponent(notePath)}`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-282 (Notes Annotations 2/5): List vault-wide annotation index rows. */
+    listAllVaultAnnotations: (id: string, opts?: { kind?: NoteAnnotationKind; limit?: number }) => {
+      const qs = new URLSearchParams({ all: '1' });
+      if (opts?.kind) qs.set('kind', opts.kind);
+      if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      return request<NoteAnnotationsAllResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations?${qs.toString()}`,
+      );
+    },
+
+    /** PA-282 (Notes Annotations 2/5): Create an annotation on a note with optimistic concurrency `baseVersion`. */
+    createNoteAnnotation: (
+      id: string,
+      body: CreateNoteAnnotationRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
+      request<NoteAnnotationMutationResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
+        },
+      ),
+
+    /** PA-282 (Notes Annotations 2/5): Update an annotation (fields or re-attached anchor) with `baseVersion`. */
+    updateNoteAnnotation: (
+      id: string,
+      annId: string,
+      body: UpdateNoteAnnotationRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
+      request<NoteAnnotationMutationResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations/${encodeURIComponent(annId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
+        },
+      ),
+
+    /** PA-283 (Notes Annotations 3/5): Batch-refresh annotation anchors after editor save with `baseVersion`. */
+    batchUpdateNoteAnnotations: (id: string, body: BatchUpdateNoteAnnotationsRequest) =>
+      request<NoteAnnotationsBatchMutationResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-282 (Notes Annotations 2/5): Soft-delete (tombstone) an annotation with `baseVersion`. */
+    deleteNoteAnnotation: (id: string, annId: string, body: DeleteNoteAnnotationRequest) =>
+      request<NoteAnnotationDeleteResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/annotations/${encodeURIComponent(annId)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify(body),
+        },
+      ),
 
     /** PA-193 (Notes 6): Preview inbound link rewrites before confirming a rename or move. */
     previewVaultRename: (id: string, body: NoteRenamePreviewRequest) =>

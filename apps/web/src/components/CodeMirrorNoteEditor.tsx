@@ -15,15 +15,44 @@ import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
 import type {
   DocFileEntry,
+  NoteAnnotation,
   NoteAttachmentUploadResponse,
   NoteSelectionContext,
+  PlainTextIndex,
   VaultIndexNoteItem,
   VaultTagItem,
 } from '@pocketagent/protocol';
 import {
+  ANNOTATION_HOVER_DELAY_MS,
+  shouldTriggerAnnotationHover,
+} from './annotations/AnnotationPopover.js';
+import type { SelectionSnapshot } from './annotations/AnnotationSelectionBar.js';
+import {
+  parseMarkAnnotationIds,
+  toNoteSelectionAnchor,
+  type AnchoredRect,
+} from './annotations/helpers.js';
+import {
+  computeBatchAnchorWriteBackDetailed,
+  editorAnnotationsExtension,
+  editorAnnotationsExternalReloadAnnotation,
+  editorAnnotationsStateField,
+  extractSourceSelectionAnchor,
+  markEditorAnnotationsSyncedEffect,
+  setEditorAnnotationPulseEffect,
+  setEditorAnnotationsContextEffect,
+  setEditorAnnotationsEffect,
+  setEditorAnnotationsVisibleEffect,
+  summarizeEditorAnnotationsResolution,
+  type AnchorWriteBackBatch,
+  type EditorAnnotationsContext,
+  type EditorAnnotationsResolutionSummary,
+} from '../notes/cm-annotations.js';
+import {
   noteAutocompleteExtension,
   setAutocompleteDataEffect,
 } from '../notes/cm-autocomplete.js';
+import type { NoteRenderContext } from '../notes/note-markdown.js';
 import {
   buildExternalContentSpecs,
   detectLineSeparator,
@@ -73,6 +102,19 @@ export interface CodeMirrorNoteEditorHandle {
   scrollToHeading: (heading: string) => void;
   scrollToLine: (lineNumber: number) => void;
   focus: () => void;
+  /** PA-283: Computes changed-only rendered-space anchor updates, baselines, and editSeq for the saved doc (empty on no-op). */
+  collectAnchorWriteBackUpdates: (savedContent: string) => AnchorWriteBackBatch;
+  /** PA-283: Marks tracked editor annotations synced after a batched sidecar write-back. */
+  markAnnotationsSynced: (
+    annotations: readonly NoteAnnotation[],
+    opts?: { syncedEditSeq?: number; updatedIds?: readonly string[] },
+  ) => void;
+  /** PA-283: Scrolls & pulses an annotation in Live/Source mode and returns its viewport rect. */
+  focusAnnotation: (annId: string) => AnchoredRect | null;
+  /** PA-283: Returns the current viewport bounding rect of an anchored annotation mark. */
+  getAnnotationRect: (annId: string) => AnchoredRect | null;
+  /** PA-283: Collapses selection / dismisses the editor selection bar after an action. */
+  clearSelectionBar: () => void;
 }
 
 export interface CodeMirrorNoteEditorProps {
@@ -112,6 +154,30 @@ export interface CodeMirrorNoteEditorProps {
   /** PA-256: One-shot scroll/cursor restore instruction across Read ↔ Live ↔ Source switches. */
   restoreTarget?: ModeRestoreTarget | null;
   onRestoreApplied?: (seq: number) => void;
+  /** PA-283: Live & Source mode annotation decorations & selection creation. */
+  annotations?: readonly NoteAnnotation[];
+  annotationsVisible?: boolean;
+  annotationsBusy?: boolean;
+  annotationsReadOnly?: boolean;
+  annotationNoteRenderContext?: NoteRenderContext | null;
+  onEditorAnnotationsChange?: (summary: EditorAnnotationsResolutionSummary) => void;
+  onEditorSelectionSnapshot?: (snapshot: SelectionSnapshot | null) => void;
+  onOpenAnnotationPopover?: (
+    annIds: string[],
+    activeId: string,
+    isSecondary: boolean,
+    rect: AnchoredRect,
+    popoverMode: 'hover' | 'pinned',
+  ) => void;
+  onHoverLeaveAnnotation?: () => void;
+  onCloseAnnotationPopover?: () => void;
+  onSwitchAnnotationToPopover?: (annotation: NoteAnnotation) => void;
+  onEditAnnotation?: (annotation: NoteAnnotation) => void;
+  onDeleteAnnotation?: (annotation: NoteAnnotation) => void;
+  /** PA-285: Called when clicking a compact `"✎ ink"` widget in Live Preview / Source mode. */
+  onOpenInkAnnotationInReadMode?: (annotation: NoteAnnotation) => void;
+  /** Optional helper building Read-mode rendered DOM PlainTextIndex for exact rendered-space offsets. */
+  buildRenderedPlainTextIndex?: (markdown: string) => PlainTextIndex | null;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -182,12 +248,173 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const cancelRestoreRefineRef = useRef<(() => void) | null>(null);
     const lastTopLineRef = useRef<number>(1);
     const scrollRafRef = useRef<number | null>(null);
+    const lastReportedResolutionSeqRef = useRef<number>(-1);
+    const selBarTimerRef = useRef<number | null>(null);
+    const annHoverTimerRef = useRef<number | null>(null);
+    const annHoverMarkRef = useRef<Element | null>(null);
+    const annPulseTimerRef = useRef<number | null>(null);
     const [uploadingCount, setUploadingCount] = useState(0);
     const [dragOver, setDragOver] = useState(false);
 
     // Keep latest callbacks in a ref so CM6 listeners never hold stale closures.
     const propsRef = useRef(props);
     propsRef.current = props;
+
+    const buildAnnotationContext = (p: CodeMirrorNoteEditorProps): EditorAnnotationsContext => ({
+      busy: Boolean(p.annotationsBusy),
+      readOnly: Boolean(p.annotationsReadOnly),
+      noteRenderContext: p.annotationNoteRenderContext ?? null,
+      onOpenPopover: (annIds, activeId, isSecondary, rect, popoverMode) =>
+        propsRef.current.onOpenAnnotationPopover?.(annIds, activeId, isSecondary, rect, popoverMode),
+      onHoverLeave: () => propsRef.current.onHoverLeaveAnnotation?.(),
+      onSwitchToPopover: (ann) => propsRef.current.onSwitchAnnotationToPopover?.(ann),
+      onEdit: (ann) => propsRef.current.onEditAnnotation?.(ann),
+      onDelete: (ann) => propsRef.current.onDeleteAnnotation?.(ann),
+      onOpenInkInReadMode: (ann) => propsRef.current.onOpenInkAnnotationInReadMode?.(ann),
+    });
+
+    const reportResolutionIfChanged = (state: EditorState, force = false): void => {
+      const annState = state.field(editorAnnotationsStateField, false);
+      if (!annState) return;
+      if (!force && annState.resolutionSeq === lastReportedResolutionSeqRef.current) return;
+      lastReportedResolutionSeqRef.current = annState.resolutionSeq;
+      propsRef.current.onEditorAnnotationsChange?.(summarizeEditorAnnotationsResolution(state));
+    };
+
+    const readRectForDocRange = (
+      view: EditorView,
+      from: number,
+      to: number,
+    ): AnchoredRect | null => {
+      try {
+        const startCoords = view.coordsAtPos(Math.max(0, Math.min(from, view.state.doc.length)));
+        const endCoords = view.coordsAtPos(
+          Math.max(0, Math.min(Math.max(from, to - 1), view.state.doc.length)),
+        );
+        const tailCoords = view.coordsAtPos(Math.max(0, Math.min(to, view.state.doc.length)));
+        const pts = [startCoords, endCoords, tailCoords].filter(
+          (c): c is NonNullable<typeof c> => Boolean(c),
+        );
+        if (pts.length === 0) return null;
+        const top = Math.min(...pts.map((p) => p.top));
+        const bottom = Math.max(...pts.map((p) => p.bottom));
+        const left = Math.min(...pts.map((p) => p.left));
+        const right = Math.max(...pts.map((p) => p.right));
+        return {
+          top,
+          left,
+          bottom,
+          width: Math.max(8, right - left),
+          height: Math.max(16, bottom - top),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const readRectForAnnotationId = (view: EditorView, annId: string): AnchoredRect | null => {
+      const markEl = view.contentDOM.querySelector<HTMLElement>(
+        `[data-pa-ann-mark="1"][data-ann-primary="${CSS.escape(annId)}"]`,
+      );
+      if (markEl) {
+        const r = markEl.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) {
+          return { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height };
+        }
+      }
+      const annState = view.state.field(editorAnnotationsStateField, false);
+      const entry = annState?.tracked.find((t) => t.annotation.id === annId);
+      if (!entry?.primary) return null;
+      return readRectForDocRange(view, entry.primary.from, entry.primary.to);
+    };
+
+    const emitSelectionBarSnapshot = (view: EditorView): void => {
+      const cb = propsRef.current.onEditorSelectionSnapshot;
+      if (!cb) return;
+      const main = view.state.selection.main;
+      if (main.empty || main.to <= main.from) {
+        cb(null);
+        return;
+      }
+      const curProps = propsRef.current;
+      const renderedIndex =
+        curProps.buildRenderedPlainTextIndex?.(serializeEditorDoc(view.state)) ?? null;
+      const extracted = extractSourceSelectionAnchor(
+        view.state.doc,
+        main.from,
+        main.to,
+        {
+          vaultId: curProps.vaultId,
+          notePath: curProps.notePath,
+          noteTitle: curProps.noteName,
+        },
+        renderedIndex,
+      );
+      if (!extracted) {
+        cb(null);
+        return;
+      }
+
+      let rect: AnchoredRect | null = null;
+      const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (
+        domSel &&
+        !domSel.isCollapsed &&
+        domSel.rangeCount > 0 &&
+        view.contentDOM.contains(domSel.getRangeAt(0).commonAncestorContainer)
+      ) {
+        const domRect = domSel.getRangeAt(0).getBoundingClientRect();
+        if (domRect && (domRect.width > 0 || domRect.height > 0)) {
+          rect = {
+            top: domRect.top,
+            left: domRect.left,
+            bottom: domRect.bottom,
+            width: domRect.width,
+            height: domRect.height,
+          };
+        }
+      }
+      if (!rect) {
+        rect = readRectForDocRange(view, main.from, main.to);
+      }
+      if (!rect) {
+        cb(null);
+        return;
+      }
+
+      const anchor = toNoteSelectionAnchor(extracted, {
+        vaultId: curProps.vaultId,
+        notePath: curProps.notePath,
+        noteTitle: curProps.noteName,
+      });
+
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const below = rect.top < 110;
+      const left = Math.max(170, Math.min(vw - 170, rect.left + (rect.width ?? 0) / 2));
+      const top = below ? Math.min(vh - 64, rect.bottom + 10) : Math.max(56, rect.top - 10);
+
+      cb({
+        text: extracted.quoteExact.slice(0, 4_000),
+        top,
+        left,
+        below,
+        anchor,
+        rect,
+      });
+    };
+
+    const scheduleSelectionBarUpdate = (view: EditorView, delayMs: number): void => {
+      if (selBarTimerRef.current !== null) {
+        window.clearTimeout(selBarTimerRef.current);
+        selBarTimerRef.current = null;
+      }
+      selBarTimerRef.current = window.setTimeout(() => {
+        selBarTimerRef.current = null;
+        if (viewRef.current !== view) return;
+        emitSelectionBarSnapshot(view);
+      }, delayMs);
+    };
 
     const readTopVisibleLine = (view: EditorView): number => {
       try {
@@ -411,6 +638,11 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           syntaxHighlighting(notesHighlightStyle),
           livePreviewContextField.init(() => buildLiveContext(p)),
           modeCompartmentRef.current.of(modeExt),
+          editorAnnotationsExtension({
+            initialAnnotations: p.annotations ?? [],
+            visible: p.annotationsVisible ?? true,
+            context: buildAnnotationContext(p),
+          }),
           noteAutocompleteExtension({
             notes: p.indexNotes,
             tags: p.vaultTags,
@@ -443,14 +675,26 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               lastContentRef.current = nextDoc;
               if (!isRemote) {
                 propsRef.current.onChange(nextDoc);
+                if (selBarTimerRef.current !== null) {
+                  window.clearTimeout(selBarTimerRef.current);
+                  selBarTimerRef.current = null;
+                }
+                propsRef.current.onEditorSelectionSnapshot?.(null);
+                propsRef.current.onCloseAnnotationPopover?.();
               }
             }
+            reportResolutionIfChanged(update.state);
             if (update.selectionSet || update.docChanged) {
               const main = update.state.selection.main;
               if (main.empty) {
                 if (update.view.hasFocus) {
                   propsRef.current.onSelectionChange(null);
                 }
+                if (selBarTimerRef.current !== null) {
+                  window.clearTimeout(selBarTimerRef.current);
+                  selBarTimerRef.current = null;
+                }
+                propsRef.current.onEditorSelectionSnapshot?.(null);
               } else {
                 const extracted = extractTextareaSelection(
                   update.state.doc.sliceString(0, update.state.doc.length, '\n'),
@@ -459,6 +703,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
                   propsRef.current.notePath,
                 );
                 propsRef.current.onSelectionChange(extracted);
+                if (!update.docChanged) {
+                  scheduleSelectionBarUpdate(update.view, 40);
+                }
               }
             }
             if (update.viewportChanged || update.geometryChanged || update.docChanged) {
@@ -468,6 +715,68 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           EditorView.domEventHandlers({
             scroll(_event, view) {
               scheduleReportTopLine(view);
+              if (selBarTimerRef.current !== null) {
+                window.clearTimeout(selBarTimerRef.current);
+                selBarTimerRef.current = null;
+              }
+              propsRef.current.onEditorSelectionSnapshot?.(null);
+              return false;
+            },
+            mouseup(_event, view) {
+              if (!view.state.selection.main.empty) {
+                scheduleSelectionBarUpdate(view, 10);
+              }
+              return false;
+            },
+            keyup(_event, view) {
+              if (!view.state.selection.main.empty) {
+                scheduleSelectionBarUpdate(view, 10);
+              }
+              return false;
+            },
+            pointerover(event, view) {
+              if (!shouldTriggerAnnotationHover(event.pointerType)) return false;
+              const target = event.target as HTMLElement | null;
+              if (!target || target.closest('[data-annotation-ui="true"]')) return false;
+              const mark = target.closest('[data-pa-ann-mark="1"]');
+              if (!mark || !view.contentDOM.contains(mark)) return false;
+              if (annHoverMarkRef.current === mark && annHoverTimerRef.current !== null) {
+                return false;
+              }
+              annHoverMarkRef.current = mark;
+              if (annHoverTimerRef.current !== null) {
+                window.clearTimeout(annHoverTimerRef.current);
+              }
+              annHoverTimerRef.current = window.setTimeout(() => {
+                annHoverTimerRef.current = null;
+                if (viewRef.current !== view || !mark.isConnected) return;
+                const { annIds, primaryId, isSecondary } = parseMarkAnnotationIds(mark);
+                if (annIds.length === 0) return;
+                const r = mark.getBoundingClientRect();
+                propsRef.current.onOpenAnnotationPopover?.(
+                  annIds,
+                  primaryId ?? annIds[0]!,
+                  isSecondary,
+                  { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
+                  'hover',
+                );
+              }, ANNOTATION_HOVER_DELAY_MS);
+              return false;
+            },
+            pointerout(event) {
+              if (!shouldTriggerAnnotationHover(event.pointerType)) return false;
+              const mark = (event.target as HTMLElement | null)?.closest('[data-pa-ann-mark="1"]');
+              if (!mark) return false;
+              const rel = event.relatedTarget as Element | null;
+              if (rel && (mark.contains(rel) || rel.closest?.('[data-annotation-ui="true"]'))) {
+                return false;
+              }
+              if (annHoverTimerRef.current !== null) {
+                window.clearTimeout(annHoverTimerRef.current);
+                annHoverTimerRef.current = null;
+              }
+              annHoverMarkRef.current = null;
+              propsRef.current.onHoverLeaveAnnotation?.();
               return false;
             },
             paste(event, view) {
@@ -540,7 +849,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         mountedNotePathRef.current = curProps.notePath;
         lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
+        lastReportedResolutionSeqRef.current = -1;
         viewRef.current = new EditorView({ state, parent: host });
+        reportResolutionIfChanged(viewRef.current.state, true);
         if (restore) {
           lastAppliedRestoreSeqRef.current = restore.seq;
           applyScrollAnchor(viewRef.current, restore.anchor, Boolean(restore.restoreFocus));
@@ -555,7 +866,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         mountedNotePathRef.current = props.notePath;
         lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
+        lastReportedResolutionSeqRef.current = -1;
         viewRef.current.setState(state);
+        reportResolutionIfChanged(viewRef.current.state, true);
         if (restore) {
           lastAppliedRestoreSeqRef.current = restore.seq;
           applyScrollAnchor(viewRef.current, restore.anchor, Boolean(restore.restoreFocus));
@@ -586,6 +899,19 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           cancelAnimationFrame(scrollRafRef.current);
           scrollRafRef.current = null;
         }
+        if (selBarTimerRef.current !== null) {
+          window.clearTimeout(selBarTimerRef.current);
+          selBarTimerRef.current = null;
+        }
+        if (annHoverTimerRef.current !== null) {
+          window.clearTimeout(annHoverTimerRef.current);
+          annHoverTimerRef.current = null;
+        }
+        if (annPulseTimerRef.current !== null) {
+          window.clearTimeout(annPulseTimerRef.current);
+          annPulseTimerRef.current = null;
+        }
+        propsRef.current.onEditorSelectionSnapshot?.(null);
         if (viewRef.current) {
           viewRef.current.destroy();
           viewRef.current = null;
@@ -651,6 +977,34 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       props.resolveDownloadUrl,
     ]);
 
+    // PA-283: Sync annotations list, visibility, and interaction context into CM6 StateField.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const incoming = props.annotations ?? [];
+      const curState = view.state.field(editorAnnotationsStateField, false);
+      if (curState && curState.annotations === incoming) return;
+      view.dispatch({
+        effects: setEditorAnnotationsEffect.of({ annotations: incoming }),
+      });
+    }, [props.annotations]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: setEditorAnnotationsVisibleEffect.of(props.annotationsVisible ?? true),
+      });
+    }, [props.annotationsVisible]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: setEditorAnnotationsContextEffect.of(buildAnnotationContext(propsRef.current)),
+      });
+    }, [props.annotationsBusy, props.annotationsReadOnly, props.annotationNoteRenderContext]);
+
     // Sync external content changes (e.g. conflict Reload) without firing `onChange`.
     useEffect(() => {
       const view = viewRef.current;
@@ -666,7 +1020,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         lineSepCompartmentRef.current,
         props.content,
         { anchor: view.state.selection.main.anchor },
-        remoteUpdateAnnotation.of(true),
+        [remoteUpdateAnnotation.of(true), editorAnnotationsExternalReloadAnnotation.of(true)],
       );
       for (const spec of specs) {
         view.dispatch(spec);
@@ -697,7 +1051,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             lineSepCompartmentRef.current,
             nextContent,
             { anchor: cursor.start, head: cursor.end },
-            remoteUpdateAnnotation.of(true),
+            [remoteUpdateAnnotation.of(true), editorAnnotationsExternalReloadAnnotation.of(true)],
           );
           for (const spec of specs) {
             view.dispatch(spec);
@@ -759,6 +1113,78 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         },
         focus: () => {
           viewRef.current?.focus();
+        },
+        collectAnchorWriteBackUpdates: (savedContent) => {
+          const view = viewRef.current;
+          if (!view) return { updates: [], baseAnchorsById: {}, editSeq: 0 };
+          const annState = view.state.field(editorAnnotationsStateField, false);
+          if (!annState || !annState.hasUserEdits || annState.tracked.length === 0) {
+            return { updates: [], baseAnchorsById: {}, editSeq: annState?.editSeq ?? 0 };
+          }
+          if (serializeEditorDoc(view.state) !== savedContent) {
+            return { updates: [], baseAnchorsById: {}, editSeq: annState.editSeq };
+          }
+          const renderedIndex =
+            propsRef.current.buildRenderedPlainTextIndex?.(savedContent) ?? null;
+          const { updates, baseAnchorsById } = computeBatchAnchorWriteBackDetailed(
+            view.state.doc,
+            annState.tracked,
+            annState.hasUserEdits,
+            { renderedIndex },
+          );
+          return { updates, baseAnchorsById, editSeq: annState.editSeq };
+        },
+        markAnnotationsSynced: (annotations, opts) => {
+          const view = viewRef.current;
+          if (!view) return;
+          view.dispatch({
+            effects: markEditorAnnotationsSyncedEffect.of({
+              annotations,
+              ...(opts?.syncedEditSeq !== undefined ? { syncedEditSeq: opts.syncedEditSeq } : {}),
+              ...(opts?.updatedIds !== undefined ? { updatedIds: opts.updatedIds } : {}),
+            }),
+          });
+        },
+        focusAnnotation: (annId) => {
+          const view = viewRef.current;
+          if (!view) return null;
+          const annState = view.state.field(editorAnnotationsStateField, false);
+          const entry = annState?.tracked.find((t) => t.annotation.id === annId);
+          if (!entry?.primary) return null;
+          const from = Math.max(0, Math.min(entry.primary.from, view.state.doc.length));
+          view.dispatch({
+            effects: [
+              EditorView.scrollIntoView(from, { y: 'center' }),
+              setEditorAnnotationPulseEffect.of(annId),
+            ],
+          });
+          if (annPulseTimerRef.current !== null) {
+            window.clearTimeout(annPulseTimerRef.current);
+          }
+          annPulseTimerRef.current = window.setTimeout(() => {
+            annPulseTimerRef.current = null;
+            if (viewRef.current === view) {
+              view.dispatch({ effects: setEditorAnnotationPulseEffect.of(null) });
+            }
+          }, 1500);
+          return readRectForAnnotationId(view, annId);
+        },
+        getAnnotationRect: (annId) => {
+          const view = viewRef.current;
+          if (!view) return null;
+          return readRectForAnnotationId(view, annId);
+        },
+        clearSelectionBar: () => {
+          if (selBarTimerRef.current !== null) {
+            window.clearTimeout(selBarTimerRef.current);
+            selBarTimerRef.current = null;
+          }
+          propsRef.current.onEditorSelectionSnapshot?.(null);
+          const view = viewRef.current;
+          if (view && !view.state.selection.main.empty) {
+            const head = view.state.selection.main.to;
+            view.dispatch({ selection: { anchor: head } });
+          }
         },
       }),
       [],

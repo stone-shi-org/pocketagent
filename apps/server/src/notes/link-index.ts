@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import {
+  annotationSidecarRelPath,
+  isAnnotationSidecarOrInkPath,
   VAULT_CONFIG_REL_PATH,
   type DocWorkspace,
   type NoteBacklinkFileGroup,
@@ -1880,6 +1882,7 @@ export class NotesLinkIndexService {
         const paths: string[] = [p.fromPath, p.toPath];
         for (const pair of p.movedPairs) {
           paths.push(pair.fromPath, pair.toPath);
+          paths.push(annotationSidecarRelPath(pair.fromPath), annotationSidecarRelPath(pair.toPath));
         }
         for (const rw of p.rewrites) {
           paths.push(rw.oldPath, rw.newPath);
@@ -1891,6 +1894,7 @@ export class NotesLinkIndexService {
       const changeId = `rename_${crypto.randomUUID()}`;
 
       const updatedNotePaths: string[] = [];
+      let movedAnnotationPaths: string[] = [];
       let vaultConfigUpdated = false;
       let lockPaths = collectPlanLockPaths(plan);
 
@@ -1927,10 +1931,11 @@ export class NotesLinkIndexService {
             let renameCompleted = false;
             try {
               // 1. Perform the file/folder rename under `changeId`.
-              this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
+              const renamed = this.docWorkspaces.rename(vaultId, plan.fromPath, plan.toPath, {
                 actor: 'user',
                 turnId: changeId,
               });
+              movedAnnotationPaths = renamed.movedAnnotationPaths ?? [];
               renameCompleted = true;
 
               // 2. Rewrite every affected note under the exact same `changeId` so one undo reverts all.
@@ -2076,6 +2081,9 @@ export class NotesLinkIndexService {
         if (vaultConfigUpdated) {
           touchedPaths.push(VAULT_CONFIG_REL_PATH);
         }
+        for (const annPath of movedAnnotationPaths) {
+          touchedPaths.push(annPath);
+        }
         const linkSuffix =
           updatedNotePaths.length > 0
             ? ` (updated links in ${updatedNotePaths.length} ${updatedNotePaths.length === 1 ? 'note' : 'notes'})`
@@ -2083,6 +2091,7 @@ export class NotesLinkIndexService {
         const commitMsg = `Rename ${plan.fromPath} → ${plan.toPath}${linkSuffix}`;
         commitSha = await this.notesSync.commitScopedPaths(vaultId, touchedPaths, commitMsg, lockToken, {
           allowVaultConfig: vaultConfigUpdated,
+          allowAnnotations: movedAnnotationPaths.length > 0,
         });
       }
 
@@ -2153,7 +2162,10 @@ export class NotesLinkIndexService {
           res.touchedPaths,
           `Undo vault rename (${count} ${count === 1 ? 'file' : 'files'} restored)`,
           lockToken,
-          { allowVaultConfig: res.touchedPaths.includes(VAULT_CONFIG_REL_PATH) },
+          {
+            allowVaultConfig: res.touchedPaths.includes(VAULT_CONFIG_REL_PATH),
+            allowAnnotations: res.touchedPaths.some((p) => isAnnotationSidecarOrInkPath(p)),
+          },
         );
       }
 

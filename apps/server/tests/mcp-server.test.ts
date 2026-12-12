@@ -418,7 +418,7 @@ describeEachEra('MCP scopes', () => {
 describe('the tool catalog', () => {
   it('never offers to answer an approval, skip permissions, force a queue, run a command, or write notes', () => {
     const bannedToolNames =
-      /write|edit|save|delete_note|create_note|update_note|rename_note|move_note|append_note|patch_note|put_note|delete_file|rmdir|mkdir|approve|deny|decision|resolve_permission|exec|bash|shell|install|restart/i;
+      /write|edit|save|delete_note|create_note|update_note|rename_note|move_note|append_note|patch_note|put_note|create_.*annotation|update_.*annotation|delete_.*annotation|remove_.*annotation|patch_.*annotation|put_.*annotation|delete_file|rmdir|mkdir|approve|deny|decision|resolve_permission|exec|bash|shell|install|restart/i;
     const bannedFieldNames = /write|approve|skipPermissions|skipToolApprovals|argv/i;
     const bannedExactFields = new Set([
       'skipPermissions',
@@ -437,8 +437,8 @@ describe('the tool catalog', () => {
 
     for (const tool of MCP_TOOLS) {
       expect(tool.name).not.toMatch(bannedToolNames);
-      // PA-192 / PA-193: every note/vault/backlink tool on `/mcp` must stay strictly read-only under scope `read`.
-      if (/note|vault|backlink/i.test(tool.name)) {
+      // PA-192 / PA-193 / PA-284: every note/vault/backlink/annotation tool on `/mcp` must stay strictly read-only under scope `read`.
+      if (/note|vault|backlink|annotation/i.test(tool.name)) {
         expect(allowedNotesTools.has(tool.name)).toBe(true);
         expect(tool.scope).toBe('read');
         expect(tool.readOnly).toBe(true);
@@ -450,12 +450,14 @@ describe('the tool catalog', () => {
       }
     }
 
-    // PA-192 / PA-193: `provision_request` must never allow mutating notes or doc-workspaces either.
+    // PA-192 / PA-193 / PA-284: `provision_request` must never allow mutating notes, annotations, or doc-workspaces either.
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
       const m = method === 'PUT' ? 'POST' : method;
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/note')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/annotations')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/annotations/01ARZ3NDEKTSV4RRFFQ69G5FAV')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename/preview')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/changes/c1/undo')).toBe(false);

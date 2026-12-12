@@ -172,6 +172,7 @@ import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
+import { NoteAnnotationsService } from './notes/annotations.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -950,6 +951,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesVaultConfig,
     logger: app.log,
   });
+  // PA-281 (Notes Annotations 1/5): Vault sidecar annotations store + derived index.
+  const noteAnnotations = new NoteAnnotationsService({
+    db,
+    docWorkspaces,
+    workspaces,
+    logger: app.log,
+  });
 
   const plannerChats = new PlannerChatService({
     db,
@@ -970,6 +978,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     notesLinks,
     notesTasks,
+    noteAnnotations,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -1205,6 +1214,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.notesSyncSweepTickMs !== undefined ? { sweepTickMs: options.notesSyncSweepTickMs } : {}),
     ...(options.notesSyncGitEnv ? { gitEnvOverrides: options.notesSyncGitEnv } : {}),
     onGitChanged: (vaultRealPath) => notesVaults.invalidateGitStatus(vaultRealPath),
+    onAnnotationsSynced: (vaultId) => noteAnnotations.reconcileVault(vaultId, { emitEvents: true }),
     logger: app.log,
   });
   const notesWorktrees = new NotesWorktreeService({
@@ -1221,6 +1231,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
+  noteAnnotations.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1386,6 +1397,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesIcons,
     notesTasks,
     notesCalendar,
+    noteAnnotations,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -2275,6 +2287,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesTasks.close();
     notesVaultConfig.close();
     notesIcons.close();
+    noteAnnotations.close();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();
