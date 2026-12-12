@@ -212,6 +212,12 @@ const RawEnv = z.object({
    * `/embed/` unframeable (`frame-ancestors 'none'` + `X-Frame-Options: DENY`).
    */
   POCKETAGENT_EXTENSION_ID: z.string().optional(),
+  /**
+   * PA-278 / PA-279: Optional boot-time override for the native desktop helper
+   * binary path. Never writable via HTTP settings (browser never supplies an
+   * executable or argv).
+   */
+  POCKETAGENT_DESKTOP_HELPER_BIN: z.string().optional(),
 
   POCKETAGENT_TMUX_SESSION_SCOPE_SLICE: z.string().default(''),
 });
@@ -426,6 +432,18 @@ export interface Config {
   extensionId?: string | null;
   durableTurnsHumanEnabled: boolean;
   durableTurnsUnattendedEnabled: boolean;
+  /**
+   * PA-278 / PA-279: Boot-time path override for the native desktop helper
+   * binary (`POCKETAGENT_DESKTOP_HELPER_BIN`), or `null` to auto-discover
+   * under `helpers/<os>-desktop/dist/`. Never in `SETTINGS_FIELDS`.
+   */
+  desktopHelperBin?: string | null;
+  /**
+   * PA-278 / PA-279: Host-level switch enabling opt-in desktop control
+   * (screen capture, UI Automation, gated input). Off by default; persisted
+   * in `settings` (`desktop_control_enabled`).
+   */
+  desktopControlEnabled: boolean;
 }
 
 const MIN_TOKEN_LENGTH = 24;
@@ -948,5 +966,7 @@ export function loadConfig(
     extensionId,
     durableTurnsHumanEnabled: true,
     durableTurnsUnattendedEnabled: true,
+    desktopHelperBin: e.POCKETAGENT_DESKTOP_HELPER_BIN?.trim() || null,
+    desktopControlEnabled: false,
   };
 }

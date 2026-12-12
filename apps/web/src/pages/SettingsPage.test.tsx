@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ProcessBackendSection } from './SettingsPage.js';
+import { DesktopControlSection, ProcessBackendSection } from './SettingsPage.js';
 import { WINDOWS_NO_TMUX_REASON } from '../hosts/host-profile.js';
 
 const baseSettings = {
@@ -110,5 +110,53 @@ describe('ProcessBackendSection (PA-275)', () => {
     expect(html).toContain('value="tmux"');
     expect(html).toContain('Adopt tmux socket');
     expect(html).toContain('Runs the tmux server');
+  });
+});
+
+describe('DesktopControlSection (PA-278)', () => {
+  it('shows explanatory line and disables toggle when helper is not installed with build command', () => {
+    const html = renderToStaticMarkup(
+      <DesktopControlSection
+        enabled={false}
+        hostInfo={{
+          platform: 'win32',
+          desktopControl: {
+            available: false,
+            enabled: false,
+            state: 'not-installed',
+            reason: 'Windows desktop helper is not installed. Build it on Windows with: pwsh -File helpers/windows-desktop/build.ps1',
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Desktop Control');
+    expect(html).toContain('Off by default');
+    expect(html).toContain('pwsh -File helpers/windows-desktop/build.ps1');
+    expect(html).toContain('disabled=""');
+  });
+
+  it('enables the toggle when desktop helper is installed and ready to opt in', () => {
+    const html = renderToStaticMarkup(
+      <DesktopControlSection
+        enabled={false}
+        hostInfo={{
+          platform: 'win32',
+          desktopControl: {
+            available: false,
+            enabled: false,
+            state: 'disabled',
+            reason: 'Desktop control is off by default on this host.',
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Enable desktop control on this host');
+    expect(html).not.toContain('disabled=""');
   });
 });

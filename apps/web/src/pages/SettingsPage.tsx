@@ -631,6 +631,13 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             saveDebounced={saveDebounced}
           />
 
+          <DesktopControlSection
+            enabled={settings.desktopControlEnabled}
+            hostInfo={hostInfo}
+            busy={busy('desktopControlEnabled')}
+            onToggle={(v) => saveNow('desktopControlEnabled', v)}
+          />
+
           <SectionCard
             title="This Host"
             icon="laptop"
@@ -1062,6 +1069,7 @@ export function BoolRow({
   help,
   checked,
   busy,
+  disabled,
   restart,
   onChange,
 }: {
@@ -1069,6 +1077,7 @@ export function BoolRow({
   help?: string;
   checked: boolean;
   busy: boolean;
+  disabled?: boolean;
   restart?: boolean;
   onChange: (value: boolean) => void;
 }): JSX.Element {
@@ -1087,7 +1096,7 @@ export function BoolRow({
             <input
               type="checkbox"
               checked={checked}
-              disabled={busy}
+              disabled={busy || disabled}
               onChange={(e) => onChange(e.target.checked)}
             />
             <span className="switch-track" />
@@ -1095,6 +1104,54 @@ export function BoolRow({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * PA-278 / PA-279: Host-level Desktop Control opt-in card (off by default).
+ *
+ * Exported standalone so SettingsPage.test.tsx can verify unsupported,
+ * not-installed (showing the build command), disabled, and ready states.
+ */
+export function DesktopControlSection({
+  enabled,
+  hostInfo,
+  busy,
+  onToggle,
+}: {
+  enabled: boolean;
+  hostInfo: (HostProfileFields & { desktopControl?: HostInfo['desktopControl'] }) | null | undefined;
+  busy: boolean;
+  onToggle: (value: boolean) => void;
+}): JSX.Element {
+  const dc = hostInfo?.desktopControl;
+  const blocked =
+    !enabled &&
+    dc !== undefined &&
+    (dc.state === 'unsupported' || dc.state === 'not-installed');
+  const statusLine =
+    dc && dc.state !== 'ready' && dc.state !== 'disabled' && dc.reason
+      ? dc.reason
+      : null;
+
+  return (
+    <SectionCard
+      title="Desktop Control"
+      icon="laptop"
+      desc="Off by default. Allows opt-in sessions and Pocket Agents to capture the screen, inspect UI Automation, and send approval-gated mouse and keyboard input through the native desktop helper inside your interactive session. Never handles UAC prompts, refuses password fields, and never logs frames or typed text."
+    >
+      <BoolRow
+        label="Enable desktop control on this host"
+        help={
+          statusLine ??
+          'When enabled, coding sessions still require explicit per-session opt-in (Attach Desktop MCP) and every input action goes through approvals.'
+        }
+        checked={enabled}
+        busy={busy}
+        disabled={blocked}
+        onChange={onToggle}
+      />
+    </SectionCard>
   );
 }
 

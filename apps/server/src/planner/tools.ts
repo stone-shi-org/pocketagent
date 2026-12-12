@@ -9,6 +9,7 @@ import {
   BROWSER_MAX_TYPE_CHARS,
   type BrowserController,
 } from '../browser/controller.js';
+import { DesktopToolError, type DesktopHelperService } from '../desktop/service.js';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -18,6 +19,16 @@ import {
   LIST_SKILLS_NAME,
   USE_SKILL_NAME,
   BROWSER_MCP_TOOL_NAMES,
+  DESKTOP_DEFAULT_MAX_TREE_DEPTH,
+  DESKTOP_DEFAULT_MAX_TREE_NODES,
+  DESKTOP_MAX_SCREENSHOT_HEIGHT,
+  DESKTOP_MAX_SCREENSHOT_WIDTH,
+  DESKTOP_MAX_TREE_DEPTH,
+  DESKTOP_MAX_TREE_NODES,
+  DESKTOP_MAX_TYPE_CHARS,
+  DESKTOP_MCP_TOOL_NAMES,
+  DESKTOP_UI_INVOKE_ACTIONS,
+  type DesktopScreenshotResult,
   CreateWebhookRequest,
   UpdateSettingsRequest,
   UpdateWebhookRequest,
@@ -178,11 +189,21 @@ import {
  * one.
  */
 
+/** PA-278: formats a DesktopToolError with its distinct typed code + human sentence. */
+function formatDesktopToolError(err: unknown): string {
+  if (err instanceof DesktopToolError) {
+    return JSON.stringify(err.toPayload());
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** PA-178: the shared-browser tools. */
 export const BROWSER_ENDPOINT_TOOL = 'browser_endpoint';
 export const REQUEST_BROWSER_HELP_TOOL = 'request_browser_help';
 /** PA-277: first-class browser toolset over the shared PA-178 Chromium. */
 export const BROWSER_TOOL_NAMES: readonly string[] = BROWSER_MCP_TOOL_NAMES;
+/** PA-278 / PA-279: cross-platform native desktop control toolset. */
+export const DESKTOP_TOOL_NAMES: readonly string[] = DESKTOP_MCP_TOOL_NAMES;
 
 export interface PlannerToolDeps {
   /**
@@ -194,6 +215,10 @@ export interface PlannerToolDeps {
    * PA-277: first-class CDP controller for the shared browsers.
    */
   browserController?: BrowserController;
+  /**
+   * PA-278 / PA-279: native desktop control helper service (off by default).
+   */
+  desktop?: DesktopHelperService;
   /**
    * PA-121: the turn's abort signal, so interrupting a turn can stop the tool
    * it is running rather than only the round trip after it. Optional: the
@@ -553,6 +578,8 @@ export interface PlannerToolResult {
   /** An image for the model to look at (`read_file` on a picture). Sent to
       the model after the batch's tool messages — see `eventsToLlmMessages`. */
   image?: PromptImage;
+  /** PA-278: when true, `image` is kept in memory for the active turn only and NEVER written to disk transcripts. */
+  ephemeralImage?: boolean;
 }
 
 export interface PlannerToolDefinition {
@@ -2018,6 +2045,318 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         return JSON.stringify(res, null, 2);
       } catch (err) {
         return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  // ---- PA-278 / PA-279: Native desktop control tools (read-only exempt, input mutating) ----
+  {
+    name: 'desktop_screenshot',
+    description:
+      'Capture a scaled, size-capped JPEG/PNG screenshot of one monitor (default primary) on this host. ' +
+      'Prefer desktop_ui_tree / desktop_ui_find first for native controls. Frame bytes are never logged or persisted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        monitor: { type: 'integer', description: 'Zero-based monitor index (omit for primary).' },
+        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Image format (default jpeg).' },
+        quality: { type: 'integer', description: 'JPEG quality 30–95 (default 80).' },
+        maxWidth: { type: 'integer', description: `Max width in px (max ${DESKTOP_MAX_SCREENSHOT_WIDTH}).` },
+        maxHeight: { type: 'integer', description: `Max height in px (max ${DESKTOP_MAX_SCREENSHOT_HEIGHT}).` },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const shot = (await deps.desktop.callTool('desktop_screenshot', args)) as DesktopScreenshotResult;
+        return {
+          content:
+            `Desktop screenshot (monitor ${shot.monitorIndex}, ${shot.width}×${shot.height}, ` +
+            `monitorBounds=(${shot.monitorBounds.x},${shot.monitorBounds.y},${shot.monitorBounds.width}×${shot.monitorBounds.height}), ` +
+            `scale=${shot.scale.toFixed(4)}, ${Math.max(1, Math.round(shot.bytes / 1024))} KB). The image is attached below.`,
+          image: { mediaType: shot.mediaType, data: shot.data },
+          ephemeralImage: true,
+        };
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_list_windows',
+    description:
+      'List visible top-level desktop windows on this host with id, title, processName, pid, bounds, focus state, and elevated (UIPI) flag.',
+    parameters: {
+      type: 'object',
+      properties: {
+        includeMinimized: { type: 'boolean', description: 'Include minimized windows (default false).' },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const raw = await deps.desktop.callTool('desktop_list_windows', args);
+        return wrapUntrustedFileFence(
+          'desktop:windows',
+          JSON.stringify(raw, null, 2),
+          `planner-desktop-windows:${deps.plannerChatId ?? 'chat'}`,
+        );
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_ui_tree',
+    description:
+      'Walk the native UI Automation / Accessibility tree of a window (default foreground), returning short element refs ' +
+      '(u1, u2, …), control types, names, bounds, and supported patterns. Password values are always redacted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        windowId: { type: 'string', description: 'Window id from desktop_list_windows (omit for foreground).' },
+        maxDepth: { type: 'integer', description: `Maximum tree depth (default ${DESKTOP_DEFAULT_MAX_TREE_DEPTH}, max ${DESKTOP_MAX_TREE_DEPTH}).` },
+        maxNodes: { type: 'integer', description: `Maximum nodes (default ${DESKTOP_DEFAULT_MAX_TREE_NODES}, max ${DESKTOP_MAX_TREE_NODES}).` },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const raw = await deps.desktop.callTool('desktop_ui_tree', args);
+        return wrapUntrustedFileFence(
+          'desktop:ui-tree',
+          JSON.stringify(raw, null, 2),
+          `planner-desktop-ui-tree:${deps.plannerChatId ?? 'chat'}`,
+        );
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_ui_find',
+    description:
+      'Find matching UI Automation / Accessibility elements in a window (default foreground) by name substring, controlType, ' +
+      'and/or automationId. Returns short refs usable with desktop_ui_invoke.',
+    parameters: {
+      type: 'object',
+      properties: {
+        windowId: { type: 'string', description: 'Window id from desktop_list_windows (omit for foreground).' },
+        name: { type: 'string', description: 'Case-insensitive substring match against element name.' },
+        controlType: { type: 'string', description: 'Control type/role (e.g. "Button", "Edit", "Document").' },
+        automationId: { type: 'string', description: 'Exact automationId filter.' },
+        maxResults: { type: 'integer', description: 'Maximum matches (default 50, max 200).' },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const raw = await deps.desktop.callTool('desktop_ui_find', args);
+        return wrapUntrustedFileFence(
+          'desktop:ui-find',
+          JSON.stringify(raw, null, 2),
+          `planner-desktop-ui-find:${deps.plannerChatId ?? 'chat'}`,
+        );
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_click',
+    description:
+      'Click at physical virtual-desktop coordinates (x, y). Prefer desktop_ui_invoke when a UIA pattern is available. ' +
+      'Refuses elevated (UIPI) windows and secure desktop with distinct typed errors.',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'Physical screen X coordinate.' },
+        y: { type: 'number', description: 'Physical screen Y coordinate.' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left).' },
+        clickCount: { type: 'integer', description: 'Click count 1–3 (default 1).' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_click', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_move',
+    description: 'Move the mouse pointer to physical virtual-desktop coordinates (x, y).',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'Physical screen X coordinate.' },
+        y: { type: 'number', description: 'Physical screen Y coordinate.' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_move', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_scroll',
+    description: 'Scroll vertically (deltaY: positive down) and/or horizontally (deltaX: positive right) at optional (x, y).',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'Optional physical screen X coordinate.' },
+        y: { type: 'number', description: 'Optional physical screen Y coordinate.' },
+        deltaX: { type: 'number', description: 'Horizontal scroll delta (positive right).' },
+        deltaY: { type: 'number', description: 'Vertical scroll delta (positive down).' },
+      },
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_scroll', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_type',
+    description:
+      `Type Unicode text (max ${DESKTOP_MAX_TYPE_CHARS} chars) into the focused control. ` +
+      'Refuses password fields (UIA IsPassword) — ask a person at the machine to enter credentials directly. Typed text is never logged or persisted.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: `Unicode text to type (max ${DESKTOP_MAX_TYPE_CHARS} characters).` },
+        submit: { type: 'boolean', description: 'Press Enter after typing (default false).' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_type', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_key',
+    description: 'Press a key or modifier chord (e.g. "Return", "Tab", "Escape", "Ctrl+S", "Alt+F4").',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'Key name or chord.' },
+      },
+      required: ['key'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_key', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_ui_invoke',
+    description:
+      'Execute a UI Automation / Accessibility pattern on an element ref from desktop_ui_tree / desktop_ui_find ' +
+      '(invoke, set_value, toggle, expand, collapse, select, focus). Prefer this over pixel clicks. Refuses set_value on password fields.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref from desktop_ui_tree or desktop_ui_find (e.g. "u12").' },
+        action: { type: 'string', enum: [...DESKTOP_UI_INVOKE_ACTIONS], description: 'Pattern action (default "invoke").' },
+        value: { type: 'string', description: `Text for set_value (max ${DESKTOP_MAX_TYPE_CHARS} chars). Refused on password fields.` },
+      },
+      required: ['ref'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_ui_invoke', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
+      }
+    },
+  },
+  {
+    name: 'desktop_focus_window',
+    description: 'Bring a window returned by desktop_list_windows to the foreground.',
+    parameters: {
+      type: 'object',
+      properties: {
+        windowId: { type: 'string', description: 'Window id from desktop_list_windows.' },
+      },
+      required: ['windowId'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      if (!deps.desktop) {
+        return { content: 'Desktop control is not available on this host.', isError: true };
+      }
+      try {
+        const res = await deps.desktop.callTool('desktop_focus_window', args);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: formatDesktopToolError(err), isError: true };
       }
     },
   },
@@ -6128,6 +6467,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if ('webhookDispatchSkipApprovals' in rawPatch) {
         return (
           'Refusing: webhookDispatchSkipApprovals cannot be changed through this tool. ' +
+          'A human must flip that switch from the Settings page.'
+        );
+      }
+      // PA-278: enabling native desktop control is a host-level boundary a human must flip in Settings.
+      if ('desktopControlEnabled' in rawPatch) {
+        return (
+          'Refusing: desktopControlEnabled cannot be changed through this tool. ' +
           'A human must flip that switch from the Settings page.'
         );
       }

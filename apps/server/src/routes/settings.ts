@@ -9,6 +9,7 @@ import {
   adoptTmuxSocketProblem,
   processBackendProblem,
 } from '../capabilities/host-profile.js';
+import { desktopControlSettingProblem } from '../desktop/service.js';
 import { resolveExecutable } from '../agents/registry.js';
 import type { PocketContext } from '../types.js';
 import {
@@ -142,6 +143,29 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    // PA-278: enabling desktop control grants native OS capture/input on this
+    // host; refuse MCP clients (403) and validate platform + helper binary (400).
+    if (patch.desktopControlEnabled !== undefined) {
+      if (request.mcpPrincipal) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'An MCP client cannot change whether desktop control is enabled on this host.',
+          },
+        });
+      }
+      const desktopProblem = desktopControlSettingProblem(patch.desktopControlEnabled as boolean, {
+        platform: hostPlatform,
+        configuredBin: config.desktopHelperBin ?? null,
+        spawnCommand: app.pocket.desktop.resolveSpawnCommand(),
+      });
+      if (desktopProblem !== null) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: desktopProblem },
+        });
+      }
+    }
+
     if (patch.skipPermissionsEnabled !== undefined) {
       await sessions.setGlobalSkipPermissions(patch.skipPermissionsEnabled as boolean);
     }
@@ -178,6 +202,19 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       request.log.warn(
         { webhookDispatchSkipApprovals: patch.webhookDispatchSkipApprovals },
         'webhook-dispatch skip-approvals switch changed',
+      );
+    }
+    if (patch.desktopControlEnabled !== undefined) {
+      if (patch.desktopControlEnabled === false) {
+        const revoked = app.pocket.desktopMcpAttach.revokeAll();
+        await Promise.allSettled(revoked.map((pid) => app.pocket.desktopMcpServer.revoke(pid)));
+        await app.pocket.desktop.onDisabled();
+      } else {
+        await app.pocket.desktop.probeStatus(true);
+      }
+      request.log.warn(
+        { desktopControlEnabled: patch.desktopControlEnabled },
+        'desktop control switch changed',
       );
     }
     if (updatedFields.length > 0) {

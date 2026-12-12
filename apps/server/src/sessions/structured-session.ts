@@ -30,6 +30,7 @@ import {
   FLEET_MCP_SERVER_NAME,
   NOTES_MCP_SERVER_NAME,
   BROWSER_MCP_SERVER_NAME,
+  DESKTOP_MCP_SERVER_NAME,
   isAutoApprovingAgentMode,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
@@ -237,6 +238,13 @@ export interface StructuredSessionSpec {
    * revoked on session exit.
    */
   browserMcp?: { url: string; token: string };
+  /**
+   * PA-278: this backend's loopback `/mcp/desktop` and an ephemeral `pad_…`
+   * token attached when a human opted in (`attachDesktopMcp: true`). In memory
+   * only — never persisted, never in child `env`, never written into the repo,
+   * revoked on session exit.
+   */
+  desktopMcp?: { url: string; token: string };
 }
 
 export interface StructuredSessionEvents {
@@ -506,6 +514,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   get browserMcpAttached(): boolean {
     return this.spec.browserMcp !== undefined;
   }
+  /** PA-278: whether the loopback Desktop MCP server was attached at spawn. */
+  get desktopMcpAttached(): boolean {
+    return this.spec.desktopMcp !== undefined;
+  }
   /** Claude Code's own generated title for this conversation, if found yet. */
   get derivedTitle(): string | null {
     return this._derivedTitle;
@@ -551,6 +563,13 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         type: 'http',
         url: this.spec.browserMcp.url,
         headers: { Authorization: `Bearer ${this.spec.browserMcp.token}` },
+      };
+    }
+    if (this.spec.desktopMcp) {
+      mcpServers[DESKTOP_MCP_SERVER_NAME] = {
+        type: 'http',
+        url: this.spec.desktopMcp.url,
+        headers: { Authorization: `Bearer ${this.spec.desktopMcp.token}` },
       };
     }
 

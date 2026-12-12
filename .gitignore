@@ -25,3 +25,9 @@ codex*.png
 # stale.
 test-reports/
 release-digests.txt
+
+# Native desktop helper build outputs (PA-278 / PA-279). Never commit binaries.
+helpers/**/bin/
+helpers/**/obj/
+helpers/**/dist/
+helpers/**/*.exe

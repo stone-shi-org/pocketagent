@@ -634,6 +634,9 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         ...(typeof (caps?.systemdScope ?? host.systemdScope) === 'boolean'
           ? { systemdScope: caps?.systemdScope ?? host.systemdScope }
           : {}),
+        ...((caps?.desktopControl ?? host.desktopControl) !== undefined
+          ? { desktopControl: caps?.desktopControl ?? host.desktopControl }
+          : {}),
         runningSessions: host.runningSessions ?? null,
         codingAgents: ((agents.agents as Record<string, unknown>[] | undefined) ?? []).map((a) => ({
           id: a.id,

@@ -119,6 +119,15 @@ export const CreateSessionRequest = z.object({
    */
   attachBrowserMcp: z.boolean().optional(),
   /**
+   * PA-278: attach PocketAgent's in-memory loopback Desktop MCP server
+   * (`pocketagent-desktop`) to this session. Requires `desktopControlEnabled`
+   * on this host and an available desktop helper. Structured Claude-family
+   * sessions only, off by default, disclosed for the session's whole life
+   * (`SessionInfo.desktopMcpAttached`), and refused for requests made by an
+   * MCP client.
+   */
+  attachDesktopMcp: z.boolean().optional(),
+  /**
    * PA-233: additional working directories passed to the Claude Agent SDK at
    * spawn time (`Options.additionalDirectories`). Every entry is canonicalized
    * and validated against configured workspace roots server-side via
@@ -592,6 +601,14 @@ export const RuntimeSettings = z.object({
    * On by default.
    */
   durableTurnsUnattendedEnabled: z.boolean(),
+  /**
+   * PA-278: allow opt-in desktop control (screen capture, UI Automation, and
+   * gated input) via the native desktop helper on Windows (PA-278) or macOS
+   * (PA-279). Off by default; refused on unsupported platforms or when the
+   * helper binary is not installed, and refused for MCP principals / planner
+   * `update_settings`.
+   */
+  desktopControlEnabled: z.boolean(),
 });
 export type RuntimeSettings = z.infer<typeof RuntimeSettings>;
 

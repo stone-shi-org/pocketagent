@@ -2168,6 +2168,16 @@ export function AgentPane({
           "Browser MCP is attached (loopback, session-scoped): this session can inspect and drive this project's shared Chromium browser. Password fields are refused; logins stay in the shared profile.",
       });
     }
+    if (session?.desktopMcpAttached) {
+      items.push({
+        id: 'desktop-mcp',
+        variant: 'warn',
+        icon: 'laptop',
+        label: 'Desktop MCP',
+        detail:
+          'Desktop MCP is attached (loopback, session-scoped): this session can capture the screen, inspect UI Automation, and send approval-gated input on this host. Password fields are refused; UAC prompts and elevated windows require a person at the machine.',
+      });
+    }
     return items;
   }, [
     session?.skipPermissionsEnabled,
@@ -2176,6 +2186,7 @@ export function AgentPane({
     session?.fleetMcpAttached,
     session?.notesMcpAttached,
     session?.browserMcpAttached,
+    session?.desktopMcpAttached,
     modeAutoApproves,
     currentModeLabel,
     autoApproveTooltip,
@@ -2253,6 +2264,16 @@ export function AgentPane({
       />
 
       <div className="agent-strip">
+        {session?.desktopMcpAttached && (
+          <span
+            className="chip mode-header-chip mode-header-chip--warn"
+            role="status"
+            title="Desktop MCP is attached — this agent can capture the screen and send approval-gated input on this host."
+          >
+            <Icon name="laptop" size={13} />
+            <span>Desktop control</span>
+          </span>
+        )}
         <BackgroundTasksPill
           items={backgroundTasks}
           open={showBackgroundTasks}

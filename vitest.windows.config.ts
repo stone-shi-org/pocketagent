@@ -32,6 +32,7 @@ export const WINDOWS_SERVER_TESTS: readonly string[] = [
   'tests/host-profile.test.ts',
   'tests/browser-service.test.ts',
   'tests/browser-tools.test.ts',
+  'tests/desktop-helper.test.ts',
 
   // ---- Pure unit suites (no tmux, PTY, bash/sh, or POSIX symlinks) ----------
   'tests/agent-version-probe.test.ts',

@@ -150,6 +150,7 @@ export async function buildHostCapabilities(
     },
     findSystemdRunFn: opts?.findSystemdRunFn ?? pocket.findSystemdRunFn,
   });
+  const desktopControl = pocket.desktop ? await pocket.desktop.probeStatus() : undefined;
 
   return {
     capabilitiesVersion: CAPABILITIES_VERSION,
@@ -169,6 +170,7 @@ export async function buildHostCapabilities(
     processBackends: hostProfile.processBackends,
     tmuxAdoption: hostProfile.tmuxAdoption,
     systemdScope: hostProfile.systemdScope,
+    ...(desktopControl ? { desktopControl } : {}),
   };
 }
 
@@ -318,6 +320,7 @@ export const capabilitiesRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/capabilities', async () => buildHostCapabilities(app.pocket));
   app.post('/api/capabilities/refresh', async () => {
     await refreshHardwareProbe();
+    if (app.pocket.desktop) await app.pocket.desktop.probeStatus(true);
     return buildHostCapabilities(app.pocket);
   });
 };

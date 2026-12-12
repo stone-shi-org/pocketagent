@@ -686,5 +686,49 @@ describe('HubPage capability cards (PA-133)', () => {
     expect(html).toContain('id="hub-webhook-routing-url" type="url" class="settings-input"');
     expect(html).toContain('hub-checkbox-inline');
   });
+
+  it('renders Desktop control capability status on host cards (PA-278)', () => {
+    const winHost = makeHostRecord({
+      id: 'win01',
+      label: 'win11-workstation',
+      capabilities: {
+        status: 'ok',
+        fetchedAt: Date.now(),
+        card: {
+          capabilitiesVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          osVersion: '10.0.26200',
+          description: 'Windows 11 desktop workstation',
+          tags: ['windows'],
+          agents: [],
+          executables: ['git', 'node'],
+          projects: [],
+          pocketAgents: [],
+          desktopControl: {
+            available: false,
+            enabled: true,
+            state: 'secure-desktop',
+            reason: 'A UAC prompt or lock screen is active on the Windows secure desktop.',
+          },
+        },
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      <HubPage
+        directory={makeDirectory([winHost])}
+        onOpenHost={vi.fn()}
+        onOpenTemplates={vi.fn()}
+        onOpenTemplate={vi.fn()}
+        onOpenFleetChat={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('<dt>Desktop control</dt>');
+    expect(html).toContain('Secure desktop (UAC / locked)');
+    expect(html).toContain('A UAC prompt or lock screen is active');
+  });
 });
 

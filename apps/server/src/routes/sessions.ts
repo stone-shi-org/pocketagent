@@ -1071,6 +1071,14 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    // PA-278: an MCP client cannot attach Desktop MCP to a session it starts —
+    // only a human starting a session from PocketAgent can opt in.
+    if (body.attachDesktopMcp === true && request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: { code: 'desktop_mcp_forbidden', message: 'A session an MCP client starts cannot have Desktop MCP attached.' },
+      });
+    }
+
     // PA-184: an MCP client cannot start a session in an auto-approving agent
     // mode (`auto`, `accept-edits`, or any mode outside `default`/`plan`).
     if (body.mode !== undefined && isAutoApprovingAgentMode(body.mode) && request.mcpPrincipal) {
@@ -1184,12 +1192,16 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         ...(adopt ? { adopt } : {}),
         ...(body.attachFleetMcp === true ? { attachFleetMcp: true } : {}),
         ...(body.attachBrowserMcp === true ? { attachBrowserMcp: true } : {}),
+        ...(body.attachDesktopMcp === true ? { attachDesktopMcp: true } : {}),
       });
       if (body.attachFleetMcp === true) {
         auditConfigChange(request, 'session started with fleet mcp attached', { sessionId: session.id, agent: body.agent });
       }
       if (body.attachBrowserMcp === true) {
         auditConfigChange(request, 'session started with browser mcp attached', { sessionId: session.id, agent: body.agent });
+      }
+      if (body.attachDesktopMcp === true) {
+        auditConfigChange(request, 'session started with desktop mcp attached', { sessionId: session.id, agent: body.agent });
       }
       return reply.code(201).send(sessions.toInfo(session));
     } catch (err) {

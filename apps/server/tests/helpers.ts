@@ -163,6 +163,8 @@ export async function createTestApp(
     hostPlatform?: BuildAppOptions['hostPlatform'];
     hostProfileLookupOpts?: BuildAppOptions['hostProfileLookupOpts'];
     findSystemdRunFn?: BuildAppOptions['findSystemdRunFn'];
+    /** PA-278: inject desktop helper spawn command / platform options in tests. */
+    desktopOptions?: BuildAppOptions['desktopOptions'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -201,6 +203,7 @@ export async function createTestApp(
     plannerFollowUpSuggestions: extra.plannerFollowUpSuggestions ?? false,
     ...(extra.remoteRunTimings ? { remoteRunTimings: extra.remoteRunTimings } : {}),
     browserOptions: extra.browserOptions ?? { findExecutable: () => null },
+    ...(extra.desktopOptions ? { desktopOptions: extra.desktopOptions } : {}),
     ...(extra.enableDocWorkspaceWatchers !== undefined
       ? { enableDocWorkspaceWatchers: extra.enableDocWorkspaceWatchers }
       : {}),

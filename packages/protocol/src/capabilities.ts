@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { SessionTransport } from './agent-events.js';
 import { AgentSetupState } from './agent-install.js';
+import { HostCapabilityDesktopControl } from './desktop.js';
 
 /**
  * PA-133: per-backend capability card (`GET /api/capabilities` and the
@@ -178,5 +179,7 @@ export const HostCapabilities = z.object({
   tmuxAdoption: z.boolean().optional(),
   /** PA-275: Whether `tmuxSessionScopeSlice` (`systemd-run --user --scope`) is supported. */
   systemdScope: z.boolean().optional(),
+  /** PA-278 / PA-279: Measured desktop control helper availability and status (off by default). */
+  desktopControl: HostCapabilityDesktopControl.optional(),
 });
 export type HostCapabilities = z.infer<typeof HostCapabilities>;

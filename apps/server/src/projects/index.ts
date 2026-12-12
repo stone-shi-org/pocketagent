@@ -6,6 +6,7 @@ import type {
   ChatSummary,
   CronJobSummary,
   CronRunStatus,
+  HostCapabilityDesktopControl,
   HostInfo,
   NoteVaultCodingChat,
   ProjectInfo,
@@ -147,6 +148,11 @@ export interface ProjectServiceOptions {
    * Optional so direct unit constructions stay compatible.
    */
   getHostProfile?: () => HostProfileCapabilities;
+  /**
+   * PA-278: Cached/static desktop control capability status.
+   * Optional so direct unit constructions stay compatible.
+   */
+  getDesktopControl?: () => HostCapabilityDesktopControl;
   /** Injectable platform for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
 }
@@ -164,6 +170,7 @@ export class ProjectService {
   private readonly getRunningSessions: (() => number) | null;
   private readonly getNoteVaultPaths: () => ReadonlySet<string>;
   private readonly getHostProfile: (() => HostProfileCapabilities) | null;
+  private readonly getDesktopControl: (() => HostCapabilityDesktopControl) | null;
   private readonly platform: NodeJS.Platform;
 
   constructor(options: ProjectServiceOptions) {
@@ -179,6 +186,7 @@ export class ProjectService {
     this.getRunningSessions = options.getRunningSessions ?? null;
     this.getNoteVaultPaths = options.getNoteVaultPaths ?? ((): ReadonlySet<string> => new Set());
     this.getHostProfile = options.getHostProfile ?? null;
+    this.getDesktopControl = options.getDesktopControl ?? null;
     this.platform = options.platform ?? process.platform;
   }
 
@@ -192,6 +200,7 @@ export class ProjectService {
   host(): HostInfo {
     const seed = `${this.hostname} ${this.workspaces.getRoots().join(' ')}`;
     const hostProfile = this.getHostProfile?.();
+    const desktopControl = this.getDesktopControl?.();
     return {
       id: crypto.createHash('sha256').update(seed).digest('base64url').slice(0, 16),
       name: shortHostname(this.hostname),
@@ -217,6 +226,7 @@ export class ProjectService {
             systemdScope: hostProfile.systemdScope,
           }
         : {}),
+      ...(desktopControl ? { desktopControl } : {}),
     };
   }
 

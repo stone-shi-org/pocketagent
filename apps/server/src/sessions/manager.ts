@@ -152,7 +152,9 @@ export class SessionError extends Error {
       | 'fleet_mcp_unsupported'
       | 'fleet_mcp_unavailable'
       | 'browser_mcp_unsupported'
-      | 'browser_mcp_unavailable',
+      | 'browser_mcp_unavailable'
+      | 'desktop_mcp_unsupported'
+      | 'desktop_mcp_unavailable',
     readonly statusCode = 400,
   ) {
     super(message);
@@ -217,6 +219,12 @@ export interface CreateSessionInput {
    * sessions only, explicit per-session human opt-in — refused from any MCP principal.
    */
   attachBrowserMcp?: boolean;
+  /**
+   * PA-278: attach PocketAgent's loopback Desktop MCP server (`pocketagent-desktop`)
+   * for screen capture, UI Automation, and gated input. Structured `claude`-family
+   * sessions only, explicit per-session human opt-in — refused from any MCP principal.
+   */
+  attachDesktopMcp?: boolean;
   /** Attach to an already-running tmux pane instead of starting a process. */
   adopt?: {
     command: string;
@@ -411,6 +419,16 @@ export class SessionManager {
     | ((sessionId: string, cwd: string) => { url: string; token: string } | { unavailableReason: string })
     | null = null;
   private browserMcpRelease: ((sessionId: string) => void) | null = null;
+  /**
+   * PA-278: acquires an ephemeral, session-scoped Desktop MCP entry (`pad_`)
+   * when a human explicitly opts in (`attachDesktopMcp: true`) for a structured
+   * Claude-family session, and revokes it immediately when the session ends or
+   * fails to start (stopping the helper when no session uses it).
+   */
+  private desktopMcpAcquire:
+    | ((sessionId: string, cwd: string) => { url: string; token: string } | { unavailableReason: string })
+    | null = null;
+  private desktopMcpRelease: ((sessionId: string) => void) | null = null;
 
   setSessionEnvProvider(provider: (cwd: string) => Record<string, string>): void {
     this.sessionEnvFor = provider;
@@ -430,6 +448,14 @@ export class SessionManager {
   ): void {
     this.browserMcpAcquire = acquire;
     this.browserMcpRelease = release;
+  }
+
+  setDesktopMcpProvider(
+    acquire: (sessionId: string, cwd: string) => { url: string; token: string } | { unavailableReason: string },
+    release: (sessionId: string) => void,
+  ): void {
+    this.desktopMcpAcquire = acquire;
+    this.desktopMcpRelease = release;
   }
   /**
    * PA-165: when each session's most recent turn completed — what the chat
@@ -1367,6 +1393,7 @@ export class SessionManager {
         this.notifyTreeIdle(session.spec.cwd);
         this.notesMcpRelease?.(session.id);
         this.browserMcpRelease?.(session.id);
+        this.desktopMcpRelease?.(session.id);
         this.notifySessionExit(session.id);
       }
     });
@@ -1389,6 +1416,7 @@ export class SessionManager {
       this.notifyTreeIdle(session.spec.cwd);
       this.notesMcpRelease?.(session.id);
       this.browserMcpRelease?.(session.id);
+      this.desktopMcpRelease?.(session.id);
       this.notifySessionExit(session.id);
       // Keep the object (and its output buffer) around so the user can read the
       // final screen after the process dies. The sweep evicts it later.
@@ -1744,6 +1772,24 @@ export class SessionManager {
       }
     }
 
+    // PA-278: Desktop MCP follows the same structured-Claude-only rule as Browser/Fleet MCP.
+    if (input.attachDesktopMcp === true) {
+      if (transport !== 'structured' || adapter.structuredKind !== undefined || input.adopt) {
+        throw new SessionError(
+          `Desktop MCP can only be attached to a structured Claude session, not ${adapter.displayName} over "${transport}".`,
+          'desktop_mcp_unsupported',
+          400,
+        );
+      }
+      if (!this.desktopMcpAcquire) {
+        throw new SessionError(
+          'Desktop MCP is not available on this host.',
+          'desktop_mcp_unavailable',
+          409,
+        );
+      }
+    }
+
     // Only honour the opt-in on an adapter that actually declares support for
     // it; anything else silently ignores it rather than erroring, since the
     // client is expected to gate the control on `supportsSkipPermissions` too.
@@ -1947,6 +1993,22 @@ export class SessionManager {
         browserMcp = acquired;
       }
 
+      // PA-278: acquire ephemeral `pad_` token bound to this session & desktop helper lease.
+      let desktopMcp: { url: string; token: string } | undefined;
+      if (input.attachDesktopMcp === true) {
+        const acquired = this.desktopMcpAcquire?.(id, input.cwd);
+        if (!acquired || 'unavailableReason' in acquired) {
+          if (notesMcp) this.notesMcpRelease?.(id);
+          if (browserMcp) this.browserMcpRelease?.(id);
+          throw new SessionError(
+            acquired?.unavailableReason ?? 'Desktop control is not available on this host.',
+            'desktop_mcp_unavailable',
+            409,
+          );
+        }
+        desktopMcp = acquired;
+      }
+
       try {
         return await this.startStructured({
           id,
@@ -1972,12 +2034,14 @@ export class SessionManager {
           ...(fleetMcp ? { fleetMcp } : {}),
           ...(notesMcp ? { notesMcp } : {}),
           ...(browserMcp ? { browserMcp } : {}),
+          ...(desktopMcp ? { desktopMcp } : {}),
         });
       } catch (err) {
         // Release ephemeral tokens on ANY failure path — including throws
         // before `session.start()` (constructor, insertRow, wire) or during persist.
         if (notesMcp) this.notesMcpRelease?.(id);
         if (browserMcp) this.browserMcpRelease?.(id);
+        if (desktopMcp) this.desktopMcpRelease?.(id);
         throw err;
       }
     }
@@ -2370,6 +2434,7 @@ export class SessionManager {
     fleetMcp?: { url: string; token: string };
     notesMcp?: { url: string; token: string };
     browserMcp?: { url: string; token: string };
+    desktopMcp?: { url: string; token: string };
     reuseExistingRow?: boolean;
   }): Promise<StructuredSession> {
     const session = new StructuredSession({
@@ -2404,6 +2469,7 @@ export class SessionManager {
       ...(args.fleetMcp ? { fleetMcp: args.fleetMcp } : {}),
       ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
       ...(args.browserMcp ? { browserMcp: args.browserMcp } : {}),
+      ...(args.desktopMcp ? { desktopMcp: args.desktopMcp } : {}),
     });
 
     if (args.reuseExistingRow) {
@@ -2430,6 +2496,7 @@ export class SessionManager {
     } catch (err) {
       this.notesMcpRelease?.(args.id);
       this.browserMcpRelease?.(args.id);
+      this.desktopMcpRelease?.(args.id);
       this.persist(session);
       this.live.delete(args.id);
       throw new SessionError(
@@ -3480,6 +3547,8 @@ export class SessionManager {
       notesMcpAttached: 'notesMcpAttached' in session && session.notesMcpAttached === true,
       // PA-277: disclosed in the session header on every visit while the session lives.
       browserMcpAttached: 'browserMcpAttached' in session && session.browserMcpAttached === true,
+      // PA-278: disclosed in the session header on every visit while the session lives.
+      desktopMcpAttached: 'desktopMcpAttached' in session && session.desktopMcpAttached === true,
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
       ...((session instanceof AgySession || session instanceof StructuredSession) &&

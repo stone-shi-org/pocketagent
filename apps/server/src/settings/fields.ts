@@ -178,6 +178,8 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   // PA-199: durable turns auto-resume switches (live — read at shutdown and boot).
   bool('durableTurnsHumanEnabled', 'durable_turns_human_enabled', true),
   bool('durableTurnsUnattendedEnabled', 'durable_turns_unattended_enabled', true),
+  // PA-278: host-level opt-in for native desktop control (off by default, live).
+  bool('desktopControlEnabled', 'desktop_control_enabled', true),
 ] as unknown as readonly SettingsField[];
 
 export const RESTART_REQUIRED_KEYS: readonly string[] = SETTINGS_FIELDS.filter((f) => !f.live).map(

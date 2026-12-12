@@ -73,6 +73,8 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
   // whether this session opts in. Off by default, every time.
   const [browserMcpAvailable, setBrowserMcpAvailable] = useState(false);
   const [attachBrowserMcp, setAttachBrowserMcp] = useState(false);
+  // PA-278: whether this session opts into Desktop MCP. Off by default, every time.
+  const [attachDesktopMcp, setAttachDesktopMcp] = useState(false);
   useEffect(() => {
     let cancelled = false;
     // An older host answers 404 here; that only means "not offered".
@@ -341,16 +343,24 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     !!effectiveAgentId &&
     usesClaudeTranscripts(effectiveAgentId);
 
+  const showDesktopMcp =
+    host?.desktopControl?.available === true &&
+    willBeStructured &&
+    !picked?.chat.live &&
+    !!effectiveAgentId &&
+    usesClaudeTranscripts(effectiveAgentId);
+
   const showClaudeProviderRow =
     !picked &&
     isClaudeFamilyAgent(selectedAgentId) &&
     claudeProviderOptions.length > 0;
 
-  const showAdvancedSection = canToggleTerminal || showFleetMcp || showBrowserMcp;
+  const showAdvancedSection = canToggleTerminal || showFleetMcp || showBrowserMcp || showDesktopMcp;
   const activeAdvancedLabels = [
     canToggleTerminal && transport === 'terminal' ? 'Terminal mode' : null,
     showFleetMcp && attachFleetMcp ? 'Fleet MCP' : null,
     showBrowserMcp && attachBrowserMcp ? 'Browser MCP' : null,
+    showDesktopMcp && attachDesktopMcp ? 'Desktop MCP' : null,
   ].filter((x): x is string => x !== null);
 
   const selectedSecondaryAgent =
@@ -443,6 +453,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
         ...(!picked && showEffortPicker ? { effort } : {}),
         ...(showFleetMcp && attachFleetMcp ? { attachFleetMcp: true } : {}),
         ...(showBrowserMcp && attachBrowserMcp ? { attachBrowserMcp: true } : {}),
+        ...(showDesktopMcp && attachDesktopMcp ? { attachDesktopMcp: true } : {}),
       });
       onCreated(session.id);
     } catch (err) {
@@ -467,6 +478,8 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     attachFleetMcp,
     showBrowserMcp,
     attachBrowserMcp,
+    showDesktopMcp,
+    attachDesktopMcp,
     onCreated,
     onApiError,
   ]);
@@ -769,6 +782,20 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                           Attach Browser MCP — this chat’s agent can read and drive this project’s
                           shared Chromium browser (logins stay in its profile; tool calls follow
                           this session’s approvals).
+                        </span>
+                      </label>
+                    )}
+                    {showDesktopMcp && (
+                      <label className="planner-checkbox-row composer-advanced-row">
+                        <input
+                          type="checkbox"
+                          checked={attachDesktopMcp}
+                          onChange={(e) => setAttachDesktopMcp(e.target.checked)}
+                        />
+                        <span>
+                          Attach Desktop MCP — this chat’s agent can capture the screen, inspect UI
+                          Automation, and send approval-gated mouse/keyboard input on this host
+                          (password fields refused; UAC/elevated windows need a person).
                         </span>
                       </label>
                     )}

@@ -21,6 +21,7 @@ import fastifyStatic from '@fastify/static';
 import {
   AUTH_COOKIE_NAME,
   BROWSER_MCP_SERVER_PATH,
+  DESKTOP_MCP_SERVER_PATH,
   LIMITS,
   MCP_SCOPES,
   MCP_SERVER_API_ALIAS,
@@ -66,6 +67,9 @@ import { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import { BrowserMcpAttachRegistry } from './mcp-server/browser-attach.js';
 import { BrowserMcpServerService } from './mcp-server/browser-server.js';
 import { BrowserController } from './browser/controller.js';
+import { DesktopHelperService, type DesktopHelperServiceOptions } from './desktop/service.js';
+import { DesktopMcpAttachRegistry } from './mcp-server/desktop-attach.js';
+import { DesktopMcpServerService } from './mcp-server/desktop-server.js';
 import { WebhookRoutingStore } from './webhooks/routing-store.js';
 import { HubDispatchClient } from './runs/hub-dispatch.js';
 import { RemoteRunExecutor, type RemoteRunExecutorOptions } from './runs/remote.js';
@@ -282,6 +286,8 @@ export interface BuildAppOptions {
   config: Config;
   /** PA-178: injected in tests — a fake Chromium launcher, or no executable at all. */
   browserOptions?: Partial<Omit<BrowserServiceOptions, 'workspaces' | 'plannerWorkspaces'>>;
+  /** PA-278: injected in tests — fake stdio desktop helper spawn command / platform override. */
+  desktopOptions?: Partial<Omit<DesktopHelperServiceOptions, 'isEnabled'>>;
   /** Injected in tests so each run gets an isolated database. */
   db?: Db;
   /** Injected in tests to point at a fixture directory instead of a real `~/.gemini`. */
@@ -592,6 +598,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const notesMcpAttach = new NotesMcpAttachRegistry();
   // PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) for opt-in coding sessions.
   const browserMcpAttach = new BrowserMcpAttachRegistry();
+  // PA-278: in-memory session-scoped Desktop MCP tokens (`pad_`) for opt-in coding sessions.
+  const desktopMcpAttach = new DesktopMcpAttachRegistry();
   // PA-171: the Hub token this host's webhooks dispatch remote runs with.
   const webhookRouting = new WebhookRoutingStore({ db, encKey: config.settingsEncKey, logger: app.log });
   const remoteRuns = new RemoteRunExecutor({
@@ -658,6 +666,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   // PA-277: shared CDP controller for Pocket Agent tools and coding-agent Browser MCP.
   const browserController = new BrowserController(browsers);
+  // PA-278: native desktop helper lifecycle manager (off by default, lazy start).
+  const desktop = new DesktopHelperService({
+    platform: options.hostPlatform ?? process.platform,
+    configuredBin: config.desktopHelperBin ?? null,
+    isEnabled: () => config.desktopControlEnabled,
+    logger: app.log,
+    ...options.desktopOptions,
+  });
   // `plannerChats` itself is constructed further down, once `sessions`,
   // `conversations`, and the transcript stores it needs for read-only tools
   // (PA-6 phase 3) exist.
@@ -772,6 +788,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // PA-188: keep Notes vaults out of the home Projects list.
     getNoteVaultPaths: () => notesVaults.getVaultPaths(),
     getHostProfile: () => getHostProfile(),
+    getDesktopControl: () => desktop.cachedStatus(),
     platform: hostPlatform,
   });
   const worktrees = new WorktreeService({ workspaces });
@@ -937,6 +954,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     db,
     browsers,
     browserController,
+    desktop,
     // PA-56: `read_settings`/`update_settings`/`update_custom_claude_provider`
     // — `config` is mutated in place by `writeSettingsField`, and
     // `customClaudeProviders` is constructed above (line ~275), well before
@@ -1397,6 +1415,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesMcpAttach,
     browserMcpAttach,
     browserController,
+    desktop,
+    desktopMcpAttach,
     webhookRouting,
     pageWatchTokens,
     pageWatch,
@@ -1413,6 +1433,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
     browserMcpServer: null as unknown as BrowserMcpServerService,
+    desktopMcpServer: null as unknown as DesktopMcpServerService,
   };
   context.mcpServer = new McpServerService({
     deps: { pocket: context, work: mcpWork, api: internalApi },
@@ -1424,6 +1445,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     controller: browserController,
     version: VERSION,
     resolve: (id) => browserMcpAttach.get(id),
+    logger: app.log,
+  });
+  context.desktopMcpServer = new DesktopMcpServerService({
+    desktop,
+    version: VERSION,
+    resolve: (id) => desktopMcpAttach.get(id),
     logger: app.log,
   });
 
@@ -1463,6 +1490,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     (sessionId) => {
       const principalId = browserMcpAttach.revokeSession(sessionId);
       if (principalId) void context.browserMcpServer.revoke(principalId);
+    },
+  );
+
+  // PA-278: attach in-memory loopback Desktop MCP (`pad_`) to opt-in
+  // structured Claude-family sessions when desktop control is enabled and
+  // installed, and revoke + release the helper lease immediately on exit.
+  sessions.setDesktopMcpProvider(
+    (sessionId, cwd) => {
+      const unavailableReason = desktop.attachUnavailableReason();
+      if (unavailableReason !== null) {
+        return { unavailableReason };
+      }
+      const label = workspaces.labelFor(cwd);
+      const issued = desktopMcpAttach.issue(sessionId, label);
+      desktop.acquireSession(sessionId);
+      return { url: resolveLocalMcpUrl(app, config, DESKTOP_MCP_SERVER_PATH), token: issued.token };
+    },
+    (sessionId) => {
+      const principalId = desktopMcpAttach.revokeSession(sessionId);
+      if (principalId) void context.desktopMcpServer.revoke(principalId);
+      desktop.releaseSession(sessionId);
     },
   );
   app.decorate('pocket', context);
@@ -1608,6 +1656,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // PA-277: loopback-only, session-scoped Browser MCP endpoint (`/mcp/browser`),
     // named by exact match and strictly isolated from `/mcp` and `/api/*`.
     const isBrowserMcpEndpoint = url === BROWSER_MCP_SERVER_PATH;
+    // PA-278: loopback-only, session-scoped Desktop MCP endpoint (`/mcp/desktop`),
+    // named by exact match and strictly isolated from `/mcp` and `/api/*`.
+    const isDesktopMcpEndpoint = url === DESKTOP_MCP_SERVER_PATH;
     // PA-228: `/code` and `/code/*` proxy local code-server behind PocketAgent's
     // browser cookie gate. Named explicitly on boundary match (`/code` or
     // `/code/*`, plus single-decoded equivalents) so `/codex` and `/codefoo`
@@ -1639,14 +1690,31 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           },
         });
       }
+      if (isDesktopMcpEndpoint) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'Desktop MCP is restricted to local opt-in coding-agent sessions.',
+          },
+        });
+      }
       return;
     }
 
     // Static assets and the SPA shell are public; they contain no secrets and
     // the login screen has to be reachable.
-    // LOAD-BEARING: every authenticated path outside `/api/` (`/mcp`, `/mcp/browser`, `/code/`)
+    // LOAD-BEARING: every authenticated path outside `/api/` (`/mcp`, `/mcp/browser`, `/mcp/desktop`, `/code/`)
     // MUST be listed here, or it skips the gate entirely and becomes public.
-    if (!url.startsWith('/api/') && url !== '/health' && !isMcpEndpoint && !isBrowserMcpEndpoint && !isCodeEndpoint) return;
+    if (
+      !url.startsWith('/api/') &&
+      url !== '/health' &&
+      !isMcpEndpoint &&
+      !isBrowserMcpEndpoint &&
+      !isDesktopMcpEndpoint &&
+      !isCodeEndpoint
+    ) {
+      return;
+    }
 
     if (PUBLIC_API_PATHS.has(url)) return;
 
@@ -1771,6 +1839,32 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           error: {
             code: 'unauthorized',
             message: 'A session-scoped Browser MCP token (Authorization: Bearer pab_…) is required.',
+          },
+        });
+    }
+
+    if (isDesktopMcpEndpoint) {
+      if (!isLoopbackIp(request.ip)) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'Desktop MCP is only reachable from loopback (127.0.0.1 / ::1).',
+          },
+        });
+      }
+      const bearer = bearerTokenFrom(request.headers.authorization);
+      const desktopSession = desktopMcpAttach.validate(bearer);
+      if (desktopSession !== null) {
+        request.desktopMcpPrincipal = desktopSession;
+        return;
+      }
+      return reply
+        .code(401)
+        .header('www-authenticate', 'Bearer realm="pocketagent-desktop-mcp"')
+        .send({
+          error: {
+            code: 'unauthorized',
+            message: 'A session-scoped Desktop MCP token (Authorization: Bearer pad_…) is required.',
           },
         });
     }
@@ -2159,9 +2253,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // is closed here for the same reason the SSE and WebSocket kinds are.
     notesMcpAttach.clearAll();
     browserMcpAttach.clearAll();
+    desktopMcpAttach.clearAll();
     browserController.clearAll();
     await context.mcpServer.closeAll();
     await context.browserMcpServer.closeAll();
+    await context.desktopMcpServer.closeAll();
+    await desktop.closeAll();
     app.server.closeAllConnections?.();
   });
 

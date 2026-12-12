@@ -2251,6 +2251,45 @@ and `browser_type` — to both agent surfaces:
   controlling this browser" while a tool acts and clear it after a short cooldown. Nothing logs
   typed text, page text, or screenshot bytes.
 
+### Windows desktop helper and cross-platform Desktop MCP (PA-278)
+
+A small self-contained C# (.NET 8, `win-x64` single-file, `PerMonitorV2` + `longPathAware` +
+`asInvoker` manifest) desktop helper under `helpers/windows-desktop/` (excluded from pnpm
+workspaces, eslint, and vitest globs; built on Windows via `pwsh -File helpers/windows-desktop/build.ps1`,
+never committed as a binary) implements the shared cross-platform contract in
+`packages/protocol/src/desktop.ts` and `docs/desktop-helper-contract.md` (shared with macOS PA-279):
+- **Interactive user session only & lazy stdio lifecycle.** `DesktopHelperService`
+  (`apps/server/src/desktop/service.ts`) spawns the helper lazily on first use as a direct child of
+  the user-session server (`windowsHide: true`, no shell, `buildChildEnv` stripping all
+  `POCKETAGENT_*` variables) over NDJSON MCP JSON-RPC 2.0 on stdio, and stops it when the last
+  attached coding session ends (or after idle timeout / disable / shutdown). Binary path comes only
+  from boot-time `POCKETAGENT_DESKTOP_HELPER_BIN` or fixed build output locations — never from the
+  browser.
+- **Honest error boundaries (findings J, K, L).** Asserts `PerMonitorV2` at startup (`dpi_unaware`),
+  checks WTS session state (`not_on_console` in session 0, `session_disconnected` pointing at PA-273
+  Return to console), checks `OpenInputDesktop`/`GetThreadDesktop` name `"Default"` (`secure_desktop`
+  for UAC / lock screen), checks target window token integrity level before `SendInput`
+  (`target_elevated` for UIPI), and refuses/redacts UIA `IsPassword` controls (`password_field_refused`).
+  Never auto-elevates and never handles UAC.
+- **Two-layer opt-in & approval gating.** Off by default per host (`RuntimeSettings.desktopControlEnabled`,
+  validated 400 on unsupported platforms or missing binary, refused 403 for MCP principals and in
+  planner `update_settings`) and off by default per coding session (`CreateSessionRequest.attachDesktopMcp`,
+  structured Claude-family sessions only, refused 403 for MCP principals, 400 for non-structured,
+  409 when disabled/unavailable). Mirrors Browser MCP (PA-277): `DesktopMcpAttachRegistry` (`pad_`
+  ephemeral in-memory tokens) + `DesktopMcpServerService` on loopback-only **`/mcp/desktop`**
+  (`DESKTOP_MCP_SERVER_PATH`), disclosed persistently via `SessionInfo.desktopMcpAttached` (topbar
+  disclosure badge + standing `"Desktop control"` indicator in `AgentPane`). Read-only tools
+  (`desktop_screenshot`, `desktop_list_windows`, `desktop_ui_tree`, `desktop_ui_find`) skip the
+  planner approval gate; mutating input tools (`desktop_click`, `desktop_move`, `desktop_scroll`,
+  `desktop_type`, `desktop_key`, `desktop_ui_invoke`, `desktop_focus_window`) are gated behind
+  `approval.ts` (Pocket Agents) and `canUseTool` (structured Claude sessions).
+- **Capability reporting & no-logging/no-persistence invariant.** Optional `desktopControl` field on
+  both `HostCapabilities` and `HostInfo` (`ready`, `not-installed`, `disabled`, `unsupported`,
+  `secure-desktop`, `disconnected`, `not-on-console`, `permission-required`, `unavailable`), shown on
+  Hub host cards and Settings. Neither the server nor the helper logs frames or typed text; Pocket
+  Agent disk transcripts strip `desktop_screenshot` image bytes (kept in RAM for the active turn
+  only) and redact `desktop_type`/`desktop_ui_invoke` typed text.
+
 ### Telegram channel (PA-53)
 
 Telegram is a second front end onto `PlannerChatService`, built entirely by reusing patterns

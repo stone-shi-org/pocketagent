@@ -26,6 +26,9 @@ import type { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
 import type { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import type { BrowserMcpAttachRegistry, BrowserMcpPrincipal } from './mcp-server/browser-attach.js';
 import type { BrowserMcpServerService } from './mcp-server/browser-server.js';
+import type { DesktopHelperService } from './desktop/service.js';
+import type { DesktopMcpAttachRegistry, DesktopMcpPrincipal } from './mcp-server/desktop-attach.js';
+import type { DesktopMcpServerService } from './mcp-server/desktop-server.js';
 import type { WebhookRoutingStore } from './webhooks/routing-store.js';
 import type { McpWorkService } from './mcp-server/work.js';
 import type { McpServerService } from './mcp-server/server.js';
@@ -177,6 +180,10 @@ export interface PocketContext {
   /** PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) and dedicated loopback MCP server. */
   browserMcpAttach: BrowserMcpAttachRegistry;
   browserMcpServer: BrowserMcpServerService;
+  /** PA-278: native desktop helper service, ephemeral `pad_` tokens, and dedicated loopback MCP server. */
+  desktop: DesktopHelperService;
+  desktopMcpAttach: DesktopMcpAttachRegistry;
+  desktopMcpServer: DesktopMcpServerService;
   /** PA-171: where this host's webhooks dispatch remote runs, through the Hub. */
   webhookRouting: WebhookRoutingStore;
   /** PA-178: the shared browsers agents log in with, and the live viewer's source. */
@@ -240,6 +247,11 @@ declare module 'fastify' {
      * (`/mcp/browser`) when authenticated by a session-scoped `pab_` token.
      */
     browserMcpPrincipal?: BrowserMcpPrincipal;
+    /**
+     * PA-278: set by `app.ts`'s auth gate ONLY on loopback `DESKTOP_MCP_SERVER_PATH`
+     * (`/mcp/desktop`) when authenticated by a session-scoped `pad_` token.
+     */
+    desktopMcpPrincipal?: DesktopMcpPrincipal;
     /**
      * PA-223: set by `app.ts`'s auth gate (and by `GET /api/auth/me`) when a
      * valid browser cookie session authenticated this request. Read by the

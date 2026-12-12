@@ -19,6 +19,7 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/.worktrees/**',
       '**/*.d.ts',
+      'helpers/**',
       'smoke.mts',
     ],
   },

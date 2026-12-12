@@ -11,6 +11,7 @@ import { CronJobSummary } from './cron.js';
 import { WebhookSummary } from './webhooks.js';
 import { ProtocolRange } from './protocol-negotiation.js';
 import { HostProfile, ProcessBackendId } from './capabilities.js';
+import { HostCapabilityDesktopControl } from './desktop.js';
 
 /**
  * Lifecycle of a server-owned PTY session.
@@ -183,6 +184,14 @@ export const SessionInfo = z.object({
    * header on every visit; optional so older frames still parse.
    */
   browserMcpAttached: z.boolean().optional(),
+  /**
+   * PA-278: true when this structured Claude-family session was started with
+   * the opt-in Desktop MCP server (`pocketagent-desktop`) attached in memory,
+   * giving the agent screen capture, UI Automation, and input control on this
+   * host. Disclosed persistently in the session header; optional so older
+   * frames still parse.
+   */
+  desktopMcpAttached: z.boolean().optional(),
   /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
@@ -683,6 +692,12 @@ export const HostInfo = z.object({
   processBackends: z.array(ProcessBackendId).optional(),
   tmuxAdoption: z.boolean().optional(),
   systemdScope: z.boolean().optional(),
+  /**
+   * PA-278 / PA-279: Measured desktop control helper availability and status
+   * (`ready`, `not-installed`, `disabled`, `secure-desktop`, `disconnected`, …).
+   * Optional so older backends remain compatible.
+   */
+  desktopControl: HostCapabilityDesktopControl.optional(),
 });
 export type HostInfo = z.infer<typeof HostInfo>;
 

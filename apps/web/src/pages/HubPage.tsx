@@ -679,6 +679,14 @@ function HostCard({
                 <dd>{formatHardwareSummary(card.hardware)}</dd>
               </>
             )}
+            {card.desktopControl !== undefined && (
+              <>
+                <dt>Desktop control</dt>
+                <dd title={card.desktopControl.reason ?? card.desktopControl.state}>
+                  {formatDesktopControlSummary(card.desktopControl)}
+                </dd>
+              </>
+            )}
             <dt>Agents</dt>
             <dd className="hub-cap-list">
               {availableAgents.length === 0 ? (
@@ -882,4 +890,26 @@ function DiscoverySection({
       )}
     </section>
   );
+}
+
+function formatDesktopControlSummary(dc: { available: boolean; state: string; reason?: string }): string {
+  const label =
+    dc.state === 'ready'
+      ? 'Ready'
+      : dc.state === 'disabled'
+        ? 'Disabled (off by default)'
+        : dc.state === 'not-installed'
+          ? 'Not installed'
+          : dc.state === 'secure-desktop'
+            ? 'Secure desktop (UAC / locked)'
+            : dc.state === 'disconnected'
+              ? 'Session disconnected (return to console)'
+              : dc.state === 'not-on-console'
+                ? 'Not on interactive console'
+                : dc.state === 'permission-required'
+                  ? 'Permission required'
+                  : dc.state === 'unsupported'
+                    ? 'Unsupported'
+                    : 'Unavailable';
+  return dc.reason && dc.state !== 'ready' ? `${label} — ${dc.reason}` : label;
 }

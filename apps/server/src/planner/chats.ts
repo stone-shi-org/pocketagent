@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { BrowserService } from '../browser/service.js';
 import { BrowserController } from '../browser/controller.js';
+import type { DesktopHelperService } from '../desktop/service.js';
 import {
   appendSpokenSummaryInstruction,
   DASHBOARD_AGENT_FORMAT_GUIDE,
@@ -170,6 +171,7 @@ import {
 import {
   BROWSER_ENDPOINT_TOOL,
   BROWSER_TOOL_NAMES,
+  DESKTOP_TOOL_NAMES,
   GET_EPIC_LEDGER_TOOL_NAME,
   GET_REVIEW_LOOP_TOOL_NAME,
   UPDATE_EPIC_LEDGER_TOOL_NAME,
@@ -315,7 +317,7 @@ const MISSING_TOOL_RESULT_MESSAGE =
  */
 export function basePlannerSystemPrompt(
   workspacePath: string,
-  host: { playwrightCli?: boolean; libreoffice?: boolean; pdftotext?: boolean; sharedBrowser?: boolean } = {},
+  host: { playwrightCli?: boolean; libreoffice?: boolean; pdftotext?: boolean; sharedBrowser?: boolean; desktopControl?: boolean } = {},
   docWorkspace?: DocWorkspace | null,
 ): string {
   return [
@@ -406,6 +408,17 @@ export function basePlannerSystemPrompt(
               : '') +
             'When a page needs a person (a sign-in, MFA, a CAPTCHA, a consent screen), call request_browser_help ' +
             'instead of asking for or typing a password; the turn waits until they press Done.',
+        ]
+      : []),
+    // PA-278 / PA-279: only when desktop control is enabled and installed on this host.
+    ...(host.desktopControl
+      ? [
+          '- Desktop control is enabled on this host (`desktop_screenshot`, `desktop_list_windows`, ' +
+            '`desktop_ui_tree`, `desktop_ui_find`, `desktop_ui_invoke`, `desktop_click`, `desktop_move`, ' +
+            '`desktop_scroll`, `desktop_type`, `desktop_key`, `desktop_focus_window`). Prefer UI Automation ' +
+            '(`desktop_ui_tree` / `desktop_ui_find` / `desktop_ui_invoke`) over pixel clicks. Never ask for ' +
+            'or type passwords (password fields are refused). If you receive `secure_desktop` (UAC/lock screen) ' +
+            'or `target_elevated` (Administrator window), stop and ask a person at the machine.',
         ]
       : []),
     ...(host.libreoffice
@@ -616,6 +629,8 @@ export interface PlannerChatServiceOptions {
   browsers?: BrowserService;
   /** PA-277: first-class CDP controller over `browsers`. Created automatically when `browsers` is supplied. */
   browserController?: BrowserController;
+  /** PA-278 / PA-279: native desktop helper service (off by default). */
+  desktop?: DesktopHelperService;
   /** PA-140: injected in tests to configure spreadsheet worker limits. */
   sheetLimits?: SheetRunnerLimits;
 }
@@ -1472,6 +1487,13 @@ export class PlannerChatService {
    */
   private runServices: { webhooks: WebhookService; cron: CronService } | null = null;
   private readonly browserController: BrowserController | undefined;
+  /**
+   * PA-278: ephemeral in-memory desktop screenshots keyed by chatId -> (toolUseId -> PromptImage).
+   * Kept ONLY for the duration of the active turn so the LLM can inspect a screenshot
+   * without ever writing frame bytes to `.transcripts/*.jsonl` on disk.
+   */
+  private readonly ephemeralDesktopImages = new Map<string, Map<string, PromptImage>>();
+  private readonly ephemeralDesktopToolUseIds = new Set<string>();
 
   constructor(private readonly opts: PlannerChatServiceOptions) {
     this.tools = opts.tools ?? PLANNER_TOOLS;
@@ -2913,6 +2935,7 @@ export class PlannerChatService {
     deletePlannerTimer(this.opts.db, id);
     deleteSubagentWatchesForParent(this.opts.db, id);
     this.turnMemories.delete(id);
+    this.ephemeralDesktopImages.delete(id);
     this.wakeActionBudgetByChat.delete(id);
     this.lastTurnOutcomeByChat.delete(id);
     const timers = this.scheduledWakeTimersByChat.get(id);
@@ -3099,6 +3122,7 @@ export class PlannerChatService {
     deletePlannerMailboxForChat(this.opts.db, id);
     deletePlannerTimer(this.opts.db, id);
     this.turnMemories.delete(id);
+    this.ephemeralDesktopImages.delete(id);
     this.turnIdByChat.delete(id);
     this.turnTouchedVaultsByChat.delete(id);
     const workspacePath = this.workspacePathFor(chat);
@@ -3193,7 +3217,11 @@ export class PlannerChatService {
     const workspace = chat.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : undefined;
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id) ?? null : null;
-    const base = basePlannerSystemPrompt(workspacePath, hostBrowserTools(), docWorkspace);
+    const base = basePlannerSystemPrompt(
+      workspacePath,
+      { ...hostBrowserTools(), desktopControl: this.opts.desktop?.staticStatus().state === 'ready' },
+      docWorkspace,
+    );
     const systemPrompt: PlannerSystemPromptSection[] = [
       // PA-121: sent first on every turn — see `basePlannerSystemPrompt`.
       { id: 'base', label: 'Pocket Agent basics', text: base, tokens: estimateTokens(base) },
@@ -3593,6 +3621,12 @@ export class PlannerChatService {
     // host with Chromium, and a chat that still belongs to a Pocket Agent.
     if (!workspaceId || !this.opts.browsers?.available().available) {
       const hidden = new Set<string>([BROWSER_ENDPOINT_TOOL, REQUEST_BROWSER_HELP_TOOL, ...BROWSER_TOOL_NAMES]);
+      tools = tools.filter((t) => !hidden.has(t.name));
+    }
+
+    // PA-278 / PA-279: desktop tools only when enabled and installed on this host.
+    if (!workspaceId || this.opts.desktop?.staticStatus().state !== 'ready') {
+      const hidden = new Set<string>(DESKTOP_TOOL_NAMES);
       tools = tools.filter((t) => !hidden.has(t.name));
     }
 
@@ -4417,7 +4451,41 @@ export class PlannerChatService {
       onto (the Gemini Live bridge, PA-96). The same two steps in the same
       order, so an observer can never see an event the transcript lacks. */
   private async persist(workspacePath: string, chatId: string, event: AgentEvent): Promise<void> {
-    await appendTranscriptEvent(workspacePath, chatId, event);
+    // PA-278 privacy invariant: desktop screenshots and typed desktop text are
+    // NEVER persisted to `.transcripts/*.jsonl` on disk.
+    let eventForDisk: AgentEvent = event;
+    if (event.kind === 'tool_result' && event.image && this.ephemeralDesktopToolUseIds.delete(event.toolUseId)) {
+      let chatMap = this.ephemeralDesktopImages.get(chatId);
+      if (!chatMap) {
+        chatMap = new Map();
+        this.ephemeralDesktopImages.set(chatId, chatMap);
+      }
+      chatMap.set(event.toolUseId, event.image);
+      const { image: _stripped, ...rest } = event;
+      eventForDisk = rest;
+    } else if (
+      (event.kind === 'tool_use' && (event.name === 'desktop_type' || event.name === 'desktop_ui_invoke')) ||
+      (event.kind === 'permission_request' &&
+        (event.toolName === 'desktop_type' || event.toolName === 'desktop_ui_invoke'))
+    ) {
+      const redactedInput: Record<string, unknown> = { ...event.input };
+      if (typeof redactedInput.text === 'string') {
+        redactedInput.text = `[redacted, ${redactedInput.text.length} chars]`;
+      }
+      if (typeof redactedInput.value === 'string') {
+        redactedInput.value = `[redacted, ${redactedInput.value.length} chars]`;
+      }
+      if (event.kind === 'tool_use') {
+        const safeSummary =
+          event.name === 'desktop_type'
+            ? `desktop_type(text: ${String(redactedInput.text ?? '[redacted]')})`
+            : `desktop_ui_invoke(ref: ${JSON.stringify(redactedInput.ref ?? '')}, action: ${JSON.stringify(redactedInput.action ?? 'invoke')})`;
+        eventForDisk = { ...event, input: redactedInput, summary: safeSummary };
+      } else {
+        eventForDisk = { ...event, input: redactedInput };
+      }
+    }
+    await appendTranscriptEvent(workspacePath, chatId, eventForDisk);
     this.notify(chatId, event);
   }
 
@@ -4444,6 +4512,7 @@ export class PlannerChatService {
         this.cacheControlRefused.delete(chat.id);
         this.pdfPartsRefused.delete(chat.id);
         this.turnMemories.delete(chat.id);
+        this.ephemeralDesktopImages.delete(chat.id);
         this.spawnsThisTurnByChat.delete(chat.id);
         this.turnPollChecksByChat.delete(chat.id);
         this.turnStartedAtByChat.delete(chat.id);
@@ -4486,6 +4555,7 @@ export class PlannerChatService {
     this.cacheControlRefused.delete(chat.id);
     this.pdfPartsRefused.delete(chat.id);
     this.turnMemories.delete(chat.id);
+    this.ephemeralDesktopImages.delete(chat.id);
     this.spawnsThisTurnByChat.delete(chat.id);
     this.turnPollChecksByChat.delete(chat.id);
     this.turnStartedAtByChat.delete(chat.id);
@@ -4530,6 +4600,7 @@ export class PlannerChatService {
     this.cacheControlRefused.delete(chat.id);
     this.pdfPartsRefused.delete(chat.id);
     this.turnMemories.delete(chat.id);
+    this.ephemeralDesktopImages.delete(chat.id);
     this.spawnsThisTurnByChat.delete(chat.id);
     this.turnPollChecksByChat.delete(chat.id);
     this.turnStartedAtByChat.delete(chat.id);
@@ -4620,7 +4691,17 @@ export class PlannerChatService {
     let userEventCommitted = pendingUserEvent === undefined;
     const readEventsWithPending = async (): Promise<AgentEvent[]> => {
       const disk = await this.readEvents(workspacePath, chat.id);
-      return !userEventCommitted && pendingUserEvent ? [...disk, pendingUserEvent] : disk;
+      const chatImages = this.ephemeralDesktopImages.get(chat.id);
+      const hydrated = chatImages && chatImages.size > 0
+        ? disk.map((ev) => {
+            if (ev.kind === 'tool_result' && !ev.image) {
+              const img = chatImages.get(ev.toolUseId);
+              if (img) return { ...ev, image: img };
+            }
+            return ev;
+          })
+        : disk;
+      return !userEventCommitted && pendingUserEvent ? [...hydrated, pendingUserEvent] : hydrated;
     };
     let events = await readEventsWithPending();
     // PA-122: images are budgeted before anything is estimated, so the
@@ -5912,6 +5993,7 @@ export class PlannerChatService {
     return {
       ...(this.opts.browsers ? { browsers: this.opts.browsers } : {}),
       ...(this.browserController ? { browserController: this.browserController } : {}),
+      ...(this.opts.desktop ? { desktop: this.opts.desktop } : {}),
       workspaces: this.opts.workspaces,
       plannerWorkspaces: this.opts.plannerWorkspaces,
       ...(this.opts.docWorkspaces ? { docWorkspaces: this.opts.docWorkspaces } : {}),
@@ -6196,6 +6278,9 @@ export class PlannerChatService {
       try {
         const raw = await tool.execute(this.buildToolDeps(chat, signal, toolUseId), args);
         if (typeof raw === 'object' && raw !== null && 'content' in raw) {
+          if (raw.ephemeralImage && raw.image && toolUseId) {
+            this.ephemeralDesktopToolUseIds.add(toolUseId);
+          }
           return { content: raw.content, isError: Boolean(raw.isError), ...(raw.image ? { image: raw.image } : {}) };
         }
         return { content: String(raw), isError: false };
@@ -6755,7 +6840,15 @@ export class PlannerChatService {
     const workspace = chat.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : undefined;
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id)?.content ?? null : null;
-    return buildSystemMessage(workspace ?? null, settings, [], workspacePath, docWorkspace, brief);
+    return buildSystemMessage(
+      workspace ?? null,
+      settings,
+      [],
+      workspacePath,
+      docWorkspace,
+      brief,
+      this.opts.desktop?.staticStatus().state === 'ready',
+    );
   }
 
   /** Appends `TOOL_LIMIT_SUMMARY_PROMPT` for the final round at the
@@ -6809,7 +6902,15 @@ export class PlannerChatService {
       // across turns for Gemini's implicit prefix cache, and attach turn-ranked dynamic
       // memories to the latest user turn so re-ranking never invalidates earlier cached turns.
       const stableSystem = sanitizeCompetingIdentity(
-        buildSystemMessage(workspace ?? null, settings, [], workspacePath, docWorkspace, brief),
+        buildSystemMessage(
+          workspace ?? null,
+          settings,
+          [],
+          workspacePath,
+          docWorkspace,
+          brief,
+          this.opts.desktop?.staticStatus().state === 'ready',
+        ),
       ).trim();
       const dynamicMemories =
         memories.length > 0 ? sanitizeCompetingIdentity(buildMemorySystemMessage(memories)).trim() : '';
@@ -6818,7 +6919,15 @@ export class PlannerChatService {
     return [
       {
         role: 'system',
-        content: buildSystemMessage(workspace ?? null, settings, memories, workspacePath, docWorkspace, brief),
+        content: buildSystemMessage(
+          workspace ?? null,
+          settings,
+          memories,
+          workspacePath,
+          docWorkspace,
+          brief,
+          this.opts.desktop?.staticStatus().state === 'ready',
+        ),
       },
       ...history,
     ];
@@ -7583,8 +7692,9 @@ function buildSystemMessage(
   workspacePath: string,
   docWorkspace?: DocWorkspace | null,
   workspaceBrief?: string | null,
+  desktopControl = false,
 ): string {
-  const parts = [basePlannerSystemPrompt(workspacePath, hostBrowserTools(), docWorkspace)];
+  const parts = [basePlannerSystemPrompt(workspacePath, { ...hostBrowserTools(), desktopControl }, docWorkspace)];
   const persona = buildPersonaSystemMessage(workspace, settings);
   if (persona) parts.push(persona);
   if (workspaceBrief && docWorkspace) {
