@@ -132,6 +132,14 @@
   --note-syn-deletion: #cf222e;
   --note-syn-deletion-bg: #ffebe9;
 
+  /* Note hyperlinks: muted slate-blue without a resting underline so
+     link-dense notes (indexes, tables, MOCs) read calmly instead of turning
+     half the page into electric `--accent` blue; full accent + hairline
+     underline appear on hover/focus. */
+  --note-link: #335c8a;
+  --note-link-hover: var(--accent);
+  --note-link-hover-underline: color-mix(in srgb, var(--accent) 45%, transparent);
+
   /* Safe-area insets so the control bar clears the iPhone home indicator. */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -15731,22 +15739,41 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 .note-syn-addition { color: var(--note-syn-addition); background: var(--note-syn-addition-bg); border-radius: 2px; }
 .note-syn-deletion { color: var(--note-syn-deletion); background: var(--note-syn-deletion-bg); border-radius: 2px; }
 
+.notes-reader a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)),
 .notes-reader .note-wikilink {
-  color: var(--accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  text-underline-offset: 2px;
+  color: var(--note-link);
+  text-decoration: none;
   cursor: pointer;
+  transition: color 0.12s ease;
 }
 
-.notes-reader .note-wikilink-unresolved {
+.notes-reader a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):hover,
+.notes-reader a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):focus-visible,
+.notes-reader .note-wikilink:hover,
+.notes-reader .note-wikilink:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
+}
+
+.notes-reader .note-wikilink.note-wikilink-unresolved {
   color: var(--text-dim);
-  text-decoration-style: dashed;
+  text-decoration: underline dashed;
+  text-decoration-thickness: 1px;
   text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
 }
 
-.notes-reader .note-wikilink-unresolved:hover {
-  color: var(--accent);
+.notes-reader .note-wikilink.note-wikilink-unresolved:hover,
+.notes-reader .note-wikilink.note-wikilink-unresolved:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-style: dashed;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
 }
 
 .note-tag {
@@ -15878,8 +15905,16 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-elev);
-  color: var(--accent);
+  color: var(--note-link);
   font-size: 13px;
+  text-decoration: none;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.notes-reader .note-embed-file:hover,
+.notes-reader .note-embed-file:focus-visible {
+  color: var(--note-link-hover);
+  border-color: var(--border-strong);
 }
 
 /* Plain edit mode */
@@ -18429,31 +18464,61 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .cm-note-wikilink,
-.cm-note-mdlink {
-  color: var(--accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  text-underline-offset: 2px;
+.cm-note-mdlink,
+.cm-note-extlink,
+.cm-note-table-widget a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)),
+.cm-note-embed-body a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)),
+.cm-note-embed-head .note-wikilink {
+  color: var(--note-link);
+  text-decoration: none;
   cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.cm-note-wikilink:hover,
+.cm-note-wikilink:focus-visible,
+.cm-note-mdlink:hover,
+.cm-note-mdlink:focus-visible,
+.cm-note-extlink:hover,
+.cm-note-extlink:focus-visible,
+.cm-note-table-widget a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):hover,
+.cm-note-table-widget a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):focus-visible,
+.cm-note-embed-body a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):hover,
+.cm-note-embed-body a:not(:where(.note-embed-file, .note-embed-excalidraw-link, .note-embed-canvas-link, .artifact-image-link)):focus-visible,
+.cm-note-embed-head .note-wikilink:hover,
+.cm-note-embed-head .note-wikilink:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
 }
 
 .cm-note-wikilink.note-wikilink-unresolved,
-.cm-note-mdlink.note-wikilink-unresolved {
+.cm-note-mdlink.note-wikilink-unresolved,
+.cm-note-table-widget .note-wikilink.note-wikilink-unresolved,
+.cm-note-embed-body .note-wikilink.note-wikilink-unresolved {
   color: var(--text-dim);
-  text-decoration-style: dashed;
+  text-decoration: underline dashed;
+  text-decoration-thickness: 1px;
   text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
 }
 
 .cm-note-wikilink.note-wikilink-unresolved:hover,
-.cm-note-mdlink.note-wikilink-unresolved:hover {
-  color: var(--accent);
-}
-
-.cm-note-extlink {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
+.cm-note-wikilink.note-wikilink-unresolved:focus-visible,
+.cm-note-mdlink.note-wikilink-unresolved:hover,
+.cm-note-mdlink.note-wikilink-unresolved:focus-visible,
+.cm-note-table-widget .note-wikilink.note-wikilink-unresolved:hover,
+.cm-note-table-widget .note-wikilink.note-wikilink-unresolved:focus-visible,
+.cm-note-embed-body .note-wikilink.note-wikilink-unresolved:hover,
+.cm-note-embed-body .note-wikilink.note-wikilink-unresolved:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-style: dashed;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
 }
 
 .cm-note-mdlink-plain {
@@ -18462,7 +18527,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .cm-note-wikilink-active {
-  color: var(--accent);
+  color: var(--note-link);
 }
 
 .cm-note-tag-pill {
@@ -18758,9 +18823,16 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--bg-elev);
-  color: var(--accent);
+  color: var(--note-link);
   font-size: 13px;
   text-decoration: none;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.cm-note-embed-file:hover,
+.cm-note-embed-file:focus-visible {
+  color: var(--note-link-hover);
+  border-color: var(--border-strong);
 }
 
 /* CodeMirror 6 autocomplete tooltip (`[[` wikilinks & `#` tags) */
@@ -21801,6 +21873,43 @@ input.notes-icon-color-hex {
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--bg-elev);
+}
+
+.kanban-card-content a,
+.kanban-card-content .note-wikilink {
+  color: var(--note-link);
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.kanban-card-content a:hover,
+.kanban-card-content a:focus-visible,
+.kanban-card-content .note-wikilink:hover,
+.kanban-card-content .note-wikilink:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
+}
+
+.kanban-card-content .note-wikilink.note-wikilink-unresolved {
+  color: var(--text-dim);
+  text-decoration: underline dashed;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.kanban-card-content .note-wikilink.note-wikilink-unresolved:hover,
+.kanban-card-content .note-wikilink.note-wikilink-unresolved:focus-visible {
+  color: var(--note-link-hover);
+  text-decoration-line: underline;
+  text-decoration-style: dashed;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--note-link-hover-underline);
+  text-underline-offset: 3px;
 }
 
 .kanban-card-menu-btn {
