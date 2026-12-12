@@ -696,7 +696,7 @@ export function NotesVaultPage({
   const lastOutlineDocPathRef = useRef<string | null>(null);
   const outlineClickLockUntilRef = useRef<number>(0);
 
-  // In-note toolbar heading depth (`2` = L1+L2 default, `3` = L1+L2+L3), persisted
+  // In-note toolbar heading depth (`1` = L1 only, `2` = L1+L2 default, `3` = L1+L2+L3), persisted
   // globally in localStorage and synced across mounted vault tabs & breakout windows.
   const [toolbarHeadingDepth, setToolbarHeadingDepth] = useState<ToolbarHeadingDepth>(() =>
     loadToolbarHeadingDepth(),

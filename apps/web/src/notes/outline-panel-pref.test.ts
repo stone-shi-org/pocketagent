@@ -150,26 +150,31 @@ describe('outline-panel-pref (PA-204)', () => {
     expect(parseOutlineLevelPref(null)).toBe('all');
   });
 
-  it('persists note toolbar heading depth (L2/L3) across loads and broadcasts to subscribers', () => {
+  it('persists note toolbar heading depth (L1/L2/L3) across loads and broadcasts to subscribers', () => {
     expect(loadToolbarHeadingDepth()).toBe(DEFAULT_TOOLBAR_HEADING_DEPTH);
     const seen: number[] = [];
     const unsubscribe = subscribeToolbarHeadingDepth((d) => seen.push(d));
 
+    saveToolbarHeadingDepth(1);
+    expect(loadToolbarHeadingDepth()).toBe(1);
+    expect(seen).toEqual([1]);
+
     saveToolbarHeadingDepth(3);
     expect(loadToolbarHeadingDepth()).toBe(3);
-    expect(seen).toEqual([3]);
+    expect(seen).toEqual([1, 3]);
 
     saveToolbarHeadingDepth(2);
     expect(loadToolbarHeadingDepth()).toBe(2);
-    expect(seen).toEqual([3, 2]);
+    expect(seen).toEqual([1, 3, 2]);
 
     unsubscribe();
     saveToolbarHeadingDepth(3);
-    expect(seen).toEqual([3, 2]);
+    expect(seen).toEqual([1, 3, 2]);
 
-    expect(parseToolbarHeadingDepth('3')).toBe(3);
+    expect(parseToolbarHeadingDepth('1')).toBe(1);
     expect(parseToolbarHeadingDepth('2')).toBe(2);
-    expect(parseToolbarHeadingDepth('1')).toBe(2);
+    expect(parseToolbarHeadingDepth('3')).toBe(3);
+    expect(parseToolbarHeadingDepth('4')).toBe(2);
     expect(parseToolbarHeadingDepth('invalid')).toBe(2);
     expect(parseToolbarHeadingDepth(null)).toBe(2);
   });

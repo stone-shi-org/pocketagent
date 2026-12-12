@@ -30485,8 +30485,8 @@ mark.pa-ann-mark:focus-visible {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex: 1 1 240px;
-  max-width: 410px;
+  flex: 1 1 260px;
+  max-width: 440px;
 }
 
 .notes-content-toolbar-heading-anchor {
@@ -30831,6 +30831,11 @@ mark.notes-find-mark--active,
 
   .notes-content-toolbar-heading-anchor {
     flex: 1 1 90px;
+  }
+
+  .notes-content-toolbar-depth-btn {
+    min-width: 22px;
+    padding: 0 4px;
   }
 
   .notes-content-toolbar-find {

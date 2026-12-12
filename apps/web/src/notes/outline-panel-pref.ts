@@ -213,18 +213,22 @@ export function saveOutlineLevelPref(hostId: string, level: OutlineLevelPref): v
   }
 }
 
-export type ToolbarHeadingDepth = 2 | 3;
+export type ToolbarHeadingDepth = 1 | 2 | 3;
 
 export const DEFAULT_TOOLBAR_HEADING_DEPTH: ToolbarHeadingDepth = 2;
 const TOOLBAR_DEPTH_PREF_KEY = 'pocketagent:note-toolbar-depth:v1';
 const toolbarDepthListeners = new Set<(depth: ToolbarHeadingDepth) => void>();
 
 export function parseToolbarHeadingDepth(raw: string | null | undefined): ToolbarHeadingDepth {
-  return raw?.trim() === '3' ? 3 : DEFAULT_TOOLBAR_HEADING_DEPTH;
+  const trimmed = raw?.trim();
+  if (trimmed === '1') return 1;
+  if (trimmed === '2') return 2;
+  if (trimmed === '3') return 3;
+  return DEFAULT_TOOLBAR_HEADING_DEPTH;
 }
 
 /**
- * Loads the persisted note toolbar heading depth (`2` = L1+L2 default, `3` = L1+L2+L3).
+ * Loads the persisted note toolbar heading depth (`1` = L1 only, `2` = L1+L2 default, `3` = L1+L2+L3).
  */
 export function loadToolbarHeadingDepth(): ToolbarHeadingDepth {
   try {

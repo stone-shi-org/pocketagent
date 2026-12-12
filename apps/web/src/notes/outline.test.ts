@@ -262,6 +262,12 @@ describe('filterTopTwoOutlineLevels & resolveActiveFilteredHeadingId', () => {
       [3, 'Sub'],
     ]);
 
+    // Depth 1 includes only the shallowest heading level present
+    expect(filterTopOutlineLevels(startsAtH2, 1).map((h) => [h.level, h.text])).toEqual([
+      [2, 'Alpha'],
+      [2, 'Delta'],
+    ]);
+
     // Depth 3 includes the 3rd distinct level present (not necessarily H3)
     const startsAtH2WithH5 = extractOutlineHeadings('## Alpha\n### Beta\n#### Gamma\n##### Delta\n');
     expect(filterTopOutlineLevels(startsAtH2WithH5, 3).map((h) => [h.level, h.text])).toEqual([

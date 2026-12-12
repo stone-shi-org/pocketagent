@@ -26,10 +26,32 @@ describe('NoteContentToolbar', () => {
     // H3 "Details" maps back to its H2 ancestor "Architecture" at default L2 depth
     expect(html).toContain('Architecture');
     expect(html).not.toContain('data-testid="notes-toolbar-heading-trigger" disabled=""');
-    // L2 is active by default, L3 is inactive, and there is no L1 button
+    // L2 is active by default, while L1 and L3 are inactive
+    expect(html).toContain('data-testid="notes-toolbar-depth-l1" aria-pressed="false"');
     expect(html).toContain('data-testid="notes-toolbar-depth-l2" aria-pressed="true"');
     expect(html).toContain('data-testid="notes-toolbar-depth-l3" aria-pressed="false"');
-    expect(html).not.toContain('>L1<');
+
+    // At L1 depth, H2/H3 headings collapse back to the top-level heading ("Overview")
+    const l1Html = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={headings}
+        activeHeadingId="details"
+        headingDepth={1}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+      />,
+    );
+    expect(l1Html).toContain('Overview');
+    expect(l1Html).not.toContain('Architecture');
+    expect(l1Html).toContain('data-testid="notes-toolbar-depth-l1" aria-pressed="true"');
+    expect(l1Html).toContain('data-testid="notes-toolbar-depth-l2" aria-pressed="false"');
+    expect(l1Html).toContain('data-testid="notes-toolbar-depth-l3" aria-pressed="false"');
 
     // At L3 depth, a note starting at H2 resolves an H4 (3rd relative level) directly
     const h2StartHeadings = extractOutlineHeadings('## Section\n### Topic\n#### Deep Note\n');
@@ -49,6 +71,7 @@ describe('NoteContentToolbar', () => {
       />,
     );
     expect(l3Html).toContain('Deep Note');
+    expect(l3Html).toContain('data-testid="notes-toolbar-depth-l1" aria-pressed="false"');
     expect(l3Html).toContain('data-testid="notes-toolbar-depth-l2" aria-pressed="false"');
     expect(l3Html).toContain('data-testid="notes-toolbar-depth-l3" aria-pressed="true"');
 

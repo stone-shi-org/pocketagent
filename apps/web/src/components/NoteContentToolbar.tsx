@@ -20,15 +20,15 @@ import { Icon } from './Icon.js';
 export type { ToolbarHeadingDepth };
 
 export interface NoteContentToolbarProps {
-  /** All extracted headings for the current note (filtered to top 2 or 3 levels in the dropdown). */
+  /** All extracted headings for the current note (filtered to top 1, 2, or 3 levels in the dropdown). */
   headings: readonly OutlineHeading[];
   /** Currently active heading ID in the note (may point to a deeper heading such as H3/H4). */
   activeHeadingId: string | null;
   /** Jumps to the chosen heading in Read, Live, Source, or plain-textarea edit modes. */
   onSelectHeading: (heading: OutlineHeading) => void;
-  /** Controlled heading depth (`2` = L1+L2 default, `3` = L1+L2+L3). Defaults to `2` when omitted. */
+  /** Controlled heading depth (`1` = L1 only, `2` = L1+L2 default, `3` = L1+L2+L3). Defaults to `2` when omitted. */
   headingDepth?: ToolbarHeadingDepth;
-  /** Called when the user switches between `L2` and `L3`. */
+  /** Called when the user switches between `L1`, `L2`, and `L3`. */
   onChangeHeadingDepth?: (depth: ToolbarHeadingDepth) => void;
   /** Current in-note search query. */
   findQuery: string;
@@ -295,6 +295,17 @@ export function NoteContentToolbar({
           aria-label="Heading depth"
           data-testid="notes-toolbar-depth-switch"
         >
+          <button
+            type="button"
+            className={`notes-content-toolbar-depth-btn${depth === 1 ? ' active' : ''}`}
+            data-testid="notes-toolbar-depth-l1"
+            aria-pressed={depth === 1}
+            disabled={headings.length === 0}
+            title="Show top heading level only (L1)"
+            onClick={() => handleSelectDepth(1)}
+          >
+            L1
+          </button>
           <button
             type="button"
             className={`notes-content-toolbar-depth-btn${depth === 2 ? ' active' : ''}`}
