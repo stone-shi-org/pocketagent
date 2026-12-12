@@ -1,5 +1,6 @@
 /**
- * PA-271: Windows data-root ACL hardening and startup verification.
+ * PA-271: Windows data-root ACL hardening and locale-independent SID-based
+ * startup verification.
  *
  * On Windows, Node's POSIX `mode: 0o600` / `0o700` arguments are ignored and
  * newly created files/directories inherit their parent's NTFS ACL. Under a root
@@ -8,14 +9,24 @@
  * (webhook signing secrets, encrypted provider keys, VAPID keys, staged
  * attachments) to every local account.
  *
- * This module provides:
- * - Default Windows data root resolution (`%LOCALAPPDATA%\PocketAgent`).
- * - First-boot explicit ACL hardening via `icacls` (argv-only, no shell).
- * - Startup ACL probing via `icacls` (argv-only, injectable for Linux tests)
- *   that fails closed when the data root is accessible to `Users`,
- *   `Authenticated Users`, `Everyone`, `Guests`, or `ANONYMOUS LOGON`, or when
- *   `icacls` is unavailable/fails — unless `POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL`
- *   is explicitly enabled.
+ * Why SDDL + SID allowlist instead of `icacls` display names:
+ * `icacls <dir>` prints principal names in the Windows UI display language
+ * (e.g. German `VORDEFINIERT\Benutzer`, `NT-AUTORITÄT\Authentifizierte Benutzer`,
+ * `Jeder`), so matching English names fails open on localized Windows. Instead:
+ * - We probe the directory's SDDL (`(Get-Acl -LiteralPath $env:POCKETAGENT_ACL_PROBE_DIR).Sddl`)
+ *   and the current user's SID (`[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value`)
+ *   via argv-only PowerShell (`pwsh.exe` -> `powershell.exe` -> pinned
+ *   `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), passing the
+ *   directory path exclusively via an environment variable (never string interpolation).
+ * - We evaluate the DACL using a strict **allowlist** by SID: only the current
+ *   user's SID, `SYSTEM` (`S-1-5-18` / `SY`), `Administrators` (`S-1-5-32-544` / `BA`),
+ *   and `CREATOR OWNER` (`S-1-3-0` / `CO`) may hold allow entries. Any other allow
+ *   ACE (Users `S-1-5-32-545`/`BU`, Authenticated Users `S-1-5-11`/`AU`, Everyone
+ *   `S-1-1-0`/`WD`, Guests `S-1-5-32-546`/`BG`, Anonymous `S-1-5-7`/`AN`, another
+ *   user's SID, etc.), a NULL/empty DACL, or any probe/parse failure fails closed
+ *   unless `POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL=true` is explicitly set.
+ * - First-boot hardening uses `icacls` argv-only with SIDs (`*<userSid>` and
+ *   `*S-1-5-18`) rather than localized account names.
  *
  * On POSIX (`linux`, `darwin`), every function here is a no-op so existing
  * behavior is completely unchanged.
@@ -25,54 +36,134 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveExecutable, type ExecutableLookupOptions } from '../agents/registry.js';
 
 export const ALLOW_INSECURE_DATA_DIR_ACL_ENV = 'POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL';
+export const ACL_PROBE_DIR_ENV = 'POCKETAGENT_ACL_PROBE_DIR';
 
+const ACL_PROBE_TIMEOUT_MS = 15_000;
 const ICACLS_TIMEOUT_MS = 10_000;
 
-/**
- * Well-known overly broad Windows principals (and their locale-independent SIDs)
- * that must never hold granting ACEs on the PocketAgent data root.
- */
-const BROAD_WINDOWS_PRINCIPALS = new Set<string>([
-  'everyone',
-  '\\everyone',
-  'world',
-  's-1-1-0',
-  '*s-1-1-0',
-  'users',
-  'builtin\\users',
-  's-1-5-32-545',
-  '*s-1-5-32-545',
-  'authenticated users',
-  'nt authority\\authenticated users',
-  's-1-5-11',
-  '*s-1-5-11',
-  'guests',
-  'builtin\\guests',
-  's-1-5-32-546',
-  '*s-1-5-32-546',
-  'anonymous logon',
-  'nt authority\\anonymous logon',
-  's-1-5-7',
-  '*s-1-5-7',
-]);
+/** Canonical SIDs permitted to hold allow ACEs on the PocketAgent data root. */
+export const SID_SYSTEM = 'S-1-5-18';
+export const SID_ADMINISTRATORS = 'S-1-5-32-544';
+export const SID_CREATOR_OWNER = 'S-1-3-0';
 
-/** Inheritance/type flags in `icacls` output that do not themselves grant rights. */
-const NON_RIGHT_FLAGS = new Set<string>(['I', 'OI', 'CI', 'IO', 'NP', 'DENY', 'N']);
+const ALWAYS_ALLOWED_SIDS = new Set<string>([SID_SYSTEM, SID_ADMINISTRATORS, SID_CREATOR_OWNER]);
+
+/**
+ * Static PowerShell commands (argv-only `-Command`, never interpolated with user
+ * or filesystem paths — target directory is read from `$env:POCKETAGENT_ACL_PROBE_DIR`).
+ */
+export const ACL_PROBE_PS_COMMAND =
+  "$ErrorActionPreference='Stop';" +
+  ' $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;' +
+  ' $sddl=(Get-Acl -LiteralPath $env:POCKETAGENT_ACL_PROBE_DIR).Sddl;' +
+  " Write-Output ('SID=' + $sid);" +
+  " Write-Output ('SDDL=' + $sddl)";
+
+export const CURRENT_SID_PS_COMMAND =
+  "$ErrorActionPreference='Stop';" +
+  ' Write-Output ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)';
+
+/**
+ * Well-known SDDL 2-letter SID aliases ([MS-DTYP] 2.5.1.1) with fixed,
+ * domain-independent canonical SIDs.
+ */
+const SDDL_ALIAS_TO_SID: Readonly<Record<string, string>> = {
+  SY: SID_SYSTEM,
+  BA: SID_ADMINISTRATORS,
+  CO: SID_CREATOR_OWNER,
+  BU: 'S-1-5-32-545', // BUILTIN\Users
+  AU: 'S-1-5-11', // Authenticated Users
+  WD: 'S-1-1-0', // Everyone (World)
+  BG: 'S-1-5-32-546', // BUILTIN\Guests
+  AN: 'S-1-5-7', // Anonymous Logon
+  IU: 'S-1-5-4', // Interactive
+  NU: 'S-1-5-2', // Network
+  SU: 'S-1-5-6', // Service
+  LS: 'S-1-5-19', // Local Service
+  NS: 'S-1-5-20', // Network Service
+  PU: 'S-1-5-32-547', // Power Users
+  AC: 'S-1-15-2-1', // All Application Packages
+  CG: 'S-1-3-1', // Creator Group
+  OW: 'S-1-3-4', // Owner Rights
+  PS: 'S-1-5-10', // Principal Self
+  RC: 'S-1-5-12', // Restricted Code
+  WR: 'S-1-5-33', // Write Restricted Code
+  NO: 'S-1-5-32-556', // Network Configuration Operators
+  BO: 'S-1-5-32-551', // Backup Operators
+  PO: 'S-1-5-32-550', // Printer Operators
+  SO: 'S-1-5-32-549', // Server Operators
+  AO: 'S-1-5-32-548', // Account Operators
+  RE: 'S-1-5-32-552', // Replicator
+  RD: 'S-1-5-32-555', // Remote Desktop Users
+  RU: 'S-1-5-32-554', // Pre-Windows 2000 Compatible Access
+  ER: 'S-1-5-32-573', // Event Log Readers
+  MU: 'S-1-5-32-558', // Performance Monitor Users
+  LU: 'S-1-5-32-559', // Performance Log Users
+  IS: 'S-1-5-32-568', // IIS_IUSRS
+  CY: 'S-1-5-32-569', // Cryptographic Operators
+  RM: 'S-1-5-32-580', // Remote Management Users
+  UD: 'S-1-5-84-0-0-0-0-0', // User Mode Drivers
+};
+
+/** Human-readable labels for common disallowed SIDs/aliases in error messages. */
+const SID_DISPLAY_LABELS: Readonly<Record<string, string>> = {
+  'S-1-5-32-545': 'Users',
+  'S-1-5-11': 'Authenticated Users',
+  'S-1-1-0': 'Everyone',
+  'S-1-5-32-546': 'Guests',
+  'S-1-5-7': 'Anonymous Logon',
+  'S-1-5-4': 'Interactive',
+  'S-1-5-2': 'Network',
+  'S-1-15-2-1': 'All Application Packages',
+  DU: 'Domain Users',
+  DG: 'Domain Guests',
+  LG: 'Local Guest',
+};
+
+const ALLOW_ACE_TYPES = new Set<string>(['A', 'OA', 'XA', 'ZA']);
+const DENY_ACE_TYPES = new Set<string>(['D', 'OD', 'XD', 'ZD']);
+const SID_RE = /^S-1-\d+(?:-\d+)+$/i;
+const BUILTIN_LOCAL_ADMIN_SID_RE = /^S-1-5-21-\d+-\d+-\d+-500$/i;
+
+export interface ExecFileSyncOptions {
+  encoding: 'utf8';
+  windowsHide: boolean;
+  timeout: number;
+  env?: NodeJS.ProcessEnv;
+}
 
 export type ExecFileSyncFn = (
   file: string,
   args: readonly string[],
-  options: { encoding: 'utf8'; windowsHide: boolean; timeout: number },
+  options: ExecFileSyncOptions,
 ) => string;
 
-export interface ParsedIcaclsAce {
-  principal: string;
-  permissions: string;
-  isDeny: boolean;
+export interface ParsedSddlAce {
+  aceType: string;
+  aceFlags: string;
+  rights: string;
+  /** Raw SID token from SDDL (e.g. `BU`, `AU`, `WD`, `S-1-5-21-...`). */
+  rawSid: string;
+  /** Canonical SID when known (e.g. `S-1-5-32-545`), otherwise upper-case SDDL alias. */
+  sid: string;
+  kind: 'allow' | 'deny';
   grantsAccess: boolean;
   raw: string;
+}
+
+export interface ParsedSddlDacl {
+  /** True when the SDDL has no `D:` section or `D:NO_ACCESS_CONTROL` (Everyone Full Control). */
+  nullDacl: boolean;
+  flags: string;
+  aces: ParsedSddlAce[];
+}
+
+export interface WindowsAclProbeResult {
+  currentUserSid: string;
+  sddl: string;
 }
 
 export interface WindowsDataDirAclOptions {
@@ -81,23 +172,29 @@ export interface WindowsDataDirAclOptions {
   allowInsecure?: boolean;
   /** Injectable argv-only command runner (defaults to `child_process.execFileSync`). */
   execFileSync?: ExecFileSyncFn;
+  /** Optional high-level probe injection returning `{ currentUserSid, sddl }`. */
+  probeAcl?: (dataDir: string) => WindowsAclProbeResult;
+  /** Injectable current user SID (avoids spawning PowerShell during hardening tests). */
+  currentUserSid?: string;
+  /** Injectable PATHEXT lookup options for resolving `pwsh.exe` / `powershell.exe` / `icacls.exe`. */
+  lookupOpts?: ExecutableLookupOptions;
   /** Injectable existence check for testing on Linux. */
   existsSync?: (target: string) => boolean;
   /** Injectable mkdir for testing on Linux. */
   mkdirSync?: (target: string, options: { recursive: boolean }) => void;
-  /** Injectable username lookup (defaults to `os.userInfo().username`). */
+  /** Injectable username lookup (fallback if SID lookup fails in hardening). */
   getUsername?: () => string;
 }
 
 export class WindowsDataDirAclError extends Error {
   override readonly name = 'WindowsDataDirAclError';
   readonly reason: 'broad_acl' | 'probe_failed' | 'harden_failed';
-  readonly offendingAces: ParsedIcaclsAce[];
+  readonly offendingAces: ParsedSddlAce[];
 
   constructor(
     message: string,
     reason: 'broad_acl' | 'probe_failed' | 'harden_failed',
-    offendingAces: ParsedIcaclsAce[] = [],
+    offendingAces: ParsedSddlAce[] = [],
   ) {
     super(message);
     this.reason = reason;
@@ -108,7 +205,7 @@ export class WindowsDataDirAclError extends Error {
 function defaultExecFileSync(
   file: string,
   args: readonly string[],
-  options: { encoding: 'utf8'; windowsHide: boolean; timeout: number },
+  options: ExecFileSyncOptions,
 ): string {
   return execFileSync(file, [...args], options);
 }
@@ -131,7 +228,8 @@ export function defaultWindowsDataDir(
 
 /**
  * Resolves the Windows account name (`DOMAIN\user` when `USERDOMAIN` is set,
- * otherwise bare `user`) used as the owner grant in `icacls /grant:r`.
+ * otherwise bare `user`). Used only as a fallback when SID resolution is
+ * unavailable during first-boot hardening.
  */
 export function resolveCurrentWindowsPrincipal(
   env: NodeJS.ProcessEnv = process.env,
@@ -153,106 +251,336 @@ export function resolveCurrentWindowsPrincipal(
   return rawUser;
 }
 
-export function isBroadWindowsPrincipal(principal: string): boolean {
-  const normalized = principal.trim().replace(/\s+/g, ' ').toLowerCase();
-  return BROAD_WINDOWS_PRINCIPALS.has(normalized);
-}
-
-function parseAceTokens(permissions: string): { isDeny: boolean; grantsAccess: boolean } {
-  const tokens: string[] = [];
-  const re = /\(([^)]+)\)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(permissions)) !== null) {
-    const inner = match[1]!;
-    for (const part of inner.split(',')) {
-      const token = part.trim().toUpperCase();
-      if (token) tokens.push(token);
-    }
-  }
-  const isDeny = tokens.includes('DENY');
-  const grantsAccess = !isDeny && tokens.some((t) => !NON_RIGHT_FLAGS.has(t));
-  return { isDeny, grantsAccess };
-}
-
-function stripLeadingTargetPath(line: string, targetDir?: string): string {
-  if (targetDir) {
-    const normTarget = targetDir.replace(/\//g, '\\').replace(/\\+$/, '');
-    const lowerLine = line.toLowerCase();
-    const lowerTarget = normTarget.toLowerCase();
-    if (lowerLine.startsWith(lowerTarget)) {
-      let idx = normTarget.length;
-      while (idx < line.length && line[idx] === '\\') idx++;
-      if (idx < line.length && /\s/.test(line[idx]!)) {
-        return line.slice(idx).trim();
-      }
-    }
-  }
-  // Fallback when `icacls` echoes a differently-cased or 8.3 path prefix on line 1:
-  // a Windows path prefix starts with `X:\` or `\\` and is followed by whitespace
-  // before `<principal>:(...)`.
-  const trimmed = line.trim();
-  if (/^(?:[A-Za-z]:\\|\\\\)/.test(trimmed)) {
-    const firstSpace = trimmed.search(/\s+/);
-    if (firstSpace > 0) {
-      const rest = trimmed.slice(firstSpace).trim();
-      if (/^[^:]+:\(.+\)$/.test(rest)) {
-        return rest;
-      }
-    }
-  }
-  return trimmed;
+function buildLookupOpts(
+  env: NodeJS.ProcessEnv,
+  lookupOpts?: ExecutableLookupOptions,
+): ExecutableLookupOptions {
+  const homeFromEnv = env.HOME || env.USERPROFILE;
+  return {
+    platform: 'win32',
+    envPath: env.PATH ?? env.Path ?? '',
+    pathExt: env.PATHEXT,
+    ...(homeFromEnv ? { homeDir: homeFromEnv } : {}),
+    ...lookupOpts,
+  };
 }
 
 /**
- * Parses `icacls <dir>` stdout into structured ACE entries.
- * Handles spaces in both the directory path and principal names.
+ * Resolves PowerShell on Windows: prefers `pwsh.exe`, falls back to
+ * `powershell.exe` via PA-266 PATHEXT lookup, then pinned
+ * `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
  */
-export function parseIcaclsOutput(output: string, targetDir?: string): ParsedIcaclsAce[] {
-  const lines = output.replace(/\r\n/g, '\n').split('\n');
-  const aces: ParsedIcaclsAce[] = [];
-  let sawFirstNonEmpty = false;
+export function resolvePowerShellExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  lookupOpts?: ExecutableLookupOptions,
+  existsSync: (target: string) => boolean = fs.existsSync,
+): string {
+  const opts = buildLookupOpts(env, lookupOpts);
+  const pwsh = resolveExecutable('pwsh.exe', opts);
+  if (pwsh !== null) return pwsh;
+  const powershell = resolveExecutable('powershell.exe', opts);
+  if (powershell !== null) return powershell;
 
-  for (const rawLine of lines) {
-    if (!rawLine.trim()) continue;
-    let candidate: string;
-    if (!sawFirstNonEmpty) {
-      sawFirstNonEmpty = true;
-      candidate = stripLeadingTargetPath(rawLine, targetDir);
+  const systemRoot = (env.SystemRoot ?? env.WINDIR ?? 'C:\\Windows')
+    .replace(/\//g, '\\')
+    .replace(/\\+$/, '');
+  const pinned = path.win32.join(
+    systemRoot,
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  if (existsSync(pinned)) return pinned;
+  return 'powershell.exe';
+}
+
+/**
+ * Resolves `icacls.exe` via PA-266 PATHEXT lookup, falling back to pinned
+ * `%SystemRoot%\System32\icacls.exe`.
+ */
+export function resolveIcaclsExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  lookupOpts?: ExecutableLookupOptions,
+  existsSync: (target: string) => boolean = fs.existsSync,
+): string {
+  const opts = buildLookupOpts(env, lookupOpts);
+  const resolved = resolveExecutable('icacls.exe', opts);
+  if (resolved !== null) return resolved;
+
+  const systemRoot = (env.SystemRoot ?? env.WINDIR ?? 'C:\\Windows')
+    .replace(/\//g, '\\')
+    .replace(/\\+$/, '');
+  const pinned = path.win32.join(systemRoot, 'System32', 'icacls.exe');
+  if (existsSync(pinned)) return pinned;
+  return 'icacls.exe';
+}
+
+export function isValidWindowsSid(sid: string): boolean {
+  return SID_RE.test(sid.trim());
+}
+
+/**
+ * Normalizes an SDDL trustee string (2-letter alias like `SY`/`BA`/`BU`/`AU`/`WD`
+ * or numeric `S-1-...` SID) to canonical upper-case form.
+ */
+export function normalizeSddlSid(rawSid: string): string {
+  const upper = rawSid.trim().toUpperCase();
+  return SDDL_ALIAS_TO_SID[upper] ?? upper;
+}
+
+/**
+ * Strict SID allowlist for PocketAgent's Windows data root:
+ * only the current user's SID, `SYSTEM` (`S-1-5-18`), `Administrators`
+ * (`S-1-5-32-544`), and `CREATOR OWNER` (`S-1-3-0`) may hold allow entries.
+ *
+ * When the current user IS the built-in local Administrator (`S-1-5-21-...-500`),
+ * Windows SDDL encodes that account's ACE as `LA`, which is also allowed only
+ * for that matching `-500` current user.
+ */
+export function isAllowedDataDirSid(rawOrNormalizedSid: string, currentUserSid: string): boolean {
+  const canonical = normalizeSddlSid(rawOrNormalizedSid);
+  if (ALWAYS_ALLOWED_SIDS.has(canonical)) return true;
+
+  const normalizedUser = currentUserSid.trim().toUpperCase();
+  if (!isValidWindowsSid(normalizedUser)) return false;
+  if (canonical === normalizedUser) return true;
+  if (canonical === 'LA' && BUILTIN_LOCAL_ADMIN_SID_RE.test(normalizedUser)) return true;
+
+  return false;
+}
+
+function splitAceFields(body: string): string[] {
+  const fields: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth < 0) return [];
+    } else if (ch === ';' && depth === 0) {
+      fields.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return [];
+  fields.push(body.slice(start));
+  return fields;
+}
+
+/**
+ * Parses the Discretionary ACL (`D:`) section of a Windows SDDL string into
+ * structured ACEs. Returns `null` on malformed or unrecognizable input so
+ * callers always fail closed.
+ *
+ * Only `D:` is inspected for access control (`O:`, `G:`, and `S:` audit/mandatory
+ * label sections are validated structurally and ignored for allow decisions).
+ */
+export function parseSddlDacl(sddl: string): ParsedSddlDacl | null {
+  const trimmed = sddl.trim();
+  if (!trimmed) return null;
+
+  // Locate depth-0 section headers (`O:`, `G:`, `D:`, `S:`).
+  const sections: Array<{ tag: string; start: number; bodyStart: number }> = [];
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth < 0) return null;
+    } else if (ch === ':' && depth === 0) {
+      if (i === 0) return null;
+      const tag = trimmed[i - 1]!.toUpperCase();
+      if (tag !== 'O' && tag !== 'G' && tag !== 'D' && tag !== 'S') {
+        return null;
+      }
+      sections.push({ tag, start: i - 1, bodyStart: i + 1 });
+    }
+  }
+  if (depth !== 0 || sections.length === 0) return null;
+
+  // Ensure no duplicate section tags and locate `D:`.
+  const seen = new Set<string>();
+  let daclBody: string | null = null;
+  for (let idx = 0; idx < sections.length; idx++) {
+    const sec = sections[idx]!;
+    if (seen.has(sec.tag)) return null;
+    seen.add(sec.tag);
+    if (sec.tag === 'D') {
+      const end = idx + 1 < sections.length ? sections[idx + 1]!.start : trimmed.length;
+      daclBody = trimmed.slice(sec.bodyStart, end);
+    }
+  }
+
+  // Missing `D:` section means a NULL DACL (grants Everyone Full Control).
+  if (daclBody === null) {
+    return { nullDacl: true, flags: '', aces: [] };
+  }
+
+  const firstParen = daclBody.indexOf('(');
+  const flags = (firstParen === -1 ? daclBody : daclBody.slice(0, firstParen)).trim();
+  if (flags.toUpperCase() === 'NO_ACCESS_CONTROL') {
+    return { nullDacl: true, flags, aces: [] };
+  }
+  if (flags && !/^(?:P|AR|AI)+$/i.test(flags)) {
+    return null;
+  }
+
+  if (firstParen === -1) {
+    return { nullDacl: false, flags, aces: [] };
+  }
+
+  const acePortion = daclBody.slice(firstParen);
+  const rawAces: string[] = [];
+  let aceStart = -1;
+  depth = 0;
+  for (let i = 0; i < acePortion.length; i++) {
+    const ch = acePortion[i]!;
+    if (ch === '(') {
+      if (depth === 0) aceStart = i;
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth < 0) return null;
+      if (depth === 0) {
+        rawAces.push(acePortion.slice(aceStart, i + 1));
+        aceStart = -1;
+      }
+    } else if (depth === 0 && !/\s/.test(ch)) {
+      // Unexpected non-whitespace token between ACE blocks.
+      return null;
+    }
+  }
+  if (depth !== 0) return null;
+
+  const aces: ParsedSddlAce[] = [];
+  for (const raw of rawAces) {
+    const inner = raw.slice(1, -1);
+    const fields = splitAceFields(inner);
+    if (fields.length < 6 || fields.length > 7) return null;
+
+    const aceType = fields[0]!.trim().toUpperCase();
+    const aceFlags = fields[1]!.trim().toUpperCase();
+    const rights = fields[2]!.trim();
+    const rawSid = fields[5]!.trim();
+
+    let kind: 'allow' | 'deny';
+    if (ALLOW_ACE_TYPES.has(aceType)) {
+      kind = 'allow';
+    } else if (DENY_ACE_TYPES.has(aceType)) {
+      kind = 'deny';
     } else {
-      candidate = rawLine.trim();
+      // Unknown DACL ACE type -> fail closed rather than silently skipping.
+      return null;
     }
 
-    const match = /^([^:]+):(\(.+\))$/.exec(candidate);
-    if (!match) continue;
-    const principal = match[1]!.trim();
-    const permissions = match[2]!.trim();
-    if (!principal) continue;
-    const { isDeny, grantsAccess } = parseAceTokens(permissions);
+    if (!rawSid || (!/^[A-Z]{2}$/i.test(rawSid) && !isValidWindowsSid(rawSid))) {
+      return null;
+    }
+
+    const sid = normalizeSddlSid(rawSid);
+    const grantsAccess = kind === 'allow' && !/^0x0+$/i.test(rights);
     aces.push({
-      principal,
-      permissions,
-      isDeny,
+      aceType,
+      aceFlags,
+      rights,
+      rawSid,
+      sid,
+      kind,
       grantsAccess,
-      raw: `${principal}:${permissions}`,
+      raw,
     });
   }
 
-  return aces;
+  return { nullDacl: false, flags, aces };
 }
 
-export function findInsecureDataDirAces(aces: readonly ParsedIcaclsAce[]): ParsedIcaclsAce[] {
-  return aces.filter((ace) => !ace.isDeny && ace.grantsAccess && isBroadWindowsPrincipal(ace.principal));
+/**
+ * Returns every allow ACE in `aces` whose SID is NOT in the strict allowlist
+ * (`currentUserSid`, `S-1-5-18`, `S-1-5-32-544`, `S-1-3-0`).
+ */
+export function findDisallowedDataDirAces(
+  aces: readonly ParsedSddlAce[],
+  currentUserSid: string,
+): ParsedSddlAce[] {
+  return aces.filter(
+    (ace) => ace.kind === 'allow' && ace.grantsAccess && !isAllowedDataDirSid(ace.sid, currentUserSid),
+  );
 }
 
-function formatRemediationCommand(dataDir: string, principal: string | null): string {
-  const userArg = principal ?? '%USERNAME%';
-  return `icacls "${dataDir}" /inheritance:r /grant:r "${userArg}:(OI)(CI)F" "SYSTEM:(OI)(CI)F"`;
+export function parseProbeStdout(stdout: string): WindowsAclProbeResult | null {
+  const cleaned = stdout.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/);
+  let currentUserSid = '';
+  let sddl = '';
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('SID=')) {
+      currentUserSid = line.slice('SID='.length).trim();
+    } else if (line.startsWith('SDDL=')) {
+      sddl = line.slice('SDDL='.length).trim();
+    }
+  }
+
+  if (!isValidWindowsSid(currentUserSid) || !sddl) {
+    return null;
+  }
+  return { currentUserSid: currentUserSid.toUpperCase(), sddl };
+}
+
+function resolveCurrentWindowsUserSid(opts: WindowsDataDirAclOptions): string | null {
+  if (opts.currentUserSid) {
+    const trimmed = opts.currentUserSid.trim().toUpperCase();
+    return isValidWindowsSid(trimmed) ? trimmed : null;
+  }
+
+  const baseEnv = opts.env ?? process.env;
+  const run = opts.execFileSync ?? defaultExecFileSync;
+  const psBin = resolvePowerShellExecutable(baseEnv, opts.lookupOpts);
+
+  try {
+    const out = run(
+      psBin,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', CURRENT_SID_PS_COMMAND],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: ACL_PROBE_TIMEOUT_MS,
+        env: baseEnv,
+      },
+    );
+    const sid = out.replace(/^\uFEFF/, '').trim().toUpperCase();
+    return isValidWindowsSid(sid) ? sid : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatSidForError(ace: ParsedSddlAce): string {
+  const label = SID_DISPLAY_LABELS[ace.sid] ?? SID_DISPLAY_LABELS[ace.rawSid.toUpperCase()];
+  const who = label ? `${ace.sid} (${label})` : ace.sid;
+  return `${who} — ${ace.raw}`;
+}
+
+function formatRemediationCommand(
+  dataDir: string,
+  userSid: string | null,
+  fallbackPrincipal: string | null,
+): string {
+  const userArg = userSid ? `*${userSid}` : (fallbackPrincipal ?? '%USERNAME%');
+  return `icacls "${dataDir}" /inheritance:r /grant:r "${userArg}:(OI)(CI)F" "*${SID_SYSTEM}:(OI)(CI)F"`;
 }
 
 /**
  * Applies a tight explicit ACL to a newly created Windows data directory using
  * argv-only `icacls` (no shell): removes inheritance and grants Full Control
- * only to the current user and `SYSTEM`.
+ * by locale-independent SID (`*<currentUserSid>` and `*S-1-5-18`).
  */
 export function hardenWindowsDataDirAcl(
   dataDir: string,
@@ -261,27 +589,32 @@ export function hardenWindowsDataDirAcl(
   const platform = opts.platform ?? process.platform;
   if (platform !== 'win32') return;
 
-  const principal = resolveCurrentWindowsPrincipal(opts.env, opts.getUsername);
-  if (!principal) {
+  const baseEnv = opts.env ?? process.env;
+  const userSid = resolveCurrentWindowsUserSid(opts);
+  const fallbackPrincipal = userSid ? null : resolveCurrentWindowsPrincipal(baseEnv, opts.getUsername);
+  const userGrantTarget = userSid ? `*${userSid}` : fallbackPrincipal;
+
+  if (!userGrantTarget) {
     if (opts.allowInsecure) return;
     throw new WindowsDataDirAclError(
-      `Cannot harden Windows ACL on data root (${dataDir}): unable to determine current Windows user name.\n\n` +
+      `Cannot harden Windows ACL on data root (${dataDir}): unable to determine current Windows user SID or name.\n\n` +
         `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you deliberately accept an unverified data directory ACL.`,
       'harden_failed',
     );
   }
 
   const run = opts.execFileSync ?? defaultExecFileSync;
+  const icaclsBin = resolveIcaclsExecutable(baseEnv, opts.lookupOpts);
   const args = [
     dataDir,
     '/inheritance:r',
     '/grant:r',
-    `${principal}:(OI)(CI)F`,
-    'SYSTEM:(OI)(CI)F',
+    `${userGrantTarget}:(OI)(CI)F`,
+    `*${SID_SYSTEM}:(OI)(CI)F`,
   ];
 
   try {
-    run('icacls', args, {
+    run(icaclsBin, args, {
       encoding: 'utf8',
       windowsHide: true,
       timeout: ICACLS_TIMEOUT_MS,
@@ -293,7 +626,7 @@ export function hardenWindowsDataDirAcl(
       `Failed to set a restricted Windows ACL on the new data root (${dataDir}): ${detail}\n\n` +
         `PocketAgent refuses to start with an unhardened data directory because pocketagent.db ` +
         `holds webhook signing secrets, encrypted provider API keys, and VAPID keys. ` +
-        `Run:\n\n    ${formatRemediationCommand(dataDir, principal)}\n\n` +
+        `Run:\n\n    ${formatRemediationCommand(dataDir, userSid, fallbackPrincipal)}\n\n` +
         `or move POCKETAGENT_DATA_DIR under %LOCALAPPDATA%\\PocketAgent. ` +
         `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true to bypass this check only if you accept the risk.`,
       'harden_failed',
@@ -302,11 +635,13 @@ export function hardenWindowsDataDirAcl(
 }
 
 /**
- * Probes `dataDir`'s Windows ACL via argv-only `icacls` and throws
- * `WindowsDataDirAclError` if:
- * - any overly broad principal (`Users`, `Authenticated Users`, `Everyone`,
- *   `Guests`, `ANONYMOUS LOGON`) holds a granting ACE, OR
- * - `icacls` is unavailable, exits non-zero, or yields no parseable ACEs (fail closed).
+ * Probes `dataDir`'s Windows ACL in locale-independent SDDL form and enforces
+ * a strict SID allowlist (`currentUserSid`, `S-1-5-18`, `S-1-5-32-544`, `S-1-3-0`).
+ *
+ * Throws `WindowsDataDirAclError` if:
+ * - any non-allowlisted SID holds an allow ACE,
+ * - the security descriptor has a NULL or empty DACL, or
+ * - the probe fails or returns unparseable output (fail closed).
  *
  * No-op on non-`win32` platforms or when `opts.allowInsecure === true`.
  */
@@ -318,46 +653,106 @@ export function assertWindowsDataDirAclSecure(
   if (platform !== 'win32') return;
   if (opts.allowInsecure) return;
 
-  const run = opts.execFileSync ?? defaultExecFileSync;
-  const principal = resolveCurrentWindowsPrincipal(opts.env, opts.getUsername);
+  const baseEnv = opts.env ?? process.env;
+  let probe: WindowsAclProbeResult | null;
 
-  let stdout: string;
-  try {
-    stdout = run('icacls', [dataDir], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: ICACLS_TIMEOUT_MS,
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new WindowsDataDirAclError(
-      `Unable to verify Windows ACL on POCKETAGENT_DATA_DIR (${dataDir}) via icacls: ${detail}\n\n` +
-        `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
-        `Ensure icacls.exe is available on PATH, or set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true ` +
-        `if you explicitly opt out of the Windows ACL check.`,
-      'probe_failed',
-    );
+  if (opts.probeAcl) {
+    try {
+      const injected = opts.probeAcl(dataDir);
+      probe =
+        injected && isValidWindowsSid(injected.currentUserSid) && injected.sddl.trim()
+          ? {
+              currentUserSid: injected.currentUserSid.trim().toUpperCase(),
+              sddl: injected.sddl.trim(),
+            }
+          : null;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new WindowsDataDirAclError(
+        `Unable to verify Windows ACL on POCKETAGENT_DATA_DIR (${dataDir}): ${detail}\n\n` +
+          `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
+          `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you explicitly opt out of the Windows ACL check.`,
+        'probe_failed',
+      );
+    }
+  } else {
+    const run = opts.execFileSync ?? defaultExecFileSync;
+    const psBin = resolvePowerShellExecutable(baseEnv, opts.lookupOpts);
+    let stdout: string;
+    try {
+      stdout = run(
+        psBin,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ACL_PROBE_PS_COMMAND],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: ACL_PROBE_TIMEOUT_MS,
+          env: { ...baseEnv, [ACL_PROBE_DIR_ENV]: dataDir },
+        },
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new WindowsDataDirAclError(
+        `Unable to verify Windows ACL on POCKETAGENT_DATA_DIR (${dataDir}) via PowerShell Get-Acl: ${detail}\n\n` +
+          `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
+          `Ensure pwsh.exe or powershell.exe is available, or set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true ` +
+          `if you explicitly opt out of the Windows ACL check.`,
+        'probe_failed',
+      );
+    }
+    probe = parseProbeStdout(stdout);
   }
 
-  const aces = parseIcaclsOutput(stdout, dataDir);
-  if (aces.length === 0) {
+  if (!probe) {
     throw new WindowsDataDirAclError(
-      `Unable to parse Windows ACL output from icacls for POCKETAGENT_DATA_DIR (${dataDir}).\n\n` +
+      `Unable to parse Windows ACL (SDDL / current user SID) for POCKETAGENT_DATA_DIR (${dataDir}).\n\n` +
         `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
         `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you explicitly opt out of the Windows ACL check.`,
       'probe_failed',
     );
   }
 
-  const offending = findInsecureDataDirAces(aces);
-  if (offending.length > 0) {
-    const listed = offending.map((a) => `  - ${a.raw}`).join('\n');
+  const parsed = parseSddlDacl(probe.sddl);
+  if (!parsed) {
     throw new WindowsDataDirAclError(
-      `Refusing to start: POCKETAGENT_DATA_DIR (${dataDir}) has an overly permissive Windows ACL:\n` +
+      `Unable to parse SDDL DACL for POCKETAGENT_DATA_DIR (${dataDir}).\n\n` +
+        `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
+        `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you explicitly opt out of the Windows ACL check.`,
+      'probe_failed',
+    );
+  }
+
+  const fallbackPrincipal = resolveCurrentWindowsPrincipal(baseEnv, opts.getUsername);
+
+  if (parsed.nullDacl) {
+    throw new WindowsDataDirAclError(
+      `Refusing to start: POCKETAGENT_DATA_DIR (${dataDir}) has a NULL DACL (grants Everyone full access).\n\n` +
+        `Fix the ACL on this directory:\n\n    ${formatRemediationCommand(dataDir, probe.currentUserSid, fallbackPrincipal)}\n\n` +
+        `Or move POCKETAGENT_DATA_DIR to the default %LOCALAPPDATA%\\PocketAgent (user, SYSTEM, Administrators only). ` +
+        `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you deliberately accept a shared ACL.`,
+      'broad_acl',
+    );
+  }
+
+  if (parsed.aces.length === 0) {
+    throw new WindowsDataDirAclError(
+      `Unable to verify Windows ACL on POCKETAGENT_DATA_DIR (${dataDir}): DACL contains no ACEs.\n\n` +
+        `PocketAgent fails closed when it cannot confirm that the data root is private to your account. ` +
+        `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you explicitly opt out of the Windows ACL check.`,
+      'probe_failed',
+    );
+  }
+
+  const offending = findDisallowedDataDirAces(parsed.aces, probe.currentUserSid);
+  if (offending.length > 0) {
+    const listed = offending.map((a) => `  - ${formatSidForError(a)}`).join('\n');
+    throw new WindowsDataDirAclError(
+      `Refusing to start: POCKETAGENT_DATA_DIR (${dataDir}) has allow ACEs for SIDs outside the allowlist ` +
+        `(${probe.currentUserSid}, ${SID_SYSTEM} SYSTEM, ${SID_ADMINISTRATORS} Administrators, ${SID_CREATOR_OWNER} CREATOR OWNER):\n` +
         `${listed}\n\n` +
         `The data root holds pocketagent.db (webhook signing secrets, encrypted provider API keys), ` +
         `VAPID keys, and staged attachments — other local accounts must not have read or write access.\n\n` +
-        `Fix the ACL on this directory:\n\n    ${formatRemediationCommand(dataDir, principal)}\n\n` +
+        `Fix the ACL on this directory:\n\n    ${formatRemediationCommand(dataDir, probe.currentUserSid, fallbackPrincipal)}\n\n` +
         `Or move POCKETAGENT_DATA_DIR to the default %LOCALAPPDATA%\\PocketAgent (user, SYSTEM, Administrators only). ` +
         `Set ${ALLOW_INSECURE_DATA_DIR_ACL_ENV}=true only if you deliberately accept a shared ACL.`,
       'broad_acl',
@@ -369,9 +764,9 @@ export function assertWindowsDataDirAclSecure(
 /**
  * First-boot / startup data-directory guard on Windows:
  * - If `dataDir` does not exist yet: creates it, applies a restricted explicit
- *   ACL via `icacls`, and verifies the resulting ACL.
- * - If `dataDir` already exists: verifies its ACL and refuses to start if
- *   readable/writable by Users / Authenticated Users / Everyone.
+ *   ACL via SID-based `icacls`, and verifies the resulting SDDL ACL.
+ * - If `dataDir` already exists: verifies its SDDL ACL against the strict SID
+ *   allowlist and refuses to start on any disallowed allow ACE or probe failure.
  *
  * No-op on POSIX (`linux`, `darwin`).
  */

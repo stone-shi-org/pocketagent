@@ -160,9 +160,9 @@ const RawEnv = z.object({
   POCKETAGENT_DATA_DIR: z.string().optional(),
   /**
    * PA-271 (Windows only): explicit opt-out from the startup Windows ACL check
-   * that refuses to boot when `POCKETAGENT_DATA_DIR` is readable/writable by
-   * `Users`, `Authenticated Users`, or `Everyone`, or when `icacls` cannot be
-   * run to verify it. Ignored on POSIX.
+   * that verifies `POCKETAGENT_DATA_DIR`'s SDDL against a strict SID allowlist
+   * (current user, SYSTEM, Administrators, CREATOR OWNER) and fails closed if
+   * any other SID holds an allow entry or the probe cannot verify it. Ignored on POSIX.
    */
   POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL: boolish(false),
 
@@ -818,13 +818,18 @@ export function loadConfig(
   // test the data root against these.
   const workspaceRoots = canonicalizeRoots(rootsRaw, platform);
 
+  const effectiveAclOpts: WindowsDataDirAclOptions | undefined =
+    aclOpts || shellLookupOpts
+      ? { lookupOpts: shellLookupOpts, ...aclOpts }
+      : undefined;
+
   const dataDir = resolveDataDir(
     e.POCKETAGENT_DATA_DIR,
     workspaceRoots,
     platform,
     env,
     e.POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL,
-    aclOpts,
+    effectiveAclOpts,
   );
   const databasePath = pathModuleFor(platform).join(dataDir, 'pocketagent.db');
 
