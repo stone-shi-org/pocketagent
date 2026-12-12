@@ -32,7 +32,15 @@ import { renderMarkdown } from '../agent/markdown.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import {
+  clampDayScheduleRatio,
+  clampDayTasksHeight,
+  DEFAULT_DAY_SCHEDULE_RATIO,
+  DEFAULT_DAY_TASKS_HEIGHT_PX,
   loadCalendarViewPref,
+  MAX_DAY_SCHEDULE_RATIO,
+  MAX_DAY_TASKS_HEIGHT_PX,
+  MIN_DAY_SCHEDULE_RATIO,
+  MIN_DAY_TASKS_HEIGHT_PX,
   saveCalendarViewPref,
   type CalendarDailyNoteMode,
 } from '../notes/calendar-pref.js';
@@ -282,6 +290,25 @@ export default function CalendarView({
   const [dailyNoteMode, setDailyNoteModeState] = useState<CalendarDailyNoteMode>(
     () => loadCalendarViewPref(hostId, vaultId).dailyNoteMode,
   );
+  const [dayTasksHeightPx, setDayTasksHeightPxState] = useState<number>(
+    () => loadCalendarViewPref(hostId, vaultId).dayTasksHeightPx,
+  );
+  const [dayScheduleRatio, setDayScheduleRatioState] = useState<number>(
+    () => loadCalendarViewPref(hostId, vaultId).dayScheduleRatio,
+  );
+
+  // Day view drag-resizer refs & transient drag states
+  const dayLayoutRef = useRef<HTMLDivElement | null>(null);
+  const dayScheduleRef = useRef<HTMLDivElement | null>(null);
+  const dayTasksBoxRef = useRef<HTMLDivElement | null>(null);
+  const [dragTasksHeight, setDragTasksHeight] = useState<number | null>(null);
+  const [dragScheduleRatio, setDragScheduleRatio] = useState<number | null>(null);
+  const tasksDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const splitDragRef = useRef<boolean>(false);
+  const latestTasksHeightRef = useRef<number>(dayTasksHeightPx);
+  latestTasksHeightRef.current = dragTasksHeight ?? dayTasksHeightPx;
+  const latestScheduleRatioRef = useRef<number>(dayScheduleRatio);
+  latestScheduleRatioRef.current = dragScheduleRatio ?? dayScheduleRatio;
 
   const setMode = useCallback(
     (next: CalendarViewMode) => {
@@ -299,11 +326,96 @@ export default function CalendarView({
     [hostId, vaultId],
   );
 
+  const setDayTasksHeight = useCallback(
+    (next: number) => {
+      const clamped = clampDayTasksHeight(next);
+      setDayTasksHeightPxState(clamped);
+      saveCalendarViewPref(hostId, vaultId, { dayTasksHeightPx: clamped });
+    },
+    [hostId, vaultId],
+  );
+
+  const setDayScheduleRatio = useCallback(
+    (next: number) => {
+      const clamped = clampDayScheduleRatio(next);
+      setDayScheduleRatioState(clamped);
+      saveCalendarViewPref(hostId, vaultId, { dayScheduleRatio: clamped });
+    },
+    [hostId, vaultId],
+  );
+
   useEffect(() => {
     const pref = loadCalendarViewPref(hostId, vaultId);
     setModeState(pref.mode);
     setDailyNoteModeState(pref.dailyNoteMode);
+    setDayTasksHeightPxState(pref.dayTasksHeightPx);
+    setDayScheduleRatioState(pref.dayScheduleRatio);
   }, [hostId, vaultId]);
+
+  const isResizingTasks = dragTasksHeight !== null;
+  const isResizingSplit = dragScheduleRatio !== null;
+
+  useEffect(() => {
+    if (!isResizingTasks) return;
+    document.body.style.cursor = 'ns-resize';
+    document.body.style.userSelect = 'none';
+    const onPointerMove = (e: PointerEvent): void => {
+      const drag = tasksDragRef.current;
+      if (!drag) return;
+      const scheduleHeight = dayScheduleRef.current?.getBoundingClientRect().height;
+      const next = clampDayTasksHeight(drag.startHeight + (e.clientY - drag.startY), scheduleHeight);
+      setDragTasksHeight(next);
+    };
+    const onPointerUp = (): void => {
+      const finalHeight = latestTasksHeightRef.current;
+      tasksDragRef.current = null;
+      setDragTasksHeight(null);
+      setDayTasksHeight(finalHeight);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [isResizingTasks, setDayTasksHeight]);
+
+  useEffect(() => {
+    if (!isResizingSplit) return;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onPointerMove = (e: PointerEvent): void => {
+      if (!splitDragRef.current) return;
+      const rect = dayLayoutRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const next = clampDayScheduleRatio((e.clientX - rect.left) / rect.width, rect.width);
+      setDragScheduleRatio(next);
+    };
+    const onPointerUp = (): void => {
+      const finalRatio = latestScheduleRatioRef.current;
+      splitDragRef.current = false;
+      setDragScheduleRatio(null);
+      setDayScheduleRatio(finalRatio);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [isResizingSplit, setDayScheduleRatio]);
+
+  const effectiveDayTasksHeight = dragTasksHeight ?? dayTasksHeightPx;
+  const effectiveDayScheduleRatio = dragScheduleRatio ?? dayScheduleRatio;
+  const dayNoteRatio = Math.round((1 - effectiveDayScheduleRatio) * 1000) / 1000;
 
   // Calendar vault.json settings popover state
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1529,8 +1641,22 @@ export default function CalendarView({
 
           {/* ================= DAY VIEW (Desktop + Phone) ================= */}
           {effectiveMode === 'day' && dayPlannerConfig && (
-            <div className="cal-day-layout" data-testid="calendar-day-view">
-              <div className="cal-day-schedule">
+            <div
+              ref={dayLayoutRef}
+              className={`cal-day-layout${isResizingSplit ? ' resizing-split' : ''}`}
+              style={
+                isDesktop
+                  ? {
+                      gridTemplateColumns: `minmax(220px, ${effectiveDayScheduleRatio}fr) 6px minmax(220px, ${dayNoteRatio}fr)`,
+                    }
+                  : undefined
+              }
+              data-testid="calendar-day-view"
+            >
+              <div
+                ref={dayScheduleRef}
+                className={`cal-day-schedule${isResizingTasks ? ' resizing-tasks' : ''}`}
+              >
                 <div className="cal-day-subbar">
                   <button
                     type="button"
@@ -1555,7 +1681,12 @@ export default function CalendarView({
                 </div>
 
                 {/* Day's dated tasks */}
-                <div className="cal-day-tasks-box">
+                <div
+                  ref={dayTasksBoxRef}
+                  className="cal-day-tasks-box"
+                  style={isDesktop ? { height: `${effectiveDayTasksHeight}px` } : undefined}
+                  data-testid="cal-day-tasks-box"
+                >
                   <div className="cal-day-section-head">
                     <span>Tasks ({(tasksByDate.get(anchorDate) ?? []).length})</span>
                   </div>
@@ -1567,6 +1698,48 @@ export default function CalendarView({
                     </div>
                   )}
                 </div>
+
+                {isDesktop && (
+                  <div
+                    className={`cal-day-tasks-resizer${isResizingTasks ? ' resizing' : ''}`}
+                    role="separator"
+                    aria-orientation="horizontal"
+                    aria-label="Resize tasks panel"
+                    aria-valuenow={effectiveDayTasksHeight}
+                    aria-valuemin={MIN_DAY_TASKS_HEIGHT_PX}
+                    aria-valuemax={MAX_DAY_TASKS_HEIGHT_PX}
+                    tabIndex={0}
+                    title="Drag to resize tasks panel (double-click or Home to reset)"
+                    data-testid="cal-day-tasks-resizer"
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      const measured = dayTasksBoxRef.current?.getBoundingClientRect().height;
+                      const startHeight =
+                        measured && measured > 0 ? Math.round(measured) : effectiveDayTasksHeight;
+                      tasksDragRef.current = { startY: e.clientY, startHeight };
+                      setDragTasksHeight(startHeight);
+                    }}
+                    onDoubleClick={() => setDayTasksHeight(DEFAULT_DAY_TASKS_HEIGHT_PX)}
+                    onKeyDown={(e) => {
+                      const step = e.shiftKey ? 48 : 24;
+                      const scheduleHeight = dayScheduleRef.current?.getBoundingClientRect().height;
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setDayTasksHeight(
+                          clampDayTasksHeight(effectiveDayTasksHeight + step, scheduleHeight),
+                        );
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setDayTasksHeight(
+                          clampDayTasksHeight(effectiveDayTasksHeight - step, scheduleHeight),
+                        );
+                      } else if (e.key === 'Home') {
+                        e.preventDefault();
+                        setDayTasksHeight(DEFAULT_DAY_TASKS_HEIGHT_PX);
+                      }
+                    }}
+                  />
+                )}
 
                 {/* Single-day Day Planner timeline */}
                 <div className="cal-day-timeline-box">
@@ -1585,6 +1758,45 @@ export default function CalendarView({
                   />
                 </div>
               </div>
+
+              {isDesktop && (
+                <div
+                  className={`cal-day-split-resizer${isResizingSplit ? ' resizing' : ''}`}
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize schedule and daily note split"
+                  aria-valuenow={Math.round(effectiveDayScheduleRatio * 100)}
+                  aria-valuemin={Math.round(MIN_DAY_SCHEDULE_RATIO * 100)}
+                  aria-valuemax={Math.round(MAX_DAY_SCHEDULE_RATIO * 100)}
+                  tabIndex={0}
+                  title="Drag to resize schedule and daily note panes (double-click or Home to reset)"
+                  data-testid="cal-day-split-resizer"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    splitDragRef.current = true;
+                    setDragScheduleRatio(effectiveDayScheduleRatio);
+                  }}
+                  onDoubleClick={() => setDayScheduleRatio(DEFAULT_DAY_SCHEDULE_RATIO)}
+                  onKeyDown={(e) => {
+                    const step = e.shiftKey ? 0.06 : 0.03;
+                    const layoutWidth = dayLayoutRef.current?.getBoundingClientRect().width;
+                    if (e.key === 'ArrowRight') {
+                      e.preventDefault();
+                      setDayScheduleRatio(
+                        clampDayScheduleRatio(effectiveDayScheduleRatio + step, layoutWidth),
+                      );
+                    } else if (e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      setDayScheduleRatio(
+                        clampDayScheduleRatio(effectiveDayScheduleRatio - step, layoutWidth),
+                      );
+                    } else if (e.key === 'Home') {
+                      e.preventDefault();
+                      setDayScheduleRatio(DEFAULT_DAY_SCHEDULE_RATIO);
+                    }
+                  }}
+                />
+              )}
 
               {/* Daily Note beside the timeline */}
               <aside className="cal-day-note-pane" data-testid="calendar-day-note-pane">
