@@ -2,6 +2,7 @@ import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../h
 import { useCiDockSummary } from '../agent/ci-dock.js';
 import {
   CALENDAR_VIRTUAL_PATH,
+  VAULT_SETTINGS_VIRTUAL_PATH,
   chatDotState,
   plannerChatDotLabel,
   plannerChatDotState,
@@ -1187,17 +1188,25 @@ export function DesktopShell({
       const vaultTitle = vaultInfo?.name ?? vaultId;
       const notePath = tab.route.notePath;
       const isCalendar = notePath === CALENDAR_VIRTUAL_PATH;
+      const isVaultSettings = notePath === VAULT_SETTINGS_VIRTUAL_PATH;
       const cachedIcons = getCachedVaultIcons(tab.hostId, vaultId);
-      const noteIcon = notePath && !isCalendar ? (cachedIcons?.icons[notePath] ?? null) : null;
+      const noteIcon =
+        notePath && !isCalendar && !isVaultSettings ? (cachedIcons?.icons[notePath] ?? null) : null;
       return {
         id: tab.id,
-        title: isCalendar ? `Calendar · ${vaultTitle}` : `Notes · ${vaultTitle}`,
+        title: isCalendar
+          ? `Calendar · ${vaultTitle}`
+          : isVaultSettings
+            ? `Settings · ${vaultTitle}`
+            : `Notes · ${vaultTitle}`,
         status: null,
         preview: tab.preview ?? false,
         pinned,
         hostLabel: hostLabelFor(tab.hostId),
         icon: isCalendar ? (
           <Icon name="calendar" size={14} className="tab-icon" />
+        ) : isVaultSettings ? (
+          <Icon name="settings" size={14} className="tab-icon" />
         ) : noteIcon ? (
           <VaultIcon
             icon={noteIcon}

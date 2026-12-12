@@ -588,6 +588,16 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  app.post('/api/notes/vaults/:id/index/retry', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const vault = await app.pocket.notesVaults.retryVaultIndexing(id);
+      return noStore(reply).send(vault);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
   // ---- PA-190 (Notes 3): Git sync & conflicts -------------------------------
 
   app.get('/api/notes/vaults/:id/sync', async (request, reply) => {

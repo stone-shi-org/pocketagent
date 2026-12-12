@@ -2376,6 +2376,13 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
       }),
 
+    /** Clear any degraded embedding error and resume background semantic indexing for a vault. */
+    retryVaultIndexing: (id: string) =>
+      request<NoteVaultInfo>(`/api/notes/vaults/${encodeURIComponent(id)}/index/retry`, {
+        method: 'POST',
+        body: '{}',
+      }),
+
     /** PA-190: Read fresh git sync status (refreshes local ahead/behind/dirty). */
     getVaultSyncStatus: (id: string) =>
       request<VaultSyncStatus>(`/api/notes/vaults/${encodeURIComponent(id)}/sync`),

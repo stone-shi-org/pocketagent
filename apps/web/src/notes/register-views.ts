@@ -10,6 +10,7 @@ import {
   MINDMAP_FENCE_LANGUAGES,
   MINDMAP_FRONTMATTER_KEY,
   TASKS_FENCE_LANGUAGE,
+  VAULT_SETTINGS_VIRTUAL_PATH,
   WIDGET_FENCE_LANGUAGE,
   WIDGET_FORMAT_ID,
   WIDGET_SUPPORTED_VERSION,
@@ -51,8 +52,19 @@ export function registerBuiltInNoteViews(): void {
   defaultNoteViewRegistry.registerVirtualView({
     id: 'calendar',
     label: 'Calendar',
+    icon: 'calendar',
     virtualPath: CALENDAR_VIRTUAL_PATH,
     loader: () => import('../components/CalendarView.js'),
+  });
+
+  // Per-vault settings page (`#/notes/<vaultId>/settings`) hosting Search &
+  // Semantic Embeddings, General, AI & Agent Edits, Git Sync, and Calendar options.
+  defaultNoteViewRegistry.registerVirtualView({
+    id: 'vault-settings',
+    label: 'Vault Settings',
+    icon: 'settings',
+    virtualPath: VAULT_SETTINGS_VIRTUAL_PATH,
+    loader: () => import('../components/VaultSettingsView.js'),
   });
 
   // PA-208: Enhancing Mindmap (v0.2.5) / Markmind (v3.7.5) mind map view

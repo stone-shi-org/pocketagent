@@ -759,16 +759,28 @@ export interface DocWorkspaceServiceOptions {
   versionBudgetBytes?: number;
   /** Optional custom fetch implementation for embedding requests (injected in tests). */
   llmFetch?: typeof fetch;
-  /** Per-batch embedding timeout in milliseconds (default 15_000). */
+  /** Per-batch embedding timeout in milliseconds (default 45_000). */
   embeddingTimeoutMs?: number;
+  /** Backoff delays (ms) for retrying transient batch embedding failures. */
+  embeddingRetryDelaysMs?: readonly number[];
   /** Optional walk entry cap for document workspaces (default 5_000; injectable in tests). */
   maxWalkEntries?: number;
   /** Optional walk entry cap for notes vaults (default 50_000; injectable in tests). */
   maxNotesWalkEntries?: number;
 }
 
-const EMBEDDING_BATCH_SIZE = 16;
-const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
+const EMBEDDING_BATCH_SIZE = 8;
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 45_000;
+const DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS = 10_000;
+const DEFAULT_EMBEDDING_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_500];
+
+function isRetryableEmbeddingError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  if (typeof status === 'number') {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
 
 interface WalkedWorkspaceEntry {
   relPath: string;
@@ -828,6 +840,7 @@ export class DocWorkspaceService {
   private readonly versionBudgetBytes: number;
   private readonly llmFetch?: typeof fetch;
   private readonly embeddingTimeoutMs: number;
+  private readonly embeddingRetryDelaysMs: readonly number[];
   private maxWalkEntries: number;
   private maxNotesWalkEntries: number;
   /** Per-file async mutex keyed by canonical physical realpath to serialize all workspace file writers. */
@@ -889,6 +902,8 @@ export class DocWorkspaceService {
     this.versionBudgetBytes = opts.versionBudgetBytes ?? DEFAULT_VERSION_BUDGET_BYTES;
     this.llmFetch = opts.llmFetch;
     this.embeddingTimeoutMs = opts.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
+    this.embeddingRetryDelaysMs =
+      opts.embeddingRetryDelaysMs ?? (opts.llmFetch ? [] : DEFAULT_EMBEDDING_RETRY_DELAYS_MS);
     this.maxWalkEntries = opts.maxWalkEntries ?? MAX_WORKSPACE_WALK_ENTRIES;
     this.maxNotesWalkEntries = opts.maxNotesWalkEntries ?? MAX_NOTES_WALK_ENTRIES;
 
@@ -1627,6 +1642,10 @@ export class DocWorkspaceService {
       }
     }
     await this.scheduleScan(ws.id, null);
+    if (ws.indexMode === 'embeddings') {
+      this.embeddingErrors.delete(ws.id);
+      void this.scheduleEmbeddingPass(ws.id);
+    }
     return this.watcherManager.getStatus(ws.id);
   }
 
@@ -1904,6 +1923,10 @@ export class DocWorkspaceService {
       } else if (nextMode === 'embeddings') {
         void this.scheduleEmbeddingPass(id);
       }
+    } else if (patch.indexMode === 'embeddings') {
+      // Explicit re-apply while already in embeddings mode resumes a degraded/paused pass.
+      this.embeddingErrors.delete(id);
+      void this.scheduleEmbeddingPass(id);
     }
 
     if (nextPath !== existing.path) {
@@ -7440,6 +7463,8 @@ export class DocWorkspaceService {
     client: PlannerLlmClient;
     baseUrl: string;
     modelId: string;
+    batchTimeoutMs: number;
+    queryTimeoutMs: number;
   } | null {
     const settings = readPlannerSettings(this.db);
     if (!settings.embeddingBaseUrl || !settings.embeddingModelId) {
@@ -7475,6 +7500,8 @@ export class DocWorkspaceService {
       }),
       baseUrl: settings.embeddingBaseUrl,
       modelId: settings.embeddingModelId,
+      batchTimeoutMs: this.embeddingTimeoutMs,
+      queryTimeoutMs: Math.min(this.embeddingTimeoutMs, DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS),
     };
   }
 
@@ -7744,15 +7771,42 @@ export class DocWorkspaceService {
       }
 
       const inputs = pending.map((p) => (p.location ? `${p.location}\n${p.content}` : p.content));
-      let vectors: number[][];
-      try {
-        const res = await embedCfg.client.embed(embedCfg.modelId, inputs);
-        vectors = res.embeddings;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.embeddingErrors.set(workspaceId, msg);
+      let vectors: number[][] | null = null;
+      let lastErrMsg = '';
+      for (let attempt = 0; attempt <= this.embeddingRetryDelaysMs.length; attempt++) {
+        try {
+          const res = await embedCfg.client.embed(embedCfg.modelId, inputs, {
+            timeoutMs: embedCfg.batchTimeoutMs,
+          });
+          vectors = res.embeddings;
+          break;
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : String(err);
+          const delayMs = this.embeddingRetryDelaysMs[attempt];
+          if (delayMs === undefined || !isRetryableEmbeddingError(err) || this.closed) {
+            break;
+          }
+          this.logger?.warn(
+            { workspaceId, attempt: attempt + 1, delayMs, err: lastErrMsg },
+            'document workspace embedding batch failed transiently; retrying',
+          );
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            timer.unref?.();
+          });
+          if (this.closed) break;
+          const midWs = this.db
+            .prepare('SELECT index_enabled FROM doc_workspaces WHERE id = ?')
+            .get(workspaceId) as { index_enabled: number } | undefined;
+          if (!midWs || midWs.index_enabled < 2) {
+            return;
+          }
+        }
+      }
+      if (!vectors) {
+        this.embeddingErrors.set(workspaceId, lastErrMsg);
         this.logger?.warn(
-          { workspaceId, err: msg },
+          { workspaceId, err: lastErrMsg },
           'document workspace embedding batch failed; degrading to keyword search',
         );
         break;
@@ -7783,6 +7837,18 @@ export class DocWorkspaceService {
       });
       saveTx();
       this.embeddingErrors.delete(workspaceId);
+    }
+  }
+
+  /**
+   * Clears any prior degraded embedding error for `workspaceId` and resumes
+   * background embedding if the workspace is in `'embeddings'` mode.
+   */
+  retryEmbeddingPass(workspaceId: string): void {
+    const ws = this.require(workspaceId);
+    this.embeddingErrors.delete(workspaceId);
+    if (ws.indexMode === 'embeddings') {
+      void this.scheduleEmbeddingPass(workspaceId);
     }
   }
 
@@ -8216,7 +8282,9 @@ export class DocWorkspaceService {
         searchMode = 'degraded';
       } else {
         try {
-          const embRes = await embedCfg.client.embed(embedCfg.modelId, [query]);
+          const embRes = await embedCfg.client.embed(embedCfg.modelId, [query], {
+            timeoutMs: embedCfg.queryTimeoutMs,
+          });
           queryVector = embRes.embeddings[0] ?? null;
           if (queryVector && queryVector.length > 0) {
             searchMode = 'hybrid';
@@ -8545,7 +8613,9 @@ export class DocWorkspaceService {
       } else {
         try {
           // Only the query string is sent to the embedding endpoint — never content from keyword-only vaults.
-          const embRes = await embedCfg.client.embed(embedCfg.modelId, [query]);
+          const embRes = await embedCfg.client.embed(embedCfg.modelId, [query], {
+            timeoutMs: embedCfg.queryTimeoutMs,
+          });
           queryVector = embRes.embeddings[0] ?? null;
           if (queryVector && queryVector.length > 0) {
             for (const v of embeddedVaults) this.embeddingErrors.delete(v.ws.id);

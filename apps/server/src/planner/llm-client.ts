@@ -507,9 +507,17 @@ export class PlannerLlmClient implements PlannerLlmProvider {
    * genuine misconfiguration must stay visible in logs rather than silently
    * behaving like "no embedding available".
    */
-  async embed(model: string, input: string[]): Promise<{ embeddings: number[][] }> {
+  async embed(
+    model: string,
+    input: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<{ embeddings: number[][] }> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
     const url = joinUrl(this.opts.baseUrl, '/embeddings');
+    const timeoutMs =
+      typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : EMBEDDING_TIMEOUT_MS;
 
     let res: Response;
     try {
@@ -520,7 +528,7 @@ export class PlannerLlmClient implements PlannerLlmProvider {
           ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
         },
         body: JSON.stringify({ model, input }),
-        signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       throw new PlannerLlmError(`Could not reach the planner embedding endpoint: ${(err as Error).message}`);

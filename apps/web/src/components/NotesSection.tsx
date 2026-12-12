@@ -7,6 +7,8 @@ import {
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
   normalizeVaultDashboardsConfig,
+  VAULT_SETTINGS_VIRTUAL_PATH,
+  type DocWorkspaceIndexMode,
   type NoteCaptureResponse,
   type NoteVaultInfo,
   type PlannerWorkspace,
@@ -128,6 +130,7 @@ export function NotesSection({
   );
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
+  const [confirmEmbeddingsVault, setConfirmEmbeddingsVault] = useState<NoteVaultInfo | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -323,6 +326,24 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not update sync pause state.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSetVaultIndexMode = async (
+    vault: NoteVaultInfo,
+    nextMode: DocWorkspaceIndexMode,
+  ): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      await api.updateVault(vault.id, { indexMode: nextMode });
+      setConfirmEmbeddingsVault(null);
+      await onRefresh();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update search index mode.');
     } finally {
       setBusyId(null);
     }
@@ -885,6 +906,37 @@ export function NotesSection({
                     )}
                     <MenuSeparator />
                     <MenuItem
+                      label="Enable embeddings"
+                      value={vault.indexMode === 'embeddings' ? 'On' : 'Off'}
+                      title={
+                        vault.indexMode === 'embeddings'
+                          ? 'Semantic search embeddings are enabled — click to switch back to keyword only'
+                          : 'Enable semantic search embeddings for this vault'
+                      }
+                      onClick={() => {
+                        setOpenMenu(null);
+                        if (vault.indexMode === 'embeddings') {
+                          void handleSetVaultIndexMode(vault, 'keyword');
+                        } else {
+                          setConfirmEmbeddingsVault(vault);
+                        }
+                      }}
+                    />
+                    <MenuItem
+                      label="Vault settings…"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        if (inlineVaultExplorer) expandVault(vault.id);
+                        emitVaultNoteOpenIntent({
+                          hostId,
+                          vaultId: vault.id,
+                          path: VAULT_SETTINGS_VIRTUAL_PATH,
+                          mode: 'permanent',
+                        });
+                        onOpenVault(vault.id, VAULT_SETTINGS_VIRTUAL_PATH);
+                      }}
+                    />
+                    <MenuItem
                       label="Rename label…"
                       onClick={() => {
                         setOpenMenu(null);
@@ -945,6 +997,23 @@ export function NotesSection({
             onOpenVault(vault.id);
           }}
           onApiError={onApiError}
+        />
+      )}
+
+      {confirmEmbeddingsVault && (
+        <ConfirmDialog
+          title={`Turn on embeddings for ${confirmEmbeddingsVault.name}?`}
+          body={
+            `Turning on embeddings sends extracted note text from this vault to the configured embedding endpoint ` +
+            `(${confirmEmbeddingsVault.indexStatus?.embeddingBaseUrl || 'configured in Settings → Providers & Models'}, ` +
+            `model: ${confirmEmbeddingsVault.indexStatus?.embeddingModelId || 'not configured'}) ` +
+            `to build semantic search vectors. Keep "Keyword only" if note text should stay strictly local to SQLite FTS5.`
+          }
+          confirmLabel={busyId === confirmEmbeddingsVault.id ? 'Enabling…' : 'Enable embeddings'}
+          danger={false}
+          busy={busyId === confirmEmbeddingsVault.id}
+          onCancel={() => setConfirmEmbeddingsVault(null)}
+          onConfirm={() => void handleSetVaultIndexMode(confirmEmbeddingsVault, 'embeddings')}
         />
       )}
 

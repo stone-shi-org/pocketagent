@@ -14,7 +14,6 @@ import {
   type DocFileEntry,
   type DocFilePreviewResponse,
   type DocTrashEntry,
-  type DocWorkspaceIndexMode,
   type DocWorkspaceTruncationReason,
   type NoteAnnotation,
   type NoteAnnotationColor,
@@ -34,6 +33,7 @@ import {
   type VaultTagItem,
   type VaultWatcherStatus,
   type VaultWorktreeInfo,
+  VAULT_SETTINGS_VIRTUAL_PATH,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
@@ -646,11 +646,8 @@ export function NotesVaultPage({
   );
   const [embeddedNotes, setEmbeddedNotes] = useState<Map<string, string>>(() => new Map());
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
-  const [searchIndexDialogOpen, setSearchIndexDialogOpen] = useState(false);
   const [iconPickerTarget, setIconPickerTarget] = useState<VaultIconPickerTarget | null>(null);
   const { iconsData, refresh: refreshIcons } = useVaultIcons(api, endpoint.id, vaultId);
-  const [pendingEmbeddingsDisclosure, setPendingEmbeddingsDisclosure] = useState(false);
-  const [updatingIndexMode, setUpdatingIndexMode] = useState(false);
 
   // PA-193 (Notes 6): Link index — Backlinks panel, Tags view, Quick Switcher, and link-updating rename Undo
   const [sidebarTab, setSidebarTab] = useState<'files' | 'tags'>('files');
@@ -4231,30 +4228,6 @@ export function NotesVaultPage({
     }
   };
 
-  const applyVaultIndexMode = async (nextMode: DocWorkspaceIndexMode): Promise<void> => {
-    if (!vault || updatingIndexMode) return;
-    setUpdatingIndexMode(true);
-    try {
-      const updated = await api.updateVault(vault.id, { indexMode: nextMode });
-      setVault(updated);
-      setPendingEmbeddingsDisclosure(false);
-    } catch (err) {
-      onApiError(err);
-      setNoteError(err instanceof ApiError ? err.message : 'Could not update search index mode.');
-    } finally {
-      setUpdatingIndexMode(false);
-    }
-  };
-
-  const handleSelectVaultIndexMode = (nextMode: DocWorkspaceIndexMode): void => {
-    if (!vault || nextMode === vault.indexMode) return;
-    if (nextMode === 'embeddings') {
-      setPendingEmbeddingsDisclosure(true);
-      return;
-    }
-    void applyVaultIndexMode(nextMode);
-  };
-
   const handleChatTurnComplete = useCallback(() => {
     scheduleTreeRefresh();
     refreshAnnotationsRef.current();
@@ -5672,7 +5645,8 @@ export function NotesVaultPage({
       baseLabelCounts.set(label, (baseLabelCounts.get(label) ?? 0) + 1);
     }
     return noteTabsState.tabs.map((tab) => {
-      const isVirtual = Boolean(defaultNoteViewRegistry.matchVirtualView(tab.path));
+      const virtualView = defaultNoteViewRegistry.matchVirtualView(tab.path);
+      const isVirtual = Boolean(virtualView);
       const baseLabel = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
       let title = baseLabel;
       if (!isVirtual && (baseLabelCounts.get(baseLabel) ?? 0) > 1) {
@@ -5687,8 +5661,8 @@ export function NotesVaultPage({
         status: null,
         preview: Boolean(tab.preview),
         pinned: Boolean(tab.pinned),
-        icon: isVirtual ? (
-          <Icon name="calendar" size={14} className="tab-note-icon" />
+        icon: virtualView ? (
+          <Icon name={virtualView.icon ?? 'calendar'} size={14} className="tab-note-icon" />
         ) : (
           <VaultIcon
             icon={iconsData?.icons[tab.path]}
@@ -6264,7 +6238,7 @@ export function NotesVaultPage({
         <div className="notes-topbar-title">
           {matchedVirtualView ? (
             <>
-              <Icon name="calendar" size={16} />
+              <Icon name={matchedVirtualView.icon ?? 'calendar'} size={16} />
               {!isDesktop || breakout ? (
                 <strong>{matchedVirtualView.label}</strong>
               ) : (
@@ -6655,7 +6629,12 @@ export function NotesVaultPage({
                   onNewPocketChat={() => openChatPanelForNew('pocket')}
                   onOpenFullComposer={() => onComposeInVault(vault.path)}
                   onToggleAutoApprove={() => void handleToggleAutoApproveEdits()}
-                  onOpenSearchIndex={() => setSearchIndexDialogOpen(true)}
+                  onOpenSearchIndex={() =>
+                    void openNoteDirect(VAULT_SETTINGS_VIRTUAL_PATH, { mode: 'permanent' })
+                  }
+                  onOpenVaultSettings={() =>
+                    void openNoteDirect(VAULT_SETTINGS_VIRTUAL_PATH, { mode: 'permanent' })
+                  }
                   onSyncNow={() => void handleSyncNow()}
                   onTogglePauseSync={() => void handleTogglePauseSync()}
                   onOpenCreateWorktree={() => setCreateWorktreeOpen(true)}
@@ -7012,6 +6991,13 @@ export function NotesVaultPage({
                   vaultConfig,
                   refreshNonce: virtualRefreshNonce,
                   onVaultConfigUpdated: setVaultConfig,
+                  onVaultUpdated: (nextVault) => {
+                    setVault(nextVault);
+                    if (nextVault.syncStatus !== undefined) {
+                      setSyncStatus(nextVault.syncStatus);
+                    }
+                  },
+                  onOpenConflictDialog: () => setConflictDialogOpen(true),
                   onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
                   onRefreshTree: async () => {
                     await loadTree();
@@ -8227,87 +8213,6 @@ export function NotesVaultPage({
           }}
           onClose={() => setMergeBranch(null)}
           onApiError={onApiError}
-        />
-      )}
-
-      {searchIndexDialogOpen && vault && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="vault-search-index-title"
-        >
-          <div className="modal">
-            <h2 id="vault-search-index-title">Search index — {vault.name}</h2>
-            <p className="muted" style={{ marginTop: 4, marginBottom: 12 }}>
-              Controls how this vault is indexed for Pocket Agents, <code>/mcp search_notes</code>, and
-              auto-attached vault coding sessions. Keyword search (SQLite FTS5) stays strictly local;
-              embeddings are opt-in per vault.
-            </p>
-            <label className="field" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
-              <span>Index mode</span>
-              <select
-                value={vault.indexMode}
-                disabled={updatingIndexMode}
-                onChange={(e) => handleSelectVaultIndexMode(e.target.value as DocWorkspaceIndexMode)}
-              >
-                <option value="off">Off</option>
-                <option value="keyword">Keyword only (default, local SQLite FTS5)</option>
-                <option value="embeddings">Keyword + Embeddings (semantic search)</option>
-              </select>
-            </label>
-            {vault.indexStatus && (
-              <div className="doc-workspace-index-meta" style={{ marginBottom: 14 }}>
-                {vault.indexMode === 'off' ? (
-                  <span className="doc-workspace-index-status muted">
-                    Search index is turned off for this vault.
-                  </span>
-                ) : vault.indexMode === 'keyword' ? (
-                  <span className="doc-workspace-index-status info">
-                    Keyword index ({vault.indexStatus.chunkCount} chunks) · embeddings off (nothing sent to an embedding endpoint)
-                  </span>
-                ) : vault.indexStatus.state === 'degraded' ? (
-                  <span className="doc-workspace-index-status warn" role="status">
-                    Keyword search only — {vault.indexStatus.degradedError ?? 'embedding endpoint unavailable'}
-                  </span>
-                ) : vault.indexStatus.state === 'indexing' || vault.indexStatus.pendingEmbeddings > 0 ? (
-                  <span className="doc-workspace-index-status info" role="status">
-                    Indexing embeddings ({vault.indexStatus.embeddedCount}/{vault.indexStatus.chunkCount} chunks)…
-                  </span>
-                ) : (
-                  <span className="doc-workspace-index-status ok">
-                    Hybrid index ({vault.indexStatus.embeddedCount}/{vault.indexStatus.chunkCount} chunks · {vault.indexStatus.embeddingBaseUrl})
-                  </span>
-                )}
-              </div>
-            )}
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="primary"
-                disabled={updatingIndexMode}
-                onClick={() => setSearchIndexDialogOpen(false)}
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {pendingEmbeddingsDisclosure && vault && (
-        <ConfirmDialog
-          title={`Turn on embeddings for ${vault.name}?`}
-          body={
-            `Turning on embeddings sends extracted note text from this vault to the configured embedding endpoint ` +
-            `(${vault.indexStatus?.embeddingBaseUrl || 'configured in Settings → Provider & Model'}, ` +
-            `model: ${vault.indexStatus?.embeddingModelId || 'not configured'}) ` +
-            `to build semantic search vectors. Keep "Keyword only" if note text should stay strictly local to SQLite FTS5.`
-          }
-          confirmLabel={updatingIndexMode ? 'Enabling…' : 'Enable embeddings'}
-          busy={updatingIndexMode}
-          onConfirm={() => void applyVaultIndexMode('embeddings')}
-          onCancel={() => setPendingEmbeddingsDisclosure(false)}
         />
       )}
 

@@ -19,6 +19,7 @@ export interface VaultActionsMenuProps {
   onOpenFullComposer: () => void;
   onToggleAutoApprove: () => void;
   onOpenSearchIndex: () => void;
+  onOpenVaultSettings?: () => void;
   onSyncNow: () => void;
   onTogglePauseSync: () => void;
   onOpenCreateWorktree: () => void;
@@ -51,6 +52,7 @@ export function VaultActionsMenu({
   onOpenFullComposer,
   onToggleAutoApprove,
   onOpenSearchIndex,
+  onOpenVaultSettings,
   onSyncNow,
   onTogglePauseSync,
   onOpenCreateWorktree,
@@ -146,6 +148,15 @@ export function VaultActionsMenu({
           onOpenSearchIndex();
         }}
       />
+      {onOpenVaultSettings && (
+        <MenuItem
+          label="Vault settings…"
+          onClick={() => {
+            onClose();
+            onOpenVaultSettings();
+          }}
+        />
+      )}
 
       {vault.isGitRepo && (
         <>

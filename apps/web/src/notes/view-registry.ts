@@ -6,6 +6,7 @@ import type {
   NoteVaultInfo,
   VaultConfigResponse,
 } from '@pocketagent/protocol';
+import type { IconName } from '../components/Icon.js';
 import type { FrontmatterProperty, ParsedFrontmatter } from './frontmatter.js';
 
 /**
@@ -69,6 +70,10 @@ export interface VirtualViewComponentProps {
   /** Monotonically incremented when vault files or config change over SSE. */
   refreshNonce: number;
   onVaultConfigUpdated?: (next: VaultConfigResponse) => void;
+  /** Called when a virtual view (such as Vault Settings) updates vault metadata, sync, or index settings. */
+  onVaultUpdated?: (next: NoteVaultInfo) => void;
+  /** Optional callback to open the Git sync conflict resolution dialog from Vault Settings. */
+  onOpenConflictDialog?: () => void;
   onNavigateNote: (targetPath: string, heading?: string) => void;
   onRefreshTree?: () => Promise<void>;
   onApiError: (error: unknown) => void;
@@ -77,7 +82,9 @@ export interface VirtualViewComponentProps {
 export interface VirtualViewRegistration {
   id: string;
   label: string;
-  /** Virtual segment after `#/notes/<vaultId>/` (e.g. `'calendar'`). */
+  /** Optional icon rendered in the virtual tab and page header (defaults to `'calendar'`). */
+  icon?: IconName;
+  /** Virtual segment after `#/notes/<vaultId>/` (e.g. `'calendar'`, `'settings'`). */
   virtualPath: string;
   loader: () => Promise<{ default: ComponentType<VirtualViewComponentProps> }>;
   component?: ComponentType<VirtualViewComponentProps>;

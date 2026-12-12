@@ -81,6 +81,8 @@ describe('NotesSection (PA-219)', () => {
     const source = readFileSync(new URL('./NotesSection.tsx', import.meta.url), 'utf8');
     expect(source).toContain('useHubHostId()');
     expect(source).toContain('codeServerLink(codeServerBaseUrl, vault.path, endpoint, hubHostId)');
+    expect(source).toContain('label="Enable embeddings"');
+    expect(source).toContain('label="Vault settings…"');
   });
 
   it('keeps vaults with pinned notes visible under pinnedOnly even when the vault itself is unpinned', () => {

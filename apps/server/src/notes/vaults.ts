@@ -893,6 +893,13 @@ export class NotesVaultService {
     return this.docWorkspaces.rescanAndRetryWatcher(ws.id);
   }
 
+  /** Clears a degraded embedding error and resumes background indexing for a vault. */
+  async retryVaultIndexing(id: string): Promise<NoteVaultInfo> {
+    const ws = this.requireVaultDocWorkspace(id);
+    this.docWorkspaces.retryEmbeddingPass(ws.id);
+    return this.toVaultInfo(this.docWorkspaces.require(ws.id));
+  }
+
   /**
    * PA-191 (Notes 4): Lists structured coding-agent chats whose cwd is this
    * vault (or one of its linked worktrees) alongside Pocket Agent chats

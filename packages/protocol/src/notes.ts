@@ -28,6 +28,13 @@ import {
  * view, vault lifecycle DTOs, and optimistic-concurrency note read/write DTOs.
  */
 
+/**
+ * Virtual note path for the per-vault settings page (`#/notes/<vaultId>/settings`).
+ * Mirrors `CALENDAR_VIRTUAL_PATH = 'calendar'` so Vault Settings opens as a
+ * full-pane virtual view tab inside `NotesVaultPage`.
+ */
+export const VAULT_SETTINGS_VIRTUAL_PATH = 'settings' as const;
+
 export const ObsidianLinkStyle = z.enum(['wikilink', 'markdown']);
 export type ObsidianLinkStyle = z.infer<typeof ObsidianLinkStyle>;
 

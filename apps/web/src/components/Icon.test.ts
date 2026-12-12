@@ -89,6 +89,7 @@ describe('Icon component', () => {
       'float-window',
       'external-link',
       'menu',
+      'settings',
     ];
 
     for (const name of iconNames) {

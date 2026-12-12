@@ -517,6 +517,88 @@ describe('Cross-vault search & per-vault embeddings privacy (PA-192)', () => {
     expect(kwOnlySearch.mode).toBe('keyword');
     expect(kwOnlySearch.results.every((r) => r.vault === 'Personal' && r.matchType === 'keyword')).toBe(true);
   });
+
+  it('recovers from a degraded embedding failure via POST /api/notes/vaults/:id/index/retry', async () => {
+    let failEmbed = true;
+    const flakyFetch: typeof fetch = async (_url, init) => {
+      if (failEmbed) {
+        return new Response('temporary gateway timeout', { status: 504 });
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] };
+      const inputs = Array.isArray(parsed.input) ? parsed.input : [];
+      return new Response(
+        JSON.stringify({
+          data: inputs.map((_, index) => ({ index, embedding: [1, 0, 0, 0] })),
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    t = await createTestApp(
+      { MAX_SESSIONS: '20' },
+      undefined,
+      undefined,
+      undefined,
+      flakyFetch,
+    );
+
+    const cfgRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: {
+        embeddingBaseUrl: 'https://embed.example.test/v1',
+        embeddingModelId: 'test-embed-v1',
+      },
+    });
+    expect(cfgRes.statusCode, cfgRes.body).toBe(200);
+
+    const vault = await createVault(t, 'RetryVault', 'retry-vault');
+    writeVaultNote(vault, 'Doc.md', '# Retry Test\n\nEmbedding should resume cleanly after outage.\n');
+
+    const enableRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { indexMode: 'embeddings' },
+    });
+    expect(enableRes.statusCode, enableRes.body).toBe(200);
+
+    await t.context.docWorkspaces.waitForIndexing(vault.id);
+    const degradedInfo = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json() as NoteVaultInfo;
+    expect(degradedInfo.indexStatus?.state).toBe('degraded');
+    expect(degradedInfo.indexStatus?.embeddedCount).toBe(0);
+    expect(degradedInfo.indexStatus?.pendingEmbeddings).toBeGreaterThan(0);
+
+    // Endpoint recovers -> explicit retry clears degraded state and completes embedding
+    failEmbed = false;
+    const retryRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/index/retry`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(retryRes.statusCode, retryRes.body).toBe(200);
+
+    await t.context.docWorkspaces.waitForIndexing(vault.id);
+    const healthyInfo = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json() as NoteVaultInfo;
+    expect(healthyInfo.indexStatus?.state).toBe('idle');
+    expect(healthyInfo.indexStatus?.degradedError).toBeNull();
+    expect(healthyInfo.indexStatus?.embeddedCount).toBe(healthyInfo.indexStatus?.chunkCount);
+    expect(healthyInfo.indexStatus?.pendingEmbeddings).toBe(0);
+  });
 });
 
 // ---- Pocket Agent `search_documents`, `/mcp`, and Claude auto-attach -------
