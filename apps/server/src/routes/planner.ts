@@ -2326,6 +2326,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         ...(parsed.data.image ? { image: parsed.data.image } : {}),
         ...(files.length > 0 ? { attachments: files } : {}),
         ...(parsed.data.voiceMode !== undefined ? { voiceMode: parsed.data.voiceMode } : {}),
+        ...(parsed.data.selectionAnchor ? { selectionAnchor: parsed.data.selectionAnchor } : {}),
       },
     );
     await streamPlannerEvents(request, reply, generator, {
@@ -2354,6 +2355,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         ...(parsed.data.image ? { image: parsed.data.image } : {}),
         ...(files.length > 0 ? { attachments: files } : {}),
         ...(parsed.data.voiceMode !== undefined ? { voiceMode: parsed.data.voiceMode } : {}),
+        ...(parsed.data.selectionAnchor ? { selectionAnchor: parsed.data.selectionAnchor } : {}),
       });
       const response: QueuePlannerPromptResponse = {
         prompt,

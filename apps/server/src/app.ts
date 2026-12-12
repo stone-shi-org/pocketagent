@@ -978,6 +978,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     notesLinks,
     notesTasks,
+    noteAnnotations,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },

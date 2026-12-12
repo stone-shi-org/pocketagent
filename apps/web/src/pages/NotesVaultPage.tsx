@@ -202,12 +202,13 @@ import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
 import { useNoteAnnotations } from '../notes/useNoteAnnotations.js';
+import { extractSelectionAnchor } from '../notes/annotations-dom.js';
 import { AnnotationComposer } from '../components/annotations/AnnotationComposer.js';
 import { AnnotationPopover } from '../components/annotations/AnnotationPopover.js';
 import { AnnotationSelectionBar } from '../components/annotations/AnnotationSelectionBar.js';
 import { AnnotationsPanel } from '../components/annotations/AnnotationsPanel.js';
 import { InlineCalloutCard } from '../components/annotations/InlineCalloutCard.js';
-import type { NoteSelectionAnchor } from '../components/annotations/helpers.js';
+import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/annotations/helpers.js';
 import {
   consumePendingVaultNoteOpenIntent,
   emitVaultRevealFile,
@@ -474,6 +475,7 @@ export function NotesVaultPage({
   const chatLaunchSeqRef = useRef(0);
   const [vaultChatDot, setVaultChatDot] = useState<ChatDotState | null>(null);
   const [noteSelection, setNoteSelection] = useState<NoteSelectionContext | null>(null);
+  const [noteSelectionAnchor, setNoteSelectionAnchor] = useState<NoteSelectionAnchor | null>(null);
   const [noteChipDismissed, setNoteChipDismissed] = useState(false);
   const [selectionChipDismissed, setSelectionChipDismissed] = useState(false);
   const [diffTarget, setDiffTarget] = useState<ChangedFileDiffTarget | null>(null);
@@ -1371,6 +1373,7 @@ export function NotesVaultPage({
       // PA-191: External reload changed the note buffer; drop any earlier
       // selection so stale line numbers/text are never attached to a prompt.
       setNoteSelection(null);
+      setNoteSelectionAnchor(null);
 
       const nextCursor = usingCm
         ? preserveCodeMirrorCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd)
@@ -2211,6 +2214,7 @@ export function NotesVaultPage({
   // PA-191 + PA-193: Reset note-context dismissal & selection, track recent notes, and load backlinks.
   useEffect(() => {
     setNoteSelection(null);
+    setNoteSelectionAnchor(null);
     setNoteChipDismissed(false);
     setSelectionChipDismissed(false);
     if (notePath) {
@@ -2264,6 +2268,7 @@ export function NotesVaultPage({
     if (!anchorIn || !focusIn) return;
     if (sel.isCollapsed) {
       setNoteSelection(null);
+      setNoteSelectionAnchor(null);
       return;
     }
     const extracted = locateSelectionLinesInMarkdown(
@@ -2274,8 +2279,23 @@ export function NotesVaultPage({
     if (extracted) {
       setNoteSelection(extracted);
       setSelectionChipDismissed(false);
+      if (sel.rangeCount > 0 && activePathRef.current) {
+        const domAnchor = extractSelectionAnchor(article, sel.getRangeAt(0));
+        if (domAnchor) {
+          const title = activePathRef.current.split('/').pop()?.replace(/\.(md|markdown)$/i, '') ?? activePathRef.current;
+          setNoteSelectionAnchor(
+            toNoteSelectionAnchor(domAnchor, {
+              vaultId,
+              notePath: activePathRef.current,
+              noteTitle: title,
+            }),
+          );
+        } else {
+          setNoteSelectionAnchor(null);
+        }
+      }
     }
-  }, []);
+  }, [vaultId]);
 
   useEffect(() => {
     if (mode !== 'read' || !doc) return;
@@ -3065,6 +3085,7 @@ export function NotesVaultPage({
     // PA-191: Selection context is one-shot per prompt so subsequent prompts
     // never silently re-send up to 8,000 chars of an earlier selection.
     setNoteSelection(null);
+    setNoteSelectionAnchor(null);
     setSelectionChipDismissed(false);
   }, []);
 
@@ -4141,6 +4162,7 @@ export function NotesVaultPage({
 
   const handleChatTurnComplete = useCallback(() => {
     scheduleTreeRefresh();
+    refreshAnnotationsRef.current();
     if (watcherStatus?.state === 'degraded') {
       void syncActiveNoteWithDisk();
     }
@@ -4148,12 +4170,14 @@ export function NotesVaultPage({
 
   const handleChatUndoCompleted = useCallback(() => {
     scheduleTreeRefresh();
+    refreshAnnotationsRef.current();
     void syncActiveNoteWithDisk();
   }, [scheduleTreeRefresh, syncActiveNoteWithDisk]);
 
   const handleOpenNoteFromChat = useCallback(
-    (targetPath: string) => {
+    (targetPath: string, heading?: string | null) => {
       void openNoteDirect(targetPath, { mode: 'permanent' });
+      if (heading) setPendingHeading(heading);
       if (!isDesktop) {
         setChatPanelOpen(false);
       }
@@ -4178,8 +4202,9 @@ export function NotesVaultPage({
       includeNotePath: Boolean(notePath) && !noteChipDismissed,
       selection: noteSelection,
       includeSelection: Boolean(noteSelection) && !selectionChipDismissed,
+      selectionAnchor: noteSelectionAnchor,
     }),
-    [notePath, noteChipDismissed, noteSelection, selectionChipDismissed],
+    [notePath, noteChipDismissed, noteSelection, selectionChipDismissed, noteSelectionAnchor],
   );
 
   const handleNewPocketChatHere = async (): Promise<void> => {
@@ -4347,6 +4372,7 @@ export function NotesVaultPage({
         });
         setSelectionChipDismissed(false);
       }
+      setNoteSelectionAnchor(anchor);
       setChatPanelOpen(true);
     },
     [],
@@ -4370,9 +4396,36 @@ export function NotesVaultPage({
         });
         setSelectionChipDismissed(false);
       }
+      if (ann.quote.exact) {
+        setNoteSelectionAnchor({
+          vaultId,
+          notePath: targetPath,
+          noteTitle: doc?.name ?? targetPath,
+          exact: ann.quote.exact,
+          prefix: ann.quote.prefix,
+          suffix: ann.quote.suffix,
+          startOffset: ann.startOffset,
+          endOffset: ann.endOffset,
+          headingAnchor: ann.headingAnchor,
+          headingLabel: null,
+        });
+      }
       setChatPanelOpen(true);
     },
-    [doc?.path, noteAnnotations],
+    [doc?.path, doc?.name, noteAnnotations, vaultId],
+  );
+
+  const handleFocusAnnotationFromChat = useCallback(
+    (ann: NoteAnnotation) => {
+      if (!isDesktop) {
+        setChatPanelOpen(false);
+      }
+      if (mode !== 'read') {
+        void handleSelectMode('read');
+      }
+      noteAnnotations.focusAnnotation(ann);
+    },
+    [isDesktop, mode, handleSelectMode, noteAnnotations, setChatPanelOpen],
   );
 
   useEffect(() => {
@@ -6602,6 +6655,9 @@ export function NotesVaultPage({
                 onVaultUpdated={setVault}
                 onOpenNote={handleOpenNoteFromChat}
                 onOpenDiff={setDiffTarget}
+                activeNotePath={doc?.path ?? null}
+                onAnnotationsChanged={noteAnnotations.refreshAnnotations}
+                onFocusAnnotation={handleFocusAnnotationFromChat}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
                 onClose={() => setChatPanelOpen(false)}
@@ -6875,6 +6931,9 @@ export function NotesVaultPage({
           onVaultUpdated={setVault}
           onOpenNote={handleOpenNoteFromChat}
           onOpenDiff={setDiffTarget}
+          activeNotePath={doc?.path ?? null}
+          onAnnotationsChanged={noteAnnotations.refreshAnnotations}
+          onFocusAnnotation={handleFocusAnnotationFromChat}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
           onTurnComplete={handleChatTurnComplete}
@@ -6907,6 +6966,9 @@ export function NotesVaultPage({
             onVaultUpdated={setVault}
             onOpenNote={handleOpenNoteFromChat}
             onOpenDiff={setDiffTarget}
+            activeNotePath={doc?.path ?? null}
+            onAnnotationsChanged={noteAnnotations.refreshAnnotations}
+            onFocusAnnotation={handleFocusAnnotationFromChat}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onClose={() => setChatPanelOpen(false)}

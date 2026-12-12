@@ -861,3 +861,323 @@ export function resolveAnnotationsForNote(
     spans: partitionAnnotationSpans(spanInputs),
   };
 }
+
+// ---------------------------------------------------------------------------
+// PA-284: Zero-dependency Markdown -> PlainTextIndex & server-side quote check
+
+function anchorHeadingSlug(text: string): string {
+  return (
+    text
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'section'
+  );
+}
+
+function decodeSimpleHtmlEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  return input
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    });
+}
+
+function stripLeadingYamlFrontmatter(markdown: string): string {
+  const normalized = markdown.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return normalized;
+  const closeIdx = normalized.indexOf('\n---', 4);
+  if (closeIdx === -1) return normalized;
+  const afterClose = closeIdx + 4;
+  const nextChar = normalized[afterClose];
+  if (nextChar !== undefined && nextChar !== '\n') return normalized;
+  return nextChar === '\n' ? normalized.slice(afterClose + 1) : '';
+}
+
+function formatWikilinkPlainText(inner: string): string {
+  const pipeIdx = inner.indexOf('|');
+  if (pipeIdx >= 0) {
+    const alias = inner.slice(pipeIdx + 1).trim();
+    if (alias) return alias;
+  }
+  const beforePipe = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+  const hashIdx = beforePipe.indexOf('#');
+  if (hashIdx >= 0) {
+    const target = beforePipe.slice(0, hashIdx).trim();
+    const frag = beforePipe.slice(hashIdx + 1).trim();
+    if (!target) return frag.replace(/^\^/, '');
+    if (frag.startsWith('^')) return target;
+    return frag ? `${target} > ${frag}` : target;
+  }
+  // Strip `.md` extension if present, matching `resolveWikilinkTarget` display text.
+  return beforePipe.replace(/\.(md|markdown)$/i, '');
+}
+
+/**
+ * Strips inline Markdown syntax into rendered plain text matching Read mode's
+ * DOM `textContent` (protecting inline code spans, stripping embeds/images,
+ * unwrapping links/wikilinks/emphasis/highlights/HTML tags).
+ */
+export function extractPlainTextFromMarkdownInline(raw: string): string {
+  if (!raw) return '';
+  const codePlaceholders: string[] = [];
+  // Protect inline code spans first so `*`, `_`, `[`, etc. inside code stay literal.
+  let text = raw.replace(/(`+)([\s\S]*?)\1/g, (_m, _ticks: string, body: string) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(body);
+    return `\uE000CODE${idx}\uE001`;
+  });
+
+  // Remove HTML comments
+  text = text.replace(/<!--[\s\S]*?-->/g, '');
+  // Remove Obsidian embeds `![[...]]` and Markdown images `![alt](url)`
+  text = text.replace(/!\[\[[^[\]\n]+\]\]/g, '');
+  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+  // Wikilinks `[[target|alias]]` -> display text
+  text = text.replace(/\[\[([^[\]\n]+)\]\]/g, (_m, inner: string) => formatWikilinkPlainText(inner));
+  // Markdown links `[label](url)` -> label (handle one level of nested brackets)
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // Unwrap bold/italic/strikethrough/highlight markers
+  text = text.replace(/\*\*\*([^*]+)\*\*\*/g, '$1');
+  text = text.replace(/___([^_]+)___/g, '$1');
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
+  text = text.replace(/__([^_]+)__/g, '$1');
+  text = text.replace(/~~([^~]+)~~/g, '$1');
+  text = text.replace(/==([^=]+)==/g, '$1');
+  text = text.replace(/(^|[^\w\\])\*([^*\n]+)\*/g, '$1$2');
+  text = text.replace(/(^|[^\w\\])_([^_\n]+)_/g, '$1$2');
+  // Strip inline HTML tags
+  text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?>/g, '');
+  // Unescape backslash-escaped markdown punctuation
+  text = text.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, '$1');
+  text = decodeSimpleHtmlEntities(text);
+
+  // Restore inline code spans
+  text = text.replace(/\uE000CODE(\d+)\uE001/g, (_m, idxStr: string) => codePlaceholders[Number(idxStr)] ?? '');
+  return text;
+}
+
+const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const ATX_HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
+const HR_RE = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
+const TABLE_DELIM_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const CALLOUT_HEADER_RE = /^\[!([^\]]+)\][+-]?\s*(.*)$/;
+
+/**
+ * Builds a `PlainTextIndex` (plain text + headings + runs) directly from a
+ * note's Markdown source without a DOM, mirroring `annotations-dom.ts`'s
+ * Read-mode plain-text extraction (frontmatter and Mermaid blocks skipped,
+ * headings indexed with `headingSlug`, fenced code marked `inPre`).
+ */
+export function buildPlainTextIndexFromMarkdown(markdown: string): PlainTextIndex {
+  const body = stripLeadingYamlFrontmatter(markdown);
+  if (!body) return { fullText: '', headings: [], runs: [] };
+
+  const lines = body.split('\n');
+  const textParts: string[] = [];
+  const headings: AnchorHeading[] = [];
+  const runs: TextRunMeta[] = [];
+  let cursor = 0;
+
+  const appendRun = (text: string, inHeading: boolean, inPre: boolean): void => {
+    if (!text) return;
+    const start = cursor;
+    const end = cursor + text.length;
+    cursor = end;
+    textParts.push(text);
+    runs.push({ start, end, inHeading, inPre });
+  };
+
+  let inFence: { marker: string; len: number; skipMermaid: boolean } | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+
+    if (inFence) {
+      const closeRe = new RegExp(`^\\s{0,3}${inFence.marker[0]}{${inFence.len},}\\s*$`);
+      if (closeRe.test(rawLine)) {
+        inFence = null;
+        continue;
+      }
+      if (!inFence.skipMermaid) {
+        appendRun(`${rawLine}\n`, false, true);
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(rawLine);
+    if (fenceOpen) {
+      const marker = fenceOpen[1]!;
+      const lang = (fenceOpen[2] ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+      inFence = { marker, len: marker.length, skipMermaid: lang === 'mermaid' };
+      continue;
+    }
+
+    if (!rawLine.trim() || HR_RE.test(rawLine) || TABLE_DELIM_RE.test(rawLine)) {
+      continue;
+    }
+
+    // Strip blockquote prefixes (`> `), handling Obsidian callout header line
+    let line = rawLine;
+    let isBlockquote = false;
+    while (/^\s*>\s?/.test(line)) {
+      isBlockquote = true;
+      line = line.replace(/^\s*>\s?/, '');
+    }
+    if (isBlockquote) {
+      const calloutMatch = CALLOUT_HEADER_RE.exec(line.trim());
+      if (calloutMatch) {
+        const calloutType = calloutMatch[1]!.trim();
+        const customTitle = calloutMatch[2]!.trim();
+        const titleText = customTitle
+          ? extractPlainTextFromMarkdownInline(customTitle)
+          : calloutType
+            ? calloutType[0]!.toUpperCase() + calloutType.slice(1).toLowerCase()
+            : '';
+        if (titleText) appendRun(`${titleText}\n`, false, false);
+        continue;
+      }
+      if (!line.trim()) continue;
+    }
+
+    // ATX Heading
+    const headingMatch = ATX_HEADING_RE.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1]!.length;
+      const plain = extractPlainTextFromMarkdownInline(headingMatch[2]!).trim();
+      if (plain) {
+        const start = cursor;
+        appendRun(plain, true, false);
+        const end = cursor;
+        appendRun('\n', false, false);
+        headings.push({
+          id: anchorHeadingSlug(plain),
+          text: plain,
+          level,
+          start,
+          end,
+          sectionEnd: end,
+        });
+      }
+      continue;
+    }
+
+    // Table row: split on unescaped pipes
+    if (line.trim().startsWith('|') && line.trim().endsWith('|') && line.trim().length > 2) {
+      const cells = line
+        .trim()
+        .slice(1, -1)
+        .split('|')
+        .map((c) => extractPlainTextFromMarkdownInline(c.trim()))
+        .filter((c) => c.length > 0);
+      if (cells.length > 0) {
+        appendRun(`${cells.join(' ')}\n`, false, false);
+      }
+      continue;
+    }
+
+    // List / task item prefix
+    line = line.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '');
+    const plain = extractPlainTextFromMarkdownInline(line);
+    if (plain.trim().length > 0) {
+      appendRun(`${plain}\n`, false, false);
+    }
+  }
+
+  const fullText = textParts.join('');
+  for (let i = 0; i < headings.length; i++) {
+    let sectionEnd = fullText.length;
+    for (let j = i + 1; j < headings.length; j++) {
+      if (headings[j]!.level <= headings[i]!.level) {
+        sectionEnd = headings[j]!.start;
+        break;
+      }
+    }
+    headings[i]!.sectionEnd = sectionEnd;
+  }
+
+  return { fullText, headings, runs };
+}
+
+export interface VerifiedQuoteAnchor {
+  quoteExact: string;
+  quotePrefix: string;
+  quoteSuffix: string;
+  startOffset: number;
+  endOffset: number;
+  headingAnchor: string | null;
+  headingLabel: string | null;
+}
+
+function rawMarkdownContainsQuote(rawBody: string, quote: string): boolean {
+  if (rawBody.includes(quote)) return true;
+  const collapsedQuote = quote.replace(/\s+/g, ' ').trim();
+  if (!collapsedQuote) return false;
+  return rawBody.replace(/\s+/g, ' ').includes(collapsedQuote);
+}
+
+/**
+ * PA-284: Server-side quote verification for `create_note_annotation`.
+ * Resolves `quote` against the note's rendered plain text (exact or
+ * whitespace-collapsed — never fuzzy), computing authoritative offsets,
+ * prefix/suffix context, and governing heading anchor.
+ *
+ * If the agent copied verbatim Markdown syntax from `read_note`/`read_file`
+ * (e.g. `**consensus**`), falls back to verifying the raw quote exists verbatim
+ * in the Markdown body AND its rendered plain text matches in the index,
+ * emitting clean rendered plain text so Read mode anchors it cleanly.
+ */
+export function verifyQuoteAgainstMarkdown(
+  markdown: string,
+  quote: string,
+): VerifiedQuoteAnchor | null {
+  const trimmed = quote.trim();
+  if (!trimmed) return null;
+
+  const index = buildPlainTextIndexFromMarkdown(markdown);
+  if (!index.fullText) return null;
+
+  let match = findExactOrCollapsedQuoteMatch(index, quote);
+  if (!match && quote !== trimmed) {
+    match = findExactOrCollapsedQuoteMatch(index, trimmed);
+  }
+  if (!match) {
+    const rawBody = stripLeadingYamlFrontmatter(markdown);
+    if (rawMarkdownContainsQuote(rawBody, trimmed)) {
+      const renderedQuote = buildPlainTextIndexFromMarkdown(trimmed).fullText.trim();
+      if (renderedQuote) {
+        match = findExactOrCollapsedQuoteMatch(index, renderedQuote);
+      }
+    }
+  }
+  if (!match) return null;
+
+  const quotePrefix = index.fullText.slice(Math.max(0, match.start - CONTEXT_WINDOW_CHARS), match.start);
+  const quoteSuffix = index.fullText.slice(
+    match.end,
+    Math.min(index.fullText.length, match.end + CONTEXT_WINDOW_CHARS),
+  );
+  const heading = findHeadingAtOffset(index.headings, match.start);
+  return {
+    quoteExact: match.matchedText,
+    quotePrefix,
+    quoteSuffix,
+    startOffset: match.start,
+    endOffset: match.end,
+    headingAnchor: heading && heading.id ? heading.id : null,
+    headingLabel: heading && heading.text ? heading.text : null,
+  };
+}

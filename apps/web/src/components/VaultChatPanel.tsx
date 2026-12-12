@@ -6,6 +6,7 @@ import {
   type AgentInfo,
   type ChatDotState,
   type EffortLevel,
+  type NoteAnnotation,
   type NoteVaultCodingChat,
   type NoteVaultInfo,
   type PlannerChat,
@@ -149,8 +150,12 @@ export interface VaultChatPanelProps {
     save: (next: VaultActiveChatRef | null) => void;
   };
   onVaultUpdated: (vault: NoteVaultInfo) => void;
-  onOpenNote: (relPath: string) => void;
+  onOpenNote: (relPath: string, heading?: string | null) => void;
   onOpenDiff: (target: ChangedFileDiffTarget) => void;
+  /** PA-284: Notes annotations Ask AI → Annotate callbacks. */
+  activeNotePath?: string | null;
+  onAnnotationsChanged?: () => void;
+  onFocusAnnotation?: (ann: NoteAnnotation) => void;
   onOpenFullSession?: (sessionId: string) => void;
   onOpenFullPlannerChat: (chatId: string) => void;
   onClose: () => void;
@@ -183,6 +188,9 @@ export function VaultChatPanel({
   onVaultUpdated,
   onOpenNote,
   onOpenDiff,
+  activeNotePath = null,
+  onAnnotationsChanged,
+  onFocusAnnotation,
   onOpenFullSession,
   onOpenFullPlannerChat,
   onClose,
@@ -1156,6 +1164,11 @@ export function VaultChatPanel({
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
+              activeVaultId={vault.id}
+              activeNotePath={activeNotePath ?? noteContext.notePath}
+              onAnnotationsChanged={onAnnotationsChanged}
+              onFocusAnnotation={onFocusAnnotation}
+              onOpenNoteWithHeading={onOpenNote}
               starterPrompts={VAULT_STARTER_PROMPTS}
               onBack={handlePaneBack}
               onResumed={(nextSessionId) => {
@@ -1210,6 +1223,11 @@ export function VaultChatPanel({
               starterPrompts={VAULT_STARTER_PROMPTS}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
+              activeVaultId={vault.id}
+              activeNotePath={activeNotePath ?? noteContext.notePath}
+              onAnnotationsChanged={onAnnotationsChanged}
+              onFocusAnnotation={onFocusAnnotation}
+              onOpenNoteWithHeading={onOpenNote}
               onUndoTurnCompleted={onUndoTurnCompleted}
               onTurnComplete={handlePaneTurnComplete}
               onStatusChange={handlePocketStatusChange}

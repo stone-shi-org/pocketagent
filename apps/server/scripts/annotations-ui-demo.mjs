@@ -23,6 +23,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium, devices } from 'playwright';
@@ -76,7 +77,13 @@ server.stderr.on('data', (chunk) => {
 });
 
 let browser = null;
+let fakeLlmServer = null;
 const cleanup = () => {
+  try {
+    fakeLlmServer?.close();
+  } catch {
+    /* already closed */
+  }
   try {
     server.kill('SIGKILL');
   } catch {
@@ -604,7 +611,221 @@ try {
     'All 5 annotations followed renamed note in DOM and dock',
   );
 
-  // 8. Invalid sidecar banner
+  // 8. PA-284: Fake LLM — Select -> Ask AI -> Annotate -> appears live on note
+  heading('Desktop (PA-284): Select -> Ask AI -> Annotate -> appears on note');
+  fakeLlmServer = http.createServer(async (req, res) => {
+    if (req.method !== 'POST' || !req.url?.includes('/chat/completions')) {
+      res.writeHead(404).end();
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const lastUserText =
+      typeof lastUser?.content === 'string'
+        ? lastUser.content
+        : Array.isArray(lastUser?.content)
+          ? lastUser.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+          : '';
+    const hasToolResultAfterLastUser = (() => {
+      const lastUserIdx = messages.lastIndexOf(lastUser);
+      return messages.slice(lastUserIdx + 1).some((m) => m.role === 'tool');
+    })();
+
+    const sendSse = (frames) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    };
+
+    if (lastUserText.includes('Propose an annotation for linearizable visibility')) {
+      if (!hasToolResultAfterLastUser) {
+        sendSse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_demo_create_ann',
+                      type: 'function',
+                      function: {
+                        name: 'create_note_annotation',
+                        arguments: JSON.stringify({
+                          path: 'Distributed Systems v2.md',
+                          quote: 'linearizable visibility',
+                          kind: 'callout',
+                          calloutStyle: 'tip',
+                          displayMode: 'inline',
+                          color: 'green',
+                          title: 'Linearizable Reads',
+                          body: 'Quorum reads observe the latest committed write.',
+                        }),
+                      },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        ]);
+        return;
+      }
+      sendSse([
+        { choices: [{ delta: { content: 'Added the Linearizable Reads callout annotation.' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+      return;
+    }
+
+    sendSse([
+      {
+        choices: [
+          {
+            delta: {
+              content:
+                'Split votes occur when multiple candidates request votes at once; randomized timeouts break symmetry.\n\n:::suggestions\n- Compare with Paxos\n:::',
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ]);
+  });
+  await new Promise((resolve) => fakeLlmServer.listen(0, '127.0.0.1', resolve));
+  const fakeLlmPort = fakeLlmServer.address().port;
+
+  const settingsPatch = await fetch(`${BASE}/api/planner/settings`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', origin: BASE, cookie },
+    body: JSON.stringify({ baseUrl: `http://127.0.0.1:${fakeLlmPort}/v1` }),
+  });
+  check(settingsPatch.ok, 'Configured fake OpenAI-compatible LLM for Pocket Agent', `HTTP ${settingsPatch.status}`);
+
+  // Create a vault-attached Pocket Agent chat so opening Ask AI lands right in chat
+  const wsListRes = await fetch(`${BASE}/api/planner/workspaces`, { headers: { cookie } });
+  const wsList = await wsListRes.json();
+  const plannerWsId = wsList.workspaces[0]?.id;
+  const chatCreateRes = await fetch(`${BASE}/api/planner/chats`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: BASE, cookie },
+    body: JSON.stringify({
+      workspaceId: plannerWsId,
+      docWorkspaceId: vault.id,
+      modelId: 'demo-fake-model',
+      title: 'Annotations Demo Chat',
+    }),
+  });
+  check(chatCreateRes.ok, 'Created vault-attached Pocket Agent chat', `HTTP ${chatCreateRes.status}`);
+
+  // Select "split votes" in Read mode and click "Ask AI"
+  await selectTextInReader(page, 'split votes');
+  check(
+    await until(async () => await page.locator('.pa-selection-bar button', { hasText: 'Ask AI' }).isVisible()),
+    'Selection bar showed Ask AI button for "split votes"',
+  );
+  await page.locator('.pa-selection-bar button', { hasText: 'Ask AI' }).click();
+
+  // Open the Pocket Agent chat inside the floating vault chat panel
+  check(
+    await until(async () => await page.locator('.vault-chat-panel').isVisible()),
+    'Vault AI chat panel opened from Ask AI',
+  );
+  const chatRowBtn = page.locator('.vault-chat-panel button', { hasText: 'Annotations Demo Chat' }).first();
+  if (await until(async () => await chatRowBtn.isVisible(), 4000)) {
+    await chatRowBtn.click();
+  }
+  const composerBox = page.locator('.vault-chat-panel textarea').first();
+  check(await until(async () => await composerBox.isVisible(), 8000), 'Pocket Agent chat composer ready');
+  await composerBox.fill('Explain split votes');
+  await composerBox.press('Enter');
+
+  // Assistant reply arrives -> Annotate button appears
+  check(
+    await until(async () => await page.locator('[data-testid="ask-ai-annotate-btn"]').isVisible(), 10000),
+    'Annotate button appeared on assistant reply for selection turn',
+  );
+  await page.locator('[data-testid="ask-ai-annotate-btn"]').click();
+  check(
+    await until(async () => await page.locator('[data-testid="ask-ai-annotate-popover"]').isVisible()),
+    'AskAiAnnotatePopover opened with Callout default',
+  );
+  const prefilledBody = await page.locator('[data-testid="ask-ai-body-input"]').inputValue();
+  check(
+    prefilledBody.includes('randomized timeouts break symmetry') && !prefilledBody.includes(':::suggestions'),
+    'AskAiAnnotatePopover prefilled reply body with trailing suggestions stripped',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa284-ask-ai-annotate-popover.png') });
+  await page.locator('[data-testid="ask-ai-save-btn"]').click();
+
+  check(
+    await until(async () => await page.locator('[data-testid="ask-ai-annotated-btn"]').isVisible(), 8000),
+    'Annotate button flipped to "✓ Annotated" after saving',
+  );
+  check(
+    await until(async () => (await page.locator('[data-testid="pa-ann-docked"] .pa-ann-card').count()) === 6, 8000),
+    'Ask AI annotation painted live on open note (6 annotations in dock)',
+  );
+
+  // 9. PA-284: Agent create_note_annotation -> approval preview -> approve -> appears live on note
+  heading('Desktop (PA-284): Agent create_note_annotation -> approve -> appears on note');
+  await composerBox.fill('Propose an annotation for linearizable visibility');
+  await composerBox.press('Enter');
+
+  check(
+    await until(async () => await page.locator('[data-testid="note-annotation-approval-preview"]').isVisible(), 10000),
+    'Approval card rendered structured annotation preview for create_note_annotation',
+  );
+  const previewText = await page.locator('[data-testid="note-annotation-approval-preview"]').textContent();
+  check(
+    Boolean(
+      previewText &&
+        previewText.includes('Tip Callout') &&
+        previewText.includes('linearizable visibility') &&
+        previewText.includes('Quorum reads observe the latest committed write.'),
+    ),
+    'Approval preview showed quote, kind/style, and body',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa284-agent-annotation-approval.png') });
+  await page.locator('.planner-approval-card button', { hasText: 'Allow once' }).click();
+
+  check(
+    await until(async () => {
+      const cards = await page.locator('[data-testid="pa-ann-docked"] .pa-ann-card').count();
+      const inlineCards = await page.locator('.pa-ann-inline-host .callout.pa-ann-inline-card').count();
+      return cards === 7 && inlineCards >= 2;
+    }, 10000),
+    'Approved agent annotation painted live as inline callout card on open note (7 annotations total)',
+  );
+
+  const verifyApiRes = await fetch(
+    `${BASE}/api/notes/vaults/${encodeURIComponent(vault.id)}/annotations?path=${encodeURIComponent('Distributed Systems v2.md')}`,
+    { headers: { cookie } },
+  );
+  const verifyApiBody = await verifyApiRes.json();
+  check(
+    verifyApiBody.annotations.some((a) => a.source === 'ask_ai' && a.quote.exact === 'split votes'),
+    'Persisted sidecar contains source="ask_ai" annotation on "split votes"',
+  );
+  check(
+    verifyApiBody.annotations.some((a) => a.source === 'agent' && a.quote.exact === 'linearizable visibility'),
+    'Persisted sidecar contains source="agent" annotation on "linearizable visibility"',
+  );
+
+  // Close floating chat panel before invalid sidecar check
+  const minBtn = page.locator('button[aria-label="Minimize AI chat"]').first();
+  if (await minBtn.isVisible().catch(() => false)) {
+    await minBtn.click();
+  }
+
+  // 10. Invalid sidecar banner
   heading('Desktop: Invalid sidecar state shows read-only banner without overwriting file');
   const brokenBefore = fs.readFileSync(path.join(vault.path, '.annotations', 'Broken.md.json'), 'utf8');
   await page.goto(`${BASE}/#/notes/${encodeURIComponent(vault.id)}/${encodeURIComponent('Broken.md')}`, {

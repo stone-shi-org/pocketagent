@@ -4,6 +4,8 @@ import type {
   AskUserQuestionAnswer,
   ConversationInfo,
   EffortLevel,
+  NoteAnnotation,
+  NoteSelectionAnchor,
   PermissionDecision,
   PermissionRequestEvent,
   PromptImage,
@@ -19,6 +21,7 @@ import {
   clampTitle,
   isAutoApprovingAgentMode,
   isTerminalStatus,
+  parseNoteContextBlock,
   usesClaudeTranscripts,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
@@ -34,8 +37,19 @@ import {
   type TranscriptState,
 } from '../agent/transcript.js';
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
-import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
+import {
+  buildEffectiveNotePromptContext,
+  buildEffectiveSelectionAnchor,
+  type ActiveNoteContext,
+} from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
+import type { TurnNode } from '../agent/transcript.js';
+import { AskAiAnnotatePopover } from './annotations/AskAiAnnotatePopover.js';
+import {
+  resolveAnnotatedJumpAction,
+  type ResolvedTurnSelectionAnchor,
+} from './annotations/ask-ai-helpers.js';
+import type { AnchoredRect } from './annotations/helpers.js';
 import { Transcript } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
@@ -137,6 +151,12 @@ export interface AgentPaneProps {
   vaultRootPath?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
   onOpenChangedFileDiff?: (target: ChangedFileDiffTarget) => void;
+  /** PA-284: Notes vault Ask AI → Annotate bridge (live coding session only). */
+  activeVaultId?: string | null;
+  activeNotePath?: string | null;
+  onAnnotationsChanged?: () => void;
+  onFocusAnnotation?: (ann: NoteAnnotation) => void;
+  onOpenNoteWithHeading?: (relPath: string, heading?: string | null) => void;
   /** Optional override for empty-chat starter prompt chips. */
   starterPrompts?: readonly { label: string; prompt: string }[];
   /** Called whenever a turn completes (e.g. so the vault panel refreshes chat list or fallback-syncs). */
@@ -196,6 +216,11 @@ export function AgentPane({
   vaultRootPath,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
+  activeVaultId = null,
+  activeNotePath = null,
+  onAnnotationsChanged,
+  onFocusAnnotation,
+  onOpenNoteWithHeading,
   starterPrompts = CODING_STARTER_PROMPTS,
   onTurnComplete,
   onStatusChange,
@@ -210,6 +235,54 @@ export function AgentPane({
   const sharedBrowser = useBrowserScope({ sessionId }, turnsFinished);
   const endpoint = useHostEndpoint();
   const connRef = useRef<TerminalConnection | null>(null);
+  // PA-284: Coding-agent transcripts are owned by the agent CLI on disk, so
+  // selection anchors are tracked in tab state keyed by the sent prompt for
+  // the live session only (documented limitation).
+  const [liveAnchorsByPrompt, setLiveAnchorsByPrompt] = useState<Record<string, NoteSelectionAnchor>>({});
+  const [annotatePopover, setAnnotatePopover] = useState<{
+    itemKey: string;
+    body: string;
+    resolved: ResolvedTurnSelectionAnchor;
+    anchorRect: AnchoredRect;
+  } | null>(null);
+  const [annotatedByItemKey, setAnnotatedByItemKey] = useState<
+    Record<string, { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }>
+  >({});
+  useEffect(() => {
+    setLiveAnchorsByPrompt({});
+    setAnnotatePopover(null);
+    setAnnotatedByItemKey({});
+  }, [sessionId]);
+
+  const recordLiveSelectionAnchor = useCallback(
+    (outgoingPrompt: string) => {
+      const parsed = parseNoteContextBlock(outgoingPrompt);
+      if (!parsed.noteContext?.selection) return;
+      const anchor = buildEffectiveSelectionAnchor(noteContext);
+      if (!anchor) return;
+      const key = outgoingPrompt.trim();
+      const cleanKey = parsed.text.trim();
+      setLiveAnchorsByPrompt((prev) => ({
+        ...prev,
+        ...(key ? { [key]: anchor } : {}),
+        ...(cleanKey ? { [cleanKey]: anchor } : {}),
+      }));
+    },
+    [noteContext],
+  );
+
+  const getLiveTurnSelectionAnchor = useCallback(
+    (turn: TurnNode): NoteSelectionAnchor | null => {
+      const prompt = turn.prompt;
+      if (!prompt) return null;
+      const rawKey = (prompt.rawText ?? '').trim();
+      if (rawKey && liveAnchorsByPrompt[rawKey]) return liveAnchorsByPrompt[rawKey]!;
+      const textKey = (prompt.text ?? '').trim();
+      if (textKey && liveAnchorsByPrompt[textKey]) return liveAnchorsByPrompt[textKey]!;
+      return null;
+    },
+    [liveAnchorsByPrompt],
+  );
   /**
    * PA-40: set just before this tab's own `terminate()` fires its request,
    * not after it resolves — the server's `terminated` push can arrive over
@@ -1887,6 +1960,7 @@ export function AgentPane({
       if (intercepted.handled) {
         return intercepted.accepted;
       }
+      recordLiveSelectionAnchor(text);
       return alive || bootResuming
         ? sendPrompt(text, image, attachments)
         : resumeAndSend(text, image, attachments);
@@ -1899,6 +1973,7 @@ export function AgentPane({
       targetCommandsAgent,
       localCommandContextBase,
       effectiveCommands,
+      recordLiveSelectionAnchor,
     ],
   );
 
@@ -2510,9 +2585,35 @@ export function AgentPane({
           sessionCwd={session?.cwd ?? undefined}
           onOpenChangedFileNote={onOpenChangedFileNote}
           onOpenChangedFileDiff={onOpenChangedFileDiff}
+          activeVaultId={activeVaultId}
+          activeNotePath={activeNotePath ?? noteContext?.notePath ?? null}
+          getLiveTurnSelectionAnchor={activeVaultId ? getLiveTurnSelectionAnchor : undefined}
+          annotatedByItemKey={annotatedByItemKey}
+          onAnnotateReply={
+            activeVaultId
+              ? ({ itemKey, text, resolved, anchorRect }) =>
+                  setAnnotatePopover({ itemKey, body: text, resolved, anchorRect })
+              : undefined
+          }
+          onClickAnnotatedReply={({ annotation, anchor }) => {
+            const action = resolveAnnotatedJumpAction({
+              annotation,
+              anchor,
+              activeVaultId,
+              activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
+            });
+            if (action.type === 'focus') {
+              onFocusAnnotation?.(action.annotation);
+            } else if (onOpenNoteWithHeading) {
+              onOpenNoteWithHeading(action.notePath, action.headingAnchor);
+            } else {
+              onOpenChangedFileNote?.(action.notePath);
+            }
+          }}
           onSelectPrompt={(text) => {
             const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), effectiveCommands);
             const contextApplied = outgoing !== text;
+            recordLiveSelectionAnchor(outgoing);
             if (alive || bootResuming) {
               if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
             } else {
@@ -2523,6 +2624,29 @@ export function AgentPane({
           }}
         />
       </SessionImageHrefContext.Provider>
+
+      {annotatePopover && (
+        <AskAiAnnotatePopover
+          api={api}
+          anchor={annotatePopover.resolved.anchor}
+          isFollowUp={annotatePopover.resolved.isFollowUp}
+          initialBody={annotatePopover.body}
+          chatId={sessionId}
+          aiModel={transcript.model ?? session?.model ?? null}
+          anchorRect={annotatePopover.anchorRect}
+          onAnnotationsChanged={onAnnotationsChanged}
+          onSaved={(annotation) => {
+            const targetKey = annotatePopover.itemKey;
+            const targetAnchor = annotatePopover.resolved.anchor;
+            setAnnotatedByItemKey((prev) => ({
+              ...prev,
+              [targetKey]: { annotation, anchor: targetAnchor },
+            }));
+            setAnnotatePopover(null);
+          }}
+          onClose={() => setAnnotatePopover(null)}
+        />
+      )}
 
       {pending && (
         <ApprovalSheet

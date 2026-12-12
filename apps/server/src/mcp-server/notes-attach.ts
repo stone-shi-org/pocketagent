@@ -34,7 +34,8 @@ interface EphemeralEntry {
  *   only inside the Agent SDK's in-memory `options.mcpServers` entry for that
  *   session.
  * - **Closed read-only tool allowlist:** `allowedTools = ['list_vaults',
- *   'search_notes', 'get_backlinks', 'read_note', 'query_tasks']` under scope `read`. Cannot read session
+ *   'search_notes', 'get_backlinks', 'read_note', 'query_tasks',
+ *   'list_note_annotations']` under scope `read`. Cannot read session
  *   transcripts, webhooks, cron jobs, or start sessions — zero write tools and
  *   zero recursive loop surface.
  * - **Session-bound lifetime:** revoked immediately when the session exits,

@@ -6,6 +6,7 @@ import { AttachmentIdList, MAX_INLINE_EXTRACT_MAX_TOKENS, MAX_INLINE_TEXT_MAX_BY
 import { SessionInfo } from './session.js';
 import { PlannerLiveProvider } from './gemini-live.js';
 import { AutocompleteContextLevel } from './prompt-history.js';
+import { NoteSelectionAnchor } from './note-annotations.js';
 
 /**
  * PA-6, phase 1 (foundation): the planner — an LLM chat (any OpenAI-compatible
@@ -1371,6 +1372,9 @@ export const PlannerSendMessageRequest = z
     effort: EffortLevel.nullable().optional(),
     /** PA-113: Overrides whether thinking is enabled for this turn onward. */
     thinking: z.boolean().optional(),
+    /** PA-284: Optional Read-mode selection anchor provenance persisted on the
+        `user_prompt` event for Ask AI → Annotate (never sent to the LLM). */
+    selectionAnchor: NoteSelectionAnchor.optional(),
   })
   .refine(hasPromptContent, { message: 'Must provide content, an image or a file.' });
 export type PlannerSendMessageRequest = z.infer<typeof PlannerSendMessageRequest>;
@@ -1391,6 +1395,8 @@ export const QueuePlannerPromptRequest = z
     image: PromptImage.optional(),
     attachments: AttachmentIdList.optional(),
     voiceMode: z.boolean().optional(),
+    /** PA-284: Optional Read-mode selection anchor provenance (never sent to LLM). */
+    selectionAnchor: NoteSelectionAnchor.optional(),
   })
   .refine(hasPromptContent, { message: 'Must provide content, an image or a file.' });
 export type QueuePlannerPromptRequest = z.infer<typeof QueuePlannerPromptRequest>;

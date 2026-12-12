@@ -304,6 +304,31 @@ export const NoteAnnotationQuote = z.object({
 });
 export type NoteAnnotationQuote = z.infer<typeof NoteAnnotationQuote>;
 
+/**
+ * PA-284 (Notes Annotations 4/5): Anchored Read-mode selection provenance
+ * captured when sending a prompt with note-selection context (Ask AI → Annotate).
+ * Persisted as optional planner-only metadata on `UserPromptEvent` (never sent
+ * to the LLM) and held in live tab state for coding-agent sessions.
+ */
+export const NoteSelectionAnchor = z
+  .object({
+    vaultId: z.string().min(1).max(120),
+    notePath: z.string().min(1).max(1024),
+    noteTitle: z.string().max(300).default(''),
+    exact: z.string().min(1).max(MAX_ANNOTATION_QUOTE_EXACT_CHARS),
+    prefix: z.string().max(MAX_ANNOTATION_QUOTE_CONTEXT_CHARS).default(''),
+    suffix: z.string().max(MAX_ANNOTATION_QUOTE_CONTEXT_CHARS).default(''),
+    startOffset: z.number().int().min(0).max(MAX_INT32),
+    endOffset: z.number().int().min(0).max(MAX_INT32),
+    headingAnchor: z.string().max(MAX_ANNOTATION_HEADING_ANCHOR_CHARS).nullable().default(null),
+    headingLabel: z.string().max(MAX_ANNOTATION_HEADING_ANCHOR_CHARS).nullable().default(null),
+  })
+  .refine((a) => a.endOffset >= a.startOffset, {
+    message: 'endOffset must be greater than or equal to startOffset',
+    path: ['endOffset'],
+  });
+export type NoteSelectionAnchor = z.infer<typeof NoteSelectionAnchor>;
+
 export const NoteAnnotation = z
   .object({
     id: NoteAnnotationId,

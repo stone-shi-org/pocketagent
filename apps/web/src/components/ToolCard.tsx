@@ -20,6 +20,10 @@ import {
 } from '../agent/tool-text.js';
 import { CopyButton } from './CopyButton.js';
 import { DocRedlineView } from './DocRedlineView.js';
+import {
+  annotationPreviewFromToolInput,
+  NoteAnnotationApprovalPreview,
+} from './annotations/NoteAnnotationApprovalPreview.js';
 
 /**
  * Past this, a running tool call gets flagged as long-running rather than just
@@ -41,7 +45,9 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
   const plan = planFromToolInput(item.name, item.input);
   const todos = plan ? null : todosFromToolInput(item.name, item.input);
   const redline = plan || todos ? null : redlineFromToolInput(item.name, item.input);
-  const diff = plan || todos ? null : diffFromToolInput(item.name, item.input);
+  const annotationPreview =
+    plan || todos || redline ? null : annotationPreviewFromToolInput(item.name, item.input);
+  const diff = plan || todos || annotationPreview ? null : diffFromToolInput(item.name, item.input);
   const lines = diff ? diffLines(diff.before, diff.after) : null;
   const stat = lines ? diffStat(lines) : null;
   const lockWarning = lockWarningFromToolInput(item.input);
@@ -127,6 +133,8 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
             <TodoListView todos={todos} />
           ) : redline ? (
             <DocRedlineView blocks={redline} />
+          ) : annotationPreview ? (
+            <NoteAnnotationApprovalPreview preview={annotationPreview} />
           ) : lines ? (
             <DiffView lines={lines} />
           ) : (

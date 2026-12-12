@@ -29540,3 +29540,100 @@ mark.pa-ann-mark:focus-visible {
     display: none;
   }
 }
+
+/* ============================================================================
+ * PA-284 (Notes Annotations 4/5): Ask AI -> Annotate & Approval Preview
+ * ============================================================================ */
+
+.ask-ai-annotate-btn:hover {
+  color: var(--accent);
+}
+
+.ask-ai-annotated-btn {
+  color: var(--ok, #16a34a);
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 35%, var(--border));
+}
+
+.pa-ask-ai-followup-hint {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+
+.pa-ask-ai-quote-line {
+  font-style: italic;
+}
+
+.pa-ask-ai-target-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+.pa-ann-approval-preview {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised, var(--bg-elevated, var(--surface)));
+  font-size: 12px;
+  color: var(--text);
+}
+
+.pa-ann-approval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.pa-ann-approval-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.pa-ann-approval-kind {
+  font-weight: 700;
+}
+
+.pa-ann-approval-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, var(--bg-subtle));
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.pa-ann-approval-loc {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.pa-ann-approval-quote {
+  margin: 4px 0 6px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2, var(--bg-subtle));
+  color: var(--text);
+  font-style: italic;
+  border-radius: 0 4px 4px 0;
+}
+
+.pa-ann-approval-title {
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.pa-ann-approval-body {
+  margin-top: 3px;
+  white-space: pre-wrap;
+  color: var(--text-muted);
+  line-height: 1.45;
+}

@@ -6,6 +6,7 @@ import {
   annotationInkDirRelPath,
   annotationSidecarRelPath,
   buildAnnotationQuoteExcerpt,
+  buildPlainTextIndexFromMarkdown,
   compactExpiredAnnotationTombstones,
   DEFAULT_ANNOTATIONS_LIST_LIMIT,
   generateUlid,
@@ -21,6 +22,7 @@ import {
   normalizeCreateNoteAnnotationInput,
   normalizeUpdateNoteAnnotationInput,
   parseAnnotationSidecarJson,
+  reanchorAnnotation,
   serializeAnnotationSidecar,
   type CreateNoteAnnotationRequest,
   type DocWorkspace,
@@ -32,6 +34,8 @@ import {
   type NoteAnnotationsAllResponse,
   type NoteAnnotationsListResponse,
   type NoteAnnotationSidecar,
+  type PlainTextIndex,
+  type ReanchorStatus,
   type UpdateNoteAnnotationRequest,
 } from '@pocketagent/protocol';
 import {
@@ -163,6 +167,39 @@ function pruneEmptyAnnotationDirs(startDir: string, vaultRealPath: string): void
     if (cur === annRoot) break;
     cur = path.dirname(cur);
   }
+}
+
+export interface DetailedNoteAnnotationEntry {
+  vaultId: string;
+  vaultName: string;
+  notePath: string;
+  annotation: NoteAnnotation;
+  anchorStatus: ReanchorStatus | 'non_text';
+}
+
+export interface DetailedNoteAnnotationsListResult {
+  vaultId: string;
+  vaultName: string;
+  notePath: string | null;
+  sidecarState: 'ok' | 'invalid';
+  sidecarError?: string;
+  entries: DetailedNoteAnnotationEntry[];
+}
+
+export interface NoteAnnotationCountSummary {
+  notePath: string;
+  total: number;
+  byKind: Record<NoteAnnotationKind, number>;
+}
+
+export interface NoteMarkdownForAnnotation {
+  vault: DocWorkspace;
+  vaultRealPath: string;
+  relPath: string;
+  markdown: string;
+  sidecarState: 'ok' | 'invalid';
+  sidecarVersion: string | null;
+  sidecarError?: string;
 }
 
 export class NoteAnnotationsService {
@@ -488,6 +525,182 @@ export class NoteAnnotationsService {
         quoteExcerpt: r.quote_excerpt,
         updatedAt: r.updated_at,
       })),
+    };
+  }
+
+  /**
+   * PA-284: Lightweight counts-only summary for the system-prompt hint on the
+   * currently open note. Never throws or mutates; returns `null` when the note
+   * cannot be resolved or its sidecar is invalid.
+   */
+  countForNote(vaultId: string, rawNotePath: string): NoteAnnotationCountSummary | null {
+    try {
+      const { vaultRealPath, relPath } = this.requireMarkdownNote(vaultId, rawNotePath);
+      const read = this.readRawSidecar(vaultRealPath, relPath);
+      if (read.state === 'invalid' || !read.sidecar) return null;
+      const byKind: Record<NoteAnnotationKind, number> = {
+        callout: 0,
+        remark: 0,
+        highlight: 0,
+        ink: 0,
+      };
+      let total = 0;
+      for (const ann of read.sidecar.annotations) {
+        if (ann.deleted === true) continue;
+        byKind[ann.kind] = (byKind[ann.kind] ?? 0) + 1;
+        total += 1;
+      }
+      return { notePath: relPath, total, byKind };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * PA-284: Safely resolves a Markdown note in `vaultId`, reads its raw UTF-8
+   * source, and inspects its current sidecar state/version for quote
+   * verification prior to `create_note_annotation`.
+   */
+  readNoteForAnnotation(vaultId: string, rawNotePath: string): NoteMarkdownForAnnotation {
+    const { vault, vaultRealPath, relPath, absPath } = this.requireMarkdownNote(vaultId, rawNotePath);
+    const markdown = fs.readFileSync(absPath, 'utf8');
+    const read = this.readRawSidecar(vaultRealPath, relPath);
+    return {
+      vault,
+      vaultRealPath,
+      relPath,
+      markdown,
+      sidecarState: read.state,
+      sidecarVersion: read.version,
+      ...(read.error ? { sidecarError: read.error } : {}),
+    };
+  }
+
+  private computeAnchorStatus(
+    vaultId: string,
+    noteRelPath: string,
+    ann: NoteAnnotation,
+    indexCache: Map<string, PlainTextIndex | null>,
+  ): ReanchorStatus | 'non_text' {
+    if (ann.anchorType !== 'text' || ann.kind === 'ink') return 'non_text';
+    let plainIndex = indexCache.get(noteRelPath);
+    if (plainIndex === undefined) {
+      try {
+        const { absPath } = this.requireMarkdownNote(vaultId, noteRelPath);
+        const markdown = fs.readFileSync(absPath, 'utf8');
+        plainIndex = buildPlainTextIndexFromMarkdown(markdown);
+      } catch {
+        plainIndex = null;
+      }
+      indexCache.set(noteRelPath, plainIndex);
+    }
+    if (!plainIndex) return 'orphaned';
+    return reanchorAnnotation(plainIndex, {
+      quoteExact: ann.quote.exact,
+      quotePrefix: ann.quote.prefix,
+      quoteSuffix: ann.quote.suffix,
+      startOffset: ann.startOffset,
+      endOffset: ann.endOffset,
+      headingAnchor: ann.headingAnchor,
+    }).status;
+  }
+
+  /**
+   * PA-284: Returns full live annotations with computed anchor status for
+   * agent tools (`list_note_annotations` in Pocket Agent and `/mcp`).
+   */
+  listDetailed(
+    vaultId: string,
+    opts?: { path?: string | null; kind?: string | null; limit?: number | null },
+  ): DetailedNoteAnnotationsListResult {
+    const { vault, vaultRealPath } = this.requireNotesVault(vaultId);
+
+    let kindFilter: NoteAnnotationKind | null = null;
+    if (opts?.kind !== undefined && opts?.kind !== null && opts.kind !== '') {
+      if (!isAnnotationKind(opts.kind)) {
+        throw new NoteAnnotationsError(
+          `Invalid annotation kind filter: ${opts.kind}`,
+          'bad_request',
+          400,
+        );
+      }
+      kindFilter = opts.kind;
+    }
+
+    let limit = DEFAULT_ANNOTATIONS_LIST_LIMIT;
+    if (opts?.limit !== undefined && opts?.limit !== null) {
+      if (!Number.isInteger(opts.limit) || opts.limit <= 0) {
+        throw new NoteAnnotationsError('limit must be a positive integer.', 'bad_request', 400);
+      }
+      limit = Math.min(opts.limit, MAX_ANNOTATIONS_LIST_LIMIT);
+    }
+
+    const indexCache = new Map<string, PlainTextIndex | null>();
+
+    if (opts?.path && opts.path.trim()) {
+      const listRes = this.listForNote(vaultId, opts.path.trim());
+      if (listRes.state === 'invalid') {
+        return {
+          vaultId: vault.id,
+          vaultName: vault.name,
+          notePath: listRes.path,
+          sidecarState: 'invalid',
+          ...(listRes.error ? { sidecarError: listRes.error } : {}),
+          entries: [],
+        };
+      }
+      const filtered = listRes.annotations
+        .filter((a) => !kindFilter || a.kind === kindFilter)
+        .slice(0, limit);
+      return {
+        vaultId: vault.id,
+        vaultName: vault.name,
+        notePath: listRes.path,
+        sidecarState: 'ok',
+        entries: filtered.map((ann) => ({
+          vaultId: vault.id,
+          vaultName: vault.name,
+          notePath: listRes.path,
+          annotation: ann,
+          anchorStatus: this.computeAnchorStatus(vault.id, listRes.path, ann, indexCache),
+        })),
+      };
+    }
+
+    const allRes = this.listAll(vaultId, { kind: kindFilter, limit });
+    const sidecarCache = new Map<string, Map<string, NoteAnnotation>>();
+    const entries: DetailedNoteAnnotationEntry[] = [];
+    for (const item of allRes.annotations) {
+      let byId = sidecarCache.get(item.notePath);
+      if (!byId) {
+        byId = new Map<string, NoteAnnotation>();
+        const read = this.readRawSidecar(vaultRealPath, item.notePath);
+        if (read.state === 'ok' && read.sidecar) {
+          for (const ann of read.sidecar.annotations) {
+            if (ann.deleted !== true) byId.set(ann.id, ann);
+          }
+        }
+        sidecarCache.set(item.notePath, byId);
+      }
+      const full = byId.get(item.id);
+      if (!full) continue;
+      if (kindFilter && full.kind !== kindFilter) continue;
+      entries.push({
+        vaultId: vault.id,
+        vaultName: vault.name,
+        notePath: item.notePath,
+        annotation: full,
+        anchorStatus: this.computeAnchorStatus(vault.id, item.notePath, full, indexCache),
+      });
+      if (entries.length >= limit) break;
+    }
+
+    return {
+      vaultId: vault.id,
+      vaultName: vault.name,
+      notePath: null,
+      sidecarState: 'ok',
+      entries,
     };
   }
 

@@ -8,8 +8,10 @@ import {
   type NoteAnnotationColor,
   type NoteAnnotationDisplayMode,
   type NoteAnnotationKind,
+  type NoteSelectionAnchor,
   type ResolvedAnnotationEntry,
 } from '@pocketagent/protocol';
+export type { NoteSelectionAnchor } from '@pocketagent/protocol';
 import { DEFAULT_HOST_ID } from '../../api/host.js';
 import type { ExtractedTextAnchor } from '../../notes/annotations-dom.js';
 
@@ -52,19 +54,6 @@ export interface AnchoredRect {
   bottom: number;
   width?: number;
   height?: number;
-}
-
-export interface NoteSelectionAnchor {
-  vaultId: string;
-  notePath: string;
-  noteTitle: string;
-  exact: string;
-  prefix: string;
-  suffix: string;
-  startOffset: number;
-  endOffset: number;
-  headingAnchor: string | null;
-  headingLabel: string | null;
 }
 
 export interface ComposerDefaults {
