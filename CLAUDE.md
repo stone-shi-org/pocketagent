@@ -13,6 +13,7 @@ pnpm lint               # eslint
 pnpm typecheck          # tsc --noEmit across all packages
 pnpm test               # vitest run
 pnpm generate-token     # writes POCKETAGENT_AUTH_TOKEN into .env (mode 600)
+pnpm helper:windows:check  # Windows desktop helper (C#): dotnet build + unit tests, on Linux too; skips without a .NET SDK
 
 docker/build.sh         # images: thin | claude | all (PA-64) | hub (PA-66)
 pnpm demo:docker        # the backend image's whole contract, against a real container

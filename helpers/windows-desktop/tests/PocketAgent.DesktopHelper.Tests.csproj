@@ -1,20 +1,31 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Plain net8.0, not net8.0-windows, so the tests build AND run on Linux (an agent's container,
+    the Linux CI agent) as well as on Windows. They compile only the helper's pure sources
+    directly, rather than referencing the WinForms/WPF exe project. Keep the files listed here
+    free of Win32, WinForms, WPF and UI Automation: a Windows dependency added to one of them
+    breaks the Linux build, which is the point. Code that needs the real desktop is covered by
+    the Windows E2E instead.
+  -->
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <LangVersion>12.0</LangVersion>
     <IsPackable>false</IsPackable>
+    <RootNamespace>PocketAgent.DesktopHelper.Tests</RootNamespace>
   </PropertyGroup>
-
+  <ItemGroup>
+    <Compile Include="..\src\CoordinateMath.cs" Link="Pure\CoordinateMath.cs" />
+    <Compile Include="..\src\ErrorClassifier.cs" Link="Pure\ErrorClassifier.cs" />
+    <Compile Include="..\src\KeyChord.cs" Link="Pure\KeyChord.cs" />
+    <Compile Include="..\src\Protocol.cs" Link="Pure\Protocol.cs" />
+    <Compile Include="..\src\TypePlan.cs" Link="Pure\TypePlan.cs" />
+    <Compile Include="..\src\WindowId.cs" Link="Pure\WindowId.cs" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <ProjectReference Include="..\src\PocketAgent.DesktopHelper.csproj" />
   </ItemGroup>
 </Project>

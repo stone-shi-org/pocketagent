@@ -9,7 +9,7 @@ namespace PocketAgent.DesktopHelper;
 public static class TypePlan
 {
     /// <summary>
-    /// Paced keystrokes cost ~15 ms a character (measured, see <see cref="ClipboardPaster"/>), and
+    /// Paced keystrokes cost ~15 ms a character (measured on the spike VM, see ClipboardPaster), and
     /// the server allows one helper call 20 s (<c>DESKTOP_TOOL_TIMEOUT_MS</c>). Beyond this many
     /// characters a key-by-key fallback would be killed half-typed, so it is refused up front.
     /// </summary>

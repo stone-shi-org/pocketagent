@@ -14,6 +14,7 @@
     "test": "pnpm protocol && vitest run",
     "test:windows": "pnpm protocol && vitest run --config vitest.windows.config.ts",
     "test:watch": "pnpm protocol && vitest",
+    "helper:windows:check": "bash scripts/helper-windows-check.sh",
     "lint": "pnpm protocol && eslint .",
     "lint:fix": "pnpm protocol && eslint . --fix",
     "typecheck": "pnpm protocol && pnpm -r typecheck",

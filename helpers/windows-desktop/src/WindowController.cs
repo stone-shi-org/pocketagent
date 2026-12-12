@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 
 namespace PocketAgent.DesktopHelper;
@@ -18,23 +17,9 @@ public sealed class WindowController
         _state = state;
     }
 
-    public static string FormatWindowId(IntPtr hwnd) =>
-        $"hwnd:0x{hwnd.ToInt64():X}";
+    public static string FormatWindowId(IntPtr hwnd) => WindowId.Format(hwnd);
 
-    public static bool TryParseWindowId(string? windowId, out IntPtr hwnd)
-    {
-        hwnd = IntPtr.Zero;
-        if (string.IsNullOrWhiteSpace(windowId)) return false;
-        string trimmed = windowId.Trim();
-        if (!trimmed.StartsWith("hwnd:0x", StringComparison.OrdinalIgnoreCase)) return false;
-        if (!long.TryParse(trimmed.Substring(7), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long val))
-        {
-            return false;
-        }
-        if (val == 0) return false;
-        hwnd = new IntPtr(val);
-        return true;
-    }
+    public static bool TryParseWindowId(string? windowId, out IntPtr hwnd) => WindowId.TryParse(windowId, out hwnd);
 
     public IReadOnlyList<DesktopWindowDto> ListWindows(bool includeMinimized)
     {

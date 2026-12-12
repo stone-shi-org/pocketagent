@@ -12,11 +12,20 @@ pwsh -File helpers/windows-desktop/build.ps1
 
 Outputs `helpers/windows-desktop/dist/pocketagent-desktop-helper.exe` (single-file, self-contained `win-x64`). Do not commit compiled binaries.
 
-## Unit Tests
+## Unit Tests and Compile Check (Linux or Windows)
 
-```powershell
-dotnet test helpers/windows-desktop/PocketAgent.DesktopHelper.sln
+```bash
+pnpm helper:windows:check   # dotnet build (cross-targets Windows) + dotnet test
 ```
+
+The .NET 8 SDK runs on Linux and cross-targets `net8.0-windows`, so this catches compile errors
+in the Windows-only code without a Windows machine; `./test.sh` runs it whenever `dotnet` is
+installed (and skips it otherwise). The tests target plain `net8.0` and compile only the pure
+sources (`CoordinateMath`, `ErrorClassifier`, `KeyChord`, `Protocol`, `TypePlan`, `WindowId`),
+listed in `tests/PocketAgent.DesktopHelper.Tests.csproj`; keep those files free of Win32,
+WinForms, WPF and UI Automation. SendInput, the clipboard and UI Automation need a real desktop
+and are covered by the Windows E2E, not these tests. On Windows, `build.ps1` still runs the tests
+and then publishes the shipped exe.
 
 ## Key Invariants
 

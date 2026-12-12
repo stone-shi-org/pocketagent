@@ -106,6 +106,10 @@ run 'pnpm test (vitest)' pnpm exec vitest run \
     --reporter=junit \
     --outputFile.junit="${reports_dir}/junit.xml"
 
+# Windows desktop helper (C#): compile + unit tests. Skips itself when no .NET SDK is
+# installed, so this stays green on a runner without one.
+run 'helper:windows:check (dotnet)' bash scripts/helper-windows-check.sh
+
 run 'pnpm lint' pnpm lint
 run 'pnpm typecheck' pnpm typecheck
 
