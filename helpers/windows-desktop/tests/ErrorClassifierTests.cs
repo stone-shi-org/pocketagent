@@ -144,4 +144,20 @@ public sealed class ErrorClassifierTests
         Assert.True(PasswordCheck.IsPasswordForReadRedaction(() => null));
         Assert.True(PasswordCheck.IsPasswordForReadRedaction(() => throw new System.InvalidOperationException("UIA unavailable")));
     }
+
+    [Fact]
+    public void CreateTargetElevatedError_TruncatesLongWindowTitlesAndProcessNames()
+    {
+        string longTitle = new string('A', 250);
+        var titleEx = ErrorClassifier.CreateTargetElevatedError(windowTitle: longTitle);
+        Assert.Equal(DesktopErrorCodes.TargetElevated, titleEx.Code);
+        Assert.DoesNotContain(longTitle, titleEx.Message);
+        Assert.Contains(new string('A', ErrorClassifier.MaxErrorTargetLabelLength) + "...", titleEx.Message);
+
+        string longProc = new string('p', 200);
+        var procEx = ErrorClassifier.CreateTargetElevatedError(processName: longProc);
+        Assert.Equal(DesktopErrorCodes.TargetElevated, procEx.Code);
+        Assert.DoesNotContain(longProc, procEx.Message);
+        Assert.Contains(new string('p', ErrorClassifier.MaxErrorTargetLabelLength) + "...", procEx.Message);
+    }
 }

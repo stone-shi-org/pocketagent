@@ -143,12 +143,27 @@ public static class ErrorClassifier
         return targetQueryError == Win32ErrorAccessDenied;
     }
 
+    public const int MaxErrorTargetLabelLength = 120;
+
+    /// <summary>
+    /// Truncates attacker-controlled target labels (window titles, process names)
+    /// embedded in error messages to bound prompt/log surface area.
+    /// </summary>
+    public static string TruncateTargetLabel(string value, int maxLength = MaxErrorTargetLabelLength)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        string trimmed = value.Trim();
+        return trimmed.Length <= maxLength
+            ? trimmed
+            : trimmed.Substring(0, maxLength) + "...";
+    }
+
     public static DesktopHelperException CreateTargetElevatedError(string? windowTitle = null, string? processName = null)
     {
         string targetDesc = !string.IsNullOrWhiteSpace(processName)
-            ? $" ({processName})"
+            ? $" ({TruncateTargetLabel(processName)})"
             : !string.IsNullOrWhiteSpace(windowTitle)
-                ? $" ('{windowTitle}')"
+                ? $" ('{TruncateTargetLabel(windowTitle)}')"
                 : string.Empty;
         return new DesktopHelperException(
             DesktopErrorCodes.TargetElevated,

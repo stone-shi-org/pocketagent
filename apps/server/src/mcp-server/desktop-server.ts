@@ -27,7 +27,7 @@ import {
   type DesktopScreenshotResult,
   type McpProtocolEra,
 } from '@pocketagent/protocol';
-import { DesktopToolError, type DesktopHelperService } from '../desktop/service.js';
+import { formatDesktopErrorForAgent, type DesktopHelperService } from '../desktop/service.js';
 import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
 import type { DesktopMcpPrincipal } from './desktop-attach.js';
 
@@ -550,11 +550,10 @@ export class DesktopMcpServerService {
               structuredContent: res.value,
             };
           } catch (err) {
-            const errorCode = err instanceof DesktopToolError ? err.code : 'action_failed';
-            const payload =
-              err instanceof DesktopToolError
-                ? err.toPayload()
-                : { code: errorCode, message: err instanceof Error ? err.message : String(err) };
+            const payload = formatDesktopErrorForAgent(
+              err,
+              `desktop-mcp-err:${principal.sessionId}:${tool.name}`,
+            );
             this.opts.logger.info(
               {
                 desktopMcpSession: principal.sessionId,
@@ -562,7 +561,7 @@ export class DesktopMcpServerService {
                 era,
                 durationMs: Date.now() - started,
                 ok: false,
-                errorCode,
+                errorCode: payload.code,
               },
               'desktop mcp tool call',
             );

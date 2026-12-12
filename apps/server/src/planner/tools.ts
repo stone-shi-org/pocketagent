@@ -9,7 +9,7 @@ import {
   BROWSER_MAX_TYPE_CHARS,
   type BrowserController,
 } from '../browser/controller.js';
-import { DesktopToolError, type DesktopHelperService } from '../desktop/service.js';
+import { formatDesktopErrorForAgent, type DesktopHelperService } from '../desktop/service.js';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -189,12 +189,13 @@ import {
  * one.
  */
 
-/** PA-278: formats a DesktopToolError with its distinct typed code + human sentence. */
-function formatDesktopToolError(err: unknown): string {
-  if (err instanceof DesktopToolError) {
-    return JSON.stringify(err.toPayload());
-  }
-  return err instanceof Error ? err.message : String(err);
+/**
+ * PA-278: formats a DesktopToolError with its distinct typed code + human sentence,
+ * fencing helper-originated free text (`message`/`hint`) so untrusted window titles
+ * or app names never reach the model outside an untrusted-content fence.
+ */
+function formatDesktopToolError(err: unknown, seed: string): string {
+  return JSON.stringify(formatDesktopErrorForAgent(err, seed));
 }
 
 /** PA-178: the shared-browser tools. */
@@ -2082,7 +2083,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           ephemeralImage: true,
         };
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_screenshot`), isError: true };
       }
     },
   },
@@ -2110,7 +2111,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-desktop-windows:${deps.plannerChatId ?? 'chat'}`,
         );
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_list_windows`), isError: true };
       }
     },
   },
@@ -2141,7 +2142,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-desktop-ui-tree:${deps.plannerChatId ?? 'chat'}`,
         );
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_ui_tree`), isError: true };
       }
     },
   },
@@ -2174,7 +2175,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-desktop-ui-find:${deps.plannerChatId ?? 'chat'}`,
         );
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_ui_find`), isError: true };
       }
     },
   },
@@ -2203,7 +2204,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const res = await deps.desktop.callTool('desktop_click', args);
         return JSON.stringify(res, null, 2);
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_click`), isError: true };
       }
     },
   },
@@ -2228,7 +2229,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const res = await deps.desktop.callTool('desktop_move', args);
         return JSON.stringify(res, null, 2);
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_move`), isError: true };
       }
     },
   },
@@ -2254,7 +2255,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const res = await deps.desktop.callTool('desktop_scroll', args);
         return JSON.stringify(res, null, 2);
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_scroll`), isError: true };
       }
     },
   },
@@ -2281,7 +2282,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const res = await deps.desktop.callTool('desktop_type', args);
         return JSON.stringify(res, null, 2);
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_type`), isError: true };
       }
     },
   },
@@ -2305,7 +2306,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         const res = await deps.desktop.callTool('desktop_key', args);
         return JSON.stringify(res, null, 2);
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_key`), isError: true };
       }
     },
   },
@@ -2337,7 +2338,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-desktop-ui-invoke:${deps.plannerChatId ?? 'chat'}`,
         );
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_ui_invoke`), isError: true };
       }
     },
   },
@@ -2365,7 +2366,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           `planner-desktop-focus-window:${deps.plannerChatId ?? 'chat'}`,
         );
       } catch (err) {
-        return { content: formatDesktopToolError(err), isError: true };
+        return { content: formatDesktopToolError(err, `planner-desktop-err:${deps.plannerChatId ?? 'chat'}:desktop_focus_window`), isError: true };
       }
     },
   },

@@ -62,8 +62,12 @@ function stateError(state) {
     case 'secure_desktop':
       return {
         code: 'secure_desktop',
-        message: 'A UAC prompt or lock screen is active on the Windows secure desktop and needs a person at the machine.',
-        hint: 'Unlock the machine or answer the UAC prompt directly at the console.',
+        message:
+          state.secureDesktopMessage ??
+          'A UAC prompt or lock screen is active on the Windows secure desktop and needs a person at the machine.',
+        hint:
+          state.secureDesktopHint ??
+          'Unlock the machine or answer the UAC prompt directly at the console.',
       };
     case 'screen_locked':
       return {
@@ -116,6 +120,12 @@ function stateError(state) {
       return {
         code: 'dpi_unaware',
         message: 'The desktop helper is not Per-Monitor DPI v2 aware; refusing capture and input.',
+      };
+    case 'action_failed':
+      return {
+        code: 'action_failed',
+        message: state.actionFailedMessage ?? 'Low-level desktop action failed.',
+        ...(state.actionFailedHint ? { hint: state.actionFailedHint } : {}),
       };
     default:
       return null;
@@ -210,8 +220,12 @@ function handleToolCall(name, args) {
       if (args.windowId === state.elevatedWindowId) {
         return errResult({
           code: 'target_elevated',
-          message: 'Cannot send input to an elevated (Administrator) window (powershell) from the unelevated desktop helper.',
-          hint: 'A person at the machine must interact with elevated windows directly.',
+          message:
+            state.targetElevatedMessage ??
+            'Cannot send input to an elevated (Administrator) window (powershell) from the unelevated desktop helper.',
+          hint:
+            state.targetElevatedHint ??
+            'A person at the machine must interact with elevated windows directly.',
         });
       }
       if (args.windowId !== state.normalWindowId) {
@@ -325,7 +339,10 @@ function handleToolCall(name, args) {
       if (x >= 950 && x <= 1650 && y >= 100 && y <= 600) {
         return errResult({
           code: 'target_elevated',
-          message: 'Cannot send input to an elevated (Administrator) window (powershell) from the unelevated desktop helper.',
+          message:
+            state.targetElevatedMessage ??
+            'Cannot send input to an elevated (Administrator) window (powershell) from the unelevated desktop helper.',
+          ...(state.targetElevatedHint ? { hint: state.targetElevatedHint } : {}),
         });
       }
       return okResult({ ok: true, x, y, ...(args.button ? { button: args.button } : {}) });

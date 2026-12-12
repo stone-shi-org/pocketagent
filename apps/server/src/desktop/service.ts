@@ -11,13 +11,16 @@ import {
   DESKTOP_MAX_TYPE_CHARS,
   DESKTOP_MCP_TOOL_NAMES,
   DesktopMissingPermission,
+  DesktopPermissionId,
   type DesktopControlState,
   type DesktopErrorCode,
   type DesktopMcpToolName,
   type DesktopScreenshotResult,
+  type DesktopToolErrorPayload,
   type HostCapabilityDesktopControl,
 } from '@pocketagent/protocol';
 import { REPO_ROOT } from '../config/index.js';
+import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
 import { killProcessTree } from '../process-tree.js';
 import { buildChildEnv } from '../sessions/env.js';
 
@@ -51,16 +54,28 @@ export const DESKTOP_DEFAULT_IDLE_MS = 60_000;
 
 const VALID_ERROR_CODES = new Set<string>(DESKTOP_ERROR_CODES);
 
+export interface DesktopToolErrorOptions {
+  /** True when `message` came from the native helper over stdio and may contain untrusted window/app text. */
+  helperMessage?: boolean;
+  /** True when `hint` came from the native helper over stdio and may contain untrusted text. */
+  helperHint?: boolean;
+}
+
 export class DesktopToolError extends Error {
   readonly code: DesktopErrorCode;
   readonly hint?: string;
   readonly missingPermissions?: DesktopMissingPermission[];
+  /** True when `message` originated from the native helper over stdio (untrusted). */
+  readonly fromHelperMessage: boolean;
+  /** True when `hint` originated from the native helper over stdio (untrusted). */
+  readonly fromHelperHint: boolean;
 
   constructor(
     code: DesktopErrorCode,
     message: string,
     hint?: string,
     missingPermissions?: DesktopMissingPermission[],
+    opts?: DesktopToolErrorOptions,
   ) {
     super(message);
     this.name = 'DesktopToolError';
@@ -69,14 +84,16 @@ export class DesktopToolError extends Error {
     if (missingPermissions && missingPermissions.length > 0) {
       this.missingPermissions = missingPermissions;
     }
+    this.fromHelperMessage = opts?.helperMessage === true;
+    this.fromHelperHint = opts?.helperHint === true;
   }
 
-  toPayload(): {
-    code: DesktopErrorCode;
-    message: string;
-    hint?: string;
-    missingPermissions?: DesktopMissingPermission[];
-  } {
+  /** True if any free-text field on this error originated from the helper process over stdio. */
+  get fromHelper(): boolean {
+    return this.fromHelperMessage || this.fromHelperHint;
+  }
+
+  toPayload(): DesktopToolErrorPayload {
     return {
       code: this.code,
       message: this.message,
@@ -84,6 +101,50 @@ export class DesktopToolError extends Error {
       ...(this.missingPermissions?.length ? { missingPermissions: this.missingPermissions } : {}),
     };
   }
+}
+
+/**
+ * Formats a desktop tool error for agent consumption across both `/mcp/desktop`
+ * (`content` and `structuredContent`) and Pocket Agent `desktop_*` planner tools.
+ *
+ * Security invariant (PA-278 Round 2):
+ * - Typed `code` and server-canonicalized `missingPermissions` stay PLAIN so
+ *   agents can reliably branch on `secure_desktop`, `target_elevated`,
+ *   `password_field_refused`, `permission_denied`, `action_failed`, etc.
+ * - Server-generated `message`/`hint` (e.g. `helper_not_installed` build
+ *   command, `helper_disabled`, `invalid_input`, macOS `permission_missing`
+ *   responsible binary + System Settings paths) stay PLAIN.
+ * - Helper-originated `message`/`hint` (which may embed attacker-controlled
+ *   window titles, app/process names, or UI text) are wrapped with
+ *   `wrapUntrustedFileFence` so prompt-injection text never reaches the model
+ *   outside an untrusted-content fence.
+ */
+export function formatDesktopErrorForAgent(
+  err: unknown,
+  seed: string,
+): DesktopToolErrorPayload {
+  if (err instanceof DesktopToolError) {
+    const payload = err.toPayload();
+    const out: DesktopToolErrorPayload = {
+      code: payload.code,
+      message: err.fromHelperMessage
+        ? wrapUntrustedFileFence('desktop:error-message', payload.message, `${seed}:msg`)
+        : payload.message,
+    };
+    if (payload.hint !== undefined) {
+      out.hint = err.fromHelperHint
+        ? wrapUntrustedFileFence('desktop:error-hint', payload.hint, `${seed}:hint`)
+        : payload.hint;
+    }
+    if (payload.missingPermissions !== undefined) {
+      out.missingPermissions = payload.missingPermissions;
+    }
+    return out;
+  }
+  return {
+    code: 'action_failed',
+    message: err instanceof Error ? err.message : String(err),
+  };
 }
 
 export interface DesktopHelperSpawnCommand {
@@ -220,14 +281,73 @@ export function desktopControlSettingProblem(
   return null;
 }
 
+const CANONICAL_MISSING_PERMISSIONS: Record<DesktopPermissionId, DesktopMissingPermission> = {
+  screen_recording: {
+    id: 'screen_recording',
+    label: 'Screen Recording',
+    settingsPath: 'System Settings > Privacy & Security > Screen Recording',
+  },
+  accessibility: {
+    id: 'accessibility',
+    label: 'Accessibility',
+    settingsPath: 'System Settings > Privacy & Security > Accessibility',
+  },
+};
+
+/**
+ * Parses helper-reported missing permissions against the closed `DesktopPermissionId`
+ * enum and returns server-canonicalized labels and System Settings paths so
+ * untrusted helper strings cannot be smuggled into structured permission fields.
+ */
 function parseMissingPermissions(raw: unknown): DesktopMissingPermission[] {
   if (!Array.isArray(raw)) return [];
+  const seen = new Set<DesktopPermissionId>();
   const out: DesktopMissingPermission[] = [];
   for (const item of raw) {
     const parsed = DesktopMissingPermission.safeParse(item);
-    if (parsed.success) out.push(parsed.data);
+    const id = parsed.success
+      ? parsed.data.id
+      : typeof item === 'object' && item !== null && 'id' in item
+        ? DesktopPermissionId.safeParse((item as { id?: unknown }).id).data
+        : undefined;
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(CANONICAL_MISSING_PERMISSIONS[id]);
+    }
   }
   return out;
+}
+
+/**
+ * Server-authored canonical capability reason for each desktop error code.
+ * Used when building `HostCapabilityDesktopControl.reason` (which surfaces in
+ * `/api/capabilities`, `/api/hosts`, `/mcp` `get_capabilities`, Hub Fleet MCP,
+ * and Settings/Hub UI) so raw helper-originated text never enters capability
+ * cards or reaches models outside an error fence.
+ */
+function canonicalDesktopStateReason(code: string | undefined): string {
+  switch (code) {
+    case 'secure_desktop':
+      return 'A UAC prompt or lock screen is active on the Windows secure desktop and needs a person at the machine. Unlock the machine or answer the UAC prompt directly at the console.';
+    case 'screen_locked':
+      return 'The macOS screen is locked and needs a person at the machine. Unlock the Mac directly at the console before retrying.';
+    case 'login_window':
+      return 'macOS is currently at the login window; no active user desktop session is available. Log in at the Mac console so the LaunchAgent runs in an active Aqua session.';
+    case 'session_disconnected':
+      return 'The interactive Windows session is disconnected (for example after closing an RDP window). Use Return to console in Settings -> This Host (POST /api/admin/return-to-console) to restore the console session.';
+    case 'not_on_console':
+      return 'PocketAgent is running in Windows session 0 (service or SSH), which has no interactive desktop. Run PocketAgent via the interactive logon task.';
+    case 'dpi_unaware':
+      return 'The desktop helper is not Per-Monitor DPI v2 aware; refusing capture and input.';
+    case 'secure_input_enabled':
+      return 'macOS Secure Event Input is enabled (a password field, keychain dialog, or app with Secure Keyboard Entry is active). Keyboard input is refused until the secure prompt finishes.';
+    case 'display_asleep':
+      return 'The macOS display is asleep and cannot be captured. Wake the display or install the LaunchAgent with --keep-awake.';
+    case 'permission_denied':
+      return 'Required OS desktop permissions are missing for the desktop helper.';
+    default:
+      return 'Desktop helper reported an unavailable desktop session.';
+  }
 }
 
 function mapErrorCodeToCapabilityState(code: string | undefined): DesktopControlState {
@@ -265,11 +385,10 @@ function resolveResponsibleBinaryPath(override?: string): string {
 function buildDarwinPermissionMissingReason(
   responsibleBinary: string,
   missingPermissions: DesktopMissingPermission[],
-  fallbackMessage?: string,
 ): string {
   if (missingPermissions.length === 0) {
     return (
-      (fallbackMessage ? `${fallbackMessage} ` : '') +
+      `macOS desktop permission is missing. ` +
       `Add ${responsibleBinary} in System Settings > Privacy & Security (macOS evaluates TCC permissions against the parent node binary run by the LaunchAgent; granting it grants access to every script run by that node binary).`
     );
   }
@@ -420,8 +539,8 @@ export class DesktopHelperService {
             enabled: true,
             state: mappedState,
             reason: isDarwinPermissionMissing
-              ? buildDarwinPermissionMissingReason(this.responsibleBinary, missingPermissions, raw?.message)
-              : [raw?.message, raw?.hint].filter(Boolean).join(' ') || 'Desktop helper reported an unavailable desktop session.',
+              ? buildDarwinPermissionMissingReason(this.responsibleBinary, missingPermissions)
+              : canonicalDesktopStateReason(raw?.code),
             ...(missingPermissions.length > 0 ? { missingPermissions } : {}),
             ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
           };
@@ -430,12 +549,17 @@ export class DesktopHelperService {
       return measured;
     } catch (err) {
       const code = err instanceof DesktopToolError ? err.code : 'helper_unavailable';
-      const msg = err instanceof Error ? err.message : String(err);
+      const reason =
+        err instanceof DesktopToolError && err.fromHelper
+          ? canonicalDesktopStateReason(code)
+          : err instanceof Error
+            ? err.message
+            : String(err);
       const measured: HostCapabilityDesktopControl = {
         available: false,
         enabled: true,
         state: mapErrorCodeToCapabilityState(code),
-        reason: msg,
+        reason,
       };
       this.lastMeasuredStatus = measured;
       this.lastMeasuredAt = Date.now();
@@ -534,6 +658,7 @@ export class DesktopHelperService {
                   parsedErr.missingPermissions ?? [],
                 ),
                 parsedErr.missingPermissions,
+                { helperMessage: parsedErr.fromHelperMessage, helperHint: false },
               )
             : parsedErr;
         // Update cached status if the helper just observed a session/desktop state transition.
@@ -557,9 +682,8 @@ export class DesktopHelperService {
               ? buildDarwinPermissionMissingReason(
                   this.responsibleBinary,
                   err.missingPermissions ?? [],
-                  err.message,
                 )
-              : [err.message, err.hint].filter(Boolean).join(' '),
+              : canonicalDesktopStateReason(err.code),
             ...(err.missingPermissions?.length ? { missingPermissions: err.missingPermissions } : {}),
             ...(isDarwinPermissionMissing ? { responsibleBinary: this.responsibleBinary } : {}),
           };
@@ -719,7 +843,7 @@ export class DesktopHelperService {
             missingPermissions?: unknown;
           };
         } catch {
-          return new DesktopToolError('action_failed', text);
+          return new DesktopToolError('action_failed', text, undefined, undefined, { helperMessage: true });
         }
       }
     }
@@ -727,13 +851,17 @@ export class DesktopHelperService {
     const code: DesktopErrorCode = VALID_ERROR_CODES.has(rawCode)
       ? (rawCode as DesktopErrorCode)
       : 'action_failed';
-    const message =
-      typeof payload?.message === 'string' && payload.message.trim()
-        ? payload.message
-        : `Desktop helper returned error "${code}".`;
-    const hint = typeof payload?.hint === 'string' && payload.hint.trim() ? payload.hint : undefined;
+    const hasHelperMessage = typeof payload?.message === 'string' && payload.message.trim().length > 0;
+    const message = hasHelperMessage
+      ? (payload!.message as string)
+      : `Desktop helper returned error "${code}".`;
+    const hasHelperHint = typeof payload?.hint === 'string' && payload.hint.trim().length > 0;
+    const hint = hasHelperHint ? (payload!.hint as string) : undefined;
     const missingPermissions = parseMissingPermissions(payload?.missingPermissions);
-    return new DesktopToolError(code, message, hint, missingPermissions);
+    return new DesktopToolError(code, message, hint, missingPermissions, {
+      helperMessage: hasHelperMessage,
+      helperHint: hasHelperHint,
+    });
   }
 
   private async ensureStarted(): Promise<void> {
@@ -836,7 +964,16 @@ export class DesktopHelperService {
     this.pending.delete(msg.id);
     clearTimeout(entry.timer);
     if (msg.error) {
-      entry.reject(new DesktopToolError('action_failed', msg.error.message ?? 'Desktop helper JSON-RPC error.'));
+      const hasHelperMessage = typeof msg.error.message === 'string' && msg.error.message.trim().length > 0;
+      entry.reject(
+        new DesktopToolError(
+          'action_failed',
+          hasHelperMessage ? msg.error.message! : 'Desktop helper JSON-RPC error.',
+          undefined,
+          undefined,
+          { helperMessage: hasHelperMessage },
+        ),
+      );
     } else {
       entry.resolve(msg.result);
     }
