@@ -212,3 +212,66 @@ export function saveOutlineLevelPref(hostId: string, level: OutlineLevelPref): v
     /* private browsing */
   }
 }
+
+export type ToolbarHeadingDepth = 2 | 3;
+
+export const DEFAULT_TOOLBAR_HEADING_DEPTH: ToolbarHeadingDepth = 2;
+const TOOLBAR_DEPTH_PREF_KEY = 'pocketagent:note-toolbar-depth:v1';
+const toolbarDepthListeners = new Set<(depth: ToolbarHeadingDepth) => void>();
+
+export function parseToolbarHeadingDepth(raw: string | null | undefined): ToolbarHeadingDepth {
+  return raw?.trim() === '3' ? 3 : DEFAULT_TOOLBAR_HEADING_DEPTH;
+}
+
+/**
+ * Loads the persisted note toolbar heading depth (`2` = L1+L2 default, `3` = L1+L2+L3).
+ */
+export function loadToolbarHeadingDepth(): ToolbarHeadingDepth {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_TOOLBAR_HEADING_DEPTH;
+    return parseToolbarHeadingDepth(localStorage.getItem(TOOLBAR_DEPTH_PREF_KEY));
+  } catch {
+    return DEFAULT_TOOLBAR_HEADING_DEPTH;
+  }
+}
+
+/**
+ * Persists the note toolbar heading depth and notifies all mounted note views
+ * in the current window so switching vaults or tabs never shows a stale value.
+ */
+export function saveToolbarHeadingDepth(depth: ToolbarHeadingDepth): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(TOOLBAR_DEPTH_PREF_KEY, String(depth));
+    }
+  } catch {
+    /* private browsing */
+  }
+  for (const listener of toolbarDepthListeners) {
+    listener(depth);
+  }
+}
+
+/**
+ * Subscribes to toolbar heading-depth changes across both mounted vault tabs in
+ * the same window and other browser windows/tabs (e.g. breakout windows).
+ */
+export function subscribeToolbarHeadingDepth(
+  listener: (depth: ToolbarHeadingDepth) => void,
+): () => void {
+  toolbarDepthListeners.add(listener);
+  const onStorage = (e: StorageEvent): void => {
+    if (e.key === TOOLBAR_DEPTH_PREF_KEY) {
+      listener(parseToolbarHeadingDepth(e.newValue));
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', onStorage);
+  }
+  return () => {
+    toolbarDepthListeners.delete(listener);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('storage', onStorage);
+    }
+  };
+}

@@ -9,19 +9,27 @@ import {
   type RefObject,
 } from 'react';
 import {
-  filterTopTwoOutlineLevels,
+  filterTopOutlineLevels,
+  getOutlineLevels,
   resolveActiveFilteredHeadingId,
   type OutlineHeading,
 } from '../notes/outline.js';
+import type { ToolbarHeadingDepth } from '../notes/outline-panel-pref.js';
 import { Icon } from './Icon.js';
 
+export type { ToolbarHeadingDepth };
+
 export interface NoteContentToolbarProps {
-  /** All extracted headings for the current note (filtered to top two levels in the dropdown). */
+  /** All extracted headings for the current note (filtered to top 2 or 3 levels in the dropdown). */
   headings: readonly OutlineHeading[];
-  /** Currently active heading ID in the note (may point to a deeper heading such as H3). */
+  /** Currently active heading ID in the note (may point to a deeper heading such as H3/H4). */
   activeHeadingId: string | null;
   /** Jumps to the chosen heading in Read, Live, Source, or plain-textarea edit modes. */
   onSelectHeading: (heading: OutlineHeading) => void;
+  /** Controlled heading depth (`2` = L1+L2 default, `3` = L1+L2+L3). Defaults to `2` when omitted. */
+  headingDepth?: ToolbarHeadingDepth;
+  /** Called when the user switches between `L2` and `L3`. */
+  onChangeHeadingDepth?: (depth: ToolbarHeadingDepth) => void;
   /** Current in-note search query. */
   findQuery: string;
   /** Total matched results in the active note for `findQuery`. */
@@ -49,6 +57,8 @@ export function NoteContentToolbar({
   headings,
   activeHeadingId,
   onSelectHeading,
+  headingDepth,
+  onChangeHeadingDepth,
   findQuery,
   findMatchCount,
   findActiveIndex,
@@ -59,14 +69,29 @@ export function NoteContentToolbar({
   findInputRef,
 }: NoteContentToolbarProps): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [internalDepth, setInternalDepth] = useState<ToolbarHeadingDepth>(2);
   const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const topHeadings = useMemo(() => filterTopTwoOutlineLevels(headings), [headings]);
-  const minLevel = useMemo(
-    () => (topHeadings.length > 0 ? Math.min(...topHeadings.map((h) => h.level)) : 1),
-    [topHeadings],
+  const depth: ToolbarHeadingDepth = headingDepth ?? internalDepth;
+  const handleSelectDepth = useCallback(
+    (next: ToolbarHeadingDepth) => {
+      if (headingDepth === undefined) {
+        setInternalDepth(next);
+      }
+      onChangeHeadingDepth?.(next);
+    },
+    [headingDepth, onChangeHeadingDepth],
+  );
+
+  const includedLevels = useMemo(
+    () => getOutlineLevels(headings).slice(0, depth),
+    [headings, depth],
+  );
+  const topHeadings = useMemo(
+    () => filterTopOutlineLevels(headings, depth),
+    [headings, depth],
   );
   const activeFilteredId = useMemo(
     () => resolveActiveFilteredHeadingId(headings, topHeadings, activeHeadingId),
@@ -192,72 +217,107 @@ export function NoteContentToolbar({
       aria-label="Note tools"
       data-testid="notes-content-toolbar"
     >
-      <div ref={anchorRef} className="notes-content-toolbar-heading-anchor">
-        <button
-          ref={triggerRef}
-          type="button"
-          className={`notes-content-toolbar-heading-trigger${menuOpen ? ' open' : ''}`}
-          data-testid="notes-toolbar-heading-trigger"
-          disabled={topHeadings.length === 0}
-          aria-haspopup="listbox"
-          aria-expanded={menuOpen}
-          aria-label="Jump to heading"
-          title={
-            topHeadings.length === 0
-              ? 'No headings in this note'
-              : activeHeading
-                ? `Heading: ${activeHeading.text}`
-                : 'Jump to heading'
-          }
-          onClick={handleToggleMenu}
-          onKeyDown={handleTriggerKeyDown}
-        >
-          <Icon name="outline" size={13} className="notes-content-toolbar-heading-icon" />
-          <span className="notes-content-toolbar-heading-label">{triggerLabel}</span>
-          <Icon
-            name="chevron-down"
-            size={12}
-            className={`notes-content-toolbar-heading-caret${menuOpen ? ' open' : ''}`}
-          />
-        </button>
-
-        {menuOpen && topHeadings.length > 0 && (
-          <div
-            className="notes-content-toolbar-heading-menu"
-            role="listbox"
-            aria-label="Note headings"
-            data-testid="notes-toolbar-heading-menu"
+      <div className="notes-content-toolbar-heading-group">
+        <div ref={anchorRef} className="notes-content-toolbar-heading-anchor">
+          <button
+            ref={triggerRef}
+            type="button"
+            className={`notes-content-toolbar-heading-trigger${menuOpen ? ' open' : ''}`}
+            data-testid="notes-toolbar-heading-trigger"
+            disabled={topHeadings.length === 0}
+            aria-haspopup="listbox"
+            aria-expanded={menuOpen}
+            aria-label="Jump to heading"
+            title={
+              topHeadings.length === 0
+                ? 'No headings in this note'
+                : activeHeading
+                  ? `Heading: ${activeHeading.text}`
+                  : 'Jump to heading'
+            }
+            onClick={handleToggleMenu}
+            onKeyDown={handleTriggerKeyDown}
           >
-            {topHeadings.map((heading, idx) => {
-              const isSub = heading.level > minLevel;
-              const isSelected = heading.id === activeFilteredId;
-              const isHighlighted = idx === highlightedIdx;
-              return (
-                <button
-                  key={heading.id}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  data-heading-level={heading.level}
-                  className={[
-                    'notes-content-toolbar-heading-option',
-                    isSub ? 'is-sub' : 'is-top',
-                    isSelected ? 'active' : '',
-                    isHighlighted ? 'highlighted' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ')}
-                  onMouseEnter={() => setHighlightedIdx(idx)}
-                  onClick={() => handleChooseHeading(heading)}
-                  title={heading.text}
-                >
-                  <span className="notes-content-toolbar-heading-level">H{heading.level}</span>
-                  <span className="notes-content-toolbar-heading-text">{heading.text}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+            <Icon name="outline" size={13} className="notes-content-toolbar-heading-icon" />
+            <span className="notes-content-toolbar-heading-label">{triggerLabel}</span>
+            <Icon
+              name="chevron-down"
+              size={12}
+              className={`notes-content-toolbar-heading-caret${menuOpen ? ' open' : ''}`}
+            />
+          </button>
+
+          {menuOpen && topHeadings.length > 0 && (
+            <div
+              className="notes-content-toolbar-heading-menu"
+              role="listbox"
+              aria-label="Note headings"
+              data-testid="notes-toolbar-heading-menu"
+            >
+              {topHeadings.map((heading, idx) => {
+                const depthRank = Math.max(0, includedLevels.indexOf(heading.level));
+                const depthClass =
+                  depthRank === 0 ? 'is-top' : depthRank === 1 ? 'is-sub' : 'is-sub-2';
+                const isSelected = heading.id === activeFilteredId;
+                const isHighlighted = idx === highlightedIdx;
+                return (
+                  <button
+                    key={heading.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-heading-level={heading.level}
+                    data-heading-rank={depthRank + 1}
+                    className={[
+                      'notes-content-toolbar-heading-option',
+                      depthClass,
+                      isSelected ? 'active' : '',
+                      isHighlighted ? 'highlighted' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                    onMouseEnter={() => setHighlightedIdx(idx)}
+                    onClick={() => handleChooseHeading(heading)}
+                    title={heading.text}
+                  >
+                    <span className="notes-content-toolbar-heading-level">H{heading.level}</span>
+                    <span className="notes-content-toolbar-heading-text">{heading.text}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div
+          className="notes-content-toolbar-depth-switch"
+          role="group"
+          aria-label="Heading depth"
+          data-testid="notes-toolbar-depth-switch"
+        >
+          <button
+            type="button"
+            className={`notes-content-toolbar-depth-btn${depth === 2 ? ' active' : ''}`}
+            data-testid="notes-toolbar-depth-l2"
+            aria-pressed={depth === 2}
+            disabled={headings.length === 0}
+            title="Show top 2 heading levels (L1 + L2)"
+            onClick={() => handleSelectDepth(2)}
+          >
+            L2
+          </button>
+          <button
+            type="button"
+            className={`notes-content-toolbar-depth-btn${depth === 3 ? ' active' : ''}`}
+            data-testid="notes-toolbar-depth-l3"
+            aria-pressed={depth === 3}
+            disabled={headings.length === 0}
+            title="Show top 3 heading levels (L1 + L2 + L3)"
+            onClick={() => handleSelectDepth(3)}
+          >
+            L3
+          </button>
+        </div>
       </div>
 
       <div className="notes-content-toolbar-find">

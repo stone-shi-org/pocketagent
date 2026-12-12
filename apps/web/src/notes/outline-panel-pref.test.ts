@@ -5,16 +5,21 @@ import {
   clampOutlineWidth,
   DEFAULT_OUTLINE_LEVEL_PREF,
   DEFAULT_OUTLINE_PANEL_PREF,
+  DEFAULT_TOOLBAR_HEADING_DEPTH,
   loadOutlineLevelPref,
   loadOutlinePanelPref,
+  loadToolbarHeadingDepth,
   OUTLINE_PANEL_DEFAULT_WIDTH,
   OUTLINE_PANEL_MAX_WIDTH,
   OUTLINE_PANEL_MIN_HEIGHT,
   OUTLINE_PANEL_MIN_WIDTH,
   parseOutlineLevelPref,
   parseOutlinePanelPref,
+  parseToolbarHeadingDepth,
   saveOutlineLevelPref,
   saveOutlinePanelPref,
+  saveToolbarHeadingDepth,
+  subscribeToolbarHeadingDepth,
 } from './outline-panel-pref.js';
 
 function createMemoryStorage(): Storage {
@@ -143,5 +148,29 @@ describe('outline-panel-pref (PA-204)', () => {
     expect(parseOutlineLevelPref('7')).toBe('all');
     expect(parseOutlineLevelPref('invalid')).toBe('all');
     expect(parseOutlineLevelPref(null)).toBe('all');
+  });
+
+  it('persists note toolbar heading depth (L2/L3) across loads and broadcasts to subscribers', () => {
+    expect(loadToolbarHeadingDepth()).toBe(DEFAULT_TOOLBAR_HEADING_DEPTH);
+    const seen: number[] = [];
+    const unsubscribe = subscribeToolbarHeadingDepth((d) => seen.push(d));
+
+    saveToolbarHeadingDepth(3);
+    expect(loadToolbarHeadingDepth()).toBe(3);
+    expect(seen).toEqual([3]);
+
+    saveToolbarHeadingDepth(2);
+    expect(loadToolbarHeadingDepth()).toBe(2);
+    expect(seen).toEqual([3, 2]);
+
+    unsubscribe();
+    saveToolbarHeadingDepth(3);
+    expect(seen).toEqual([3, 2]);
+
+    expect(parseToolbarHeadingDepth('3')).toBe(3);
+    expect(parseToolbarHeadingDepth('2')).toBe(2);
+    expect(parseToolbarHeadingDepth('1')).toBe(2);
+    expect(parseToolbarHeadingDepth('invalid')).toBe(2);
+    expect(parseToolbarHeadingDepth(null)).toBe(2);
   });
 });

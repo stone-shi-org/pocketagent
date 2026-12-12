@@ -182,11 +182,15 @@ import {
 import {
   loadOutlineLevelPref,
   loadOutlinePanelPref,
+  loadToolbarHeadingDepth,
   saveOutlineLevelPref,
   saveOutlinePanelPref,
+  saveToolbarHeadingDepth,
+  subscribeToolbarHeadingDepth,
   type OutlineDockMode,
   type OutlineLevelPref,
   type OutlinePanelPref,
+  type ToolbarHeadingDepth,
 } from '../notes/outline-panel-pref.js';
 import {
   describeVaultSyncBadge,
@@ -691,6 +695,17 @@ export function NotesVaultPage({
   outlineHeadingsRef.current = outlineHeadings;
   const lastOutlineDocPathRef = useRef<string | null>(null);
   const outlineClickLockUntilRef = useRef<number>(0);
+
+  // In-note toolbar heading depth (`2` = L1+L2 default, `3` = L1+L2+L3), persisted
+  // globally in localStorage and synced across mounted vault tabs & breakout windows.
+  const [toolbarHeadingDepth, setToolbarHeadingDepth] = useState<ToolbarHeadingDepth>(() =>
+    loadToolbarHeadingDepth(),
+  );
+  useEffect(() => subscribeToolbarHeadingDepth(setToolbarHeadingDepth), []);
+  const handleChangeToolbarHeadingDepth = useCallback((next: ToolbarHeadingDepth) => {
+    setToolbarHeadingDepth(next);
+    saveToolbarHeadingDepth(next);
+  }, []);
 
   // In-note toolbar search state (highlight + step next/prev across Read, Live, Source, and Phone edit)
   const [noteFindQuery, setNoteFindQuery] = useState('');
@@ -6780,6 +6795,8 @@ export function NotesVaultPage({
               <NoteContentToolbar
                 headings={outlineHeadings}
                 activeHeadingId={activeHeadingId}
+                headingDepth={toolbarHeadingDepth}
+                onChangeHeadingDepth={handleChangeToolbarHeadingDepth}
                 onSelectHeading={handleSelectOutlineHeading}
                 findQuery={noteFindQuery}
                 findMatchCount={noteFindMatchCount}

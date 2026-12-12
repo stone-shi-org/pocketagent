@@ -23,9 +23,34 @@ describe('NoteContentToolbar', () => {
 
     expect(html).toContain('data-testid="notes-content-toolbar"');
     expect(html).toContain('data-testid="notes-toolbar-heading-trigger"');
-    // H3 "Details" maps back to its H2 ancestor "Architecture"
+    // H3 "Details" maps back to its H2 ancestor "Architecture" at default L2 depth
     expect(html).toContain('Architecture');
     expect(html).not.toContain('data-testid="notes-toolbar-heading-trigger" disabled=""');
+    // L2 is active by default, L3 is inactive, and there is no L1 button
+    expect(html).toContain('data-testid="notes-toolbar-depth-l2" aria-pressed="true"');
+    expect(html).toContain('data-testid="notes-toolbar-depth-l3" aria-pressed="false"');
+    expect(html).not.toContain('>L1<');
+
+    // At L3 depth, a note starting at H2 resolves an H4 (3rd relative level) directly
+    const h2StartHeadings = extractOutlineHeadings('## Section\n### Topic\n#### Deep Note\n');
+    const l3Html = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={h2StartHeadings}
+        activeHeadingId="deep-note"
+        headingDepth={3}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+      />,
+    );
+    expect(l3Html).toContain('Deep Note');
+    expect(l3Html).toContain('data-testid="notes-toolbar-depth-l2" aria-pressed="false"');
+    expect(l3Html).toContain('data-testid="notes-toolbar-depth-l3" aria-pressed="true"');
 
     const emptyHtml = renderToStaticMarkup(
       <NoteContentToolbar

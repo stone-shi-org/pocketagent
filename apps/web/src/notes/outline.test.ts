@@ -3,6 +3,7 @@ import {
   collapseOutlineForPref,
   collapseOutlineToLevel,
   extractOutlineHeadings,
+  filterTopOutlineLevels,
   filterTopTwoOutlineLevels,
   findActiveHeadingIndexByLine,
   findActiveHeadingIndexByOffsets,
@@ -261,7 +262,21 @@ describe('filterTopTwoOutlineLevels & resolveActiveFilteredHeadingId', () => {
       [3, 'Sub'],
     ]);
 
+    // Depth 3 includes the 3rd distinct level present (not necessarily H3)
+    const startsAtH2WithH5 = extractOutlineHeadings('## Alpha\n### Beta\n#### Gamma\n##### Delta\n');
+    expect(filterTopOutlineLevels(startsAtH2WithH5, 3).map((h) => [h.level, h.text])).toEqual([
+      [2, 'Alpha'],
+      [3, 'Beta'],
+      [4, 'Gamma'],
+    ]);
+    expect(filterTopOutlineLevels(skipsH2, 3).map((h) => [h.level, h.text])).toEqual([
+      [1, 'Main'],
+      [3, 'Sub'],
+      [4, 'Deep'],
+    ]);
+
     expect(filterTopTwoOutlineLevels([])).toEqual([]);
+    expect(filterTopOutlineLevels(startsAtH2, 0)).toEqual([]);
   });
 
   it('maps a deeper active heading back to its visible top-two ancestor', () => {

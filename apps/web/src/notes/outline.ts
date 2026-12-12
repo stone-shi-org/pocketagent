@@ -298,14 +298,26 @@ export function getOutlineLevels(headings: readonly OutlineHeading[]): number[] 
 }
 
 /**
+ * Filters `headings` to the shallowest `maxLevels` distinct heading levels
+ * present in the note (e.g. `maxLevels = 2` -> H1 & H2 when present, or H2 & H3
+ * when a note has no H1; `maxLevels = 3` -> top 3 levels present).
+ */
+export function filterTopOutlineLevels(
+  headings: readonly OutlineHeading[],
+  maxLevels: number,
+): OutlineHeading[] {
+  if (headings.length === 0 || maxLevels <= 0) return [];
+  const topLevels = new Set(getOutlineLevels(headings).slice(0, maxLevels));
+  return headings.filter((h) => topLevels.has(h.level));
+}
+
+/**
  * Filters `headings` to the top two heading levels present in the note
  * (H1 & H2 when present, or the two shallowest levels such as H2 & H3 when
  * a note has no H1).
  */
 export function filterTopTwoOutlineLevels(headings: readonly OutlineHeading[]): OutlineHeading[] {
-  if (headings.length === 0) return [];
-  const topTwoLevels = new Set(getOutlineLevels(headings).slice(0, 2));
-  return headings.filter((h) => topTwoLevels.has(h.level));
+  return filterTopOutlineLevels(headings, 2);
 }
 
 /**
