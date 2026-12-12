@@ -13,6 +13,7 @@ import {
   BROWSER_MUTATING_TOOL_NAMES,
   BROWSER_PROTOCOL_VERSION,
   BROWSER_READ_ONLY_TOOL_NAMES,
+  DESKTOP_MCP_SERVER_PATH,
   type BrowserServerMessage,
   type SessionInfo,
 } from '@pocketagent/protocol';
@@ -30,6 +31,11 @@ import {
   validateBrowserNavigableUrl,
 } from '../src/browser/controller.js';
 import { BrowserService } from '../src/browser/service.js';
+import {
+  hasProxyForwardingHeader,
+  isDirectLoopbackRequest,
+  isLoopbackAddress,
+} from '../src/mcp-server/loopback.js';
 import { MCP_TOOLS } from '../src/mcp-server/tools.js';
 import { PLANNER_TOOLS } from '../src/planner/tools.js';
 import {
@@ -770,6 +776,286 @@ describe('Planner approval gating, viewer indicator, and Browser MCP server (PA-
     });
     expect(res.statusCode).toBe(409);
     expect(res.json()).toMatchObject({ error: { code: 'browser_mcp_unavailable' } });
+  });
+
+  it('enforces direct-loopback gate on /mcp/browser and /mcp/desktop even when POCKETAGENT_TRUST_PROXY=true', async () => {
+    fake = await startFakeChromium();
+    t = await createTestApp(
+      { POCKETAGENT_TRUST_PROXY: 'true' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { browserOptions: fake.options },
+    );
+
+    const browserId = t.context.browsers.scopeForCwd(t.projectDir)!;
+    const { token: pabToken } = t.context.browserMcpAttach.issue('sess-proxy-test', browserId, 'TestProject');
+    const initPayload = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+    };
+
+    // 1. Forged X-Forwarded-For: 127.0.0.1 from a non-loopback TCP peer must be refused (403)
+    const forgedBrowser = await mcpJsonRpc(
+      t.app,
+      BROWSER_MCP_SERVER_PATH,
+      pabToken,
+      initPayload,
+      undefined,
+      { 'x-forwarded-for': '127.0.0.1' },
+      '203.0.113.10',
+    );
+    expect(forgedBrowser.statusCode).toBe(403);
+
+    const forgedDesktop = await mcpJsonRpc(
+      t.app,
+      DESKTOP_MCP_SERVER_PATH,
+      null,
+      initPayload,
+      undefined,
+      { 'x-forwarded-for': '127.0.0.1' },
+      '203.0.113.10',
+    );
+    expect(forgedDesktop.statusCode).toBe(403);
+
+    // 2. Non-loopback TCP peer with no forwarding header must be refused (403)
+    expect(
+      (await mcpJsonRpc(t.app, BROWSER_MCP_SERVER_PATH, pabToken, initPayload, undefined, undefined, '203.0.113.10'))
+        .statusCode,
+    ).toBe(403);
+    expect(
+      (await mcpJsonRpc(t.app, DESKTOP_MCP_SERVER_PATH, null, initPayload, undefined, undefined, '203.0.113.10'))
+        .statusCode,
+    ).toBe(403);
+
+    // 3. Loopback TCP peer carrying ANY proxy forwarding header must be refused (403)
+    for (const [headerName, headerValue] of [
+      ['x-forwarded-for', '127.0.0.1'],
+      ['x-forwarded-host', 'localhost:8787'],
+      ['x-real-ip', '127.0.0.1'],
+      ['forwarded', 'for=127.0.0.1'],
+    ] as const) {
+      const browserProxied = await mcpJsonRpc(
+        t.app,
+        BROWSER_MCP_SERVER_PATH,
+        pabToken,
+        initPayload,
+        undefined,
+        { [headerName]: headerValue },
+        '127.0.0.1',
+      );
+      expect(browserProxied.statusCode, `/mcp/browser with ${headerName}`).toBe(403);
+
+      const desktopProxied = await mcpJsonRpc(
+        t.app,
+        DESKTOP_MCP_SERVER_PATH,
+        null,
+        initPayload,
+        undefined,
+        { [headerName]: headerValue },
+        '127.0.0.1',
+      );
+      expect(desktopProxied.statusCode, `/mcp/desktop with ${headerName}`).toBe(403);
+    }
+
+    // 4. Direct loopback request with no forwarding headers passes the loopback gate
+    const directBrowser = await mcpJsonRpc(
+      t.app,
+      BROWSER_MCP_SERVER_PATH,
+      pabToken,
+      initPayload,
+      undefined,
+      undefined,
+      '127.0.0.1',
+    );
+    expect(directBrowser.statusCode).toBe(200);
+
+    // Direct loopback on /mcp/desktop reaches token auth (401, not 403)
+    const directDesktop = await mcpJsonRpc(
+      t.app,
+      DESKTOP_MCP_SERVER_PATH,
+      null,
+      initPayload,
+      undefined,
+      undefined,
+      '127.0.0.1',
+    );
+    expect(directDesktop.statusCode).toBe(401);
+  });
+
+  it('redacts browser_type text and strips browser_screenshot bytes from on-disk planner transcripts', async () => {
+    const TYPED_SECRET = 'browser-typed-secret-pa277-never-on-disk';
+    const llm = scripted([
+      () => callTool('browser_snapshot', {}, 'c_snap'),
+      () => callTool('browser_screenshot', {}, 'c_shot'),
+      () => callTool('browser_type', { ref: 'e1', text: TYPED_SECRET }, 'c_type'),
+      () => reply('Done typing.'),
+    ]);
+    await setupApp({ fetchImpl: llm.fetchImpl });
+    fake.setEvaluateHandler((expr) => {
+      if (expr.includes('LANDMARK_TAGS')) {
+        return {
+          url: 'https://example.test/form',
+          title: 'Form',
+          tree: '- textbox "Name" [ref=e1]',
+          text: 'Name',
+          refs: [{ ref: 'e1', role: 'textbox', name: 'Name', tag: 'input', inputType: 'text', isPassword: false }],
+          truncated: false,
+        };
+      }
+      if (expr.includes('scrollWidth')) {
+        return { width: 800, height: 600, scrollWidth: 800, scrollHeight: 600, url: 'https://example.test/form', title: 'Form' };
+      }
+      if (expr.includes('isPasswordEl')) {
+        return { status: 'ok', needsBackspace: false };
+      }
+      if (expr.includes('readyState')) {
+        return { url: 'https://example.test/form', title: 'Form', readyState: 'complete' };
+      }
+      return undefined;
+    });
+
+    const chat = (
+      await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/chats',
+        headers: authHeaders(t.cookie),
+        payload: { modelId: 'gpt-4o' },
+      })
+    ).json() as { id: string; workspaceId: string };
+
+    const leg1 = parseEvents(
+      (
+        await t.app.inject({
+          method: 'POST',
+          url: `/api/planner/chats/${chat.id}/messages`,
+          headers: authHeaders(t.cookie),
+          payload: { content: 'Inspect and type into Name' },
+        })
+      ).payload,
+    );
+    const approval = leg1.find((e) => e.kind === 'permission_request');
+    expect(approval).toMatchObject({ toolName: 'browser_type' });
+
+    const leg2 = parseEvents(
+      (
+        await t.app.inject({
+          method: 'POST',
+          url: `/api/planner/chats/${chat.id}/approvals/${approval!.id}`,
+          headers: authHeaders(t.cookie),
+          payload: { decision: 'allow_once' },
+        })
+      ).payload,
+    );
+    expect(leg2.at(-1)).toMatchObject({ kind: 'turn_complete' });
+    // Unredacted text actually reached CDP Input.insertText
+    expect(fake.commands.some((c) => c.method === 'Input.insertText' && c.params.text === TYPED_SECRET)).toBe(true);
+
+    // On-disk transcript contains NEITHER the typed text NOR JPEG screenshot bytes
+    const ws = t.context.plannerWorkspaces.get(chat.workspaceId)!;
+    const rawTranscript = fs.readFileSync(path.join(ws.path, '.transcripts', `${chat.id}.jsonl`), 'utf8');
+    expect(rawTranscript).not.toContain(TYPED_SECRET);
+    expect(rawTranscript).not.toContain('/9j/');
+    expect(rawTranscript).toContain(`[redacted, ${TYPED_SECRET.length} chars]`);
+    expect(logs).not.toContain(TYPED_SECRET);
+    expect(logs).not.toContain('/9j/');
+  });
+});
+
+describe('isDirectLoopbackRequest / isLoopbackAddress (PA-277)', () => {
+  it('accepts IPv4 127.0.0.0/8, IPv6 ::1, and IPv4-mapped ::ffff:127.x addresses', () => {
+    for (const addr of [
+      '127.0.0.1',
+      '127.0.0.0',
+      '127.12.34.56',
+      '127.255.255.254',
+      '::1',
+      '0:0:0:0:0:0:0:1',
+      '0000:0000:0000:0000:0000:0000:0000:0001',
+      '::ffff:127.0.0.1',
+      '::FFFF:127.1.2.3',
+      '0:0:0:0:0:ffff:127.0.0.1',
+      '::ffff:7f00:1',
+      '::ffff:7fff:ffff',
+    ]) {
+      expect(isLoopbackAddress(addr), addr).toBe(true);
+    }
+  });
+
+  it('rejects non-loopback and malformed addresses', () => {
+    for (const addr of [
+      undefined,
+      '',
+      ' 127.0.0.1',
+      '127.0.0.1 ',
+      'localhost',
+      '0.0.0.0',
+      '10.0.0.1',
+      '192.168.1.1',
+      '128.0.0.1',
+      '203.0.113.10',
+      '127.0.0.256',
+      '127.0.1',
+      '::',
+      '::2',
+      '::ffff:10.0.0.1',
+      '::ffff:203.0.113.10',
+      '::ffff:7e00:1',
+      'fe80::1',
+    ]) {
+      expect(isLoopbackAddress(addr), String(addr)).toBe(false);
+    }
+  });
+
+  it('rejects any proxy forwarding header case-insensitively and ignores forged request.ip', () => {
+    expect(hasProxyForwardingHeader({})).toBe(false);
+    expect(hasProxyForwardingHeader({ authorization: 'Bearer pab_123' })).toBe(false);
+    expect(hasProxyForwardingHeader({ 'X-Forwarded-For': '127.0.0.1' })).toBe(true);
+    expect(hasProxyForwardingHeader({ 'x-forwarded-host': 'example.com' })).toBe(true);
+    expect(hasProxyForwardingHeader({ 'X-Real-IP': '127.0.0.1' })).toBe(true);
+    expect(hasProxyForwardingHeader({ Forwarded: 'for=127.0.0.1' })).toBe(true);
+
+    // Direct loopback passes
+    expect(isDirectLoopbackRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: {} })).toBe(true);
+    expect(isDirectLoopbackRequest({ raw: { socket: { remoteAddress: '::1' } }, headers: {} })).toBe(true);
+    expect(isDirectLoopbackRequest({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: {} })).toBe(true);
+
+    // Non-loopback socket with forged ip / X-Forwarded-For fails
+    expect(
+      isDirectLoopbackRequest({
+        socket: { remoteAddress: '203.0.113.10' },
+        headers: { 'x-forwarded-for': '127.0.0.1' },
+      }),
+    ).toBe(false);
+
+    // Loopback socket (e.g. same-machine reverse proxy) with forwarding header fails
+    expect(
+      isDirectLoopbackRequest({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { 'x-forwarded-for': '203.0.113.10' },
+      }),
+    ).toBe(false);
+    expect(
+      isDirectLoopbackRequest({
+        socket: { remoteAddress: '::1' },
+        headers: { 'X-Real-IP': '127.0.0.1' },
+      }),
+    ).toBe(false);
+    expect(
+      isDirectLoopbackRequest({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { forwarded: 'for=198.51.100.1' },
+      }),
+    ).toBe(false);
   });
 });
 

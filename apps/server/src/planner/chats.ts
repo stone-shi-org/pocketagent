@@ -4451,8 +4451,8 @@ export class PlannerChatService {
       onto (the Gemini Live bridge, PA-96). The same two steps in the same
       order, so an observer can never see an event the transcript lacks. */
   private async persist(workspacePath: string, chatId: string, event: AgentEvent): Promise<void> {
-    // PA-278 privacy invariant: desktop screenshots and typed desktop text are
-    // NEVER persisted to `.transcripts/*.jsonl` on disk.
+    // PA-277 / PA-278 privacy invariant: browser/desktop screenshots and typed
+    // text are NEVER persisted to `.transcripts/*.jsonl` on disk.
     let eventForDisk: AgentEvent = event;
     if (event.kind === 'tool_result' && event.image && this.ephemeralDesktopToolUseIds.delete(event.toolUseId)) {
       let chatMap = this.ephemeralDesktopImages.get(chatId);
@@ -4464,9 +4464,12 @@ export class PlannerChatService {
       const { image: _stripped, ...rest } = event;
       eventForDisk = rest;
     } else if (
-      (event.kind === 'tool_use' && (event.name === 'desktop_type' || event.name === 'desktop_ui_invoke')) ||
+      (event.kind === 'tool_use' &&
+        (event.name === 'desktop_type' || event.name === 'desktop_ui_invoke' || event.name === 'browser_type')) ||
       (event.kind === 'permission_request' &&
-        (event.toolName === 'desktop_type' || event.toolName === 'desktop_ui_invoke'))
+        (event.toolName === 'desktop_type' ||
+          event.toolName === 'desktop_ui_invoke' ||
+          event.toolName === 'browser_type'))
     ) {
       const redactedInput: Record<string, unknown> = { ...event.input };
       if (typeof redactedInput.text === 'string') {
@@ -4479,7 +4482,9 @@ export class PlannerChatService {
         const safeSummary =
           event.name === 'desktop_type'
             ? `desktop_type(text: ${String(redactedInput.text ?? '[redacted]')})`
-            : `desktop_ui_invoke(ref: ${JSON.stringify(redactedInput.ref ?? '')}, action: ${JSON.stringify(redactedInput.action ?? 'invoke')})`;
+            : event.name === 'browser_type'
+              ? `browser_type(ref: ${JSON.stringify(redactedInput.ref ?? '')}, text: ${String(redactedInput.text ?? '[redacted]')})`
+              : `desktop_ui_invoke(ref: ${JSON.stringify(redactedInput.ref ?? '')}, action: ${JSON.stringify(redactedInput.action ?? 'invoke')})`;
         eventForDisk = { ...event, input: redactedInput, summary: safeSummary };
       } else {
         eventForDisk = { ...event, input: redactedInput };

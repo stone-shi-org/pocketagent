@@ -2238,18 +2238,23 @@ and `browser_type` — to both agent surfaces:
   Disclosed on every visit via `SessionInfo.browserMcpAttached` (`TopbarDisclosureBadge` `"Browser MCP"`
   in `AgentPane`). Tool calls in Claude structured sessions flow through `StructuredSession.canUseTool`
   (`requestPermission`).
-- **Principal & safety invariants.** `/mcp/browser` is loopback-only (`127.0.0.1` / `::1`, `403`
-  otherwise), outside `/api/` (never proxied by a Hub), accepts only `pab_` tokens (refusing
-  cookies, `pam_`, `pan_`, `pah_`, and in-process `InternalApiClient`), and `MCP_TOOLS` on `/mcp`
-  keeps zero browser tools. Navigation is `http(s)` only; snapshots assign short refs (`e1`, `e2`, …)
-  invalidated on navigation, redact password values, wrap untrusted page content in
-  `wrapUntrustedFileFence`, and cap tree depth (12), elements (200), page text (24 KB), typed text
-  (4 KB), and JPEG screenshots (1280×1280, 512 KB). Typing into `input[type=password]` or
+- **Principal & safety invariants.** `/mcp/browser` is direct-loopback-only (`isDirectLoopbackRequest`
+  in `apps/server/src/mcp-server/loopback.ts`, shared with `/mcp/desktop`: checks
+  `request.socket.remoteAddress` against `127.0.0.0/8`, `::1`, `::ffff:127.x` — never `request.ip` —
+  and refuses any `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, or `Forwarded` header even when
+  `POCKETAGENT_TRUST_PROXY=true`, `403` otherwise), outside `/api/` (never proxied by a Hub), accepts
+  only `pab_` tokens (refusing cookies, `pam_`, `pan_`, `pah_`, and in-process `InternalApiClient`),
+  and `MCP_TOOLS` on `/mcp` keeps zero browser tools. Navigation is `http(s)` only; snapshots assign
+  short refs (`e1`, `e2`, …) invalidated on navigation, redact password values, wrap untrusted page
+  content in `wrapUntrustedFileFence`, and cap tree depth (12), elements (200), page text (24 KB),
+  typed text (4 KB), and JPEG screenshots (1280×1280, 512 KB). Typing into `input[type=password]` or
   `autocomplete="*-password"` is refused (pointing the agent to `request_browser_help`). Every tool
   action brackets itself with `BrowserService.beginAgentControl`, emitting backward-compatible
   `agent-control` frames (`BROWSER_PROTOCOL_VERSION` stays 1) so live viewers show "The agent is
   controlling this browser" while a tool acts and clear it after a short cooldown. Nothing logs
-  typed text, page text, or screenshot bytes.
+  typed text, page text, or screenshot bytes, and Pocket Agent transcripts redact `browser_type`
+  text and keep `browser_screenshot` images turn-ephemeral in memory (never written to
+  `.transcripts/*.jsonl`).
 
 ### Windows desktop helper and cross-platform Desktop MCP (PA-278)
 

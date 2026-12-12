@@ -1955,6 +1955,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
             `Screenshot of ${shot.url || 'about:blank'} (tab ${shot.tabId}, ` +
             `${shot.width}×${shot.height}, ${Math.max(1, Math.round(shot.bytes / 1024))} KB). The image is attached below.`,
           image: { mediaType: shot.mediaType, data: shot.data },
+          ephemeralImage: true,
         };
       } catch (err) {
         return { content: (err as Error).message, isError: true };

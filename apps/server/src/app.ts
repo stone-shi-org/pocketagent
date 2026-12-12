@@ -66,6 +66,7 @@ import { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
 import { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import { BrowserMcpAttachRegistry } from './mcp-server/browser-attach.js';
 import { BrowserMcpServerService } from './mcp-server/browser-server.js';
+import { isDirectLoopbackRequest } from './mcp-server/loopback.js';
 import { BrowserController } from './browser/controller.js';
 import { DesktopHelperService, type DesktopHelperServiceOptions } from './desktop/service.js';
 import { DesktopMcpAttachRegistry } from './mcp-server/desktop-attach.js';
@@ -1818,11 +1819,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // other route it falls through to the 401 below, or every MCP token would
     // also be a full REST credential and its scopes would mean nothing.
     if (isBrowserMcpEndpoint) {
-      if (!isLoopbackIp(request.ip)) {
+      if (!isDirectLoopbackRequest(request)) {
         return reply.code(403).send({
           error: {
             code: 'forbidden',
-            message: 'Browser MCP is only reachable from loopback (127.0.0.1 / ::1).',
+            message: 'Browser MCP is only reachable from direct loopback (127.0.0.1 / ::1) with no proxy headers.',
           },
         });
       }
@@ -1844,11 +1845,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
 
     if (isDesktopMcpEndpoint) {
-      if (!isLoopbackIp(request.ip)) {
+      if (!isDirectLoopbackRequest(request)) {
         return reply.code(403).send({
           error: {
             code: 'forbidden',
-            message: 'Desktop MCP is only reachable from loopback (127.0.0.1 / ::1).',
+            message: 'Desktop MCP is only reachable from direct loopback (127.0.0.1 / ::1) with no proxy headers.',
           },
         });
       }
@@ -2340,8 +2341,4 @@ function resolveLocalMcpUrl(
     return `http://${formatHost(addr.address)}:${addr.port}${endpointPath}`;
   }
   return `http://${formatHost(config.host)}:${config.port}${endpointPath}`;
-}
-
-function isLoopbackIp(ip: string | undefined): boolean {
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
