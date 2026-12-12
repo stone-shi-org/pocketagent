@@ -73,9 +73,16 @@ LINKER_FLAGS=(
   -Xlinker "$INFO_PLIST"
 )
 
+# Each slice gets its own --scratch-path: newer SwiftPM (Swift 6.4 / Xcode 27)
+# writes every --triple build into the same .build/out/Products/Release, so the
+# second slice overwrote the first and lipo was handed x86_64 twice.
+ARM64_SCRATCH="$SCRIPT_DIR/.build/arm64"
+X86_64_SCRATCH="$SCRIPT_DIR/.build/x86_64"
+
 printf 'Building release arm64 slice...\n'
 swift build \
   --package-path "$SCRIPT_DIR" \
+  --scratch-path "$ARM64_SCRATCH" \
   -c release \
   --triple arm64-apple-macosx \
   "${LINKER_FLAGS[@]}"
@@ -83,12 +90,13 @@ swift build \
 printf 'Building release x86_64 slice...\n'
 swift build \
   --package-path "$SCRIPT_DIR" \
+  --scratch-path "$X86_64_SCRATCH" \
   -c release \
   --triple x86_64-apple-macosx \
   "${LINKER_FLAGS[@]}"
 
-ARM64_BIN="$(swift build --package-path "$SCRIPT_DIR" -c release --triple arm64-apple-macosx --show-bin-path)/$BINARY_NAME"
-X86_64_BIN="$(swift build --package-path "$SCRIPT_DIR" -c release --triple x86_64-apple-macosx --show-bin-path)/$BINARY_NAME"
+ARM64_BIN="$(swift build --package-path "$SCRIPT_DIR" --scratch-path "$ARM64_SCRATCH" -c release --triple arm64-apple-macosx --show-bin-path)/$BINARY_NAME"
+X86_64_BIN="$(swift build --package-path "$SCRIPT_DIR" --scratch-path "$X86_64_SCRATCH" -c release --triple x86_64-apple-macosx --show-bin-path)/$BINARY_NAME"
 
 [[ -x "$ARM64_BIN" ]] || die "Expected arm64 binary not found at $ARM64_BIN"
 [[ -x "$X86_64_BIN" ]] || die "Expected x86_64 binary not found at $X86_64_BIN"
