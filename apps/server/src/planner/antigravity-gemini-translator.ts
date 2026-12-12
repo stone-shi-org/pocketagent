@@ -93,28 +93,6 @@ const ANTIGRAVITY_MODEL_ALIASES: Readonly<Record<string, string>> = {
 
 export type AntigravityEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 
-const EFFORT_SUFFIXES: Readonly<Record<string, AntigravityEffortLevel>> = {
-  '-none': 'none',
-  '-minimal': 'minimal',
-  '-low': 'low',
-  '-medium': 'medium',
-  '-high': 'high',
-  '-xhigh': 'high',
-  '-max': 'high',
-};
-
-/**
- * Models where `-high` / `-low` / `-medium` is part of the actual upstream Code Assist
- * model ID rather than a client-side synthetic suffix to strip.
- */
-const NATIVE_TIERED_MODEL_PREFIXES = [
-  'gemini-3.7-flash-',
-  'gemini-3.1-pro-',
-  'gemini-3-pro-',
-  'fable-5.1-',
-  'gpt-oss-120b-',
-];
-
 export function resolveAntigravityUpstreamModel(
   rawModel: string,
   explicitEffort?: string | null,
@@ -124,31 +102,14 @@ export function resolveAntigravityUpstreamModel(
 } {
   const trimmed = rawModel.trim().replace(/^antigravity\//i, '');
   const lower = trimmed.toLowerCase();
+  const mapped = ANTIGRAVITY_MODEL_ALIASES[lower] ?? trimmed;
 
-  if (ANTIGRAVITY_MODEL_ALIASES[lower]) {
-    const mapped = ANTIGRAVITY_MODEL_ALIASES[lower]!;
-    return {
-      upstreamModel: mapped,
-      effort: normalizeAntigravityEffort(explicitEffort),
-    };
-  }
-
-  const isNativeTiered = NATIVE_TIERED_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
-  if (!isNativeTiered) {
-    for (const [suffix, effort] of Object.entries(EFFORT_SUFFIXES)) {
-      if (lower.endsWith(suffix) && trimmed.length > suffix.length) {
-        const base = trimmed.slice(0, trimmed.length - suffix.length);
-        const baseAlias = ANTIGRAVITY_MODEL_ALIASES[base.toLowerCase()] ?? base;
-        return {
-          upstreamModel: baseAlias,
-          effort: normalizeAntigravityEffort(explicitEffort) ?? effort,
-        };
-      }
-    }
-  }
-
+  // Code Assist encodes reasoning tiers directly in its native model IDs
+  // (e.g. `gemini-4-neon-high`, `fable-5.2-max`, `opus-5.5-high`,
+  // `hydrogen-l-tf-xhigh`), so never strip `-low`/`-medium`/`-high`/`-xhigh`/`-max`
+  // suffixes from upstream model names; explicit effort overrides arrive via `explicitEffort`.
   return {
-    upstreamModel: trimmed,
+    upstreamModel: mapped,
     effort: normalizeAntigravityEffort(explicitEffort),
   };
 }
@@ -168,9 +129,13 @@ export function isAntigravityThinkingModel(modelId: string): boolean {
   const lower = modelId.toLowerCase();
   return (
     lower === 'auto' ||
+    lower === 'gemini-flash-next' ||
+    lower === 'gemini-pro-coordinator' ||
     lower.includes('thinking') ||
     lower.startsWith('gemini-2.5-') ||
     lower.startsWith('gemini-3') ||
+    lower.startsWith('gemini-4') ||
+    lower.startsWith('hydrogen-') ||
     lower.startsWith('fable-') ||
     lower.startsWith('opus-') ||
     lower.startsWith('claude-sonnet-4-6') ||
@@ -373,6 +338,7 @@ export function formatAntigravityErrorMessage(
   status: number,
   bodyText: string,
   headers?: Headers,
+  modelId?: string,
 ): string {
   let rawMessage = bodyText.trim();
   try {
@@ -393,6 +359,10 @@ export function formatAntigravityErrorMessage(
     /location_not_supported/i.test(bodyText)
   ) {
     return `Antigravity Code Assist API error (${status}): User location is not supported for the API use (region restriction).`;
+  }
+
+  if (status === 404 && modelId) {
+    return `Antigravity model "${modelId}" was not found (404): ${rawMessage || 'Not Found'}`;
   }
 
   if (status === 429) {

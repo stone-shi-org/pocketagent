@@ -13,6 +13,7 @@ import {
   buildAntigravityGeminiRequest,
   cleanJSONSchemaForAntigravity,
   formatAntigravityErrorMessage,
+  isAntigravityThinkingModel,
   parseAntigravityRetryResetInfo,
   resolveAntigravityUpstreamModel,
   sanitizeCompetingIdentity,
@@ -21,6 +22,7 @@ import {
 import {
   ANTIGRAVITY_OAUTH_CLIENT_ID,
   ANTIGRAVITY_OAUTH_STATIC_MODELS,
+  AntigravityOAuthPlannerProvider,
   buildAntigravityHeaders,
   ensureFreshAntigravityCredentials,
   parsePastedAntigravityOAuthCode,
@@ -94,6 +96,28 @@ describe('PA-151: Antigravity (Google) subscription provider (reuse agy login, C
       upstreamModel: 'gemini-3.7-flash-high',
       effort: 'high',
     });
+    // Native tiered model IDs must NEVER have their tier suffixes stripped.
+    for (const nativeTiered of [
+      'gemini-4-neon-xhigh',
+      'gemini-4-neon-high',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-low',
+      'hydrogen-l-tf-xhigh',
+      'hydrogen-l-tf-high',
+      'fable-5.2-max',
+      'fable-5.2-high',
+      'opus-5.5-max',
+      'opus-5.5-high',
+      'gemini-3.8-flash-low',
+    ]) {
+      expect(resolveAntigravityUpstreamModel(nativeTiered)).toEqual({
+        upstreamModel: nativeTiered,
+        effort: null,
+      });
+      expect(isAntigravityThinkingModel(nativeTiered)).toBe(true);
+    }
+    expect(isAntigravityThinkingModel('gemini-flash-next')).toBe(true);
+    expect(isAntigravityThinkingModel('gemini-pro-coordinator')).toBe(true);
 
     // 2. Tool name sanitization for Gemini [a-zA-Z_][a-zA-Z0-9_.\-:]{0,63}.
     expect(sanitizeToolNameForGemini('read_file')).toBe('read_file');
@@ -604,14 +628,17 @@ describe('PA-151: Antigravity (Google) subscription provider (reuse agy login, C
       expect(JSON.stringify(provider)).not.toContain('1//0g_cli_refresh_token_secret');
       expect(JSON.stringify(provider)).not.toContain('ya29.refreshed_access_1');
 
-      // 3. Discover models includes dynamic + static Antigravity models and filters internal chat_* ids.
+      // 3. Discover models returns live Antigravity models (filtering internal chat_* ids)
+      // without polluting the list with unadvertised static fallback entries.
       const discRes = await get(t, `/api/planner/providers/${provider.id}/models/discover`);
       expect(discRes.statusCode).toBe(200);
       const discovered = discRes.json().modelIds as string[];
-      expect(discovered).toContain('auto');
-      expect(discovered).toContain('gemini-3.7-flash-high');
-      expect(discovered).toContain('fable-5.1-high');
-      expect(discovered).toContain('opus-5.5-thinking');
+      expect(discovered).toEqual([
+        'auto',
+        'gemini-3.7-flash-high',
+        'fable-5.1-high',
+        'opus-5.5-thinking',
+      ]);
       expect(discovered).not.toContain('chat_20706');
 
       // 4. Add model and run Test button.
@@ -1058,9 +1085,9 @@ describe('PA-151: Antigravity (Google) subscription provider (reuse agy login, C
       models: [],
     });
     expect(tplParse.success).toBe(true);
-    expect(ANTIGRAVITY_OAUTH_STATIC_MODELS.some((m) => m.id === 'gemini-3.7-flash-high')).toBe(
-      true,
-    );
+    expect(ANTIGRAVITY_OAUTH_STATIC_MODELS.some((m) => m.id === 'gemini-4-neon-high')).toBe(true);
+    expect(ANTIGRAVITY_OAUTH_STATIC_MODELS.some((m) => m.id === 'fable-5.2-high')).toBe(true);
+    expect(ANTIGRAVITY_OAUTH_STATIC_MODELS.some((m) => m.id === 'opus-5.5-high')).toBe(true);
   });
 
   it('re-imports local agy CLI refresh token automatically when a stored cli-import refresh token fails', async () => {
@@ -1161,5 +1188,88 @@ describe('PA-151: Antigravity (Google) subscription provider (reuse agy login, C
         process.env.POCKETAGENT_AGY_TOKEN_FILE = prevEnv;
       }
     }
+  });
+
+  it('preserves primary 404 model-not-found error instead of masking it with a fallback 429 from cloudcode-pa', async () => {
+    const encKeyBuf = Buffer.from(ENC_KEY, 'base64');
+    const seenModels: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1internal:streamGenerateContent?alt=sse')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        if (body.model) seenModels.push(body.model);
+        if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 404, message: 'Requested entity was not found.', status: 'NOT_FOUND' },
+            }),
+            { status: 404, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('https://cloudcode-pa.googleapis.com')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 429,
+                message: 'Resource has been exhausted (e.g. check quota).',
+                status: 'RESOURCE_EXHAUSTED',
+              },
+            }),
+            { status: 429, headers: { 'content-type': 'application/json' } },
+          );
+        }
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    t = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: ENC_KEY },
+      undefined,
+      undefined,
+      undefined,
+      fetchImpl as unknown as typeof fetch,
+    );
+
+    const providerRow = (
+      await post(t, '/api/planner/providers', {
+        label: 'Antigravity 404 Masking Test',
+        kind: 'antigravity-oauth',
+        authMode: 'oauth',
+      })
+    ).json();
+
+    t.db
+      .prepare('UPDATE planner_providers SET secret_ciphertext = ? WHERE id = ?')
+      .run(
+        encryptAntigravityOAuthCredentials(
+          {
+            mode: 'cli-import',
+            accessToken: 'ya29.valid_access',
+            refreshToken: '1//0g_refresh',
+            expiresAt: Date.now() + 3600_000,
+            projectId: 'aipp-internal-testing',
+            gcpManaged: true,
+            omitUserProjectHeader: true,
+          },
+          encKeyBuf,
+        ),
+        providerRow.id,
+      );
+
+    const provider = new AntigravityOAuthPlannerProvider({
+      db: t.db,
+      providerId: providerRow.id,
+      encKey: encKeyBuf,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      retry: { maxRetries: 0 },
+    });
+
+    const result = await provider.test('gemini-3.7-flash-high');
+    expect(result.ok).toBe(false);
+    expect(seenModels).toEqual(['gemini-3.7-flash-high', 'gemini-3.7-flash-high']);
+    expect(result.message).toContain('gemini-3.7-flash-high');
+    expect(result.message).toContain('404');
+    expect(result.message).not.toContain('429');
+    expect(result.message).not.toMatch(/quota/i);
   });
 });

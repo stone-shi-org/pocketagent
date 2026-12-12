@@ -118,16 +118,19 @@ const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
  */
 export const ANTIGRAVITY_OAUTH_STATIC_MODELS: readonly { id: string; name: string }[] = [
   { id: 'auto', name: 'Auto (Recommended)' },
-  { id: 'gemini-3.7-flash-high', name: 'Gemini 3.7 Flash' },
-  { id: 'fable-5.1-high', name: 'Fable 5.1 (High)' },
-  { id: 'fable-5.1-low', name: 'Fable 5.1 (Low)' },
-  { id: 'opus-5.5-thinking', name: 'Opus 5.5 (Thinking)' },
-  { id: 'gemini-3.1-pro-high', name: 'Gemini 3.1 Pro (High)' },
-  { id: 'gemini-3.1-pro-low', name: 'Gemini 3.1 Pro (Low)' },
-  { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
-  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6 (Thinking)' },
-  { id: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 (Thinking)' },
-  { id: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+  { id: 'gemini-flash-next', name: 'Gemini Flash Next' },
+  { id: 'gemini-pro-coordinator', name: 'Gemini Pro Orchestrator' },
+  { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+  { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+  { id: 'hydrogen-l-tf-high', name: 'Gemini 4 Hydrogen (High)' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
+  { id: 'fable-5.2-max', name: 'Claude Fable 5.2 (Max)' },
+  { id: 'fable-5.2-high', name: 'Claude Fable 5.2 (High)' },
+  { id: 'fable-5.1-high', name: 'Claude Fable 5.1 (High)' },
+  { id: 'opus-5.5-max', name: 'Claude Opus 5.5 (Max)' },
+  { id: 'opus-5.5-high', name: 'Claude Opus 5.5 (High)' },
 ];
 
 let cachedAgyVersion: string | null = null;
@@ -1290,14 +1293,6 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
           }
         }
 
-        // 3. Append any static fallback IDs not already present.
-        for (const staticModel of ANTIGRAVITY_OAUTH_STATIC_MODELS) {
-          if (!seen.has(staticModel.id)) {
-            seen.add(staticModel.id);
-            ordered.push(staticModel.id);
-          }
-        }
-
         if (ordered.length > 1) {
           return ordered;
         }
@@ -1464,6 +1459,7 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
 
       let res: Response | null = null;
       let lastError: PlannerLlmError | null = null;
+      let primaryNotFoundError: PlannerLlmError | null = null;
 
       for (let i = 0; i < bases.length; i++) {
         const base = bases[i]!;
@@ -1494,7 +1490,7 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
           if (!isLastBase && !signal.aborted) {
             continue;
           }
-          throw lastError;
+          throw primaryNotFoundError ?? lastError;
         }
         armIdle();
 
@@ -1503,7 +1499,12 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
         }
 
         const errBody = await res.text().catch(() => '');
-        const formattedMsg = formatAntigravityErrorMessage(res.status, errBody, res.headers);
+        const formattedMsg = formatAntigravityErrorMessage(
+          res.status,
+          errBody,
+          res.headers,
+          built.envelope.model,
+        );
         const { retryAfterMs } = parseAntigravityRetryResetInfo(errBody, res.headers);
         const isQuota =
           isQuotaMessage(errBody) ||
@@ -1517,6 +1518,12 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
           retryAfterMs,
         });
 
+        // Remember a primary 404 so a subsequent fallback 429 from `cloudcode-pa`
+        // cannot mask a missing/deprecated model as a quota error.
+        if (res.status === 404 && primaryNotFoundError === null) {
+          primaryNotFoundError = lastError;
+        }
+
         // Fall back from daily-cloudcode-pa.googleapis.com to cloudcode-pa.googleapis.com on 429/404/408/5xx.
         const shouldTryFallbackBase =
           !isLastBase &&
@@ -1527,11 +1534,11 @@ export class AntigravityOAuthPlannerProvider implements PlannerLlmProvider {
           continue;
         }
 
-        throw lastError;
+        throw primaryNotFoundError ?? lastError;
       }
 
       if (!res || !res.ok) {
-        throw lastError ?? new PlannerLlmError('Antigravity Code Assist API request failed.');
+        throw primaryNotFoundError ?? lastError ?? new PlannerLlmError('Antigravity Code Assist API request failed.');
       }
 
       const reader = res.body?.getReader();
