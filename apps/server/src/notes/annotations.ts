@@ -52,6 +52,7 @@ import {
   type DocMutationActor,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
+import { openNoFollow } from '../fs-safe.js';
 import { isContained, type WorkspaceRegistry } from '../workspaces/index.js';
 import type { NotesSyncService, VaultWriteLockToken } from './sync.js';
 
@@ -360,10 +361,9 @@ export class NoteAnnotationsService {
       };
     }
 
-    const nofollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
     let fd: number;
     try {
-      fd = fs.openSync(absPath, fs.constants.O_RDONLY | nofollow);
+      fd = openNoFollow(absPath, fs.constants.O_RDONLY);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -458,10 +458,9 @@ export class NoteAnnotationsService {
       };
     }
 
-    const nofollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
     let fd: number;
     try {
-      fd = fs.openSync(absPath, fs.constants.O_RDONLY | nofollow);
+      fd = openNoFollow(absPath, fs.constants.O_RDONLY);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
