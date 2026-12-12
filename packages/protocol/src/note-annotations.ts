@@ -403,6 +403,17 @@ export const UpdateNoteAnnotationRequest = z.object({
   matchAll: z.boolean().optional(),
   title: z.string().nullable().optional(),
   body: z.string().optional(),
+  /** Optional anchor fields for re-attaching an unanchored annotation to a new selection. */
+  quote: z
+    .object({
+      exact: z.string().optional(),
+      prefix: z.string().optional(),
+      suffix: z.string().optional(),
+    })
+    .optional(),
+  startOffset: z.number().int().min(0).max(MAX_INT32).optional(),
+  endOffset: z.number().int().min(0).max(MAX_INT32).optional(),
+  headingAnchor: z.string().nullable().optional(),
 });
 export type UpdateNoteAnnotationRequest = z.infer<typeof UpdateNoteAnnotationRequest>;
 
@@ -886,10 +897,96 @@ export function normalizeUpdateNoteAnnotationInput(
   const bodyRes = validateAnnotationBody(rawBody, nextKind);
   if (!bodyRes.ok) return bodyRes;
 
+  let nextQuoteExact = existing.quote.exact;
+  let nextQuotePrefix = existing.quote.prefix;
+  let nextQuoteSuffix = existing.quote.suffix;
+  if (has('quote') && patch.quote !== undefined) {
+    if (patch.quote.exact !== undefined) {
+      if (typeof patch.quote.exact !== 'string') {
+        return { ok: false, code: 'bad_request', message: 'quote.exact must be a string' };
+      }
+      if (
+        existing.anchorType === 'text' &&
+        (patch.quote.exact.length < 1 ||
+          patch.quote.exact.length > MAX_ANNOTATION_QUOTE_EXACT_CHARS ||
+          patch.quote.exact.trim().length === 0)
+      ) {
+        return {
+          ok: false,
+          code: 'bad_request',
+          message: `quote.exact must be 1..${MAX_ANNOTATION_QUOTE_EXACT_CHARS} non-whitespace characters`,
+        };
+      }
+      if (patch.quote.exact.length > MAX_ANNOTATION_QUOTE_EXACT_CHARS) {
+        return {
+          ok: false,
+          code: 'bad_request',
+          message: `quote.exact must be ${MAX_ANNOTATION_QUOTE_EXACT_CHARS} characters or fewer`,
+        };
+      }
+      nextQuoteExact = patch.quote.exact;
+    }
+    if (patch.quote.prefix !== undefined) {
+      if (typeof patch.quote.prefix !== 'string') {
+        return { ok: false, code: 'bad_request', message: 'quote.prefix must be a string' };
+      }
+      if (patch.quote.prefix.length > MAX_ANNOTATION_QUOTE_CONTEXT_CHARS) {
+        return {
+          ok: false,
+          code: 'bad_request',
+          message: `quote.prefix must be ${MAX_ANNOTATION_QUOTE_CONTEXT_CHARS} characters or fewer`,
+        };
+      }
+      nextQuotePrefix = patch.quote.prefix;
+    }
+    if (patch.quote.suffix !== undefined) {
+      if (typeof patch.quote.suffix !== 'string') {
+        return { ok: false, code: 'bad_request', message: 'quote.suffix must be a string' };
+      }
+      if (patch.quote.suffix.length > MAX_ANNOTATION_QUOTE_CONTEXT_CHARS) {
+        return {
+          ok: false,
+          code: 'bad_request',
+          message: `quote.suffix must be ${MAX_ANNOTATION_QUOTE_CONTEXT_CHARS} characters or fewer`,
+        };
+      }
+      nextQuoteSuffix = patch.quote.suffix;
+    }
+  }
+
+  const nextStartOffset =
+    has('startOffset') && patch.startOffset !== undefined ? patch.startOffset : existing.startOffset;
+  if (!Number.isInteger(nextStartOffset) || nextStartOffset < 0 || nextStartOffset > MAX_INT32) {
+    return { ok: false, code: 'bad_request', message: 'startOffset must be a non-negative integer' };
+  }
+  const nextEndOffset =
+    has('endOffset') && patch.endOffset !== undefined ? patch.endOffset : existing.endOffset;
+  if (!Number.isInteger(nextEndOffset) || nextEndOffset < 0 || nextEndOffset > MAX_INT32) {
+    return { ok: false, code: 'bad_request', message: 'endOffset must be a non-negative integer' };
+  }
+  if (nextEndOffset < nextStartOffset) {
+    return {
+      ok: false,
+      code: 'bad_request',
+      message: 'endOffset must be greater than or equal to startOffset',
+    };
+  }
+
+  let nextHeadingAnchor: string | null = existing.headingAnchor;
+  if (has('headingAnchor')) {
+    const headingRes = normalizeOptionalTrimmed(
+      patch.headingAnchor,
+      'headingAnchor',
+      MAX_ANNOTATION_HEADING_ANCHOR_CHARS,
+    );
+    if (!headingRes.ok) return headingRes;
+    nextHeadingAnchor = headingRes.value;
+  }
+
   const kindFieldsRes = resolveAnnotationKindDependentFields({
     kind: nextKind,
     anchorType: existing.anchorType,
-    quoteExact: existing.quote.exact,
+    quoteExact: nextQuoteExact,
     rawCalloutStyle: has('calloutStyle') ? patch.calloutStyle : existing.calloutStyle,
     rawDisplayMode: has('displayMode') ? patch.displayMode : existing.displayMode,
     rawMatchAll: has('matchAll') ? patch.matchAll : existing.matchAll,
@@ -907,6 +1004,14 @@ export function normalizeUpdateNoteAnnotationInput(
       matchAll: kindFieldsRes.value.matchAll,
       title: nextTitle,
       body: bodyRes.value,
+      quote: {
+        exact: nextQuoteExact,
+        prefix: nextQuotePrefix,
+        suffix: nextQuoteSuffix,
+      },
+      startOffset: nextStartOffset,
+      endOffset: nextEndOffset,
+      headingAnchor: nextHeadingAnchor,
     },
   };
 }

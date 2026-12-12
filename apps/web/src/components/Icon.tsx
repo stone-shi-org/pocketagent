@@ -86,7 +86,13 @@ export type IconName =
   | 'pin'
   | 'star'
   | 'external-link'
-  | 'menu';
+  | 'menu'
+  | 'highlighter'
+  | 'callout'
+  | 'eye-off'
+  | 'layers'
+  | 'message-square'
+  | 'alert-triangle';
 
 interface Props {
   name: IconName;
@@ -741,6 +747,50 @@ const PATHS: Record<IconName, JSX.Element> = {
       <line x1="4" y1="6.5" x2="20" y2="6.5" />
       <line x1="4" y1="12" x2="20" y2="12" />
       <line x1="4" y1="17.5" x2="20" y2="17.5" />
+    </>
+  ),
+  // PA-282: Angled highlighter marker tip for Notes annotations dock tab & controls.
+  highlighter: (
+    <>
+      <path d="m9 11-6 6v3h9l3-3" />
+      <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" />
+    </>
+  ),
+  // PA-282: Callout card glyph (left accent bar + lines) for personal callout annotations.
+  callout: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M7.5 8.5v7" />
+      <path d="M11 9.5h6" />
+      <path d="M11 13.5h4.5" />
+    </>
+  ),
+  // PA-282: Crossed eye for "hide annotations on page" clean reading toggle.
+  'eye-off': (
+    <>
+      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19" />
+      <path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3 8 10 8a9.74 9.74 0 0 0 5.39-1.61" />
+      <line x1="2" y1="2" x2="22" y2="22" />
+    </>
+  ),
+  // PA-282: Stacked layers for switching callout annotations to inline card mode.
+  layers: (
+    <>
+      <polygon points="12 3 21 8 12 13 3 8 12 3" />
+      <polyline points="3 12.5 12 17.5 21 12.5" />
+      <polyline points="3 17 12 22 21 17" />
+    </>
+  ),
+  // PA-282: Speech bubble for remarks and popover display mode toggle.
+  'message-square': (
+    <path d="M20 14.5a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z" />
+  ),
+  // PA-282: Warning triangle for unanchored annotations bucket and invalid sidecar banner.
+  'alert-triangle': (
+    <>
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+      <line x1="12" y1="9" x2="12" y2="13" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
     </>
   ),
 };

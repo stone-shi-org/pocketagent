@@ -1,0 +1,1031 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
+import {
+  generateUlid,
+  resolveAnnotationsForNote,
+  type NoteAnnotation,
+  type NoteAnnotationColor,
+  type NoteAnnotationSidecarState,
+  type NoteAnnotationsListResponse,
+  type ResolvedAnnotationEntry,
+} from '@pocketagent/protocol';
+import { ApiError, type ApiClient } from '../api/client.js';
+import { enhanceCodeBlocks } from '../agent/code-blocks.js';
+import {
+  applyAnnotationsToDom,
+  buildPlainTextIndex,
+  MARK_ATTR,
+  unwrapAnnotations,
+  type InlineHostMount,
+} from './annotations-dom.js';
+import type { AnnotationComposerSubmitPayload } from '../components/annotations/AnnotationComposer.js';
+import {
+  ANNOTATION_HOVER_CLOSE_DELAY_MS,
+  ANNOTATION_HOVER_DELAY_MS,
+  shouldTriggerAnnotationHover,
+} from '../components/annotations/AnnotationPopover.js';
+import {
+  parseMarkAnnotationIds,
+  readAnnotationsVisible,
+  writeAnnotationsVisible,
+  type AnchoredRect,
+  type NoteSelectionAnchor,
+} from '../components/annotations/helpers.js';
+
+/**
+ * PA-282 (Epic PA-280, Notes Annotations 2/5):
+ * Manages note annotation fetching, SSE refresh, optimistic mutations with
+ * 409 version-conflict refetch+retry-once, Read-mode DOM decoration in
+ * `useLayoutEffect`, hover/pin popover state, composer state, and re-attach flow.
+ */
+
+export interface AnnotationPopoverState {
+  annIds: string[];
+  activeId: string;
+  mode: 'hover' | 'pinned';
+  isSecondary: boolean;
+  anchorRect: AnchoredRect | null;
+}
+
+export interface AnnotationComposerState {
+  mode: 'create' | 'edit';
+  initialKind: 'remark' | 'callout';
+  quoteExact: string;
+  anchor?: NoteSelectionAnchor | null;
+  existing?: NoteAnnotation | null;
+  anchorRect: AnchoredRect | null;
+  error: string | null;
+}
+
+export interface RetryMutationHooks<T> {
+  getVersion: () => string | null;
+  mutate: (baseVersion: string | null) => Promise<T>;
+  refetch: () => Promise<NoteAnnotationsListResponse>;
+  /** Optional guard called after a 409 refetch to verify the retry still makes sense (e.g. target still exists). */
+  canRetryAfterRefetch?: (fresh: NoteAnnotationsListResponse) => boolean;
+}
+
+function isVersionConflictError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 409 && (err.code === 'version_conflict' || err.code === '');
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { status?: unknown; code?: unknown };
+    return rec.status === 409 && rec.code === 'version_conflict';
+  }
+  return false;
+}
+
+/**
+ * Runs a versioned annotation mutation: sends `baseVersion`, and on HTTP 409
+ * `version_conflict` refetches the sidecar and retries once with the fresh
+ * version. Throws if the sidecar became `invalid`, the target disappeared,
+ * or the retry fails.
+ */
+export async function runAnnotationMutationWithRetry<T>(
+  hooks: RetryMutationHooks<T>,
+): Promise<{ result: T; retried: boolean; freshList?: NoteAnnotationsListResponse }> {
+  try {
+    const result = await hooks.mutate(hooks.getVersion());
+    return { result, retried: false };
+  } catch (err) {
+    if (!isVersionConflictError(err)) {
+      throw err;
+    }
+    const fresh = await hooks.refetch();
+    if (fresh.state === 'invalid') {
+      throw new Error(fresh.error || "Annotations file can't be read; not modified.");
+    }
+    if (hooks.canRetryAfterRefetch && !hooks.canRetryAfterRefetch(fresh)) {
+      throw new Error('This annotation was removed or modified elsewhere.');
+    }
+    const result = await hooks.mutate(fresh.version);
+    return { result, retried: true, freshList: fresh };
+  }
+}
+
+export interface UseNoteAnnotationsOptions {
+  api: ApiClient;
+  hostId: string;
+  vaultId: string;
+  notePath: string | null;
+  mode: 'read' | 'live' | 'source';
+  /** True when Read mode is showing the Markdown article (not a custom view like Canvas/Excalidraw). */
+  isMarkdownReadView: boolean;
+  renderedHtml: string;
+  articleRef: RefObject<HTMLElement | null>;
+  onApiError?: (err: unknown) => void;
+}
+
+export interface UseNoteAnnotationsReturn {
+  annotations: NoteAnnotation[];
+  resolved: ResolvedAnnotationEntry[];
+  orphaned: NoteAnnotation[];
+  inlineHosts: InlineHostMount[];
+  annotationsVisible: boolean;
+  sidecarState: NoteAnnotationSidecarState;
+  sidecarError: string | null;
+  loading: boolean;
+  busy: boolean;
+  error: string | null;
+  popoverState: AnnotationPopoverState | null;
+  composerState: AnnotationComposerState | null;
+  reattachingAnnotation: NoteAnnotation | null;
+  refreshAnnotations: () => Promise<NoteAnnotationsListResponse | null>;
+  toggleAnnotationsVisible: () => void;
+  dismissError: () => void;
+  createHighlight: (color: NoteAnnotationColor, anchor: NoteSelectionAnchor) => Promise<void>;
+  startCompose: (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect) => void;
+  editAnnotation: (ann: NoteAnnotation) => void;
+  submitComposer: (payload: AnnotationComposerSubmitPayload) => Promise<void>;
+  cancelComposer: () => void;
+  recolorAnnotation: (ann: NoteAnnotation, color: NoteAnnotationColor) => Promise<void>;
+  toggleDisplayMode: (ann: NoteAnnotation) => Promise<void>;
+  deleteAnnotation: (ann: NoteAnnotation) => Promise<void>;
+  startReattach: (ann: NoteAnnotation) => void;
+  cancelReattach: () => void;
+  confirmReattach: (ann: NoteAnnotation, anchor: NoteSelectionAnchor) => Promise<void>;
+  focusAnnotation: (ann: NoteAnnotation) => void;
+  selectPopoverAnnotation: (id: string) => void;
+  closePopover: () => void;
+  onPointerEnterPopover: () => void;
+  onPointerLeavePopover: () => void;
+  handleMarkClick: (e: ReactMouseEvent<HTMLElement>) => boolean;
+  handleMarkKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => void;
+  handleMarkPointerOver: (e: ReactPointerEvent<HTMLElement>) => void;
+  handleMarkPointerOut: (e: ReactPointerEvent<HTMLElement>) => void;
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message || fallback;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
+export function useNoteAnnotations({
+  api,
+  hostId,
+  vaultId,
+  notePath,
+  mode,
+  isMarkdownReadView,
+  renderedHtml,
+  articleRef,
+  onApiError,
+}: UseNoteAnnotationsOptions): UseNoteAnnotationsReturn {
+  const [annotations, setAnnotations] = useState<NoteAnnotation[]>([]);
+  const [sidecarState, setSidecarState] = useState<NoteAnnotationSidecarState>('ok');
+  const [sidecarError, setSidecarError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [annotationsVisible, setAnnotationsVisible] = useState<boolean>(() =>
+    readAnnotationsVisible(vaultId, hostId),
+  );
+  const [resolution, setResolution] = useState<{
+    resolved: ResolvedAnnotationEntry[];
+    orphaned: NoteAnnotation[];
+  }>({ resolved: [], orphaned: [] });
+  const [inlineHosts, setInlineHosts] = useState<InlineHostMount[]>([]);
+  const [popoverState, setPopoverState] = useState<AnnotationPopoverState | null>(null);
+  const [composerState, setComposerState] = useState<AnnotationComposerState | null>(null);
+  const [reattachingAnnotation, setReattachingAnnotation] = useState<NoteAnnotation | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+
+  const versionRef = useRef<string | null>(null);
+  const annotationsRef = useRef<NoteAnnotation[]>([]);
+  annotationsRef.current = annotations;
+  const notePathRef = useRef<string | null>(notePath);
+  notePathRef.current = notePath;
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const hoverMarkRef = useRef<Element | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearHoverTimers();
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, [clearHoverTimers]);
+
+  // Sync per-vault visibility preference when vault/host changes.
+  useEffect(() => {
+    setAnnotationsVisible(readAnnotationsVisible(vaultId, hostId));
+  }, [vaultId, hostId]);
+
+  const applyListResponse = useCallback((res: NoteAnnotationsListResponse) => {
+    versionRef.current = res.version;
+    setSidecarState(res.state);
+    setSidecarError(res.state === 'invalid' ? (res.error ?? null) : null);
+    setAnnotations(Array.isArray(res.annotations) ? res.annotations : []);
+  }, []);
+
+  const refreshAnnotations = useCallback(async (): Promise<NoteAnnotationsListResponse | null> => {
+    const targetPath = notePathRef.current;
+    if (!targetPath || !/\.md$/i.test(targetPath)) {
+      versionRef.current = null;
+      setAnnotations([]);
+      setSidecarState('ok');
+      setSidecarError(null);
+      return null;
+    }
+    try {
+      const res = await api.listNoteAnnotations(vaultId, targetPath);
+      if (notePathRef.current === targetPath) {
+        applyListResponse(res);
+      }
+      return res;
+    } catch (err) {
+      onApiError?.(err);
+      return null;
+    }
+  }, [api, vaultId, applyListResponse, onApiError]);
+
+  // Fetch annotations whenever the active Markdown note changes.
+  useEffect(() => {
+    setPopoverState(null);
+    setComposerState(null);
+    setReattachingAnnotation(null);
+    setError(null);
+
+    if (!notePath || !/\.md$/i.test(notePath)) {
+      versionRef.current = null;
+      setAnnotations([]);
+      setSidecarState('ok');
+      setSidecarError(null);
+      setLoading(false);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    setLoading(true);
+    api
+      .listNoteAnnotations(vaultId, notePath, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted && notePathRef.current === notePath) {
+          applyListResponse(res);
+        }
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        // 404 can happen transiently during rename/delete; clear cleanly.
+        if (err instanceof ApiError && err.status === 404) {
+          versionRef.current = null;
+          setAnnotations([]);
+          setSidecarState('ok');
+          setSidecarError(null);
+          return;
+        }
+        onApiError?.(err);
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false);
+      });
+
+    return () => ctrl.abort();
+  }, [api, vaultId, notePath, applyListResponse, onApiError]);
+
+  // Apply / unwrap annotations in DOM synchronously before paint whenever Read-mode HTML or annotations change.
+  // Because `renderedHtml` changes on outside `file_changed` reloads, this automatically re-anchors with zero fetch.
+  useLayoutEffect(() => {
+    const el = articleRef.current;
+    if (mode !== 'read' || !isMarkdownReadView || !notePath || !el) {
+      setResolution({ resolved: [], orphaned: [] });
+      setInlineHosts([]);
+      return;
+    }
+
+    // Ensure code blocks are wrapped before indexing so `.code-block-header` / `.code-copy-btn` are skipped cleanly.
+    enhanceCodeBlocks(el);
+
+    if (annotationsVisible) {
+      const res = applyAnnotationsToDom(el, annotations);
+      setResolution({ resolved: res.resolved, orphaned: res.orphaned });
+      setInlineHosts(res.inlineHosts);
+    } else {
+      unwrapAnnotations(el);
+      const idx = buildPlainTextIndex(el);
+      const res = resolveAnnotationsForNote(idx, annotations);
+      setResolution({ resolved: res.resolved, orphaned: res.orphaned });
+      setInlineHosts([]);
+    }
+
+    return () => {
+      unwrapAnnotations(el);
+    };
+  }, [articleRef, mode, isMarkdownReadView, notePath, renderedHtml, annotations, annotationsVisible]);
+
+  const toggleAnnotationsVisible = useCallback(() => {
+    setAnnotationsVisible((prev) => {
+      const next = !prev;
+      writeAnnotationsVisible(vaultId, next, hostId);
+      if (!next) setPopoverState(null);
+      return next;
+    });
+  }, [vaultId, hostId]);
+
+  const dismissError = useCallback(() => setError(null), []);
+
+  const refetchCurrent = useCallback(async (): Promise<NoteAnnotationsListResponse> => {
+    const targetPath = notePathRef.current;
+    if (!targetPath) {
+      throw new Error('No active note.');
+    }
+    const fresh = await api.listNoteAnnotations(vaultId, targetPath);
+    if (notePathRef.current === targetPath) {
+      applyListResponse(fresh);
+    }
+    return fresh;
+  }, [api, vaultId, applyListResponse]);
+
+  const createHighlight = useCallback(
+    async (color: NoteAnnotationColor, anchor: NoteSelectionAnchor): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || sidecarState === 'invalid') return;
+
+      const tempId = generateUlid();
+      const nowIso = new Date().toISOString();
+      const optimistic: NoteAnnotation = {
+        id: tempId,
+        kind: 'highlight',
+        anchorType: 'text',
+        color,
+        calloutStyle: null,
+        displayMode: 'popover',
+        matchAll: false,
+        title: null,
+        body: '',
+        quote: {
+          exact: anchor.exact,
+          prefix: anchor.prefix,
+          suffix: anchor.suffix,
+        },
+        startOffset: anchor.startOffset,
+        endOffset: anchor.endOffset,
+        headingAnchor: anchor.headingAnchor,
+        targetRef: null,
+        source: 'user',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const snapshot = annotationsRef.current;
+      setError(null);
+      setAnnotations((prev) => [...prev, optimistic]);
+
+      try {
+        const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) =>
+            api.createNoteAnnotation(vaultId, {
+              path: targetPath,
+              baseVersion,
+              kind: 'highlight',
+              color,
+              quote: {
+                exact: anchor.exact,
+                prefix: anchor.prefix,
+                suffix: anchor.suffix,
+              },
+              startOffset: anchor.startOffset,
+              endOffset: anchor.endOffset,
+              headingAnchor: anchor.headingAnchor,
+            }),
+          refetch: refetchCurrent,
+        });
+
+        if (notePathRef.current !== targetPath) return;
+        versionRef.current = result.version;
+        setAnnotations((prev) => {
+          const base = retried && freshList ? freshList.annotations : prev.filter((a) => a.id !== tempId);
+          return [...base.filter((a) => a.id !== result.annotation.id), result.annotation];
+        });
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          setError(`Could not save highlight: ${errorMessage(err, 'Unknown error')}`);
+        }
+        onApiError?.(err);
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const startCompose = useCallback(
+    (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect) => {
+      if (sidecarState === 'invalid') return;
+      setPopoverState(null);
+      setComposerState({
+        mode: 'create',
+        initialKind: kind,
+        quoteExact: anchor.exact,
+        anchor,
+        anchorRect: rect ?? null,
+        error: null,
+      });
+    },
+    [sidecarState],
+  );
+
+  const editAnnotation = useCallback(
+    (ann: NoteAnnotation) => {
+      if (sidecarState === 'invalid') return;
+      setPopoverState(null);
+      let anchorRect: AnchoredRect | null = null;
+      const el = articleRef.current;
+      if (el) {
+        const mark = el.querySelector<HTMLElement>(
+          `mark[${MARK_ATTR}="1"][data-ann-primary="${CSS.escape(ann.id)}"]`,
+        );
+        if (mark) {
+          const r = mark.getBoundingClientRect();
+          anchorRect = { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height };
+        }
+      }
+      setComposerState({
+        mode: 'edit',
+        initialKind: ann.kind === 'callout' ? 'callout' : 'remark',
+        quoteExact: ann.quote.exact,
+        existing: ann,
+        anchorRect,
+        error: null,
+      });
+    },
+    [articleRef, sidecarState],
+  );
+
+  const cancelComposer = useCallback(() => setComposerState(null), []);
+
+  const submitComposer = useCallback(
+    async (payload: AnnotationComposerSubmitPayload): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || !composerState || sidecarState === 'invalid') return;
+
+      setBusy(true);
+      setError(null);
+      setComposerState((prev) => (prev ? { ...prev, error: null } : prev));
+      const snapshot = annotationsRef.current;
+
+      try {
+        if (composerState.mode === 'edit' && composerState.existing) {
+          const targetId = composerState.existing.id;
+          const optimistic: NoteAnnotation = {
+            ...composerState.existing,
+            kind: payload.kind,
+            color: payload.color,
+            calloutStyle: payload.calloutStyle,
+            displayMode: payload.displayMode,
+            matchAll: payload.matchAll,
+            title: payload.title,
+            body: payload.body,
+            updatedAt: new Date().toISOString(),
+          };
+          setAnnotations((prev) => prev.map((a) => (a.id === targetId ? optimistic : a)));
+
+          const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+            getVersion: () => versionRef.current,
+            mutate: (baseVersion) => {
+              if (!baseVersion) throw new Error('Missing sidecar version.');
+              return api.updateNoteAnnotation(vaultId, targetId, {
+                path: targetPath,
+                baseVersion,
+                kind: payload.kind,
+                color: payload.color,
+                calloutStyle: payload.calloutStyle,
+                displayMode: payload.displayMode,
+                matchAll: payload.matchAll,
+                title: payload.title,
+                body: payload.body,
+              });
+            },
+            refetch: refetchCurrent,
+            canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === targetId),
+          });
+
+          if (notePathRef.current !== targetPath) return;
+          versionRef.current = result.version;
+          setAnnotations((prev) => {
+            const base = retried && freshList ? freshList.annotations : prev;
+            return base.map((a) => (a.id === targetId ? result.annotation : a));
+          });
+        } else if (composerState.anchor) {
+          const a = composerState.anchor;
+          const tempId = generateUlid();
+          const nowIso = new Date().toISOString();
+          const optimistic: NoteAnnotation = {
+            id: tempId,
+            kind: payload.kind,
+            anchorType: 'text',
+            color: payload.color,
+            calloutStyle: payload.calloutStyle,
+            displayMode: payload.displayMode,
+            matchAll: payload.matchAll,
+            title: payload.title,
+            body: payload.body,
+            quote: { exact: a.exact, prefix: a.prefix, suffix: a.suffix },
+            startOffset: a.startOffset,
+            endOffset: a.endOffset,
+            headingAnchor: a.headingAnchor,
+            targetRef: null,
+            source: 'user',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          setAnnotations((prev) => [...prev, optimistic]);
+
+          const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+            getVersion: () => versionRef.current,
+            mutate: (baseVersion) =>
+              api.createNoteAnnotation(vaultId, {
+                path: targetPath,
+                baseVersion,
+                kind: payload.kind,
+                color: payload.color,
+                calloutStyle: payload.calloutStyle,
+                displayMode: payload.displayMode,
+                matchAll: payload.matchAll,
+                title: payload.title,
+                body: payload.body,
+                quote: { exact: a.exact, prefix: a.prefix, suffix: a.suffix },
+                startOffset: a.startOffset,
+                endOffset: a.endOffset,
+                headingAnchor: a.headingAnchor,
+              }),
+            refetch: refetchCurrent,
+          });
+
+          if (notePathRef.current !== targetPath) return;
+          versionRef.current = result.version;
+          setAnnotations((prev) => {
+            const base = retried && freshList ? freshList.annotations : prev.filter((item) => item.id !== tempId);
+            return [...base.filter((item) => item.id !== result.annotation.id), result.annotation];
+          });
+        }
+        setComposerState(null);
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          const msg = errorMessage(err, 'Could not save annotation.');
+          setComposerState((prev) => (prev ? { ...prev, error: msg } : prev));
+        }
+        onApiError?.(err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, vaultId, composerState, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const recolorAnnotation = useCallback(
+    async (ann: NoteAnnotation, color: NoteAnnotationColor): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || ann.color === color || sidecarState === 'invalid') return;
+
+      const snapshot = annotationsRef.current;
+      setError(null);
+      setAnnotations((prev) => prev.map((a) => (a.id === ann.id ? { ...a, color } : a)));
+
+      try {
+        const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.updateNoteAnnotation(vaultId, ann.id, {
+              path: targetPath,
+              baseVersion,
+              color,
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === ann.id),
+        });
+        if (notePathRef.current !== targetPath) return;
+        versionRef.current = result.version;
+        setAnnotations((prev) => {
+          const base = retried && freshList ? freshList.annotations : prev;
+          return base.map((a) => (a.id === ann.id ? result.annotation : a));
+        });
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          setError(`Could not update color: ${errorMessage(err, 'Unknown error')}`);
+        }
+        onApiError?.(err);
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const toggleDisplayMode = useCallback(
+    async (ann: NoteAnnotation): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || ann.kind !== 'callout' || sidecarState === 'invalid') return;
+
+      const nextMode = ann.displayMode === 'inline' ? 'popover' : 'inline';
+      const snapshot = annotationsRef.current;
+      setBusy(true);
+      setError(null);
+      setAnnotations((prev) => prev.map((a) => (a.id === ann.id ? { ...a, displayMode: nextMode } : a)));
+
+      try {
+        const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.updateNoteAnnotation(vaultId, ann.id, {
+              path: targetPath,
+              baseVersion,
+              displayMode: nextMode,
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === ann.id),
+        });
+        if (notePathRef.current !== targetPath) return;
+        versionRef.current = result.version;
+        setAnnotations((prev) => {
+          const base = retried && freshList ? freshList.annotations : prev;
+          return base.map((a) => (a.id === ann.id ? result.annotation : a));
+        });
+        if (nextMode === 'inline') {
+          setPopoverState(null);
+        }
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          setError(`Could not switch display mode: ${errorMessage(err, 'Unknown error')}`);
+        }
+        onApiError?.(err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const deleteAnnotation = useCallback(
+    async (ann: NoteAnnotation): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || sidecarState === 'invalid') return;
+
+      const snapshot = annotationsRef.current;
+      setBusy(true);
+      setError(null);
+      setAnnotations((prev) => prev.filter((a) => a.id !== ann.id));
+      setReattachingAnnotation((prev) => (prev?.id === ann.id ? null : prev));
+      setPopoverState((prev) => {
+        if (!prev) return null;
+        const remaining = prev.annIds.filter((id) => id !== ann.id);
+        if (remaining.length === 0) return null;
+        return {
+          ...prev,
+          annIds: remaining,
+          activeId: prev.activeId === ann.id ? remaining[0]! : prev.activeId,
+        };
+      });
+
+      try {
+        const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.deleteNoteAnnotation(vaultId, ann.id, {
+              path: targetPath,
+              baseVersion,
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === ann.id),
+        });
+        if (notePathRef.current !== targetPath) return;
+        versionRef.current = result.version;
+        if (retried && freshList) {
+          setAnnotations(freshList.annotations.filter((a) => a.id !== ann.id));
+        }
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          setError(`Could not delete annotation: ${errorMessage(err, 'Unknown error')}`);
+        }
+        onApiError?.(err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const startReattach = useCallback(
+    (ann: NoteAnnotation) => {
+      if (sidecarState === 'invalid') return;
+      setPopoverState(null);
+      setReattachingAnnotation(ann);
+    },
+    [sidecarState],
+  );
+
+  const cancelReattach = useCallback(() => setReattachingAnnotation(null), []);
+
+  const confirmReattach = useCallback(
+    async (ann: NoteAnnotation, anchor: NoteSelectionAnchor): Promise<void> => {
+      const targetPath = notePathRef.current;
+      if (!targetPath || sidecarState === 'invalid') return;
+
+      const snapshot = annotationsRef.current;
+      setBusy(true);
+      setError(null);
+      const optimistic: NoteAnnotation = {
+        ...ann,
+        quote: {
+          exact: anchor.exact,
+          prefix: anchor.prefix,
+          suffix: anchor.suffix,
+        },
+        startOffset: anchor.startOffset,
+        endOffset: anchor.endOffset,
+        headingAnchor: anchor.headingAnchor,
+        updatedAt: new Date().toISOString(),
+      };
+      setAnnotations((prev) => prev.map((a) => (a.id === ann.id ? optimistic : a)));
+      setReattachingAnnotation(null);
+
+      try {
+        const { result, retried, freshList } = await runAnnotationMutationWithRetry({
+          getVersion: () => versionRef.current,
+          mutate: (baseVersion) => {
+            if (!baseVersion) throw new Error('Missing sidecar version.');
+            return api.updateNoteAnnotation(vaultId, ann.id, {
+              path: targetPath,
+              baseVersion,
+              quote: {
+                exact: anchor.exact,
+                prefix: anchor.prefix,
+                suffix: anchor.suffix,
+              },
+              startOffset: anchor.startOffset,
+              endOffset: anchor.endOffset,
+              headingAnchor: anchor.headingAnchor,
+            });
+          },
+          refetch: refetchCurrent,
+          canRetryAfterRefetch: (fresh) => fresh.annotations.some((a) => a.id === ann.id),
+        });
+        if (notePathRef.current !== targetPath) return;
+        versionRef.current = result.version;
+        setAnnotations((prev) => {
+          const base = retried && freshList ? freshList.annotations : prev;
+          return base.map((a) => (a.id === ann.id ? result.annotation : a));
+        });
+        setPendingFocusId(ann.id);
+      } catch (err) {
+        if (notePathRef.current === targetPath) {
+          setAnnotations(snapshot);
+          setError(`Could not re-attach annotation: ${errorMessage(err, 'Unknown error')}`);
+        }
+        onApiError?.(err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, vaultId, sidecarState, refetchCurrent, onApiError],
+  );
+
+  const openPopoverForMark = useCallback((mark: Element, popoverMode: 'hover' | 'pinned') => {
+    const { annIds, primaryId, isSecondary } = parseMarkAnnotationIds(mark);
+    if (annIds.length === 0) return;
+    const validIds = annIds.filter((id) => annotationsRef.current.some((a) => a.id === id));
+    if (validIds.length === 0) return;
+    const activeId = primaryId && validIds.includes(primaryId) ? primaryId : validIds[0]!;
+    const r = mark.getBoundingClientRect();
+    setPopoverState({
+      annIds: validIds,
+      activeId,
+      mode: popoverMode,
+      isSecondary,
+      anchorRect: { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
+    });
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      hoverMarkRef.current = null;
+      setPopoverState((prev) => (prev?.mode === 'hover' ? null : prev));
+    }, ANNOTATION_HOVER_CLOSE_DELAY_MS);
+  }, []);
+
+  const onPointerEnterPopover = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const onPointerLeavePopover = useCallback(() => {
+    if (popoverState?.mode === 'hover') {
+      scheduleHoverClose();
+    }
+  }, [popoverState?.mode, scheduleHoverClose]);
+
+  const handleMarkClick = useCallback(
+    (e: ReactMouseEvent<HTMLElement>): boolean => {
+      const targetEl = e.target as HTMLElement | null;
+      if (!targetEl) return false;
+
+      // Never intercept links, wikilinks, tags, or interactive buttons inside a <mark>.
+      if (
+        targetEl.closest(
+          'a, button, [data-note-path], [data-note-create], [data-note-tag], [data-annotation-ui="true"]',
+        )
+      ) {
+        return false;
+      }
+
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return false;
+
+      const mark = targetEl.closest(`mark[${MARK_ATTR}="1"]`);
+      if (!mark) return false;
+
+      clearHoverTimers();
+      openPopoverForMark(mark, 'pinned');
+      return true;
+    },
+    [clearHoverTimers, openPopoverForMark],
+  );
+
+  const handleMarkKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>): void => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.matches?.(`mark[${MARK_ATTR}="1"]`)) {
+        e.preventDefault();
+        clearHoverTimers();
+        openPopoverForMark(targetEl, 'pinned');
+      }
+    },
+    [clearHoverTimers, openPopoverForMark],
+  );
+
+  const handleMarkPointerOver = useCallback(
+    (e: ReactPointerEvent<HTMLElement>): void => {
+      if (!shouldTriggerAnnotationHover(e.pointerType)) return;
+      if (popoverState?.mode === 'pinned') return;
+      const mark = (e.target as HTMLElement | null)?.closest(`mark[${MARK_ATTR}="1"]`);
+      if (!mark) return;
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      if (hoverMarkRef.current === mark && popoverState?.mode === 'hover') return;
+      hoverMarkRef.current = mark;
+      if (hoverOpenTimerRef.current !== null) window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = null;
+        openPopoverForMark(mark, 'hover');
+      }, ANNOTATION_HOVER_DELAY_MS);
+    },
+    [popoverState?.mode, openPopoverForMark],
+  );
+
+  const handleMarkPointerOut = useCallback(
+    (e: ReactPointerEvent<HTMLElement>): void => {
+      if (!shouldTriggerAnnotationHover(e.pointerType)) return;
+      const mark = (e.target as HTMLElement | null)?.closest(`mark[${MARK_ATTR}="1"]`);
+      if (!mark) return;
+      const rel = e.relatedTarget as Element | null;
+      if (rel && (mark.contains(rel) || rel.closest?.('[data-annotation-ui="true"]'))) return;
+      scheduleHoverClose();
+    },
+    [scheduleHoverClose],
+  );
+
+  const focusAnnotation = useCallback(
+    (ann: NoteAnnotation) => {
+      if (!annotationsVisible) {
+        writeAnnotationsVisible(vaultId, true, hostId);
+        setAnnotationsVisible(true);
+      }
+      setPendingFocusId(ann.id);
+    },
+    [annotationsVisible, vaultId, hostId],
+  );
+
+  // Execute scroll + pulse + open popover once the mark is painted in the DOM.
+  useEffect(() => {
+    if (!pendingFocusId || mode !== 'read' || !isMarkdownReadView) return;
+    const el = articleRef.current;
+    if (!el || !annotationsVisible) return;
+
+    const allMarks = Array.from(el.querySelectorAll<HTMLElement>(`mark[${MARK_ATTR}="1"]`));
+    const matchingMarks = allMarks.filter((m) => parseMarkAnnotationIds(m).annIds.includes(pendingFocusId));
+    const primaryMark =
+      matchingMarks.find((m) => m.getAttribute('data-ann-primary') === pendingFocusId) ??
+      matchingMarks[0] ??
+      null;
+    const inlineHostEl = el.querySelector<HTMLElement>(
+      `.pa-ann-inline-host[data-ann-host-for="${CSS.escape(pendingFocusId)}"]`,
+    );
+    const scrollTarget = primaryMark ?? inlineHostEl;
+
+    if (scrollTarget) {
+      scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      for (const m of matchingMarks) m.classList.add('pa-ann-pulse');
+      if (inlineHostEl) inlineHostEl.classList.add('pa-ann-pulse');
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = window.setTimeout(() => {
+        for (const m of matchingMarks) m.classList.remove('pa-ann-pulse');
+        inlineHostEl?.classList.remove('pa-ann-pulse');
+      }, 1500);
+
+      if (primaryMark) {
+        const { annIds, isSecondary } = parseMarkAnnotationIds(primaryMark);
+        const r = primaryMark.getBoundingClientRect();
+        setPopoverState({
+          annIds: annIds.length > 0 ? annIds : [pendingFocusId],
+          activeId: pendingFocusId,
+          mode: 'pinned',
+          isSecondary,
+          anchorRect: { top: r.top, left: r.left, bottom: r.bottom, width: r.width, height: r.height },
+        });
+      }
+    }
+    setPendingFocusId(null);
+  }, [pendingFocusId, mode, isMarkdownReadView, articleRef, annotationsVisible, inlineHosts, annotations]);
+
+  const selectPopoverAnnotation = useCallback((id: string) => {
+    setPopoverState((prev) => (prev ? { ...prev, activeId: id } : prev));
+  }, []);
+
+  const closePopover = useCallback(() => {
+    clearHoverTimers();
+    setPopoverState(null);
+  }, [clearHoverTimers]);
+
+  return {
+    annotations,
+    resolved: resolution.resolved,
+    orphaned: resolution.orphaned,
+    inlineHosts,
+    annotationsVisible,
+    sidecarState,
+    sidecarError,
+    loading,
+    busy,
+    error,
+    popoverState,
+    composerState,
+    reattachingAnnotation,
+    refreshAnnotations,
+    toggleAnnotationsVisible,
+    dismissError,
+    createHighlight,
+    startCompose,
+    editAnnotation,
+    submitComposer,
+    cancelComposer,
+    recolorAnnotation,
+    toggleDisplayMode,
+    deleteAnnotation,
+    startReattach,
+    cancelReattach,
+    confirmReattach,
+    focusAnnotation,
+    selectPopoverAnnotation,
+    closePopover,
+    onPointerEnterPopover,
+    onPointerLeavePopover,
+    handleMarkClick,
+    handleMarkKeyDown,
+    handleMarkPointerOver,
+    handleMarkPointerOut,
+  };
+}

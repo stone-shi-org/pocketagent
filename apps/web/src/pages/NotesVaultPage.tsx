@@ -16,6 +16,7 @@ import {
   type DocTrashEntry,
   type DocWorkspaceIndexMode,
   type DocWorkspaceTruncationReason,
+  type NoteAnnotation,
   type NoteAttachmentUploadResponse,
   type NoteBacklinksResponse,
   type NoteDocumentResponse,
@@ -200,6 +201,13 @@ import { useVaultEvents } from '../notes/useVaultEvents.js';
 import { useVaultIcons } from '../notes/vault-icons-store.js';
 import { useExcalidrawEmbedHydration } from '../notes/useExcalidrawEmbedHydration.js';
 import { useMermaidHydration } from '../notes/useMermaidHydration.js';
+import { useNoteAnnotations } from '../notes/useNoteAnnotations.js';
+import { AnnotationComposer } from '../components/annotations/AnnotationComposer.js';
+import { AnnotationPopover } from '../components/annotations/AnnotationPopover.js';
+import { AnnotationSelectionBar } from '../components/annotations/AnnotationSelectionBar.js';
+import { AnnotationsPanel } from '../components/annotations/AnnotationsPanel.js';
+import { InlineCalloutCard } from '../components/annotations/InlineCalloutCard.js';
+import type { NoteSelectionAnchor } from '../components/annotations/helpers.js';
 import {
   consumePendingVaultNoteOpenIntent,
   emitVaultRevealFile,
@@ -613,6 +621,8 @@ export function NotesVaultPage({
   const [loadingBacklinks, setLoadingBacklinks] = useState(false);
   const [backlinksError, setBacklinksError] = useState<string | null>(null);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
+  const [annotationsOpen, setAnnotationsOpen] = useState(false);
+  const refreshAnnotationsRef = useRef<() => Promise<unknown>>(() => Promise.resolve(null));
 
   // PA-204 (Notes v2): Outline panel state (per-vault persisted open/floating/docked/position) + right-side dock tab
   const [outlinePref, setOutlinePrefState] = useState<OutlinePanelPref>(() =>
@@ -1722,6 +1732,12 @@ export function NotesVaultPage({
           });
         }
       }
+      if (event.type === 'annotations_changed') {
+        if (activePathRef.current && event.path === activePathRef.current) {
+          void refreshAnnotationsRef.current();
+        }
+        return;
+      }
       const actions = classifyVaultEvent(event, {
         activePath: activePathRef.current,
         currentVersion: versionRef.current,
@@ -1742,6 +1758,7 @@ export function NotesVaultPage({
       scheduleTreeRefresh();
       void loadVaultConfig();
       void syncActiveNoteWithDisk();
+      void refreshAnnotationsRef.current();
     },
     onApiError,
   });
@@ -2294,7 +2311,8 @@ export function NotesVaultPage({
   // Gated on `active` so hidden desktop vault tabs never hijack shortcuts.
   const toggleOutline = useCallback(() => {
     if (!doc) return;
-    if (isDesktop && outlinePref.open && outlinePref.mode === 'docked' && backlinksOpen && rightDockTab !== 'outline') {
+    const otherDockedOpen = backlinksOpen || annotationsOpen;
+    if (isDesktop && outlinePref.open && outlinePref.mode === 'docked' && otherDockedOpen && rightDockTab !== 'outline') {
       setRightDockTab('outline');
       return;
     }
@@ -2305,10 +2323,11 @@ export function NotesVaultPage({
       }
       return { ...prev, open: nextOpen };
     });
-  }, [doc, isDesktop, outlinePref.open, outlinePref.mode, backlinksOpen, rightDockTab, updateOutlinePref]);
+  }, [doc, isDesktop, outlinePref.open, outlinePref.mode, backlinksOpen, annotationsOpen, rightDockTab, updateOutlinePref]);
 
   const toggleBacklinks = useCallback(() => {
-    if (isDesktop && backlinksOpen && outlinePref.open && outlinePref.mode === 'docked' && doc && rightDockTab !== 'backlinks') {
+    const otherDockedOpen = (outlinePref.open && outlinePref.mode === 'docked' && Boolean(doc)) || annotationsOpen;
+    if (isDesktop && backlinksOpen && otherDockedOpen && rightDockTab !== 'backlinks') {
       setRightDockTab('backlinks');
       return;
     }
@@ -2319,7 +2338,23 @@ export function NotesVaultPage({
       }
       return next;
     });
-  }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, rightDockTab]);
+  }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, annotationsOpen, rightDockTab]);
+
+  const toggleAnnotations = useCallback(() => {
+    if (!doc) return;
+    const otherDockedOpen = (outlinePref.open && outlinePref.mode === 'docked') || backlinksOpen;
+    if (isDesktop && annotationsOpen && otherDockedOpen && rightDockTab !== 'annotations') {
+      setRightDockTab('annotations');
+      return;
+    }
+    setAnnotationsOpen((prev) => {
+      const next = !prev;
+      if (next && isDesktop) {
+        setRightDockTab('annotations');
+      }
+      return next;
+    });
+  }, [doc, isDesktop, annotationsOpen, outlinePref.open, outlinePref.mode, backlinksOpen, rightDockTab]);
 
   const getDirtyTabId = useCallback((): string | null => {
     if (!isDesktopRef.current) return null;
@@ -3946,7 +3981,10 @@ export function NotesVaultPage({
         onApiError(err);
         setNoteError(err instanceof ApiError ? err.message : 'Could not create note.');
       });
+      return;
     }
+
+    noteAnnotations.handleMarkClick(e);
   };
 
   const handleRescanVault = async (): Promise<void> => {
@@ -4267,6 +4305,75 @@ export function NotesVaultPage({
     if (!doc || mode !== 'read') return '';
     return renderNoteMarkdownHtml(parsedFrontmatter.body, bodyStartLine);
   }, [doc, mode, parsedFrontmatter.body, bodyStartLine, renderNoteMarkdownHtml]);
+
+  const annotationNoteRenderContext = useMemo(() => {
+    if (!doc) return null;
+    return {
+      entries,
+      sourcePath: doc.path,
+      resolveDownloadUrl: (relPath: string, inline?: boolean) =>
+        api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
+      embeddedNotes,
+      aliasesByPath,
+    };
+  }, [doc, entries, api, vaultId, embeddedNotes, aliasesByPath]);
+
+  const isMarkdownReadView = Boolean(doc && (!matchedNoteView || customViewBypass));
+  const noteAnnotations = useNoteAnnotations({
+    api,
+    hostId: storageHostId,
+    vaultId,
+    notePath: doc?.path ?? null,
+    mode,
+    isMarkdownReadView,
+    renderedHtml,
+    articleRef,
+    onApiError,
+  });
+  refreshAnnotationsRef.current = noteAnnotations.refreshAnnotations;
+
+  const handleAskAiFromSelection = useCallback(
+    (anchor: NoteSelectionAnchor) => {
+      const extracted = locateSelectionLinesInMarkdown(draftRef.current, anchor.exact, anchor.notePath);
+      if (extracted) {
+        setNoteSelection(extracted);
+        setSelectionChipDismissed(false);
+      } else {
+        setNoteSelection({
+          notePath: anchor.notePath,
+          text: anchor.exact,
+          startLine: null,
+          endLine: null,
+        });
+        setSelectionChipDismissed(false);
+      }
+      setChatPanelOpen(true);
+    },
+    [],
+  );
+
+  const handleAskAiFromAnnotation = useCallback(
+    (ann: NoteAnnotation) => {
+      const targetPath = doc?.path;
+      if (!targetPath) return;
+      noteAnnotations.closePopover();
+      const extracted = locateSelectionLinesInMarkdown(draftRef.current, ann.quote.exact, targetPath);
+      if (extracted) {
+        setNoteSelection(extracted);
+        setSelectionChipDismissed(false);
+      } else if (ann.quote.exact) {
+        setNoteSelection({
+          notePath: targetPath,
+          text: ann.quote.exact,
+          startLine: null,
+          endLine: null,
+        });
+        setSelectionChipDismissed(false);
+      }
+      setChatPanelOpen(true);
+    },
+    [doc?.path, noteAnnotations],
+  );
 
   useEffect(() => {
     if (mode !== 'read') return;
@@ -4761,7 +4868,10 @@ export function NotesVaultPage({
         : 'normal';
   const showDesktopDockedBacklinks =
     isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
-  const rightDockOpen = showDesktopDockedOutline || showDesktopDockedBacklinks;
+  const showDesktopDockedAnnotations =
+    isDesktop && Boolean(doc) && !matchedVirtualView && !loadingNote && annotationsOpen;
+  const rightDockOpen =
+    showDesktopDockedOutline || showDesktopDockedBacklinks || showDesktopDockedAnnotations;
   const rightDockOverlay = isDesktop && !isWidePane;
   const rightDockWidth = rightDockOpen && !rightDockOverlay ? outlinePref.width : 0;
 
@@ -5557,6 +5667,24 @@ export function NotesVaultPage({
           </button>
         )}
 
+        {doc && (
+          <button
+            type="button"
+            className={`notes-btn small${annotationsOpen ? ' primary' : ''}`}
+            data-testid="notes-annotations-toggle-btn"
+            onClick={toggleAnnotations}
+            aria-expanded={annotationsOpen}
+            aria-label="Toggle annotations"
+            title="Toggle Annotations panel"
+          >
+            <Icon name="highlighter" size={14} />
+            {showToolbarLabels && <span>Annotations</span>}
+            {noteAnnotations.annotations.length > 0 && (
+              <span className="notes-topbar-count">{noteAnnotations.annotations.length}</span>
+            )}
+          </button>
+        )}
+
         {vault && (
           <button
             type="button"
@@ -6076,6 +6204,57 @@ export function NotesVaultPage({
                           </div>
                         </div>
                       )}
+                      {noteAnnotations.sidecarState === 'invalid' && (
+                        <div
+                          className="pa-ann-invalid-banner pa-ann-note-banner"
+                          role="alert"
+                          data-testid="pa-ann-note-invalid-banner"
+                        >
+                          <Icon name="alert-triangle" size={14} />
+                          <div className="pa-ann-invalid-banner-text">
+                            <strong>Annotations file can&apos;t be read; not modified.</strong>
+                            {noteAnnotations.sidecarError && <span>{noteAnnotations.sidecarError}</span>}
+                          </div>
+                        </div>
+                      )}
+                      {noteAnnotations.error && (
+                        <div
+                          className="pa-ann-error-banner pa-ann-note-banner"
+                          role="alert"
+                          data-testid="pa-ann-note-error-banner"
+                        >
+                          <span>{noteAnnotations.error}</span>
+                          <button
+                            type="button"
+                            className="pa-ann-icon-btn"
+                            aria-label="Dismiss annotation error"
+                            onClick={noteAnnotations.dismissError}
+                          >
+                            <Icon name="close" size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {noteAnnotations.reattachingAnnotation && (
+                        <div
+                          className="pa-ann-reattach-banner pa-ann-note-banner"
+                          role="status"
+                          data-testid="pa-ann-note-reattach-banner"
+                        >
+                          <span>
+                            Select text in this note to re-attach “
+                            {noteAnnotations.reattachingAnnotation.title ||
+                              noteAnnotations.reattachingAnnotation.quote.exact.slice(0, 60)}
+                            ”.
+                          </span>
+                          <button
+                            type="button"
+                            className="pa-ann-link-btn"
+                            onClick={noteAnnotations.cancelReattach}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
                       {parsedFrontmatter.properties.length > 0 && (
                         <FrontmatterPropertiesCard
                           properties={parsedFrontmatter.properties}
@@ -6098,10 +6277,76 @@ export function NotesVaultPage({
                         onArticleClick={handleArticleClick}
                         onArticleAuxClick={handleArticleAuxClick}
                         onArticleMouseDown={handleArticleMouseDown}
+                        onArticleKeyDown={noteAnnotations.handleMarkKeyDown}
+                        onArticlePointerOver={noteAnnotations.handleMarkPointerOver}
+                        onArticlePointerOut={noteAnnotations.handleMarkPointerOut}
                         onMouseUp={captureArticleSelection}
                         onKeyUp={captureArticleSelection}
                         onNavigateNote={(target, heading) => void handleLinkNavigation(target, heading)}
                       />
+                      {noteAnnotations.inlineHosts.map((host) => (
+                        <InlineCalloutCard
+                          key={`${host.annotationId}-${host.annotation.updatedAt}`}
+                          annotation={host.annotation}
+                          hostEl={host.hostEl}
+                          busy={noteAnnotations.busy}
+                          readOnly={noteAnnotations.sidecarState === 'invalid'}
+                          noteRenderContext={annotationNoteRenderContext}
+                          onSwitchToPopover={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
+                          onEdit={noteAnnotations.editAnnotation}
+                          onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                        />
+                      ))}
+                      <AnnotationSelectionBar
+                        containerRef={articleRef}
+                        vaultId={vaultId}
+                        notePath={doc.path}
+                        noteTitle={doc.name}
+                        readOnly={noteAnnotations.sidecarState === 'invalid'}
+                        reattachingAnnotation={noteAnnotations.reattachingAnnotation}
+                        onQuickHighlight={(color, anchor) => void noteAnnotations.createHighlight(color, anchor)}
+                        onStartCompose={noteAnnotations.startCompose}
+                        onAskAi={handleAskAiFromSelection}
+                        onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
+                        onCancelReattach={noteAnnotations.cancelReattach}
+                      />
+                      {noteAnnotations.popoverState && (
+                        <AnnotationPopover
+                          annotations={noteAnnotations.popoverState.annIds
+                            .map((id) => noteAnnotations.annotations.find((a) => a.id === id))
+                            .filter((a): a is NoteAnnotation => Boolean(a))}
+                          activeId={noteAnnotations.popoverState.activeId}
+                          mode={noteAnnotations.popoverState.mode}
+                          isSecondary={noteAnnotations.popoverState.isSecondary}
+                          anchorRect={noteAnnotations.popoverState.anchorRect}
+                          busy={noteAnnotations.busy}
+                          readOnly={noteAnnotations.sidecarState === 'invalid'}
+                          noteRenderContext={annotationNoteRenderContext}
+                          onSelectAnnotation={noteAnnotations.selectPopoverAnnotation}
+                          onRecolor={(ann, color) => void noteAnnotations.recolorAnnotation(ann, color)}
+                          onToggleDisplayMode={(ann) => void noteAnnotations.toggleDisplayMode(ann)}
+                          onEdit={noteAnnotations.editAnnotation}
+                          onAskAi={handleAskAiFromAnnotation}
+                          onDelete={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                          onClose={noteAnnotations.closePopover}
+                          onPointerEnterPopover={noteAnnotations.onPointerEnterPopover}
+                          onPointerLeavePopover={noteAnnotations.onPointerLeavePopover}
+                        />
+                      )}
+                      {noteAnnotations.composerState && (
+                        <AnnotationComposer
+                          mode={noteAnnotations.composerState.mode}
+                          initialKind={noteAnnotations.composerState.initialKind}
+                          quoteExact={noteAnnotations.composerState.quoteExact}
+                          anchor={noteAnnotations.composerState.anchor}
+                          existing={noteAnnotations.composerState.existing}
+                          anchorRect={noteAnnotations.composerState.anchorRect}
+                          busy={noteAnnotations.busy}
+                          error={noteAnnotations.composerState.error}
+                          onSubmit={noteAnnotations.submitComposer}
+                          onCancel={noteAnnotations.cancelComposer}
+                        />
+                      )}
                     </>
                   )}
                 </div>
@@ -6243,16 +6488,19 @@ export function NotesVaultPage({
           <NotesRightDock
             showOutline={showDesktopDockedOutline}
             showBacklinks={showDesktopDockedBacklinks}
+            showAnnotations={showDesktopDockedAnnotations}
             activeTab={rightDockTab}
             onSelectTab={setRightDockTab}
             width={outlinePref.width}
             onResizeWidth={handleResizeRightDock}
             outlineCount={outlineHeadings.length}
             backlinksCount={(backlinks?.linkedCount ?? 0) + (backlinks?.unlinkedCount ?? 0)}
+            annotationsCount={noteAnnotations.annotations.length}
             overlay={rightDockOverlay}
             onDismissOverlay={() => {
               if (showDesktopDockedOutline) updateOutlinePref((prev) => ({ ...prev, open: false }));
               if (showDesktopDockedBacklinks) setBacklinksOpen(false);
+              if (showDesktopDockedAnnotations) setAnnotationsOpen(false);
             }}
             renderOutline={(inTabbedDock) => (
               <NoteOutlinePanel
@@ -6280,6 +6528,36 @@ export function NotesVaultPage({
                 iconsData={iconsData}
                 onToggleOpen={() => setBacklinksOpen(false)}
                 onOpenNote={(target) => void openNoteDirect(target, { mode: 'permanent' })}
+              />
+            )}
+            renderAnnotations={(inTabbedDock) => (
+              <AnnotationsPanel
+                variant="docked"
+                inTabbedDock={inTabbedDock}
+                annotations={noteAnnotations.annotations}
+                resolved={noteAnnotations.resolved}
+                orphaned={noteAnnotations.orphaned}
+                annotationsVisible={noteAnnotations.annotationsVisible}
+                sidecarState={noteAnnotations.sidecarState}
+                sidecarError={noteAnnotations.sidecarError}
+                error={noteAnnotations.error}
+                loading={noteAnnotations.loading}
+                busy={noteAnnotations.busy}
+                reattachingAnnotation={noteAnnotations.reattachingAnnotation}
+                onToggleAnnotationsVisible={noteAnnotations.toggleAnnotationsVisible}
+                onFocusAnnotation={(ann) => {
+                  if (mode !== 'read') void handleSelectMode('read');
+                  noteAnnotations.focusAnnotation(ann);
+                }}
+                onEditAnnotation={noteAnnotations.editAnnotation}
+                onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+                onStartReattach={(ann) => {
+                  if (mode !== 'read') void handleSelectMode('read');
+                  noteAnnotations.startReattach(ann);
+                }}
+                onCancelReattach={noteAnnotations.cancelReattach}
+                onDismissError={noteAnnotations.dismissError}
+                onClose={() => setAnnotationsOpen(false)}
               />
             )}
           />
@@ -6540,6 +6818,41 @@ export function NotesVaultPage({
           onSelectHeading={handleSelectOutlineHeading}
           onChangeLevelPref={handleChangeOutlineLevelPref}
           onClose={() => updateOutlinePref((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
+      {!isDesktop && doc && annotationsOpen && (
+        <AnnotationsPanel
+          variant="sheet"
+          annotations={noteAnnotations.annotations}
+          resolved={noteAnnotations.resolved}
+          orphaned={noteAnnotations.orphaned}
+          annotationsVisible={noteAnnotations.annotationsVisible}
+          sidecarState={noteAnnotations.sidecarState}
+          sidecarError={noteAnnotations.sidecarError}
+          error={noteAnnotations.error}
+          loading={noteAnnotations.loading}
+          busy={noteAnnotations.busy}
+          reattachingAnnotation={noteAnnotations.reattachingAnnotation}
+          onToggleAnnotationsVisible={noteAnnotations.toggleAnnotationsVisible}
+          onFocusAnnotation={(ann) => {
+            setAnnotationsOpen(false);
+            if (mode !== 'read') void handleSelectMode('read');
+            noteAnnotations.focusAnnotation(ann);
+          }}
+          onEditAnnotation={(ann) => {
+            setAnnotationsOpen(false);
+            noteAnnotations.editAnnotation(ann);
+          }}
+          onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
+          onStartReattach={(ann) => {
+            setAnnotationsOpen(false);
+            if (mode !== 'read') void handleSelectMode('read');
+            noteAnnotations.startReattach(ann);
+          }}
+          onCancelReattach={noteAnnotations.cancelReattach}
+          onDismissError={noteAnnotations.dismissError}
+          onClose={() => setAnnotationsOpen(false)}
         />
       )}
 

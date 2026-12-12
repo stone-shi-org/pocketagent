@@ -3,6 +3,7 @@ import {
   type KeyboardEventHandler,
   type MouseEventHandler,
   type MutableRefObject,
+  type PointerEventHandler,
   type RefObject,
 } from 'react';
 import {
@@ -333,6 +334,9 @@ export interface NoteReadContentProps {
   onArticleClick?: MouseEventHandler<HTMLElement>;
   onArticleAuxClick?: MouseEventHandler<HTMLElement>;
   onArticleMouseDown?: MouseEventHandler<HTMLElement>;
+  onArticleKeyDown?: KeyboardEventHandler<HTMLElement>;
+  onArticlePointerOver?: PointerEventHandler<HTMLElement>;
+  onArticlePointerOut?: PointerEventHandler<HTMLElement>;
   onMouseUp?: MouseEventHandler<HTMLElement>;
   onKeyUp?: KeyboardEventHandler<HTMLElement>;
   onNavigateNote?: (targetPath: string, heading?: string) => void;
@@ -359,6 +363,9 @@ export function NoteReadContent({
   onArticleClick,
   onArticleAuxClick,
   onArticleMouseDown,
+  onArticleKeyDown,
+  onArticlePointerOver,
+  onArticlePointerOut,
   onMouseUp,
   onKeyUp,
   onNavigateNote,
@@ -373,6 +380,9 @@ export function NoteReadContent({
         onClick={onArticleClick}
         onAuxClick={onArticleAuxClick}
         onMouseDown={onArticleMouseDown}
+        onKeyDown={onArticleKeyDown}
+        onPointerOver={onArticlePointerOver}
+        onPointerOut={onArticlePointerOut}
         onMouseUp={onMouseUp}
         onKeyUp={onKeyUp}
         dangerouslySetInnerHTML={{ __html: renderedFullHtml }}

@@ -6,22 +6,25 @@ import {
 } from '../notes/outline-panel-pref.js';
 import { Icon } from './Icon.js';
 
-export type NotesRightDockTab = 'outline' | 'backlinks';
+export type NotesRightDockTab = 'outline' | 'backlinks' | 'annotations';
 
 export interface NotesRightDockProps {
   showOutline: boolean;
   showBacklinks: boolean;
+  showAnnotations?: boolean;
   activeTab: NotesRightDockTab;
   onSelectTab: (tab: NotesRightDockTab) => void;
   width: number;
   onResizeWidth: (width: number) => void;
   outlineCount: number;
   backlinksCount: number;
+  annotationsCount?: number;
   /** Narrow desktop mode: float over the right edge of the note instead of squeezing the editor. */
   overlay?: boolean;
   onDismissOverlay?: () => void;
   renderOutline: (inTabbedDock: boolean) => JSX.Element;
   renderBacklinks: (inTabbedDock: boolean) => JSX.Element;
+  renderAnnotations?: (inTabbedDock: boolean) => JSX.Element;
 }
 
 /**
@@ -33,16 +36,19 @@ export interface NotesRightDockProps {
 export function NotesRightDock({
   showOutline,
   showBacklinks,
+  showAnnotations = false,
   activeTab,
   onSelectTab,
   width,
   onResizeWidth,
   outlineCount,
   backlinksCount,
+  annotationsCount = 0,
   overlay = false,
   onDismissOverlay,
   renderOutline,
   renderBacklinks,
+  renderAnnotations,
 }: NotesRightDockProps): JSX.Element | null {
   const [resizing, setResizing] = useState(false);
   const rafRef = useRef<number | null>(null);
@@ -110,14 +116,18 @@ export function NotesRightDock({
     [width, onResizeWidth],
   );
 
-  if (!showOutline && !showBacklinks) return null;
+  const canShowAnnotations = Boolean(showAnnotations && renderAnnotations);
+  const openTabs: NotesRightDockTab[] = [];
+  if (showOutline) openTabs.push('outline');
+  if (showBacklinks) openTabs.push('backlinks');
+  if (canShowAnnotations) openTabs.push('annotations');
 
-  const tabbed = showOutline && showBacklinks;
-  const resolvedTab: NotesRightDockTab = tabbed
+  if (openTabs.length === 0) return null;
+
+  const tabbed = openTabs.length > 1;
+  const resolvedTab: NotesRightDockTab = openTabs.includes(activeTab)
     ? activeTab
-    : showOutline
-      ? 'outline'
-      : 'backlinks';
+    : openTabs[0]!;
 
   return (
     <>
@@ -159,33 +169,54 @@ export function NotesRightDock({
 
       {tabbed && (
         <div className="notes-right-dock-tabs" role="tablist" aria-label="Right panel tabs">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={resolvedTab === 'outline'}
-            className={`notes-right-dock-tab${resolvedTab === 'outline' ? ' active' : ''}`}
-            onClick={() => onSelectTab('outline')}
-          >
-            <Icon name="outline" size={13} />
-            <span>Outline</span>
-            <span className="project-count">{outlineCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={resolvedTab === 'backlinks'}
-            className={`notes-right-dock-tab${resolvedTab === 'backlinks' ? ' active' : ''}`}
-            onClick={() => onSelectTab('backlinks')}
-          >
-            <Icon name="link" size={13} />
-            <span>Backlinks</span>
-            <span className="project-count">{backlinksCount}</span>
-          </button>
+          {showOutline && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={resolvedTab === 'outline'}
+              className={`notes-right-dock-tab${resolvedTab === 'outline' ? ' active' : ''}`}
+              onClick={() => onSelectTab('outline')}
+            >
+              <Icon name="outline" size={13} />
+              <span>Outline</span>
+              <span className="project-count">{outlineCount}</span>
+            </button>
+          )}
+          {showBacklinks && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={resolvedTab === 'backlinks'}
+              className={`notes-right-dock-tab${resolvedTab === 'backlinks' ? ' active' : ''}`}
+              onClick={() => onSelectTab('backlinks')}
+            >
+              <Icon name="link" size={13} />
+              <span>Backlinks</span>
+              <span className="project-count">{backlinksCount}</span>
+            </button>
+          )}
+          {canShowAnnotations && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={resolvedTab === 'annotations'}
+              className={`notes-right-dock-tab${resolvedTab === 'annotations' ? ' active' : ''}`}
+              onClick={() => onSelectTab('annotations')}
+            >
+              <Icon name="highlighter" size={13} />
+              <span>Annotations</span>
+              <span className="project-count">{annotationsCount}</span>
+            </button>
+          )}
         </div>
       )}
 
       <div className="notes-right-dock-body">
-        {resolvedTab === 'outline' ? renderOutline(tabbed) : renderBacklinks(tabbed)}
+        {resolvedTab === 'outline'
+          ? renderOutline(tabbed)
+          : resolvedTab === 'backlinks'
+            ? renderBacklinks(tabbed)
+            : renderAnnotations?.(tabbed)}
       </div>
     </aside>
     </>

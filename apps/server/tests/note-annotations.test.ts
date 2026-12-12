@@ -1176,4 +1176,50 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
       expect(isAllowedProvisionRoute(m, `/api/notes/vaults/v1/annotations/${annId}`)).toBe(false);
     }
   });
+
+  it('PA-282: PATCH re-attaches an annotation anchor while preserving ULID id', async () => {
+    const { app, vault } = await createVaultWithNotes({
+      'Reattach.md': '# Reattach\n\nOriginal phrase here.\n\nReplacement target sentence.\n',
+    });
+
+    const createRes = await app.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/annotations`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Reattach.md',
+        baseVersion: null,
+        kind: 'remark',
+        color: 'blue',
+        body: 'Important remark to preserve.',
+        quote: { exact: 'Original phrase', prefix: '', suffix: ' here.' },
+        startOffset: 10,
+        endOffset: 25,
+        headingAnchor: 'reattach',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = NoteAnnotationMutationResponse.parse(createRes.json());
+
+    const reattachRes = await app.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/annotations/${created.annotation.id}`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        path: 'Reattach.md',
+        baseVersion: created.version,
+        quote: { exact: 'Replacement target', prefix: 'here.\n\n', suffix: ' sentence.' },
+        startOffset: 33,
+        endOffset: 51,
+        headingAnchor: 'reattach',
+      },
+    });
+    expect(reattachRes.statusCode).toBe(200);
+    const reattached = NoteAnnotationMutationResponse.parse(reattachRes.json());
+    expect(reattached.annotation.id).toBe(created.annotation.id);
+    expect(reattached.annotation.body).toBe('Important remark to preserve.');
+    expect(reattached.annotation.quote.exact).toBe('Replacement target');
+    expect(reattached.annotation.startOffset).toBe(33);
+    expect(reattached.annotation.endOffset).toBe(51);
+  });
 });
