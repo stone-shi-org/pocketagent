@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
@@ -16,6 +17,7 @@ import {
   NoteCaptureRequest,
   NoteRenamePreviewRequest,
   NoteRenameRequest,
+  NoteTranslateRequest,
   NotesSearchRequest,
   OpenPeriodicNoteRequest,
   PatchVaultConfigRequest,
@@ -32,6 +34,7 @@ import {
   UpdateVaultRequest,
   UploadCustomIconRequest,
   VaultIconSvgBatchRequest,
+  buildTranslateMessages,
   type NoteVaultListResponse,
   type RescanVaultResponse,
   type SetNotePinResponse,
@@ -1269,6 +1272,109 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       return noStore(reply).send(res);
     } catch (err) {
       return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-286 (Notes Annotations 6/6): Context-aware Fast AI selection translate ----
+  app.post('/api/notes/vaults/:id/translate', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const vault = await app.pocket.notesVaults.getVault(id);
+    if (!vault) {
+      return noStore(reply)
+        .code(404)
+        .send({ error: { code: 'not_found', message: 'Notes vault not found.' } });
+    }
+
+    const parsed = NoteTranslateRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid translate request.',
+        },
+      });
+    }
+
+    const target = app.pocket.plannerChats.resolveFastPromptTarget({
+      requireChatCapability: true,
+      retry: false,
+    });
+    if (!target) {
+      return noStore(reply).code(503).send({
+        error: {
+          code: 'not_configured',
+          message: 'No chat-capable AI model is configured in Settings → Providers & Models.',
+        },
+      });
+    }
+
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const messages = buildTranslateMessages({
+      text: parsed.data.text,
+      targetLanguage: parsed.data.targetLanguage,
+      context: parsed.data.context ?? null,
+      nonce,
+    });
+
+    const abortController = new AbortController();
+    const stream = openSseStream(request, reply, {
+      onClose: () => {
+        activeStreams.delete(stream);
+        abortController.abort();
+      },
+    });
+    activeStreams.add(stream);
+
+    try {
+      let sawDone = false;
+      for await (const evt of app.pocket.plannerChats.streamFastPrompt({
+        target,
+        messages,
+        signal: abortController.signal,
+      })) {
+        if (abortController.signal.aborted || stream.closed) break;
+        if (evt.type === 'text_delta') {
+          stream.write({ delta: evt.text });
+        } else if (evt.type === 'done') {
+          sawDone = true;
+          stream.write({
+            done: true,
+            model: evt.label || evt.modelId,
+            slot: evt.slot,
+          });
+        }
+      }
+      if (!sawDone && !abortController.signal.aborted && !stream.closed) {
+        stream.write({
+          done: true,
+          model: target.label || target.modelId,
+          slot: target.slot,
+        });
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted && !stream.closed) {
+        // Never log selection, context, or translation content (ids, lengths, model only).
+        const contextChars =
+          (parsed.data.context?.articleTitle?.length ?? 0) +
+          (parsed.data.context?.sectionHeading?.length ?? 0) +
+          (parsed.data.context?.surroundingText?.length ?? 0);
+        request.log.warn(
+          {
+            vaultId: id,
+            textLength: parsed.data.text.length,
+            contextLength: contextChars,
+            targetLanguage: parsed.data.targetLanguage,
+            modelId: target.modelId,
+          },
+          'note selection translate failed',
+        );
+        const message = err instanceof Error ? err.message : 'Translation failed.';
+        stream.write({ error: message });
+      }
+    } finally {
+      activeStreams.delete(stream);
+      stream.end();
     }
   });
 

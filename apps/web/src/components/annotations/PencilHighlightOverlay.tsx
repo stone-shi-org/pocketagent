@@ -17,6 +17,7 @@ export interface PencilHighlightOverlayProps {
   onConvertToRemark: () => void;
   onConvertToCallout: () => void;
   onAskAi: () => void;
+  onTranslate?: () => void;
   onUndo: () => void;
   onDismiss: () => void;
 }
@@ -29,6 +30,7 @@ export function PencilHighlightOverlay({
   onConvertToRemark,
   onConvertToCallout,
   onAskAi,
+  onTranslate,
   onUndo,
   onDismiss,
 }: PencilHighlightOverlayProps): JSX.Element {
@@ -81,6 +83,12 @@ export function PencilHighlightOverlay({
             <Icon name="sparkles" size={12} />
             <span>Ask AI</span>
           </button>
+          {onTranslate && (
+            <button type="button" className="pa-selection-btn" onClick={onTranslate}>
+              <Icon name="languages" size={12} />
+              <span>Translate</span>
+            </button>
+          )}
           <button type="button" className="pa-selection-btn" onClick={onUndo}>
             <Icon name="undo" size={12} />
             <span>Undo</span>

@@ -102,6 +102,7 @@ export type IconName =
   | 'sketch'
   | 'page-ink'
   | 'monitor-smartphone'
+  | 'languages'
   | 'settings';
 
 interface Props {
@@ -863,6 +864,17 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M10 19v-3.96 3.15" />
       <path d="M7 19h5" />
       <rect width="6" height="10" x="16" y="12" rx="2" />
+    </>
+  ),
+  // PA-286: Languages glyph for context-aware selection Translate action.
+  languages: (
+    <>
+      <path d="m5 8 6 6" />
+      <path d="m4 14 6-6 2-3" />
+      <path d="M2 5h12" />
+      <path d="M7 2h1" />
+      <path d="m22 22-5-10-5 10" />
+      <path d="M14 18h6" />
     </>
   ),
   settings: (

@@ -187,6 +187,7 @@ describe('PA-285: Apple Pencil swipe-to-highlight & quick pill', () => {
         onConvertToRemark={() => {}}
         onConvertToCallout={() => {}}
         onAskAi={() => {}}
+        onTranslate={() => {}}
         onUndo={() => {}}
         onDismiss={() => {}}
       />,
@@ -197,6 +198,7 @@ describe('PA-285: Apple Pencil swipe-to-highlight & quick pill', () => {
     expect(html).toContain('+ Remark');
     expect(html).toContain('+ Callout');
     expect(html).toContain('Ask AI');
+    expect(html).toContain('Translate');
     expect(html).toContain('Undo');
     expect(html).toContain('data-annotation-ui="true"');
   });

@@ -75,6 +75,7 @@ export interface AnnotationComposerState {
   quoteExact: string;
   anchor?: NoteSelectionAnchor | null;
   existing?: NoteAnnotation | null;
+  initialBody?: string;
   anchorRect: AnchoredRect | null;
   error: string | null;
 }
@@ -288,7 +289,12 @@ export interface UseNoteAnnotationsReturn {
   ) => Promise<NoteAnnotation | null>;
   upsertInkAnnotation: (opts: UpsertInkAnnotationOptions) => void;
   updateInkTitle: (ann: NoteAnnotation, title: string | null) => void;
-  startCompose: (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect) => void;
+  startCompose: (
+    kind: 'remark' | 'callout',
+    anchor: NoteSelectionAnchor,
+    rect?: AnchoredRect,
+    initialBody?: string,
+  ) => void;
   editAnnotation: (ann: NoteAnnotation, overrideKind?: 'remark' | 'callout') => void;
   submitComposer: (payload: AnnotationComposerSubmitPayload) => Promise<void>;
   cancelComposer: () => void;
@@ -974,7 +980,7 @@ export function useNoteAnnotations({
   );
 
   const startCompose = useCallback(
-    (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect) => {
+    (kind: 'remark' | 'callout', anchor: NoteSelectionAnchor, rect?: AnchoredRect, initialBody?: string) => {
       if (sidecarState === 'invalid') return;
       setPopoverState(null);
       setComposerState({
@@ -982,6 +988,7 @@ export function useNoteAnnotations({
         initialKind: kind,
         quoteExact: anchor.exact,
         anchor,
+        ...(initialBody !== undefined ? { initialBody } : {}),
         anchorRect: rect ?? null,
         error: null,
       });

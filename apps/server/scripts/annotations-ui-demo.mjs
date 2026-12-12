@@ -688,6 +688,27 @@ try {
     'All 5 annotations followed renamed note in DOM and dock',
   );
 
+  // PA-286: Before any chat-capable model is configured, TranslatePopover shows a clear message.
+  heading('Desktop (PA-286): Unconfigured model shows clear error in TranslatePopover');
+  await selectTextInReader(page, 'smooth shard skew');
+  check(
+    await until(async () => await page.locator('.pa-selection-bar button', { hasText: 'Translate' }).isVisible()),
+    'Selection bar showed Translate button in Read mode',
+  );
+  await page.locator('.pa-selection-bar button', { hasText: 'Translate' }).click();
+  check(
+    await until(async () => {
+      const err = page.locator('[data-testid="pa-translate-popover"] .pa-translate-error');
+      return (await err.isVisible().catch(() => false)) && ((await err.textContent()) || '').includes('No chat-capable AI model');
+    }, 6000),
+    'TranslatePopover showed clear error message when no chat-capable model is configured',
+  );
+  await page.keyboard.press('Escape');
+  check(
+    await until(async () => !(await page.locator('[data-testid="pa-translate-popover"]').isVisible().catch(() => false)), 4000),
+    'Escape closed TranslatePopover cleanly',
+  );
+
   // 8. PA-284: Fake LLM — Select -> Ask AI -> Annotate -> appears live on note
   heading('Desktop (PA-284): Select -> Ask AI -> Annotate -> appears on note');
   fakeLlmServer = http.createServer(async (req, res) => {
@@ -717,6 +738,22 @@ try {
       res.write('data: [DONE]\n\n');
       res.end();
     };
+
+    const systemMsg = typeof messages[0]?.content === 'string' ? messages[0].content : '';
+    if (systemMsg.includes('Automatically detect the source language')) {
+      let translated = '一致性哈希使用虚拟节点将键映射到环上。';
+      if (systemMsg.includes('into Japanese')) {
+        translated = '一貫性ハッシュは仮想ノードを使用してキーをリングにマップします。';
+      } else if (systemMsg.includes('into Spanish')) {
+        translated = 'El hashing consistente asigna claves a un anillo usando nodos virtuales.';
+      }
+      sendSse([
+        { choices: [{ delta: { content: 'From: English\n---\n' }, finish_reason: null }] },
+        { choices: [{ delta: { content: translated }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+      return;
+    }
 
     if (lastUserText.includes('Propose an annotation for linearizable visibility')) {
       if (!hasToolResultAfterLastUser) {
@@ -785,6 +822,20 @@ try {
     body: JSON.stringify({ baseUrl: `http://127.0.0.1:${fakeLlmPort}/v1` }),
   });
   check(settingsPatch.ok, 'Configured fake OpenAI-compatible LLM for Pocket Agent', `HTTP ${settingsPatch.status}`);
+  const demoFastModelRes = await fetch(`${BASE}/api/planner/models`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: BASE, cookie },
+    body: JSON.stringify({ modelId: 'demo-fast-model', label: 'Demo Fast', capabilities: ['chat'] }),
+  });
+  const demoFastModel = demoFastModelRes.ok ? await demoFastModelRes.json() : null;
+  if (demoFastModel?.id) {
+    await fetch(`${BASE}/api/planner/settings`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', origin: BASE, cookie },
+      body: JSON.stringify({ titleModelId: demoFastModel.id }),
+    });
+  }
+  check(Boolean(demoFastModel?.id), 'Configured Fast AI model for note translation');
 
   // Create a vault-attached Pocket Agent chat so opening Ask AI lands right in chat
   const wsListRes = await fetch(`${BASE}/api/planner/workspaces`, { headers: { cookie } });
@@ -896,11 +947,51 @@ try {
     'Persisted sidecar contains source="agent" annotation on "linearizable visibility"',
   );
 
-  // Close floating chat panel before Live/Source checks
+  // Close floating chat panel before Translate & Live/Source checks
   const minBtn = page.locator('button[aria-label="Minimize AI chat"]').first();
   if (await minBtn.isVisible().catch(() => false)) {
     await minBtn.click();
   }
+
+  // 9b. PA-286: Desktop Read-mode Translate -> stream -> change language -> Copy -> Esc -> persistence
+  heading('Desktop (PA-286): Selection TranslatePopover stream, language change, Copy, Esc');
+  await selectTextInReader(page, 'smooth shard skew');
+  await page.locator('.pa-selection-bar button', { hasText: 'Translate' }).click();
+  check(
+    await until(async () => {
+      const pop = page.locator('[data-testid="pa-translate-popover"]');
+      if (!(await pop.isVisible().catch(() => false))) return false;
+      const txt = (await pop.textContent()) || '';
+      return txt.includes('English (auto)') && txt.includes('一致性哈希使用虚拟节点将键映射到环上。') && txt.includes('Fast · Demo Fast');
+    }, 8000),
+    'TranslatePopover streamed Chinese (Simplified) translation with detected source language and Fast · Demo Fast badge',
+  );
+  await page.locator('[data-testid="pa-translate-popover"] select[aria-label="Translate to language"]').selectOption('ja');
+  check(
+    await until(async () => {
+      const resTxt = (await page.locator('[data-testid="pa-translate-popover"] .pa-translate-result').textContent().catch(() => '')) || '';
+      return resTxt.includes('一貫性ハッシュは仮想ノードを使用してキーをリングにマップします。');
+    }, 8000),
+    'Changing To language re-ran translation to Japanese',
+  );
+  await page.locator('[data-testid="pa-translate-popover"] button', { hasText: 'Copy' }).click();
+  check(
+    await until(async () => await page.locator('[data-testid="pa-translate-popover"] button', { hasText: 'Copied' }).isVisible(), 4000),
+    'Copy button copied translation and flipped to Copied',
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'pa286-desktop-translate-popover.png') });
+  await page.keyboard.press('Escape');
+  check(
+    await until(async () => !(await page.locator('[data-testid="pa-translate-popover"]').isVisible().catch(() => false)), 4000),
+    'Escape dismissed TranslatePopover',
+  );
+
+  // Reload page and confirm target language persisted across reload before Live/Source checks
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  check(
+    await until(async () => (await page.locator('article.notes-reader').isVisible()) && (await page.locator('mark[data-pa-ann-mark="1"]').count()) >= 6, 8000),
+    'Reloaded note in Read mode with annotations painted',
+  );
 
   // 10. PA-283: Desktop Live & Source modes — no-op byte-identity & zero sidecar write
   heading('Desktop (PA-283): Live & Source mode decorations + byte-identical no-op (zero sidecar write)');
@@ -965,6 +1056,20 @@ try {
     'Re-entered Live mode for editing test',
   );
 
+  await page.evaluate((needle) => {
+    const content = document.querySelector('.cm-content');
+    if (!content) return;
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if ((cur.textContent || '').includes(needle.split(' ')[0])) {
+        cur.parentElement?.scrollIntoView({ block: 'center' });
+        break;
+      }
+    }
+  }, 'transient network partitions');
+  await sleep(150);
+
   // Select an un-annotated phrase "transient network partitions" using a real mouse drag inside CodeMirror 6 `.cm-content`
   const dragBox = await page.evaluate((needle) => {
     const content = document.querySelector('.cm-content');
@@ -1009,6 +1114,37 @@ try {
   check(
     await until(async () => await page.locator('.pa-selection-bar').isVisible(), 8000),
     'Desktop selection bar appeared for Live Preview editor selection',
+  );
+  check(
+    await page.locator('.pa-selection-bar button', { hasText: 'Translate' }).isVisible(),
+    'Live mode AnnotationSelectionBar exposed Translate action',
+  );
+  await page.locator('.pa-selection-bar button', { hasText: 'Translate' }).click();
+  check(
+    await until(async () => {
+      const pop = page.locator('[data-testid="pa-translate-popover"]');
+      if (!(await pop.isVisible().catch(() => false))) return false;
+      const val = await pop.locator('select[aria-label="Translate to language"]').inputValue();
+      const txt = (await pop.locator('.pa-translate-result').textContent().catch(() => '')) || '';
+      return val === 'ja' && txt.includes('一貫性ハッシュ');
+    }, 8000),
+    'Live mode TranslatePopover preserved persisted Japanese choice across reload and streamed output',
+  );
+  // Click outside to close TranslatePopover, then re-select for Live highlight test
+  await page.mouse.click(Math.max(10, dragBox.x1 - 12), dragBox.y);
+  check(
+    await until(async () => !(await page.locator('[data-testid="pa-translate-popover"]').isVisible().catch(() => false)), 4000),
+    'Click outside dismissed TranslatePopover',
+  );
+  if (dragBox) {
+    await page.mouse.move(dragBox.x1, dragBox.y);
+    await page.mouse.down();
+    await page.mouse.move(dragBox.x2, dragBox.y, { steps: 8 });
+    await page.mouse.up();
+  }
+  check(
+    await until(async () => await page.locator('.pa-selection-bar').isVisible(), 8000),
+    'Re-selected in Live mode for highlight persistence test',
   );
   await page.locator('.pa-selection-bar button[aria-label="Highlight Pink"]').click();
   check(
@@ -1565,6 +1701,39 @@ try {
     'Phone coarse-pointer docked bottom selection bar appeared',
   );
   await phonePage.screenshot({ path: path.join(SHOTS, 'pa282-phone-selection-dock.png') });
+  check(
+    await phonePage.locator('.pa-selection-dock button', { hasText: 'Translate' }).isVisible(),
+    'Phone docked bottom selection bar exposed Translate action',
+  );
+  await phonePage.locator('.pa-selection-dock button', { hasText: 'Translate' }).click();
+  check(
+    await until(async () => {
+      const pop = phonePage.locator('[data-testid="pa-translate-popover"]');
+      if (!(await pop.isVisible().catch(() => false))) return false;
+      const txt = (await pop.locator('.pa-translate-result').textContent().catch(() => '')) || '';
+      return txt.includes('一致性哈希使用虚拟节点将键映射到环上。');
+    }, 8000),
+    'Phone TranslatePopover bottom sheet streamed translation',
+  );
+  const phoneSheetBox = await phonePage.locator('[data-testid="pa-translate-popover"]').boundingBox();
+  check(
+    Boolean(phoneSheetBox && phoneSheetBox.width >= 380 && phoneSheetBox.y + phoneSheetBox.height >= 800),
+    'Phone TranslatePopover rendered as full-width bottom sheet',
+    phoneSheetBox ? `${Math.round(phoneSheetBox.width)}px wide` : 'no box',
+  );
+  await phonePage.screenshot({ path: path.join(SHOTS, 'pa286-phone-translate-sheet.png') });
+  await phonePage.locator('[data-testid="pa-translate-popover"] button', { hasText: 'Close' }).click();
+  check(
+    await until(async () => !(await phonePage.locator('[data-testid="pa-translate-popover"]').isVisible().catch(() => false)), 4000),
+    'Close button dismissed phone TranslatePopover',
+  );
+
+  // Re-select text on phone -> 1-tap blue highlight
+  await selectTextInReader(phonePage, 'smooth shard skew', { touch: true });
+  check(
+    await until(async () => await phonePage.locator('.pa-selection-dock').isVisible()),
+    'Phone coarse-pointer docked bottom selection bar re-appeared',
+  );
   await phonePage.locator('.pa-selection-dock button[aria-label="Highlight Blue"]').click();
   check(
     await until(async () => (await phonePage.locator('mark[data-pa-ann-mark="1"].pa-ann-color-blue').count()) >= 1),

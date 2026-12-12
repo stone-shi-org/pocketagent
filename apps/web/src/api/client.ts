@@ -265,6 +265,8 @@ import type {
   NoteAnnotationsAllResponse,
   NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
+  NoteTranslateRequest,
+  NoteTranslateSseEvent,
   UpdateNoteAnnotationRequest,
   NoteRenameRequest,
   NoteRenameResponse,
@@ -2621,6 +2623,21 @@ export function createApiClient(endpoint: HostEndpoint) {
           method: 'DELETE',
           body: JSON.stringify(body),
         },
+      ),
+
+    /** PA-286 (Notes Annotations 6/6): Stream context-aware Fast AI translation for a note selection. */
+    translateNoteSelection: (
+      id: string,
+      body: NoteTranslateRequest,
+      onEvent: (event: NoteTranslateSseEvent) => void,
+      signal?: AbortSignal,
+    ): Promise<void> =>
+      streamSseAt<NoteTranslateSseEvent>(
+        endpoint,
+        `/api/notes/vaults/${encodeURIComponent(id)}/translate`,
+        body,
+        onEvent,
+        signal,
       ),
 
     /** PA-193 (Notes 6): Preview inbound link rewrites before confirming a rename or move. */

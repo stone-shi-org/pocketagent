@@ -29542,6 +29542,226 @@ mark.pa-ann-mark:focus-visible {
 }
 
 /* ============================================================================
+ * PA-286 (Notes Annotations 6/6): Context-aware Fast AI TranslatePopover
+ * ============================================================================ */
+
+.pa-translate-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 970;
+  pointer-events: none;
+}
+
+.pa-translate-popover {
+  pointer-events: auto;
+  position: fixed;
+  width: min(390px, calc(100vw - 24px));
+  max-height: min(440px, calc(var(--vv-height, 100dvh) - 72px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+}
+
+.pa-translate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pa-translate-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.pa-translate-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.pa-translate-fast-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.pa-translate-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pa-translate-from,
+.pa-translate-to {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.pa-translate-to {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.pa-translate-label {
+  color: var(--text-dim);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.pa-translate-detected {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pa-translate-arrow {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.pa-translate-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.pa-translate-source {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  padding: 6px 9px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--bg-elev);
+  border-radius: 0 6px 6px 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.pa-translate-body {
+  flex: 1 1 auto;
+  min-height: 54px;
+  overflow-y: auto;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.pa-translate-result {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pa-translate-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.pa-translate-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: pa-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes pa-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.pa-translate-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+.pa-translate-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pa-translate-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pa-translate-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .pa-translate-backdrop {
+    pointer-events: auto;
+    background: rgba(15, 23, 42, 0.32);
+  }
+
+  .pa-translate-popover {
+    left: 0 !important;
+    right: 0 !important;
+    top: auto !important;
+    bottom: var(--vv-kb-inset, 0px) !important;
+    width: 100%;
+    max-width: none;
+    max-height: calc(var(--vv-height, 100dvh) - 48px);
+    border-radius: 16px 16px 0 0;
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+  }
+
+  .pa-translate-select {
+    font-size: 16px;
+  }
+}
+
+/* ============================================================================
  * PA-284 (Notes Annotations 4/5): Ask AI -> Annotate & Approval Preview
  * ============================================================================ */
 

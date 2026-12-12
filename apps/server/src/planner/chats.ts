@@ -20,6 +20,7 @@ import {
   type GeminiLiveToolCallResult,
   type GeminiLiveTranscriptRequest,
   type NoteSelectionAnchor,
+  plannerModelHasCapability,
   type PageDeltaEvent,
   type PlannerChat,
   type PlannerContextPreviewResponse,
@@ -1000,6 +1001,18 @@ interface TurnPollRecord {
  * (`resolveApproval`), the same architecture phase 4 introduced; only the
  * transport carrying each step to the browser changed.
  */
+export interface FastPromptTarget {
+  modelId: string;
+  label: string;
+  slot: 'fast' | null;
+  provider: PlannerProviderRow;
+  client: PlannerLlmProvider;
+}
+
+export type FastPromptStreamEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'done'; content: string; modelId: string; label: string; slot: 'fast' | null };
+
 export class PlannerChatService {
   private readonly tools: readonly PlannerToolDefinition[];
   private readonly pendingTurns = new Map<string, PendingApproval>();
@@ -1612,6 +1625,120 @@ export class PlannerChatService {
   }
 
   /**
+   * Resolves a fast non-tool model + provider client (`modelRef` → `titleModelId`
+   * → `chat.lastModelId` → `workspace.defaultModelId` → first eligible catalog
+   * model). When `requireChatCapability` is true (used by note selection
+   * translation), skips non-chat rows (e.g. embedding/image/audio) and skips
+   * providers whose endpoint or credentials are not yet configured.
+   */
+  resolveFastPromptTarget(opts: {
+    chatId?: string;
+    modelRef?: string | null;
+    requireChatCapability?: boolean;
+    retry?: boolean;
+  } = {}): FastPromptTarget | null {
+    const chat = opts.chatId ? readPlannerChat(this.opts.db, opts.chatId) : null;
+    const ws = chat?.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : null;
+    const configuredFast = readPlannerSettings(this.opts.db).titleModelId;
+    const configuredFastRow = configuredFast ? readPlannerModelById(this.opts.db, configuredFast) : null;
+    const catalogRows = readPlannerModels(this.opts.db);
+    const eligibleCatalogRows = opts.requireChatCapability
+      ? catalogRows.filter((m) => plannerModelHasCapability(m, 'chat'))
+      : catalogRows;
+
+    const candidates: Array<{ ref: string; slot: 'fast' | null }> = [];
+    if (opts.modelRef) candidates.push({ ref: opts.modelRef, slot: null });
+    if (configuredFastRow) candidates.push({ ref: configuredFastRow.id, slot: 'fast' });
+    if (chat?.lastModelId) candidates.push({ ref: chat.lastModelId, slot: null });
+    if (ws?.defaultModelId) candidates.push({ ref: ws.defaultModelId, slot: null });
+    for (const row of eligibleCatalogRows) {
+      candidates.push({ ref: row.id, slot: null });
+    }
+
+    const seen = new Set<string>();
+    for (const cand of candidates) {
+      if (!cand.ref || seen.has(cand.ref)) continue;
+      seen.add(cand.ref);
+      const attempt = resolvePlannerModel(this.opts.db, cand.ref);
+      if (!attempt.modelId || !attempt.provider) continue;
+      if (opts.requireChatCapability && attempt.row && !plannerModelHasCapability(attempt.row, 'chat')) {
+        continue;
+      }
+      try {
+        const client = this.clientForProvider(attempt.provider, opts.retry === false ? { retry: false } : {});
+        return {
+          modelId: attempt.modelId,
+          label: attempt.row?.label || attempt.modelId,
+          slot: cand.slot,
+          provider: attempt.provider,
+          client,
+        };
+      } catch (err) {
+        if (err instanceof PlannerChatError && err.code === 'not_configured') {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * PA-286: streaming counterpart to `completeFastPrompt` so every provider
+   * kind (OpenAI-compatible, Anthropic, Claude OAuth, Codex OAuth, Gemini API,
+   * and Antigravity OAuth) streams uniformly without duplicating provider logic.
+   */
+  async *streamFastPrompt(opts: {
+    target?: FastPromptTarget;
+    chatId?: string;
+    modelRef?: string | null;
+    requireChatCapability?: boolean;
+    messages: PlannerChatMessage[];
+    signal?: AbortSignal;
+  }): AsyncGenerator<FastPromptStreamEvent> {
+    const resolved =
+      opts.target ??
+      this.resolveFastPromptTarget({
+        chatId: opts.chatId,
+        modelRef: opts.modelRef,
+        requireChatCapability: opts.requireChatCapability,
+      });
+    if (!resolved) return;
+
+    let emittedAny = false;
+    let finalContent = '';
+    for await (const chunk of resolved.client.streamComplete(
+      resolved.modelId,
+      opts.messages,
+      undefined,
+      opts.signal,
+      {
+        thinking: false,
+        ...(opts.chatId ? { chatId: opts.chatId } : {}),
+        forbidToolCalls: true,
+      },
+    )) {
+      if (chunk.type === 'text_delta' && chunk.text) {
+        emittedAny = true;
+        finalContent += chunk.text;
+        yield { type: 'text_delta', text: chunk.text };
+      } else if (chunk.type === 'done') {
+        const content = chunk.content ?? finalContent;
+        if (!emittedAny && content) {
+          yield { type: 'text_delta', text: content };
+        }
+        yield {
+          type: 'done',
+          content,
+          modelId: resolved.modelId,
+          label: resolved.label,
+          slot: resolved.slot,
+        };
+      }
+    }
+  }
+
+  /**
    * PA-215: run a single non-tool completion on a fast model (extraction stage
    * of Page Watch) using the same provider resolution and auth machinery as
    * `generateAiTitle`, so OpenAI-compatible, Claude OAuth, Codex OAuth, and
@@ -1623,39 +1750,23 @@ export class PlannerChatService {
     messages: PlannerChatMessage[];
     signal?: AbortSignal;
   }): Promise<{ content: string; modelId: string } | null> {
-    const chat = readPlannerChat(this.opts.db, opts.chatId);
-    const ws = chat?.workspaceId ? this.opts.plannerWorkspaces.get(chat.workspaceId) : null;
-    const configuredFast = readPlannerSettings(this.opts.db).titleModelId;
-    const configuredFastRow = configuredFast ? readPlannerModelById(this.opts.db, configuredFast) : null;
-    const candidates = [
-      opts.modelRef ?? null,
-      configuredFastRow?.id ?? null,
-      chat?.lastModelId ?? null,
-      ws?.defaultModelId ?? null,
-      readPlannerModels(this.opts.db)[0]?.id ?? null,
-    ];
-    let resolved: ReturnType<typeof resolvePlannerModel> | null = null;
-    for (const ref of candidates) {
-      if (!ref) continue;
-      const attempt = resolvePlannerModel(this.opts.db, ref);
-      if (attempt.modelId && attempt.provider) {
-        resolved = attempt;
-        break;
+    const target = this.resolveFastPromptTarget({
+      chatId: opts.chatId,
+      modelRef: opts.modelRef,
+    });
+    if (!target) return null;
+    let content = '';
+    for await (const chunk of this.streamFastPrompt({
+      target,
+      chatId: opts.chatId,
+      messages: opts.messages,
+      signal: opts.signal,
+    })) {
+      if (chunk.type === 'done') {
+        content = chunk.content;
       }
     }
-    if (!resolved || !resolved.modelId || !resolved.provider) return null;
-    const client = this.clientForProvider(resolved.provider);
-    let content = '';
-    for await (const chunk of client.streamComplete(
-      resolved.modelId,
-      opts.messages,
-      undefined,
-      opts.signal,
-      { thinking: false, chatId: opts.chatId, forbidToolCalls: true },
-    )) {
-      if (chunk.type === 'done') content = chunk.content ?? '';
-    }
-    return { content, modelId: resolved.modelId };
+    return { content, modelId: target.modelId };
   }
 
   /**

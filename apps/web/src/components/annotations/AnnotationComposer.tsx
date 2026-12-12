@@ -45,6 +45,7 @@ export interface AnnotationComposerProps {
   anchor?: NoteSelectionAnchor | null;
   existing?: NoteAnnotation | null;
   initialColor?: NoteAnnotationColor;
+  initialBody?: string;
   anchorRect?: AnchoredRect | null;
   busy?: boolean;
   error?: string | null;
@@ -58,6 +59,7 @@ export function AnnotationComposer({
   quoteExact,
   existing,
   initialColor,
+  initialBody,
   anchorRect,
   busy = false,
   error = null,
@@ -89,7 +91,7 @@ export function AnnotationComposer({
     if (existing) return existing.title ?? '';
     return initialKind === 'callout' ? defaults.title : '';
   });
-  const [body, setBody] = useState<string>(() => existing?.body ?? '');
+  const [body, setBody] = useState<string>(() => existing?.body ?? initialBody ?? '');
   const [localError, setLocalError] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);

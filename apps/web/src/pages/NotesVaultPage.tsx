@@ -238,6 +238,10 @@ import { InlineCalloutCard } from '../components/annotations/InlineCalloutCard.j
 import type { InkCanvasHistoryState, InkCanvasTool } from '../components/annotations/InkCanvas.js';
 import { PencilHighlightOverlay } from '../components/annotations/PencilHighlightOverlay.js';
 import { PencilPalette, type PencilPaletteTool } from '../components/annotations/PencilPalette.js';
+import {
+  TranslatePopover,
+  type TranslateRequestPayload,
+} from '../components/annotations/TranslatePopover.js';
 import { ProseInkOverlay } from '../components/annotations/ProseInkOverlay.js';
 import { SketchCalloutCard } from '../components/annotations/SketchCalloutCard.js';
 import { usePencilHighlight } from '../components/annotations/usePencilHighlight.js';
@@ -808,6 +812,7 @@ export function NotesVaultPage({
     useState<EditorAnnotationsResolutionSummary | null>(null);
   const [editorSelectionSnapshot, setEditorSelectionSnapshot] =
     useState<SelectionSnapshot | null>(null);
+  const [translateRequest, setTranslateRequest] = useState<TranslateRequestPayload | null>(null);
   const annotationWriteBackSchedulerRef = useRef(new AnnotationWriteBackScheduler());
   const scheduleAnnotationWriteBackRef = useRef<
     (targetPath: string, savedContent: string, opts: { immediate: boolean }) => Promise<void>
@@ -4457,8 +4462,9 @@ export function NotesVaultPage({
   useEffect(() => {
     setEditorSelectionSnapshot(null);
     setEditorAnnotationResolution(null);
+    setTranslateRequest(null);
     annotationWriteBackSchedulerRef.current.cancel();
-  }, [doc?.path]);
+  }, [vaultId, doc?.path]);
 
   useEffect(() => {
     const scheduler = annotationWriteBackSchedulerRef.current;
@@ -7308,6 +7314,7 @@ export function NotesVaultPage({
                         onStartCompose={noteAnnotations.startCompose}
                         onStartSketch={handleCreateSketchFromAnchor}
                         onAskAi={handleAskAiFromSelection}
+                        onTranslate={setTranslateRequest}
                         onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
                         onCancelReattach={noteAnnotations.cancelReattach}
                       />
@@ -7354,6 +7361,28 @@ export function NotesVaultPage({
                           if (!post) return;
                           pencil.dismissPostHighlight();
                           handleAskAiFromSelection(post.anchor);
+                        }}
+                        onTranslate={() => {
+                          const post = pencil.postHighlight;
+                          if (!post) return;
+                          pencil.dismissPostHighlight();
+                          const surrounding = `${post.anchor.prefix}${post.anchor.exact}${post.anchor.suffix}`
+                            .replace(/\s+/g, ' ')
+                            .trim();
+                          setTranslateRequest({
+                            text: post.anchor.exact,
+                            anchorRect: {
+                              top: post.top,
+                              left: post.left,
+                              bottom: post.top + 32,
+                            },
+                            anchor: post.anchor,
+                            context: {
+                              articleTitle: doc.name || null,
+                              sectionHeading: post.anchor.headingLabel ?? null,
+                              surroundingText: surrounding || null,
+                            },
+                          });
                         }}
                         onUndo={() => {
                           const post = pencil.postHighlight;
@@ -7539,6 +7568,7 @@ export function NotesVaultPage({
                     onQuickHighlight={(color, anchor) => void noteAnnotations.createHighlight(color, anchor)}
                     onStartCompose={noteAnnotations.startCompose}
                     onAskAi={handleAskAiFromSelection}
+                    onTranslate={setTranslateRequest}
                     onConfirmReattach={(ann, anchor) => void noteAnnotations.confirmReattach(ann, anchor)}
                     onCancelReattach={noteAnnotations.cancelReattach}
                   />
@@ -7589,11 +7619,23 @@ export function NotesVaultPage({
                   quoteExact={noteAnnotations.composerState.quoteExact}
                   anchor={noteAnnotations.composerState.anchor}
                   existing={noteAnnotations.composerState.existing}
+                  initialBody={noteAnnotations.composerState.initialBody}
                   anchorRect={noteAnnotations.composerState.anchorRect}
                   busy={noteAnnotations.busy}
                   error={noteAnnotations.composerState.error}
                   onSubmit={noteAnnotations.submitComposer}
                   onCancel={noteAnnotations.cancelComposer}
+                />
+              )}
+              {doc && translateRequest && (
+                <TranslatePopover
+                  vaultId={vaultId}
+                  request={translateRequest}
+                  readOnly={noteAnnotations.sidecarState === 'invalid'}
+                  onSaveAnnotation={(kind, anchor, body, anchorRect) => {
+                    noteAnnotations.startCompose(kind, anchor, anchorRect ?? undefined, body);
+                  }}
+                  onClose={() => setTranslateRequest(null)}
                 />
               )}
             </>
