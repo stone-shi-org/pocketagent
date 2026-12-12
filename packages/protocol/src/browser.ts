@@ -224,6 +224,16 @@ export const BrowserServerMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal('dialog-closed') }),
   /** Navigation nobody in this viewer asked for — the agent is driving too. */
   z.object({ type: z.literal('agent-activity'), url: z.string() }),
+  /**
+   * PA-277: whether an agent browser tool is actively controlling this browser.
+   * Set true while a tool acts and cleared after a short cooldown. Older
+   * viewers ignore unknown server frames, so no version bump.
+   */
+  z.object({
+    type: z.literal('agent-control'),
+    active: z.boolean(),
+    tool: z.string().max(64).optional(),
+  }),
   z.object({ type: z.literal('help'), pending: z.array(BrowserHelpPending) }),
   /**
    * Whether the page's focused element takes typing, re-checked after each tap
@@ -251,3 +261,41 @@ export const BROWSER_CLOSE_FORBIDDEN = 4403;
 export const BROWSER_CLOSE_NOT_FOUND = 4404;
 export const BROWSER_CLOSE_UNAVAILABLE = 4503;
 export const BROWSER_CLOSE_PROTOCOL = 4001;
+
+/**
+ * PA-277: In-memory MCP server name attached to structured Claude-family
+ * sessions when the user explicitly opts in (`attachBrowserMcp: true`),
+ * mirroring `FLEET_MCP_SERVER_NAME` (PA-169) and `NOTES_MCP_SERVER_NAME` (PA-192).
+ */
+export const BROWSER_MCP_SERVER_NAME = 'pocketagent-browser';
+
+/**
+ * PA-277: Loopback-only, session-scoped MCP endpoint serving the browser
+ * toolset exclusively to ephemeral `pab_` tokens bound to one coding-agent
+ * session and its project browser scope. Outside `/api/` (so a Hub never
+ * proxies it) and separate from `/mcp` (so `pam_`/`pah_` remote clients never
+ * reach browser controls).
+ */
+export const BROWSER_MCP_SERVER_PATH = '/mcp/browser';
+
+/** PA-277: Read-only browser tools (exempt from the planner's approval gate). */
+export const BROWSER_READ_ONLY_TOOL_NAMES = [
+  'browser_list_tabs',
+  'browser_switch_tab',
+  'browser_snapshot',
+  'browser_screenshot',
+] as const;
+
+/** PA-277: Mutating browser tools (gated by the planner's approval gate). */
+export const BROWSER_MUTATING_TOOL_NAMES = [
+  'browser_navigate',
+  'browser_click',
+  'browser_type',
+] as const;
+
+/** PA-277: Closed set of browser tools exposed to Pocket Agents and opt-in coding-agent sessions. */
+export const BROWSER_MCP_TOOL_NAMES = [
+  ...BROWSER_READ_ONLY_TOOL_NAMES,
+  ...BROWSER_MUTATING_TOOL_NAMES,
+] as const;
+export type BrowserMcpToolName = (typeof BROWSER_MCP_TOOL_NAMES)[number];

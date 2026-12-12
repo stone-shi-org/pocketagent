@@ -1411,6 +1411,15 @@ What to know before you do:
 - **Nothing else changes.** The access token is never an MCP credential, and an MCP token cannot
   reach the rest of the API. There is no shell tool, no agent installation and no restart.
 - **Connect to the machine itself**, not through a Hub — a Hub does not accept MCP tokens.
+- **No remote browser control on `/mcp`.** External `pam_` tokens never reach the shared Chromium
+  (PA-178/PA-277). Local structured Claude sessions can opt in per session (**Attach Browser MCP**
+  in the composer's Advanced section) to an in-memory, loopback-only **`/mcp/browser`** server
+  (`pocketagent-browser`, ephemeral `pab_` token revoked on session exit) bound to that project's
+  shared browser, with a standing **Browser MCP** disclosure badge in the session header. Pocket
+  Agents get the same toolset (`browser_list_tabs`, `browser_switch_tab`, `browser_snapshot`,
+  `browser_screenshot`, `browser_navigate`, `browser_click`, `browser_type`) directly, with
+  mutating actions gated by approvals and password fields refused in favour of
+  `request_browser_help`.
 - **Protocol versions.** Both MCP eras are served on the same URL: the stateless
   **2026-07-28** revision (version on every request, `server/discover`, `subscriptions/listen`)
   and every handshake-based revision from **2025-11-25** back to **2024-10-07**. A client picks
@@ -2332,16 +2341,20 @@ should have told you. Raise `OUTPUT_BUFFER_BYTES`, or press `^L` to redraw.
     the deep link in the payload itself — so a notification raised by another host links to the
     right session id on the wrong machine. Notifications raised *in the browser* (approval
     needed, turn complete, session idle) do carry their host.
-28. **The live browser view (PA-178) has edges.** Only the *shared* browser carries logins: one an
-    agent opens itself with `playwright-cli open` does not. A coding session gets the shared
-    browser's endpoint (`PA_BROWSER_CDP_URL`) only if that browser was already running when the
-    session started. An attached Playwright client auto-dismisses a JS dialog it has no handler
-    for, so a dialog can close before you see it. A server crash within ~30 s of a sign-in can lose
-    it (a normal stop closes the browser gracefully and keeps it). Where the host has no
-    unprivileged user namespaces (most containers) the browser runs with `--no-sandbox`, as
-    `playwright-cli` already does, and the viewer says so. There is no locking between you and an
-    agent driving the same page, and browser-native UI with no CDP equivalent (extension popups,
-    OS file pickers, client certificates) cannot be operated from the viewer.
+28. **The live browser view (PA-178) and browser toolset (PA-277) have edges.** Only the *shared*
+    browser carries logins: one an agent opens itself with `playwright-cli open` does not. Pocket
+    Agents and opt-in Browser MCP sessions can drive the shared browser directly without
+    `playwright-cli` (read-only snapshot/screenshot/tabs plus approval-gated navigate/click/type;
+    password fields are refused so logins go through the live viewer / `request_browser_help`),
+    while `PA_BROWSER_CDP_URL` in a coding session's environment is still set only if that browser
+    was already running when the session started. An attached Playwright client auto-dismisses a JS
+    dialog it has no handler for, so a dialog can close before you see it. A server crash within
+    ~30 s of a sign-in can lose it (a normal stop closes the browser gracefully and keeps it). Where
+    the host has no unprivileged user namespaces (most containers) the browser runs with
+    `--no-sandbox`, as `playwright-cli` already does, and the viewer says so. There is no locking
+    between you and an agent driving the same page (the viewer shows an indicator while a tool acts),
+    and browser-native UI with no CDP equivalent (extension popups, OS file pickers, client
+    certificates) cannot be operated from the viewer.
 
 ---
 

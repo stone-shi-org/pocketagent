@@ -97,6 +97,8 @@ export function BrowserPage({
   const [promptText, setPromptText] = useState('');
   const [help, setHelp] = useState<BrowserHelpPending[]>([]);
   const [agentActive, setAgentActive] = useState(false);
+  const [agentControlling, setAgentControlling] = useState(false);
+  const [agentControlTool, setAgentControlTool] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [clipboardFeedback, setClipboardFeedback] = useState<ClipboardFeedback | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
@@ -243,6 +245,10 @@ export function BrowserPage({
             return;
           case 'agent-activity':
             setAgentActive(true);
+            return;
+          case 'agent-control':
+            setAgentControlling(m.active);
+            setAgentControlTool(m.active ? (m.tool ?? null) : null);
             return;
           case 'help':
             setHelp(m.pending);
@@ -863,9 +869,15 @@ export function BrowserPage({
         </button>
       </div>
 
-      {(agentActive || notice) && (
+      {(agentControlling || agentActive || notice) && (
         <div className="browser-notices">
-          {agentActive && <div className="browser-note">The agent is also controlling this browser.</div>}
+          {agentControlling ? (
+            <div className="browser-note" role="status">
+              The agent is controlling this browser{agentControlTool ? ` (${agentControlTool})` : ''}.
+            </div>
+          ) : agentActive ? (
+            <div className="browser-note">The agent is also controlling this browser.</div>
+          ) : null}
           {notice && (
             <div className="browser-note" role="alert">
               {notice}

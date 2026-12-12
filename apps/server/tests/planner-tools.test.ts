@@ -147,8 +147,12 @@ describe('PLANNER_TOOLS catalog', () => {
     const mutatingNames = PLANNER_TOOLS.filter((t) => !t.readOnly).map((t) => t.name).sort();
     expect(readOnlyNames).toEqual(
       [
-        // PA-178: they ask a person for help or name an endpoint; they change nothing.
+        // PA-178 / PA-277: read-only shared-browser tools.
         'browser_endpoint',
+        'browser_list_tabs',
+        'browser_screenshot',
+        'browser_snapshot',
+        'browser_switch_tab',
         'request_browser_help',
         'check_back_in',
         'doc_read',
@@ -184,6 +188,9 @@ describe('PLANNER_TOOLS catalog', () => {
     expect(mutatingNames).toEqual(
       [
         'bash',
+        'browser_click',
+        'browser_navigate',
+        'browser_type',
         'call_mcp_tool',
         'create_doc',
         'create_sheet',

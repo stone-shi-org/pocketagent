@@ -2213,10 +2213,43 @@ is a **Browser** row in the tree under its folder or agent: the globe with a sta
 running, amber waiting for a person). `GET /api/projects` carries each folder's `browserId` and the
 `browsers` worth a row — for a person only; an MCP principal (`list_projects`) gets neither.
 
-**A coding agent has no new channel.** A session started while its project's browser runs gets
-`PA_BROWSER_CDP_URL` in its environment (outside `POCKETAGENT_*`, which is stripped); one started
-before does not (env is fixed at spawn — a known limitation), and its header's "Browser" button is
-how the person gets there. The terminal classifier stays hint-only.
+**A coding agent has no new channel (PA-178), plus the first-class browser toolset and opt-in Browser MCP (PA-277).**
+A session started while its project's browser runs gets `PA_BROWSER_CDP_URL` in its environment
+(outside `POCKETAGENT_*`, which is stripped); one started before does not (env is fixed at spawn —
+a known limitation), and its header's "Browser" button is how the person gets there. The terminal
+classifier stays hint-only.
+
+On top of the same shared PA-178 Chromium, `BrowserController` (`apps/server/src/browser/controller.ts`)
+exposes a platform-independent, raw-CDP (no `playwright-core`) toolset — `browser_list_tabs`,
+`browser_switch_tab`, `browser_snapshot`, `browser_screenshot`, `browser_navigate`, `browser_click`,
+and `browser_type` — to both agent surfaces:
+- **Pocket Agents (planner tools).** Read-only tools (`browser_list_tabs`, `browser_switch_tab`,
+  `browser_snapshot`, `browser_screenshot`) skip the approval gate; mutating actions
+  (`browser_navigate`, `browser_click`, `browser_type`) go through `approval.ts`. Offered only where
+  a shared browser can exist.
+- **Coding agents (opt-in Browser MCP, mirroring Fleet MCP PA-169 and Notes MCP PA-192).**
+  `CreateSessionRequest.attachBrowserMcp` (off by default, Composer Advanced checkbox, structured
+  Claude-family sessions only, refused `403` for MCP principals, `400` for terminal/non-Claude,
+  `409` when Chromium is absent) attaches an in-memory `mcpServers['pocketagent-browser']` entry
+  backed by `BrowserMcpAttachRegistry` (`apps/server/src/mcp-server/browser-attach.ts`, ephemeral
+  `pab_…` token hashed in RAM, bound to one `(sessionId, browserId)`, revoked immediately on session
+  exit/kill/shutdown, never in child `env` or SQLite) and `BrowserMcpServerService`
+  (`apps/server/src/mcp-server/browser-server.ts`) at **`/mcp/browser`** (`BROWSER_MCP_SERVER_PATH`).
+  Disclosed on every visit via `SessionInfo.browserMcpAttached` (`TopbarDisclosureBadge` `"Browser MCP"`
+  in `AgentPane`). Tool calls in Claude structured sessions flow through `StructuredSession.canUseTool`
+  (`requestPermission`).
+- **Principal & safety invariants.** `/mcp/browser` is loopback-only (`127.0.0.1` / `::1`, `403`
+  otherwise), outside `/api/` (never proxied by a Hub), accepts only `pab_` tokens (refusing
+  cookies, `pam_`, `pan_`, `pah_`, and in-process `InternalApiClient`), and `MCP_TOOLS` on `/mcp`
+  keeps zero browser tools. Navigation is `http(s)` only; snapshots assign short refs (`e1`, `e2`, …)
+  invalidated on navigation, redact password values, wrap untrusted page content in
+  `wrapUntrustedFileFence`, and cap tree depth (12), elements (200), page text (24 KB), typed text
+  (4 KB), and JPEG screenshots (1280×1280, 512 KB). Typing into `input[type=password]` or
+  `autocomplete="*-password"` is refused (pointing the agent to `request_browser_help`). Every tool
+  action brackets itself with `BrowserService.beginAgentControl`, emitting backward-compatible
+  `agent-control` frames (`BROWSER_PROTOCOL_VERSION` stays 1) so live viewers show "The agent is
+  controlling this browser" while a tool acts and clear it after a short cooldown. Nothing logs
+  typed text, page text, or screenshot bytes.
 
 ### Telegram channel (PA-53)
 

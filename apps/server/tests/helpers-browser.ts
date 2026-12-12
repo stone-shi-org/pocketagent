@@ -33,6 +33,10 @@ export interface FakeChromium {
   setEditable(editable: boolean): void;
   /** What `Runtime.evaluate` (the PA-222 selection probe) answers. */
   setSelection(text: string, truncated?: boolean): void;
+  /** PA-277: optional custom handler for `Runtime.evaluate` (return `undefined` to fall back). */
+  setEvaluateHandler(handler: ((expression: string, targetId: string | undefined) => unknown) | null): void;
+  /** PA-277: override base64 JPEG data returned by `Page.captureScreenshot`. */
+  setScreenshotData(base64: string): void;
   close(): Promise<void>;
   /** A data dir outside the test's workspace root. */
   dataDir: string;
@@ -60,6 +64,8 @@ export async function startFakeChromium(): Promise<FakeChromium> {
   let editable = false;
   let selection = '';
   let selectionTruncated = false;
+  let evaluateHandler: ((expression: string, targetId: string | undefined) => unknown) | null = null;
+  let screenshotData = FRAME;
 
   const sendEvent = (method: string, params: Record<string, unknown>, sessionId?: string): void => {
     socket?.send(JSON.stringify({ method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -143,12 +149,21 @@ export async function startFakeChromium(): Promise<FakeChromium> {
           }
           break;
         }
-        case 'Runtime.evaluate':
-          if (String(params.expression ?? '').includes('getSelection')) {
+        case 'Runtime.evaluate': {
+          const expr = String(params.expression ?? '');
+          const targetId = msg.sessionId ? sessions.get(msg.sessionId) : undefined;
+          const custom = evaluateHandler ? evaluateHandler(expr, targetId) : undefined;
+          if (custom !== undefined) {
+            result = { result: { type: typeof custom, value: custom } };
+          } else if (expr.includes('getSelection')) {
             result = { result: { type: 'object', value: { text: selection, truncated: selectionTruncated } } };
           } else {
             result = { result: { type: 'boolean', value: editable } };
           }
+          break;
+        }
+        case 'Page.captureScreenshot':
+          result = { data: screenshotData };
           break;
         case 'Page.getNavigationHistory':
           result = { currentIndex: 0, entries: [{ id: 1, url: 'about:blank' }] };
@@ -205,6 +220,12 @@ export async function startFakeChromium(): Promise<FakeChromium> {
     setSelection: (text: string, truncated = false) => {
       selection = text;
       selectionTruncated = truncated;
+    },
+    setEvaluateHandler: (handler) => {
+      evaluateHandler = handler;
+    },
+    setScreenshotData: (base64) => {
+      screenshotData = base64;
     },
     async close() {
       exit();

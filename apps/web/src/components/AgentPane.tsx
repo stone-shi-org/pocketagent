@@ -2158,6 +2158,16 @@ export function AgentPane({
           "Notes search MCP is attached (read-only): this session can list vaults, search across all Notes vaults, and read notes via PocketAgent's /mcp. No MCP write tool is exposed; file edits still go through this agent's approval-gated tools.",
       });
     }
+    if (session?.browserMcpAttached) {
+      items.push({
+        id: 'browser-mcp',
+        variant: 'warn',
+        icon: 'globe',
+        label: 'Browser MCP',
+        detail:
+          "Browser MCP is attached (loopback, session-scoped): this session can inspect and drive this project's shared Chromium browser. Password fields are refused; logins stay in the shared profile.",
+      });
+    }
     return items;
   }, [
     session?.skipPermissionsEnabled,
@@ -2165,6 +2175,7 @@ export function AgentPane({
     session?.providerDisclosure,
     session?.fleetMcpAttached,
     session?.notesMcpAttached,
+    session?.browserMcpAttached,
     modeAutoApproves,
     currentModeLabel,
     autoApproveTooltip,

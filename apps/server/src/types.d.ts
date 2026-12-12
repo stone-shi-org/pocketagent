@@ -1,5 +1,6 @@
 import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
+import type { BrowserController } from './browser/controller.js';
 import type { AuthService, AuthSession } from './auth/index.js';
 import type { ClientErrorStore, DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
@@ -23,6 +24,8 @@ import type { PageWatchClientIdentity, PageWatchTokenStore } from './auth/page-w
 import type { PageWatchService } from './page-watch/service.js';
 import type { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
 import type { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
+import type { BrowserMcpAttachRegistry, BrowserMcpPrincipal } from './mcp-server/browser-attach.js';
+import type { BrowserMcpServerService } from './mcp-server/browser-server.js';
 import type { WebhookRoutingStore } from './webhooks/routing-store.js';
 import type { McpWorkService } from './mcp-server/work.js';
 import type { McpServerService } from './mcp-server/server.js';
@@ -171,10 +174,15 @@ export interface PocketContext {
   fleetMcp: FleetMcpAttachStore;
   /** PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens auto-attached to vault sessions. */
   notesMcpAttach: NotesMcpAttachRegistry;
+  /** PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) and dedicated loopback MCP server. */
+  browserMcpAttach: BrowserMcpAttachRegistry;
+  browserMcpServer: BrowserMcpServerService;
   /** PA-171: where this host's webhooks dispatch remote runs, through the Hub. */
   webhookRouting: WebhookRoutingStore;
   /** PA-178: the shared browsers agents log in with, and the live viewer's source. */
   browsers: BrowserService;
+  /** PA-277: first-class CDP controller over the shared browsers. */
+  browserController: BrowserController;
   /** PA-215: `pax_` extension tokens and pairing codes. */
   pageWatchTokens: PageWatchTokenStore;
   /** PA-215: Page Watch sessions and question-extraction pipeline. */
@@ -227,6 +235,11 @@ declare module 'fastify' {
      * by exactly one decision: an MCP principal may not manage MCP tokens.
      */
     mcpPrincipal?: McpClientIdentity;
+    /**
+     * PA-277: set by `app.ts`'s auth gate ONLY on loopback `BROWSER_MCP_SERVER_PATH`
+     * (`/mcp/browser`) when authenticated by a session-scoped `pab_` token.
+     */
+    browserMcpPrincipal?: BrowserMcpPrincipal;
     /**
      * PA-223: set by `app.ts`'s auth gate (and by `GET /api/auth/me`) when a
      * valid browser cookie session authenticated this request. Read by the

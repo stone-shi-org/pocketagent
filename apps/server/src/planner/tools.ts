@@ -1,6 +1,14 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { BrowserService } from '../browser/service.js';
+import {
+  BROWSER_DEFAULT_MAX_TEXT_CHARS,
+  BROWSER_DEFAULT_MAX_TREE_DEPTH,
+  BROWSER_MAX_TEXT_CHARS,
+  BROWSER_MAX_TREE_DEPTH,
+  BROWSER_MAX_TYPE_CHARS,
+  type BrowserController,
+} from '../browser/controller.js';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -9,6 +17,7 @@ import {
   LIST_MCP_TOOLS_NAME,
   LIST_SKILLS_NAME,
   USE_SKILL_NAME,
+  BROWSER_MCP_TOOL_NAMES,
   CreateWebhookRequest,
   UpdateSettingsRequest,
   UpdateWebhookRequest,
@@ -172,6 +181,8 @@ import {
 /** PA-178: the shared-browser tools. */
 export const BROWSER_ENDPOINT_TOOL = 'browser_endpoint';
 export const REQUEST_BROWSER_HELP_TOOL = 'request_browser_help';
+/** PA-277: first-class browser toolset over the shared PA-178 Chromium. */
+export const BROWSER_TOOL_NAMES: readonly string[] = BROWSER_MCP_TOOL_NAMES;
 
 export interface PlannerToolDeps {
   /**
@@ -179,6 +190,10 @@ export interface PlannerToolDeps {
    * the browser tools refuse rather than guess.
    */
   browsers?: BrowserService;
+  /**
+   * PA-277: first-class CDP controller for the shared browsers.
+   */
+  browserController?: BrowserController;
   /**
    * PA-121: the turn's abort signal, so interrupting a turn can stop the tool
    * it is running rather than only the round trip after it. Optional: the
@@ -645,6 +660,18 @@ async function readImageFile(
     content: `${requested}: ${mediaType}, ${dims.width}×${dims.height}, ${Math.round(size / 1024)} KB. The image is attached below.`,
     image: { mediaType, data },
   };
+}
+
+function resolvePlannerBrowser(
+  deps: PlannerToolDeps,
+): { controller: BrowserController; browserId: string } | { error: string } {
+  const browsers = deps.browsers;
+  const controller = deps.browserController;
+  const browserId = browsers?.scopeForPlannerWorkspace(deps.workspaceId) ?? null;
+  if (!browsers || !controller || !browserId) {
+    return { error: 'No shared browser is available for this chat.' };
+  }
+  return { controller, browserId };
 }
 
 function looksBinary(buffer: Buffer): boolean {
@@ -1774,6 +1801,224 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         content: 'request_browser_help is only available in a typed Pocket Agent turn, not in live voice mode.',
         isError: true,
       };
+    },
+  },
+  // PA-277: first-class browser tools on the shared PA-178 Chromium.
+  // Read-only tools (list tabs, switch tab, snapshot, screenshot) skip the
+  // approval gate; mutating actions (navigate, click, type) go through the
+  // planner's approval gate.
+  {
+    name: 'browser_list_tabs',
+    description:
+      "List open tabs in this Pocket Agent's shared Chromium browser, showing each tab's id, url, title, " +
+      'and which tab is currently active for browser tools. Starts the shared browser on first use.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    readOnly: true,
+    async execute(deps) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const res = await ctx.controller.listTabs(ctx.browserId);
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_switch_tab',
+    description:
+      "Switch the active tab in this Pocket Agent's shared browser to a tab id returned by browser_list_tabs.",
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'string', description: 'Tab id from browser_list_tabs.' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const res = await ctx.controller.switchTab(ctx.browserId, String(args.tabId ?? ''));
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_snapshot',
+    description:
+      'Read the active tab as a structured accessibility tree with short element refs (e1, e2, …) and capped ' +
+      'visible text — always prefer this over browser_screenshot to inspect a page and find elements to click ' +
+      'or type into. Password input values are redacted; use request_browser_help for logins, MFA, or CAPTCHAs. ' +
+      'Element refs are invalidated when the page navigates.',
+    parameters: {
+      type: 'object',
+      properties: {
+        maxDepth: {
+          type: 'integer',
+          description: `Maximum DOM/accessibility tree depth (default ${BROWSER_DEFAULT_MAX_TREE_DEPTH}, max ${BROWSER_MAX_TREE_DEPTH}).`,
+        },
+        maxTextChars: {
+          type: 'integer',
+          description: `Maximum characters of visible page text (default ${BROWSER_DEFAULT_MAX_TEXT_CHARS}, max ${BROWSER_MAX_TEXT_CHARS}).`,
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const snap = await ctx.controller.snapshot(ctx.browserId, {
+          ...(typeof args.maxDepth === 'number' ? { maxDepth: args.maxDepth } : {}),
+          ...(typeof args.maxTextChars === 'number' ? { maxTextChars: args.maxTextChars } : {}),
+        });
+        const fenced = wrapUntrustedFileFence(
+          `browser:${snap.url || 'about:blank'}`,
+          `Title: ${snap.title}\n\nAccessibility tree:\n${snap.tree || '(no interactive elements)'}\n\nVisible text:\n${snap.text || '(empty)'}`,
+          `browser-snapshot:${ctx.browserId}:${snap.tabId}:${snap.url}`,
+        );
+        return JSON.stringify(
+          {
+            tabId: snap.tabId,
+            url: snap.url,
+            elementCount: snap.elementCount,
+            truncated: snap.truncated,
+            snapshot: fenced,
+          },
+          null,
+          2,
+        );
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    description:
+      'Capture a size-capped JPEG screenshot of the active tab in the shared browser (max 1280×1280). ' +
+      'Prefer browser_snapshot first to read page structure and text; use screenshots only when visual layout matters.',
+    parameters: {
+      type: 'object',
+      properties: {
+        fullPage: {
+          type: 'boolean',
+          description: 'Capture up to the capped page height (1280px max) instead of only the current viewport (default false).',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const shot = await ctx.controller.screenshot(ctx.browserId, {
+          fullPage: args.fullPage === true,
+        });
+        return {
+          content:
+            `Screenshot of ${shot.url || 'about:blank'} (tab ${shot.tabId}, ` +
+            `${shot.width}×${shot.height}, ${Math.max(1, Math.round(shot.bytes / 1024))} KB). The image is attached below.`,
+          image: { mediaType: shot.mediaType, data: shot.data },
+        };
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_navigate',
+    description:
+      'Navigate the active tab (or open a new tab) to an http(s) URL in the shared browser. ' +
+      'Invalidates previous element refs on that tab; call browser_snapshot afterward to inspect the new page.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'The http:// or https:// URL to open.' },
+        newTab: { type: 'boolean', description: 'Open the URL in a new tab and switch to it (default false).' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const res = await ctx.controller.navigate(ctx.browserId, String(args.url ?? ''), {
+          newTab: args.newTab === true,
+        });
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_click',
+    description:
+      'Click an element by its short ref (e.g. "e3") from the most recent browser_snapshot. ' +
+      'If the page navigated since the snapshot, this fails and asks for a fresh browser_snapshot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref from browser_snapshot (e.g. "e1").' },
+      },
+      required: ['ref'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const res = await ctx.controller.click(ctx.browserId, String(args.ref ?? ''));
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'browser_type',
+    description:
+      `Type text (max ${BROWSER_MAX_TYPE_CHARS} chars) into an editable element by its ref from browser_snapshot, ` +
+      'optionally clearing existing text or pressing Enter to submit. Refuses password fields — call ' +
+      'request_browser_help for logins, MFA, or CAPTCHAs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref from browser_snapshot (e.g. "e1").' },
+        text: { type: 'string', description: `Text to type (max ${BROWSER_MAX_TYPE_CHARS} characters).` },
+        clear: { type: 'boolean', description: 'Clear existing text in the field before typing (default false).' },
+        submit: { type: 'boolean', description: 'Press Enter after typing to submit the form (default false).' },
+      },
+      required: ['ref', 'text'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    async execute(deps, args) {
+      const ctx = resolvePlannerBrowser(deps);
+      if ('error' in ctx) return { content: ctx.error, isError: true };
+      try {
+        const res = await ctx.controller.type(
+          ctx.browserId,
+          String(args.ref ?? ''),
+          typeof args.text === 'string' ? args.text : String(args.text ?? ''),
+          { clear: args.clear === true, submit: args.submit === true },
+        );
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
     },
   },
   {

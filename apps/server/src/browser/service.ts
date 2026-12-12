@@ -84,6 +84,7 @@ export type BrowserInstanceEvent =
   | { type: 'targets' }
   | { type: 'focus'; targetId: string }
   | { type: 'navigated'; targetId: string; url: string }
+  | { type: 'agent-control'; active: boolean; tool: string | null }
   | { type: 'closed'; reason: string };
 
 interface PageTarget {
@@ -106,9 +107,16 @@ export interface BrowserInstance {
   exited: Promise<void>;
   /** Page targets already holding a WebAuthn guard session — see `guardWebAuthn`. */
   readonly guarded: Set<string>;
+  /** PA-277: in-memory agent-control state for the viewer indicator. */
+  agentControlDepth: number;
+  agentControlActive: boolean;
+  agentControlTool: string | null;
+  agentControlTimer: NodeJS.Timeout | null;
 }
 
 export const DEFAULT_BROWSER_IDLE_MS = 15 * 60_000;
+/** How long the viewer keeps showing "agent is controlling this browser" after a tool finishes. */
+export const DEFAULT_AGENT_CONTROL_COOLDOWN_MS = 5_000;
 const SWEEP_INTERVAL_MS = 60_000;
 const CLOSE_GRACE_MS = 5_000;
 
@@ -344,6 +352,10 @@ export class BrowserService {
       listeners: new Set(),
       exited,
       guarded: new Set(),
+      agentControlDepth: 0,
+      agentControlActive: false,
+      agentControlTool: null,
+      agentControlTimer: null,
     };
     const emit = (event: BrowserInstanceEvent): void => {
       for (const l of inst.listeners) {
@@ -376,6 +388,13 @@ export class BrowserService {
     });
     const onGone = (reason: string): void => {
       if (this.instances.get(id) !== inst) return;
+      if (inst.agentControlTimer) {
+        clearTimeout(inst.agentControlTimer);
+        inst.agentControlTimer = null;
+      }
+      inst.agentControlDepth = 0;
+      inst.agentControlActive = false;
+      inst.agentControlTool = null;
       this.instances.delete(id);
       inst.cdp.close();
       emit({ type: 'closed', reason });
@@ -549,6 +568,71 @@ export class BrowserService {
   touch(id: string): void {
     const inst = this.instances.get(id);
     if (inst) inst.lastActivityAt = this.now();
+  }
+
+  /**
+   * PA-277: mark that an agent browser tool is acting on this browser so live
+   * viewers show "the agent is controlling this browser". Stays active until
+   * every in-flight tool finishes plus a short cooldown so rapid multi-step
+   * actions do not flicker. In-memory only; timer is unref'd and cleared on stop.
+   */
+  beginAgentControl(
+    id: string,
+    tool: string,
+    cooldownMs = DEFAULT_AGENT_CONTROL_COOLDOWN_MS,
+  ): () => void {
+    const inst = this.instances.get(id);
+    if (!inst || inst.state !== 'running') return () => undefined;
+    if (inst.agentControlTimer) {
+      clearTimeout(inst.agentControlTimer);
+      inst.agentControlTimer = null;
+    }
+    inst.agentControlDepth += 1;
+    inst.lastActivityAt = this.now();
+    const shouldEmit = !inst.agentControlActive || inst.agentControlTool !== tool;
+    inst.agentControlActive = true;
+    inst.agentControlTool = tool;
+    if (shouldEmit) {
+      this.emitInstanceEvent(inst, { type: 'agent-control', active: true, tool });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inst.agentControlDepth = Math.max(0, inst.agentControlDepth - 1);
+      inst.lastActivityAt = this.now();
+      if (inst.agentControlDepth > 0 || inst.state !== 'running') return;
+      if (cooldownMs <= 0) {
+        inst.agentControlActive = false;
+        inst.agentControlTool = null;
+        this.emitInstanceEvent(inst, { type: 'agent-control', active: false, tool: null });
+        return;
+      }
+      inst.agentControlTimer = setTimeout(() => {
+        inst.agentControlTimer = null;
+        if (inst.agentControlDepth > 0 || inst.state !== 'running') return;
+        inst.agentControlActive = false;
+        inst.agentControlTool = null;
+        this.emitInstanceEvent(inst, { type: 'agent-control', active: false, tool: null });
+      }, cooldownMs);
+      inst.agentControlTimer.unref();
+    };
+  }
+
+  agentControlState(id: string): { active: boolean; tool: string | null } {
+    const inst = this.instances.get(id);
+    if (!inst || inst.state !== 'running') return { active: false, tool: null };
+    return { active: inst.agentControlActive, tool: inst.agentControlTool };
+  }
+
+  private emitInstanceEvent(inst: BrowserInstance, event: BrowserInstanceEvent): void {
+    for (const l of inst.listeners) {
+      try {
+        l(event);
+      } catch {
+        // one listener's failure must not stop the others
+      }
+    }
   }
 
   subscribe(id: string, listener: (event: BrowserInstanceEvent) => void): () => void {

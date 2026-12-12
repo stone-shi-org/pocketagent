@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
+  BROWSER_MCP_SERVER_PATH,
   CreateMcpClientTokenRequest,
   LIMITS,
   MCP_SERVER_API_ALIAS,
@@ -23,7 +24,7 @@ import { auditConfigChange } from './shared.js';
  * property PA-63 gives hub credentials).
  */
 export const mcpServerRoutes: FastifyPluginAsync = async (app) => {
-  const { mcpServer, mcpTokens, mcpWork } = app.pocket;
+  const { mcpServer, mcpTokens, mcpWork, browserMcpServer } = app.pocket;
 
   for (const url of [MCP_SERVER_PATH, MCP_SERVER_API_ALIAS]) {
     app.route({
@@ -38,6 +39,19 @@ export const mcpServerRoutes: FastifyPluginAsync = async (app) => {
       },
     });
   }
+
+  // PA-277: loopback-only, session-scoped Browser MCP server (`pab_` only).
+  // Refused for remote IPs, cookies, `pam_`, `pan_`, `pah_`, and in-process
+  // MCP calls by the auth gate in `app.ts`.
+  app.route({
+    method: ['GET', 'POST', 'DELETE'],
+    url: BROWSER_MCP_SERVER_PATH,
+    bodyLimit: LIMITS.maxMessageBytes,
+    handler: async (request, reply) => {
+      await browserMcpServer.handle(request, reply);
+      return reply;
+    },
+  });
 
   app.get('/api/mcp/tokens', async (request, reply) => {
     if (request.mcpPrincipal) return refuseMcpPrincipal(reply);

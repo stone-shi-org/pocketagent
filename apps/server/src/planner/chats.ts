@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { BrowserService } from '../browser/service.js';
+import { BrowserController } from '../browser/controller.js';
 import {
   appendSpokenSummaryInstruction,
   DASHBOARD_AGENT_FORMAT_GUIDE,
@@ -168,6 +169,7 @@ import {
 } from './llm-client.js';
 import {
   BROWSER_ENDPOINT_TOOL,
+  BROWSER_TOOL_NAMES,
   GET_EPIC_LEDGER_TOOL_NAME,
   GET_REVIEW_LOOP_TOOL_NAME,
   UPDATE_EPIC_LEDGER_TOOL_NAME,
@@ -389,14 +391,21 @@ export function basePlannerSystemPrompt(
             'lists the other commands (click, fill, eval, resize).',
         ]
       : []),
-    // PA-178: only where this host can start the shared browser, for the same
-    // reason as the line above — and only with playwright-cli to drive it.
-    ...(host.playwrightCli && host.sharedBrowser
+    // PA-178 / PA-277: only where this host can start the shared browser.
+    // The first-class browser tools (PA-277) work directly over CDP with no
+    // `playwright-cli` dependency (Linux, macOS, and Windows).
+    ...(host.sharedBrowser
       ? [
-          '- You also have a shared browser that keeps logins between runs and that the user can watch and ' +
-            'drive: call browser_endpoint, then `playwright-cli attach --cdp=<endpoint>`. When a page needs a ' +
-            'person (a sign-in, MFA, a CAPTCHA, a consent screen), call request_browser_help instead of asking ' +
-            'for a password; the turn waits until they press Done.',
+          '- You have a shared Chromium browser that keeps logins between runs and that the user can watch and ' +
+            'drive. Use the first-class browser tools (`browser_navigate`, `browser_snapshot`, `browser_click`, ' +
+            '`browser_type`, `browser_screenshot`, `browser_list_tabs`, `browser_switch_tab`): prefer ' +
+            '`browser_snapshot` (accessibility tree + text + element refs e1, e2, …) over `browser_screenshot` ' +
+            'to read pages, and call `browser_snapshot` again after any navigation. ' +
+            (host.playwrightCli
+              ? 'You can also call `browser_endpoint` and attach with `playwright-cli attach --cdp=<endpoint>` when needed. '
+              : '') +
+            'When a page needs a person (a sign-in, MFA, a CAPTCHA, a consent screen), call request_browser_help ' +
+            'instead of asking for or typing a password; the turn waits until they press Done.',
         ]
       : []),
     ...(host.libreoffice
@@ -605,6 +614,8 @@ export interface PlannerChatServiceOptions {
   tools?: readonly PlannerToolDefinition[];
   /** PA-178: the shared browsers `browser_endpoint`/`request_browser_help` use. */
   browsers?: BrowserService;
+  /** PA-277: first-class CDP controller over `browsers`. Created automatically when `browsers` is supplied. */
+  browserController?: BrowserController;
   /** PA-140: injected in tests to configure spreadsheet worker limits. */
   sheetLimits?: SheetRunnerLimits;
 }
@@ -1460,9 +1471,11 @@ export class PlannerChatService {
    * `telegramBots`/`telegramLinks` already establish above.
    */
   private runServices: { webhooks: WebhookService; cron: CronService } | null = null;
+  private readonly browserController: BrowserController | undefined;
 
   constructor(private readonly opts: PlannerChatServiceOptions) {
     this.tools = opts.tools ?? PLANNER_TOOLS;
+    this.browserController = opts.browserController ?? (opts.browsers ? new BrowserController(opts.browsers) : undefined);
     sharedBrowserOnHost = opts.browsers?.available().available ?? false;
     this.supervisor = new SubagentSupervisor({
       db: opts.db,
@@ -3576,10 +3589,11 @@ export class PlannerChatService {
       tools = tools.filter((t) => t.name !== LIST_SKILLS_NAME && t.name !== USE_SKILL_NAME);
     }
 
-    // PA-178: the browser tools only where a shared browser can exist — a
+    // PA-178 / PA-277: the browser tools only where a shared browser can exist — a
     // host with Chromium, and a chat that still belongs to a Pocket Agent.
     if (!workspaceId || !this.opts.browsers?.available().available) {
-      tools = tools.filter((t) => t.name !== BROWSER_ENDPOINT_TOOL && t.name !== REQUEST_BROWSER_HELP_TOOL);
+      const hidden = new Set<string>([BROWSER_ENDPOINT_TOOL, REQUEST_BROWSER_HELP_TOOL, ...BROWSER_TOOL_NAMES]);
+      tools = tools.filter((t) => !hidden.has(t.name));
     }
 
     // PA-95: when `bash` is enabled, omit legacy `exec_command` from what is sent to the LLM
@@ -5897,6 +5911,7 @@ export class PlannerChatService {
     const turnId = this.turnIdByChat.get(chat.id) ?? null;
     return {
       ...(this.opts.browsers ? { browsers: this.opts.browsers } : {}),
+      ...(this.browserController ? { browserController: this.browserController } : {}),
       workspaces: this.opts.workspaces,
       plannerWorkspaces: this.opts.plannerWorkspaces,
       ...(this.opts.docWorkspaces ? { docWorkspaces: this.opts.docWorkspaces } : {}),

@@ -235,6 +235,14 @@ export class ViewerSession {
     const pick = focus && this.opts.instance.targets.has(focus) ? focus : tabs.at(-1);
     if (pick) await this.selectTab(pick);
     else await this.newTab();
+    const control = this.opts.service.agentControlState(this.opts.instance.id);
+    if (control.active) {
+      this.opts.send({
+        type: 'agent-control',
+        active: true,
+        ...(control.tool ? { tool: control.tool } : {}),
+      });
+    }
   }
 
   dispose(): void {
@@ -660,9 +668,20 @@ export class ViewerSession {
         }
         return;
       case 'navigated':
-        if (event.targetId === this.targetId && this.now() - this.lastOwnActionAt > OWN_ACTION_WINDOW_MS) {
+        if (
+          event.targetId === this.targetId &&
+          !this.opts.instance.agentControlActive &&
+          this.now() - this.lastOwnActionAt > OWN_ACTION_WINDOW_MS
+        ) {
           this.opts.send({ type: 'agent-activity', url: event.url });
         }
+        return;
+      case 'agent-control':
+        this.opts.send({
+          type: 'agent-control',
+          active: event.active,
+          ...(event.tool ? { tool: event.tool } : {}),
+        });
         return;
       case 'closed':
         this.opts.send({ type: 'closed', reason: event.reason });

@@ -111,6 +111,14 @@ export const CreateSessionRequest = z.object({
    */
   attachFleetMcp: z.boolean().optional(),
   /**
+   * PA-277: attach PocketAgent's in-memory loopback Browser MCP server
+   * (`pocketagent-browser`) to this session, bound to this project's shared
+   * PA-178 Chromium. Structured Claude-family sessions only, off by default,
+   * disclosed for the session's whole life (`SessionInfo.browserMcpAttached`),
+   * and refused for requests made by an MCP client.
+   */
+  attachBrowserMcp: z.boolean().optional(),
+  /**
    * PA-233: additional working directories passed to the Claude Agent SDK at
    * spawn time (`Options.additionalDirectories`). Every entry is canonicalized
    * and validated against configured workspace roots server-side via

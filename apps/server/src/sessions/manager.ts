@@ -150,7 +150,9 @@ export class SessionError extends Error {
       | 'spawn_failed'
       | 'unsupported_transport'
       | 'fleet_mcp_unsupported'
-      | 'fleet_mcp_unavailable',
+      | 'fleet_mcp_unavailable'
+      | 'browser_mcp_unsupported'
+      | 'browser_mcp_unavailable',
     readonly statusCode = 400,
   ) {
     super(message);
@@ -209,6 +211,12 @@ export interface CreateSessionInput {
    * loop guard (a session the Hub dispatched never gets it).
    */
   attachFleetMcp?: boolean;
+  /**
+   * PA-277: attach PocketAgent's loopback Browser MCP server (`pocketagent-browser`)
+   * bound to this project's shared PA-178 Chromium. Structured `claude`-family
+   * sessions only, explicit per-session human opt-in — refused from any MCP principal.
+   */
+  attachBrowserMcp?: boolean;
   /** Attach to an already-running tmux pane instead of starting a process. */
   adopt?: {
     command: string;
@@ -393,6 +401,16 @@ export class SessionManager {
    */
   private notesMcpAcquire: ((sessionId: string, cwd: string) => { url: string; token: string } | null) | null = null;
   private notesMcpRelease: ((sessionId: string) => void) | null = null;
+  /**
+   * PA-277: acquires an ephemeral, session-scoped Browser MCP entry (`pab_`)
+   * when a human explicitly opts in (`attachBrowserMcp: true`) for a structured
+   * Claude-family session, and revokes it immediately when the session ends or
+   * fails to start.
+   */
+  private browserMcpAcquire:
+    | ((sessionId: string, cwd: string) => { url: string; token: string } | { unavailableReason: string })
+    | null = null;
+  private browserMcpRelease: ((sessionId: string) => void) | null = null;
 
   setSessionEnvProvider(provider: (cwd: string) => Record<string, string>): void {
     this.sessionEnvFor = provider;
@@ -404,6 +422,14 @@ export class SessionManager {
   ): void {
     this.notesMcpAcquire = acquire;
     this.notesMcpRelease = release;
+  }
+
+  setBrowserMcpProvider(
+    acquire: (sessionId: string, cwd: string) => { url: string; token: string } | { unavailableReason: string },
+    release: (sessionId: string) => void,
+  ): void {
+    this.browserMcpAcquire = acquire;
+    this.browserMcpRelease = release;
   }
   /**
    * PA-165: when each session's most recent turn completed — what the chat
@@ -1340,6 +1366,7 @@ export class SessionManager {
         }
         this.notifyTreeIdle(session.spec.cwd);
         this.notesMcpRelease?.(session.id);
+        this.browserMcpRelease?.(session.id);
         this.notifySessionExit(session.id);
       }
     });
@@ -1361,6 +1388,7 @@ export class SessionManager {
       // A dead session holds nothing, so its tree may now be free.
       this.notifyTreeIdle(session.spec.cwd);
       this.notesMcpRelease?.(session.id);
+      this.browserMcpRelease?.(session.id);
       this.notifySessionExit(session.id);
       // Keep the object (and its output buffer) around so the user can read the
       // final screen after the process dies. The sweep evicts it later.
@@ -1698,6 +1726,24 @@ export class SessionManager {
       fleetMcp = credential;
     }
 
+    // PA-277: Browser MCP follows the same structured-Claude-only rule as Fleet MCP.
+    if (input.attachBrowserMcp === true) {
+      if (transport !== 'structured' || adapter.structuredKind !== undefined || input.adopt) {
+        throw new SessionError(
+          `Browser MCP can only be attached to a structured Claude session, not ${adapter.displayName} over "${transport}".`,
+          'browser_mcp_unsupported',
+          400,
+        );
+      }
+      if (!this.browserMcpAcquire) {
+        throw new SessionError(
+          'Browser MCP is not available on this host.',
+          'browser_mcp_unavailable',
+          409,
+        );
+      }
+    }
+
     // Only honour the opt-in on an adapter that actually declares support for
     // it; anything else silently ignores it rather than erroring, since the
     // client is expected to gate the control on `supportsSkipPermissions` too.
@@ -1886,6 +1932,21 @@ export class SessionManager {
       // tracked as follow-ups since each needs its own config mechanism.
       const notesMcp = this.notesMcpAcquire?.(id, input.cwd) ?? undefined;
 
+      // PA-277: acquire ephemeral `pab_` token bound to this session & project browser.
+      let browserMcp: { url: string; token: string } | undefined;
+      if (input.attachBrowserMcp === true) {
+        const acquired = this.browserMcpAcquire?.(id, input.cwd);
+        if (!acquired || 'unavailableReason' in acquired) {
+          if (notesMcp) this.notesMcpRelease?.(id);
+          throw new SessionError(
+            acquired?.unavailableReason ?? 'Shared browser is not available for this project.',
+            'browser_mcp_unavailable',
+            409,
+          );
+        }
+        browserMcp = acquired;
+      }
+
       try {
         return await this.startStructured({
           id,
@@ -1910,11 +1971,13 @@ export class SessionManager {
           skipPermissions,
           ...(fleetMcp ? { fleetMcp } : {}),
           ...(notesMcp ? { notesMcp } : {}),
+          ...(browserMcp ? { browserMcp } : {}),
         });
       } catch (err) {
-        // Release the ephemeral pan_ token on ANY failure path — including throws
+        // Release ephemeral tokens on ANY failure path — including throws
         // before `session.start()` (constructor, insertRow, wire) or during persist.
         if (notesMcp) this.notesMcpRelease?.(id);
+        if (browserMcp) this.browserMcpRelease?.(id);
         throw err;
       }
     }
@@ -2306,6 +2369,7 @@ export class SessionManager {
     plannerChatId?: string | null;
     fleetMcp?: { url: string; token: string };
     notesMcp?: { url: string; token: string };
+    browserMcp?: { url: string; token: string };
     reuseExistingRow?: boolean;
   }): Promise<StructuredSession> {
     const session = new StructuredSession({
@@ -2339,6 +2403,7 @@ export class SessionManager {
       plannerChatId: args.plannerChatId ?? null,
       ...(args.fleetMcp ? { fleetMcp: args.fleetMcp } : {}),
       ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
+      ...(args.browserMcp ? { browserMcp: args.browserMcp } : {}),
     });
 
     if (args.reuseExistingRow) {
@@ -2364,6 +2429,7 @@ export class SessionManager {
       await session.start();
     } catch (err) {
       this.notesMcpRelease?.(args.id);
+      this.browserMcpRelease?.(args.id);
       this.persist(session);
       this.live.delete(args.id);
       throw new SessionError(
@@ -3412,6 +3478,8 @@ export class SessionManager {
       fleetMcpAttached: 'fleetMcpAttached' in session && session.fleetMcpAttached === true,
       // PA-192: disclosed in the session header on every visit while the session lives.
       notesMcpAttached: 'notesMcpAttached' in session && session.notesMcpAttached === true,
+      // PA-277: disclosed in the session header on every visit while the session lives.
+      browserMcpAttached: 'browserMcpAttached' in session && session.browserMcpAttached === true,
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
       ...((session instanceof AgySession || session instanceof StructuredSession) &&

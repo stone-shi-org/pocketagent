@@ -177,6 +177,13 @@ export const SessionInfo = z.object({
    */
   notesMcpAttached: z.boolean().optional(),
   /**
+   * PA-277: true when this structured Claude-family session was started with
+   * the opt-in Browser MCP server (`pocketagent-browser`) attached in memory,
+   * bound to this project's shared PA-178 Chromium. Disclosed in the session
+   * header on every visit; optional so older frames still parse.
+   */
+  browserMcpAttached: z.boolean().optional(),
+  /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
    * like `skipPermissionsEnabled` — a client turns it on/off per chat, so

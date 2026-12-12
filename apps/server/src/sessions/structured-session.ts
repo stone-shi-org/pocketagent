@@ -29,6 +29,7 @@ import {
   type SessionStatus,
   FLEET_MCP_SERVER_NAME,
   NOTES_MCP_SERVER_NAME,
+  BROWSER_MCP_SERVER_NAME,
   isAutoApprovingAgentMode,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
@@ -229,6 +230,13 @@ export interface StructuredSessionSpec {
    * revoked on session exit.
    */
   notesMcp?: { url: string; token: string };
+  /**
+   * PA-277: this backend's loopback `/mcp/browser` and an ephemeral `pab_…`
+   * token attached when a human opted in (`attachBrowserMcp: true`). In memory
+   * only — never persisted, never in child `env`, never written into the repo,
+   * revoked on session exit.
+   */
+  browserMcp?: { url: string; token: string };
 }
 
 export interface StructuredSessionEvents {
@@ -494,6 +502,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   get notesMcpAttached(): boolean {
     return this.spec.notesMcp !== undefined;
   }
+  /** PA-277: whether the loopback Browser MCP server was attached at spawn. */
+  get browserMcpAttached(): boolean {
+    return this.spec.browserMcp !== undefined;
+  }
   /** Claude Code's own generated title for this conversation, if found yet. */
   get derivedTitle(): string | null {
     return this._derivedTitle;
@@ -532,6 +544,13 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         type: 'http',
         url: this.spec.notesMcp.url,
         headers: { Authorization: `Bearer ${this.spec.notesMcp.token}` },
+      };
+    }
+    if (this.spec.browserMcp) {
+      mcpServers[BROWSER_MCP_SERVER_NAME] = {
+        type: 'http',
+        url: this.spec.browserMcp.url,
+        headers: { Authorization: `Bearer ${this.spec.browserMcp.token}` },
       };
     }
 

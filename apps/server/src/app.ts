@@ -20,6 +20,7 @@ import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import {
   AUTH_COOKIE_NAME,
+  BROWSER_MCP_SERVER_PATH,
   LIMITS,
   MCP_SCOPES,
   MCP_SERVER_API_ALIAS,
@@ -62,6 +63,9 @@ import { mcpServerRoutes } from './routes/mcp-server.js';
 import { fleetMcpRoutes } from './routes/fleet-mcp.js';
 import { FleetMcpAttachStore } from './mcp-server/fleet-attach.js';
 import { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
+import { BrowserMcpAttachRegistry } from './mcp-server/browser-attach.js';
+import { BrowserMcpServerService } from './mcp-server/browser-server.js';
+import { BrowserController } from './browser/controller.js';
 import { WebhookRoutingStore } from './webhooks/routing-store.js';
 import { HubDispatchClient } from './runs/hub-dispatch.js';
 import { RemoteRunExecutor, type RemoteRunExecutorOptions } from './runs/remote.js';
@@ -586,6 +590,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const fleetMcp = new FleetMcpAttachStore({ db, encKey: config.settingsEncKey, logger: app.log });
   // PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens for vault sessions.
   const notesMcpAttach = new NotesMcpAttachRegistry();
+  // PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) for opt-in coding sessions.
+  const browserMcpAttach = new BrowserMcpAttachRegistry();
   // PA-171: the Hub token this host's webhooks dispatch remote runs with.
   const webhookRouting = new WebhookRoutingStore({ db, encKey: config.settingsEncKey, logger: app.log });
   const remoteRuns = new RemoteRunExecutor({
@@ -650,6 +656,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     idleMs: (config.browserIdleMinutes ?? 15) * 60_000,
     ...options.browserOptions,
   });
+  // PA-277: shared CDP controller for Pocket Agent tools and coding-agent Browser MCP.
+  const browserController = new BrowserController(browsers);
   // `plannerChats` itself is constructed further down, once `sessions`,
   // `conversations`, and the transcript stores it needs for read-only tools
   // (PA-6 phase 3) exist.
@@ -928,6 +936,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const plannerChats = new PlannerChatService({
     db,
     browsers,
+    browserController,
     // PA-56: `read_settings`/`update_settings`/`update_custom_claude_provider`
     // — `config` is mutated in place by `writeSettingsField`, and
     // `customClaudeProviders` is constructed above (line ~275), well before
@@ -1386,6 +1395,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     mcpWork,
     fleetMcp,
     notesMcpAttach,
+    browserMcpAttach,
+    browserController,
     webhookRouting,
     pageWatchTokens,
     pageWatch,
@@ -1401,11 +1412,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     getHostProfile,
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
+    browserMcpServer: null as unknown as BrowserMcpServerService,
   };
   context.mcpServer = new McpServerService({
     deps: { pocket: context, work: mcpWork, api: internalApi },
     version: VERSION,
     resolve: (id) => resolveMcpPrincipal(id),
+    logger: app.log,
+  });
+  context.browserMcpServer = new BrowserMcpServerService({
+    controller: browserController,
+    version: VERSION,
+    resolve: (id) => browserMcpAttach.get(id),
     logger: app.log,
   });
 
@@ -1422,6 +1440,29 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     (sessionId) => {
       const principalId = notesMcpAttach.revokeSession(sessionId);
       if (principalId) void context.mcpServer.revoke(principalId);
+    },
+  );
+
+  // PA-277: attach in-memory loopback Browser MCP (`pab_`) to opt-in
+  // structured Claude-family sessions, bound strictly to the session's project
+  // browser scope, and revoke immediately on session exit.
+  sessions.setBrowserMcpProvider(
+    (sessionId, cwd) => {
+      const avail = browsers.available();
+      if (!avail.available) {
+        return { unavailableReason: avail.reason ?? 'No Chromium is available on this host.' };
+      }
+      const browserId = browsers.scopeForCwd(cwd);
+      if (!browserId) {
+        return { unavailableReason: 'No shared browser scope exists for this project folder.' };
+      }
+      const label = browsers.describe(browserId)?.label ?? browserId;
+      const issued = browserMcpAttach.issue(sessionId, browserId, label);
+      return { url: resolveLocalMcpUrl(app, config, BROWSER_MCP_SERVER_PATH), token: issued.token };
+    },
+    (sessionId) => {
+      const principalId = browserMcpAttach.revokeSession(sessionId);
+      if (principalId) void context.browserMcpServer.revoke(principalId);
     },
   );
   app.decorate('pocket', context);
@@ -1564,6 +1605,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // named by **exact match** rather than a prefix — `/mcp/x` and `/mcpx` are
     // still the SPA shell.
     const isMcpEndpoint = url === MCP_SERVER_PATH || url === MCP_SERVER_API_ALIAS;
+    // PA-277: loopback-only, session-scoped Browser MCP endpoint (`/mcp/browser`),
+    // named by exact match and strictly isolated from `/mcp` and `/api/*`.
+    const isBrowserMcpEndpoint = url === BROWSER_MCP_SERVER_PATH;
     // PA-228: `/code` and `/code/*` proxy local code-server behind PocketAgent's
     // browser cookie gate. Named explicitly on boundary match (`/code` or
     // `/code/*`, plus single-decoded equivalents) so `/codex` and `/codefoo`
@@ -1587,14 +1631,22 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           },
         });
       }
+      if (isBrowserMcpEndpoint) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'Browser MCP is restricted to local opt-in coding-agent sessions.',
+          },
+        });
+      }
       return;
     }
 
     // Static assets and the SPA shell are public; they contain no secrets and
     // the login screen has to be reachable.
-    // LOAD-BEARING: every authenticated path outside `/api/` (`/mcp`, `/code/`)
+    // LOAD-BEARING: every authenticated path outside `/api/` (`/mcp`, `/mcp/browser`, `/code/`)
     // MUST be listed here, or it skips the gate entirely and becomes public.
-    if (!url.startsWith('/api/') && url !== '/health' && !isMcpEndpoint && !isCodeEndpoint) return;
+    if (!url.startsWith('/api/') && url !== '/health' && !isMcpEndpoint && !isBrowserMcpEndpoint && !isCodeEndpoint) return;
 
     if (PUBLIC_API_PATHS.has(url)) return;
 
@@ -1697,6 +1749,32 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // for nothing. Conversely a `pam_` token is accepted *only* here; on any
     // other route it falls through to the 401 below, or every MCP token would
     // also be a full REST credential and its scopes would mean nothing.
+    if (isBrowserMcpEndpoint) {
+      if (!isLoopbackIp(request.ip)) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'Browser MCP is only reachable from loopback (127.0.0.1 / ::1).',
+          },
+        });
+      }
+      const bearer = bearerTokenFrom(request.headers.authorization);
+      const browserSession = browserMcpAttach.validate(bearer);
+      if (browserSession !== null) {
+        request.browserMcpPrincipal = browserSession;
+        return;
+      }
+      return reply
+        .code(401)
+        .header('www-authenticate', 'Bearer realm="pocketagent-browser-mcp"')
+        .send({
+          error: {
+            code: 'unauthorized',
+            message: 'A session-scoped Browser MCP token (Authorization: Bearer pab_…) is required.',
+          },
+        });
+    }
+
     if (isMcpEndpoint) {
       const bearer = bearerTokenFrom(request.headers.authorization);
       const client = mcpTokens.validate(bearer, request.ip);
@@ -2080,7 +2158,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // PA-118: an open MCP notification stream is a non-idle connection, so it
     // is closed here for the same reason the SSE and WebSocket kinds are.
     notesMcpAttach.clearAll();
+    browserMcpAttach.clearAll();
+    browserController.clearAll();
     await context.mcpServer.closeAll();
+    await context.browserMcpServer.closeAll();
     app.server.closeAllConnections?.();
   });
 
@@ -2146,7 +2227,11 @@ function hubAsMcpPrincipal(hub: { id: string; label: string }): McpClientIdentit
  * `/mcp` endpoint so an auto-attached local Claude session can reach it whether
  * the server is bound to loopback, `0.0.0.0`, `::`, or an ephemeral test port.
  */
-function resolveLocalMcpUrl(app: FastifyInstance, config: Config): string {
+function resolveLocalMcpUrl(
+  app: FastifyInstance,
+  config: Config,
+  endpointPath: string = MCP_SERVER_PATH,
+): string {
   const addr = app.server.address();
   const formatHost = (raw: string): string => {
     if (!raw || raw === '0.0.0.0') return '127.0.0.1';
@@ -2155,7 +2240,11 @@ function resolveLocalMcpUrl(app: FastifyInstance, config: Config): string {
     return raw;
   };
   if (addr && typeof addr === 'object' && addr.port > 0) {
-    return `http://${formatHost(addr.address)}:${addr.port}${MCP_SERVER_PATH}`;
+    return `http://${formatHost(addr.address)}:${addr.port}${endpointPath}`;
   }
-  return `http://${formatHost(config.host)}:${config.port}${MCP_SERVER_PATH}`;
+  return `http://${formatHost(config.host)}:${config.port}${endpointPath}`;
+}
+
+function isLoopbackIp(ip: string | undefined): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }

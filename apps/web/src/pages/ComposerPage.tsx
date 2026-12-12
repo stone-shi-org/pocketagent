@@ -69,6 +69,10 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
   // and whether this one should. Off by default, every time.
   const [fleetMcpAvailable, setFleetMcpAvailable] = useState(false);
   const [attachFleetMcp, setAttachFleetMcp] = useState(false);
+  // PA-277: whether this host has a shared Chromium for Browser MCP, and
+  // whether this session opts in. Off by default, every time.
+  const [browserMcpAvailable, setBrowserMcpAvailable] = useState(false);
+  const [attachBrowserMcp, setAttachBrowserMcp] = useState(false);
   useEffect(() => {
     let cancelled = false;
     // An older host answers 404 here; that only means "not offered".
@@ -76,6 +80,10 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
       .getFleetMcp()
       .then((state) => !cancelled && setFleetMcpAvailable(state.configured))
       .catch(() => !cancelled && setFleetMcpAvailable(false));
+    api
+      .listBrowsers()
+      .then((res) => !cancelled && setBrowserMcpAvailable(res.available))
+      .catch(() => !cancelled && setBrowserMcpAvailable(false));
     return () => {
       cancelled = true;
     };
@@ -317,10 +325,17 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
       ? true
       : transport === 'structured';
 
-  // PA-169: Fleet MCP rides the Claude Agent SDK's `mcpServers`, so it is
-  // offered only for a session about to be *created* on that path.
+  // PA-169 / PA-277: Fleet MCP and Browser MCP ride the Claude Agent SDK's
+  // `mcpServers`, so they are offered only for a session about to be *created* on that path.
   const showFleetMcp =
     fleetMcpAvailable &&
+    willBeStructured &&
+    !picked?.chat.live &&
+    !!effectiveAgentId &&
+    usesClaudeTranscripts(effectiveAgentId);
+
+  const showBrowserMcp =
+    browserMcpAvailable &&
     willBeStructured &&
     !picked?.chat.live &&
     !!effectiveAgentId &&
@@ -331,10 +346,11 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     isClaudeFamilyAgent(selectedAgentId) &&
     claudeProviderOptions.length > 0;
 
-  const showAdvancedSection = canToggleTerminal || showFleetMcp;
+  const showAdvancedSection = canToggleTerminal || showFleetMcp || showBrowserMcp;
   const activeAdvancedLabels = [
     canToggleTerminal && transport === 'terminal' ? 'Terminal mode' : null,
     showFleetMcp && attachFleetMcp ? 'Fleet MCP' : null,
+    showBrowserMcp && attachBrowserMcp ? 'Browser MCP' : null,
   ].filter((x): x is string => x !== null);
 
   const selectedSecondaryAgent =
@@ -426,6 +442,7 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
         ...(!picked && model ? { model } : {}),
         ...(!picked && showEffortPicker ? { effort } : {}),
         ...(showFleetMcp && attachFleetMcp ? { attachFleetMcp: true } : {}),
+        ...(showBrowserMcp && attachBrowserMcp ? { attachBrowserMcp: true } : {}),
       });
       onCreated(session.id);
     } catch (err) {
@@ -448,6 +465,8 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
     showEffortPicker,
     showFleetMcp,
     attachFleetMcp,
+    showBrowserMcp,
+    attachBrowserMcp,
     onCreated,
     onApiError,
   ]);
@@ -736,6 +755,20 @@ export function ComposerPage({ initialCwd, onBack, onCreated, onApiError }: Prop
                         <span>
                           Attach Fleet MCP — this chat’s agent can list the Hub’s hosts and start
                           work on them. Approvals there still wait for a person.
+                        </span>
+                      </label>
+                    )}
+                    {showBrowserMcp && (
+                      <label className="planner-checkbox-row composer-advanced-row">
+                        <input
+                          type="checkbox"
+                          checked={attachBrowserMcp}
+                          onChange={(e) => setAttachBrowserMcp(e.target.checked)}
+                        />
+                        <span>
+                          Attach Browser MCP — this chat’s agent can read and drive this project’s
+                          shared Chromium browser (logins stay in its profile; tool calls follow
+                          this session’s approvals).
                         </span>
                       </label>
                     )}
