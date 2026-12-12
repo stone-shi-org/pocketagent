@@ -26,6 +26,7 @@ export * from './filename-safety.js';
 export * from './note-context.js';
 export * from './note-annotations.js';
 export * from './note-annotations-anchor.js';
+export * from './note-translate.js';
 export * from './notes.js';
 export * from './notes-config.js';
 export * from './notes-icons.js';

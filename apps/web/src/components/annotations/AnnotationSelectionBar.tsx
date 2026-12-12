@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { NoteAnnotation, NoteAnnotationColor } from '@pocketagent/protocol';
 import { extractSelectionAnchor } from '../../notes/annotations-dom.js';
+import { extractSurroundingContext } from '../../notes/note-translate.js';
 import { Icon } from '../Icon.js';
+import type { TranslateRequestPayload } from './TranslatePopover.js';
 import {
   ANNOTATION_COLORS,
   ANNOTATION_COLOR_META,
@@ -31,6 +33,8 @@ export interface SelectionSnapshot {
   below: boolean;
   anchor: NoteSelectionAnchor | null;
   rect: AnchoredRect;
+  /** PA-286: Surrounding paragraph/block text for translation disambiguation. */
+  surroundingText?: string | null;
 }
 
 export interface AnnotationSelectionBarProps {
@@ -52,6 +56,8 @@ export interface AnnotationSelectionBarProps {
   onStartSketch?: (anchor: NoteSelectionAnchor) => void;
   /** Hook for 4/5 Ask AI flow (opens vault AI chat with the selected quote in 2/5). */
   onAskAi?: (anchor: NoteSelectionAnchor) => void;
+  /** PA-286: Open context-aware Fast AI Translate popover for the current selection. */
+  onTranslate?: (payload: TranslateRequestPayload) => void;
   onConfirmReattach?: (annotation: NoteAnnotation, anchor: NoteSelectionAnchor) => void;
   onCancelReattach?: () => void;
   /**
@@ -135,6 +141,7 @@ export function captureSelectionSnapshot(opts: {
       width: rect.width,
       height: rect.height,
     },
+    surroundingText: extractSurroundingContext(range.startContainer, container),
   };
 }
 
@@ -149,6 +156,7 @@ export function AnnotationSelectionBar({
   onStartCompose,
   onStartSketch,
   onAskAi,
+  onTranslate,
   onConfirmReattach,
   onCancelReattach,
   externalSnapshot,
@@ -289,6 +297,26 @@ export function AnnotationSelectionBar({
     onAskAi(anchor);
   };
 
+  const handleTranslate = (): void => {
+    if (!onTranslate) return;
+    const { text, rect, surroundingText } = activePopover;
+    const fallbackSurrounding = `${anchor.prefix}${anchor.exact}${anchor.suffix}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    const payload: TranslateRequestPayload = {
+      text,
+      anchorRect: rect,
+      anchor,
+      context: {
+        articleTitle: noteTitle || null,
+        sectionHeading: anchor.headingLabel ?? null,
+        surroundingText: surroundingText || fallbackSurrounding || null,
+      },
+    };
+    clearNativeAndDismiss();
+    onTranslate(payload);
+  };
+
   const handleConfirmReattach = (): void => {
     if (!reattachingAnnotation || !onConfirmReattach) return;
     clearNativeAndDismiss();
@@ -300,7 +328,11 @@ export function AnnotationSelectionBar({
   };
 
   const canCreate = !readOnly && (Boolean(onQuickHighlight) || Boolean(onStartCompose) || Boolean(onStartSketch));
-  const hasAnyAction = Boolean(reattachingAnnotation && onConfirmReattach) || canCreate || Boolean(onAskAi);
+  const hasAnyAction =
+    Boolean(reattachingAnnotation && onConfirmReattach) ||
+    canCreate ||
+    Boolean(onAskAi) ||
+    Boolean(onTranslate);
   if (!hasAnyAction) return null;
 
   const renderButtons = (): JSX.Element => {
@@ -381,7 +413,7 @@ export function AnnotationSelectionBar({
                 <span>+ Sketch</span>
               </button>
             )}
-            {onAskAi && <span className="pa-selection-sep" aria-hidden="true" />}
+            {(onAskAi || onTranslate) && <span className="pa-selection-sep" aria-hidden="true" />}
           </>
         )}
         {!readOnly && !onStartCompose && onStartSketch && (
@@ -395,13 +427,19 @@ export function AnnotationSelectionBar({
               <Icon name="sketch" size={13} />
               <span>+ Sketch</span>
             </button>
-            {onAskAi && <span className="pa-selection-sep" aria-hidden="true" />}
+            {(onAskAi || onTranslate) && <span className="pa-selection-sep" aria-hidden="true" />}
           </>
         )}
         {onAskAi && (
           <button type="button" className="pa-selection-btn" onClick={handleAskAi}>
             <Icon name="sparkles" size={13} />
             <span>Ask AI</span>
+          </button>
+        )}
+        {onTranslate && (
+          <button type="button" className="pa-selection-btn" onClick={handleTranslate}>
+            <Icon name="languages" size={13} />
+            <span>Translate</span>
           </button>
         )}
         {isCoarse && (

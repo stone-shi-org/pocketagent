@@ -27,6 +27,7 @@ import {
   shouldTriggerAnnotationHover,
 } from './annotations/AnnotationPopover.js';
 import type { SelectionSnapshot } from './annotations/AnnotationSelectionBar.js';
+import { extractMarkdownSurroundingContext } from '../notes/note-translate.js';
 import {
   parseMarkAnnotationIds,
   toNoteSelectionAnchor,
@@ -418,6 +419,11 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         below,
         anchor,
         rect,
+        surroundingText: extractMarkdownSurroundingContext(
+          view.state.doc.toString(),
+          main.from,
+          main.to,
+        ),
       });
     };
 

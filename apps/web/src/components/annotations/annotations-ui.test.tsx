@@ -27,6 +27,8 @@ import {
   type SelectionSnapshot,
 } from './AnnotationSelectionBar.js';
 import { AnnotationComposer } from './AnnotationComposer.js';
+import { TranslatePopover } from './TranslatePopover.js';
+import { extractMarkdownSurroundingContext } from '../../notes/note-translate.js';
 import {
   ANNOTATION_HOVER_DELAY_MS,
   AnnotationPopover,
@@ -120,6 +122,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
         onQuickHighlight={() => {}}
         onStartCompose={() => {}}
         onAskAi={() => {}}
+        onTranslate={() => {}}
         testSnapshot={sampleSnapshot}
         testMode="desktop"
       />,
@@ -134,6 +137,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
     expect(html).toContain('Remark');
     expect(html).toContain('Callout');
     expect(html).toContain('Ask AI');
+    expect(html).toContain('Translate');
   });
 
   it('renders coarse-pointer docked bottom selection bar with dismiss control', () => {
@@ -146,6 +150,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
         onQuickHighlight={() => {}}
         onStartCompose={() => {}}
         onAskAi={() => {}}
+        onTranslate={() => {}}
         testSnapshot={sampleSnapshot}
         testMode="coarse"
       />,
@@ -157,6 +162,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
     expect(html).toContain('Remark');
     expect(html).toContain('Callout');
     expect(html).toContain('Ask AI');
+    expect(html).toContain('Translate');
   });
 
   it('renders Re-attach action when reattaching an unanchored annotation', () => {
@@ -189,6 +195,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
         onQuickHighlight={() => {}}
         onStartCompose={() => {}}
         onAskAi={() => {}}
+        onTranslate={() => {}}
         testSnapshot={sampleSnapshot}
         testMode="desktop"
       />,
@@ -196,6 +203,7 @@ describe('PA-282: AnnotationSelectionBar (desktop & coarse pointer)', () => {
     expect(html).not.toContain('Highlight Yellow');
     expect(html).not.toContain('Remark');
     expect(html).toContain('Ask AI');
+    expect(html).toContain('Translate');
   });
 
   it('eagerly captures full NoteSelectionAnchor snapshot from DOM selection', () => {
@@ -872,5 +880,38 @@ describe('PA-283: Batched anchor write-back 409 retry protects concurrent anchor
 
     // Missing baseline conservatively drops the update.
     expect(filterSafeBatchAnchorUpdatesAfterRefetch([patch], new Map(), [base])).toEqual([]);
+  });
+});
+
+describe('PA-286: TranslatePopover & context extraction', () => {
+  it('renders TranslatePopover with To language selector, Fast AI badge, Context-aware footer, and close button', () => {
+    const html = renderToStaticMarkup(
+      <TranslatePopover
+        vaultId="vault-1"
+        request={{
+          text: 'Consistent hashing minimizes key movement.',
+          anchorRect: { top: 120, left: 200, bottom: 140, width: 120, height: 20 },
+          context: { articleTitle: 'Consistent Hashing', sectionHeading: 'Overview' },
+        }}
+        onClose={() => {}}
+      />,
+    );
+    expect(html).toContain('pa-translate-popover');
+    expect(html).toContain('data-annotation-ui="true"');
+    expect(html).toContain('Fast AI');
+    expect(html).toContain('Auto-detect');
+    expect(html).toContain('aria-label="Translate to language"');
+    expect(html).toContain('aria-label="Close translation"');
+    expect(html).toContain('Context-aware');
+    expect(html).toContain('Copy');
+    expect(html).toContain('Close');
+  });
+
+  it('extracts surrounding paragraph context from Markdown source for Live/Source modes', () => {
+    const md = '# Heading\n\nFirst paragraph here.\n\nConsistent hashing maps keys onto a ring using virtual nodes.\n\nThird paragraph.';
+    const idx = md.indexOf('virtual nodes');
+    expect(extractMarkdownSurroundingContext(md, idx, idx + 'virtual nodes'.length)).toBe(
+      'Consistent hashing maps keys onto a ring using virtual nodes.',
+    );
   });
 });
