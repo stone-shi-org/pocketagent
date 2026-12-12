@@ -159,4 +159,59 @@ describe('DesktopControlSection (PA-278)', () => {
     expect(html).toContain('Enable desktop control on this host');
     expect(html).not.toContain('disabled=""');
   });
+
+  it('shows macOS build command when helper is not installed and exact System Settings paths when permission_missing (PA-279)', () => {
+    const notInstalledHtml = renderToStaticMarkup(
+      <DesktopControlSection
+        enabled={false}
+        hostInfo={{
+          platform: 'darwin',
+          desktopControl: {
+            available: false,
+            enabled: false,
+            state: 'not-installed',
+            reason:
+              'macOS desktop helper is not installed (expected helpers/macos-desktop/dist/pocketagent-desktop-helper). Build it on macOS with: helpers/macos-desktop/build.sh',
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+      />,
+    );
+    expect(notInstalledHtml).toContain('helpers/macos-desktop/build.sh');
+    expect(notInstalledHtml).toContain('disabled=""');
+
+    const missingPermHtml = renderToStaticMarkup(
+      <DesktopControlSection
+        enabled={true}
+        hostInfo={{
+          platform: 'darwin',
+          desktopControl: {
+            available: false,
+            enabled: true,
+            state: 'permission_missing',
+            reason: 'macOS Screen Recording and Accessibility permission is missing for PocketAgent Desktop Helper.',
+            missingPermissions: [
+              {
+                id: 'screen_recording',
+                label: 'Screen Recording',
+                settingsPath: 'System Settings > Privacy & Security > Screen Recording',
+              },
+              {
+                id: 'accessibility',
+                label: 'Accessibility',
+                settingsPath: 'System Settings > Privacy & Security > Accessibility',
+              },
+            ],
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+      />,
+    );
+    expect(missingPermHtml).toContain('Missing macOS permissions');
+    expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Screen Recording');
+    expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Accessibility');
+    expect(missingPermHtml).not.toContain('disabled=""');
+  });
 });

@@ -2285,10 +2285,36 @@ never committed as a binary) implements the shared cross-platform contract in
   `approval.ts` (Pocket Agents) and `canUseTool` (structured Claude sessions).
 - **Capability reporting & no-logging/no-persistence invariant.** Optional `desktopControl` field on
   both `HostCapabilities` and `HostInfo` (`ready`, `not-installed`, `disabled`, `unsupported`,
-  `secure-desktop`, `disconnected`, `not-on-console`, `permission-required`, `unavailable`), shown on
-  Hub host cards and Settings. Neither the server nor the helper logs frames or typed text; Pocket
-  Agent disk transcripts strip `desktop_screenshot` image bytes (kept in RAM for the active turn
-  only) and redact `desktop_type`/`desktop_ui_invoke` typed text.
+  `secure-desktop`, `disconnected`, `not-on-console`, `permission_missing`, `unavailable`, plus
+  `missingPermissions` on macOS), shown on Hub host cards and Settings. Neither the server nor the
+  helper logs frames or typed text; Pocket Agent disk transcripts strip `desktop_screenshot` image
+  bytes (kept in RAM for the active turn only) and redact `desktop_type`/`desktop_ui_invoke` typed
+  text.
+
+### macOS desktop helper and TCC permission surfacing (PA-279)
+
+The macOS counterpart to `helpers/windows-desktop/` lives under `helpers/macos-desktop/` (Swift
+Package, excluded from pnpm workspaces, eslint, and vitest globs; built on macOS via
+`helpers/macos-desktop/build.sh` into gitignored `helpers/macos-desktop/dist/pocketagent-desktop-helper`)
+and implements the exact same canonical MCP stdio tool surface and error contract (`packages/protocol/src/desktop.ts`,
+`docs/desktop-helper-contract.md`):
+- **GUI session via LaunchAgent:** Runs as a child of the server started by
+  `scripts/macos/pocketagent-launchagent.sh` (`LimitLoadToSessionType=Aqua`), using ScreenCaptureKit
+  (Retina-aware per-display screenshots via `SCScreenshotManager` on macOS 14+ / `SCStream` fallback
+  on macOS 13), `CGEvent` (pointer & Unicode keyboard input), and Accessibility (`AXUIElement` tree
+  inspection & pattern invocation, preferred over pixels).
+- **TCC preflight & `permission_missing` state:** Uses ONLY non-prompting preflight checks
+  (`CGPreflightScreenCaptureAccess()`, `AXIsProcessTrusted()`) — never `CGRequestScreenCaptureAccess`,
+  `AXIsProcessTrustedWithOptions` prompting, `tccutil`, AppleScript, or TCC database edits. Missing
+  grants surface as distinct capability state `permission_missing` carrying `missingPermissions`
+  (`id`, `label`, and exact `System Settings > Privacy & Security > Screen Recording` / `Accessibility`
+  paths) on `/api/capabilities`, `/api/hosts`, Hub host cards, and **Settings → Desktop Control**.
+- **Stable code signing & macOS boundary errors:** `helpers/macos-desktop/build.sh` builds a
+  universal (`arm64` + `x86_64`) release binary with embedded `Info.plist` (`com.pocketagent.desktophelper`)
+  and hardened runtime (`--options runtime`), signing with `POCKETAGENT_CODESIGN_IDENTITY` so rebuilds
+  preserve TCC grants (ad-hoc fallback prints a loud warning). Refuses `AXSecureTextField` with
+  `password_field_refused`, and detects/reports `screen_locked`, `login_window`, `secure_input_enabled`
+  (`IsSecureEventInputEnabled()`), and `display_asleep` (`CGDisplayIsAsleep`).
 
 ### Telegram channel (PA-53)
 

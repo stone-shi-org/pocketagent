@@ -30,4 +30,5 @@ release-digests.txt
 helpers/**/bin/
 helpers/**/obj/
 helpers/**/dist/
+helpers/**/.build/
 helpers/**/*.exe

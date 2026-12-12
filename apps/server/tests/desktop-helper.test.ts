@@ -15,6 +15,7 @@ import { REPO_ROOT } from '../src/config/index.js';
 import {
   DesktopHelperService,
   DesktopToolError,
+  MACOS_HELPER_BUILD_CMD,
   WINDOWS_HELPER_BUILD_CMD,
   desktopControlSettingProblem,
 } from '../src/desktop/service.js';
@@ -984,6 +985,290 @@ describe('PA-278 Windows desktop helper & server integration', () => {
         await expect(svc.callTool('desktop_screenshot', {})).rejects.toSatisfy(
           (err: unknown) => err instanceof DesktopToolError && err.code === mode,
         );
+      }
+    });
+  });
+
+  describe('PA-279 macOS desktop helper (darwin platform, TCC permission_missing, and static invariants)', () => {
+    it('reports macOS not-installed reason with helpers/macos-desktop/build.sh and refuses enabling (400)', async () => {
+      const macMissingErr = desktopControlSettingProblem(true, {
+        platform: 'darwin',
+        configuredBin: path.join(os.tmpdir(), 'definitely-missing-macos-helper'),
+      });
+      expect(macMissingErr).toContain(MACOS_HELPER_BUILD_CMD);
+      expect(macMissingErr).toContain('helpers/macos-desktop/dist/pocketagent-desktop-helper');
+
+      const tMacMissing = await createTestApp(
+        { POCKETAGENT_DESKTOP_HELPER_BIN: path.join(os.tmpdir(), 'nonexistent-macos-helper') },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { hostPlatform: 'darwin' },
+      );
+      cleanups.push(() => tMacMissing.cleanup());
+
+      const patchRes = await tMacMissing.app.inject({
+        method: 'PATCH',
+        url: '/api/settings',
+        headers: authHeaders(tMacMissing.cookie),
+        payload: { desktopControlEnabled: true },
+      });
+      expect(patchRes.statusCode).toBe(400);
+      expect(patchRes.json().error.message).toContain(MACOS_HELPER_BUILD_CMD);
+
+      const caps = await tMacMissing.app.inject({
+        method: 'GET',
+        url: '/api/capabilities',
+        headers: authHeaders(tMacMissing.cookie),
+      });
+      expect(caps.statusCode).toBe(200);
+      expect(caps.json().desktopControl).toMatchObject({
+        available: false,
+        state: 'not-installed',
+      });
+      expect(caps.json().desktopControl.reason).toContain(MACOS_HELPER_BUILD_CMD);
+    });
+
+    it('enables desktopControlEnabled on darwin, attaches Desktop MCP, and surfaces permission_missing with exact System Settings paths', async () => {
+      const state = makeFakeStateFile({
+        mode: 'permission_missing',
+        missingPermissions: ['accessibility'],
+      });
+      cleanups.push(() => state.cleanup());
+
+      const t = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          hostPlatform: 'darwin',
+          desktopOptions: {
+            platform: 'darwin',
+            spawnCommand: { command: process.execPath, args: [FAKE_HELPER_PATH, '--state', state.file] },
+            idleMs: 0,
+          },
+        },
+      );
+      cleanups.push(() => t.cleanup());
+
+      // Enable desktopControlEnabled on darwin.
+      const enableRes = await t.app.inject({
+        method: 'PATCH',
+        url: '/api/settings',
+        headers: authHeaders(t.cookie),
+        payload: { desktopControlEnabled: true },
+      });
+      expect(enableRes.statusCode).toBe(200);
+      expect(enableRes.json().settings.desktopControlEnabled).toBe(true);
+
+      // Capability card reports distinct permission_missing state + exact System Settings path (not a generic error).
+      const capsRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/capabilities/refresh',
+        headers: authHeaders(t.cookie),
+      });
+      expect(capsRes.statusCode).toBe(200);
+      expect(capsRes.json().desktopControl).toMatchObject({
+        available: false,
+        enabled: true,
+        state: 'permission_missing',
+        missingPermissions: [
+          {
+            id: 'accessibility',
+            label: 'Accessibility',
+            settingsPath: 'System Settings > Privacy & Security > Accessibility',
+          },
+        ],
+      });
+      expect(capsRes.json().desktopControl.reason).toContain('System Settings > Privacy & Security > Accessibility');
+
+      // /api/hosts reflects the cached permission_missing state synchronously.
+      const hostsRes = await t.app.inject({
+        method: 'GET',
+        url: '/api/hosts',
+        headers: authHeaders(t.cookie),
+      });
+      expect(hostsRes.statusCode).toBe(200);
+      expect(hostsRes.json().hosts[0].desktopControl).toMatchObject({
+        available: false,
+        state: 'permission_missing',
+        missingPermissions: [
+          {
+            id: 'accessibility',
+            label: 'Accessibility',
+            settingsPath: 'System Settings > Privacy & Security > Accessibility',
+          },
+        ],
+      });
+
+      // Missing BOTH Screen Recording and Accessibility surfaces both paths.
+      state.set({ mode: 'permission_missing', missingPermissions: ['screen_recording', 'accessibility'] });
+      const capsBoth = await t.app.inject({
+        method: 'POST',
+        url: '/api/capabilities/refresh',
+        headers: authHeaders(t.cookie),
+      });
+      expect(capsBoth.statusCode).toBe(200);
+      expect(capsBoth.json().desktopControl.state).toBe('permission_missing');
+      expect(capsBoth.json().desktopControl.missingPermissions).toEqual([
+        {
+          id: 'screen_recording',
+          label: 'Screen Recording',
+          settingsPath: 'System Settings > Privacy & Security > Screen Recording',
+        },
+        {
+          id: 'accessibility',
+          label: 'Accessibility',
+          settingsPath: 'System Settings > Privacy & Security > Accessibility',
+        },
+      ]);
+
+      // Once both permissions are granted, capability card becomes ready and opt-in Desktop MCP attaches.
+      state.set({ mode: 'ready' });
+      const capsReady = await t.app.inject({
+        method: 'POST',
+        url: '/api/capabilities/refresh',
+        headers: authHeaders(t.cookie),
+      });
+      expect(capsReady.statusCode).toBe(200);
+      expect(capsReady.json().desktopControl).toMatchObject({
+        available: true,
+        enabled: true,
+        state: 'ready',
+      });
+
+      const createSessionRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(t.cookie),
+        payload: {
+          agent: 'claude',
+          cwd: t.projectDir,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          attachDesktopMcp: true,
+        },
+      });
+      expect(createSessionRes.statusCode).toBe(201);
+      const created = createSessionRes.json() as SessionInfo;
+      expect(created.desktopMcpAttached).toBe(true);
+      await t.app.inject({
+        method: 'DELETE',
+        url: `/api/sessions/${created.id}`,
+        headers: authHeaders(t.cookie),
+      });
+    });
+
+    it('surfaces macOS typed errors: screen_locked, login_window, secure_input_enabled, display_asleep, and permission_denied with missingPermissions', async () => {
+      const state = makeFakeStateFile({ mode: 'ready' });
+      cleanups.push(() => state.cleanup());
+
+      const svc = new DesktopHelperService({
+        platform: 'darwin',
+        isEnabled: () => true,
+        spawnCommand: { command: process.execPath, args: [FAKE_HELPER_PATH, '--state', state.file] },
+        idleMs: 0,
+      });
+      cleanups.push(() => svc.closeAll());
+
+      for (const mode of ['screen_locked', 'login_window', 'secure_input_enabled', 'display_asleep'] as const) {
+        state.set({ mode });
+        await expect(svc.callTool('desktop_type', { text: 'hello' })).rejects.toSatisfy(
+          (err: unknown) => err instanceof DesktopToolError && err.code === mode,
+        );
+      }
+
+      state.set({ mode: 'permission_missing', missingPermissions: ['screen_recording'] });
+      await expect(svc.callTool('desktop_screenshot', {})).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof DesktopToolError &&
+          err.code === 'permission_denied' &&
+          err.missingPermissions?.[0]?.id === 'screen_recording' &&
+          err.missingPermissions?.[0]?.settingsPath === 'System Settings > Privacy & Security > Screen Recording',
+      );
+      expect(svc.cachedStatus()).toMatchObject({
+        available: false,
+        state: 'permission_missing',
+        missingPermissions: [
+          {
+            id: 'screen_recording',
+            label: 'Screen Recording',
+            settingsPath: 'System Settings > Privacy & Security > Screen Recording',
+          },
+        ],
+      });
+    });
+
+    it('enforces static TCC non-prompting, signing script, and no-logging invariants on Swift helper sources', () => {
+      const helperRoot = path.join(REPO_ROOT, 'helpers', 'macos-desktop');
+      const infoPlist = fs.readFileSync(path.join(helperRoot, 'Info.plist'), 'utf8');
+      expect(infoPlist).toContain('com.pocketagent.desktophelper');
+
+      const buildSh = fs.readFileSync(path.join(helperRoot, 'build.sh'), 'utf8');
+      expect(buildSh).not.toContain('\r');
+      expect(buildSh).toContain('POCKETAGENT_CODESIGN_IDENTITY');
+      expect(buildSh).toContain('--options runtime');
+      expect(buildSh).toContain('com.pocketagent.desktophelper');
+      expect(buildSh).toContain('lipo -create');
+      expect(buildSh).toContain('arm64-apple-macosx');
+      expect(buildSh).toContain('x86_64-apple-macosx');
+      expect(buildSh).toContain('AD-HOC');
+
+      // Walk every Swift source file under Sources/ and assert TCC + privacy invariants.
+      const swiftFiles: string[] = [];
+      for (const dir of ['DesktopHelperCore', 'DesktopHelperCLI']) {
+        const fullDir = path.join(helperRoot, 'Sources', dir);
+        for (const f of fs.readdirSync(fullDir)) {
+          if (f.endsWith('.swift')) swiftFiles.push(path.join(fullDir, f));
+        }
+      }
+      expect(swiftFiles.length).toBeGreaterThanOrEqual(8);
+
+      const allSwiftSource = swiftFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+      // Must check TCC via preflight APIs, secure input, display sleep, and AXSecureTextField.
+      expect(allSwiftSource).toContain('CGPreflightScreenCaptureAccess');
+      expect(allSwiftSource).toContain('AXIsProcessTrusted');
+      expect(allSwiftSource).toContain('IsSecureEventInputEnabled');
+      expect(allSwiftSource).toContain('CGDisplayIsAsleep');
+      expect(allSwiftSource).toContain('AXSecureTextField');
+
+      // Must NEVER auto-grant or prompt for TCC permissions (strip comments before asserting).
+      const stripComments = (src: string): string =>
+        src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+      const codeOnly = stripComments(allSwiftSource);
+      expect(codeOnly).not.toContain('CGRequestScreenCaptureAccess');
+      expect(codeOnly).not.toContain('AXIsProcessTrustedWithOptions');
+      expect(codeOnly).not.toContain('kAXTrustedCheckOptionPrompt');
+      expect(codeOnly).not.toContain('tccutil');
+      expect(codeOnly).not.toContain('osascript');
+      expect(codeOnly).not.toContain('TCC.db');
+
+      // Stderr logging lines must NEVER log screenshot bytes, typed text, UI values, or raw args.
+      const forbiddenInLogLine = /\b(shot\.data|text|value|args|payload)\b/;
+      for (const file of swiftFiles) {
+        const lines = fs.readFileSync(file, 'utf8').split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!;
+          if (line.includes('logStderr(')) {
+            expect(line, `${path.basename(file)}:${i + 1} must not log frames/text/args`).not.toMatch(forbiddenInLogLine);
+          }
+        }
       }
     });
   });

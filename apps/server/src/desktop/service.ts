@@ -10,6 +10,7 @@ import {
   DESKTOP_MAX_TREE_NODES,
   DESKTOP_MAX_TYPE_CHARS,
   DESKTOP_MCP_TOOL_NAMES,
+  DesktopMissingPermission,
   type DesktopControlState,
   type DesktopErrorCode,
   type DesktopMcpToolName,
@@ -53,19 +54,34 @@ const VALID_ERROR_CODES = new Set<string>(DESKTOP_ERROR_CODES);
 export class DesktopToolError extends Error {
   readonly code: DesktopErrorCode;
   readonly hint?: string;
+  readonly missingPermissions?: DesktopMissingPermission[];
 
-  constructor(code: DesktopErrorCode, message: string, hint?: string) {
+  constructor(
+    code: DesktopErrorCode,
+    message: string,
+    hint?: string,
+    missingPermissions?: DesktopMissingPermission[],
+  ) {
     super(message);
     this.name = 'DesktopToolError';
     this.code = code;
     if (hint !== undefined) this.hint = hint;
+    if (missingPermissions && missingPermissions.length > 0) {
+      this.missingPermissions = missingPermissions;
+    }
   }
 
-  toPayload(): { code: DesktopErrorCode; message: string; hint?: string } {
+  toPayload(): {
+    code: DesktopErrorCode;
+    message: string;
+    hint?: string;
+    missingPermissions?: DesktopMissingPermission[];
+  } {
     return {
       code: this.code,
       message: this.message,
       ...(this.hint ? { hint: this.hint } : {}),
+      ...(this.missingPermissions?.length ? { missingPermissions: this.missingPermissions } : {}),
     };
   }
 }
@@ -101,9 +117,13 @@ interface HelperHealthResult {
   code?: string;
   message?: string;
   hint?: string;
+  missingPermissions?: unknown;
   dpiAware?: boolean;
   sessionId?: number;
   integrityLevel?: string;
+  screenRecordingGranted?: boolean;
+  accessibilityGranted?: boolean;
+  secureInputEnabled?: boolean;
 }
 
 interface PendingRpc {
@@ -195,16 +215,28 @@ export function desktopControlSettingProblem(
   return null;
 }
 
+function parseMissingPermissions(raw: unknown): DesktopMissingPermission[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DesktopMissingPermission[] = [];
+  for (const item of raw) {
+    const parsed = DesktopMissingPermission.safeParse(item);
+    if (parsed.success) out.push(parsed.data);
+  }
+  return out;
+}
+
 function mapErrorCodeToCapabilityState(code: string | undefined): DesktopControlState {
   switch (code) {
     case 'secure_desktop':
+    case 'screen_locked':
+    case 'login_window':
       return 'secure-desktop';
     case 'session_disconnected':
       return 'disconnected';
     case 'not_on_console':
       return 'not-on-console';
     case 'permission_denied':
-      return 'permission-required';
+      return 'permission_missing';
     case 'helper_not_installed':
       return 'not-installed';
     case 'helper_disabled':
@@ -342,6 +374,7 @@ export class DesktopHelperService {
     try {
       await this.ensureStarted();
       const raw = (await this.sendRpc('desktop/health', {}, DESKTOP_INIT_TIMEOUT_MS)) as HelperHealthResult;
+      const missingPermissions = parseMissingPermissions(raw?.missingPermissions);
       const measured: HostCapabilityDesktopControl = raw?.ok
         ? { available: true, enabled: true, state: 'ready' }
         : {
@@ -349,6 +382,7 @@ export class DesktopHelperService {
             enabled: true,
             state: mapErrorCodeToCapabilityState(raw?.code),
             reason: [raw?.message, raw?.hint].filter(Boolean).join(' ') || 'Desktop helper reported an unavailable desktop session.',
+            ...(missingPermissions.length > 0 ? { missingPermissions } : {}),
           };
       this.lastMeasuredStatus = measured;
       this.lastMeasuredAt = Date.now();
@@ -452,9 +486,13 @@ export class DesktopHelperService {
         // Update cached status if the helper just observed a session/desktop state transition.
         if (
           err.code === 'secure_desktop' ||
+          err.code === 'screen_locked' ||
+          err.code === 'login_window' ||
           err.code === 'session_disconnected' ||
           err.code === 'not_on_console' ||
           err.code === 'permission_denied' ||
+          err.code === 'display_asleep' ||
+          err.code === 'secure_input_enabled' ||
           err.code === 'dpi_unaware'
         ) {
           this.lastMeasuredStatus = {
@@ -462,6 +500,7 @@ export class DesktopHelperService {
             enabled: true,
             state: mapErrorCodeToCapabilityState(err.code),
             reason: [err.message, err.hint].filter(Boolean).join(' '),
+            ...(err.missingPermissions?.length ? { missingPermissions: err.missingPermissions } : {}),
           };
           this.lastMeasuredAt = Date.now();
         }
@@ -605,14 +644,19 @@ export class DesktopHelperService {
     structuredContent?: Record<string, unknown>;
     content?: Array<{ type: string; text?: string }>;
   }): DesktopToolError {
-    let payload: { code?: unknown; message?: unknown; hint?: unknown } | null = null;
+    let payload: { code?: unknown; message?: unknown; hint?: unknown; missingPermissions?: unknown } | null = null;
     if (raw?.structuredContent && typeof raw.structuredContent === 'object') {
       payload = raw.structuredContent;
     } else {
       const text = raw?.content?.find((c) => c.type === 'text' && typeof c.text === 'string')?.text;
       if (text) {
         try {
-          payload = JSON.parse(text) as { code?: unknown; message?: unknown; hint?: unknown };
+          payload = JSON.parse(text) as {
+            code?: unknown;
+            message?: unknown;
+            hint?: unknown;
+            missingPermissions?: unknown;
+          };
         } catch {
           return new DesktopToolError('action_failed', text);
         }
@@ -627,7 +671,8 @@ export class DesktopHelperService {
         ? payload.message
         : `Desktop helper returned error "${code}".`;
     const hint = typeof payload?.hint === 'string' && payload.hint.trim() ? payload.hint : undefined;
-    return new DesktopToolError(code, message, hint);
+    const missingPermissions = parseMissingPermissions(payload?.missingPermissions);
+    return new DesktopToolError(code, message, hint, missingPermissions);
   }
 
   private async ensureStarted(): Promise<void> {

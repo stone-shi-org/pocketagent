@@ -682,7 +682,15 @@ function HostCard({
             {card.desktopControl !== undefined && (
               <>
                 <dt>Desktop control</dt>
-                <dd title={card.desktopControl.reason ?? card.desktopControl.state}>
+                <dd
+                  className={
+                    card.desktopControl.state === 'permission_missing' ||
+                    card.desktopControl.state === 'permission-required'
+                      ? 'warn'
+                      : undefined
+                  }
+                  title={card.desktopControl.reason ?? card.desktopControl.state}
+                >
                   {formatDesktopControlSummary(card.desktopControl)}
                 </dd>
               </>
@@ -892,7 +900,21 @@ function DiscoverySection({
   );
 }
 
-function formatDesktopControlSummary(dc: { available: boolean; state: string; reason?: string }): string {
+function formatDesktopControlSummary(dc: {
+  available: boolean;
+  state: string;
+  reason?: string;
+  missingPermissions?: readonly { id: string; label: string; settingsPath: string }[];
+}): string {
+  if (dc.state === 'permission_missing' || dc.state === 'permission-required') {
+    if (dc.missingPermissions && dc.missingPermissions.length > 0) {
+      const list = dc.missingPermissions
+        .map((p) => `${p.label} (${p.settingsPath})`)
+        .join(', ');
+      return `Missing permission${dc.missingPermissions.length === 1 ? '' : 's'} — ${list}`;
+    }
+    return dc.reason ? `Missing permissions — ${dc.reason}` : 'Missing permissions';
+  }
   const label =
     dc.state === 'ready'
       ? 'Ready'
@@ -906,10 +928,8 @@ function formatDesktopControlSummary(dc: { available: boolean; state: string; re
               ? 'Session disconnected (return to console)'
               : dc.state === 'not-on-console'
                 ? 'Not on interactive console'
-                : dc.state === 'permission-required'
-                  ? 'Permission required'
-                  : dc.state === 'unsupported'
-                    ? 'Unsupported'
-                    : 'Unavailable';
+                : dc.state === 'unsupported'
+                  ? 'Unsupported'
+                  : 'Unavailable';
   return dc.reason && dc.state !== 'ready' ? `${label} — ${dc.reason}` : label;
 }

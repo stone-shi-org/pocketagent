@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Embedded into the universal Mach-O executable via -sectcreate __TEXT __info_plist
+     by helpers/macos-desktop/build.sh so macOS TCC associates Screen Recording and
+     Accessibility grants with a stable bundle identifier. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.pocketagent.desktophelper</string>
+  <key>CFBundleName</key>
+  <string>PocketAgentDesktopHelper</string>
+  <key>CFBundleDisplayName</key>
+  <string>PocketAgent Desktop Helper</string>
+  <key>CFBundleExecutable</key>
+  <string>pocketagent-desktop-helper</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PocketAgent Desktop Helper captures on-screen windows and displays only when Desktop Control is explicitly enabled on this Mac.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>PocketAgent Desktop Helper inspects UI Accessibility trees and sends approval-gated keyboard and pointer input when Desktop Control is explicitly enabled on this Mac.</string>
+</dict>
+</plist>

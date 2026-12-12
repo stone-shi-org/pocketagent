@@ -105,6 +105,14 @@ export const DESKTOP_ERROR_CODES = [
   'password_field_refused',
   /** macOS (PA-279): Screen Recording or Accessibility TCC permission not granted. */
   'permission_denied',
+  /** macOS (PA-279): macOS screen is locked (CGSSessionScreenIsLocked). */
+  'screen_locked',
+  /** macOS (PA-279): macOS is at the login window (kCGSessionLoginDoneKey is false). */
+  'login_window',
+  /** macOS (PA-279): macOS Secure Event Input is active (IsSecureEventInputEnabled); keyboard input refused. */
+  'secure_input_enabled',
+  /** macOS (PA-279): Target or all active displays are asleep (CGDisplayIsAsleep). */
+  'display_asleep',
   /** Helper binary is not built/installed on this host. */
   'helper_not_installed',
   /** Host setting `desktopControlEnabled` is false (the default). */
@@ -128,10 +136,29 @@ export const DESKTOP_ERROR_CODES = [
 export const DesktopErrorCode = z.enum(DESKTOP_ERROR_CODES);
 export type DesktopErrorCode = z.infer<typeof DesktopErrorCode>;
 
+export const DESKTOP_PERMISSION_IDS = [
+  'screen_recording',
+  'accessibility',
+] as const;
+export const DesktopPermissionId = z.enum(DESKTOP_PERMISSION_IDS);
+export type DesktopPermissionId = z.infer<typeof DesktopPermissionId>;
+
+export const DesktopMissingPermission = z.object({
+  /** Stable machine identifier for the missing OS permission. */
+  id: DesktopPermissionId,
+  /** Human-readable display label (e.g. "Screen Recording", "Accessibility"). */
+  label: z.string(),
+  /** Exact OS settings path where a person grants this permission (e.g. "System Settings > Privacy & Security > Screen Recording"). */
+  settingsPath: z.string(),
+});
+export type DesktopMissingPermission = z.infer<typeof DesktopMissingPermission>;
+
 export const DesktopToolErrorPayload = z.object({
   code: DesktopErrorCode,
   message: z.string(),
   hint: z.string().optional(),
+  /** PA-279 (macOS): missing TCC permissions and exact System Settings paths when `code === 'permission_denied'`. */
+  missingPermissions: z.array(DesktopMissingPermission).optional(),
 });
 export type DesktopToolErrorPayload = z.infer<typeof DesktopToolErrorPayload>;
 
@@ -145,6 +172,7 @@ export const DESKTOP_CONTROL_STATES = [
   'secure-desktop',
   'disconnected',
   'not-on-console',
+  'permission_missing',
   'permission-required',
   'unavailable',
 ] as const;
@@ -165,6 +193,8 @@ export const HostCapabilityDesktopControl = z.object({
   enabled: z.boolean().optional(),
   /** Human-readable explanation when `state !== 'ready'` (including exact build command for `not-installed`). */
   reason: z.string().optional(),
+  /** PA-279 (macOS): missing TCC permissions and exact System Settings paths when `state === 'permission_missing'`. */
+  missingPermissions: z.array(DesktopMissingPermission).optional(),
 });
 export type HostCapabilityDesktopControl = z.infer<typeof HostCapabilityDesktopControl>;
 

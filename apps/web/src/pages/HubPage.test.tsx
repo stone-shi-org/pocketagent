@@ -730,5 +730,57 @@ describe('HubPage capability cards (PA-133)', () => {
     expect(html).toContain('Secure desktop (UAC / locked)');
     expect(html).toContain('A UAC prompt or lock screen is active');
   });
+
+  it('renders macOS permission_missing state with exact System Settings paths on Hub host cards (PA-279)', () => {
+    const macHost = makeHostRecord({
+      id: 'mbp01',
+      label: 'mbp',
+      capabilities: {
+        status: 'ok',
+        fetchedAt: Date.now(),
+        card: {
+          capabilitiesVersion: 1,
+          platform: 'darwin',
+          arch: 'arm64',
+          osVersion: '24.1.0',
+          description: 'MacBook Pro',
+          tags: ['macos'],
+          agents: [],
+          executables: ['swift', 'git'],
+          projects: [],
+          pocketAgents: [],
+          desktopControl: {
+            available: false,
+            enabled: true,
+            state: 'permission_missing',
+            reason: 'macOS Accessibility permission is missing for PocketAgent Desktop Helper.',
+            missingPermissions: [
+              {
+                id: 'accessibility',
+                label: 'Accessibility',
+                settingsPath: 'System Settings > Privacy & Security > Accessibility',
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      <HubPage
+        directory={makeDirectory([macHost])}
+        onOpenHost={vi.fn()}
+        onOpenTemplates={vi.fn()}
+        onOpenTemplate={vi.fn()}
+        onOpenFleetChat={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('<dt>Desktop control</dt>');
+    expect(html).toContain('Missing permission');
+    expect(html).toContain('Accessibility (System Settings &gt; Privacy &amp; Security &gt; Accessibility)');
+    expect(html).not.toContain('Unavailable');
+  });
 });
 

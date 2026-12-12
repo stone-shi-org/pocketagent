@@ -24,7 +24,8 @@ const leakedPocketAgentEnvKeys = Object.keys(process.env).filter((k) => k.starts
 
 function readState() {
   const defaults = {
-    mode: 'ready', // 'ready' | 'secure_desktop' | 'session_disconnected' | 'not_on_console' | 'dpi_unaware'
+    mode: 'ready', // 'ready' | 'secure_desktop' | 'session_disconnected' | 'not_on_console' | 'dpi_unaware' | 'permission_missing' | 'screen_locked' | 'login_window' | 'secure_input_enabled' | 'display_asleep'
+    missingPermissions: ['screen_recording', 'accessibility'],
     focusedIsPassword: false,
     elevatedWindowId: 'hwnd:0xADMIN01',
     normalWindowId: 'hwnd:0x10042',
@@ -37,6 +38,23 @@ function readState() {
   }
 }
 
+function buildMissingPermissions(ids) {
+  const catalog = {
+    screen_recording: {
+      id: 'screen_recording',
+      label: 'Screen Recording',
+      settingsPath: 'System Settings > Privacy & Security > Screen Recording',
+    },
+    accessibility: {
+      id: 'accessibility',
+      label: 'Accessibility',
+      settingsPath: 'System Settings > Privacy & Security > Accessibility',
+    },
+  };
+  const list = Array.isArray(ids) ? ids : ['screen_recording', 'accessibility'];
+  return list.map((id) => catalog[id]).filter(Boolean);
+}
+
 function stateError(state) {
   switch (state.mode) {
     case 'secure_desktop':
@@ -45,6 +63,41 @@ function stateError(state) {
         message: 'A UAC prompt or lock screen is active on the Windows secure desktop and needs a person at the machine.',
         hint: 'Unlock the machine or answer the UAC prompt directly at the console.',
       };
+    case 'screen_locked':
+      return {
+        code: 'screen_locked',
+        message: 'The macOS screen is locked and needs a person at the machine.',
+        hint: 'Unlock the Mac directly at the console before retrying.',
+      };
+    case 'login_window':
+      return {
+        code: 'login_window',
+        message: 'macOS is currently at the login window; no active user desktop session is available.',
+        hint: 'Log in at the Mac console (or enable automatic login) so the LaunchAgent runs in an active Aqua session.',
+      };
+    case 'secure_input_enabled':
+      return {
+        code: 'secure_input_enabled',
+        message: 'macOS Secure Event Input is enabled (a password field, keychain dialog, or app with Secure Keyboard Entry is active). Keyboard input is refused.',
+        hint: 'Ask a person at the machine to complete the secure prompt or disable Secure Keyboard Entry.',
+      };
+    case 'display_asleep':
+      return {
+        code: 'display_asleep',
+        message: 'The macOS display is asleep and cannot be captured.',
+        hint: 'Wake the display or install the LaunchAgent with --keep-awake.',
+      };
+    case 'permission_missing': {
+      const missingPermissions = buildMissingPermissions(state.missingPermissions);
+      const names = missingPermissions.map((p) => p.label).join(' and ');
+      const paths = missingPermissions.map((p) => `${p.label}: ${p.settingsPath}`).join('; ');
+      return {
+        code: 'permission_denied',
+        message: `macOS ${names} permission is missing for PocketAgent Desktop Helper.`,
+        hint: `Grant access in ${paths}.`,
+        missingPermissions,
+      };
+    }
     case 'session_disconnected':
       return {
         code: 'session_disconnected',
@@ -326,13 +379,25 @@ rl.on('line', (line) => {
   if (req.method === 'desktop/health') {
     const state = readState();
     const err = stateError(state);
+    const mappedState = err
+      ? err.code === 'secure_desktop' || err.code === 'screen_locked' || err.code === 'login_window'
+        ? 'secure-desktop'
+        : err.code === 'session_disconnected'
+          ? 'disconnected'
+          : err.code === 'not_on_console'
+            ? 'not-on-console'
+            : err.code === 'permission_denied'
+              ? 'permission_missing'
+              : 'unavailable'
+      : 'ready';
     const result = err
       ? {
           ok: false,
-          state: err.code === 'secure_desktop' ? 'secure-desktop' : err.code === 'session_disconnected' ? 'disconnected' : err.code === 'not_on_console' ? 'not-on-console' : 'unavailable',
+          state: mappedState,
           code: err.code,
           message: err.message,
           hint: err.hint,
+          ...(err.missingPermissions ? { missingPermissions: err.missingPermissions } : {}),
           dpiAware: state.mode !== 'dpi_unaware',
           sessionId: state.mode === 'not_on_console' ? 0 : 1,
           integrityLevel: 'medium',

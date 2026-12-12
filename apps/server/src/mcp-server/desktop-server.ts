@@ -93,7 +93,7 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
     description:
       'Capture a scaled, size-capped JPEG or PNG screenshot of one monitor (default primary). ' +
       'Prefer desktop_ui_tree / desktop_ui_find first for native controls. Reports secure_desktop / ' +
-      'session_disconnected / not_on_console honestly when the desktop cannot be captured.',
+      'screen_locked / login_window / display_asleep / permission_denied / session_disconnected / not_on_console honestly when the desktop cannot be captured.',
     input: {
       monitor: z.number().int().min(0).max(15).optional().describe('Zero-based monitor index (omit for primary).'),
       format: z.enum(['jpeg', 'png']).optional().describe('Image format (default jpeg).'),
@@ -249,7 +249,7 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
     title: 'Type Unicode text',
     description:
       `Type Unicode text (max ${DESKTOP_MAX_TYPE_CHARS} chars) into the focused control. ` +
-      'Refuses password fields (UIA IsPassword) — ask a person at the machine to enter credentials.',
+      'Refuses password fields (UIA IsPassword / AXSecureTextField) and macOS Secure Event Input — ask a person at the machine to enter credentials.',
     input: {
       text: z.string().min(1).max(DESKTOP_MAX_TYPE_CHARS),
       submit: z.boolean().optional(),
@@ -472,9 +472,9 @@ export class DesktopMcpServerService {
         supportedProtocolVersions: [...SUPPORTED_VERSIONS],
         instructions:
           'PocketAgent native desktop control tools for this interactive host session. ' +
-          'Prefer UI Automation (desktop_ui_tree / desktop_ui_find / desktop_ui_invoke) over raw pixel clicks. ' +
-          'Never ask for or type passwords — password fields are refused. ' +
-          'If you receive secure_desktop (UAC/lock screen) or target_elevated (Administrator window), stop and ask a person at the machine.',
+          'Prefer UI Automation / Accessibility (desktop_ui_tree / desktop_ui_find / desktop_ui_invoke) over raw pixel clicks. ' +
+          'Never ask for or type passwords — password fields and Secure Event Input are refused. ' +
+          'If you receive secure_desktop, screen_locked, login_window, target_elevated, permission_denied, or display_asleep, stop and ask a person at the machine.',
       },
     );
 

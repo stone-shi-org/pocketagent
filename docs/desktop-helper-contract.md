@@ -3,7 +3,7 @@
 This document defines the shared contract between the PocketAgent backend server (`apps/server`) and platform-native desktop control helpers:
 
 - **Windows (PA-278):** `helpers/windows-desktop/` — C# (.NET 8, self-contained single-file `win-x64`, `PerMonitorV2` manifest, `asInvoker`)
-- **macOS (PA-279):** `helpers/macos-desktop/` — Swift helper (implements this exact same contract)
+- **macOS (PA-279):** `helpers/macos-desktop/` — Swift package (universal `arm64` + `x86_64`, ScreenCaptureKit + `CGEvent` + `AXUIElement`, signed with `com.pocketagent.desktophelper` and hardened runtime)
 
 Agents (Pocket Agents via `PLANNER_TOOLS` and opt-in structured Claude sessions via loopback `/mcp/desktop`) see **one unified tool surface** across platforms.
 
@@ -29,7 +29,7 @@ Agents (Pocket Agents via `PLANNER_TOOLS` and opt-in structured Claude sessions 
 | --- | --- | --- |
 | `initialize` | server → helper | Standard MCP handshake; returns server info + capabilities (`tools: {}`). |
 | `notifications/initialized` | server → helper | Standard MCP initialized notification. |
-| `desktop/health` | server → helper | Lightweight status check (DPI awareness, WTS session state, input desktop `"Default"`, helper integrity level). Returns `{ ok, state, code?, message?, dpiAware, sessionId?, integrityLevel? }`. |
+| `desktop/health` | server → helper | Lightweight status check (Windows: DPI awareness, WTS session state, input desktop `"Default"`, integrity level; macOS: console/login/lock state, non-prompting TCC preflight for Screen Recording & Accessibility, display sleep, Secure Event Input). Returns `{ ok, state, code?, message?, hint?, missingPermissions?, dpiAware, ... }`. |
 | `tools/list` | server → helper | Returns the closed list of desktop tools with schemas and `readOnlyHint` annotations. |
 | `tools/call` | server → helper | Invokes one tool by canonical `desktop_*` name with JSON arguments. |
 
@@ -72,8 +72,12 @@ Helpers MUST detect and report boundary conditions explicitly rather than failin
 | `not_on_console` | Running in session 0 (Windows service or SSH) or non-interactive session. | Start PocketAgent via the interactive logon task (`scripts/windows/pocketagent-task.ps1 install`) or use Return to console. |
 | `dpi_unaware` | Startup assertion failed: process is not Per-Monitor DPI v2 aware. | Rebuild with `app.manifest` declaring `PerMonitorV2`. |
 | `password_field_refused` | Target/focused control is a password field (`UIA IsPassword` / `AXSecureTextField`). | Ask a person at the machine to enter credentials directly. |
-| `permission_denied` | macOS (PA-279): Screen Recording or Accessibility permission missing. | Grant Screen Recording / Accessibility permission in System Settings → Privacy & Security. |
-| `helper_not_installed` | Helper binary not found on disk. | Build the helper (e.g. `pwsh -File helpers/windows-desktop/build.ps1`). |
+| `permission_denied` | macOS (PA-279): Screen Recording or Accessibility TCC permission missing. Includes `missingPermissions` array (`[{ id, label, settingsPath }]`) and maps to capability state `permission_missing`. | Grant access in `System Settings > Privacy & Security > Screen Recording` and/or `System Settings > Privacy & Security > Accessibility`. Never auto-granted or prompted by the helper. |
+| `screen_locked` | macOS (PA-279): Screen is locked (`CGSSessionScreenIsLocked`). | Unlock the Mac directly at the console before retrying. |
+| `login_window` | macOS (PA-279): Mac is at the login window (`kCGSessionLoginDoneKey` false). | Log in at the Mac console (or enable automatic login) so the LaunchAgent runs in an active Aqua session. |
+| `secure_input_enabled` | macOS (PA-279): Secure Event Input is active (`IsSecureEventInputEnabled()`). | Ask a person at the machine to finish the password/keychain prompt or disable Secure Keyboard Entry. |
+| `display_asleep` | macOS (PA-279): Display is asleep (`CGDisplayIsAsleep`). | Wake the display or install the LaunchAgent with `--keep-awake`. |
+| `helper_not_installed` | Helper binary not found on disk. | Build the helper (`pwsh -File helpers/windows-desktop/build.ps1` on Windows, `helpers/macos-desktop/build.sh` on macOS). |
 | `helper_disabled` | Host setting `desktopControlEnabled` is off. | Enable Desktop Control in Settings. |
 | `helper_unavailable` | Helper failed to start, exited unexpectedly, or timed out. | Check helper logs / rebuild helper. |
 | `unsupported_platform` | Platform has no desktop helper (e.g. Linux). | Desktop control is supported on Windows and macOS hosts only. |
@@ -85,16 +89,15 @@ Helpers MUST detect and report boundary conditions explicitly rather than failin
 
 ---
 
-## 4. Coordinate Space & DPI Rules
+## 4. Coordinate Space & DPI / Retina Rules
 
-- Windows helper declares `PerMonitorV2` in `app.manifest` and asserts it at startup.
-- All screen coordinates (`desktop_click`, `desktop_move`, `desktop_scroll`, `DesktopBounds`) are in **physical virtual-desktop pixels** (origin `(0, 0)` at the primary monitor's top-left; secondary monitors to the left or above have negative coordinates).
-- `desktop_screenshot` returns `monitorBounds` (physical pixels) and `scale` (`imageWidth / monitorBounds.width`). To convert a pixel `(px, py)` in a scaled screenshot back to physical screen coordinates:
+- **Windows:** Declares `PerMonitorV2` in `app.manifest` and asserts it at startup. All screen coordinates (`desktop_click`, `desktop_move`, `desktop_scroll`, `DesktopBounds`) are in **physical virtual-desktop pixels** (origin `(0, 0)` at the primary monitor's top-left; secondary monitors to the left or above have negative coordinates). `SendInput` maps physical `(x, y)` across the virtual screen using `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` over `SM_XVIRTUALSCREEN..SM_XVIRTUALSCREEN+SM_CXVIRTUALSCREEN-1`.
+- **macOS:** Quartz global display coordinates (`CGDisplayBounds`, `CGEvent`, `CGWindowListCopyWindowInfo`, and `AXUIElement`) all share a top-left origin `(0, 0)` at the primary display in display points (`+X` right, `+Y` down; secondary displays to the left/above have negative coordinates). ScreenCaptureKit captures Retina backing pixels (`points × backingScaleFactor`) capped to `maxWidth × maxHeight` (`<= 1280×1280`), while reporting `monitorBounds` in Quartz display points and `scale = imageWidth / monitorBounds.width`.
+- On **both** platforms, converting a pixel `(px, py)` in a scaled screenshot back to `desktop_click` / `desktop_move` coordinates uses the identical formula:
   ```
   screenX = monitorBounds.x + px / scale
   screenY = monitorBounds.y + py / scale
   ```
-- `SendInput` maps physical `(x, y)` across the virtual screen using `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` over `SM_XVIRTUALSCREEN..SM_XVIRTUALSCREEN+SM_CXVIRTUALSCREEN-1`.
 
 ---
 
@@ -129,4 +132,32 @@ To run the helper's C# unit tests on Windows (or anywhere .NET 8 SDK is installe
 
 ```powershell
 dotnet test helpers/windows-desktop/PocketAgent.DesktopHelper.sln
+```
+
+---
+
+## 7. Building & Signing the macOS Helper (PA-279)
+
+On a macOS 13+ machine with Xcode or Command Line Tools installed:
+
+```bash
+POCKETAGENT_CODESIGN_IDENTITY="Your Stable Code Signing Identity" helpers/macos-desktop/build.sh
+```
+
+This runs `swift test`, builds a universal (`arm64` + `x86_64`) release binary with embedded `Info.plist` (`CFBundleIdentifier = com.pocketagent.desktophelper`), signs it with hardened runtime (`--options runtime`), and places it at:
+
+```text
+helpers/macos-desktop/dist/pocketagent-desktop-helper
+```
+
+- **Stable signing identity:** macOS TCC binds Screen Recording and Accessibility grants to the helper's code signature. Leaving `POCKETAGENT_CODESIGN_IDENTITY` unset falls back to ad-hoc signing (`--sign -`) with a loud warning — ad-hoc cdhashes change on every rebuild, which silently invalidates previous TCC grants.
+- **TCC permissions:** The helper checks both `CGPreflightScreenCaptureAccess()` and `AXIsProcessTrusted()` without prompting or attempting any self-grant (no `tccutil`, no AppleScript, no TCC database access). Grant permissions once in:
+  - `System Settings > Privacy & Security > Screen Recording`
+  - `System Settings > Privacy & Security > Accessibility`
+- **LaunchAgent:** PocketAgent must run in the logged-in Aqua GUI session via `scripts/macos/pocketagent-launchagent.sh install` (optionally `--keep-awake` so display/idle sleep does not block captures).
+
+To run the Swift unit tests on macOS:
+
+```bash
+swift test --package-path helpers/macos-desktop
 ```

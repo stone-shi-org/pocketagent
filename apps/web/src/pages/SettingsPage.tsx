@@ -1129,6 +1129,7 @@ export function DesktopControlSection({
     !enabled &&
     dc !== undefined &&
     (dc.state === 'unsupported' || dc.state === 'not-installed');
+  const missingPermissions = dc?.missingPermissions ?? [];
   const statusLine =
     dc && dc.state !== 'ready' && dc.state !== 'disabled' && dc.reason
       ? dc.reason
@@ -1138,7 +1139,7 @@ export function DesktopControlSection({
     <SectionCard
       title="Desktop Control"
       icon="laptop"
-      desc="Off by default. Allows opt-in sessions and Pocket Agents to capture the screen, inspect UI Automation, and send approval-gated mouse and keyboard input through the native desktop helper inside your interactive session. Never handles UAC prompts, refuses password fields, and never logs frames or typed text."
+      desc="Off by default. Allows opt-in sessions and Pocket Agents to capture the screen, inspect UI Automation / Accessibility, and send approval-gated mouse and keyboard input through the native desktop helper inside your interactive session. Never handles UAC prompts, never auto-grants macOS permissions, refuses password fields, and never logs frames or typed text."
     >
       <BoolRow
         label="Enable desktop control on this host"
@@ -1151,6 +1152,23 @@ export function DesktopControlSection({
         disabled={blocked}
         onChange={onToggle}
       />
+      {(dc?.state === 'permission_missing' || dc?.state === 'permission-required') &&
+        missingPermissions.length > 0 && (
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <span className="settings-row-label">
+                  Missing macOS permission{missingPermissions.length === 1 ? '' : 's'}
+                </span>
+                {missingPermissions.map((perm) => (
+                  <p key={perm.id} className="transport-hint">
+                    <strong>{perm.label}:</strong> Grant access in {perm.settingsPath}
+                  </p>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
     </SectionCard>
   );
 }
