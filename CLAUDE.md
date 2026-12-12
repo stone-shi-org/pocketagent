@@ -1336,12 +1336,17 @@ child tickets of an Epic:
   children the last run had delivered (Jira *In Review*) came back `pending` with no commits, gated
   their dependents forever, and could not be repaired (`in_review` is server-owned, and the settled
   run's ledger is frozen). `openOrResetOrchestration` now snapshots the previous run's `in_review` /
-  `complete` children (in memory, `carryoverChildren`) and the verified prefetch keeps one — state,
-  commits, worker session/agent/model and verdict — unless it is Done or `agent-ready` in Jira
-  (Jira's "To Do" is not consulted: workers never transition children, so delivered ones stay To Do),
-  and only while at least one recorded commit is still an
-  ancestor of the epic worktree's `HEAD` (`git merge-base --is-ancestor`, so a reset branch drops
-  it). Carried children count toward the action budget (a review can send them back for rework) and
+  `complete` children (in memory, `carryoverChildren`, along with the previous run's `base_commit`)
+  and the verified prefetch keeps one — state, commits, worker session/agent/model and verdict —
+  unless it is Done or `agent-ready` in Jira (Jira's "To Do" is not consulted: workers never
+  transition children, so delivered ones stay To Do), and only while delivery is still evidenced in
+  the epic worktree's `HEAD`: first by exact ancestor check (`git merge-base --is-ancestor`), and
+  when a branch was rebased/merged between runs (rewriting SHAs, prod PA-280), by scanning
+  `<merge-base(prevBaseCommit|prevSha, HEAD)>..HEAD` (excluding merges and `Revert` commits) for
+  `[<childKey>]` or an exact subject match against the previous run's commits, replacing
+  `commits_json` with the live rebased SHAs. A reset/discarded branch matches neither and drops it,
+  and the `merge-base` lower bound ensures pre-epic commits on the base branch are never matched.
+  Carried children count toward the action budget (a review can send them back for rework) and
   are never re-dispatched. `base_commit` still advances per run; the carried commit lists are what
   keep the epic-wide review pointed at the earlier children. Unverified mode does not carry over.
 - **An orchestrator turn that ends with nothing in flight is not a finished epic.** If children
@@ -1349,9 +1354,11 @@ child tickets of an Epic:
   action budget is not spent, `onOrchestratorTurnFinished` keeps the run `running` and the
   delivery open. It appends a `warn` notice (`Epic <KEY> is waiting: …`) and sends a push to
   `/#/planner/<chatId>`. A reply in the chat continues the same run, and interrupting the chat
-  ends it (`failed`). The boot orphan sweep leaves such an epic alone. It used to settle as
-  `completed`: on prod (PA-264, 2026-12-11) the orchestrator stopped to ask for confirmation,
-  the epic closed with all 15 children `pending`, and the person's reply was refused.
+  (including `POST /api/planner/chats/:id/interrupt` while idle via
+  `interruptWaitingOrchestration`) ends it (`failed`). The boot orphan sweep leaves such an epic
+  alone. It used to settle as `completed`: on prod (PA-264, 2026-12-11) the orchestrator stopped
+  to ask for confirmation, the epic closed with all 15 children `pending`, and the person's reply
+  was refused.
 - **Parked approvals on the shared worktree:** when a child worker pauses on a human tool
   approval, `onWorkerPermissionChange` records `pending_approval = 1` in the child ledger, posts an
   info notice in the orchestrator chat, and sends a privacy-safe Web Push linking to

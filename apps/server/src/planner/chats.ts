@@ -2325,6 +2325,15 @@ export class PlannerChatService {
       stopped = true;
     }
 
+    // Settle an idle epic orchestration held open waiting for a human reply
+    // (when no turn is unwinding, which would otherwise invoke
+    // `onOrchestratorTurnFinished` itself on abort).
+    if (!controller && !this.hasLiveTurn(chatId)) {
+      if (this.epicOrchestrations?.interruptWaitingOrchestration(chatId)) {
+        stopped = true;
+      }
+    }
+
     return stopped;
   }
 

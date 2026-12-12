@@ -4035,6 +4035,316 @@ describe('PA-200 epic orchestration end-to-end', () => {
     );
   });
 
+  it('carries over delivered children across a rebase + merge into main when a new child is added (prod PA-280)', async () => {
+    const inReview = { name: 'In Review', category: 'In Progress', color: 'inprogress' };
+    const toDo = { name: 'To Do', category: 'To Do', color: 'default' };
+    const issues: Array<Record<string, unknown>> = [
+      {
+        id: '12101',
+        key: 'PA-1011',
+        summary: 'Foundation delivered in run 1',
+        status: inReview,
+        labels: [],
+        issuelinks: [],
+      },
+    ];
+
+    let runNum = 1;
+    let step = 0;
+    let worktreeCwd = '';
+    const dispatched: Array<{ run: number; key: string }> = [];
+    let run2LedgerAtStart: {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null = null;
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      const key = prompt.match(/Implement (PA-\d+)/)?.[1] ?? 'UNKNOWN';
+      dispatched.push({ run: runNum, key });
+      return {
+        mode: 'complete',
+        text: `Implemented ${key}.`,
+        onPrompt: (cwd) =>
+          commitFile(cwd, `${key}.ts`, `export const k = '${key}';\n`, `[${key}] implement`),
+      };
+    };
+
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: issues,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (runNum === 1) {
+          switch (step++) {
+            case 0:
+              return toolCallReply('get_epic_ledger', {});
+            case 1:
+              worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+              return toolCallReply('start_subagent_session', {
+                kind: 'coding_agent',
+                role: 'worker',
+                childKey: 'PA-1011',
+                path: worktreeCwd,
+                agent: 'claude',
+                prompt: 'Implement PA-1011.',
+              });
+            case 2:
+              return textReply('Waiting on PA-1011.');
+            default:
+              return textReply('Run 1 done.');
+          }
+        }
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            run2LedgerAtStart = JSON.parse(lastTool!) as NonNullable<typeof run2LedgerAtStart>;
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-1012',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-1012.',
+            });
+          case 2:
+            return textReply('Waiting on PA-1012.');
+          default:
+            return textReply('Run 2 done.');
+        }
+      },
+    });
+
+    // Run 1 delivers PA-1011 on epic/pa-1010.
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-1010', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+    const run1 = readEpicOrchestration(h.app.db, h.hookId, 'PA-1010')!;
+    const run1Commits = JSON.parse(
+      readEpicOrchestrationChildren(h.app.db, run1.id).find((c) => c.child_key === 'PA-1011')!
+        .commits_json,
+    ) as string[];
+    expect(run1Commits).toHaveLength(1);
+
+    // Advance `main`, rebase `epic/pa-1010` onto `main` (rewriting PA-1011's SHA),
+    // merge into `main`, and remove the worktree + branch so Run 2 branches fresh off `main`.
+    commitFile(h.app.projectDir, 'main-advance.ts', 'export const m = 1;\n', 'Advance main');
+    execFileSync('git', ['rebase', 'main'], { cwd: worktreeCwd });
+    const rebasedSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: worktreeCwd,
+      encoding: 'utf8',
+    }).trim();
+    expect(rebasedSha).not.toBe(run1Commits[0]);
+    execFileSync('git', ['worktree', 'remove', '--force', worktreeCwd], { cwd: h.app.projectDir });
+    execFileSync('git', ['merge', '--no-ff', '-m', "Merge branch 'epic/pa-1010'", 'epic/pa-1010'], {
+      cwd: h.app.projectDir,
+    });
+    execFileSync('git', ['branch', '-D', 'epic/pa-1010'], { cwd: h.app.projectDir });
+
+    // Add new child PA-1012 (blocked by PA-1011) while PA-1011 stays In Review (not Done).
+    issues.push({
+      id: '12102',
+      key: 'PA-1012',
+      summary: 'Follow-up child added after merge',
+      status: toDo,
+      labels: [],
+      issuelinks: [
+        {
+          type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' },
+          inward_issue: { key: 'PA-1011', fields: { status: inReview } },
+        },
+      ],
+    });
+
+    runNum = 2;
+    step = 0;
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-1010',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        commentBody: 'Added PA-1012',
+      }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+
+    const startLedger = run2LedgerAtStart as {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null;
+    const carried = startLedger?.children.find((c) => c.childKey === 'PA-1011');
+    expect(carried?.state).toBe('in_review');
+    expect(carried?.commits).toEqual([rebasedSha]);
+    expect(startLedger?.children.find((c) => c.childKey === 'PA-1012')?.state).toBe('pending');
+
+    // Only PA-1012 was dispatched in run 2, and run 2 settled cleanly (not left waiting).
+    expect(dispatched).toEqual([
+      { run: 1, key: 'PA-1011' },
+      { run: 2, key: 'PA-1012' },
+    ]);
+    const run2 = readEpicOrchestration(h.app.db, h.hookId, 'PA-1010')!;
+    expect(run2.state).toBe('completed');
+    expect(run2.finished_at).not.toBeNull();
+  });
+
+  it('drops carried-over children when the epic branch was reset to main even if an older pre-epic commit on main mentions the child key', async () => {
+    const toDo = { name: 'To Do', category: 'To Do', color: 'default' };
+    const issues: Array<Record<string, unknown>> = [
+      {
+        id: '12201',
+        key: 'PA-1021',
+        summary: 'Reset child',
+        status: toDo,
+        labels: [],
+        issuelinks: [],
+      },
+    ];
+
+    let runNum = 1;
+    let step = 0;
+    let worktreeCwd = '';
+    let run2LedgerAtStart: {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null = null;
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      const key = prompt.match(/Implement (PA-\d+)/)?.[1] ?? 'UNKNOWN';
+      return {
+        mode: 'complete',
+        text: `Implemented ${key}.`,
+        onPrompt: (cwd) =>
+          commitFile(cwd, `${key}-r${runNum}.ts`, `export const r = ${runNum};\n`, `[${key}] run ${runNum}`),
+      };
+    };
+
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: issues,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1:
+            if (runNum === 2) {
+              run2LedgerAtStart = JSON.parse(lastTool!) as NonNullable<typeof run2LedgerAtStart>;
+            }
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-1021',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-1021.',
+            });
+          case 2:
+            return textReply('Waiting on PA-1021.');
+          default:
+            return textReply(`Run ${runNum} done.`);
+        }
+      },
+    });
+
+    // Pre-epic commit on `main` carrying `[PA-1021]` must never satisfy carry-over after a branch reset.
+    commitFile(h.app.projectDir, 'pre-epic.ts', 'export const old = 1;\n', '[PA-1021] pre-epic commit on main');
+
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-1020', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+
+    // Discard run 1's work by resetting the epic branch back to `main`.
+    execFileSync('git', ['reset', '--hard', 'main'], { cwd: worktreeCwd });
+
+    runNum = 2;
+    step = 0;
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-1020',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve'],
+        commentBody: 'Re-run after reset',
+      }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d2.json().deliveryId as string)?.status === 'succeeded',
+      15_000,
+    );
+
+    const startLedger = run2LedgerAtStart as {
+      children: Array<{ childKey: string; state: string; commits: string[] }>;
+    } | null;
+    const childAtStart = startLedger?.children.find((c) => c.childKey === 'PA-1021');
+    expect(childAtStart?.state).toBe('pending');
+    expect(childAtStart?.commits).toEqual([]);
+  });
+
+  it('interrupting an idle waiting epic chat settles the epic and webhook delivery as failed', async () => {
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: [
+        {
+          id: '12301',
+          key: 'PA-1031',
+          summary: 'Waiting child',
+          status: { name: 'To Do', category: 'To Do', color: 'default' },
+          labels: [],
+          issuelinks: [],
+        },
+      ],
+      llmHandler: () => textReply('Stopping to ask before dispatching PA-1031.'),
+    });
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-1030', issueType: 'Epic', labels: ['agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+    await waitForEpicWaiting(h.app, h.hookId, 'PA-1030');
+
+    const held = readEpicOrchestration(h.app.db, h.hookId, 'PA-1030')!;
+    expect(held.state).toBe('running');
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
+
+    const stopRes = await h.app.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${held.orchestrator_chat_id}/interrupt`,
+      headers: authHeaders(h.app.cookie),
+    });
+    expect(stopRes.statusCode, stopRes.body).toBe(200);
+    expect(stopRes.json()).toEqual({ ok: true, interrupted: true });
+
+    const stopped = readEpicOrchestration(h.app.db, h.hookId, 'PA-1030')!;
+    expect(stopped.state).toBe('failed');
+    expect(stopped.error).toContain('interrupted');
+    expect(stopped.finished_at).not.toBeNull();
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('failed');
+  });
+
   it('refuses setPlan re-adding a dropped blocker as skipped_done, restricts unverified mode Jira writes to the epic only, fences prefetchNote, and syncs labels on pre-filter human removal', async () => {
     let readdSkippedDoneReply = '';
     let unverifiedChildWriteReply = '';

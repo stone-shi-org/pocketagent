@@ -412,6 +412,121 @@ async function commitsReachableFromHead(worktreeCwd: string, commits: string[]):
   return kept;
 }
 
+function parseNonRevertLogMatches(
+  stdout: string,
+  predicate?: (subject: string) => boolean,
+): string[] {
+  const shas: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const nul = rawLine.indexOf('\0');
+    if (nul <= 0) continue;
+    const sha = rawLine.slice(0, nul).trim();
+    const subject = rawLine.slice(nul + 1).trim();
+    if (!sha || /^Revert\b/i.test(subject)) continue;
+    if (predicate && !predicate(subject)) continue;
+    shas.push(sha);
+  }
+  return shas;
+}
+
+/**
+ * Find commits proving a carried-over child (`in_review` / `complete` in the
+ * previous run of this epic) is still present in the current worktree's `HEAD`.
+ *
+ * Fast path: keep previously recorded commit SHAs that are still ancestors of
+ * `HEAD`. Fallback (for when the epic branch was rebased onto `master` or
+ * merged after rebase between runs, rewriting every SHA): bound the scan by
+ * `git merge-base <prevBaseCommit|prevSha> HEAD` so pre-epic commits on the
+ * base branch are never matched, and look in `<mergeBase>..HEAD` (excluding
+ * merges and `Revert` commits) for `[<childKey>]` or an exact subject match
+ * against the previous run's commits. A reset/discarded branch has neither,
+ * so it still returns `[]`.
+ */
+async function resolveCarriedOverCommits(
+  worktreeCwd: string,
+  childKey: string,
+  prevCommits: string[],
+  prevBaseCommit: string | null,
+): Promise<string[]> {
+  if (prevCommits.length === 0) return [];
+  const exact = await commitsReachableFromHead(worktreeCwd, prevCommits);
+  if (exact.length > 0) return exact;
+
+  const env = buildChildEnv({ cwd: worktreeCwd });
+  const gitOpts = {
+    cwd: worktreeCwd,
+    env,
+    timeout: GIT_LOG_TIMEOUT_MS,
+    maxBuffer: 1024 * 1024,
+  };
+
+  let range = 'HEAD';
+  const anchorCandidates = [prevBaseCommit, ...prevCommits].filter(
+    (sha): sha is string => typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha),
+  );
+  for (const anchor of anchorCandidates) {
+    try {
+      const mb = await execSafeGit(['merge-base', anchor, 'HEAD'], gitOpts);
+      const baseSha = mb.stdout.trim();
+      if (baseSha) {
+        range = `${baseSha}..HEAD`;
+        break;
+      }
+    } catch {
+      // anchor pruned or unrelated history; try next candidate
+    }
+  }
+
+  // 1. Standard `[CHILD-KEY]` tag in commit message (matches rebased/merged
+  //    commits and squash-merges whose body preserves individual titles).
+  try {
+    const res = await execSafeGit(
+      [
+        'log',
+        range,
+        '--no-merges',
+        '--format=%h%x00%s',
+        '--fixed-strings',
+        '--grep',
+        `[${childKey}]`,
+        '-n',
+        '20',
+      ],
+      gitOpts,
+    );
+    const tagged = parseNonRevertLogMatches(res.stdout);
+    if (tagged.length > 0) return tagged;
+  } catch {
+    // fall through to subject matching
+  }
+
+  // 2. Exact subject match against previous run's recorded commits (handles
+  //    rebased commits that omitted the `[CHILD-KEY]` prefix).
+  const prevSubjects = new Set<string>();
+  for (const sha of prevCommits) {
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) continue;
+    try {
+      const subj = await execSafeGit(['log', '-1', '--format=%s', sha], gitOpts);
+      const line = subj.stdout.trim();
+      if (line) prevSubjects.add(line);
+    } catch {
+      // old commit object may have been pruned
+    }
+  }
+  if (prevSubjects.size === 0) return [];
+
+  try {
+    const res = await execSafeGit(
+      ['log', range, '--no-merges', '--format=%h%x00%s', '-n', '200'],
+      gitOpts,
+    );
+    return parseNonRevertLogMatches(res.stdout, (subject) => prevSubjects.has(subject));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Detect commits on the epic branch (`<baseCommit>..HEAD`) mentioning
  * `[CHILD-KEY]`. Never scans commits reachable from the base branch.
@@ -850,7 +965,10 @@ export class EpicOrchestrationService {
    * fresh run clears the ledger and consumed by the Jira prefetch so a re-run
    * (e.g. after an external blocker clears) continues rather than restarting.
    */
-  private readonly carryoverChildren = new Map<string, EpicOrchestrationChildRow[]>();
+  private readonly carryoverChildren = new Map<
+    string,
+    { prevBaseCommit: string | null; children: EpicOrchestrationChildRow[] }
+  >();
   /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
   private readonly settlingDeliveryIds = new Set<string>();
   /**
@@ -1355,12 +1473,12 @@ export class EpicOrchestrationService {
     });
 
     if (existing) {
-      this.carryoverChildren.set(
-        row.id,
-        readEpicOrchestrationChildren(this.db, existing.id).filter(
+      this.carryoverChildren.set(row.id, {
+        prevBaseCommit: existing.base_commit,
+        children: readEpicOrchestrationChildren(this.db, existing.id).filter(
           (c) => c.state === 'in_review' || c.state === 'complete',
         ),
-      );
+      });
     } else {
       this.carryoverChildren.delete(row.id);
     }
@@ -1588,9 +1706,11 @@ export class EpicOrchestrationService {
       // its commits are still on the epic branch. Without this a re-run (the
       // documented way past an external blocker) reset every delivered child
       // to `pending`, which also gated its dependents forever.
+      const carryoverSnapshot = this.carryoverChildren.get(epic.id);
       const carryover = new Map(
-        (this.carryoverChildren.get(epic.id) ?? []).map((c) => [c.child_key, c]),
+        (carryoverSnapshot?.children ?? []).map((c) => [c.child_key, c]),
       );
+      const prevBaseCommit = carryoverSnapshot?.prevBaseCommit ?? null;
       this.carryoverChildren.delete(epic.id);
 
       for (let i = 0; i < sorted.length; i++) {
@@ -1621,11 +1741,14 @@ export class EpicOrchestrationService {
         // Jira's status is deliberately NOT consulted: workers leave child tickets
         // "To Do" (the orchestrator workflow never transitions them), so a To Do
         // gate here disabled carry-over for exactly the children it exists for.
-        // Reachable commits on the epic branch are the evidence of delivery.
+        // Reachable commits on the epic branch (or their rebased/merged
+        // equivalents in `<prevBaseCommit>..HEAD`) are the evidence of delivery.
         if (prev && !c.isDone && !hasAgentReady) {
-          const stillThere = await commitsReachableFromHead(
+          const stillThere = await resolveCarriedOverCommits(
             epic.worktree_cwd,
+            c.childKey,
             parseJsonStringArray(prev.commits_json),
+            prevBaseCommit,
           );
           if (stillThere.length > 0) {
             carried = { ...prev, commits_json: JSON.stringify(stillThere) };
@@ -3248,6 +3371,26 @@ export class EpicOrchestrationService {
     if (epic.delivery_id) {
       this.deliverySettler?.(epic.delivery_id, epic.webhook_id, 'failed', reason);
     }
+  }
+
+  /**
+   * Stop an idle epic orchestration that is held open waiting for a human reply
+   * (no active turn, subagent watch, mailbox entry, wake timer, or queued prompt).
+   * Called by `PlannerChatService.interrupt()` so interrupting an idle waiting
+   * epic chat actually honors the waiting notice's "interrupt the chat to stop
+   * the epic" contract.
+   */
+  interruptWaitingOrchestration(chatId: string): boolean {
+    const epic = readEpicOrchestrationByChatId(this.db, chatId);
+    if (!epic || !isLiveEpicOrchestrationState(epic.state)) return false;
+    const hasPending =
+      readSubagentWatchesForParent(this.db, chatId).length > 0 ||
+      readUnclaimedPlannerMailbox(this.db, chatId).length > 0 ||
+      readPlannerTimer(this.db, chatId) !== null ||
+      readPlannerQueuedPrompts(this.db, chatId).length > 0;
+    if (hasPending) return false;
+    this.onOrchestratorTurnFinished(chatId, { isError: false, interrupted: true });
+    return true;
   }
 
   /**
