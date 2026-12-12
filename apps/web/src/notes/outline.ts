@@ -298,6 +298,46 @@ export function getOutlineLevels(headings: readonly OutlineHeading[]): number[] 
 }
 
 /**
+ * Filters `headings` to the top two heading levels present in the note
+ * (H1 & H2 when present, or the two shallowest levels such as H2 & H3 when
+ * a note has no H1).
+ */
+export function filterTopTwoOutlineLevels(headings: readonly OutlineHeading[]): OutlineHeading[] {
+  if (headings.length === 0) return [];
+  const topTwoLevels = new Set(getOutlineLevels(headings).slice(0, 2));
+  return headings.filter((h) => topTwoLevels.has(h.level));
+}
+
+/**
+ * Resolves `activeHeadingId` (which may point to a deeper heading such as H3)
+ * onto the corresponding heading ID inside `filteredHeadings`, walking up
+ * ancestors first and then falling back to the nearest preceding included heading.
+ */
+export function resolveActiveFilteredHeadingId(
+  allHeadings: readonly OutlineHeading[],
+  filteredHeadings: readonly OutlineHeading[],
+  activeHeadingId: string | null,
+): string | null {
+  if (filteredHeadings.length === 0 || !activeHeadingId) return null;
+  const filteredIds = new Set(filteredHeadings.map((h) => h.id));
+  if (filteredIds.has(activeHeadingId)) return activeHeadingId;
+  const idx = allHeadings.findIndex((h) => h.id === activeHeadingId);
+  if (idx === -1) return null;
+  let cursor = allHeadings[idx]!.parentIndex;
+  while (cursor !== null) {
+    const ancestor = allHeadings[cursor];
+    if (!ancestor) break;
+    if (filteredIds.has(ancestor.id)) return ancestor.id;
+    cursor = ancestor.parentIndex;
+  }
+  for (let i = idx - 1; i >= 0; i--) {
+    const candidate = allHeadings[i]!;
+    if (filteredIds.has(candidate.id)) return candidate.id;
+  }
+  return null;
+}
+
+/**
  * Returns true if the heading at `index` is visible (none of its ancestors are collapsed).
  */
 export function isOutlineHeadingVisible(

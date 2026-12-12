@@ -44,6 +44,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
+import { NoteContentToolbar } from '../components/NoteContentToolbar.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
 import { NoteOutlinePanel } from '../components/NoteOutlinePanel.js';
 import { NotesRightDock, type NotesRightDockTab } from '../components/NotesRightDock.js';
@@ -132,6 +133,13 @@ import {
   locateSelectionLinesInMarkdown,
   type ActiveNoteContext,
 } from '../notes/note-context.js';
+import {
+  applyReadModeFindHighlights,
+  clearReadModeFindHighlights,
+  findTextMatches,
+  setActiveReadModeFindMatch,
+  stepFindMatchIndex,
+} from '../notes/note-find.js';
 import { extractEmbeddedNotePaths } from '../notes/note-markdown.js';
 import {
   buildNoteBreadcrumbs,
@@ -682,6 +690,27 @@ export function NotesVaultPage({
   outlineHeadingsRef.current = outlineHeadings;
   const lastOutlineDocPathRef = useRef<string | null>(null);
   const outlineClickLockUntilRef = useRef<number>(0);
+
+  // In-note toolbar search state (highlight + step next/prev across Read, Live, Source, and Phone edit)
+  const [noteFindQuery, setNoteFindQuery] = useState('');
+  const [noteFindMatchCount, setNoteFindMatchCount] = useState(0);
+  const [noteFindActiveIndex, setNoteFindActiveIndex] = useState(-1);
+  const noteFindActiveIndexRef = useRef(-1);
+  noteFindActiveIndexRef.current = noteFindActiveIndex;
+  const noteFindMatchCountRef = useRef(0);
+  noteFindMatchCountRef.current = noteFindMatchCount;
+  const noteFindQueryRef = useRef('');
+  noteFindQueryRef.current = noteFindQuery;
+  const noteFindInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFindQueryRef = useRef('');
+  const showNoteToolbarRef = useRef(false);
+
+  const focusNoteFindInput = useCallback(() => {
+    const input = noteFindInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, []);
 
   const updateOutlinePref = useCallback(
     (updater: (prev: OutlinePanelPref) => OutlinePanelPref) => {
@@ -3113,6 +3142,12 @@ export function NotesVaultPage({
       } else if (keyLower === 'e' && doc) {
         e.preventDefault();
         void handleToggleMode({ fromKeyboard: true });
+      } else if (keyLower === 'f' && !e.shiftKey && !e.altKey && showNoteToolbarRef.current) {
+        const targetEl = e.target as HTMLElement | null;
+        if (!targetEl?.closest('.vault-chat-panel, .notes-floating-chat, [role="dialog"]')) {
+          e.preventDefault();
+          focusNoteFindInput();
+        }
       } else if (keyLower === 's' && doc && mode !== 'read') {
         e.preventDefault();
         cancelDebounce();
@@ -3137,6 +3172,7 @@ export function NotesVaultPage({
     handleCloseActiveNoteTab,
     handleCycleNoteTab,
     handleToggleMode,
+    focusNoteFindInput,
   ]);
 
   const handleChatPromptSent = useCallback(() => {
@@ -5312,6 +5348,159 @@ export function NotesVaultPage({
     }
   }, []);
 
+  const scrollPlainTextareaToOffset = useCallback((offset: number) => {
+    const ta = editorTextareaRef.current;
+    if (!ta) return;
+    const textBefore = ta.value.slice(0, Math.max(0, Math.min(offset, ta.value.length)));
+    const lineIndex = textBefore.split('\n').length - 1;
+    const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 22;
+    const targetTop = Math.max(0, lineIndex * lineHeight - ta.clientHeight * 0.35);
+    ta.scrollTop = targetTop;
+  }, []);
+
+  // Reset in-note search when switching to a different note tab.
+  useEffect(() => {
+    setNoteFindQuery('');
+    setNoteFindMatchCount(0);
+    setNoteFindActiveIndex(-1);
+    lastFindQueryRef.current = '';
+  }, [doc?.path]);
+
+  // Read mode: highlight matches in the rendered article DOM after annotations paint.
+  useEffect(() => {
+    const article = articleRef.current;
+    if (mode !== 'read' || !isMarkdownReadView || !doc || loadingNote || !article) {
+      return;
+    }
+    const count = applyReadModeFindHighlights(article, noteFindQuery);
+    setNoteFindMatchCount(count);
+    const queryChanged = lastFindQueryRef.current !== noteFindQuery;
+    lastFindQueryRef.current = noteFindQuery;
+    if (count === 0) {
+      setNoteFindActiveIndex(-1);
+    } else {
+      const prev = noteFindActiveIndexRef.current;
+      const next = queryChanged || prev < 0 ? 0 : Math.min(prev, count - 1);
+      setNoteFindActiveIndex(next);
+      if (queryChanged) {
+        lastAppliedReadScrollTopRef.current = null;
+      }
+      setActiveReadModeFindMatch(article, next, {
+        scrollContainer: readerScrollRef.current,
+        scroll: queryChanged,
+      });
+    }
+    return () => {
+      clearReadModeFindHighlights(article);
+    };
+  }, [
+    mode,
+    isMarkdownReadView,
+    doc?.path,
+    renderedHtml,
+    loadingNote,
+    noteFindQuery,
+    noteAnnotations.annotations,
+    noteAnnotations.annotationsVisible,
+  ]);
+
+  // Desktop Live/Source mode: when the query changes, jump to the first match once CM6 updates.
+  useEffect(() => {
+    if (mode === 'read' || !isDesktop || !doc || loadingNote) return;
+    const queryChanged = lastFindQueryRef.current !== noteFindQuery;
+    lastFindQueryRef.current = noteFindQuery;
+    if (!noteFindQuery.trim()) {
+      setNoteFindMatchCount(0);
+      setNoteFindActiveIndex(-1);
+      return;
+    }
+    if (queryChanged) {
+      const raf = requestAnimationFrame(() => {
+        cmEditorRef.current?.scrollToFindMatch(0);
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [mode, isDesktop, doc?.path, loadingNote, noteFindQuery]);
+
+  // Phone plain-textarea edit mode: keep match count and active index in sync.
+  useEffect(() => {
+    if (mode === 'read' || isDesktop || !doc || loadingNote) return;
+    const matches = findTextMatches(draft, noteFindQuery);
+    setNoteFindMatchCount(matches.length);
+    const queryChanged = lastFindQueryRef.current !== noteFindQuery;
+    lastFindQueryRef.current = noteFindQuery;
+    if (matches.length === 0) {
+      setNoteFindActiveIndex(-1);
+      return;
+    }
+    const prev = noteFindActiveIndexRef.current;
+    const next = queryChanged || prev < 0 ? 0 : Math.min(prev, matches.length - 1);
+    setNoteFindActiveIndex(next);
+    if (queryChanged && matches[next]) {
+      scrollPlainTextareaToOffset(matches[next]!.from);
+    }
+  }, [mode, isDesktop, doc?.path, loadingNote, draft, noteFindQuery, scrollPlainTextareaToOffset]);
+
+  const handleCmFindMatchesChange = useCallback((count: number) => {
+    setNoteFindMatchCount(count);
+    setNoteFindActiveIndex((prev) => {
+      if (count === 0) return -1;
+      if (prev < 0) return 0;
+      return Math.min(prev, count - 1);
+    });
+  }, []);
+
+  const handleNoteFindQueryChange = useCallback((nextQuery: string) => {
+    setNoteFindQuery(nextQuery);
+    if (!nextQuery.trim()) {
+      setNoteFindMatchCount(0);
+      setNoteFindActiveIndex(-1);
+    } else {
+      setNoteFindActiveIndex(0);
+    }
+  }, []);
+
+  const handleNoteFindClear = useCallback(() => {
+    setNoteFindQuery('');
+    setNoteFindMatchCount(0);
+    setNoteFindActiveIndex(-1);
+  }, []);
+
+  const handleNoteFindStep = useCallback(
+    (delta: 1 | -1) => {
+      const count = noteFindMatchCountRef.current;
+      const next = stepFindMatchIndex(noteFindActiveIndexRef.current, count, delta);
+      if (next < 0) return;
+      setNoteFindActiveIndex(next);
+
+      if (modeRef.current === 'read') {
+        const article = articleRef.current;
+        if (!article) return;
+        lastAppliedReadScrollTopRef.current = null;
+        setActiveReadModeFindMatch(article, next, {
+          scrollContainer: readerScrollRef.current,
+          scroll: true,
+        });
+        return;
+      }
+
+      if (isDesktopRef.current && cmEditorRef.current) {
+        cmEditorRef.current.scrollToFindMatch(next);
+        return;
+      }
+
+      const matches = findTextMatches(draftRef.current, noteFindQueryRef.current);
+      const hit = matches[next];
+      if (hit) {
+        scrollPlainTextareaToOffset(hit.from);
+      }
+    },
+    [scrollPlainTextareaToOffset],
+  );
+
+  const handleNoteFindNext = useCallback(() => handleNoteFindStep(1), [handleNoteFindStep]);
+  const handleNoteFindPrev = useCallback(() => handleNoteFindStep(-1), [handleNoteFindStep]);
+
   const handleChangeOutlineMode = useCallback(
     (nextMode: OutlineDockMode) => {
       updateOutlinePref((prev) => ({
@@ -5540,6 +5729,10 @@ export function NotesVaultPage({
   const showBreakoutTabs =
     breakout && isDesktop && !breakoutLayout.zen && noteTabsForBar.length > 0;
   const showNestedTabs = !breakout && isDesktop && noteTabsForBar.length > 0;
+  const showNoteToolbar = Boolean(
+    doc && !loadingNote && !matchedVirtualView && (mode !== 'read' || isMarkdownReadView),
+  );
+  showNoteToolbarRef.current = showNoteToolbar;
   const showStatusBar =
     !(breakout && isDesktop && breakoutLayout.zen) &&
     Boolean(notePath || watcherStatus || (!breakout && vault?.isGitRepo && syncBadge));
@@ -6598,6 +6791,21 @@ export function NotesVaultPage({
         {showContentPane && (
           <section className="notes-content-pane">
             {showNestedTabs && renderNoteTabBar()}
+            {showNoteToolbar && (
+              <NoteContentToolbar
+                headings={outlineHeadings}
+                activeHeadingId={activeHeadingId}
+                onSelectHeading={handleSelectOutlineHeading}
+                findQuery={noteFindQuery}
+                findMatchCount={noteFindMatchCount}
+                findActiveIndex={noteFindActiveIndex}
+                onFindQueryChange={handleNoteFindQueryChange}
+                onFindNext={handleNoteFindNext}
+                onFindPrev={handleNoteFindPrev}
+                onFindClear={handleNoteFindClear}
+                findInputRef={noteFindInputRef}
+              />
+            )}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
               <div className="notes-conflict-banner" role="alert">
@@ -7302,6 +7510,10 @@ export function NotesVaultPage({
                           }
                         : {})}
                       onToggleOutline={toggleOutline}
+                      onFindInNote={focusNoteFindInput}
+                      findQuery={noteFindQuery}
+                      findActiveIndex={noteFindActiveIndex}
+                      onFindMatchesChange={handleCmFindMatchesChange}
                       onNavigateBack={() => void handleHistoryStep(-1)}
                       onNavigateForward={() => void handleHistoryStep(1)}
                       onCloseNoteTab={handleCloseActiveNoteTab}

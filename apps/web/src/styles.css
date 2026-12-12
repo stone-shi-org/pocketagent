@@ -30241,3 +30241,301 @@ mark.pa-ann-mark:focus-visible {
     min-height: 44px;
   }
 }
+
+/* ==========================================================================
+   Note content toolbar (under the note tab bar: heading dropdown + in-note find)
+   ========================================================================== */
+
+.notes-content-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev) 48%, var(--bg));
+  flex: none;
+  position: relative;
+  z-index: 15;
+}
+
+.notes-content-toolbar-heading-anchor {
+  position: relative;
+  min-width: 0;
+  flex: 1 1 200px;
+  max-width: 340px;
+}
+
+.notes-content-toolbar-heading-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.notes-content-toolbar-heading-trigger:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elev-2);
+}
+
+.notes-content-toolbar-heading-trigger.open,
+.notes-content-toolbar-heading-trigger:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.notes-content-toolbar-heading-trigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.notes-content-toolbar-heading-icon,
+.notes-content-toolbar-heading-caret {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.notes-content-toolbar-heading-caret {
+  margin-left: auto;
+  transition: transform 140ms ease;
+}
+
+.notes-content-toolbar-heading-caret.open {
+  transform: rotate(180deg);
+}
+
+.notes-content-toolbar-heading-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-content-toolbar-heading-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  width: max-content;
+  max-width: min(380px, calc(100vw - 32px));
+  max-height: min(360px, 55vh);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elev-2);
+  box-shadow: var(--shadow-md);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.notes-content-toolbar-heading-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.notes-content-toolbar-heading-option.is-top {
+  font-weight: 600;
+}
+
+.notes-content-toolbar-heading-option.is-sub {
+  padding-left: 20px;
+  font-weight: 450;
+  color: color-mix(in srgb, var(--text) 88%, var(--text-dim));
+}
+
+.notes-content-toolbar-heading-option.highlighted,
+.notes-content-toolbar-heading-option:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.notes-content-toolbar-heading-option.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.notes-content-toolbar-heading-level {
+  flex: none;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
+  min-width: 18px;
+}
+
+.notes-content-toolbar-heading-option.active .notes-content-toolbar-heading-level {
+  color: var(--accent);
+}
+
+.notes-content-toolbar-heading-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-content-toolbar-find {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 320px;
+  min-width: 160px;
+  margin-left: auto;
+}
+
+.notes-content-toolbar-find-field {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.notes-content-toolbar-find-field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.notes-content-toolbar-find-icon {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.notes-content-toolbar-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.2;
+  outline: none;
+  padding: 0;
+}
+
+.notes-content-toolbar-find-input::placeholder {
+  color: var(--text-dim);
+}
+
+.notes-content-toolbar-find-count {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  white-space: nowrap;
+  padding: 0 2px;
+}
+
+.notes-content-toolbar-find-count.is-empty {
+  color: var(--danger);
+}
+
+.notes-content-toolbar-find-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex: none;
+}
+
+.notes-content-toolbar-find-clear:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+
+.notes-content-toolbar-find-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.notes-content-toolbar-step-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.notes-content-toolbar-step-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* In-note find highlight marks (Read mode + CodeMirror Live/Source mode) */
+
+mark.notes-find-mark,
+.cm-note-find-match {
+  background: rgb(250 204 21 / 42%);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0;
+}
+
+mark.notes-find-mark--active,
+.cm-note-find-match--active {
+  background: rgb(249 115 22 / 68%);
+  color: #111111;
+  box-shadow: 0 0 0 1px rgb(234 88 12 / 85%);
+  border-radius: 2px;
+}
+
+@media (max-width: 640px) {
+  .notes-content-toolbar {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+
+  .notes-content-toolbar-heading-anchor {
+    flex: 1 1 120px;
+    max-width: 50%;
+  }
+
+  .notes-content-toolbar-find {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+
+  .notes-content-toolbar-find-input {
+    font-size: 16px;
+  }
+}

@@ -19,6 +19,7 @@ describe('Icon component', () => {
   it('renders all defined icon names without throwing', () => {
     const iconNames: IconName[] = [
       'folder',
+      'chevron-up',
       'chevron-down',
       'chevron-left',
       'chevron-right',

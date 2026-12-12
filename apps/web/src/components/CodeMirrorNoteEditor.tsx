@@ -9,7 +9,7 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { Annotation, Compartment, EditorState, Text } from '@codemirror/state';
+import { Annotation, Compartment, EditorSelection, EditorState, Text } from '@codemirror/state';
 import { drawSelection, EditorView, keymap } from '@codemirror/view';
 import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
@@ -60,6 +60,7 @@ import {
   findFrontmatterSpan,
   serializeEditorDoc,
 } from '../notes/cm-helpers.js';
+import { noteFindExtension, noteFindStateField, setNoteFindEffect } from '../notes/cm-find.js';
 import { noteLineNumbersExtension } from '../notes/cm-line-numbers.js';
 import {
   livePreviewContextField,
@@ -101,6 +102,8 @@ export interface CodeMirrorNoteEditorHandle {
   ) => void;
   scrollToHeading: (heading: string) => void;
   scrollToLine: (lineNumber: number) => void;
+  /** Scrolls the active in-note search match into view without stealing focus from the search input. */
+  scrollToFindMatch: (index: number) => void;
   focus: () => void;
   /** PA-283: Computes changed-only rendered-space anchor updates, baselines, and editSeq for the saved doc (empty on no-op). */
   collectAnchorWriteBackUpdates: (savedContent: string) => AnchorWriteBackBatch;
@@ -141,6 +144,11 @@ export interface CodeMirrorNoteEditorProps {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  onFindInNote?: () => void;
+  /** In-note toolbar search query + active match index for CM6 decorations. */
+  findQuery?: string;
+  findActiveIndex?: number;
+  onFindMatchesChange?: (count: number) => void;
   /** PA-255: Toggle breakout file tree (`Cmd/Ctrl+\`). */
   onToggleTree?: () => void;
   /** PA-255: Toggle breakout Zen mode (`Cmd/Ctrl+Shift+\`). */
@@ -249,6 +257,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const lastTopLineRef = useRef<number>(1);
     const scrollRafRef = useRef<number | null>(null);
     const lastReportedResolutionSeqRef = useRef<number>(-1);
+    const lastReportedFindCountRef = useRef<number>(-1);
     const selBarTimerRef = useRef<number | null>(null);
     const annHoverTimerRef = useRef<number | null>(null);
     const annHoverMarkRef = useRef<Element | null>(null);
@@ -279,6 +288,14 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       if (!force && annState.resolutionSeq === lastReportedResolutionSeqRef.current) return;
       lastReportedResolutionSeqRef.current = annState.resolutionSeq;
       propsRef.current.onEditorAnnotationsChange?.(summarizeEditorAnnotationsResolution(state));
+    };
+
+    const reportFindMatchesIfChanged = (state: EditorState, force = false): void => {
+      const findState = state.field(noteFindStateField, false);
+      const count = findState ? findState.matches.length : 0;
+      if (!force && count === lastReportedFindCountRef.current) return;
+      lastReportedFindCountRef.current = count;
+      propsRef.current.onFindMatchesChange?.(count);
     };
 
     const readRectForDocRange = (
@@ -643,6 +660,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             visible: p.annotationsVisible ?? true,
             context: buildAnnotationContext(p),
           }),
+          noteFindExtension(),
           noteAutocompleteExtension({
             notes: p.indexNotes,
             tags: p.vaultTags,
@@ -657,6 +675,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               ? { onToggleChatPanel: () => propsRef.current.onToggleChatPanel?.() }
               : {}),
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
+            ...(p.onFindInNote ? { onFindInNote: () => propsRef.current.onFindInNote?.() } : {}),
             ...(p.onToggleTree ? { onToggleTree: () => propsRef.current.onToggleTree?.() } : {}),
             ...(p.onToggleZen ? { onToggleZen: () => propsRef.current.onToggleZen?.() } : {}),
             onNavigateBack: () => propsRef.current.onNavigateBack?.(),
@@ -684,6 +703,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               }
             }
             reportResolutionIfChanged(update.state);
+            reportFindMatchesIfChanged(update.state);
             if (update.selectionSet || update.docChanged) {
               const main = update.state.selection.main;
               if (main.empty) {
@@ -850,6 +870,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
         lastReportedResolutionSeqRef.current = -1;
+        lastReportedFindCountRef.current = -1;
         viewRef.current = new EditorView({ state, parent: host });
         reportResolutionIfChanged(viewRef.current.state, true);
         if (restore) {
@@ -867,6 +888,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         lastAppliedModeRef.current = curProps.mode;
         lastTopLineRef.current = 1;
         lastReportedResolutionSeqRef.current = -1;
+        lastReportedFindCountRef.current = -1;
         viewRef.current.setState(state);
         reportResolutionIfChanged(viewRef.current.state, true);
         if (restore) {
@@ -1005,6 +1027,19 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       });
     }, [props.annotationsBusy, props.annotationsReadOnly, props.annotationNoteRenderContext]);
 
+    // Sync toolbar in-note search query and active match highlight into CM6 StateField.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: setNoteFindEffect.of({
+          query: props.findQuery ?? '',
+          activeIndex: props.findActiveIndex ?? -1,
+        }),
+      });
+      reportFindMatchesIfChanged(view.state, true);
+    }, [props.notePath, props.findQuery, props.findActiveIndex]);
+
     // Sync external content changes (e.g. conflict Reload) without firing `onChange`.
     useEffect(() => {
       const view = viewRef.current;
@@ -1109,6 +1144,18 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             } catch {
               /* ignore if view state changed mid-frame */
             }
+          });
+        },
+        scrollToFindMatch: (index) => {
+          const view = viewRef.current;
+          if (!view) return;
+          const findState = view.state.field(noteFindStateField, false);
+          const hit = findState?.matches[index];
+          if (!hit) return;
+          const from = Math.max(0, Math.min(hit.from, view.state.doc.length));
+          const to = Math.max(from, Math.min(hit.to, view.state.doc.length));
+          view.dispatch({
+            effects: EditorView.scrollIntoView(EditorSelection.range(from, to), { y: 'center' }),
           });
         },
         focus: () => {

@@ -3,10 +3,12 @@ import {
   collapseOutlineForPref,
   collapseOutlineToLevel,
   extractOutlineHeadings,
+  filterTopTwoOutlineLevels,
   findActiveHeadingIndexByLine,
   findActiveHeadingIndexByOffsets,
   getOutlineLevels,
   isOutlineHeadingVisible,
+  resolveActiveFilteredHeadingId,
   resolveEffectiveOutlineLevel,
   resolveVisibleActiveHeadingId,
   stripHeadingMarkdown,
@@ -231,5 +233,46 @@ describe('resolveEffectiveOutlineLevel & collapseOutlineForPref (PA-256)', () =>
 
     // Empty heading list resolves safely to 'all'
     expect(resolveEffectiveOutlineLevel([], 2)).toBe('all');
+  });
+});
+
+describe('filterTopTwoOutlineLevels & resolveActiveFilteredHeadingId', () => {
+  it('limits to H1 and H2 when both exist', () => {
+    const headings = extractOutlineHeadings('# Intro\n## Setup\n### Step 1\n#### Detail\n## Usage\n');
+    const topTwo = filterTopTwoOutlineLevels(headings);
+    expect(topTwo.map((h) => [h.level, h.text])).toEqual([
+      [1, 'Intro'],
+      [2, 'Setup'],
+      [2, 'Usage'],
+    ]);
+  });
+
+  it('uses the top two levels present when a note starts below H1 or skips a level', () => {
+    const startsAtH2 = extractOutlineHeadings('## Alpha\n### Beta\n#### Gamma\n## Delta\n');
+    expect(filterTopTwoOutlineLevels(startsAtH2).map((h) => [h.level, h.text])).toEqual([
+      [2, 'Alpha'],
+      [3, 'Beta'],
+      [2, 'Delta'],
+    ]);
+
+    const skipsH2 = extractOutlineHeadings('# Main\n### Sub\n#### Deep\n');
+    expect(filterTopTwoOutlineLevels(skipsH2).map((h) => [h.level, h.text])).toEqual([
+      [1, 'Main'],
+      [3, 'Sub'],
+    ]);
+
+    expect(filterTopTwoOutlineLevels([])).toEqual([]);
+  });
+
+  it('maps a deeper active heading back to its visible top-two ancestor', () => {
+    const headings = extractOutlineHeadings('# Intro\n## Setup\n### Step 1\n#### Detail\n## Usage\n');
+    const topTwo = filterTopTwoOutlineLevels(headings);
+
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, 'setup')).toBe('setup');
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, 'step-1')).toBe('setup');
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, 'detail')).toBe('setup');
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, 'usage')).toBe('usage');
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, null)).toBeNull();
+    expect(resolveActiveFilteredHeadingId(headings, topTwo, 'unknown')).toBeNull();
   });
 });

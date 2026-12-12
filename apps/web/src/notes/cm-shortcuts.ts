@@ -265,6 +265,8 @@ export interface ObsidianShortcutHandlers {
   onSaveNow?: () => void;
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
+  /** Focus the in-note find input (`Cmd/Ctrl+F`). */
+  onFindInNote?: () => void;
   /** PA-255: Toggle breakout file tree (`Cmd/Ctrl+\`). */
   onToggleTree?: () => void;
   /** PA-255: Toggle breakout Zen mode (`Cmd/Ctrl+Shift+\`). */
@@ -348,6 +350,13 @@ export function obsidianShortcutsExtension(handlers: ObsidianShortcutHandlers): 
           run: () => {
             handlers.onToggleOutline?.();
             return Boolean(handlers.onToggleOutline);
+          },
+        },
+        {
+          key: 'Mod-f',
+          run: () => {
+            handlers.onFindInNote?.();
+            return Boolean(handlers.onFindInNote);
           },
         },
         {
