@@ -33,6 +33,11 @@ import {
   type InlineHostMount,
 } from './annotations-dom.js';
 import { enforceInkLimits } from './ink-engine.js';
+import {
+  snapshotStoredAnnotationAnchor,
+  storedAnchorSnapshotsEqual,
+  type StoredAnnotationAnchorSnapshot,
+} from './annotation-writeback.js';
 import type { EditorAnnotationsResolutionSummary } from './cm-annotations.js';
 import type { AnnotationComposerSubmitPayload } from '../components/annotations/AnnotationComposer.js';
 import {
@@ -120,6 +125,94 @@ export async function runAnnotationMutationWithRetry<T>(
   }
 }
 
+/**
+ * PA-283: Filters queued batched anchor updates after a 409 refetch, dropping
+ * any annotation that was deleted OR whose stored anchor changed on disk since
+ * the batch was computed (e.g. another device re-attached or modified it).
+ */
+export function filterSafeBatchAnchorUpdatesAfterRefetch(
+  updates: readonly BatchNoteAnnotationAnchorPatchItem[],
+  baselineById: ReadonlyMap<string, StoredAnnotationAnchorSnapshot>,
+  freshAnnotations: readonly NoteAnnotation[],
+): BatchNoteAnnotationAnchorPatchItem[] {
+  const freshById = new Map<string, NoteAnnotation>();
+  for (const ann of freshAnnotations) {
+    if (ann.deleted !== true) {
+      freshById.set(ann.id, ann);
+    }
+  }
+
+  return updates.filter((u) => {
+    const freshAnn = freshById.get(u.id);
+    if (!freshAnn) return false;
+    const baseline = baselineById.get(u.id);
+    if (!baseline) return false;
+    return storedAnchorSnapshotsEqual(baseline, freshAnn);
+  });
+}
+
+export interface BatchAnchorWriteBackRetryHooks {
+  getVersion: () => string | null;
+  updates: readonly BatchNoteAnnotationAnchorPatchItem[];
+  baselineById: ReadonlyMap<string, StoredAnnotationAnchorSnapshot>;
+  mutate: (
+    baseVersion: string,
+    updates: BatchNoteAnnotationAnchorPatchItem[],
+  ) => Promise<NoteAnnotationsBatchMutationResponse>;
+  refetch: () => Promise<NoteAnnotationsListResponse>;
+}
+
+export interface BatchAnchorWriteBackRetryResult {
+  result: NoteAnnotationsBatchMutationResponse | null;
+  retried: boolean;
+  /** True when a 409 refetch showed every queued item was deleted or had its stored anchor modified elsewhere. */
+  superseded: boolean;
+  freshList?: NoteAnnotationsListResponse;
+}
+
+/**
+ * PA-283: Executes a batched anchor write-back with 409 refetch-and-retry-once.
+ * On 409 `version_conflict`, refetches the latest sidecar and drops any update
+ * whose stored anchor has changed since the batch was computed so concurrent
+ * re-attaches/updates from another device are never silently overwritten. If
+ * every item was dropped, resolves cleanly (`result: null, superseded: true`)
+ * so the editor re-anchors from `freshList`.
+ */
+export async function runBatchAnchorWriteBackWithRetry(
+  hooks: BatchAnchorWriteBackRetryHooks,
+): Promise<BatchAnchorWriteBackRetryResult> {
+  const initialVersion = hooks.getVersion();
+  if (!initialVersion || hooks.updates.length === 0) {
+    return { result: null, retried: false, superseded: false };
+  }
+
+  try {
+    const result = await hooks.mutate(initialVersion, [...hooks.updates]);
+    return { result, retried: false, superseded: false };
+  } catch (err) {
+    if (!isVersionConflictError(err)) {
+      throw err;
+    }
+    const fresh = await hooks.refetch();
+    if (fresh.state === 'invalid') {
+      throw new Error(fresh.error || "Annotations file can't be read; not modified.");
+    }
+    if (!fresh.version) {
+      return { result: null, retried: false, superseded: true, freshList: fresh };
+    }
+    const safeUpdates = filterSafeBatchAnchorUpdatesAfterRefetch(
+      hooks.updates,
+      hooks.baselineById,
+      fresh.annotations,
+    );
+    if (safeUpdates.length === 0) {
+      return { result: null, retried: false, superseded: true, freshList: fresh };
+    }
+    const result = await hooks.mutate(fresh.version, safeUpdates);
+    return { result, retried: true, superseded: false, freshList: fresh };
+  }
+}
+
 export interface UseNoteAnnotationsOptions {
   api: ApiClient;
   hostId: string;
@@ -190,6 +283,7 @@ export interface UseNoteAnnotationsReturn {
   deleteAnnotation: (ann: NoteAnnotation) => Promise<void>;
   batchUpdateAnchors: (
     updates: BatchNoteAnnotationAnchorPatchItem[],
+    baseAnchorsById?: Readonly<Record<string, StoredAnnotationAnchorSnapshot>>,
   ) => Promise<NoteAnnotationsBatchMutationResponse | null>;
   startReattach: (ann: NoteAnnotation) => void;
   cancelReattach: () => void;
@@ -1162,31 +1256,48 @@ export function useNoteAnnotations({
   const batchUpdateAnchors = useCallback(
     async (
       updates: BatchNoteAnnotationAnchorPatchItem[],
+      baseAnchorsById?: Readonly<Record<string, StoredAnnotationAnchorSnapshot>>,
     ): Promise<NoteAnnotationsBatchMutationResponse | null> => {
       const targetPath = notePathRef.current;
       if (!targetPath || updates.length === 0 || sidecarState === 'invalid') return null;
       if (!versionRef.current) return null;
 
+      // Record the stored anchor each update was computed from (preferring the
+      // explicit baseline captured by the editor, falling back to current local state)
+      // so a 409 retry drops any item whose anchor was modified concurrently elsewhere.
+      const baselineById = new Map<string, StoredAnnotationAnchorSnapshot>();
+      for (const u of updates) {
+        const explicit = baseAnchorsById?.[u.id];
+        if (explicit) {
+          baselineById.set(u.id, explicit);
+        } else {
+          const localAnn = annotationsRef.current.find((a) => a.id === u.id);
+          if (localAnn) {
+            baselineById.set(u.id, snapshotStoredAnnotationAnchor(localAnn));
+          }
+        }
+      }
+
       try {
-        let activeUpdates = updates;
-        const { result } = await runAnnotationMutationWithRetry({
+        const { result } = await runBatchAnchorWriteBackWithRetry({
           getVersion: () => versionRef.current,
-          mutate: (baseVersion) => {
-            if (!baseVersion) throw new Error('Missing sidecar version.');
-            return api.batchUpdateNoteAnnotations(vaultId, {
+          updates,
+          baselineById,
+          mutate: (baseVersion, activeUpdates) =>
+            api.batchUpdateNoteAnnotations(vaultId, {
               path: targetPath,
               baseVersion,
               updates: activeUpdates,
-            });
-          },
-          refetch: refetchCurrent,
-          canRetryAfterRefetch: (fresh) => {
-            const existingIds = new Set(fresh.annotations.map((a) => a.id));
-            activeUpdates = activeUpdates.filter((u) => existingIds.has(u.id));
-            return activeUpdates.length > 0 && fresh.version !== null;
+            }),
+          refetch: async () => {
+            if (notePathRef.current !== targetPath) {
+              return { path: targetPath, annotations: [], version: null, state: 'ok' };
+            }
+            return refetchCurrent();
           },
         });
 
+        if (!result) return null;
         if (notePathRef.current !== targetPath) return result;
         versionRef.current = result.version;
         if (result.updatedIds.length > 0) {

@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
+  BatchNoteAnnotationAnchorPatchItem,
   NoteAnnotation,
+  NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
   ResolvedAnnotationEntry,
 } from '@pocketagent/protocol';
@@ -40,7 +42,15 @@ import {
   type NoteSelectionAnchor,
 } from './helpers.js';
 import { computeVisualViewportMetrics } from './useVisualViewportInset.js';
-import { runAnnotationMutationWithRetry } from '../../notes/useNoteAnnotations.js';
+import {
+  filterSafeBatchAnchorUpdatesAfterRefetch,
+  runAnnotationMutationWithRetry,
+  runBatchAnchorWriteBackWithRetry,
+} from '../../notes/useNoteAnnotations.js';
+import {
+  snapshotStoredAnnotationAnchor,
+  type StoredAnnotationAnchorSnapshot,
+} from '../../notes/annotation-writeback.js';
 
 const ULID_1 = '01J00000000000000000000001';
 const ULID_2 = '01J00000000000000000000002';
@@ -669,5 +679,198 @@ describe('PA-282: Concurrency 409 refetch-and-retry-once runner', () => {
       }),
     ).rejects.toThrow('Version conflict');
     expect(attempts).toBe(2);
+  });
+});
+
+describe('PA-283: Batched anchor write-back 409 retry protects concurrent anchor changes', () => {
+  it('drops items re-attached or modified on another device after 409 refetch while retrying unaffected siblings', async () => {
+    const annA = makeAnnotation({
+      id: ULID_1,
+      quote: { exact: 'virtual nodes', prefix: 'Adding ', suffix: ' reduces' },
+      startOffset: 10,
+      endOffset: 23,
+      headingAnchor: 'ring-balance',
+    });
+    const annB = makeAnnotation({
+      id: ULID_2,
+      color: 'yellow',
+      quote: { exact: 'consistent hashing', prefix: 'Use ', suffix: ' for routing' },
+      startOffset: 50,
+      endOffset: 68,
+      headingAnchor: 'ring-balance',
+    });
+
+    const baselineById = new Map<string, StoredAnnotationAnchorSnapshot>([
+      [annA.id, snapshotStoredAnnotationAnchor(annA)],
+      [annB.id, snapshotStoredAnnotationAnchor(annB)],
+    ]);
+
+    const updates: BatchNoteAnnotationAnchorPatchItem[] = [
+      {
+        id: annA.id,
+        quote: { exact: 'virtual nodes', prefix: 'New intro. Adding ', suffix: ' reduces' },
+        startOffset: 21,
+        endOffset: 34,
+        headingAnchor: 'ring-balance',
+      },
+      {
+        id: annB.id,
+        quote: { exact: 'consistent hashing', prefix: 'Use ', suffix: ' for routing' },
+        startOffset: 61,
+        endOffset: 79,
+        headingAnchor: 'ring-balance',
+      },
+    ];
+
+    // Device B concurrently re-attached annA to a different passage, and recolored annB (anchor unchanged).
+    const annAReattachedOnDeviceB: NoteAnnotation = {
+      ...annA,
+      quote: { exact: 'reattached target span', prefix: 'Elsewhere ', suffix: ' end.' },
+      startOffset: 300,
+      endOffset: 322,
+      headingAnchor: 'other-section',
+    };
+    const annBRecoloredOnDeviceB: NoteAnnotation = {
+      ...annB,
+      color: 'green',
+    };
+
+    const calls: Array<{ baseVersion: string; ids: string[] }> = [];
+    const res = await runBatchAnchorWriteBackWithRetry({
+      getVersion: () => 'sha256-v1',
+      updates,
+      baselineById,
+      mutate: async (baseVersion, activeUpdates): Promise<NoteAnnotationsBatchMutationResponse> => {
+        calls.push({ baseVersion, ids: activeUpdates.map((u) => u.id) });
+        if (calls.length === 1) {
+          throw Object.assign(new Error('Conflict'), { status: 409, code: 'version_conflict' });
+        }
+        return {
+          updatedIds: activeUpdates.map((u) => u.id),
+          annotations: [
+            annAReattachedOnDeviceB,
+            {
+              ...annBRecoloredOnDeviceB,
+              startOffset: 61,
+              endOffset: 79,
+            },
+          ],
+          version: 'sha256-v3',
+        };
+      },
+      refetch: async (): Promise<NoteAnnotationsListResponse> => ({
+        path: 'Note.md',
+        annotations: [annAReattachedOnDeviceB, annBRecoloredOnDeviceB],
+        version: 'sha256-v2',
+        state: 'ok',
+      }),
+    });
+
+    expect(calls).toEqual([
+      { baseVersion: 'sha256-v1', ids: [ULID_1, ULID_2] },
+      { baseVersion: 'sha256-v2', ids: [ULID_2] },
+    ]);
+    expect(res.retried).toBe(true);
+    expect(res.superseded).toBe(false);
+    expect(res.result?.updatedIds).toEqual([ULID_2]);
+    // Device B's re-attach on annA was preserved, never overwritten.
+    expect(res.result?.annotations.find((a) => a.id === ULID_1)?.quote.exact).toBe(
+      'reattached target span',
+    );
+  });
+
+  it('skips retry cleanly without throwing when every queued item had its stored anchor modified or deleted elsewhere', async () => {
+    const annA = makeAnnotation({
+      id: ULID_1,
+      quote: { exact: 'virtual nodes', prefix: 'Adding ', suffix: ' reduces' },
+      startOffset: 10,
+      endOffset: 23,
+      headingAnchor: 'ring-balance',
+    });
+    const annB = makeAnnotation({
+      id: ULID_2,
+      quote: { exact: 'replica set', prefix: 'Each ', suffix: ' stays synced' },
+      startOffset: 40,
+      endOffset: 51,
+      headingAnchor: 'ring-balance',
+    });
+
+    const baselineById = new Map<string, StoredAnnotationAnchorSnapshot>([
+      [annA.id, snapshotStoredAnnotationAnchor(annA)],
+      [annB.id, snapshotStoredAnnotationAnchor(annB)],
+    ]);
+
+    const updates: BatchNoteAnnotationAnchorPatchItem[] = [
+      { id: annA.id, startOffset: 20, endOffset: 33 },
+      { id: annB.id, startOffset: 50, endOffset: 61 },
+    ];
+
+    let attempts = 0;
+    const freshList: NoteAnnotationsListResponse = {
+      path: 'Note.md',
+      annotations: [
+        // annA's stored startOffset changed on another device; annB was deleted
+        { ...annA, startOffset: 15, endOffset: 28 },
+      ],
+      version: 'sha256-v2',
+      state: 'ok',
+    };
+
+    const res = await runBatchAnchorWriteBackWithRetry({
+      getVersion: () => 'sha256-v1',
+      updates,
+      baselineById,
+      mutate: async () => {
+        attempts++;
+        throw Object.assign(new Error('Conflict'), { status: 409, code: 'version_conflict' });
+      },
+      refetch: async () => freshList,
+    });
+
+    expect(attempts).toBe(1);
+    expect(res.result).toBeNull();
+    expect(res.retried).toBe(false);
+    expect(res.superseded).toBe(true);
+    expect(res.freshList).toBe(freshList);
+  });
+
+  it('filterSafeBatchAnchorUpdatesAfterRefetch detects changes to any anchor field and missing baselines', () => {
+    const base = makeAnnotation({
+      id: ULID_1,
+      quote: { exact: 'target', prefix: 'pre ', suffix: ' post' },
+      startOffset: 10,
+      endOffset: 16,
+      headingAnchor: 'sec-1',
+    });
+    const baseline = new Map<string, StoredAnnotationAnchorSnapshot>([
+      [base.id, snapshotStoredAnnotationAnchor(base)],
+    ]);
+    const patch: BatchNoteAnnotationAnchorPatchItem = { id: base.id, startOffset: 20, endOffset: 26 };
+
+    // Metadata-only changes (color, body, title) keep the update eligible for retry.
+    expect(
+      filterSafeBatchAnchorUpdatesAfterRefetch(
+        [patch],
+        baseline,
+        [{ ...base, color: 'pink', body: 'updated note' }],
+      ),
+    ).toEqual([patch]);
+
+    // Any stored anchor field change drops the update.
+    const anchorVariants: NoteAnnotation[] = [
+      { ...base, quote: { ...base.quote, exact: 'other' } },
+      { ...base, quote: { ...base.quote, prefix: 'diff ' } },
+      { ...base, quote: { ...base.quote, suffix: ' diff' } },
+      { ...base, startOffset: 11 },
+      { ...base, endOffset: 17 },
+      { ...base, headingAnchor: 'sec-2' },
+      { ...base, deleted: true },
+    ];
+    for (const variant of anchorVariants) {
+      expect(filterSafeBatchAnchorUpdatesAfterRefetch([patch], baseline, [variant])).toEqual([]);
+    }
+
+    // Missing baseline conservatively drops the update.
+    expect(filterSafeBatchAnchorUpdatesAfterRefetch([patch], new Map(), [base])).toEqual([]);
   });
 });

@@ -12,6 +12,7 @@ import {
   AnnotationWriteBackScheduler,
   buildSourceMappedPlainTextIndex,
   computeBatchAnchorWriteBack,
+  computeBatchAnchorWriteBackDetailed,
   editorAnnotationsDecorationsField,
   editorAnnotationsExtension,
   editorAnnotationsExternalReloadAnnotation,
@@ -958,5 +959,382 @@ describe('PA-283: CodeMirror 6 annotation decorations & live offset mapping', ()
     // Ink annotations are never falsely reported as orphaned text annotations
     const summary = summarizeEditorAnnotationsResolution(state);
     expect(summary.orphaned).toHaveLength(0);
+  });
+
+  it('never writes back untouched annotations or tier-3 fuzzy matches, while refreshing drifted tier-1/2 offsets and direct interior edits', () => {
+    const md = [
+      '# Architecture Notes',
+      '',
+      'Exact stable anchor here with alpha token in paragraph one.',
+      '',
+      'Context drifted anchor phrase sits cleanly inside paragraph two.',
+      '',
+      'The distributed consensus algorithm ensures durable linearizable replication across nodes.',
+      '',
+      'Final paragraph with shifted anchor below edits.',
+    ].join('\n');
+
+    const doc = Text.of(md.split('\n'));
+    const idx = buildSourceMappedPlainTextIndex(doc);
+
+    const exactStart = idx.fullText.indexOf('alpha token');
+    const untouchedExact = makeAnnotation({
+      kind: 'highlight',
+      color: 'yellow',
+      quote: {
+        exact: 'alpha token',
+        prefix: idx.fullText.slice(Math.max(0, exactStart - 64), exactStart),
+        suffix: idx.fullText.slice(exactStart + 'alpha token'.length, exactStart + 'alpha token'.length + 64),
+      },
+      startOffset: exactStart,
+      endOffset: exactStart + 'alpha token'.length,
+      headingAnchor: 'architecture-notes',
+    });
+
+    // Tier-2 context_matched: exact quote exists, but stored offsets drifted earlier.
+    const driftedStart = idx.fullText.indexOf('Context drifted anchor phrase');
+    const driftedContext = makeAnnotation({
+      kind: 'remark',
+      color: 'blue',
+      body: 'Drifted offsets only.',
+      quote: {
+        exact: 'Context drifted anchor phrase',
+        prefix: idx.fullText.slice(Math.max(0, driftedStart - 64), driftedStart),
+        suffix: idx.fullText.slice(
+          driftedStart + 'Context drifted anchor phrase'.length,
+          driftedStart + 'Context drifted anchor phrase'.length + 64,
+        ),
+      },
+      startOffset: 0,
+      endOffset: 29,
+      headingAnchor: 'architecture-notes',
+    });
+
+    // Tier-3 fuzzy_matched: original stored quote differs from the note text ("protocol" vs "algorithm").
+    const fuzzyQuote = 'distributed consensus protocol ensures durable linearizable replication';
+    const fuzzyAnn = makeAnnotation({
+      kind: 'callout',
+      color: 'purple',
+      calloutStyle: 'note',
+      body: 'Original fuzzy quote must never be silently overwritten.',
+      quote: {
+        exact: fuzzyQuote,
+        prefix: 'The ',
+        suffix: ' across nodes.',
+      },
+      startOffset: 0,
+      endOffset: fuzzyQuote.length,
+      headingAnchor: 'architecture-notes',
+    });
+
+    const shiftedStart = idx.fullText.indexOf('shifted anchor');
+    const shiftedExact = makeAnnotation({
+      kind: 'highlight',
+      color: 'green',
+      quote: {
+        exact: 'shifted anchor',
+        prefix: idx.fullText.slice(Math.max(0, shiftedStart - 64), shiftedStart),
+        suffix: idx.fullText.slice(
+          shiftedStart + 'shifted anchor'.length,
+          shiftedStart + 'shifted anchor'.length + 64,
+        ),
+      },
+      startOffset: shiftedStart,
+      endOffset: shiftedStart + 'shifted anchor'.length,
+      headingAnchor: 'architecture-notes',
+    });
+
+    let state = createEditorStateWithAnnotations(md, [
+      untouchedExact,
+      driftedContext,
+      fuzzyAnn,
+      shiftedExact,
+    ]);
+
+    const initialTracked = state.field(editorAnnotationsStateField).tracked;
+    expect(initialTracked.find((t) => t.annotation.id === untouchedExact.id)!.status).toBe('exact_offset');
+    expect(initialTracked.find((t) => t.annotation.id === driftedContext.id)!.status).toBe('context_matched');
+    const initialFuzzy = initialTracked.find((t) => t.annotation.id === fuzzyAnn.id)!;
+    expect(initialFuzzy.status).toBe('fuzzy_matched');
+    expect(initialFuzzy.primary).not.toBeNull();
+    expect(initialTracked.find((t) => t.annotation.id === shiftedExact.id)!.status).toBe('exact_offset');
+
+    // 1. Edit strictly below untouchedExact, driftedContext, and fuzzyAnn, right before shiftedExact
+    //    (also edit close enough after untouchedExact? No, line 9 is below all three).
+    const beforeShifted = state.doc.line(9).from;
+    state = state.update({ changes: { from: beforeShifted, to: beforeShifted, insert: 'Prepended ' } }).state;
+
+    // Also insert text 10 chars AFTER untouchedExact (mutating its suffix window without touching/shifting its offsets)
+    const afterExactPos = state.doc.line(3).to;
+    state = state.update({ changes: { from: afterExactPos, to: afterExactPos, insert: ' Extra tail.' } }).state;
+
+    const { updates: updates1, baseAnchorsById } = computeBatchAnchorWriteBackDetailed(
+      state.doc,
+      state.field(editorAnnotationsStateField).tracked,
+      state.field(editorAnnotationsStateField).hasUserEdits,
+    );
+
+    const updatedIds1 = updates1.map((u) => u.id);
+    // Fuzzy match must NEVER be rewritten when untouched — even though edits occurred above it (on line 3)
+    // shifting its mapped range!
+    expect(updatedIds1).not.toContain(fuzzyAnn.id);
+    // Untouched tier-1 annotation with unchanged offsets is skipped even though its suffix changed.
+    expect(updatedIds1).not.toContain(untouchedExact.id);
+    // Drifted tier-2 annotation IS refreshed with exact quote preserved; shifted tier-1 IS refreshed.
+    expect(updatedIds1).toContain(driftedContext.id);
+    expect(updatedIds1).toContain(shiftedExact.id);
+
+    const driftedUpdate = updates1.find((u) => u.id === driftedContext.id)!;
+    expect(driftedUpdate.quote?.exact).toBe(driftedContext.quote.exact);
+    expect(driftedUpdate.startOffset).toBeGreaterThan(0);
+    // Baseline snapshot captures the stored pre-update anchor for 409 conflict checks.
+    expect(baseAnchorsById[driftedContext.id]).toEqual({
+      quote: driftedContext.quote,
+      startOffset: 0,
+      endOffset: 29,
+      headingAnchor: 'architecture-notes',
+    });
+
+    // 2. Prepend a line at top of document, shifting fuzzyAnn's mapped range (dirty=true, editedInside=false).
+    //    Untouched fuzzyAnn MUST STILL NEVER be written back.
+    state = state.update({ changes: { from: 0, to: 0, insert: 'Top preamble line.\n\n' } }).state;
+    const fuzzyAfterShift = state
+      .field(editorAnnotationsStateField)
+      .tracked.find((t) => t.annotation.id === fuzzyAnn.id)!;
+    expect(fuzzyAfterShift.dirty).toBe(true);
+    expect(fuzzyAfterShift.editedInside).toBe(false);
+    expect(fuzzyAfterShift.status).toBe('fuzzy_matched');
+
+    const updates2 = computeBatchAnchorWriteBack(
+      state.doc,
+      state.field(editorAnnotationsStateField).tracked,
+      state.field(editorAnnotationsStateField).hasUserEdits,
+    );
+    expect(updates2.map((u) => u.id)).not.toContain(fuzzyAnn.id);
+    // Meanwhile untouchedExact DID shift from the top preamble, so it is now included cleanly.
+    expect(updates2.map((u) => u.id)).toContain(untouchedExact.id);
+    expect(updates2.find((u) => u.id === untouchedExact.id)!.quote?.exact).toBe('alpha token');
+
+    // 3. Direct same-length in-place edit inside untouchedExact ("alpha" -> "bravo") sets editedInside=true
+    //    and writes back the updated quote.exact.
+    let sameLenState = createEditorStateWithAnnotations(md, [untouchedExact]);
+    const trackedExact = sameLenState.field(editorAnnotationsStateField).tracked[0]!;
+    const alphaPos = trackedExact.primary!.from;
+    sameLenState = sameLenState.update({
+      changes: { from: alphaPos, to: alphaPos + 5, insert: 'bravo' },
+    }).state;
+    const afterSameLen = sameLenState.field(editorAnnotationsStateField).tracked[0]!;
+    expect(afterSameLen.editedInside).toBe(true);
+    expect(afterSameLen.dirty).toBe(true);
+    const sameLenUpdates = computeBatchAnchorWriteBack(
+      sameLenState.doc,
+      sameLenState.field(editorAnnotationsStateField).tracked,
+      sameLenState.field(editorAnnotationsStateField).hasUserEdits,
+    );
+    expect(sameLenUpdates).toHaveLength(1);
+    expect(sameLenUpdates[0]!.quote?.exact).toBe('bravo token');
+  });
+
+  it('keeps hasUserEdits and dirty flags when edits occur while a batch PATCH is in flight, and re-anchors dropped concurrent changes', () => {
+    const md = [
+      '# Sync Test',
+      '',
+      'First highlighted phrase here.',
+      '',
+      'Second highlighted phrase here.',
+      '',
+      'Third target paragraph for remote re-attach.',
+    ].join('\n');
+
+    const doc = Text.of(md.split('\n'));
+    const idx = buildSourceMappedPlainTextIndex(doc);
+    const firstStart = idx.fullText.indexOf('First highlighted');
+    const secondStart = idx.fullText.indexOf('Second highlighted');
+
+    const ann1 = makeAnnotation({
+      kind: 'highlight',
+      color: 'yellow',
+      quote: {
+        exact: 'First highlighted',
+        prefix: idx.fullText.slice(Math.max(0, firstStart - 64), firstStart),
+        suffix: idx.fullText.slice(firstStart + 17, firstStart + 17 + 64),
+      },
+      startOffset: firstStart,
+      endOffset: firstStart + 17,
+      headingAnchor: 'sync-test',
+    });
+    const ann2 = makeAnnotation({
+      kind: 'highlight',
+      color: 'green',
+      quote: {
+        exact: 'Second highlighted',
+        prefix: idx.fullText.slice(Math.max(0, secondStart - 64), secondStart),
+        suffix: idx.fullText.slice(secondStart + 18, secondStart + 18 + 64),
+      },
+      startOffset: secondStart,
+      endOffset: secondStart + 18,
+      headingAnchor: 'sync-test',
+    });
+
+    let state = createEditorStateWithAnnotations(md, [ann1, ann2]);
+
+    // Step 1: User edits at top -> shifts both ann1 and ann2 (editSeq = 1)
+    state = state.update({ changes: { from: 0, to: 0, insert: 'Intro\n\n' } }).state;
+    const seq1 = state.field(editorAnnotationsStateField).editSeq;
+    expect(seq1).toBe(1);
+    const batch1 = computeBatchAnchorWriteBack(
+      state.doc,
+      state.field(editorAnnotationsStateField).tracked,
+      state.field(editorAnnotationsStateField).hasUserEdits,
+    );
+    expect(batch1.map((u) => u.id).sort()).toEqual([ann1.id, ann2.id].sort());
+
+    const serverAfterBatch1 = [ann1, ann2].map((a) => {
+      const u = batch1.find((item) => item.id === a.id)!;
+      return {
+        ...a,
+        startOffset: u.startOffset!,
+        endOffset: u.endOffset!,
+        headingAnchor: u.headingAnchor ?? a.headingAnchor,
+        quote: {
+          exact: u.quote!.exact!,
+          prefix: u.quote!.prefix!,
+          suffix: u.quote!.suffix!,
+        },
+      };
+    });
+
+    // Step 2: While batch #1 PATCH is in flight, user inserts text between ann1 and ann2 (editSeq = 2)
+    const beforeAnn2Line = state.doc.line(7).from;
+    state = state.update({
+      changes: { from: beforeAnn2Line, to: beforeAnn2Line, insert: 'Mid-flight paragraph.\n\n' },
+    }).state;
+    expect(state.field(editorAnnotationsStateField).editSeq).toBe(2);
+
+    // Step 3: Batch #1 finishes and dispatches markEditorAnnotationsSyncedEffect with syncedEditSeq = 1
+    state = state.update({
+      effects: markEditorAnnotationsSyncedEffect.of({
+        annotations: serverAfterBatch1,
+        syncedEditSeq: seq1,
+        updatedIds: [ann1.id, ann2.id],
+      }),
+    }).state;
+
+    const midState = state.field(editorAnnotationsStateField);
+    // hasUserEdits MUST NOT be cleared because editSeq (2) !== syncedEditSeq (1)
+    expect(midState.hasUserEdits).toBe(true);
+    expect(midState.tracked.find((t) => t.annotation.id === ann1.id)!.dirty).toBe(false);
+    expect(midState.tracked.find((t) => t.annotation.id === ann2.id)!.dirty).toBe(true);
+
+    // Next write-back flushes ONLY ann2's post-in-flight offsets (ann1 already synced!)
+    const batch2 = computeBatchAnchorWriteBack(
+      state.doc,
+      midState.tracked,
+      midState.hasUserEdits,
+    );
+    expect(batch2.map((u) => u.id)).toEqual([ann2.id]);
+    expect(batch2[0]!.startOffset).toBeGreaterThan(
+      serverAfterBatch1.find((a) => a.id === ann2.id)!.startOffset,
+    );
+
+    // Step 4: Batch #2 finishes while ann1 was concurrently re-attached by another device
+    //         to "Third target paragraph" (so batch #2 only updated ann2).
+    const ann1FromRemote: NoteAnnotation = {
+      ...ann1,
+      quote: { exact: 'Third target paragraph', prefix: '', suffix: ' for remote re-attach.' },
+      startOffset: 0,
+      endOffset: 22,
+      headingAnchor: 'sync-test',
+    };
+    const ann2AfterBatch2: NoteAnnotation = {
+      ...ann2,
+      startOffset: batch2[0]!.startOffset!,
+      endOffset: batch2[0]!.endOffset!,
+      headingAnchor: batch2[0]!.headingAnchor ?? ann2.headingAnchor,
+      quote: {
+        exact: batch2[0]!.quote!.exact!,
+        prefix: batch2[0]!.quote!.prefix!,
+        suffix: batch2[0]!.quote!.suffix!,
+      },
+    };
+    state = state.update({
+      effects: markEditorAnnotationsSyncedEffect.of({
+        annotations: [ann1FromRemote, ann2AfterBatch2],
+        syncedEditSeq: state.field(editorAnnotationsStateField).editSeq,
+        updatedIds: [ann2.id],
+      }),
+    }).state;
+
+    const finalState = state.field(editorAnnotationsStateField);
+    expect(finalState.hasUserEdits).toBe(false);
+    // ann1 was re-anchored from Device B's fresh anchor instead of sticking to the old range!
+    const trackedAnn1 = finalState.tracked.find((t) => t.annotation.id === ann1.id)!;
+    expect(trackedAnn1.primary).not.toBeNull();
+    expect(state.doc.sliceString(trackedAnn1.primary!.from, trackedAnn1.primary!.to)).toBe(
+      'Third target paragraph',
+    );
+    expect(
+      computeBatchAnchorWriteBack(state.doc, finalState.tracked, finalState.hasUserEdits),
+    ).toEqual([]);
+  });
+
+  it('reconciles properly when user undoes an edit while its batch PATCH is in flight', () => {
+    const md = 'Header\n\nTarget span here.';
+    const idx = buildSourceMappedPlainTextIndex(Text.of(md.split('\n')));
+    const start = idx.fullText.indexOf('Target span');
+    const ann = makeAnnotation({
+      kind: 'highlight',
+      quote: {
+        exact: 'Target span',
+        prefix: idx.fullText.slice(Math.max(0, start - 64), start),
+        suffix: idx.fullText.slice(start + 11, start + 11 + 64),
+      },
+      startOffset: start,
+      endOffset: start + 11,
+    });
+
+    let state = createEditorStateWithAnnotations(md, [ann]);
+    // Edit 1: prepend "Prefix " -> shifts Target span right by 7
+    state = state.update({ changes: { from: 0, to: 0, insert: 'Prefix ' } }).state;
+    const seq1 = state.field(editorAnnotationsStateField).editSeq;
+    const batch1 = computeBatchAnchorWriteBack(
+      state.doc,
+      state.field(editorAnnotationsStateField).tracked,
+      state.field(editorAnnotationsStateField).hasUserEdits,
+    );
+    expect(batch1).toHaveLength(1);
+    const serverAnnShifted: NoteAnnotation = {
+      ...ann,
+      startOffset: batch1[0]!.startOffset!,
+      endOffset: batch1[0]!.endOffset!,
+      quote: {
+        exact: batch1[0]!.quote!.exact!,
+        prefix: batch1[0]!.quote!.prefix!,
+        suffix: batch1[0]!.quote!.suffix!,
+      },
+    };
+
+    // While batch1 is in flight, user deletes "Prefix " back to original document positions
+    state = state.update({ changes: { from: 0, to: 7, insert: '' } }).state;
+    // Now batch1 finishes with serverAnnShifted (offsets shifted +7)
+    state = state.update({
+      effects: markEditorAnnotationsSyncedEffect.of({
+        annotations: [serverAnnShifted],
+        syncedEditSeq: seq1,
+        updatedIds: [ann.id],
+      }),
+    }).state;
+
+    const afterInFlightUndo = state.field(editorAnnotationsStateField);
+    expect(afterInFlightUndo.hasUserEdits).toBe(true);
+    // Next write-back MUST reconcile the server back to the undone original offsets!
+    const reconcileBatch = computeBatchAnchorWriteBack(
+      state.doc,
+      afterInFlightUndo.tracked,
+      afterInFlightUndo.hasUserEdits,
+    );
+    expect(reconcileBatch).toHaveLength(1);
+    expect(reconcileBatch[0]!.startOffset).toBe(start);
+    expect(reconcileBatch[0]!.endOffset).toBe(start + 11);
   });
 });

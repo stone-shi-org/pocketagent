@@ -56,9 +56,18 @@ import {
   type LivePreviewWidgetOverlay,
 } from './cm-live-preview.js';
 import { headingSlug, parseWikilinkInner } from './wikilink-resolver.js';
+import {
+  snapshotStoredAnnotationAnchor,
+  storedAnchorSnapshotsEqual,
+  type StoredAnnotationAnchorSnapshot,
+} from './annotation-writeback.js';
 export {
   ANNOTATION_WRITEBACK_IDLE_MS,
   AnnotationWriteBackScheduler,
+  snapshotStoredAnnotationAnchor,
+  storedAnchorSnapshotsEqual,
+  type AnchorWriteBackBatch,
+  type StoredAnnotationAnchorSnapshot,
 } from './annotation-writeback.js';
 
 /**
@@ -1211,8 +1220,12 @@ export interface TrackedEditorAnnotation {
   anchoredRange: { from: number; to: number } | null;
   /** Last re-anchor status (or `'deleted'` when range collapsed during editing). */
   status: ReanchorStatus | 'deleted';
-  /** True if live edits touched/shifted this annotation since last sync. */
+  /** True if live edits shifted or modified this annotation's mapped range since last sync. */
   dirty: boolean;
+  /** True if live edits directly modified characters inside this annotation's primary span since last sync. */
+  editedInside: boolean;
+  /** Monotonic `editSeq` of the last user edit that shifted or touched this entry's primary span. */
+  lastEditSeq: number;
 }
 
 export interface EditorAnnotationsResolutionSummary {
@@ -1257,8 +1270,18 @@ export interface EditorAnnotationsState {
   visible: boolean;
   pulsedId: string | null;
   hasUserEdits: boolean;
+  /** Monotonic counter incremented on every user edit (and external reload) to guard in-flight write-back syncs. */
+  editSeq: number;
   context: EditorAnnotationsContext;
   resolutionSeq: number;
+}
+
+export interface MarkEditorAnnotationsSyncedPayload {
+  annotations: readonly NoteAnnotation[];
+  /** `editSeq` captured when the synced batch was computed; `hasUserEdits` only clears when no edits occurred since. */
+  syncedEditSeq?: number;
+  /** Annotation IDs whose stored anchors were updated by this batch write-back. */
+  updatedIds?: readonly string[];
 }
 
 export const setEditorAnnotationsEffect = StateEffect.define<{
@@ -1268,18 +1291,9 @@ export const setEditorAnnotationsEffect = StateEffect.define<{
 export const setEditorAnnotationsVisibleEffect = StateEffect.define<boolean>();
 export const setEditorAnnotationsContextEffect = StateEffect.define<EditorAnnotationsContext>();
 export const setEditorAnnotationPulseEffect = StateEffect.define<string | null>();
-export const markEditorAnnotationsSyncedEffect = StateEffect.define<readonly NoteAnnotation[]>();
-
-function storedAnchorEquals(a: NoteAnnotation, b: NoteAnnotation): boolean {
-  return (
-    a.startOffset === b.startOffset &&
-    a.endOffset === b.endOffset &&
-    a.headingAnchor === b.headingAnchor &&
-    a.quote.exact === b.quote.exact &&
-    a.quote.prefix === b.quote.prefix &&
-    a.quote.suffix === b.quote.suffix
-  );
-}
+export const markEditorAnnotationsSyncedEffect = StateEffect.define<
+  readonly NoteAnnotation[] | MarkEditorAnnotationsSyncedPayload
+>();
 
 function anchorOneInIndex(
   index: SourceMappedPlainTextIndex,
@@ -1293,6 +1307,8 @@ function anchorOneInIndex(
       anchoredRange: null,
       status: 'orphaned',
       dirty: false,
+      editedInside: false,
+      lastEditSeq: 0,
     };
   }
 
@@ -1305,6 +1321,8 @@ function anchorOneInIndex(
       anchoredRange: null,
       status: 'orphaned',
       dirty: false,
+      editedInside: false,
+      lastEditSeq: 0,
     };
   }
 
@@ -1325,6 +1343,8 @@ function anchorOneInIndex(
     anchoredRange: { ...sourceRange },
     status: reanchor.status,
     dirty: false,
+    editedInside: false,
+    lastEditSeq: 0,
   };
 }
 
@@ -1391,33 +1411,61 @@ export function summarizeEditorAnnotationsResolution(
   return { resolved, orphaned };
 }
 
+export interface BatchAnchorWriteBackComputation {
+  updates: BatchNoteAnnotationAnchorPatchItem[];
+  /** Stored anchor snapshot each emitted update was computed from, keyed by annotation ID. */
+  baseAnchorsById: Record<string, StoredAnnotationAnchorSnapshot>;
+}
+
 /**
- * Computes changed-only batch anchor write-back items for the saved document.
+ * Computes changed-only batch anchor write-back items and their pre-update
+ * stored-anchor baselines for the saved document.
  *
- * - Returns `[]` immediately when `hasUserEdits === false` (no-op invariant:
+ * - Returns empty immediately when `hasUserEdits === false` (no-op invariant:
  *   open/close or mode switches produce zero sidecar writes).
  * - Unanchored/deleted entries are skipped (kept in the unanchored bucket;
  *   never overwritten or dropped).
- * - Recomputes rendered-space `startOffset/endOffset/prefix/suffix/headingAnchor`
- *   (and `quote.exact` if edited inside the span) from `savedDoc` (optionally
- *   refined against a Read-mode `renderedIndex`), emitting an item ONLY when at
- *   least one anchor field differs from the stored annotation.
+ * - **Never** writes back an untouched tier-3 (`fuzzy_matched`) match — even if
+ *   edits elsewhere in the note shifted its mapped positions — so an approximate
+ *   fuzzy match can never permanently rewrite `quote.exact`/context/offsets to a
+ *   possibly different passage.
+ * - Writes back entries whose mapped range actually changed (tier 1/2 shifts or
+ *   direct edits inside a span). An untouched entry is included ONLY when it
+ *   matched at tier 1 (`exact_offset`) or tier 2 (`context_matched`) with an
+ *   exact quote and merely its stored offsets drifted.
  */
-export function computeBatchAnchorWriteBack(
+export function computeBatchAnchorWriteBackDetailed(
   savedDoc: Text,
   tracked: readonly TrackedEditorAnnotation[],
   hasUserEdits: boolean,
   opts?: { renderedIndex?: PlainTextIndex | null },
-): BatchNoteAnnotationAnchorPatchItem[] {
-  if (!hasUserEdits || tracked.length === 0) return [];
+): BatchAnchorWriteBackComputation {
+  if (!hasUserEdits || tracked.length === 0) {
+    return { updates: [], baseAnchorsById: {} };
+  }
 
   const savedIndex = buildSourceMappedPlainTextIndex(savedDoc);
   const updates: BatchNoteAnnotationAnchorPatchItem[] = [];
+  const baseAnchorsById: Record<string, StoredAnnotationAnchorSnapshot> = {};
 
   for (const entry of tracked) {
     const ann = entry.annotation;
     if (ann.deleted === true || ann.anchorType !== 'text' || ann.kind === 'ink') continue;
     if (!entry.primary) continue;
+
+    const isExactOrContext =
+      entry.status === 'exact_offset' || entry.status === 'context_matched';
+    const isFuzzy = entry.status === 'fuzzy_matched';
+
+    // Never write back an untouched tier-3 fuzzy match.
+    if (isFuzzy && !entry.editedInside) continue;
+    if (!isExactOrContext && !isFuzzy) continue;
+
+    const rangeShifted =
+      !entry.anchoredRange ||
+      entry.primary.from !== entry.anchoredRange.from ||
+      entry.primary.to !== entry.anchoredRange.to;
+    const mappedRangeChanged = entry.dirty && (entry.editedInside || rangeShifted);
 
     const from = Math.max(0, Math.min(entry.primary.from, savedDoc.length));
     const to = Math.max(from, Math.min(entry.primary.to, savedDoc.length));
@@ -1431,20 +1479,32 @@ export function computeBatchAnchorWriteBack(
       extracted = alignExtractedAnchorToRenderedIndex(extracted, opts.renderedIndex);
     }
 
+    if (!mappedRangeChanged) {
+      if (!isExactOrContext) continue;
+      const offsetsDrifted =
+        extracted.startOffset !== ann.startOffset ||
+        extracted.endOffset !== ann.endOffset;
+      if (!offsetsDrifted || extracted.quoteExact !== ann.quote.exact) continue;
+    }
+
+    // Preserve stored `quote.exact` unless the user directly edited inside the span.
+    const nextQuoteExact = entry.editedInside ? extracted.quoteExact : ann.quote.exact;
+
     const changed =
       extracted.startOffset !== ann.startOffset ||
       extracted.endOffset !== ann.endOffset ||
       extracted.headingAnchor !== ann.headingAnchor ||
-      extracted.quoteExact !== ann.quote.exact ||
+      nextQuoteExact !== ann.quote.exact ||
       extracted.quotePrefix !== ann.quote.prefix ||
       extracted.quoteSuffix !== ann.quote.suffix;
 
     if (!changed) continue;
 
+    baseAnchorsById[ann.id] = snapshotStoredAnnotationAnchor(ann);
     updates.push({
       id: ann.id,
       quote: {
-        exact: extracted.quoteExact,
+        exact: nextQuoteExact,
         prefix: extracted.quotePrefix,
         suffix: extracted.quoteSuffix,
       },
@@ -1454,7 +1514,20 @@ export function computeBatchAnchorWriteBack(
     });
   }
 
-  return updates;
+  return { updates, baseAnchorsById };
+}
+
+/**
+ * Convenience wrapper returning only the changed-only batch anchor write-back
+ * patch items for the saved document.
+ */
+export function computeBatchAnchorWriteBack(
+  savedDoc: Text,
+  tracked: readonly TrackedEditorAnnotation[],
+  hasUserEdits: boolean,
+  opts?: { renderedIndex?: PlainTextIndex | null },
+): BatchNoteAnnotationAnchorPatchItem[] {
+  return computeBatchAnchorWriteBackDetailed(savedDoc, tracked, hasUserEdits, opts).updates;
 }
 
 export const editorAnnotationsStateField = StateField.define<EditorAnnotationsState>({
@@ -1464,6 +1537,7 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
     visible: true,
     pulsedId: null,
     hasUserEdits: false,
+    editSeq: 0,
     context: DEFAULT_EDITOR_ANNOTATIONS_CONTEXT,
     resolutionSeq: 0,
   }),
@@ -1502,9 +1576,12 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
         const m = ensureMutable();
         m.tracked = anchorAllFromScratch(tr.newDoc, m.annotations);
         m.hasUserEdits = false;
+        m.editSeq = m.editSeq + 1;
         m.resolutionSeq = m.resolutionSeq + 1;
       } else {
         const m = ensureMutable();
+        const nextEditSeq = m.editSeq + 1;
+        m.editSeq = nextEditSeq;
         const isUndoRedo = tr.isUserEvent('undo') || tr.isUserEvent('redo');
         let membershipChanged = false;
         let lazyUndoIndex: SourceMappedPlainTextIndex | null = null;
@@ -1516,16 +1593,31 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
               const restored = anchorOneInIndex(lazyUndoIndex, entry.annotation);
               if (restored.primary) {
                 membershipChanged = true;
-                return { ...restored, dirty: true };
+                return { ...restored, dirty: true, lastEditSeq: nextEditSeq };
               }
             }
             return entry;
           }
 
+          const pFrom = entry.primary.from;
+          const pTo = entry.primary.to;
+          let editedThisTx = false;
+          tr.changes.iterChangedRanges((fromA, toA) => {
+            if (editedThisTx) return;
+            if (fromA === toA) {
+              // Edge insertions at pFrom (assoc=+1) or pTo (assoc=-1) stay outside the span.
+              if (fromA > pFrom && fromA < pTo) {
+                editedThisTx = true;
+              }
+            } else if (fromA < pTo && toA > pFrom) {
+              editedThisTx = true;
+            }
+          });
+
           // Map start with assoc=+1 (insertions right before stay outside) and
           // end with assoc=-1 (insertions right after stay outside).
-          const nextFrom = tr.changes.mapPos(entry.primary.from, 1);
-          const nextTo = tr.changes.mapPos(entry.primary.to, -1);
+          const nextFrom = tr.changes.mapPos(pFrom, 1);
+          const nextTo = tr.changes.mapPos(pTo, -1);
 
           if (nextTo <= nextFrom || !hasVisibleTextInDocRange(tr.newDoc, nextFrom, nextTo)) {
             membershipChanged = true;
@@ -1535,6 +1627,8 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
               secondaries: [],
               status: 'deleted',
               dirty: true,
+              editedInside: true,
+              lastEditSeq: nextEditSeq,
             };
           }
 
@@ -1547,12 +1641,15 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
             }
           }
 
-          const moved = nextFrom !== entry.primary.from || nextTo !== entry.primary.to;
+          const moved = nextFrom !== pFrom || nextTo !== pTo;
+          const touched = moved || editedThisTx;
           return {
             ...entry,
             primary: { from: nextFrom, to: nextTo },
             secondaries: nextSecondaries,
-            dirty: entry.dirty || moved,
+            dirty: entry.dirty || touched,
+            editedInside: entry.editedInside || editedThisTx,
+            lastEditSeq: touched ? nextEditSeq : entry.lastEditSeq,
           };
         });
 
@@ -1587,7 +1684,7 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
           for (const ann of incoming) {
             if (ann.deleted === true || ann.anchorType !== 'text' || ann.kind === 'ink') continue;
             const prev = prevById.get(ann.id);
-            if (prev && storedAnchorEquals(prev.annotation, ann)) {
+            if (prev && storedAnchorSnapshotsEqual(prev.annotation, ann)) {
               if (prev.annotation.matchAll !== ann.matchAll) {
                 nextTracked.push(anchorOneInIndex(getIndex(), ann));
               } else {
@@ -1605,19 +1702,101 @@ export const editorAnnotationsStateField = StateField.define<EditorAnnotationsSt
         }
       } else if (eff.is(markEditorAnnotationsSyncedEffect)) {
         const m = ensureMutable();
-        const byId = new Map<string, NoteAnnotation>();
-        for (const a of eff.value) byId.set(a.id, a);
-        m.annotations = eff.value;
-        m.tracked = m.tracked.map((entry) => {
-          const updated = byId.get(entry.annotation.id) ?? entry.annotation;
-          return {
-            ...entry,
-            annotation: updated,
-            anchoredRange: entry.primary ? { ...entry.primary } : null,
-            dirty: false,
-          };
-        });
-        m.hasUserEdits = false;
+        const payload: MarkEditorAnnotationsSyncedPayload = Array.isArray(eff.value)
+          ? { annotations: eff.value }
+          : (eff.value as MarkEditorAnnotationsSyncedPayload);
+        const incoming = payload.annotations;
+        const syncedEditSeq = payload.syncedEditSeq;
+        // Only clear `hasUserEdits` when no user edits happened while the batch PATCH was in flight.
+        const hasInFlightEdits = syncedEditSeq !== undefined && m.editSeq !== syncedEditSeq;
+        const updatedIdSet = payload.updatedIds ? new Set(payload.updatedIds) : null;
+
+        const prevById = new Map<string, TrackedEditorAnnotation>();
+        for (const t of m.tracked) prevById.set(t.annotation.id, t);
+
+        let lazyIndex: SourceMappedPlainTextIndex | null = null;
+        const getIndex = (): SourceMappedPlainTextIndex => {
+          lazyIndex ??= buildSourceMappedPlainTextIndex(tr.state.doc);
+          return lazyIndex;
+        };
+
+        let resolutionChanged = false;
+        const nextTracked: TrackedEditorAnnotation[] = [];
+        const seenIds = new Set<string>();
+
+        for (const ann of incoming) {
+          if (ann.deleted === true || ann.anchorType !== 'text' || ann.kind === 'ink') continue;
+          seenIds.add(ann.id);
+          const prev = prevById.get(ann.id);
+          if (!prev) {
+            nextTracked.push(anchorOneInIndex(getIndex(), ann));
+            resolutionChanged = true;
+            continue;
+          }
+
+          const anchorUnchanged = storedAnchorSnapshotsEqual(prev.annotation, ann);
+          const wasUpdatedByBatch = updatedIdSet ? updatedIdSet.has(ann.id) : !anchorUnchanged;
+          const editedAfterBatch = syncedEditSeq !== undefined && prev.lastEditSeq > syncedEditSeq;
+
+          if (wasUpdatedByBatch) {
+            if (editedAfterBatch) {
+              // User edited/shifted this entry again while the batch PATCH was in flight:
+              // preserve `dirty`/`editedInside` and drop `anchoredRange` so the next write-back
+              // reconciles against the just-saved server anchor.
+              nextTracked.push({
+                ...prev,
+                annotation: ann,
+                anchoredRange: null,
+                status: prev.primary ? 'exact_offset' : prev.status,
+                dirty: true,
+              });
+            } else {
+              nextTracked.push({
+                ...prev,
+                annotation: ann,
+                anchoredRange: prev.primary ? { ...prev.primary } : null,
+                status: prev.primary ? 'exact_offset' : prev.status,
+                dirty: false,
+                editedInside: false,
+              });
+            }
+          } else if (anchorUnchanged) {
+            if (editedAfterBatch || (hasInFlightEdits && prev.dirty)) {
+              nextTracked.push({
+                ...prev,
+                annotation: ann,
+              });
+            } else {
+              nextTracked.push({
+                ...prev,
+                annotation: ann,
+                anchoredRange: prev.primary ? { ...prev.primary } : null,
+                dirty: false,
+                editedInside: false,
+              });
+            }
+          } else {
+            // Another device modified this annotation's stored anchor while our batch was
+            // in flight (e.g. dropped on 409 retry): re-anchor from the fresh server anchor.
+            nextTracked.push(anchorOneInIndex(getIndex(), ann));
+            resolutionChanged = true;
+          }
+        }
+
+        for (const prev of m.tracked) {
+          if (!seenIds.has(prev.annotation.id)) {
+            resolutionChanged = true;
+          }
+        }
+
+        m.annotations = incoming;
+        m.tracked = nextTracked;
+        if (!hasInFlightEdits) {
+          m.hasUserEdits = false;
+        }
+        if (resolutionChanged) {
+          m.resolutionSeq = m.resolutionSeq + 1;
+        }
       }
     }
 
@@ -2260,6 +2439,7 @@ export function editorAnnotationsExtension(
       visible,
       pulsedId: null,
       hasUserEdits: false,
+      editSeq: 0,
       context,
       resolutionSeq: 0,
     })),

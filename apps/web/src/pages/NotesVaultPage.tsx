@@ -4470,11 +4470,14 @@ export function NotesVaultPage({
       if (unmountedRef.current || activePathRef.current !== targetPath) return;
       const liveEditor = cmEditorRef.current;
       if (!liveEditor) return;
-      const updates = liveEditor.collectAnchorWriteBackUpdates(savedContent);
-      if (updates.length === 0) return;
-      const res = await batchUpdateAnchorsRef.current(updates);
+      const batch = liveEditor.collectAnchorWriteBackUpdates(savedContent);
+      if (batch.updates.length === 0) return;
+      const res = await batchUpdateAnchorsRef.current(batch.updates, batch.baseAnchorsById);
       if (res && !unmountedRef.current && activePathRef.current === targetPath) {
-        cmEditorRef.current?.markAnnotationsSynced(res.annotations);
+        cmEditorRef.current?.markAnnotationsSynced(res.annotations, {
+          syncedEditSeq: batch.editSeq,
+          updatedIds: res.updatedIds,
+        });
       }
     };
 

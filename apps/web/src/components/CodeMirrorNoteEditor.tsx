@@ -14,7 +14,6 @@ import { drawSelection, EditorView, keymap } from '@codemirror/view';
 import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
 import type {
-  BatchNoteAnnotationAnchorPatchItem,
   DocFileEntry,
   NoteAnnotation,
   NoteAttachmentUploadResponse,
@@ -34,7 +33,7 @@ import {
   type AnchoredRect,
 } from './annotations/helpers.js';
 import {
-  computeBatchAnchorWriteBack,
+  computeBatchAnchorWriteBackDetailed,
   editorAnnotationsExtension,
   editorAnnotationsExternalReloadAnnotation,
   editorAnnotationsStateField,
@@ -45,6 +44,7 @@ import {
   setEditorAnnotationsEffect,
   setEditorAnnotationsVisibleEffect,
   summarizeEditorAnnotationsResolution,
+  type AnchorWriteBackBatch,
   type EditorAnnotationsContext,
   type EditorAnnotationsResolutionSummary,
 } from '../notes/cm-annotations.js';
@@ -102,10 +102,13 @@ export interface CodeMirrorNoteEditorHandle {
   scrollToHeading: (heading: string) => void;
   scrollToLine: (lineNumber: number) => void;
   focus: () => void;
-  /** PA-283: Computes changed-only rendered-space anchor updates for the saved doc (empty on no-op). */
-  collectAnchorWriteBackUpdates: (savedContent: string) => BatchNoteAnnotationAnchorPatchItem[];
+  /** PA-283: Computes changed-only rendered-space anchor updates, baselines, and editSeq for the saved doc (empty on no-op). */
+  collectAnchorWriteBackUpdates: (savedContent: string) => AnchorWriteBackBatch;
   /** PA-283: Marks tracked editor annotations synced after a batched sidecar write-back. */
-  markAnnotationsSynced: (annotations: readonly NoteAnnotation[]) => void;
+  markAnnotationsSynced: (
+    annotations: readonly NoteAnnotation[],
+    opts?: { syncedEditSeq?: number; updatedIds?: readonly string[] },
+  ) => void;
   /** PA-283: Scrolls & pulses an annotation in Live/Source mode and returns its viewport rect. */
   focusAnnotation: (annId: string) => AnchoredRect | null;
   /** PA-283: Returns the current viewport bounding rect of an anchored annotation mark. */
@@ -1113,24 +1116,33 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         },
         collectAnchorWriteBackUpdates: (savedContent) => {
           const view = viewRef.current;
-          if (!view) return [];
+          if (!view) return { updates: [], baseAnchorsById: {}, editSeq: 0 };
           const annState = view.state.field(editorAnnotationsStateField, false);
-          if (!annState || !annState.hasUserEdits || annState.tracked.length === 0) return [];
-          if (serializeEditorDoc(view.state) !== savedContent) return [];
+          if (!annState || !annState.hasUserEdits || annState.tracked.length === 0) {
+            return { updates: [], baseAnchorsById: {}, editSeq: annState?.editSeq ?? 0 };
+          }
+          if (serializeEditorDoc(view.state) !== savedContent) {
+            return { updates: [], baseAnchorsById: {}, editSeq: annState.editSeq };
+          }
           const renderedIndex =
             propsRef.current.buildRenderedPlainTextIndex?.(savedContent) ?? null;
-          return computeBatchAnchorWriteBack(
+          const { updates, baseAnchorsById } = computeBatchAnchorWriteBackDetailed(
             view.state.doc,
             annState.tracked,
             annState.hasUserEdits,
             { renderedIndex },
           );
+          return { updates, baseAnchorsById, editSeq: annState.editSeq };
         },
-        markAnnotationsSynced: (annotations) => {
+        markAnnotationsSynced: (annotations, opts) => {
           const view = viewRef.current;
           if (!view) return;
           view.dispatch({
-            effects: markEditorAnnotationsSyncedEffect.of(annotations),
+            effects: markEditorAnnotationsSyncedEffect.of({
+              annotations,
+              ...(opts?.syncedEditSeq !== undefined ? { syncedEditSeq: opts.syncedEditSeq } : {}),
+              ...(opts?.updatedIds !== undefined ? { updatedIds: opts.updatedIds } : {}),
+            }),
           });
         },
         focusAnnotation: (annId) => {
