@@ -12,7 +12,7 @@ import type {
 } from '@pocketagent/protocol';
 import { clampTitle, isCustomClaudeProviderId } from '@pocketagent/protocol';
 import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
-import type { Db, SessionRow } from '../db/index.js';
+import type { AgentDefaultsRow, Db, SessionRow } from '../db/index.js';
 import {
   GLOBAL_SKIP_PERMISSIONS_KEY,
   deleteActiveTurn,
@@ -1870,20 +1870,37 @@ export class SessionManager {
       // that agent's own state (the SDK's, agy's `--conversation`, codex's
       // thread, opencode's session, pi's session file), and forcing this
       // agent's most-recently-seen value onto it could silently switch a
-      // conversation that never asked to change. Shared across every
-      // structured backend below (previously computed only for `claude`) —
-      // `AgentDefaultsRow` is keyed by agent id and caches whatever any of
-      // the five backends last reported, via `SessionManager.wire`.
-      const cachedDefaults = input.resumeAgentSessionId
-        ? null
-        : readAgentDefaults(this.opts.db, input.agent);
-      const cachedModel =
-        cachedDefaults?.model &&
-        (!adapter.staticModels?.length || adapter.staticModels.some((m) => m.value === cachedDefaults.model))
-          ? cachedDefaults.model
+      // conversation that never asked to change.
+      //
+      // The one exception is a cross-provider resume (e.g. `custom-claude:*`
+      // <-> stock `claude`): the previous provider's model id is not valid on
+      // the target endpoint, so an incompatible `input.model` must be dropped
+      // and replaced with the target agent's own default rather than failing
+      // the first turn with an unknown-model 404.
+      const previousSessionAgent = input.resumeAgentSessionId
+        ? ((this.opts.db
+            .prepare(
+              `SELECT agent FROM sessions
+                WHERE agent_session_id = ?
+                ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(input.resumeAgentSessionId) as { agent: string } | undefined)?.agent ?? null)
+        : null;
+      const switchingProviderOnResume = Boolean(
+        previousSessionAgent && previousSessionAgent !== input.agent,
+      );
+      const targetDefaults =
+        !input.resumeAgentSessionId || switchingProviderOnResume
+          ? readAgentDefaults(this.opts.db, input.agent)
           : null;
-      const model = input.model ?? cachedModel ?? undefined;
-      const effort = input.effort !== undefined ? input.effort : (cachedDefaults?.effort ?? undefined);
+      const { model, effort } = resolveStructuredStartModelAndEffort({
+        adapter,
+        inputModel: input.model,
+        inputEffort: input.effort,
+        isResume: Boolean(input.resumeAgentSessionId),
+        switchingProviderOnResume,
+        targetDefaults,
+      });
 
       if (adapter.structuredKind === 'agy-cli') {
         return this.startAgy({
@@ -4144,6 +4161,85 @@ function extractSessionNameFromArgs(args: string[]): string | null {
 
 function extractSessionNameFromArgsJson(argsJson: string): string | null {
   return extractSessionNameFromArgs(safeParseArgs(argsJson));
+}
+
+const STOCK_CLAUDE_MODEL_RE = /^(?:default|opus|sonnet|haiku|claude-[a-z0-9._-]+)(?:\[1m\])?$/i;
+
+function parseCachedCatalog(modelsJson: string | null | undefined): ModelInfo[] {
+  if (!modelsJson) return [];
+  try {
+    const parsed: unknown = JSON.parse(modelsJson);
+    return Array.isArray(parsed) ? (parsed as ModelInfo[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function isModelCompatibleWithAdapter(
+  model: string,
+  adapter: Pick<AgentAdapter, 'id' | 'staticModels'>,
+  cachedCatalog: readonly ModelInfo[],
+): boolean {
+  if (adapter.staticModels && adapter.staticModels.length > 0) {
+    return adapter.staticModels.some((m) => m.value === model || m.resolvedModel === model);
+  }
+  if (cachedCatalog.length > 0) {
+    return cachedCatalog.some((m) => m.value === model || m.resolvedModel === model);
+  }
+  if (adapter.id === 'claude') {
+    return STOCK_CLAUDE_MODEL_RE.test(model);
+  }
+  return true;
+}
+
+export function resolveStructuredStartModelAndEffort(opts: {
+  adapter: Pick<AgentAdapter, 'id' | 'staticModels' | 'defaultModel'>;
+  inputModel?: string;
+  inputEffort?: EffortLevel | null;
+  isResume: boolean;
+  switchingProviderOnResume: boolean;
+  targetDefaults: AgentDefaultsRow | null;
+}): { model: string | undefined; effort: EffortLevel | null | undefined } {
+  const { adapter, inputModel, inputEffort, isResume, switchingProviderOnResume, targetDefaults } = opts;
+
+  if (isResume && !switchingProviderOnResume) {
+    return { model: inputModel, effort: inputEffort };
+  }
+
+  const cachedCatalog = parseCachedCatalog(targetDefaults?.models_json);
+  const validCachedModel =
+    targetDefaults?.model && isModelCompatibleWithAdapter(targetDefaults.model, adapter, cachedCatalog)
+      ? targetDefaults.model
+      : null;
+
+  if (!isResume) {
+    return {
+      model: inputModel ?? validCachedModel ?? undefined,
+      effort: inputEffort !== undefined ? inputEffort : (targetDefaults?.effort ?? undefined),
+    };
+  }
+
+  // Cross-provider resume: keep an explicit `inputModel` only when it belongs
+  // to the target adapter; otherwise fall back to the target adapter's own
+  // cached/configured default so the first turn never asks Anthropic for a
+  // custom-provider model id (or vice versa).
+  const validInputModel =
+    inputModel && isModelCompatibleWithAdapter(inputModel, adapter, cachedCatalog)
+      ? inputModel
+      : undefined;
+  const model = validInputModel ?? validCachedModel ?? adapter.defaultModel ?? undefined;
+
+  let effort: EffortLevel | null | undefined =
+    inputEffort !== undefined ? inputEffort : (targetDefaults?.effort ?? undefined);
+  if (effort !== undefined && adapter.staticModels && adapter.staticModels.length > 0) {
+    const matched = model
+      ? adapter.staticModels.find((m) => m.value === model || m.resolvedModel === model)
+      : adapter.staticModels[0];
+    if (matched && !matched.supportsEffort) {
+      effort = undefined;
+    }
+  }
+  return { model, effort };
 }
 
 

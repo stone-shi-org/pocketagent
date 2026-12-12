@@ -15,6 +15,7 @@ import {
 import { CustomClaudeProviderStore } from '../src/agents/custom-providers-store.js';
 import { createDefaultRegistry } from '../src/agents/registry.js';
 import { openDatabase, readSetting, type Db } from '../src/db/index.js';
+import { resolveStructuredStartModelAndEffort } from '../src/sessions/manager.js';
 
 /**
  * PA-28: the two compiled-in Claude Code provider variants (PA-19) became a
@@ -971,5 +972,112 @@ describe('PA-154: Custom Claude linked to Anthropic-enabled Providers & Models e
     });
     expect(patchRes.statusCode, patchRes.body).toBe(200);
     expect((await listAgents())?.defaultModel).toBe('agent-light');
+  });
+
+  it('drops incompatible source-provider models on cross-provider resume', () => {
+    const customAdapter = {
+      id: 'custom-claude:omniroute',
+      defaultModel: 'agent-medium',
+      staticModels: [
+        {
+          value: 'agent-local-medium',
+          displayName: 'agent-local-medium',
+          description: '',
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium', 'high'],
+        },
+        {
+          value: 'agent-medium',
+          displayName: 'agent-medium',
+          description: '',
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium', 'high'],
+        },
+      ],
+    };
+    const stockClaudeAdapter = {
+      id: 'claude',
+      staticModels: [],
+      defaultModel: undefined,
+    };
+
+    // Custom Claude -> stock Claude with stale custom model id: must drop
+    // `agent-medium` instead of passing an unknown model to Anthropic.
+    expect(
+      resolveStructuredStartModelAndEffort({
+        adapter: stockClaudeAdapter,
+        inputModel: 'agent-medium',
+        inputEffort: 'high',
+        isResume: true,
+        switchingProviderOnResume: true,
+        targetDefaults: {
+          agent_id: 'claude',
+          model: 'opus[1m]',
+          effort: 'medium',
+          models_json: JSON.stringify([
+            {
+              value: 'opus[1m]',
+              resolvedModel: 'claude-opus-5-5[1m]',
+              displayName: 'Opus 5.5 (1M)',
+              description: '',
+              supportsEffort: true,
+              supportedEffortLevels: ['low', 'medium', 'high'],
+            },
+          ]),
+          last_refresh_at: null,
+          last_refresh_ok: null,
+          last_refresh_error: null,
+          last_auth_state: null,
+          last_auth_detail: null,
+          last_auth_at: null,
+          last_install_at: null,
+          last_install_ok: null,
+          last_install_error: null,
+          last_version: null,
+          last_latest_version: null,
+          last_has_update: 0,
+          last_version_at: null,
+          updated_at: Date.now(),
+        },
+      }),
+    ).toEqual({ model: 'opus[1m]', effort: 'high' });
+
+    // Custom Claude -> stock Claude with NO cached catalog/defaults at all:
+    // drops `agent-medium` and lets stock Claude CLI use its own default.
+    expect(
+      resolveStructuredStartModelAndEffort({
+        adapter: stockClaudeAdapter,
+        inputModel: 'agent-medium',
+        inputEffort: undefined,
+        isResume: true,
+        switchingProviderOnResume: true,
+        targetDefaults: null,
+      }),
+    ).toEqual({ model: undefined, effort: undefined });
+
+    // Stock Claude -> custom Claude with stale Anthropic model id: falls back
+    // to custom provider's configured defaultModel (`agent-medium`).
+    expect(
+      resolveStructuredStartModelAndEffort({
+        adapter: customAdapter,
+        inputModel: 'claude-opus-5-5',
+        inputEffort: undefined,
+        isResume: true,
+        switchingProviderOnResume: true,
+        targetDefaults: null,
+      }),
+    ).toEqual({ model: 'agent-medium', effort: undefined });
+
+    // Stock Claude -> custom Claude with explicit valid custom model id: keeps it.
+    expect(
+      resolveStructuredStartModelAndEffort({
+        adapter: customAdapter,
+        inputModel: 'agent-local-medium',
+        inputEffort: 'low',
+        isResume: true,
+        switchingProviderOnResume: true,
+        targetDefaults: null,
+      }),
+    ).toEqual({ model: 'agent-local-medium', effort: 'low' });
   });
 });

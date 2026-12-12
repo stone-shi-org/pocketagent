@@ -37,6 +37,7 @@ import {
   type TranscriptState,
 } from '../agent/transcript.js';
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
+import { resolveResumeModelState } from '../agent/resume-model.js';
 import {
   buildEffectiveNotePromptContext,
   buildEffectiveSelectionAnchor,
@@ -373,6 +374,9 @@ export function AgentPane({
    * which is the behaviour that existed before this control did.
    */
   const [resumeAgent, setResumeAgent] = useState<string | null>(null);
+  /** Local prompt-bar model/effort overrides chosen while a stopped session is waiting to resume. */
+  const [resumeModel, setResumeModel] = useState<string | null>(null);
+  const [resumeEffort, setResumeEffort] = useState<EffortLevel | null | undefined>(undefined);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   /** PA-20: whether the server has `POCKETAGENT_LIVE_STT_URL` configured at
       all — gates the mic button. Fetched once per page mount rather than
@@ -609,6 +613,10 @@ export function AgentPane({
     setTranscript(emptyTranscript());
     setNotice(null);
     setQueuedPrompts([]);
+    setResuming(false);
+    setResumeAgent(null);
+    setResumeModel(null);
+    setResumeEffort(undefined);
     truncatedFromSeqRef.current = null;
 
     // Plain closure variable, not a ref: every handler below is recreated
@@ -1236,14 +1244,6 @@ export function AgentPane({
     [api],
   );
 
-  const setModel = useCallback((model: string) => {
-    connRef.current?.sendModel(model);
-  }, []);
-
-  const setEffort = useCallback((effort: EffortLevel | null) => {
-    connRef.current?.sendEffort(effort);
-  }, []);
-
   const setMode = useCallback((mode: string) => {
     connRef.current?.sendMode(mode);
   }, []);
@@ -1294,6 +1294,59 @@ export function AgentPane({
   // *this* session ended. `forkSession: false` matches every other resume
   // path so this does not pile up duplicate chats.
   const canResume = !alive && !bootResuming && !!session?.agentSessionId;
+  const effectiveModelState = useMemo(
+    () =>
+      resolveResumeModelState({
+        alive,
+        canResume,
+        sessionAgent: session?.agent ?? null,
+        resumeAgent,
+        resumeModelOverride: resumeModel,
+        resumeEffortOverride: resumeEffort,
+        agents,
+        transcriptModels: transcript.models,
+        transcriptModel: transcript.model,
+        transcriptEffort: transcript.effort,
+      }),
+    [
+      alive,
+      canResume,
+      session?.agent,
+      resumeAgent,
+      resumeModel,
+      resumeEffort,
+      agents,
+      transcript.models,
+      transcript.model,
+      transcript.effort,
+    ],
+  );
+  const effectiveModels = effectiveModelState.models;
+  const effectiveModel = effectiveModelState.model;
+  const effectiveEffort = effectiveModelState.effort;
+
+  const setModel = useCallback(
+    (model: string) => {
+      if (!alive && canResume) {
+        setResumeModel(model);
+        return;
+      }
+      connRef.current?.sendModel(model);
+    },
+    [alive, canResume],
+  );
+
+  const setEffort = useCallback(
+    (effort: EffortLevel | null) => {
+      if (!alive && canResume) {
+        setResumeEffort(effort);
+        return;
+      }
+      connRef.current?.sendEffort(effort);
+    },
+    [alive, canResume],
+  );
+
   const resumeAndSend = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): Promise<boolean> => {
       if (!session?.agentSessionId || resuming) return Promise.resolve(false);
@@ -1302,8 +1355,8 @@ export function AgentPane({
         api,
         session,
         resumeAgent,
-        model: transcript.model,
-        effort: transcript.effort,
+        model: effectiveModelState.resumeModelForRequest ?? null,
+        effort: effectiveModelState.resumeEffortForRequest,
         text,
         image,
         attachments,
@@ -1317,7 +1370,16 @@ export function AgentPane({
           return false;
         });
     },
-    [api, session, resuming, resumeAgent, onApiError, onResumed, transcript.model, transcript.effort],
+    [
+      api,
+      session,
+      resuming,
+      resumeAgent,
+      onApiError,
+      onResumed,
+      effectiveModelState.resumeModelForRequest,
+      effectiveModelState.resumeEffortForRequest,
+    ],
   );
 
   /**
@@ -1334,8 +1396,12 @@ export function AgentPane({
       return api
         .continueQueuedPrompt(sessionId, promptId, {
           ...(resumeAgent ? { agent: resumeAgent } : {}),
-          ...(transcript.model ? { model: transcript.model } : {}),
-          ...(transcript.effort !== undefined ? { effort: transcript.effort } : {}),
+          ...(effectiveModelState.resumeModelForRequest
+            ? { model: effectiveModelState.resumeModelForRequest }
+            : {}),
+          ...(effectiveModelState.resumeEffortForRequest !== undefined
+            ? { effort: effectiveModelState.resumeEffortForRequest }
+            : {}),
         })
         .then((res) => {
           onResumed(res.session.id);
@@ -1357,8 +1423,8 @@ export function AgentPane({
       resumeAgent,
       onApiError,
       onResumed,
-      transcript.model,
-      transcript.effort,
+      effectiveModelState.resumeModelForRequest,
+      effectiveModelState.resumeEffortForRequest,
     ],
   );
 
@@ -1367,8 +1433,7 @@ export function AgentPane({
   // session after reload/restart, or when switching "Continue as" to a
   // different agent. Replaced immediately once the live session emits its own
   // `commands_available`.
-  const switchingResumeAgent =
-    !alive && canResume && Boolean(resumeAgent && session?.agent && resumeAgent !== session.agent);
+  const switchingResumeAgent = effectiveModelState.switchingResumeAgent;
   const targetCommandsAgent = !alive && canResume ? (resumeAgent ?? session?.agent ?? null) : (session?.agent ?? null);
   const needCachedCommands = Boolean(
     session && session.transport === 'structured' && (!transcript.commandsLive || switchingResumeAgent),
@@ -1412,18 +1477,18 @@ export function AgentPane({
 
   const openModelPicker = useCallback(
     (query: string): boolean => {
-      if (!alive) {
+      if (!alive && !canResume) {
         setNotice('Start or resume the session before switching models.');
         return false;
       }
-      if (transcript.models.length === 0) {
+      if (effectiveModels.length === 0) {
         setNotice('No models are available for this session yet.');
         return false;
       }
       const trimmed = query.trim();
       const needle = trimmed.toLowerCase();
       if (needle) {
-        const exact = transcript.models.find(
+        const exact = effectiveModels.find(
           (m) => m.value.toLowerCase() === needle || m.displayName.toLowerCase() === needle,
         );
         if (exact) {
@@ -1432,14 +1497,14 @@ export function AgentPane({
         }
       }
       const filtered = needle
-        ? transcript.models.filter(
+        ? effectiveModels.filter(
             (m) =>
               m.value.toLowerCase().includes(needle) ||
               m.displayName.toLowerCase().includes(needle) ||
               m.description.toLowerCase().includes(needle) ||
               (m.group?.toLowerCase().includes(needle) ?? false),
           )
-        : transcript.models;
+        : effectiveModels;
       if (filtered.length === 0) {
         setNotice(`No models matching "${trimmed}".`);
         return true;
@@ -1454,7 +1519,7 @@ export function AgentPane({
       setPickingModel(true);
       return true;
     },
-    [alive, setModel, transcript.models],
+    [alive, canResume, setModel, effectiveModels],
   );
 
   const requestShareSession = useCallback((): boolean => {
@@ -2079,7 +2144,7 @@ export function AgentPane({
   }, []);
 
   useEffect(() => {
-    if (!canResume || agents.length > 0) return;
+    if (!canResume) return;
     let cancelled = false;
     void api
       .listAgents()
@@ -2095,7 +2160,7 @@ export function AgentPane({
     return () => {
       cancelled = true;
     };
-  }, [canResume, agents.length]);
+  }, [api, canResume, sessionId]);
 
   /**
    * Agents that could continue *this* conversation.
@@ -2136,15 +2201,15 @@ export function AgentPane({
   }, [inputDisabled, sessionId, sendPrompt]);
 
   const currentModelInfo = useMemo(
-    () => resolveCurrentModel(transcript.models, transcript.model),
-    [transcript.models, transcript.model],
+    () => resolveCurrentModel(effectiveModels, effectiveModel),
+    [effectiveModels, effectiveModel],
   );
   const modelLabel = currentModelInfo?.displayName ?? null;
   const supportsEffort = Boolean(currentModelInfo?.supportsEffort);
-  const thinkingEnabled = transcript.effort !== 'off';
+  const thinkingEnabled = effectiveEffort !== 'off';
   const toggleThinking = useCallback(() => {
-    setEffort(transcript.effort === 'off' ? null : 'off');
-  }, [transcript.effort, setEffort]);
+    setEffort(effectiveEffort === 'off' ? null : 'off');
+  }, [effectiveEffort, setEffort]);
 
   const costLabel = useMemo(
     () => (transcript.totalCostUsd > 0 ? `$${transcript.totalCostUsd.toFixed(3)}` : null),
@@ -2694,7 +2759,11 @@ export function AgentPane({
             // Only records the choice. Nothing starts until a prompt is
             // actually sent, matching every other resume path in the app —
             // picking an agent must not spawn a process on its own.
+            // Reset stopped-session model/effort overrides so the prompt bar
+            // refreshes to the newly chosen agent's catalog and default model.
             setResumeAgent(value);
+            setResumeModel(null);
+            setResumeEffort(undefined);
             setPickingAgent(false);
           }}
           onCancel={() => setPickingAgent(false)}
@@ -2717,7 +2786,7 @@ export function AgentPane({
       {pickingModel && modelPickerOptions.length > 0 && (
         <PickerSheet
           title="Choose model"
-          value={transcript.model ?? null}
+          value={effectiveModel ?? null}
           options={modelPickerOptions}
           onPick={(value) => {
             setModel(value);
@@ -2788,10 +2857,10 @@ export function AgentPane({
         commandsStaleNotice={resolvedSlashCommands.staleNotice}
         skillMentionPrefix={canonicalSlashCommandAgent(targetCommandsAgent) === 'codex' ? '$' : '/'}
         replaceDraft={replaceDraft}
-        models={transcript.models}
-        currentModel={transcript.model}
+        models={effectiveModels}
+        currentModel={effectiveModel}
         onSetModel={setModel}
-        effort={transcript.effort}
+        effort={effectiveEffort}
         onSetEffort={setEffort}
         modes={alive ? transcript.modes : []}
         currentMode={effectiveMode}
