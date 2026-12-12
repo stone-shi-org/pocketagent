@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Automation;
 
 namespace PocketAgent.DesktopHelper;
@@ -99,8 +100,9 @@ public sealed class InputController
         return new { ok = true, deltaX, deltaY };
     }
 
-    public object TypeText(string text, bool submit)
+    public object TypeText(string text, bool submit, string? method = null)
     {
+        TypePlan.Method mode = TypePlan.ParseMethod(method);
         _state.EnsureDesktopReady();
         if (string.IsNullOrEmpty(text))
         {
@@ -116,33 +118,111 @@ public sealed class InputController
         EnsureForegroundNotElevated();
         EnsureFocusedElementIsNotPassword();
 
-        var inputs = new List<Win32Native.INPUT>(text.Length * 2 + (submit ? 2 : 0));
-        foreach (char ch in text)
+        IReadOnlyList<TypePlan.Segment> segments = TypePlan.Split(text, submit);
+        int pasted = 0;
+        int keyed = 0;
+
+        if (mode == TypePlan.Method.Keys)
         {
-            if (ch == '\r') continue;
-            if (ch == '\n')
+            EnsureKeyBudget(TypePlan.CharCount(segments), "desktop_type with method \"keys\"");
+            foreach (TypePlan.Segment seg in segments)
             {
-                inputs.Add(MakeKeyInput(0x0D, 0, 0));
-                inputs.Add(MakeKeyInput(0x0D, 0, Win32Native.KEYEVENTF_KEYUP));
-                continue;
+                keyed += TypePaced(seg.Text);
+                if (seg.EnterAfter) PressEnter();
             }
-            inputs.Add(MakeKeyInput(0, ch, Win32Native.KEYEVENTF_UNICODE));
-            inputs.Add(MakeKeyInput(0, ch, Win32Native.KEYEVENTF_UNICODE | Win32Native.KEYEVENTF_KEYUP));
         }
-
-        if (submit)
+        else
         {
-            inputs.Add(MakeKeyInput(0x0D, 0, 0));
-            inputs.Add(MakeKeyInput(0x0D, 0, Win32Native.KEYEVENTF_KEYUP));
-        }
-
-        if (inputs.Count > 0)
-        {
-            SendOrThrow(inputs.ToArray());
+            // Clipboard paste (see ClipboardPaster for why batched VK_PACKET input is not used).
+            // A segment the target does not paste falls back to paced keys; that is safe because
+            // a paste that was not consumed inserted nothing.
+            using var paster = new ClipboardPaster();
+            for (int i = 0; i < segments.Count; i++)
+            {
+                TypePlan.Segment seg = segments[i];
+                if (seg.Text.Length > 0)
+                {
+                    ClipboardPaster.PasteOutcome outcome = paster.Paste(seg.Text, SendPasteChord, TimeSpan.FromSeconds(2));
+                    if (outcome == ClipboardPaster.PasteOutcome.Consumed)
+                    {
+                        pasted += seg.Text.Length;
+                    }
+                    else
+                    {
+                        int remaining = 0;
+                        for (int j = i; j < segments.Count; j++) remaining += segments[j].Text.Length;
+                        EnsureKeyBudget(
+                            remaining,
+                            outcome == ClipboardPaster.PasteOutcome.ClipboardBusy
+                                ? "The clipboard is held open by another program, so"
+                                : "The focused control did not accept a paste, so");
+                        keyed += TypePaced(seg.Text);
+                    }
+                }
+                if (seg.EnterAfter) PressEnter();
+            }
+            paster.Restore();
         }
 
         // Never echo typed text back in the response payload either.
-        return new { ok = true, charsTyped = text.Length, submitted = submit };
+        string used = keyed == 0 ? "paste" : pasted == 0 ? "keys" : "mixed";
+        return new { ok = true, charsTyped = pasted + keyed, submitted = submit, method = used };
+    }
+
+    private static void EnsureKeyBudget(int chars, string reason)
+    {
+        if (chars > TypePlan.MaxPacedKeyChars)
+        {
+            throw new DesktopHelperException(
+                DesktopErrorCodes.ActionFailed,
+                $"{reason} the text would have to be typed key by key, and {chars} characters is more than the " +
+                $"{TypePlan.MaxPacedKeyChars} that fit in one call. Nothing further was typed. " +
+                "Send shorter pieces, or use desktop_ui_invoke with action \"set_value\".");
+        }
+    }
+
+    private void SendPasteChord()
+    {
+        var chord = new[]
+        {
+            MakeKeyInput(0x11, 0, 0),
+            MakeKeyInput(0x56, 0, 0),
+            MakeKeyInput(0x56, 0, Win32Native.KEYEVENTF_KEYUP),
+            MakeKeyInput(0x11, 0, Win32Native.KEYEVENTF_KEYUP),
+        };
+        SendOrThrow(chord, new ushort[] { 0x11 });
+    }
+
+    private void PressEnter()
+    {
+        SendOrThrow(new[]
+        {
+            MakeKeyInput(0x0D, 0, 0),
+            MakeKeyInput(0x0D, 0, Win32Native.KEYEVENTF_KEYUP),
+        });
+        // Measured: the character right after an Enter was the one most often corrupted
+        // ("line two" -> "iine wwo"), so give the target time to finish the new line.
+        Thread.Sleep(60);
+    }
+
+    /// <summary>
+    /// One character per SendInput call, paced. The only keystroke variant that worked in
+    /// Windows 11 Notepad on the spike VM; batched or unpaced VK_PACKET input corrupts text there.
+    /// </summary>
+    private int TypePaced(string text)
+    {
+        int n = 0;
+        foreach (char ch in text)
+        {
+            SendOrThrow(new[]
+            {
+                MakeKeyInput(0, ch, Win32Native.KEYEVENTF_UNICODE),
+                MakeKeyInput(0, ch, Win32Native.KEYEVENTF_UNICODE | Win32Native.KEYEVENTF_KEYUP),
+            });
+            n++;
+            Thread.Sleep(15);
+        }
+        return n;
     }
 
     public object PressKey(string keyChord)

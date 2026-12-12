@@ -255,6 +255,8 @@ const DESKTOP_MCP_TOOLS: readonly DesktopMcpToolDef[] = [
     input: {
       text: z.string().min(1).max(DESKTOP_MAX_TYPE_CHARS),
       submit: z.boolean().optional(),
+      // Windows only: "auto" pastes via the clipboard (restored afterwards); "keys" types key by key.
+      method: z.enum(['auto', 'keys']).optional(),
     },
     readOnly: false,
     async handler(desktop, _principal, args) {

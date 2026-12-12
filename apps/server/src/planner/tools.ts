@@ -2269,6 +2269,13 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       properties: {
         text: { type: 'string', description: `Unicode text to type (max ${DESKTOP_MAX_TYPE_CHARS} characters).` },
         submit: { type: 'boolean', description: 'Press Enter after typing (default false).' },
+        method: {
+          type: 'string',
+          enum: ['auto', 'keys'],
+          description:
+            'Windows only. "auto" (default) pastes through the clipboard and restores it; "keys" types key by key ' +
+            '(max 800 chars) for targets where Ctrl+V is not paste, such as vim in a terminal.',
+        },
       },
       required: ['text'],
       additionalProperties: false,

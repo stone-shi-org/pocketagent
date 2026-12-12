@@ -53,7 +53,7 @@ Agents (Pocket Agents via `PLANNER_TOOLS` and opt-in structured Claude sessions 
 | `desktop_click` | Click at physical virtual-desktop screen coordinates `(x, y)`. | `x`, `y`, `button?` (`left`\|`right`\|`middle`), `clickCount?` (1–3) |
 | `desktop_move` | Move pointer to physical coordinates `(x, y)`. | `x`, `y` |
 | `desktop_scroll` | Scroll wheel at `(x, y)` (or current cursor) by `deltaX` / `deltaY`. | `x?`, `y?`, `deltaX?`, `deltaY?` |
-| `desktop_type` | Type Unicode text (max 2000 chars) into the focused control. **Refuses password fields.** | `text`, `submit?` |
+| `desktop_type` | Type Unicode text (max 2000 chars) into the focused control. **Refuses password fields.** On Windows, `method: "auto"` (default) pastes through the clipboard with delayed rendering (so the helper knows the target read it), skips clipboard history, restores the person's clipboard afterwards, and turns each newline into an Enter press; a target that does not paste falls back to paced keystrokes (~15 ms/char, max 800 chars). `method: "keys"` forces paced keystrokes, for targets where Ctrl+V is not paste. The result reports `method: paste \| keys \| mixed`. | `text`, `submit?`, `method?` |
 | `desktop_key` | Press a key or modifier chord (`Return`, `Tab`, `Escape`, `Ctrl+S`, `Alt+F4`, etc.). | `key` |
 | `desktop_ui_invoke` | Execute a UIA/AX pattern on a ref from `desktop_ui_tree`/`desktop_ui_find` (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `select`, `focus`). Prefer over raw clicks. **Refuses `set_value` on password fields.** | `ref`, `action?`, `value?` |
 | `desktop_focus_window` | Bring a window from `desktop_list_windows` to the foreground. | `windowId` |

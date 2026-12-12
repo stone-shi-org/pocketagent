@@ -194,7 +194,8 @@ public sealed class McpToolDispatcher
             GetOptionalDouble(args, "deltaY") ?? 0.0),
         "desktop_type" => _input.TypeText(
             GetRequiredString(args, "text"),
-            GetOptionalBool(args, "submit") ?? false),
+            GetOptionalBool(args, "submit") ?? false,
+            GetOptionalString(args, "method")),
         "desktop_key" => _input.PressKey(GetRequiredString(args, "key")),
         _ => throw new DesktopHelperException(DesktopErrorCodes.InvalidInput, $"Unknown desktop tool '{toolName}'."),
     };
@@ -322,6 +323,7 @@ public sealed class McpToolDispatcher
                 {
                     text = new { type = "string" },
                     submit = new { type = "boolean" },
+                    method = new { type = "string", @enum = new[] { "auto", "keys" } },
                 },
                 required = new[] { "text" },
             }),
