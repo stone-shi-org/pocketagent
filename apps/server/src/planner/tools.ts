@@ -11,7 +11,7 @@ import {
 } from '../browser/controller.js';
 import { formatDesktopErrorForAgent, type DesktopHelperService } from '../desktop/service.js';
 import fs from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
+import fsSync, { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import {
   CALL_MCP_TOOL_NAME,
@@ -995,7 +995,11 @@ function resolveRelativeBaseForWrite(deps: PlannerToolDeps, requested: string): 
  * attached document workspace (`DocWorkspaceService`, PA-142). Realpath first,
  * then check containment with the shared `isContained` primitive.
  */
-async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: string): Promise<string> {
+async function resolveExistingPathWithin(
+  deps: PlannerToolDeps,
+  requested: string,
+  opts?: { allowAnnotationRead?: boolean },
+): Promise<string> {
   const plannerBase = deps.workspacePath ?? process.cwd();
   const candidates: string[] = [];
   if (path.isAbsolute(requested)) {
@@ -1026,7 +1030,9 @@ async function resolveExistingPathWithin(deps: PlannerToolDeps, requested: strin
     throw new Error(`${requested} is outside every project workspace and every planner workspace.`);
   }
   if (deps.docWorkspaces?.isProtectedPath(real)) {
-    throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
+    if (!(opts?.allowAnnotationRead && deps.docWorkspaces.isAnnotationReadAllowedPath(real))) {
+      throw new Error(`Access to protected workspace metadata path is not allowed: ${requested}`);
+    }
   }
   return real;
 }
@@ -1713,7 +1719,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const requested = String(args.path ?? '');
       let real: string;
       try {
-        real = await resolveExistingPathWithin(deps, requested);
+        real = await resolveExistingPathWithin(deps, requested, { allowAnnotationRead: true });
       } catch (err) {
         return { content: (err as Error).message, isError: true };
       }
@@ -3096,6 +3102,10 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '!.pocketagent*',
           '--glob',
           '!.pocketagent*/**',
+          '--glob',
+          '!.annotations',
+          '--glob',
+          '!.annotations/**',
         );
         if (context > 0) argv.push('--context', String(context));
         argv.push('-e', pattern, '.');
@@ -3120,6 +3130,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '--exclude-dir=.obsidian',
           '--exclude-dir=.worktrees',
           '--exclude-dir=.pocketagent*',
+          '--exclude-dir=.annotations',
           '--exclude-dir=node_modules',
           '--exclude=.pocketagent*',
         );
@@ -3310,6 +3321,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '.worktrees',
           '--exclude',
           '.pocketagent*',
+          '--exclude',
+          '.annotations',
           '--color=never',
           '--print0',
         ];
@@ -3340,6 +3353,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           '-o',
           '-name',
           '.pocketagent*',
+          '-o',
+          '-name',
+          '.annotations',
           '-o',
           '-name',
           'node_modules',
@@ -6869,6 +6885,36 @@ async function executeShellCommand(
   }
   const stat = await fs.stat(cwd).catch(() => null);
   if (!stat?.isDirectory()) return { content: `${cwd} is not a directory.`, isError: true };
+
+  // PA-281: Refuse shell commands targeting `.annotations/` in or around a
+  // registered doc workspace / Notes vault so sidecar schema & caps cannot be bypassed.
+  if (deps.docWorkspaces) {
+    const normalizedCmd = command.replace(/['"\\]/g, '');
+    const targetsAnnotations =
+      /(?:^|[^A-Za-z0-9_-])\.annotations(?=$|[^A-Za-z0-9_-])/i.test(command) ||
+      /(?:^|[^A-Za-z0-9_-])\.annotations(?=$|[^A-Za-z0-9_-])/i.test(normalizedCmd);
+    if (targetsAnnotations) {
+      const searchFilter = deps.docWorkspaces.createSearchFilter(cwd);
+      const hasDocContext =
+        Boolean(deps.docWorkspaceId) ||
+        searchFilter.hasRelevantWorkspaces ||
+        deps.docWorkspaces.list().some((ws) => {
+          try {
+            const wsReal = fsSync.realpathSync(ws.path);
+            return command.includes(ws.path) || command.includes(wsReal);
+          } catch {
+            return command.includes(ws.path);
+          }
+        });
+      if (hasDocContext) {
+        return {
+          content:
+            'Access to protected workspace metadata path .annotations/ is not allowed from bash/exec_command.',
+          isError: true,
+        };
+      }
+    }
+  }
 
   const configuredTimeoutSec = deps.commandTimeoutSeconds ?? DEFAULT_COMMAND_TIMEOUT_SECONDS;
   let timeoutSec = configuredTimeoutSec;

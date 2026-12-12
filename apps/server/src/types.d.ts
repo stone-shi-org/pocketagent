@@ -61,6 +61,7 @@ import type { NotesVaultConfigService } from './notes/vault-config.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
+import type { NoteAnnotationsService } from './notes/annotations.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
@@ -125,6 +126,8 @@ export interface PocketContext {
   notesTasks: NotesTaskIndexService;
   /** PA-207 (Notes v2 5): Calendar views (daily/weekly/monthly/yearly) and Day Planner timeline service. */
   notesCalendar: NotesCalendarService;
+  /** PA-281 (Notes Annotations 1/5): Personal sidecar annotation store & derived SQLite index. */
+  noteAnnotations: NoteAnnotationsService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */

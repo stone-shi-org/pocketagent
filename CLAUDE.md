@@ -3012,7 +3012,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -3134,7 +3134,8 @@ coordinated with `RunQueue`; busy syncs defer (`waitingForTurn: true`) and wake 
 `runExclusiveOnMainVault`, or on the next `sweepDueVaults()` backstop tick. On rebase/merge
 conflict, the op is aborted immediately, sync pauses with `state: 'conflict'`, both local & remote
 sides are exposed via `GET /api/notes/vaults/:id/sync/conflicts`, nothing auto-resolves (except
-PA-195's verified daily-capture-only SHA-256 chain in `tryAutoMergeDailyCaptureConflict`), and
+PA-195's verified daily-capture-only SHA-256 chain in `tryAutoMergeDailyCaptureConflict` and
+PA-281's sidecar-only annotation merge in `tryAutoMergeAnnotationSidecarConflicts`), and
 `POST /api/notes/vaults/:id/sync/conflicts/resolve` creates a clean 2-parent merge commit
 (`git merge --no-commit --no-ff <remoteSha>` + explicit human/agent-assisted per-file choices) so
 the subsequent push is a pure fast-forward (**no force-push, ever**). Auth/push failures appear
@@ -3432,6 +3433,9 @@ shared once above the host groups in all-hosts view, hidden in standalone mode) 
 and Hub overflow menu), grouping results by host with real `<a>` deep links; `HostRecord.aliases`
 (`apps/web/src/hosts/host-status.ts`) includes `entry.hubHostId` so `/#/h/<defaultHostId>/notes/...`
 deep links resolve directly to the default host without an alias miss.
+
+**Non-destructive Notes annotations: sidecar storage, shared anchor engine, lifecycle, watcher & sidecar auto-merge (PA-281, Epic PA-280 1/5).**
+Personal highlights, remarks, callouts (and schema-reserved `ink` strokes for 5/5) are stored outside note Markdown bytes in git-synced vault sidecars `<vault>/.annotations/<note relPath>.json` (and `<vault>/.annotations/<note relPath>.ink/<annotationId>.json` in 5/5; never under `.obsidian/`). `packages/protocol/src/note-annotations.ts` and `note-annotations-anchor.ts` hold the shared Zod schemas, monotonic Crockford Base32 ULIDs, IQB IN-105 coercions (`calloutStyle` default `'definition'`, `displayMode` forced `'popover'` for non-callouts, `matchAll` only for single-line callout quotes 2..80 chars), canonical 2-space id-sorted serializer, 30-day tombstone compaction, deterministic 3-way sidecar merge, and zero-dependency 3-tier W3C anchor cascade (`exact_offset` → context/heading/whitespace-collapsed → bounded fuzzy ≥0.85 for ≥20 chars → `orphaned`, plus `findMatchAllOccurrences` and `partitionAnnotationSpans`). `apps/server/src/notes/annotations.ts` (`NoteAnnotationsService`) enforces caps (500 live annotations per note → `409 limit_reached`; 2 MiB per sidecar → `413 too_large`; `ink` rejected with `400 unsupported_kind` until 5/5), validates reads without ever overwriting invalid or newer-`version` sidecars (`state: 'invalid'`, mutations refused `409 invalid_sidecar`), wraps writes in `NotesSyncService.withVaultWriteLock` + `DocWorkspaceService.withFileMutationLock` with mandatory `baseVersion` (`409 version_conflict`), atomic write, `doc_file_versions` rows (so History and `"Undo this turn"` cover annotations), and maintains the derived content-addressed SQLite index (`note_annotation_file_state`, `note_annotation_index` — holds no data of record). `.annotations/` is in `isProtectedWorkspacePath` (hidden from `VaultFileTree`, search, and link index; `read_file` allowed while `write_file`/`edit_file`/`rename_file`/`delete_file`/`mkdir`/`rmdir`/`bash`/`exec_command` targeting it are refused). Four routes in `routes/notes.ts` (`GET/POST /api/notes/vaults/:id/annotations`, `PATCH/DELETE /api/notes/vaults/:id/annotations/:annId`, `Cache-Control: no-store`) accept only browser cookie sessions or bound Hub `pah_` credentials (refusing `pam_`/`pan_`/`pax_`/`phm_`/in-process MCP principals and excluded from `isAllowedProvisionRoute`; proxied through `/h/<id>/…`). `DocWorkspaceService` lifecycle hooks carry sidecars + `.ink/` across link-updating renames/folder moves (in the same `changeId` and single `commitScopedPaths` commit, with rollback & undo), explorer renames, and Trash delete/restore; `WorkspaceWatcherManager` makes a single dot-dir exception for `.annotations/` to emit `annotations_changed { path }` over vault SSE (zero `PROTOCOL_VERSION` bump); and `NotesSyncService.tryAutoMergeAnnotationSidecarConflicts` is the second documented exception to "sync never auto-resolves conflicts" (after PA-195): when every conflicted path is under `.annotations/` (`.json` sidecar or `.ink/*.json`), ours/theirs/base union by ULID `id` with newer `updatedAt` winning (tie: lexicographically larger serialized record; tombstone vs edit: newer wins), while invalid JSON or any mixed non-sidecar conflict falls back unchanged to PA-190's conflict pause.
 
 ### The composer's fourth row
 
@@ -5571,10 +5575,12 @@ These are load-bearing. Several were bugs first.
 - **Notes vaults never write under `.obsidian/`, never move directories on rename, never
   silently overwrite stale edits, and route every server `git` call through `safe-git.ts`**
   (PA-188). `isObsidianPath` (`apps/server/src/notes/obsidian-config.ts`) and
-  `isProtectedWorkspacePath` (`.git/`, `.obsidian/`, `.worktrees/`, `.pocketagent*`) are enforced
+  `isProtectedWorkspacePath` (`.git/`, `.obsidian/`, `.worktrees/`, `.pocketagent*`, `.annotations/`) are enforced
   across `DocWorkspaceService` and across all registered doc workspaces/vaults in
   `planner/tools.ts` (never restricted only to `deps.docWorkspaceId`, so a chat attached to one
-  workspace cannot access or `rm -rf` metadata or files in another vault via `WorkspaceRegistry`),
+  workspace cannot access or `rm -rf` metadata or files in another vault via `WorkspaceRegistry`;
+  the sole narrow read exception is `read_file` on `.annotations/`, while every mutating direct
+  file tool plus `bash`/`exec_command` targeting `.annotations/` is refused — PA-281),
   and `readObsidianVaultConfig` opens `.obsidian/*.json` with `O_RDONLY | O_NOFOLLOW` under
   containment. `PATCH /api/notes/vaults/:id` and `PATCH /api/doc-workspaces/:id` refuse `path`
   changes for `kind = 'notes'` so Claude transcripts and session rows keyed on `cwd` stay valid.
@@ -5625,8 +5631,8 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/notes/cursor.test.ts`, `apps/web/src/notes/live-reload.test.ts`, and
   `apps/web/src/notes/unsaved-guard.test.ts`.
 - **Notes git sync never runs mid-turn, never force-pushes, never auto-resolves conflicts (except
-  PA-195's verified daily-capture-only chain), never wipes PocketAgent-managed writes, and never
-  pushes opt-in `.worktrees/*` branches** (PA-190).
+  PA-195's verified daily-capture-only chain and PA-281's sidecar-only annotation merge), never wipes PocketAgent-managed writes, and never
+  pushes opt-in `.worktrees/*` branches** (PA-190, PA-195, PA-281).
   `NotesSyncService` (`apps/server/src/notes/sync.ts`) derives live occupancy from
   `sessions.busyTreeRoots()` + `plannerChats.busyDocWorkspaceIds()` (including unattached turns for
   their full duration once a vault is touched) and coordinates with `RunQueue` (plus
@@ -5652,11 +5658,16 @@ These are load-bearing. Several were bugs first.
   `HEAD`, and only on the main vault checkout with `findWorktreeRoot(vaultRealPath) === null`).
   Rebase/merge conflicts abort immediately, pause sync, preserve both sides, and resolve via
   explicit per-file human/agent choices into a 2-parent merge commit (preserved by
-  `git merge --no-ff --no-edit` on subsequent syncs if the remote advances before push); the sole
-  documented exception is PA-195's `tryAutoMergeDailyCaptureConflict`, which auto-merges only when
+  `git merge --no-ff --no-edit` on subsequent syncs if the remote advances before push); the two
+  documented exceptions are PA-195's `tryAutoMergeDailyCaptureConflict` (which auto-merges only when
   a single conflicted daily-capture file's `note_captures` SHA-256 chain cryptographically proves
-  zero manual or agent edits exist locally. Asserted in `apps/server/tests/notes-sync.test.ts`,
-  `apps/server/tests/notes-capture.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
+  zero manual or agent edits exist locally) and PA-281's `tryAutoMergeAnnotationSidecarConflicts`
+  (which auto-merges only when every conflicted path is a valid `.annotations/*.json` sidecar or
+  `.annotations/*.ink/*.json` file, unioning by ULID `id` with newer `updatedAt` winning and falling
+  back to PA-190's conflict pause on invalid JSON, newer schema version, cap overflow, or any mixed
+  non-sidecar conflict). Asserted in `apps/server/tests/notes-sync.test.ts`,
+  `apps/server/tests/notes-capture.test.ts`, `apps/server/tests/note-annotations.test.ts`,
+  `apps/server/tests/note-annotations-anchor.test.ts`, `apps/hub/tests/proxy-allowlist.test.ts`,
   `apps/web/src/notes/live-reload.test.ts`, and `apps/web/src/notes/sync-format.test.ts`.
 - **Notes vault side-panel chat never offers terminal transport, never hides injected note context,
   and never relaxes any approval rule** (PA-191). `GET /api/notes/vaults/:id/chats`

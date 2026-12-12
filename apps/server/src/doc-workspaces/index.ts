@@ -7,6 +7,9 @@ import type Database from 'better-sqlite3';
 import { zipSync } from 'fflate';
 import {
   formatTruncationDetail,
+  isAnnotationSidecarOrInkPath,
+  isAnnotationsDirPath,
+  NOTE_ANNOTATIONS_DIR,
   sanitizeUntrustedText,
   VAULT_CONFIG_REL_PATH,
   type CreateDocWorkspaceRequest,
@@ -450,9 +453,10 @@ export const MAX_EDITABLE_NOTE_BYTES = 5 * 1024 * 1024;
 
 /**
  * Strictly identifies protected repository/vault/app metadata segments
- * (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`) that must be hard-refused
- * across file tools, note routes, and sync. Unlike `isIgnoredEntryName`, this
- * does NOT refuse normal non-metadata files such as `draft.md~` or `node_modules/`.
+ * (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`, `.annotations`) that
+ * must be hard-refused across mutating file tools, note routes, and search/tree
+ * indexing. Unlike `isIgnoredEntryName`, this does NOT refuse normal
+ * non-metadata files such as `draft.md~` or `node_modules/`.
  */
 export function isProtectedMetadataSegment(name: string): boolean {
   if (!name || name === '.' || name === '..') return false;
@@ -461,6 +465,7 @@ export function isProtectedMetadataSegment(name: string): boolean {
     lower === '.git' ||
     lower === '.obsidian' ||
     lower === '.worktrees' ||
+    lower === NOTE_ANNOTATIONS_DIR ||
     lower.startsWith('.pocketagent')
   );
 }
@@ -781,6 +786,37 @@ interface WorkspaceWalkResult {
   maxEntries: number;
 }
 
+export interface AnnotationLifecycleHook {
+  onRenamed(
+    workspaceId: string,
+    pairs: ReadonlyArray<{ fromPath: string; toPath: string }>,
+    opts: {
+      actor: DocMutationActor;
+      turnId?: string | null;
+      chatId?: string | null;
+      toolUseId?: string | null;
+    },
+  ): string[];
+  onDeletedToTrash(
+    workspaceId: string,
+    deletedRelPaths: readonly string[],
+    opts: {
+      actor: DocMutationActor;
+      turnId?: string | null;
+      chatId?: string | null;
+      toolUseId?: string | null;
+    },
+  ): void;
+  onRestoredFromTrash(
+    workspaceId: string,
+    restoredRelPath: string,
+    trashRow: { id: string; turnId: string | null },
+    opts: { actor: DocMutationActor },
+  ): void;
+  onTrashPurged(workspaceId: string, purgedRelPaths: readonly string[]): void;
+  onPathsUndone(workspaceId: string, touchedPaths: readonly string[]): void;
+}
+
 export class DocWorkspaceService {
   private readonly db: Database.Database;
   private readonly dataDir: string;
@@ -805,6 +841,10 @@ export class DocWorkspaceService {
   private readonly workspaceCreatedListeners = new Set<(workspace: DocWorkspace) => void>();
   private readonly workspaceDeletedListeners = new Set<(workspaceId: string) => void>();
   private readonly vaultConfigCheckListeners = new Set<(workspaceId: string) => void>();
+  private readonly annotationsChangeListeners = new Set<
+    (workspaceId: string, relPaths: Set<string> | null) => void
+  >();
+  private annotationLifecycleHook: AnnotationLifecycleHook | null = null;
   private readonly inFlightExtractions = new Map<string, Promise<DocFileRow | null>>();
   private readonly activeScans = new Map<string, Promise<void>>();
   private readonly pendingRescans = new Map<string, { hintedPaths: Set<string> | null }>();
@@ -865,6 +905,10 @@ export class DocWorkspaceService {
         if (this.closed) return;
         this.emitVaultConfigCheck(workspaceId);
       },
+      onAnnotationsChange: (workspaceId, relPaths) => {
+        if (this.closed) return;
+        this.emitAnnotationsChange(workspaceId, relPaths);
+      },
       onStatusChange: (workspaceId, status) => {
         if (this.closed) return;
         this.emitWorkspaceEvent(workspaceId, {
@@ -903,6 +947,8 @@ export class DocWorkspaceService {
     this.workspaceCreatedListeners.clear();
     this.workspaceDeletedListeners.clear();
     this.vaultConfigCheckListeners.clear();
+    this.annotationsChangeListeners.clear();
+    this.annotationLifecycleHook = null;
   }
 
   /**
@@ -972,6 +1018,7 @@ export class DocWorkspaceService {
       maxWatchDepth: walkOpts.maxDepth,
       loadPathIgnoreMatcher: loadWorkspaceGitignoreMatcher,
       watchVaultConfig: ws?.kind === 'notes',
+      watchAnnotations: ws?.kind === 'notes',
     };
   }
 
@@ -981,6 +1028,37 @@ export class DocWorkspaceService {
     return () => {
       this.vaultConfigCheckListeners.delete(listener);
     };
+  }
+
+  /** PA-281: Registers a callback fired whenever files under `.annotations/` may have changed. */
+  onAnnotationsChange(listener: (workspaceId: string, relPaths: Set<string> | null) => void): () => void {
+    this.annotationsChangeListeners.add(listener);
+    return () => {
+      this.annotationsChangeListeners.delete(listener);
+    };
+  }
+
+  /** PA-281: Ensures `.annotations/` and its subfolders are watched once created on disk. */
+  syncAnnotationsWatcher(workspaceId: string): void {
+    this.watcherManager.syncAnnotationsWatcher(workspaceId);
+  }
+
+  /** PA-281: Attaches sidecar lifecycle callbacks for rename/Trash/restore/undo. */
+  setAnnotationLifecycleHook(hook: AnnotationLifecycleHook | null): void {
+    this.annotationLifecycleHook = hook;
+  }
+
+  private emitAnnotationsChange(workspaceId: string, relPaths: Set<string> | null): void {
+    for (const fn of [...this.annotationsChangeListeners]) {
+      try {
+        fn(workspaceId, relPaths);
+      } catch (err) {
+        this.logger?.warn(
+          { workspaceId, err: err instanceof Error ? err.message : String(err) },
+          'annotations change listener failed',
+        );
+      }
+    }
   }
 
   /** PA-203: Registers a callback fired synchronously when a workspace is created. */
@@ -1303,6 +1381,31 @@ export class DocWorkspaceService {
       return true;
     }
     return false;
+  }
+
+  /**
+   * PA-281: True ONLY when `absPath` falls under `.annotations/` inside a
+   * registered workspace/vault AND contains no other protected metadata segment
+   * (`.git`, `.obsidian`, `.worktrees`, `.pocketagent*`). Used solely by
+   * read-only `read_file`; all mutating tools and `bash` remain refused.
+   */
+  isAnnotationReadAllowedPath(absPath: string, restrictedWorkspaceId?: string | null): boolean {
+    const existing = this.findContainingWorkspace(absPath, restrictedWorkspaceId);
+    if (!existing || !existing.relPath) return false;
+    const parts = existing.relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length === 0 || parts[0]!.toLowerCase() !== NOTE_ANNOTATIONS_DIR) return false;
+    for (const part of parts) {
+      const lower = part.toLowerCase();
+      if (
+        lower === '.git' ||
+        lower === '.obsidian' ||
+        lower === '.worktrees' ||
+        lower.startsWith('.pocketagent')
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -2164,6 +2267,82 @@ export class DocWorkspaceService {
       summary: opts.summary,
       tombstone: false,
     });
+  }
+
+  /**
+   * PA-281: Records a `.annotations/` sidecar or `.ink/` mutation, move, or
+   * tombstone in `doc_file_versions` so History, Trash restore, rename rollback,
+   * and agent-turn "Undo this turn" all cover annotations atomically.
+   */
+  recordAnnotationSidecarVersion(
+    workspaceId: string,
+    opts: {
+      relPath: string;
+      fromRelPath?: string | null;
+      prevBytes: Buffer | null;
+      nextBytes: Buffer;
+      actor?: DocMutationActor;
+      summary: string;
+      tombstone?: boolean;
+    },
+  ): DocFileVersion | null {
+    if (!this.isVersionStoreAvailable(workspaceId)) return null;
+    if (!isAnnotationSidecarOrInkPath(opts.relPath)) {
+      throw new DocWorkspaceValidationError(`Invalid annotation sidecar path: ${opts.relPath}`);
+    }
+    const prevBlob = opts.prevBytes !== null ? this.storeBlobFromBytes(workspaceId, opts.prevBytes) : null;
+    const nextBlob = this.storeBlobFromBytes(workspaceId, opts.nextBytes);
+    return this.insertVersionRow({
+      workspaceId,
+      relPath: opts.relPath,
+      sha256: nextBlob.sha256,
+      prevSha256: prevBlob ? prevBlob.sha256 : null,
+      fromRelPath: opts.fromRelPath ?? null,
+      size: nextBlob.size,
+      prevSize: prevBlob ? prevBlob.size : null,
+      actor: opts.actor ?? 'user',
+      summary: opts.summary,
+      tombstone: opts.tombstone === true,
+    });
+  }
+
+  /** PA-281: Reads a stored content-addressed version blob, or null if absent. */
+  readVersionBlobBytes(workspaceId: string, sha256: string): Buffer | null {
+    const blobPath = this.versionBlobPath(workspaceId, sha256);
+    if (!fs.existsSync(blobPath)) return null;
+    try {
+      return fs.readFileSync(blobPath);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * PA-281: Safely resolves a `.annotations/...` sidecar or ink path inside
+   * `realRoot`, verifying containment and refusing any symlink along existing
+   * path segments.
+   */
+  private resolveSafeAnnotationSidecarAbsPath(realRoot: string, relPath: string): string {
+    if (!isAnnotationSidecarOrInkPath(relPath)) {
+      throw new DocWorkspaceValidationError(`Invalid annotation sidecar path: ${relPath}`);
+    }
+    const parts = relPath.replace(/\\/g, '/').split('/').filter(Boolean);
+    let cur = realRoot;
+    for (const part of parts) {
+      cur = path.join(cur, part);
+      if (!isContained(realRoot, cur)) {
+        throw new DocWorkspaceValidationError(`Path escapes workspace root: ${relPath}`);
+      }
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink()) {
+          throw new DocWorkspaceValidationError(`Refusing symlink inside .annotations/: ${relPath}`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+    }
+    return cur;
   }
 
   private storeBlobFromFile(workspaceId: string, absPath: string, knownSha256?: string): { sha256: string; size: number } {
@@ -3882,7 +4061,7 @@ export class DocWorkspaceService {
       turnId?: string | null | undefined;
       toolUseId?: string | null | undefined;
     },
-  ): { fromPath: string; toPath: string } {
+  ): { fromPath: string; toPath: string; movedAnnotationPaths?: string[] } {
     this.assertVersionStoreAvailable(workspaceId);
     const from = this.resolveExistingPath(workspaceId, fromRelPathRaw);
     if (!from.relPath) throw new DocWorkspaceValidationError('Cannot rename the workspace root');
@@ -3944,7 +4123,19 @@ export class DocWorkspaceService {
         actorLabel: this.resolveActorLabel(normActor.actorStr, normActor.chatId),
         changedAt: now,
       });
-      return { fromPath: from.relPath, toPath: to.relPath };
+      const movedAnnotationPaths =
+        from.workspace.kind === 'notes' && this.annotationLifecycleHook
+          ? this.annotationLifecycleHook.onRenamed(
+              workspaceId,
+              [{ fromPath: from.relPath, toPath: to.relPath }],
+              { actor, turnId: normActor.turnId, chatId: normActor.chatId, toolUseId: normActor.toolUseId },
+            )
+          : [];
+      return {
+        fromPath: from.relPath,
+        toPath: to.relPath,
+        ...(movedAnnotationPaths.length > 0 ? { movedAnnotationPaths } : {}),
+      };
     }
 
     // Directory rename: snapshot all contained files and record move versions.
@@ -4026,7 +4217,20 @@ export class DocWorkspaceService {
       }
     }
 
-    return { fromPath: from.relPath, toPath: to.relPath };
+    const movedAnnotationPaths =
+      from.workspace.kind === 'notes' && this.annotationLifecycleHook && childBlobs.length > 0
+        ? this.annotationLifecycleHook.onRenamed(
+            workspaceId,
+            childBlobs.map((cb) => ({ fromPath: cb.oldRel, toPath: cb.newRel })),
+            { actor, turnId: normActor.turnId, chatId: normActor.chatId, toolUseId: normActor.toolUseId },
+          )
+        : [];
+
+    return {
+      fromPath: from.relPath,
+      toPath: to.relPath,
+      ...(movedAnnotationPaths.length > 0 ? { movedAnnotationPaths } : {}),
+    };
   }
 
   deleteFile(
@@ -4041,16 +4245,18 @@ export class DocWorkspaceService {
     },
   ): { path: string } {
     this.assertVersionStoreAvailable(workspaceId);
-    const { absPath, relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
+    const { workspace: resolvedWs, absPath, relPath } = this.resolveExistingPath(workspaceId, relPathRaw);
     if (!relPath) {
       throw new DocWorkspaceValidationError('Refusing to delete the workspace root directory');
     }
     const stat = fs.lstatSync(absPath);
     const normActor = normalizeMutationActor(opts?.actor, opts);
+    const effectiveTurnId =
+      normActor.turnId ?? (resolvedWs.kind === 'notes' ? `trash_${crypto.randomUUID()}` : null);
     const actor: DocMutationActor = {
       actor: normActor.actorStr,
       chatId: normActor.chatId,
-      turnId: normActor.turnId,
+      turnId: effectiveTurnId,
       toolUseId: normActor.toolUseId,
     };
 
@@ -4074,6 +4280,14 @@ export class DocWorkspaceService {
         summary: `Moved to trash (${relPath})`,
         tombstone: true,
       });
+      if (resolvedWs.kind === 'notes' && this.annotationLifecycleHook) {
+        this.annotationLifecycleHook.onDeletedToTrash(workspaceId, [relPath], {
+          actor,
+          turnId: effectiveTurnId,
+          chatId: normActor.chatId,
+          toolUseId: normActor.toolUseId,
+        });
+      }
       this.emitWorkspaceEvent(workspaceId, {
         type: 'file_deleted',
         vaultId: workspaceId,
@@ -4216,6 +4430,18 @@ export class DocWorkspaceService {
           summary: `Moved to trash (${snap.childRel})`,
           tombstone: true,
         });
+      }
+      if (resolvedWs.kind === 'notes' && this.annotationLifecycleHook && deleted.length > 0) {
+        this.annotationLifecycleHook.onDeletedToTrash(
+          workspaceId,
+          deleted.map((snap) => snap.childRel),
+          {
+            actor,
+            turnId: effectiveTurnId,
+            chatId: normActor.chatId,
+            toolUseId: normActor.toolUseId,
+          },
+        );
       }
       this.watcherManager.syncDirectories(workspaceId);
       const delNow = Date.now();
@@ -5634,20 +5860,32 @@ export class DocWorkspaceService {
     opts?: { relPath?: string; target?: 'version' | 'previous'; actor?: DocMutationActor },
   ): Promise<DocRestoreVersionResponse> {
     this.assertVersionStoreAvailable(workspaceId);
+    const ws = this.require(workspaceId);
     const targetVersion = this.getVersion(workspaceId, versionId);
     const destRelRaw = opts?.relPath ?? targetVersion.relPath;
-    const { absPath: initialCheckAbs, relPath } = this.resolveCreatablePath(workspaceId, destRelRaw);
+    const isAnnSidecar = isAnnotationSidecarOrInkPath(destRelRaw);
+    const realRoot = fs.realpathSync(ws.path);
+    const relPath = isAnnSidecar
+      ? destRelRaw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+      : this.resolveCreatablePath(workspaceId, destRelRaw).relPath;
+    const initialCheckAbs = isAnnSidecar
+      ? this.resolveSafeAnnotationSidecarAbsPath(realRoot, relPath)
+      : this.resolveCreatablePath(workspaceId, relPath).absPath;
 
     return this.withFileLock(
       workspaceId,
       relPath,
       async () => {
-        const { absPath } = this.resolveCreatablePath(workspaceId, relPath);
+        const absPath = isAnnSidecar
+          ? this.resolveSafeAnnotationSidecarAbsPath(realRoot, relPath)
+          : this.resolveCreatablePath(workspaceId, relPath).absPath;
 
       let prevSha256: string | null = null;
       let prevSize: number | null = null;
       if (fs.existsSync(absPath) && fs.lstatSync(absPath).isFile()) {
-        await this.ensureFileFresh(workspaceId, relPath);
+        if (!isAnnSidecar) {
+          await this.ensureFileFresh(workspaceId, relPath);
+        }
         const currentBlob = this.storeBlobFromFile(workspaceId, absPath);
         prevSha256 = currentBlob.sha256;
         prevSize = currentBlob.size;
@@ -5685,7 +5923,9 @@ export class DocWorkspaceService {
         throw ioErr;
       }
 
-      await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
+      if (!isAnnSidecar) {
+        await this.ensureFileFresh(workspaceId, relPath, { suppressExternalVersion: true });
+      }
       const stat = fs.statSync(absPath);
       const newVersion = this.insertVersionRow({
         workspaceId,
@@ -5699,18 +5939,23 @@ export class DocWorkspaceService {
         summary: `Restored ${relPath} to version ${versionId.slice(0, 10)} (${restoreSha256.slice(0, 8)})`,
         tombstone: false,
       });
-      this.emitWorkspaceEvent(workspaceId, {
-        type: 'file_changed',
-        vaultId: workspaceId,
-        path: relPath,
-        version: restoreSha256,
-        size: stat.size,
-        mtimeMs: Math.floor(stat.mtimeMs),
-        actor: newVersion.actor,
-        actorLabel: this.resolveActorLabel(newVersion.actor, newVersion.chatId),
-        changedAt: newVersion.createdAt,
-        ...(prevSha256 === null ? { created: true } : {}),
-      });
+      if (isAnnSidecar) {
+        this.watcherManager.syncAnnotationsWatcher(workspaceId);
+        this.annotationLifecycleHook?.onPathsUndone(workspaceId, [relPath]);
+      } else {
+        this.emitWorkspaceEvent(workspaceId, {
+          type: 'file_changed',
+          vaultId: workspaceId,
+          path: relPath,
+          version: restoreSha256,
+          size: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          actor: newVersion.actor,
+          actorLabel: this.resolveActorLabel(newVersion.actor, newVersion.chatId),
+          changedAt: newVersion.createdAt,
+          ...(prevSha256 === null ? { created: true } : {}),
+        });
+      }
 
       return {
         ok: true,
@@ -5752,6 +5997,7 @@ export class DocWorkspaceService {
     const seenPaths = new Set<string>();
     const entries: DocTrashEntry[] = [];
     for (const r of rows) {
+      if (isAnnotationsDirPath(r.rel_path)) continue;
       if (seenPaths.has(r.rel_path)) continue;
       seenPaths.add(r.rel_path);
       const absCandidate = path.join(realRoot, ...r.rel_path.split('/'));
@@ -5817,11 +6063,25 @@ export class DocWorkspaceService {
       throw new DocWorkspaceValidationError('Either versionId or path is required to restore from trash');
     }
 
-    return this.restoreVersion(workspaceId, versionId, {
+    const trashMeta = this.db
+      .prepare('SELECT id, turn_id FROM doc_file_versions WHERE workspace_id = ? AND id = ?')
+      .get(workspaceId, versionId) as { id: string; turn_id: string | null } | undefined;
+
+    const restored = await this.restoreVersion(workspaceId, versionId, {
       ...(relPathOverride ? { relPath: relPathOverride } : {}),
       target: 'version',
       actor,
     });
+    const ws = this.get(workspaceId);
+    if (ws?.kind === 'notes' && trashMeta && this.annotationLifecycleHook) {
+      this.annotationLifecycleHook.onRestoredFromTrash(
+        workspaceId,
+        restored.relPath,
+        { id: trashMeta.id, turnId: trashMeta.turn_id },
+        { actor },
+      );
+    }
+    return restored;
   }
 
   /**
@@ -5855,6 +6115,7 @@ export class DocWorkspaceService {
     const res = this.db
       .prepare('DELETE FROM doc_file_versions WHERE workspace_id = ? AND rel_path = ?')
       .run(workspaceId, trashed.relPath);
+    this.annotationLifecycleHook?.onTrashPurged(workspaceId, [trashed.relPath]);
     const freedBlobs = this.sweepUnreferencedVersionBlobs(workspaceId, true);
 
     (this.logger?.info ?? this.logger?.warn)?.(
@@ -5895,6 +6156,10 @@ export class DocWorkspaceService {
     });
 
     const deletedVersions = deleteAll(entries);
+    this.annotationLifecycleHook?.onTrashPurged(
+      workspaceId,
+      entries.map((entry) => entry.relPath),
+    );
     const freedBlobs = this.sweepUnreferencedVersionBlobs(workspaceId, true);
 
     (this.logger?.info ?? this.logger?.warn)?.(
@@ -6196,6 +6461,16 @@ export class DocWorkspaceService {
         return `${track.workspaceId}\0${track.initialRelPath}\0${fromRel}`;
       };
 
+      const undoneAnnotationPathsByWs = new Map<string, Set<string>>();
+      const recordUndoneAnn = (wsId: string, rel: string): void => {
+        let set = undoneAnnotationPathsByWs.get(wsId);
+        if (!set) {
+          set = new Set();
+          undoneAnnotationPathsByWs.set(wsId, set);
+        }
+        set.add(rel);
+      };
+
       for (const track of trackedByCurrentPath.values()) {
         if (alreadyUndoneKeys.has(turnTrackDoneKey(track))) {
           alreadyRestoredCount++;
@@ -6203,11 +6478,19 @@ export class DocWorkspaceService {
         }
         const { workspaceId, initialRelPath, initialPrevSha256, wasInitiallyCreated, finalRelPath, finalSha256, finalTombstone } = track;
         this.assertVersionStoreAvailable(workspaceId);
-        const { absPath: finalAbsPath } = this.resolveCreatablePath(workspaceId, finalRelPath);
-        const { absPath: initialAbsPath } = this.resolveCreatablePath(workspaceId, initialRelPath);
+        const ws = this.require(workspaceId);
+        const wsRealRoot = fs.realpathSync(ws.path);
+        const isAnnFinal = isAnnotationSidecarOrInkPath(finalRelPath);
+        const isAnnInitial = isAnnotationSidecarOrInkPath(initialRelPath);
+        const finalAbsPath = isAnnFinal
+          ? this.resolveSafeAnnotationSidecarAbsPath(wsRealRoot, finalRelPath)
+          : this.resolveCreatablePath(workspaceId, finalRelPath).absPath;
+        const initialAbsPath = isAnnInitial
+          ? this.resolveSafeAnnotationSidecarAbsPath(wsRealRoot, initialRelPath)
+          : this.resolveCreatablePath(workspaceId, initialRelPath).absPath;
 
         // Refresh live disk state so any external change since the turn is captured first.
-        if (fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+        if (!isAnnFinal && fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
           await this.ensureFileFresh(workspaceId, finalRelPath);
         }
 
@@ -6280,14 +6563,18 @@ export class DocWorkspaceService {
               tombstone: true,
             });
             createdVersions.push(v);
-            this.emitWorkspaceEvent(workspaceId, {
-              type: 'file_deleted',
-              vaultId: workspaceId,
-              path: finalRelPath,
-              actor: v.actor,
-              actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-              changedAt: v.createdAt,
-            });
+            if (isAnnFinal) {
+              recordUndoneAnn(workspaceId, finalRelPath);
+            } else {
+              this.emitWorkspaceEvent(workspaceId, {
+                type: 'file_deleted',
+                vaultId: workspaceId,
+                path: finalRelPath,
+                actor: v.actor,
+                actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+                changedAt: v.createdAt,
+              });
+            }
           }
           restoredPaths.push(finalRelPath);
           continue;
@@ -6327,7 +6614,9 @@ export class DocWorkspaceService {
           throw ioErr;
         }
 
-        await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+        if (!isAnnInitial) {
+          await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+        }
         const restoredStat = fs.statSync(initialAbsPath);
         const v = this.insertVersionRow({
           workspaceId,
@@ -6347,10 +6636,13 @@ export class DocWorkspaceService {
           tombstone: false,
         });
         createdVersions.push(v);
-        if (chatId) {
+        if (chatId && !isAnnInitial) {
           this.recordChatFileRead(chatId, workspaceId, initialRelPath, initialPrevSha256);
         }
-        if (initialRelPath !== finalRelPath) {
+        if (isAnnInitial || isAnnFinal) {
+          recordUndoneAnn(workspaceId, initialRelPath);
+          if (finalRelPath !== initialRelPath) recordUndoneAnn(workspaceId, finalRelPath);
+        } else if (initialRelPath !== finalRelPath) {
           this.emitWorkspaceEvent(workspaceId, {
             type: 'file_renamed',
             vaultId: workspaceId,
@@ -6378,6 +6670,11 @@ export class DocWorkspaceService {
           });
         }
         restoredPaths.push(initialRelPath);
+      }
+
+      for (const [wsId, paths] of undoneAnnotationPathsByWs) {
+        this.watcherManager.syncAnnotationsWatcher(wsId);
+        this.annotationLifecycleHook?.onPathsUndone(wsId, [...paths]);
       }
 
       const ok = skippedConflicts.length === 0 && (restoredPaths.length > 0 || alreadyRestoredCount > 0);
@@ -6714,19 +7011,25 @@ export class DocWorkspaceService {
         const { initialRelPath, finalRelPath } = track;
         const isVaultCfg =
           finalRelPath === VAULT_CONFIG_REL_PATH && initialRelPath === VAULT_CONFIG_REL_PATH;
+        const isAnnFinal = isAnnotationSidecarOrInkPath(finalRelPath);
+        const isAnnInitial = isAnnotationSidecarOrInkPath(initialRelPath);
         const finalAbsPath = isVaultCfg
           ? path.join(realRoot, VAULT_CONFIG_REL_PATH)
-          : this.resolveCreatablePath(workspaceId, finalRelPath).absPath;
+          : isAnnFinal
+            ? this.resolveSafeAnnotationSidecarAbsPath(realRoot, finalRelPath)
+            : this.resolveCreatablePath(workspaceId, finalRelPath).absPath;
         const initialAbsPath = isVaultCfg
           ? path.join(realRoot, VAULT_CONFIG_REL_PATH)
-          : this.resolveCreatablePath(workspaceId, initialRelPath).absPath;
+          : isAnnInitial
+            ? this.resolveSafeAnnotationSidecarAbsPath(realRoot, initialRelPath)
+            : this.resolveCreatablePath(workspaceId, initialRelPath).absPath;
 
         if (isTrackAlreadyRestored(track, finalAbsPath, initialAbsPath)) {
           alreadyRestoredCount++;
           continue;
         }
 
-        if (!isVaultCfg && fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
+        if (!isVaultCfg && !isAnnFinal && fs.existsSync(finalAbsPath) && fs.lstatSync(finalAbsPath).isFile()) {
           await this.ensureFileFresh(workspaceId, finalRelPath);
         }
 
@@ -6803,14 +7106,16 @@ export class DocWorkspaceService {
                 tombstone: true,
               });
               createdVersions.push(v);
-              this.emitWorkspaceEvent(workspaceId, {
-                type: 'file_deleted',
-                vaultId: workspaceId,
-                path: finalRelPath,
-                actor: v.actor,
-                actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-                changedAt: v.createdAt,
-              });
+              if (!isAnnotationSidecarOrInkPath(finalRelPath)) {
+                this.emitWorkspaceEvent(workspaceId, {
+                  type: 'file_deleted',
+                  vaultId: workspaceId,
+                  path: finalRelPath,
+                  actor: v.actor,
+                  actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+                  changedAt: v.createdAt,
+                });
+              }
             }
             alreadyUndoneKeys.add(trackDoneKey(track));
             restoredPaths.push(finalRelPath);
@@ -6911,33 +7216,42 @@ export class DocWorkspaceService {
           touchedSet.add(initialRelPath);
           touchedSet.add(finalRelPath);
 
-          await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+          const isVaultCfgTrack =
+            initialRelPath === VAULT_CONFIG_REL_PATH && finalRelPath === VAULT_CONFIG_REL_PATH;
+          const isAnnTrack =
+            isAnnotationSidecarOrInkPath(initialRelPath) || isAnnotationSidecarOrInkPath(finalRelPath);
 
-          if (initialRelPath !== finalRelPath) {
-            this.emitWorkspaceEvent(workspaceId, {
-              type: 'file_renamed',
-              vaultId: workspaceId,
-              fromPath: finalRelPath,
-              toPath: initialRelPath,
-              version: initialPrevSha256,
-              size: restoredStat.size,
-              mtimeMs: Math.floor(restoredStat.mtimeMs),
-              actor: v.actor,
-              actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-              changedAt: v.createdAt,
-            });
-          } else {
-            this.emitWorkspaceEvent(workspaceId, {
-              type: 'file_changed',
-              vaultId: workspaceId,
-              path: initialRelPath,
-              version: initialPrevSha256,
-              size: restoredStat.size,
-              mtimeMs: Math.floor(restoredStat.mtimeMs),
-              actor: v.actor,
-              actorLabel: this.resolveActorLabel(v.actor, v.chatId),
-              changedAt: v.createdAt,
-            });
+          if (!isVaultCfgTrack && !isAnnTrack) {
+            await this.ensureFileFresh(workspaceId, initialRelPath, { suppressExternalVersion: true });
+          }
+
+          if (!isVaultCfgTrack && !isAnnTrack) {
+            if (initialRelPath !== finalRelPath) {
+              this.emitWorkspaceEvent(workspaceId, {
+                type: 'file_renamed',
+                vaultId: workspaceId,
+                fromPath: finalRelPath,
+                toPath: initialRelPath,
+                version: initialPrevSha256,
+                size: restoredStat.size,
+                mtimeMs: Math.floor(restoredStat.mtimeMs),
+                actor: v.actor,
+                actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+                changedAt: v.createdAt,
+              });
+            } else {
+              this.emitWorkspaceEvent(workspaceId, {
+                type: 'file_changed',
+                vaultId: workspaceId,
+                path: initialRelPath,
+                version: initialPrevSha256,
+                size: restoredStat.size,
+                mtimeMs: Math.floor(restoredStat.mtimeMs),
+                actor: v.actor,
+                actorLabel: this.resolveActorLabel(v.actor, v.chatId),
+                changedAt: v.createdAt,
+              });
+            }
           }
         }
       } catch (phase2Err) {
@@ -6956,6 +7270,14 @@ export class DocWorkspaceService {
               break;
             }
             cur = path.dirname(cur);
+          }
+        }
+        const undoneAnnPaths = [...touchedSet].filter((p) => isAnnotationSidecarOrInkPath(p));
+        if (undoneAnnPaths.length > 0) {
+          try {
+            this.annotationLifecycleHook?.onPathsUndone(workspaceId, undoneAnnPaths);
+          } catch {
+            // Best-effort index refresh on error exit.
           }
         }
         try {
