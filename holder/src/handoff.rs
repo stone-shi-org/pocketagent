@@ -357,6 +357,22 @@ pub fn read_memory_state_fd(fd: RawFd) -> io::Result<Vec<u8>> {
         libc::munmap(ptr, size);
         libc::close(fd);
     }
+    // XNU rounds a POSIX shm object's size up to a whole page on `ftruncate`,
+    // so `st_size` is the page-rounded size and the tail is zero-filled. Found
+    // on a real Mac: every self-test failed with serde_json "trailing
+    // characters", and `is_in_place_upgrade_supported` always said no. Trimming
+    // trailing NULs (rather than adding a length prefix) keeps the format that
+    // 0.3.0 writes readable, and is unambiguous because the payload is JSON,
+    // where serde_json always escapes a NUL byte inside a string.
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "handoff shm fd is empty",
+        ));
+    }
     Ok(out)
 }
 
