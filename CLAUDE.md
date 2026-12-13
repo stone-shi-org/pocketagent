@@ -33,6 +33,7 @@ pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another devic
 pnpm demo:code-server-ui  # PA-228/PA-238: /code/ & Hub /h/<id>/code/ SSO reverse proxy against Unix-socket fake code-server over plain HTTP LAN and HTTPS reverse proxy, desktop & phone, revocation/removal teardown
 pnpm demo:autocomplete-ui  # PA-242..PA-247: server-side prompt history migration, cross-device sync, inline ghost-text completion (zero network requests while typing when unset), frecency ranking, n-gram next-word predictor, mid-word vocabulary completion, 500-entry benchmark, model continuation via /api/complete + Autocomplete model, Request type (Auto probe / Plain / Chat) & Context (Basic / Rich) settings card, nonce-fenced rich context prompt order, async metrics counters & 7-day table + JSONL event log download/clear + opt-in log-text switch, Ctrl+Right/Tab/Ctrl+Z/Esc, phone Use button, picker delete, Settings clear — real Chrome
 pnpm demo:build-watch     # PA-260..PA-262 (Epic PA-257): two scratch backends + Hub + stub Bamboo & Forgejo + local bare git remotes (incl. sshHost iqb) + RFC 8291 push receiver; Settings CI test, scripted agent pushes -> Bamboo queued/running/failed & passed + Forgejo running/passed & failed in Hub Live Panel, LIVE dock ▼ badge, #/hub/agents Builds card, PA-262 "Send failure to agent" (Bamboo + Forgejo log endpoints -> fenced user message in pushing chat), phone sheet, deep-link open, offline host degradation — real Chrome
+pnpm demo:session-holder  # PA-290 (Epic PA-287): real pa-holder + scratch backend; held Claude session header badge & tooltip, server restart mid-turn (same PID, replay), SIGKILL mid-approval (re-raised approval card -> Allow -> write on disk), setting OFF -> direct badge & tooltip, explicit Stop kills via holder — real Chrome
 
 scripts/macos/pocketagent-launchagent.sh install [--keep-awake]  # macOS: per-user LaunchAgent (GUI session, your $HOME), not a LaunchDaemon; also status|logs|restart|uninstall|render
 scripts\windows\pocketagent-task.ps1 install [-KeepAwake] [-WithToConsole]  # Windows: per-user interactive logon task + supervisor loop (conhost --headless, exit-75 restart), not a service; also status|logs|restart|uninstall|render|install-to-console|to-console
@@ -4872,13 +4873,13 @@ on both the standalone backend and the Hub, sharing the calculation and cookie h
   machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
   tokens) are untouched.
 
-### Session holder (`pa-holder`, PA-289)
+### Session holder (`pa-holder`, PA-289 & PA-290)
 
 A small, protocol-agnostic Rust daemon (`holder/`, static musl binary on Linux `x86_64`/`aarch64`
 plus macOS `arm64`/`x86_64`) owns held coding-agent child processes outside the Node server so they
-can survive PocketAgent restarts and container updates (epic PA-287; Phase 1 ships the daemon,
-installers, server client, and Settings controls, with `SUPPORTED_HOLDER_ENGINES` empty until
-Phase 2 moves `claude` onto it):
+can survive PocketAgent restarts and container updates (epic PA-287; Phase 1 / PA-289 shipped the
+daemon, installers, server client, and Settings controls; Phase 2 / PA-290 moves structured `claude`
+and `custom-claude:*` sessions onto it):
 
 - **Holder daemon (`holder/`):** NDJSON over a Unix domain socket only (`0600` inside a `0700`
   directory, checked per connection with `SO_PEERCRED` on Linux / `getpeereid` on macOS — refusing
@@ -4914,6 +4915,46 @@ Phase 2 moves `claude` onto it):
   - Each session records its own mode on `sessions.holder_process_id` (`null` = direct, string =
     held) as the single source of truth; `POST /api/admin/holder/stop-all` ("Stop all held agents"
     in Settings, confirmed and audited, refused for MCP principals) terminates only holder children.
+- **Claude held sessions, reattach & mixed mode (`apps/server/src/holder/claude-process.ts`, PA-290):**
+  - `SUPPORTED_HOLDER_ENGINES` includes `'claude'` (covering both stock `claude` and `custom-claude:*`
+    provider variants). `StructuredSession` passes `spawnClaudeCodeProcess` through `pa-holder` when
+    held, always resolving `executablePath` to the official install (PA-104 search order, never the
+    SDK-bundled binary inside `node_modules`).
+  - Per-session holder state persisted on `sessions`: `holder_process_id`, `holder_last_seq`
+    (advanced strictly *after* `EventBuffer` handles each line, never on raw chunk arrival),
+    `holder_init_reply_json` (saved `initialize` `control_response`), `holder_pending_control_requests_json`
+    (unanswered CLI `control_request`s `{ requestId, seq, line }`), `holder_seen_uuids_json` (bounded
+    ring of durable message UUIDs for cross-restart deduplication), `holder_direct_reason`, and
+    `additional_directories_json`.
+  - **Boot reattach (`SessionManager.reattachHeldSessions`):** lists `pa-holder` processes, matches
+    by label `pa:session:<sessionId>`, constructs a new SDK `query()` backed by
+    `ClaudeHolderProcess.attach()` that answers `initialize` locally from the saved reply (never
+    forwarded), re-injects unanswered CLI control requests (so parked `can_use_tool` approvals
+    re-raise with no timeout), replays buffered output after `holder_last_seq` (including
+    `includePartialMessages: true` `stream_event`s and final output if Claude exited while detached),
+    dedupes by message `uuid`, issues a fresh `epoch`, and reconstructs live state (`busySince` /
+    turn-active, background tasks, held `turn_complete`). Held sessions that reattach live are skipped
+    by PA-199 (no resume prompt, no attempts bump, no lost-approval warning) while keeping their open
+    webhook/cron/subagent watches attached. Rows whose holder is unreachable or whose process died
+    fall back to PA-199 with a visible notice. Live holder processes with no matching session row are
+    reported in `HostHolderStatus.orphanCount`, logged, and terminated only after `orphanGraceMs`
+    (default 30 s).
+  - **Mixed mode & drain:** every path reads each session's recorded mode (`holder_process_id`).
+    `AdminService.blockers()` (`POST /api/admin/restart`) skips held mid-turn sessions while still
+    blocking on direct mid-turn sessions and Pocket Agent turns; `RunQueue.busyTreeRoots()` still
+    counts held mid-turn sessions as occupying their working tree. During PA shutdown,
+    `StructuredSession.detachProcess()` flips `detachOnClose = true` so SDK stdin-end and `kill()`
+    detach cleanly; explicit Stop / `DELETE /api/sessions/:id` still signals the holder process group.
+  - **Per-session HTTP MCP tokens across restarts:** `session_mcp_tokens` stores only one-way
+    `sha256(token)` digests (zero plaintext on disk, no `POCKETAGENT_SETTINGS_ENC_KEY` required) for
+    Notes (`pan_`), Browser (`pab_`), and Desktop (`pad_`) MCP attachments so held Claude processes
+    keep authenticating after PA restarts; tokens are pruned at boot for any non-live session and
+    revoked immediately on stop/exit.
+  - **UI & MCP visibility:** `SessionInfo` and MCP `get_session` expose `holderMode` (`held` | `direct`),
+    `holderProcessId`, and `holderDirectReason`; `AgentPane` and `AgentCard` display a Held/Direct
+    indicator chip with a tooltip explaining why. Pinned by CI handshake + real-holder tests in
+    `apps/server/tests/session-holder-claude.test.ts` (opt-in `PA_HOLDER_REAL_CLAUDE=1` for real
+    `claude`) and `pnpm demo:session-holder`.
 
 ## Invariants
 
@@ -6527,15 +6568,20 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
-- **Session holder boundaries (`pa-holder`, PA-289):** the holder listens **exclusively on a Unix
-  domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub) and
-  enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
+- **Session holder boundaries (`pa-holder`, PA-289 & PA-290):** the holder listens **exclusively on
+  a Unix domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub)
+  and enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
   output ring buffer is **memory-only** (never written to disk) and neither the holder nor PA logs
   stdio bytes, `argv[1..]`, or child `env`; `POCKETAGENT_HOLDER_SOCKET` is boot-time only (never in
   `SETTINGS_FIELDS`); holder status is never exposed on unauthenticated `/health`;
   `keepAgentsRunningAcrossRestarts` and `POST /api/admin/holder/stop-all` are human/Hub-operator
-  only (refused from MCP principals and planner `update_settings`); and each session's
-  `sessions.holder_process_id` (`null` = direct) is the single source of truth for its mode.
+  only (refused from MCP principals and planner `update_settings`); each session's
+  `sessions.holder_process_id` (`null` = direct) is the single source of truth for its mode (drain
+  blockers skip held sessions while `RunQueue` still enforces one agent per working tree);
+  re-raised `can_use_tool` approvals keep the standing no-timeout/no-decay rule; held Claude spawns
+  always pass the PA-104 resolved official `executablePath` (never `node_modules`); and
+  `session_mcp_tokens` stores only one-way `sha256` digests (never plaintext) pruned on boot for any
+  non-live session.
 
 ## Conventions
 

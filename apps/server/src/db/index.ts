@@ -72,7 +72,77 @@ export interface SessionRow {
    * of truth read by boot reconcile, drain blockers, PA-199, and UI.
    */
   holder_process_id?: string | null;
+  /** PA-290: last holder output sequence number processed through `EventBuffer`. */
+  holder_last_seq?: number;
+  /** PA-290: saved Claude SDK `initialize` `control_response` payload (without `request_id`). */
+  holder_init_reply_json?: string | null;
+  /** PA-290: unanswered CLI `control_request`s (`[{ requestId, seq, line }]`) to re-inject on reattach. */
+  holder_pending_control_requests_json?: string | null;
+  /** PA-290: bounded ring of recently processed SDK message UUIDs for cross-restart replay dedupe. */
+  holder_seen_uuids_json?: string | null;
+  /** PA-290: recorded reason this session runs in direct mode (`null` when held). */
+  holder_direct_reason?: string | null;
+  /** PA-290: JSON array of `additionalDirectories` passed at spawn so reattach restores `SessionInfo`. */
+  additional_directories_json?: string | null;
 }
+
+export type SessionMcpTokenKind = 'notes' | 'browser' | 'desktop';
+
+/**
+ * PA-290: Session-scoped HTTP MCP token verification records (one-way
+ * `sha256(token)` digest only — never plaintext, same security posture as
+ * `hub_credentials` and `mcp_client_tokens`). Persisted for held sessions so
+ * Notes, Browser, and Desktop MCP servers keep authenticating the live Claude
+ * process across PocketAgent restarts without requiring `POCKETAGENT_SETTINGS_ENC_KEY`.
+ */
+export interface SessionMcpTokenRow {
+  session_id: string;
+  kind: SessionMcpTokenKind;
+  principal_id: string;
+  token_sha256: string;
+  meta_json: string;
+  created_at: number;
+}
+
+export const SESSION_MCP_TOKENS_DDL = `
+  CREATE TABLE IF NOT EXISTS session_mcp_tokens (
+    session_id   TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK (kind IN ('notes', 'browser', 'desktop')),
+    principal_id TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    meta_json    TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (session_id, kind)
+  );
+  CREATE INDEX IF NOT EXISTS idx_session_mcp_tokens_session ON session_mcp_tokens (session_id);
+`;
+
+const PA290_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
+  {
+    column: 'holder_last_seq',
+    ddl: 'ALTER TABLE sessions ADD COLUMN holder_last_seq INTEGER NOT NULL DEFAULT 0',
+  },
+  {
+    column: 'holder_init_reply_json',
+    ddl: 'ALTER TABLE sessions ADD COLUMN holder_init_reply_json TEXT',
+  },
+  {
+    column: 'holder_pending_control_requests_json',
+    ddl: 'ALTER TABLE sessions ADD COLUMN holder_pending_control_requests_json TEXT',
+  },
+  {
+    column: 'holder_seen_uuids_json',
+    ddl: 'ALTER TABLE sessions ADD COLUMN holder_seen_uuids_json TEXT',
+  },
+  {
+    column: 'holder_direct_reason',
+    ddl: 'ALTER TABLE sessions ADD COLUMN holder_direct_reason TEXT',
+  },
+  {
+    column: 'additional_directories_json',
+    ddl: 'ALTER TABLE sessions ADD COLUMN additional_directories_json TEXT',
+  },
+];
 
 export interface AuthSessionRow {
   id: string;
@@ -2690,6 +2760,11 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE sessions ADD COLUMN holder_process_id TEXT;
   CREATE INDEX IF NOT EXISTS idx_sessions_holder_process_id ON sessions (holder_process_id);
   `,
+  // PA-290: Claude session holder reattach state and hashed per-session MCP tokens.
+  `
+  ${PA290_SESSION_COLUMNS.map((c) => `${c.ddl};`).join('\n  ')}
+  ${SESSION_MCP_TOKENS_DDL}
+  `,
 ];
 
 /**
@@ -3449,7 +3524,12 @@ export function openDatabase(databasePath: string): Db {
       db.exec('ALTER TABLE sessions ADD COLUMN holder_process_id TEXT');
       db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_holder_process_id ON sessions (holder_process_id)');
     }
+    // PA-290: positional-migration guard for Claude holder reattach columns.
+    for (const { column, ddl } of PA290_SESSION_COLUMNS) {
+      if (!pa199SessionColumns.has(column)) db.exec(ddl);
+    }
   }
+  db.exec(SESSION_MCP_TOKENS_DDL);
   // PA-199 (Round 6 Nit 2): persist `failed_reason` on `session_prompt_queue`
   // rows kept after failed boot re-activation rather than inferring it from
   // `sessions.status = 'error'`.
@@ -6771,5 +6851,84 @@ export function updateEpicOrchestrationChild(
 export function deleteEpicOrchestrationChildren(db: Db, orchestrationId: string): void {
   db.prepare('DELETE FROM epic_orchestration_children WHERE orchestration_id = ?').run(
     orchestrationId,
+  );
+}
+
+// ---- PA-290: Session holder reattach state & hashed per-session MCP tokens ----
+
+export interface SessionHolderStatePatch {
+  holder_process_id?: string | null;
+  holder_last_seq?: number;
+  holder_init_reply_json?: string | null;
+  holder_pending_control_requests_json?: string | null;
+  holder_seen_uuids_json?: string | null;
+  holder_direct_reason?: string | null;
+  additional_directories_json?: string | null;
+}
+
+export function updateSessionHolderState(
+  db: Db,
+  sessionId: string,
+  patch: SessionHolderStatePatch,
+): void {
+  const keys = Object.keys(patch).filter((k) => patch[k as keyof SessionHolderStatePatch] !== undefined);
+  if (keys.length === 0) return;
+  const assignments = keys.map((k) => `${k} = @${k}`).join(', ');
+  const params: Record<string, unknown> = { id: sessionId };
+  for (const k of keys) {
+    params[k] = patch[k as keyof SessionHolderStatePatch] ?? null;
+  }
+  db.prepare(`UPDATE sessions SET ${assignments} WHERE id = @id`).run(params);
+}
+
+export function upsertSessionMcpToken(db: Db, row: SessionMcpTokenRow): void {
+  db.prepare(
+    `INSERT INTO session_mcp_tokens (session_id, kind, principal_id, token_sha256, meta_json, created_at)
+     VALUES (@session_id, @kind, @principal_id, @token_sha256, @meta_json, @created_at)
+     ON CONFLICT (session_id, kind) DO UPDATE SET
+       principal_id = excluded.principal_id,
+       token_sha256 = excluded.token_sha256,
+       meta_json    = excluded.meta_json,
+       created_at   = excluded.created_at`,
+  ).run(row);
+}
+
+export function readSessionMcpTokens(db: Db, sessionId: string): SessionMcpTokenRow[] {
+  return db
+    .prepare('SELECT * FROM session_mcp_tokens WHERE session_id = ?')
+    .all(sessionId) as SessionMcpTokenRow[];
+}
+
+export function readAllSessionMcpTokens(db: Db): SessionMcpTokenRow[] {
+  return db.prepare('SELECT * FROM session_mcp_tokens').all() as SessionMcpTokenRow[];
+}
+
+export function deleteSessionMcpTokens(db: Db, sessionId: string): void {
+  db.prepare('DELETE FROM session_mcp_tokens WHERE session_id = ?').run(sessionId);
+}
+
+export function deleteSessionMcpTokenKind(
+  db: Db,
+  sessionId: string,
+  kind: SessionMcpTokenKind,
+): void {
+  db.prepare('DELETE FROM session_mcp_tokens WHERE session_id = ? AND kind = ?').run(
+    sessionId,
+    kind,
+  );
+}
+
+export function deleteAllSessionMcpTokensByKind(db: Db, kind: SessionMcpTokenKind): void {
+  db.prepare('DELETE FROM session_mcp_tokens WHERE kind = ?').run(kind);
+}
+
+export function pruneSessionMcpTokensExcept(db: Db, liveSessionIds: readonly string[]): void {
+  if (liveSessionIds.length === 0) {
+    db.prepare('DELETE FROM session_mcp_tokens').run();
+    return;
+  }
+  const placeholders = liveSessionIds.map(() => '?').join(', ');
+  db.prepare(`DELETE FROM session_mcp_tokens WHERE session_id NOT IN (${placeholders})`).run(
+    ...liveSessionIds,
   );
 }

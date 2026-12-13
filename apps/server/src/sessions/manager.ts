@@ -6,6 +6,8 @@ import type {
   ModelInfo,
   PermissionRequestEvent,
   PushPayload,
+  SessionHolderDirectReason,
+  SessionHolderMode,
   SessionInfo,
   SessionStatus,
   SessionTransport,
@@ -16,10 +18,12 @@ import type { AgentDefaultsRow, Db, SessionRow } from '../db/index.js';
 import {
   GLOBAL_SKIP_PERMISSIONS_KEY,
   deleteActiveTurn,
+  deleteSessionMcpTokens,
   hideChat,
   isHumanTurnOrigin,
   markStaleSessionsInterrupted,
   pruneOldSessions,
+  pruneSessionMcpTokensExcept,
   readActiveTurn,
   readAgentDefaults,
   readHiddenChats,
@@ -29,6 +33,7 @@ import {
   unhideChat,
   updateActiveTurnBackgroundCommands,
   updateActiveTurnParkedKind,
+  updateSessionHolderState,
   upsertActiveTurn,
   writeAgentCommandsCache,
   writeAgentDefaults,
@@ -36,6 +41,14 @@ import {
   type ActiveTurnOrigin,
   type ActiveTurnParkedKind,
 } from '../db/index.js';
+import {
+  ClaudeHolderProcess,
+  HOLDER_SESSION_LABEL_PREFIX,
+  holderLabelForSession,
+  type ClaudeHolderProcessCallbacks,
+  type HolderService,
+  type PersistedControlRequest,
+} from '../holder/index.js';
 import type { AgentAdapter } from '../agents/types.js';
 import {
   detectGitPushCommands,
@@ -128,6 +141,11 @@ export interface MidTurnSession {
   busySince: number;
   /** True when the turn is parked on a decision only a human can make. */
   awaitingApproval: boolean;
+  /**
+   * PA-290: true when this session runs inside `pa-holder` (`holder_process_id !== null`)
+   * and will survive a PocketAgent restart. Drain blockers skip held sessions.
+   */
+  held: boolean;
   /**
    * Titles of in-flight background commands keeping an otherwise-idle session
    * busy after its turn ended (e.g. `agy acp` background `run_command`).
@@ -305,6 +323,11 @@ export interface ManagerOptions {
    * unit tests can omit it (defaults to `true`, matching the config default).
    */
   voiceSpokenSummaryEnabled?: () => boolean;
+  /**
+   * PA-289 / PA-290: optional `pa-holder` session holder service. Absent or
+   * unreachable falls back to direct spawning with zero behavioural change.
+   */
+  holder?: HolderService;
 }
 
 const SWEEP_INTERVAL_MS = 15_000;
@@ -382,6 +405,26 @@ export class SessionManager {
    * source of truth read by boot reconcile, drain blockers, PA-199, and UI.
    */
   private readonly holderProcessIds = new Map<string, string | null>();
+  /** PA-290: per-session recorded direct-mode reason (`null` when held). */
+  private readonly holderDirectReasons = new Map<string, SessionHolderDirectReason | null>();
+  /** PA-290: sessions currently passing through the brief boot reattach window. */
+  private readonly reattachingSessionIds = new Set<string>();
+  /** PA-290: held sessions successfully reattached live during `init()`. */
+  private readonly reattachedHeldSessionIds = new Set<string>();
+  /** PA-290: fallback notices for held sessions that fell back to PA-199 on boot. */
+  private readonly heldReattachFallbackNotices = new Map<string, string>();
+  /** PA-290: throttled SQLite seq persistence timers for high-frequency `stream_event` chunks. */
+  private readonly seqFlushTimers = new Map<string, { seq: number; timer: NodeJS.Timeout }>();
+  /** PA-290: grace timer before terminating orphan holder processes discovered at boot. */
+  private orphanReapTimer: NodeJS.Timeout | null = null;
+  /** PA-290: re-hydrates persisted hashed per-session MCP tokens on held-session reattach. */
+  private mcpTokenRestore:
+    | ((sessionId: string) => {
+        notesMcpAttached: boolean;
+        browserMcpAttached: boolean;
+        desktopMcpAttached: boolean;
+      })
+    | null = null;
   private readonly pendingTurnContext = new Map<string, SessionTurnContext>();
   private readonly lastTurnContext = new Map<string, SessionTurnContext>();
   private readonly currentEffort = new Map<string, { set: boolean; value: string | null }>();
@@ -462,6 +505,34 @@ export class SessionManager {
   ): void {
     this.desktopMcpAcquire = acquire;
     this.desktopMcpRelease = release;
+  }
+
+  /** PA-290: restore persisted hashed per-session MCP tokens when reattaching a held session. */
+  setMcpTokenRestoreProvider(
+    restore: (sessionId: string) => {
+      notesMcpAttached: boolean;
+      browserMcpAttached: boolean;
+      desktopMcpAttached: boolean;
+    },
+  ): void {
+    this.mcpTokenRestore = restore;
+  }
+
+  /** PA-290: true when `id` was reattached live to its existing `pa-holder` process on boot. */
+  isReattachedHeldSession(id: string): boolean {
+    return this.reattachedHeldSessionIds.has(id);
+  }
+
+  /** PA-290: consume any boot fallback notice for a held session routed through PA-199. */
+  takeHeldReattachFallbackNotice(id: string): string | null {
+    const notice = this.heldReattachFallbackNotices.get(id) ?? null;
+    if (notice !== null) this.heldReattachFallbackNotices.delete(id);
+    return notice;
+  }
+
+  /** PA-290: true during the brief boot reattach window for a held session. */
+  isReattaching(id: string): boolean {
+    return this.reattachingSessionIds.has(id);
   }
   /**
    * PA-165: when each session's most recent turn completed — what the chat
@@ -578,13 +649,479 @@ export class SessionManager {
    * the rest interrupted.
    */
   async init(): Promise<{ interrupted: number; recovered: number }> {
-    const recovered = await this.recoverSessions();
-    // Anything not re-adopted above is genuinely gone.
+    const ptyRecovered = await this.recoverSessions();
+    const holderRecovered = await this.reattachHeldSessions();
+    // Prune hashed per-session MCP tokens for any session that did not come back live.
+    pruneSessionMcpTokensExcept(this.opts.db, [...this.live.keys()]);
+    // Anything not re-adopted or reattached above is genuinely gone.
     const interrupted = markStaleSessionsInterrupted(this.opts.db, [...this.live.keys()]);
     pruneOldSessions(this.opts.db, this.opts.historyLimit ?? 200);
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
-    return { interrupted, recovered };
+    return { interrupted, recovered: ptyRecovered + holderRecovered };
+  }
+
+  /**
+   * PA-290: Build holder lifecycle callbacks that persist holder process id,
+   * saved `initialize` reply, unanswered CLI control requests, and EventBuffer-
+   * acknowledged sequence numbers onto the session row.
+   */
+  private buildHolderCallbacks(sessionId: string): ClaudeHolderProcessCallbacks {
+    return {
+      onSpawned: ({ holderProcessId, pid }) => {
+        this.holderProcessIds.set(sessionId, holderProcessId);
+        this.holderDirectReasons.set(sessionId, null);
+        this.opts.db
+          .prepare('UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?')
+          .run(holderProcessId, pid, sessionId);
+      },
+      onInitReply: (reply) => {
+        updateSessionHolderState(this.opts.db, sessionId, {
+          holder_init_reply_json: JSON.stringify(reply),
+        });
+      },
+      onPendingControlRequestsChanged: (pending) => {
+        updateSessionHolderState(this.opts.db, sessionId, {
+          holder_pending_control_requests_json:
+            pending.length > 0 ? JSON.stringify(pending) : null,
+        });
+      },
+      onProcessedSeqChanged: (seq, { immediate }) => {
+        if (immediate) {
+          this.cancelSeqFlushTimer(sessionId);
+          updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: seq });
+          return;
+        }
+        const existing = this.seqFlushTimers.get(sessionId);
+        if (existing) {
+          existing.seq = Math.max(existing.seq, seq);
+          return;
+        }
+        const entry = {
+          seq,
+          timer: setTimeout(() => {
+            this.seqFlushTimers.delete(sessionId);
+            if (!this.opts.db.open) return;
+            updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: entry.seq });
+          }, 100),
+        };
+        entry.timer.unref?.();
+        this.seqFlushTimers.set(sessionId, entry);
+      },
+    };
+  }
+
+  private persistHolderSeenUuids(sessionId: string, uuids: string[]): void {
+    if (!this.opts.db.open) return;
+    updateSessionHolderState(this.opts.db, sessionId, {
+      holder_seen_uuids_json: uuids.length > 0 ? JSON.stringify(uuids) : null,
+    });
+  }
+
+  private cancelSeqFlushTimer(sessionId: string): void {
+    const entry = this.seqFlushTimers.get(sessionId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.seqFlushTimers.delete(sessionId);
+  }
+
+  private flushAllSeqTimers(): void {
+    for (const [sessionId, entry] of [...this.seqFlushTimers]) {
+      clearTimeout(entry.timer);
+      this.seqFlushTimers.delete(sessionId);
+      if (this.opts.db.open) {
+        updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: entry.seq });
+      }
+    }
+  }
+
+  /**
+   * PA-290: Reattach live structured sessions owned by `pa-holder` on boot.
+   *
+   * - Lists processes from `pa-holder` and matches to `running`/`starting`
+   *   held session rows by label (`pa:session:<sessionId>`, falling back to
+   *   `holder_process_id`).
+   * - Rebuilds SDK options, attaches via `ClaudeHolderProcess`, answers
+   *   `initialize` from the saved reply, re-injects unanswered control requests,
+   *   and replays buffered output after `holder_last_seq`.
+   * - Rows whose holder is unreachable or whose process is gone stay out of
+   *   `this.live` so `markStaleSessionsInterrupted` + PA-199 handles them with
+   *   a visible fallback notice.
+   * - Live holder processes with no matching session row are reported as
+   *   orphans and killed only after `holder.orphanGraceMs`.
+   */
+  private async reattachHeldSessions(): Promise<number> {
+    const holder = this.opts.holder;
+    const heldRows = this.opts.db
+      .prepare(
+        `SELECT * FROM sessions
+          WHERE status IN ('starting', 'running')
+            AND transport = 'structured'
+            AND holder_process_id IS NOT NULL`,
+      )
+      .all() as SessionRow[];
+
+    if (!holder || !holder.configured) {
+      if (heldRows.length > 0) {
+        for (const row of heldRows) {
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held session after restart (session holder is not configured); resumed as a new process.',
+          );
+        }
+      }
+      return 0;
+    }
+
+    let processes;
+    try {
+      if (!holder.isAvailable()) {
+        await holder.probe();
+      }
+      if (!holder.isAvailable()) {
+        throw new Error('session holder unreachable');
+      }
+      processes = await holder.listProcesses();
+    } catch (err) {
+      if (heldRows.length > 0) {
+        this.opts.logger?.warn(
+          {
+            heldCount: heldRows.length,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          'session holder unreachable on boot; held sessions will fall back to PA-199 resume',
+        );
+        for (const row of heldRows) {
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held session after restart (session holder was unreachable); resumed as a new process.',
+          );
+        }
+      }
+      return 0;
+    }
+
+    const byLabel = new Map<string, (typeof processes)[number]>();
+    const byId = new Map<string, (typeof processes)[number]>();
+    for (const proc of processes) {
+      byId.set(proc.id, proc);
+      if (proc.label) {
+        const existing = byLabel.get(proc.label);
+        // Prefer a live process over a retained exited one if a label collides.
+        if (!existing || (existing.exited && !proc.exited)) {
+          byLabel.set(proc.label, proc);
+        }
+      }
+    }
+
+    const matchedHolderIds = new Set<string>();
+    let recovered = 0;
+
+    for (const row of heldRows) {
+      const expectedLabel = holderLabelForSession(row.id);
+      const proc =
+        byLabel.get(expectedLabel) ??
+        (row.holder_process_id ? byId.get(row.holder_process_id) : undefined);
+
+      if (!proc) {
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'The previous held agent process was no longer running after restart; resumed as a new process.',
+        );
+        continue;
+      }
+
+      matchedHolderIds.add(proc.id);
+
+      const savedInitReply = safeParseJsonObject(row.holder_init_reply_json);
+      if (!savedInitReply) {
+        if (!proc.exited) {
+          void holder.signalProcess(proc.id, 'SIGTERM').catch(() => undefined);
+        }
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'Could not reattach to the previous held session after restart (missing handshake state); resumed as a new process.',
+        );
+        continue;
+      }
+
+      const adapter = this.opts.agents.get(row.agent);
+      if (!adapter || !adapter.transports.includes('structured') || adapter.structuredKind !== undefined) {
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          `Could not reattach to the previous held session (agent "${row.agent}" is unavailable); resumed as a new process.`,
+        );
+        continue;
+      }
+
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = await this.opts.workspaces.resolveWorkspacePath(row.cwd);
+      } catch {
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'Could not reattach to the previous held session (workspace folder is no longer allowed).',
+        );
+        continue;
+      }
+
+      const callerExplicitSkipPermissions =
+        row.explicit_skip_permissions === 1 &&
+        adapter.supportsSkipPermissions === true &&
+        adapter.forcesSkipPermissions !== true;
+      const skipPermissions =
+        adapter.forcesSkipPermissions === true ||
+        ((row.explicit_skip_permissions === 1 || this.globalSkipPermissions) &&
+          adapter.supportsSkipPermissions === true);
+
+      const built = adapter.buildCommand({
+        cwd: resolvedCwd,
+        cols: row.cols || 120,
+        rows: row.rows || 40,
+        skipPermissions,
+      });
+      const executable = resolveExecutable(built.command);
+      if (!executable) {
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          `Could not reattach to the previous held session (${adapter.displayName} binary was not found).`,
+        );
+        continue;
+      }
+
+      const persistedControlRequests = safeParseControlRequests(
+        row.holder_pending_control_requests_json,
+      );
+      const seenUuids = safeParseStringArray(row.holder_seen_uuids_json);
+      const additionalDirectories = safeParseStringArray(row.additional_directories_json);
+      const activeTurn = readActiveTurn(this.opts.db, 'session', row.id);
+      const activeBgCommands = safeParseStringArray(activeTurn?.background_commands_json);
+
+      this.reattachingSessionIds.add(row.id);
+      let reattachProc: ClaudeHolderProcess;
+      try {
+        reattachProc = await ClaudeHolderProcess.attach(holder.socketPath!, proc.id, {
+          fromSeq: row.holder_last_seq ?? 0,
+          savedInitReply,
+          persistedControlRequests,
+          callbacks: this.buildHolderCallbacks(row.id),
+        });
+      } catch (err) {
+        this.reattachingSessionIds.delete(row.id);
+        this.opts.logger?.warn(
+          { sessionId: row.id, holderProcessId: proc.id, err },
+          'failed to attach to held session on boot',
+        );
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'Could not reattach to the previous held session after restart; resumed as a new process.',
+        );
+        continue;
+      }
+
+      const restoredMcp = this.mcpTokenRestore?.(row.id) ?? {
+        notesMcpAttached: false,
+        browserMcpAttached: false,
+        desktopMcpAttached: false,
+      };
+
+      const env = buildChildEnv({
+        cwd: resolvedCwd,
+        overrides: { ...this.sessionEnvFor(resolvedCwd), ...built.env },
+      });
+      const workspaceLabel = this.opts.workspaces.labelFor(resolvedCwd);
+      const model = row.model ?? undefined;
+      const effort =
+        row.effort_set === 1 ? ((row.effort ?? null) as EffortLevel | null) : undefined;
+      const mode = row.mode ?? undefined;
+
+      const initialTurnActive =
+        !proc.exited &&
+        (persistedControlRequests.length > 0 ||
+          Boolean(activeTurn && (activeBgCommands.length === 0 || activeTurn.parked_kind !== null)));
+
+      const session = new StructuredSession({
+        id: row.id,
+        title: row.title,
+        agent: adapter.id,
+        agentDisplayName: adapter.displayName,
+        cwd: resolvedCwd,
+        env,
+        workspaceLabel,
+        eventBufferBytes: this.opts.outputBufferBytes,
+        createdAt: row.created_at,
+        executablePath: executable,
+        ...(adapter.staticModels && adapter.staticModels.length > 0
+          ? { staticModels: adapter.staticModels }
+          : {}),
+        ...(row.agent_session_id ? { resumeAgentSessionId: row.agent_session_id } : {}),
+        ...(this.opts.maxBudgetUsd !== undefined ? { maxBudgetUsd: this.opts.maxBudgetUsd } : {}),
+        skipPermissions,
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+        plannerChatId: row.planner_chat_id ?? null,
+        holder: {
+          mode: 'reattach',
+          process: reattachProc,
+          initialStartedAt: row.started_at,
+          initialBusySince: activeTurn?.started_at ?? null,
+          initialTurnActive,
+          initialBackgroundCommands: activeBgCommands,
+          initialSeenUuids: seenUuids,
+          fleetMcpAttached: row.attach_fleet_mcp === 1,
+          notesMcpAttached: restoredMcp.notesMcpAttached,
+          browserMcpAttached: restoredMcp.browserMcpAttached,
+          desktopMcpAttached: restoredMcp.desktopMcpAttached,
+          onSeenUuidsChanged: (uuids) => this.persistHolderSeenUuids(row.id, uuids),
+        },
+      });
+
+      this.holderProcessIds.set(row.id, proc.id);
+      this.holderDirectReasons.set(row.id, null);
+      this.explicitSkipPermissionsBySession.set(row.id, callerExplicitSkipPermissions);
+      if (activeTurn) {
+        this.lastTurnContext.set(row.id, {
+          origin: activeTurn.origin,
+          ...(activeTurn.parent_chat_id ? { parentChatId: activeTurn.parent_chat_id } : {}),
+          ...(activeTurn.webhook_delivery_id ? { webhookDeliveryId: activeTurn.webhook_delivery_id } : {}),
+          ...(activeTurn.cron_run_id ? { cronRunId: activeTurn.cron_run_id } : {}),
+        });
+      }
+
+      this.live.set(row.id, session);
+      this.wire(session);
+      session.on('event', (_seq, event) => {
+        if (event.kind === 'session_started') {
+          this.persist(session);
+        }
+        if (event.kind === 'turn_complete') void this.refreshDerivedTitle(session);
+      });
+
+      try {
+        await session.start();
+        await session.waitForReattachDrain(1_500);
+      } catch (err) {
+        this.reattachingSessionIds.delete(row.id);
+        this.live.delete(row.id);
+        this.holderProcessIds.delete(row.id);
+        this.notesMcpRelease?.(row.id);
+        this.browserMcpRelease?.(row.id);
+        this.desktopMcpRelease?.(row.id);
+        reattachProc.detach();
+        this.opts.logger?.warn({ sessionId: row.id, holderProcessId: proc.id, err }, 'held session reattach failed');
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'Could not reattach to the previous held session after restart; resumed as a new process.',
+        );
+        continue;
+      } finally {
+        this.reattachingSessionIds.delete(row.id);
+      }
+
+      this.persist(session);
+      if (session.isAlive()) {
+        this.reattachedHeldSessionIds.add(row.id);
+        recovered += 1;
+        this.opts.logger?.info(
+          {
+            sessionId: row.id,
+            holderProcessId: proc.id,
+            pid: session.pid,
+            busy: session.busy,
+            pendingApprovals: session.pendingPermissions().length,
+          },
+          'reattached held Claude session',
+        );
+      } else {
+        // Process exited while detached; replay drained its remaining output and
+        // recorded its real exit status cleanly. Clear any lingering active_turns row.
+        deleteActiveTurn(this.opts.db, 'session', row.id);
+        void holder.forgetProcess(proc.id);
+        this.opts.logger?.info(
+          {
+            sessionId: row.id,
+            holderProcessId: proc.id,
+            status: session.status,
+            exitCode: session.exitCode,
+          },
+          'held Claude session exited while detached; replayed final output',
+        );
+      }
+    }
+
+    // PA-290: Detect orphan holder processes (live processes with no matching session row).
+    const orphans = processes.filter(
+      (p) =>
+        !p.exited &&
+        !matchedHolderIds.has(p.id) &&
+        (p.label === null || p.label.startsWith(HOLDER_SESSION_LABEL_PREFIX)),
+    );
+    holder.setOrphanProcessIds(orphans.map((o) => o.id));
+    if (orphans.length > 0) {
+      this.opts.logger?.warn(
+        {
+          orphanCount: orphans.length,
+          graceMs: holder.orphanGraceMs,
+          orphans: orphans.map((o) => ({ id: o.id, pid: o.pid, label: o.label })),
+        },
+        'orphan session holder processes detected; scheduling termination after grace period',
+      );
+      const orphanIds = orphans.map((o) => o.id);
+      if (this.orphanReapTimer !== null) clearTimeout(this.orphanReapTimer);
+      this.orphanReapTimer = setTimeout(() => {
+        this.orphanReapTimer = null;
+        void this.reapOrphanHolderProcesses(orphanIds);
+      }, holder.orphanGraceMs);
+      this.orphanReapTimer.unref?.();
+    }
+
+    return recovered;
+  }
+
+  private async reapOrphanHolderProcesses(candidateIds: readonly string[]): Promise<void> {
+    const holder = this.opts.holder;
+    if (!holder || !holder.configured || this.shuttingDown) return;
+    try {
+      const current = await holder.listProcesses();
+      const liveOwnedHolderIds = new Set<string>();
+      for (const session of this.live.values()) {
+        if (!session.isAlive()) continue;
+        const hpId = this.getHolderProcessId(session.id);
+        if (hpId) liveOwnedHolderIds.add(hpId);
+      }
+      const stillOrphan = current.filter(
+        (p) => !p.exited && candidateIds.includes(p.id) && !liveOwnedHolderIds.has(p.id),
+      );
+      if (stillOrphan.length === 0) {
+        holder.setOrphanProcessIds([]);
+        return;
+      }
+      this.opts.logger?.warn(
+        {
+          orphanCount: stillOrphan.length,
+          orphans: stillOrphan.map((o) => ({ id: o.id, pid: o.pid, label: o.label })),
+        },
+        'terminating orphan session holder processes after grace period',
+      );
+      await Promise.allSettled(stillOrphan.map((o) => holder.signalProcess(o.id, 'SIGTERM')));
+      await new Promise((r) => setTimeout(r, 2_000));
+      if (this.shuttingDown) return;
+      const after = await holder.listProcesses();
+      const stubborn = after.filter(
+        (p) => !p.exited && stillOrphan.some((o) => o.id === p.id),
+      );
+      if (stubborn.length > 0) {
+        await Promise.allSettled(stubborn.map((o) => holder.signalProcess(o.id, 'SIGKILL')));
+      }
+      holder.setOrphanProcessIds([]);
+    } catch (err) {
+      this.opts.logger?.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'failed to reap orphan session holder processes',
+      );
+    }
   }
 
   /**
@@ -1377,6 +1914,7 @@ export class SessionManager {
         busySince: session.busySince,
         awaitingApproval:
           session.transport === 'structured' && session.pendingPermissions().length > 0,
+        held: this.getHolderProcessId(session.id) !== null,
         ...(bgCommands.length > 0 ? { backgroundCommands: bgCommands } : {}),
       });
     }
@@ -1395,6 +1933,12 @@ export class SessionManager {
       if (session.status !== 'running' && session.status !== 'starting') {
         if (session.transport === 'structured') {
           this.recordStructuredTurnEnd(session);
+        }
+        this.cancelSeqFlushTimer(session.id);
+        if (this.opts.db.open) {
+          updateSessionHolderState(this.opts.db, session.id, {
+            holder_pending_control_requests_json: null,
+          });
         }
         this.notifyTreeIdle(session.spec.cwd);
         this.notesMcpRelease?.(session.id);
@@ -1417,6 +1961,16 @@ export class SessionManager {
       });
     }
     session.on('exit', () => {
+      this.cancelSeqFlushTimer(session.id);
+      if (this.opts.db.open) {
+        updateSessionHolderState(this.opts.db, session.id, {
+          holder_pending_control_requests_json: null,
+        });
+      }
+      const hpId = this.getHolderProcessId(session.id);
+      if (hpId) {
+        void this.opts.holder?.forgetProcess(hpId);
+      }
       this.persist(session);
       // A dead session holds nothing, so its tree may now be free.
       this.notifyTreeIdle(session.spec.cwd);
@@ -2341,6 +2895,8 @@ export class SessionManager {
       });
     } else {
       const notesMcp = this.notesMcpAcquire?.(id, resolvedCwd) ?? undefined;
+      const wasDirect = !row.holder_process_id;
+      const fallbackDirectReason = parseHolderDirectReason(row.holder_direct_reason);
       try {
         session = await this.startStructured({
           id,
@@ -2361,6 +2917,17 @@ export class SessionManager {
           ...(fleetMcp ? { fleetMcp } : {}),
           ...(notesMcp ? { notesMcp } : {}),
           reuseExistingRow: true,
+          // Direct sessions stay direct across PA-199 resume; held sessions
+          // that fell back to PA-199 record `reattach_failed` if they still
+          // cannot spawn through the holder.
+          ...(wasDirect
+            ? {
+                forceDirect: true,
+                directReason:
+                  fallbackDirectReason ??
+                  this.computeDirectReason(adapter.id, 'structured'),
+              }
+            : { fallbackDirectReason: 'reattach_failed' as const }),
         });
       } catch (err) {
         if (notesMcp) this.notesMcpRelease?.(id);
@@ -2400,6 +2967,9 @@ export class SessionManager {
 
   private resetRowForReactivation(session: StructuredLikeSession): void {
     const restore = this.restorationColumnsFor(session);
+    const holderProcessId = this.getHolderProcessId(session.id);
+    const holderDirectReason =
+      holderProcessId !== null ? null : this.getHolderDirectReason(session.id);
     this.opts.db
       .prepare(
         `UPDATE sessions
@@ -2410,7 +2980,13 @@ export class SessionManager {
                 effort = CASE WHEN ? = 1 THEN ? ELSE effort END,
                 effort_set = MAX(effort_set, ?),
                 mode = COALESCE(?, mode),
-                attach_fleet_mcp = MAX(attach_fleet_mcp, ?)
+                attach_fleet_mcp = MAX(attach_fleet_mcp, ?),
+                holder_process_id = ?,
+                holder_last_seq = 0,
+                holder_init_reply_json = NULL,
+                holder_pending_control_requests_json = NULL,
+                holder_seen_uuids_json = NULL,
+                holder_direct_reason = ?
           WHERE id = ?`,
       )
       .run(
@@ -2427,15 +3003,30 @@ export class SessionManager {
         restore.effortSet,
         restore.mode,
         restore.attachFleetMcp,
+        holderProcessId,
+        holderDirectReason,
         session.id,
       );
   }
 
   /**
+   * Compute why a non-held session is running directly right now (for tooltips &
+   * `SessionInfo.holderDirectReason`).
+   */
+  private computeDirectReason(
+    engineId: string,
+    transport: SessionTransport,
+  ): SessionHolderDirectReason {
+    if (transport !== 'structured') return 'terminal_transport';
+    const holder = this.opts.holder;
+    if (!holder) return 'holder_not_configured';
+    const decision = holder.resolveSessionMode(engineId, transport);
+    return decision.mode === 'direct' ? decision.reason : 'setting_disabled';
+  }
+
+  /**
    * Structured sessions bypass the process backend entirely: the Agent SDK
-   * owns the child process, so there is no PTY and no tmux to adopt. What is
-   * durable here is the *conversation* — the agent persists its own history,
-   * so a new session can resume from `agentSessionId` after a restart.
+   * owns the child process (or `pa-holder` owns it in held mode, PA-290).
    */
   private async startStructured(args: {
     id: string;
@@ -2459,7 +3050,26 @@ export class SessionManager {
     browserMcp?: { url: string; token: string };
     desktopMcp?: { url: string; token: string };
     reuseExistingRow?: boolean;
+    forceDirect?: boolean;
+    directReason?: SessionHolderDirectReason;
+    fallbackDirectReason?: SessionHolderDirectReason;
   }): Promise<StructuredSession> {
+    const holder = this.opts.holder;
+    let useHeld = false;
+    let directReason: SessionHolderDirectReason | null = null;
+    if (args.forceDirect) {
+      directReason = args.directReason ?? this.computeDirectReason(args.adapter.id, 'structured');
+    } else if (!holder) {
+      directReason = args.fallbackDirectReason ?? 'holder_not_configured';
+    } else {
+      const decision = holder.resolveSessionMode(args.adapter.id, 'structured');
+      if (decision.mode === 'held' && holder.socketPath) {
+        useHeld = true;
+      } else if (decision.mode === 'direct') {
+        directReason = args.fallbackDirectReason ?? decision.reason;
+      }
+    }
+
     const session = new StructuredSession({
       id: args.id,
       title: args.title,
@@ -2493,7 +3103,21 @@ export class SessionManager {
       ...(args.notesMcp ? { notesMcp: args.notesMcp } : {}),
       ...(args.browserMcp ? { browserMcp: args.browserMcp } : {}),
       ...(args.desktopMcp ? { desktopMcp: args.desktopMcp } : {}),
+      ...(useHeld && holder?.socketPath
+        ? {
+            holder: {
+              mode: 'spawn',
+              socketPath: holder.socketPath,
+              label: holderLabelForSession(args.id),
+              callbacks: this.buildHolderCallbacks(args.id),
+              onSeenUuidsChanged: (uuids) => this.persistHolderSeenUuids(args.id, uuids),
+            },
+          }
+        : {}),
     });
+
+    this.holderProcessIds.set(args.id, null);
+    this.holderDirectReasons.set(args.id, useHeld ? null : directReason);
 
     if (args.reuseExistingRow) {
       this.resetRowForReactivation(session);
@@ -2529,9 +3153,21 @@ export class SessionManager {
       );
     }
 
+    if (useHeld && session.holderProcessId) {
+      this.holderProcessIds.set(args.id, session.holderProcessId);
+      this.holderDirectReasons.set(args.id, null);
+    }
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: args.id, agent: args.adapter.id, transport: 'structured' },
+      {
+        sessionId: args.id,
+        agent: args.adapter.id,
+        transport: 'structured',
+        mode: useHeld ? 'held' : 'direct',
+        ...(useHeld && session.holderProcessId
+          ? { holderProcessId: session.holderProcessId, pid: session.pid }
+          : {}),
+      },
       'session started',
     );
     return session;
@@ -3101,9 +3737,13 @@ export class SessionManager {
     this.pendingTurnContext.delete(id);
     this.lastTurnContext.delete(id);
     this.explicitSkipPermissionsBySession.delete(id);
+    this.holderProcessIds.delete(id);
+    this.holderDirectReasons.delete(id);
+    this.reattachedHeldSessionIds.delete(id);
     this.sessionModels.delete(id);
     deleteActiveTurn(this.opts.db, 'session', id);
     deleteChatReadMark(this.opts.db, 'session', id);
+    deleteSessionMcpTokens(this.opts.db, id);
     const changes = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes;
     if (changes === 0 && !live) {
       throw new SessionError(`No such session: ${id}`, 'not_found', 404);
@@ -3384,12 +4024,20 @@ export class SessionManager {
     return this.holderProcessIds.get(id) ?? null;
   }
 
+  /** PA-290: read the recorded direct-mode reason (`null` when held or unknown). */
+  getHolderDirectReason(id: string): SessionHolderDirectReason | null {
+    return this.holderDirectReasons.get(id) ?? null;
+  }
+
   /**
    * PA-289: record a session's holder process id (`null` = direct) both in
    * memory and on its SQLite session row.
    */
   setHolderProcessId(id: string, holderProcessId: string | null): void {
     this.holderProcessIds.set(id, holderProcessId);
+    if (holderProcessId !== null) {
+      this.holderDirectReasons.set(id, null);
+    }
     this.opts.db
       .prepare('UPDATE sessions SET holder_process_id = ? WHERE id = ?')
       .run(holderProcessId, id);
@@ -3536,7 +4184,17 @@ export class SessionManager {
   }
 
   toInfo(session: ManagedSession): SessionInfo {
-    const resumingInfo = this.resumingProvider(session.id);
+    const resumingInfo =
+      this.reattachingSessionIds.has(session.id)
+        ? { reason: 'Reattaching to running session…' }
+        : this.resumingProvider(session.id);
+    const holderProcessId = this.getHolderProcessId(session.id);
+    const holderMode: SessionHolderMode = holderProcessId !== null ? 'held' : 'direct';
+    const holderDirectReason: SessionHolderDirectReason | null =
+      holderProcessId !== null
+        ? null
+        : (this.getHolderDirectReason(session.id) ??
+          this.computeDirectReason(session.spec.agent, session.transport));
     return {
       id: session.id,
       title: this.displayTitle(session),
@@ -3603,8 +4261,10 @@ export class SessionManager {
       browserMcpAttached: 'browserMcpAttached' in session && session.browserMcpAttached === true,
       // PA-278: disclosed in the session header on every visit while the session lives.
       desktopMcpAttached: 'desktopMcpAttached' in session && session.desktopMcpAttached === true,
-      // PA-289: recorded mode (holder process id or null = direct).
-      holderProcessId: this.getHolderProcessId(session.id),
+      // PA-289 / PA-290: recorded mode (holder process id or null = direct).
+      holderProcessId,
+      holderMode,
+      holderDirectReason,
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
       ...((session instanceof AgySession || session instanceof StructuredSession) &&
@@ -3704,6 +4364,14 @@ export class SessionManager {
       adoptSessionName: row.adopt_target_id ? extractSessionNameFromArgsJson(row.args_json) : null,
       plannerChatId: row.planner_chat_id ?? null,
       holderProcessId: row.holder_process_id ?? null,
+      holderMode: row.holder_process_id ? 'held' : 'direct',
+      holderDirectReason: row.holder_process_id
+        ? null
+        : (parseHolderDirectReason(row.holder_direct_reason) ??
+          this.computeDirectReason(
+            row.agent,
+            row.transport === 'structured' ? 'structured' : 'terminal',
+          )),
       skipPermissionsEnabled: row.skip_permissions === 1,
       providerDisclosure: this.opts.agents.get(row.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(row.agent)),
@@ -3765,6 +4433,16 @@ export class SessionManager {
 
   private insertRow(session: ManagedSession, createdAt: number): void {
     const restore = this.restorationColumnsFor(session);
+    const holderProcessId = this.getHolderProcessId(session.id);
+    const holderDirectReason =
+      holderProcessId !== null
+        ? null
+        : (this.getHolderDirectReason(session.id) ??
+          this.computeDirectReason(session.spec.agent, session.transport));
+    const additionalDirsJson =
+      session instanceof StructuredSession && session.additionalDirectories.length > 0
+        ? JSON.stringify([...session.additionalDirectories])
+        : null;
     this.opts.db
       .prepare(
         `INSERT INTO sessions
@@ -3773,8 +4451,8 @@ export class SessionManager {
             last_activity_at, backend, external_id, transport, agent_session_id,
             skip_permissions, adopt_target_id, planner_chat_id,
             model, effort, effort_set, mode, explicit_skip_permissions, attach_fleet_mcp,
-            holder_process_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            holder_process_id, holder_direct_reason, additional_directories_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -3812,7 +4490,9 @@ export class SessionManager {
         restore.mode,
         restore.explicitSkipPermissions,
         restore.attachFleetMcp,
-        this.getHolderProcessId(session.id),
+        holderProcessId,
+        holderDirectReason,
+        additionalDirsJson,
       );
   }
 
@@ -3926,6 +4606,8 @@ export class SessionManager {
         this.lastTurnContext.delete(id);
         this.explicitSkipPermissionsBySession.delete(id);
         this.holderProcessIds.delete(id);
+        this.holderDirectReasons.delete(id);
+        this.reattachedHeldSessionIds.delete(id);
         this.sessionModels.delete(id);
         // A dead session's voice mode is definitionally off — nothing is
         // listening for it anymore — and `rowToInfo` (used once it's out of
@@ -4015,14 +4697,17 @@ export class SessionManager {
   async shutdown(): Promise<void> {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    if (this.orphanReapTimer) clearTimeout(this.orphanReapTimer);
+    this.orphanReapTimer = null;
+    this.flushAllSeqTimers();
 
     const allLive = [...this.live.values()];
     const durableSessions = allLive.filter((s) => s.survivesServerRestart);
     const transientSessions = allLive.filter((s) => !s.survivesServerRestart);
 
     for (const session of durableSessions) {
-      // The row stays `running` with its external id, so the next boot can
-      // find and re-adopt it.
+      // The row stays `running` with its external / holder id, so the next boot
+      // can find and re-adopt / reattach it without disturbing the running agent.
       this.persist(session);
       session.detachProcess();
       session.dispose();
@@ -4191,6 +4876,70 @@ function safeParseArgs(json: string): string[] {
   } catch {
     return [];
   }
+}
+
+function safeParseJsonObject(json: string | null | undefined): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeParseStringArray(json: string | null | undefined): string[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed.filter((s): s is string => typeof s === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeParseControlRequests(json: string | null | undefined): PersistedControlRequest[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    const out: PersistedControlRequest[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { requestId?: unknown }).requestId === 'string' &&
+        typeof (item as { seq?: unknown }).seq === 'number' &&
+        typeof (item as { line?: unknown }).line === 'string'
+      ) {
+        out.push({
+          requestId: (item as { requestId: string }).requestId,
+          seq: (item as { seq: number }).seq,
+          line: (item as { line: string }).line,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const VALID_HOLDER_DIRECT_REASONS = new Set<string>([
+  'terminal_transport',
+  'holder_not_configured',
+  'holder_unreachable',
+  'holder_incompatible',
+  'setting_disabled',
+  'engine_unsupported',
+  'reattach_failed',
+]);
+
+function parseHolderDirectReason(raw: string | null | undefined): SessionHolderDirectReason | null {
+  if (!raw || !VALID_HOLDER_DIRECT_REASONS.has(raw)) return null;
+  return raw as SessionHolderDirectReason;
 }
 
 function extractSessionNameFromArgs(args: string[]): string | null {

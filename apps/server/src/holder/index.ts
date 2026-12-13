@@ -31,3 +31,13 @@ export {
   type SessionModeDecision,
   type StopAllHeldResult,
 } from './service.js';
+export {
+  ClaudeHolderProcess,
+  HOLDER_SESSION_LABEL_PREFIX,
+  holderLabelForSession,
+  sessionIdFromHolderLabel,
+  type ClaudeHolderProcessCallbacks,
+  type ClaudeHolderReattachOptions,
+  type ClaudeHolderSpawnOptions,
+  type PersistedControlRequest,
+} from './claude-process.js';

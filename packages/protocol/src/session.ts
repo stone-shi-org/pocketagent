@@ -68,6 +68,29 @@ export function clampTitle(s: string, max: unknown = MAX_SESSION_TITLE_CHARS): s
   return `${normalized.slice(0, end)}…`;
 }
 
+/**
+ * PA-290: Whether a structured session runs inside `pa-holder` (`held`,
+ * survives PocketAgent restarts) or directly under PocketAgent (`direct`).
+ */
+export const SessionHolderMode = z.enum(['held', 'direct']);
+export type SessionHolderMode = z.infer<typeof SessionHolderMode>;
+
+/**
+ * PA-290: Why a session is running in direct mode rather than held mode.
+ * Recorded at spawn (or fallback) so the UI tooltip stays truthful even if
+ * host settings change later while the session is still running.
+ */
+export const SessionHolderDirectReason = z.enum([
+  'terminal_transport',
+  'holder_not_configured',
+  'holder_unreachable',
+  'holder_incompatible',
+  'setting_disabled',
+  'engine_unsupported',
+  'reattach_failed',
+]);
+export type SessionHolderDirectReason = z.infer<typeof SessionHolderDirectReason>;
+
 /** Session metadata as exposed to clients. Never includes env or resolved argv. */
 export const SessionInfo = z.object({
   id: z.string(),
@@ -200,6 +223,17 @@ export const SessionInfo = z.object({
    * PA-199, and UI. Optional so older servers' frames still parse (absent = direct).
    */
   holderProcessId: z.string().nullable().optional(),
+  /**
+   * PA-290: explicit per-session mode (`'held'` when `holderProcessId` is set,
+   * `'direct'` otherwise), exposed so the UI, Hub, and MCP `get_session` can
+   * render the restart-survival indicator without guessing from host config.
+   */
+  holderMode: SessionHolderMode.optional(),
+  /**
+   * PA-290: why this session is running directly (`null` when held), surfaced
+   * in the session header tooltip and MCP `get_session`.
+   */
+  holderDirectReason: SessionHolderDirectReason.nullable().optional(),
   /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
@@ -641,6 +675,8 @@ export const HostHolderStatus = z.object({
   heldSessions: z.number().int().nonnegative(),
   /** Live PocketAgent sessions running directly (`holder_process_id == null`). */
   directSessions: z.number().int().nonnegative(),
+  /** PA-290: live holder processes with no matching session row, pending grace cleanup. */
+  orphanCount: z.number().int().nonnegative().optional(),
   /** Human-readable reason when configured but unreachable or incompatible. */
   error: z.string().nullable().optional(),
 });

@@ -1,9 +1,16 @@
-import type { HostHolderStatus, ProtocolRange, SessionTransport } from '@pocketagent/protocol';
+import {
+  isCustomClaudeProviderId,
+  type HostHolderStatus,
+  type ProtocolRange,
+  type SessionHolderDirectReason,
+  type SessionTransport,
+} from '@pocketagent/protocol';
 import { HolderClient } from './client.js';
 import {
   HolderError,
   HolderProtocolError,
   type HolderProcessSummary,
+  type HolderSignalName,
   type HolderSpawnParams,
 } from './protocol.js';
 import {
@@ -12,25 +19,17 @@ import {
 } from './spawned-process.js';
 
 /**
- * PA-289 engine support gate: an engine is routed through `pa-holder` ONLY once
- * its reattach path is implemented (claude in phase 2 / PA-290, other engines
- * in phase 3). In PA-289 this set is deliberately empty by default; unsupported
- * engines stay direct automatically even when the holder is available and
- * `keepAgentsRunningAcrossRestarts` is enabled.
+ * PA-289 / PA-290 engine support gate: an engine is routed through `pa-holder`
+ * ONLY once its reattach path is implemented. PA-290 adds `claude` (which also
+ * covers `custom-claude:*` provider variants); other engines join in phase 3.
  */
-export const SUPPORTED_HOLDER_ENGINES: ReadonlySet<string> = new Set();
+export const SUPPORTED_HOLDER_ENGINES: ReadonlySet<string> = new Set(['claude']);
 
 export type SessionModeDecision =
   | { readonly mode: 'held' }
   | {
       readonly mode: 'direct';
-      readonly reason:
-        | 'terminal_transport'
-        | 'holder_not_configured'
-        | 'holder_unreachable'
-        | 'holder_incompatible'
-        | 'setting_disabled'
-        | 'engine_unsupported';
+      readonly reason: SessionHolderDirectReason;
     };
 
 export interface HolderServiceLogger {
@@ -51,6 +50,8 @@ export interface HolderServiceOptions {
   supportedEngines?: ReadonlySet<string>;
   /** Probe timeout in ms (default 1500ms). */
   probeTimeoutMs?: number;
+  /** Grace period (ms) before killing orphan holder processes discovered at boot (default 30_000ms). */
+  orphanGraceMs?: number;
   logger?: HolderServiceLogger;
 }
 
@@ -83,6 +84,7 @@ export interface StopAllHeldResult {
  */
 export class HolderService {
   readonly socketPath: string | null;
+  readonly orphanGraceMs: number;
   private readonly isEnabledFn: () => boolean;
   private readonly supportedEngines: ReadonlySet<string>;
   private readonly probeTimeoutMs: number;
@@ -90,6 +92,7 @@ export class HolderService {
 
   private loggedUnreachable = false;
   private loggedReady = false;
+  private orphanProcessIds = new Set<string>();
   private cached: CachedProbe = {
     reachable: false,
     compatible: false,
@@ -101,10 +104,21 @@ export class HolderService {
 
   constructor(opts: HolderServiceOptions) {
     this.socketPath = opts.socketPath;
+    this.orphanGraceMs = opts.orphanGraceMs ?? 30_000;
     this.isEnabledFn = opts.isEnabled;
     this.supportedEngines = opts.supportedEngines ?? SUPPORTED_HOLDER_ENGINES;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? 1_500;
     this.logger = opts.logger;
+  }
+
+  /** PA-290: record current orphan process ids discovered at boot (for status reporting). */
+  setOrphanProcessIds(ids: Iterable<string>): void {
+    this.orphanProcessIds = new Set(ids);
+  }
+
+  /** PA-290: current tracked orphan process ids pending grace cleanup. */
+  getOrphanProcessIds(): string[] {
+    return [...this.orphanProcessIds];
   }
 
   get configured(): boolean {
@@ -128,6 +142,7 @@ export class HolderService {
       processCount: this.cached.processCount,
       heldSessions: counts.held,
       directSessions: counts.direct,
+      ...(this.orphanProcessIds.size > 0 ? { orphanCount: this.orphanProcessIds.size } : {}),
       ...(this.cached.error !== null ? { error: this.cached.error } : {}),
     };
   }
@@ -236,7 +251,8 @@ export class HolderService {
     if (!this.isEnabledFn()) {
       return { mode: 'direct', reason: 'setting_disabled' };
     }
-    if (!this.supportedEngines.has(engineId)) {
+    const canonicalEngine = isCustomClaudeProviderId(engineId) ? 'claude' : engineId;
+    if (!this.supportedEngines.has(engineId) && !this.supportedEngines.has(canonicalEngine)) {
       return { mode: 'direct', reason: 'engine_unsupported' };
     }
     return { mode: 'held' };
@@ -277,6 +293,36 @@ export class HolderService {
       throw new HolderError('not_configured', 'Session holder is not configured on this host.');
     }
     return HolderSpawnedProcess.attach(this.socketPath, holderProcessId, fromSeq, opts);
+  }
+
+  /** Send a POSIX signal to a specific process owned by `pa-holder`. */
+  async signalProcess(holderProcessId: string, signal: HolderSignalName): Promise<boolean> {
+    if (!this.socketPath) {
+      throw new HolderError('not_configured', 'Session holder is not configured on this host.');
+    }
+    const client = await HolderClient.connect(this.socketPath, { timeoutMs: this.probeTimeoutMs });
+    try {
+      await client.hello();
+      const res = await client.signal(holderProcessId, signal);
+      return res.signaled;
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Forget an exited process in `pa-holder` so its exit buffer is reclaimed immediately. */
+  async forgetProcess(holderProcessId: string): Promise<void> {
+    if (!this.socketPath) return;
+    let client: HolderClient | null = null;
+    try {
+      client = await HolderClient.connect(this.socketPath, { timeoutMs: this.probeTimeoutMs });
+      await client.hello();
+      await client.forget(holderProcessId);
+    } catch {
+      // Best-effort cleanup; expired exits are pruned automatically by pa-holder.
+    } finally {
+      client?.close();
+    }
   }
 
   /**

@@ -193,6 +193,8 @@ export class DurableTurnsService {
   private readonly pendingCronRunIds = new Set<string>();
   /** Ordered work queue waiting for spacing or admission caps. */
   private pendingQueue: QueuedReactivation[] = [];
+  /** PA-290: active_turns rows belonging to held sessions already reattached live at boot. */
+  private reattachedHeldRows: ActiveTurnRow[] = [];
   /** Refusals collected during `prepareBoot()` (before `webhooks.init`/`cron.init`), flushed in `startBootRecovery()`. */
   private deferredFailures: Array<{ row: ActiveTurnRow; reason: string }> = [];
   /** Idempotency guard so `failReactivation` settles triggers and notifies parents at most once per turn. */
@@ -430,6 +432,7 @@ export class DurableTurnsService {
 
     const activeRows = readAllActiveTurns(db);
     this.pendingQueue = [];
+    this.reattachedHeldRows = [];
     this.resumingSessions.clear();
     this.resumingByAgentSessionId.clear();
     this.resumingChats.clear();
@@ -453,6 +456,27 @@ export class DurableTurnsService {
     }> = [];
 
     for (const row of activeRows) {
+      // PA-290: a held session that reattached live to its existing `pa-holder`
+      // process during `sessions.init()` was NOT interrupted — never increment
+      // attempts, never send a resume prompt or lost-approval warning, and keep
+      // its open webhook/cron/subagent watches alive across boot.
+      if (row.kind === 'session' && this.opts.sessions.isReattachedHeldSession(row.target_id)) {
+        resumableSessionIds.add(row.target_id);
+        if (row.webhook_delivery_id) keepDeliveryIds.add(row.webhook_delivery_id);
+        if (row.cron_run_id) keepRunIds.add(row.cron_run_id);
+        const sessionRow = readSessionRow(db, row.target_id);
+        const parentChatId = row.parent_chat_id ?? sessionRow?.planner_chat_id ?? null;
+        if (parentChatId) {
+          activeSubagentParents.push({
+            kind: 'coding_agent',
+            subagentId: row.target_id,
+            parentChatId,
+          });
+        }
+        this.reattachedHeldRows.push(row);
+        continue;
+      }
+
       if (!this.isOriginEnabled(row.origin)) {
         deleteActiveTurn(db, row.kind, row.target_id);
         continue;
@@ -607,6 +631,24 @@ export class DurableTurnsService {
 
     for (const failure of this.deferredFailures.splice(0)) {
       this.failReactivation(failure.row, failure.reason);
+    }
+
+    // PA-290: re-attach live subagent / webhook / cron watchers to held
+    // sessions that reattached on their existing process during `sessions.init()`.
+    for (const row of this.reattachedHeldRows.splice(0)) {
+      const live = this.opts.sessions.get(row.target_id);
+      if (!live || live.transport !== 'structured') continue;
+      const sessionRow = readSessionRow(this.opts.db, row.target_id);
+      const parentChatId = row.parent_chat_id ?? sessionRow?.planner_chat_id ?? null;
+      if (parentChatId) {
+        this.opts.plannerChats.trackResumedCodingSubagent(row.target_id, parentChatId);
+      }
+      if (row.webhook_delivery_id) {
+        this.opts.webhooks.reattachResumedSession(row.webhook_delivery_id, live);
+      }
+      if (row.cron_run_id) {
+        this.opts.cron.reattachResumedSession(row.cron_run_id, live);
+      }
     }
 
     // Every resuming coding session's tree is already protected by
@@ -983,6 +1025,10 @@ export class DurableTurnsService {
         this.pendingCronRunIds.delete(row.cron_run_id);
       }
 
+      const heldFallbackNotice = this.opts.sessions.takeHeldReattachFallbackNotice(sessionId);
+      if (heldFallbackNotice) {
+        session.emitNotice('warn', heldFallbackNotice);
+      }
       if (fleetMcpMissing) {
         session.emitNotice(
           'warn',

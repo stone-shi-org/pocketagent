@@ -305,8 +305,10 @@ describe('Session holder config, settings, and protocol checks (PA-289)', () => 
     );
 
     try {
-      // Default engine support gate is empty in PA-289.
-      expect(SUPPORTED_HOLDER_ENGINES.size).toBe(0);
+      // PA-290 adds `claude` (and `custom-claude:*`) to the engine support gate;
+      // other engines stay direct until phase 3.
+      expect(SUPPORTED_HOLDER_ENGINES.has('claude')).toBe(true);
+      expect(SUPPORTED_HOLDER_ENGINES.has('codex')).toBe(false);
 
       // Default setting is ON (`true`).
       const initialSettings = await t.app.inject({

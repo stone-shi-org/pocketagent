@@ -80,6 +80,7 @@ import {
   insertWorkspace,
   openDatabase,
   purgeExpiredAuthSessions,
+  readSessionMcpTokens,
   readSetting,
   readWorkspaces,
   writeSetting,
@@ -362,8 +363,8 @@ export interface BuildAppOptions {
   hostPlatform?: NodeJS.Platform;
   hostProfileLookupOpts?: ExecutableLookupOptions;
   findSystemdRunFn?: () => string | null;
-  /** PA-289: injectable overrides for the session holder service (e.g. supportedEngines in tests). */
-  holderOptions?: Partial<Pick<HolderServiceOptions, 'supportedEngines' | 'probeTimeoutMs'>>;
+  /** PA-289 / PA-290: injectable overrides for the session holder service (e.g. supportedEngines, orphanGraceMs in tests). */
+  holderOptions?: Partial<Pick<HolderServiceOptions, 'supportedEngines' | 'probeTimeoutMs' | 'orphanGraceMs'>>;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -599,12 +600,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const pageWatchTokens = new PageWatchTokenStore(db);
   // PA-169: the Hub's `/mcp` for sessions started with "attach Fleet MCP".
   const fleetMcp = new FleetMcpAttachStore({ db, encKey: config.settingsEncKey, logger: app.log });
-  // PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens for vault sessions.
-  const notesMcpAttach = new NotesMcpAttachRegistry();
-  // PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) for opt-in coding sessions.
-  const browserMcpAttach = new BrowserMcpAttachRegistry();
-  // PA-278: in-memory session-scoped Desktop MCP tokens (`pad_`) for opt-in coding sessions.
-  const desktopMcpAttach = new DesktopMcpAttachRegistry();
+  // PA-192 (Notes 5) / PA-290: session-scoped read-only Notes MCP tokens (one-way sha256 persisted for held reattach).
+  const notesMcpAttach = new NotesMcpAttachRegistry(db);
+  // PA-277 / PA-290: session-scoped Browser MCP tokens (`pab_`, one-way sha256 persisted for held reattach).
+  const browserMcpAttach = new BrowserMcpAttachRegistry(db);
+  // PA-278 / PA-290: session-scoped Desktop MCP tokens (`pad_`, one-way sha256 persisted for held reattach).
+  const desktopMcpAttach = new DesktopMcpAttachRegistry(db);
   // PA-171: the Hub token this host's webhooks dispatch remote runs with.
   const webhookRouting = new WebhookRoutingStore({ db, encKey: config.settingsEncKey, logger: app.log });
   const remoteRuns = new RemoteRunExecutor({
@@ -839,6 +840,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     codexTitleFor: (agentSessionId) => codexTranscripts.titleFor(agentSessionId),
     fleetMcp: () => fleetMcp.credential(),
     voiceSpokenSummaryEnabled: () => config.voiceSpokenSummaryEnabled,
+    holder,
   });
   if (sessions.getGlobalSkipPermissions()) {
     app.log.warn(
@@ -1540,6 +1542,26 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       desktop.releaseSession(sessionId);
     },
   );
+  // PA-290: re-hydrate persisted hashed per-session MCP tokens on boot when a
+  // held Claude session reattaches so Notes, Browser, and Desktop MCP servers
+  // keep working seamlessly across PocketAgent restarts.
+  sessions.setMcpTokenRestoreProvider((sessionId) => {
+    const rows = readSessionMcpTokens(db, sessionId);
+    let notesMcpAttached = false;
+    let browserMcpAttached = false;
+    let desktopMcpAttached = false;
+    for (const row of rows) {
+      if (row.kind === 'notes' && notesMcpAttach.restoreFromRow(row)) {
+        notesMcpAttached = true;
+      } else if (row.kind === 'browser' && browserMcpAttach.restoreFromRow(row)) {
+        browserMcpAttached = true;
+      } else if (row.kind === 'desktop' && desktopMcpAttach.restoreFromRow(row)) {
+        desktop.acquireSession(sessionId);
+        desktopMcpAttached = true;
+      }
+    }
+    return { notesMcpAttached, browserMcpAttached, desktopMcpAttached };
+  });
   app.decorate('pocket', context);
   internalApi.attach(app);
   // PA-134: an approval in a chat an MCP client started reaches a human by push.

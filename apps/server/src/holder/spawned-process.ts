@@ -31,6 +31,13 @@ export interface HolderSpawnedProcessOptions extends HolderClientOptions {
   detachOnClose?: boolean;
   /** Optional observer invoked for every stdout/stderr chunk with its seq number. */
   onOutputChunk?: (chunk: HolderOutputEvent) => void;
+  /**
+   * When true, `onOutputChunk` receives every raw output chunk without also
+   * writing duplicate bytes into `stdout`/`stderr` PassThrough streams. Used
+   * by protocol-aware shims (like `ClaudeHolderProcess`) that frame and filter
+   * NDJSON lines onto their own streams.
+   */
+  suppressStreamWrites?: boolean;
 }
 
 /**
@@ -57,6 +64,7 @@ export class HolderSpawnedProcess implements SpawnedProcess {
   private readonly stderrStream = new PassThrough({ highWaterMark: 1024 * 1024 });
   private readonly client: HolderClient;
   private readonly onOutputChunk?: (chunk: HolderOutputEvent) => void;
+  private readonly suppressStreamWrites: boolean;
 
   private _killed = false;
   private _detached = false;
@@ -83,6 +91,7 @@ export class HolderSpawnedProcess implements SpawnedProcess {
     this.label = attachInfo.label;
     this._detachOnClose = opts.detachOnClose ?? false;
     this.onOutputChunk = opts.onOutputChunk;
+    this.suppressStreamWrites = opts.suppressStreamWrites ?? false;
     this._lastSeq = attachInfo.fromSeq;
     this._truncated = attachInfo.truncated;
     this._firstRetainedSeq = attachInfo.firstRetainedSeq;
@@ -318,10 +327,12 @@ export class HolderSpawnedProcess implements SpawnedProcess {
           this._lastSeq = event.seq;
         }
         this.onOutputChunk?.(event);
-        if (event.stream === 'stdout') {
-          this.stdoutStream.write(event.data);
-        } else {
-          this.stderrStream.write(event.data);
+        if (!this.suppressStreamWrites) {
+          if (event.stream === 'stdout') {
+            this.stdoutStream.write(event.data);
+          } else {
+            this.stderrStream.write(event.data);
+          }
         }
         break;
       }
