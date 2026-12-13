@@ -642,9 +642,12 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
 
           <SessionHolderSection
             enabled={settings.keepAgentsRunningAcrossRestarts}
+            autoUpgradeEnabled={settings.upgradeHolderAutomatically}
             hostInfo={hostInfo}
             busy={busy('keepAgentsRunningAcrossRestarts')}
+            autoUpgradeBusy={busy('upgradeHolderAutomatically')}
             onToggle={(v) => saveNow('keepAgentsRunningAcrossRestarts', v)}
+            onToggleAutoUpgrade={(v) => saveNow('upgradeHolderAutomatically', v)}
             onStopAllHeld={async () => {
               const res = await api.stopAllHeldAgents();
               await refreshHostInfo();
@@ -1139,16 +1142,22 @@ export function BoolRow({
  */
 export function SessionHolderSection({
   enabled,
+  autoUpgradeEnabled = true,
   hostInfo,
   busy,
+  autoUpgradeBusy = false,
   onToggle,
+  onToggleAutoUpgrade,
   onStopAllHeld,
   onApiError,
 }: {
   enabled: boolean;
+  autoUpgradeEnabled?: boolean;
   hostInfo: { holder?: HostInfo['holder'] } | null | undefined;
   busy: boolean;
+  autoUpgradeBusy?: boolean;
   onToggle: (value: boolean) => void;
+  onToggleAutoUpgrade?: (value: boolean) => void;
   onStopAllHeld: () => Promise<{ stoppedCount: number; processIds: string[] }>;
   onApiError: (error: unknown) => void;
 }): JSX.Element {
@@ -1187,6 +1196,13 @@ export function SessionHolderSection({
   const heldSessions = holder?.heldSessions ?? 0;
   const directSessions = holder?.directSessions ?? 0;
   const holderReady = Boolean(holder?.configured && holder.reachable && holder.compatible);
+  const upgrade = holder?.upgrade;
+  const lastUpgrade = upgrade?.lastUpgrade ?? null;
+  const lastUpgradeSummary = lastUpgrade
+    ? `${lastUpgrade.fromVersion} → ${lastUpgrade.toVersion}, ${lastUpgrade.processesKept} ${
+        lastUpgrade.processesKept === 1 ? 'process' : 'processes'
+      } kept`
+    : null;
 
   async function confirmStopAll(): Promise<void> {
     setStoppingAll(true);
@@ -1226,6 +1242,21 @@ export function SessionHolderSection({
               Live sessions: <strong>{heldSessions} held</strong> ·{' '}
               <strong>{directSessions} direct</strong>
             </p>
+            {lastUpgradeSummary && (
+              <p className="transport-hint">
+                Last upgrade: <strong>{lastUpgradeSummary}</strong>
+              </p>
+            )}
+            {upgrade?.pending && (
+              <p className="transport-hint" role="status">
+                <strong>
+                  {upgrade.pendingState === 'pending_until_idle'
+                    ? 'Holder upgrade pending until idle'
+                    : 'Holder upgrade pending'}
+                </strong>
+                {upgrade.pendingReason ? ` — ${upgrade.pendingReason}` : ''}
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -1236,6 +1267,14 @@ export function SessionHolderSection({
         checked={enabled}
         busy={busy}
         onChange={onToggle}
+      />
+
+      <BoolRow
+        label="Upgrade holder automatically"
+        help="Default on. On boot, PocketAgent compares the shipped pa-holder version against the running holder and upgrades in place via execve without killing held agents, falling back to an idle restart when in-place upgrade is unavailable."
+        checked={autoUpgradeEnabled}
+        busy={autoUpgradeBusy}
+        onChange={(v) => onToggleAutoUpgrade?.(v)}
       />
 
       {stopError && (

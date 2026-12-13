@@ -312,4 +312,119 @@ describe('SessionHolderSection (PA-289)', () => {
     expect(html).toContain('ENOENT');
     expect(html).not.toContain('Stop all held agents');
   });
+
+  it('shows Upgrade holder automatically toggle, last upgrade summary, and pending until idle state (PA-292)', () => {
+    const upgradedHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.4.0',
+            protocol: { min: 1, max: 2 },
+            processCount: 12,
+            heldSessions: 12,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.4.0',
+              pending: false,
+              pendingState: null,
+              pendingReason: null,
+              lastUpgrade: {
+                fromVersion: '0.3.0',
+                toVersion: '0.4.0',
+                processesKept: 12,
+                method: 'in_place',
+                upgradedAt: 1_700_000_000_000,
+              },
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(upgradedHtml).toContain('Upgrade holder automatically');
+    expect(upgradedHtml).toContain('0.3.0 → 0.4.0, 12 processes kept');
+    expect(upgradedHtml).not.toContain('Holder upgrade pending');
+
+    const pendingIdleHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.0',
+            protocol: { min: 1, max: 1 },
+            processCount: 2,
+            heldSessions: 2,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.2.0',
+              pending: true,
+              pendingState: 'pending_until_idle',
+              pendingReason:
+                'Holder upgrade pending until idle (0.1.0 → 0.2.0; 2 live processes). Running holder speaks protocol v1.',
+              lastUpgrade: null,
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(pendingIdleHtml).toContain('Holder upgrade pending until idle');
+    expect(pendingIdleHtml).toContain('0.1.0 → 0.2.0');
+
+    const refusedHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={false}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.9',
+            protocol: { min: 1, max: 2 },
+            processCount: 1,
+            heldSessions: 1,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.2.0',
+              pending: true,
+              pendingState: 'refused',
+              pendingReason: 'new holder --self-test failed (exit status 1)',
+              lastUpgrade: null,
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(refusedHtml).toContain('Holder upgrade pending');
+    expect(refusedHtml).toContain('--self-test failed');
+  });
 });

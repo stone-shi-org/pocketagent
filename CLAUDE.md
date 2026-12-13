@@ -4873,14 +4873,16 @@ on both the standalone backend and the Hub, sharing the calculation and cookie h
   machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
   tokens) are untouched.
 
-### Session holder (`pa-holder`, PA-289, PA-290 & PA-291)
+### Session holder (`pa-holder`, PA-289, PA-290, PA-291 & PA-292)
 
 A small, protocol-agnostic Rust daemon (`holder/`, static musl binary on Linux `x86_64`/`aarch64`
 plus macOS `arm64`/`x86_64`) owns held coding-agent child processes outside the Node server so they
 can survive PocketAgent restarts and container updates (epic PA-287; Phase 1 / PA-289 shipped the
 daemon, installers, server client, and Settings controls; Phase 2 / PA-290 moved structured `claude`
 and `custom-claude:*` sessions onto it; Phase 3 / PA-291 extends held mode and boot reattach to the
-remaining four structured engines — `opencode`, `codex`, `pi`, and `agy`):
+remaining four structured engines — `opencode`, `codex`, `pi`, and `agy`; Phase 4 / PA-292 adds
+automatic in-place `execve` holder upgrades with idle-restart fallback and 3-version additive
+protocol compatibility):
 
 - **Holder daemon (`holder/`):** NDJSON over a Unix domain socket only (`0600` inside a `0700`
   directory, checked per connection with `SO_PEERCRED` on Linux / `getpeereid` on macOS — refusing
@@ -5000,6 +5002,40 @@ remaining four structured engines — `opencode`, `codex`, `pi`, and `agy`):
     Pinned by fake-agent, mixed-mode, real-`SIGKILL`, and opt-in real-binary tests
     (`PA_HOLDER_REAL_ENGINES=1` or per-engine `PA_HOLDER_REAL_{OPENCODE,CODEX,PI,AGY}=1`) in
     `apps/server/tests/session-holder-engines.test.ts`.
+- **Automatic in-place holder upgrade & idle-restart fallback (`holder/src/handoff.rs`, `apps/server/src/holder/upgrade.ts`, PA-292):**
+  - **Protocol v2 (strictly additive):** bumps `pa-holder` to `0.2.0` (`protocol 1..=2`), adding
+    `upgrade` (`{ op: "upgrade", binaryPath }`), `shutdown` (`{ op: "shutdown", onlyIfIdle, exitCode }`),
+    `upgrade_starting` event, and additive `hello` fields (`supportsInPlaceUpgrade`, `lastUpgrade`).
+    Server supports the current protocol version plus two previous additive versions
+    (`HOLDER_PROTOCOL_SUPPORTED_RANGE = { min: Math.max(1, CURRENT - 2), max: CURRENT }`); CI runs
+    the full reattach suites against the oldest supported protocol (`scripts/holder-compat-test.sh`
+    via `pnpm holder:compat` and `bamboo-specs.yaml`).
+  - **In-place `execve` handoff:** before touching any live state, the holder validates `binaryPath`
+    and runs `new-binary --self-test` as a separate process (checking round-trip state serialization,
+    memory-only fd support, and state-version compatibility); any failure refuses the upgrade, leaves
+    the old holder and all children untouched, and reports why. On self-test pass, the holder pauses
+    its unified `poll(2)` I/O and `waitpid` reaper loops, drains ready pipe bytes, serializes the
+    versioned `HandoffState` (process table, ring buffers, seqs, labels, exit records, listener fd)
+    into a **memory-only fd** (`memfd_create` on Linux; `#[cfg(target_os = "macos")]` unlinked
+    `shm_open` + `mmap` on macOS — never touches disk), clears `FD_CLOEXEC` on `state_fd`,
+    `listener_fd`, and live child pipe fds, emits `upgrade_starting`, and calls `execv` (`execve`).
+    Same PID, children stay children, pipes stay open, systemd/launchd see no restart. If `execve`
+    fails, `FD_CLOEXEC` is restored, workers resume, and the old image keeps running untouched; if
+    state import fails in the new image, orphaned fds are closed and the new holder binds empty so
+    affected PA sessions fall back cleanly to PA-199.
+  - **Automatic boot trigger & idle-restart fallback:** on boot (before `reattachHeldSessions()`),
+    `HolderService.maybeAutoUpgradeOnBoot()` compares the shipped binary version
+    (`holder-artifacts/pa-holder-<platform>`, obtained with SHA-256 verification via
+    `scripts/holder-fetch.mjs` at `pnpm build`, or optional boot-time `POCKETAGENT_HOLDER_SHIPPED_BIN`)
+    against `hello.holderVersion`. Newer shipped + `upgradeHolderAutomatically` (default `true`,
+    persisted in `settings`, audited, human-only — refused for MCP principals and planner
+    `update_settings`) upgrades automatically and records `lastUpgrade` in `settings` and Settings UI
+    (`"0.3 → 0.4, 12 processes kept"`). Self-test refusals never trigger an idle restart; when
+    in-place upgrade is unavailable (e.g. protocol v1 holder), PA verifies `--self-test` on the new
+    binary, stages it atomically at the installed path, and restarts the holder only once it has 0
+    live processes — surfacing `"Holder upgrade pending until idle"` in Settings until then. Pinned
+    by Rust integration tests (`holder/tests/upgrade_handoff.rs`), server tests
+    (`apps/server/tests/holder-upgrade.test.ts`), and `SettingsPage.test.tsx`.
 
 ## Invariants
 
@@ -6613,23 +6649,27 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
-- **Session holder boundaries (`pa-holder`, PA-289, PA-290 & PA-291):** the holder listens **exclusively on
+- **Session holder boundaries (`pa-holder`, PA-289, PA-290, PA-291 & PA-292):** the holder listens **exclusively on
   a Unix domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub)
   and enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
-  output ring buffer is **memory-only** (never written to disk) and neither the holder nor PA logs
-  stdio bytes, `argv[1..]`, child `env`, or `opencode` v2 server passwords; `POCKETAGENT_HOLDER_SOCKET`
-  is boot-time only (never in `SETTINGS_FIELDS`); holder status is never exposed on unauthenticated
-  `/health`; `keepAgentsRunningAcrossRestarts` and `POST /api/admin/holder/stop-all` are
-  human/Hub-operator only (refused from MCP principals and planner `update_settings`); each session's
-  `sessions.holder_process_id` (`null` = direct) is the single source of truth for its mode (drain
-  blockers skip held sessions while `RunQueue` still enforces one agent per working tree; `opencode`
-  mode is per server instance so held and direct `opencode serve` daemons are never both live);
-  re-raised approvals (`claude` `can_use_tool`, `opencode` v1/v2 permissions, `codex` approval
-  requests, `agy` `session/request_permission` and `ask_question`) keep the standing no-timeout /
-  no-decay rule, and in-flight mutating outbound requests are never re-sent on reattach; held Claude
-  spawns always pass the PA-104 resolved official `executablePath` (never `node_modules`); and
-  `session_mcp_tokens` stores only one-way `sha256` digests (never plaintext) pruned on boot for any
-  non-live session.
+  output ring buffer and in-place upgrade handoff state (`memfd_create` on Linux, unlinked
+  `shm_open`+`mmap` on macOS) are **memory-only** (never written to disk) and neither the holder
+  nor PA logs stdio bytes, `argv[1..]`, child `env`, or `opencode` v2 server passwords;
+  `POCKETAGENT_HOLDER_SOCKET` and `POCKETAGENT_HOLDER_SHIPPED_BIN` are boot-time only (never in
+  `SETTINGS_FIELDS`); holder status and upgrade history are never exposed on unauthenticated
+  `/health`; `keepAgentsRunningAcrossRestarts`, `upgradeHolderAutomatically`, and
+  `POST /api/admin/holder/stop-all` are human/Hub-operator only (refused from MCP principals and
+  planner `update_settings`); in-place upgrades always run `new-binary --self-test` first and
+  verify optional `.sha256` sidecars (a failed self-test never restarts or replaces the running
+  holder); each session's `sessions.holder_process_id` (`null` = direct) is the single source of
+  truth for its mode (drain blockers skip held sessions while `RunQueue` still enforces one agent
+  per working tree; `opencode` mode is per server instance so held and direct `opencode serve`
+  daemons are never both live); re-raised approvals (`claude` `can_use_tool`, `opencode` v1/v2
+  permissions, `codex` approval requests, `agy` `session/request_permission` and `ask_question`)
+  keep the standing no-timeout / no-decay rule, and in-flight mutating outbound requests are never
+  re-sent on reattach; held Claude spawns always pass the PA-104 resolved official `executablePath`
+  (never `node_modules`); and `session_mcp_tokens` stores only one-way `sha256` digests (never
+  plaintext) pruned on boot for any non-live session.
 
 ## Conventions
 

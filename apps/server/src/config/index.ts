@@ -226,6 +226,12 @@ const RawEnv = z.object({
    * Unset or unreachable falls back to direct spawning.
    */
   POCKETAGENT_HOLDER_SOCKET: z.string().optional(),
+  /**
+   * PA-292: Optional boot-time override for the shipped `pa-holder` binary
+   * used for automatic in-place upgrades. Strictly boot-time only (never in
+   * `SETTINGS_FIELDS`, never writable over HTTP/MCP).
+   */
+  POCKETAGENT_HOLDER_SHIPPED_BIN: z.string().optional(),
 
   POCKETAGENT_TMUX_SESSION_SCOPE_SLICE: z.string().default(''),
 });
@@ -464,6 +470,18 @@ export interface Config {
    * (`keep_agents_running_across_restarts`); live for new sessions only.
    */
   keepAgentsRunningAcrossRestarts: boolean;
+  /**
+   * PA-292: Optional boot-time override for the shipped `pa-holder` binary
+   * path (`POCKETAGENT_HOLDER_SHIPPED_BIN`). Strictly boot-time only.
+   */
+  holderShippedBin?: string | null;
+  /**
+   * PA-292: "Upgrade holder automatically". Default on (`true`); compares
+   * shipped `pa-holder` version vs running (`hello`) on boot and upgrades
+   * in place via `execve` (or falls back to idle-restart). Persisted in
+   * `settings` (`upgrade_holder_automatically`); human-only.
+   */
+  upgradeHolderAutomatically: boolean;
 }
 
 const MIN_TOKEN_LENGTH = 24;
@@ -1030,5 +1048,7 @@ export function loadConfig(
     desktopControlEnabled: false,
     holderSocket,
     keepAgentsRunningAcrossRestarts: true,
+    holderShippedBin: e.POCKETAGENT_HOLDER_SHIPPED_BIN?.trim() || null,
+    upgradeHolderAutomatically: true,
   };
 }

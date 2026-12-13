@@ -1,4 +1,7 @@
 export {
+  HOLDER_PROTOCOL_MIN_SUPPORTED,
+  HOLDER_PROTOCOL_PREVIOUS_SUPPORTED,
+  HOLDER_PROTOCOL_SUPPORTED_RANGE,
   HOLDER_PROTOCOL_VERSION,
   HolderError,
   HolderProtocolError,
@@ -11,12 +14,17 @@ export {
   type HolderOutputEvent,
   type HolderOutputStream,
   type HolderProcessSummary,
+  type HolderProtocolCompatibility,
   type HolderReplayEndEvent,
+  type HolderShutdownResponse,
   type HolderSignalName,
   type HolderSignalResponse,
   type HolderSpawnParams,
   type HolderSpawnResponse,
   type HolderStreamEvent,
+  type HolderUpgradeResult,
+  type HolderUpgradeStartingEvent,
+  type HolderWireLastUpgrade,
 } from './protocol.js';
 export { HolderClient, type HolderClientOptions } from './client.js';
 export {
@@ -28,9 +36,27 @@ export {
   SUPPORTED_HOLDER_ENGINES,
   type HolderServiceLogger,
   type HolderServiceOptions,
+  type HolderUpgradeOutcome,
   type SessionModeDecision,
   type StopAllHeldResult,
 } from './service.js';
+export {
+  atomicCopyExecutable,
+  compareSemver,
+  detectHolderPlatformTag,
+  isNewerHolderVersion,
+  parseChecksumSidecar,
+  parseHolderVersionOutput,
+  parseSemver,
+  probeBinaryVersion,
+  resolveDefaultInstalledHolderBinary,
+  resolveDefaultShippedHolderBinary,
+  restartHolderViaSupervisor,
+  runBinarySelfTest,
+  verifyShippedBinaryChecksum,
+  type BinarySelfTestResult,
+  type ParsedSemver,
+} from './upgrade.js';
 export {
   ClaudeHolderProcess,
   HOLDER_SESSION_LABEL_PREFIX,

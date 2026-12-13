@@ -84,6 +84,14 @@ Default Job:
               exit $holder_status
             fi
 
+            # Run session-holder reattach tests against the oldest supported protocol (PA-292).
+            REQUIRE_HOLDER_COMPAT=1 ./scripts/holder-compat-test.sh
+            compat_status=$?
+            if [ $compat_status -ne 0 ]; then
+              echo "pa-holder oldest-protocol compatibility tests failed."
+              exit $compat_status
+            fi
+
             # `-p` is load-bearing: without it this pushes nothing and the
             # build still goes green. build.sh itself refuses to push unless
             # HEAD carries a release tag, so a branch build is a build-only

@@ -152,13 +152,33 @@ describe('Session holder config, settings, and protocol checks (PA-289)', () => 
     expect(SETTINGS_FIELDS.some((f) => String(f.key) === 'holderSocket')).toBe(false);
   });
 
-  it('checks holder wire protocol ranges using PA-61 negotiation semantics', () => {
-    expect(checkHolderProtocol({ min: 1, max: 1 }).compatible).toBe(true);
-    expect(checkHolderProtocol({ min: 1, max: 3 }).compatible).toBe(true);
+  it('checks holder wire protocol ranges (current and two previous additive versions)', () => {
+    expect(checkHolderProtocol({ min: 1, max: 1 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 1,
+    });
+    expect(checkHolderProtocol({ min: 1, max: 2 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 2,
+    });
+    expect(checkHolderProtocol({ min: 1, max: 3 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 2,
+    });
 
-    const below = checkHolderProtocol({ min: 2, max: 3 });
+    const below = checkHolderProtocol({ min: 3, max: 4 });
     expect(below.compatible).toBe(false);
     if (!below.compatible) expect(below.reason).toBe('below_min');
+
+    // Verify 3-version compatibility window (current + two previous) with a hypothetical v5 server.
+    expect(checkHolderProtocol({ min: 1, max: 2 }, { min: 3, max: 5 })).toMatchObject({
+      compatible: false,
+      reason: 'above_max',
+    });
+    expect(checkHolderProtocol({ min: 1, max: 3 }, { min: 3, max: 5 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 3,
+    });
 
     const unreachable = checkHolderProtocol(null);
     expect(unreachable.compatible).toBe(false);
@@ -498,8 +518,8 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder integration tests (PA-289)', (
         configured: true,
         reachable: true,
         compatible: true,
-        version: '0.1.0',
-        protocol: { min: 1, max: 1 },
+        version: '0.2.0',
+        protocol: { min: 1, max: 2 },
         processCount: 0,
       });
 

@@ -363,8 +363,21 @@ export interface BuildAppOptions {
   hostPlatform?: NodeJS.Platform;
   hostProfileLookupOpts?: ExecutableLookupOptions;
   findSystemdRunFn?: () => string | null;
-  /** PA-289 / PA-290: injectable overrides for the session holder service (e.g. supportedEngines, orphanGraceMs in tests). */
-  holderOptions?: Partial<Pick<HolderServiceOptions, 'supportedEngines' | 'probeTimeoutMs' | 'orphanGraceMs'>>;
+  /** PA-289 / PA-290 / PA-292: injectable overrides for the session holder service. */
+  holderOptions?: Partial<
+    Pick<
+      HolderServiceOptions,
+      | 'supportedEngines'
+      | 'probeTimeoutMs'
+      | 'orphanGraceMs'
+      | 'shippedBinPath'
+      | 'shippedVersionOverride'
+      | 'installedBinPath'
+      | 'idlePollIntervalMs'
+      | 'reconnectTimeoutMs'
+      | 'idleRestartHolder'
+    >
+  >;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -680,15 +693,21 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...options.desktopOptions,
   });
-  // PA-289: optional `pa-holder` session holder client/service. Unset or
-  // unreachable falls back cleanly to direct spawn without failing boot.
+  // PA-289 / PA-292: optional `pa-holder` session holder client/service. Unset
+  // or unreachable falls back cleanly to direct spawn without failing boot.
+  // Automatic in-place upgrade runs BEFORE `sessions.reattachHeldSessions()`
+  // so PA reattaches straight to the upgraded holder (keeping live children).
   const holder = new HolderService({
     socketPath: config.holderSocket ?? null,
     isEnabled: () => config.keepAgentsRunningAcrossRestarts,
+    isAutoUpgradeEnabled: () => config.upgradeHolderAutomatically,
+    db,
+    ...(config.holderShippedBin ? { shippedBinPath: config.holderShippedBin } : {}),
     logger: app.log,
     ...options.holderOptions,
   });
   await holder.probe();
+  await holder.maybeAutoUpgradeOnBoot();
   // `plannerChats` itself is constructed further down, once `sessions`,
   // `conversations`, and the transcript stores it needs for read-only tools
   // (PA-6 phase 3) exist.
@@ -2334,6 +2353,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     telegramBridge.stop();
     pageWatch.stop();
     ci.stop();
+    holder.stop();
 
     // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and
     // stop scheduling/accepting new triggers BEFORE closing shared browsers so

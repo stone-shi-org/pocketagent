@@ -1,11 +1,24 @@
-import {
-  negotiateProtocol,
-  type HostCompatibility,
-  type ProtocolRange,
+import type {
+  HostCompatibility,
+  ProtocolRange,
 } from '@pocketagent/protocol';
 
-/** Wire protocol version spoken by this PocketAgent holder client. */
-export const HOLDER_PROTOCOL_VERSION = 1;
+/** Latest wire protocol version spoken by this PocketAgent holder client. */
+export const HOLDER_PROTOCOL_VERSION = 2;
+
+/**
+ * Compatibility window (PA-292): holder protocol changes are strictly additive,
+ * and the server supports the current protocol version plus two previous versions.
+ */
+export const HOLDER_PROTOCOL_PREVIOUS_SUPPORTED = 2;
+export const HOLDER_PROTOCOL_MIN_SUPPORTED = Math.max(
+  1,
+  HOLDER_PROTOCOL_VERSION - HOLDER_PROTOCOL_PREVIOUS_SUPPORTED,
+);
+export const HOLDER_PROTOCOL_SUPPORTED_RANGE: ProtocolRange = {
+  min: HOLDER_PROTOCOL_MIN_SUPPORTED,
+  max: HOLDER_PROTOCOL_VERSION,
+};
 
 export type HolderSignalName =
   | 'SIGTERM'
@@ -20,14 +33,27 @@ export type HolderSignalName =
 
 export type HolderOutputStream = 'stdout' | 'stderr';
 
+export interface HolderWireLastUpgrade {
+  fromVersion: string;
+  toVersion: string;
+  processesKept: number;
+  upgradedAtMs: number;
+}
+
 export interface HolderHelloResponse {
   holderVersion: string;
   protocol: ProtocolRange;
+  /** Highest protocol version supported by both this server and the running holder. */
+  negotiatedProtocol: number;
   pid: number;
   processCount: number;
   maxProcesses: number;
   bufferBytes: number;
   exitRetentionSecs: number;
+  /** Protocol v2+: true when the holder can perform an in-place `execve` handoff. */
+  supportsInPlaceUpgrade: boolean;
+  /** Protocol v2+: most recent in-place upgrade performed by this holder process, if any. */
+  lastUpgrade: HolderWireLastUpgrade | null;
 }
 
 export interface HolderSpawnParams {
@@ -82,6 +108,18 @@ export interface HolderSignalResponse {
   alreadyExited: boolean;
 }
 
+export interface HolderUpgradeResult {
+  executing: true;
+  fromVersion: string;
+  toVersion: string;
+  processCount: number;
+}
+
+export interface HolderShutdownResponse {
+  shuttingDown: boolean;
+  exitCode: number;
+}
+
 export interface HolderOutputEvent {
   event: 'output';
   id: string;
@@ -114,11 +152,19 @@ export interface HolderDetachedEvent {
   reason: string;
 }
 
+export interface HolderUpgradeStartingEvent {
+  event: 'upgrade_starting';
+  fromVersion: string;
+  toVersion: string;
+  processCount: number;
+}
+
 export type HolderStreamEvent =
   | HolderOutputEvent
   | HolderReplayEndEvent
   | HolderExitEvent
-  | HolderDetachedEvent;
+  | HolderDetachedEvent
+  | HolderUpgradeStartingEvent;
 
 export class HolderError extends Error {
   override readonly name: string = 'HolderError';
@@ -140,26 +186,72 @@ export class HolderProtocolError extends HolderError {
   }
 }
 
+export type HolderProtocolCompatibility =
+  | {
+      readonly compatible: true;
+      readonly clientVersion: number;
+      readonly negotiatedVersion: number;
+      readonly hostRange: ProtocolRange;
+    }
+  | Extract<HostCompatibility, { compatible: false }>;
+
 /**
- * Checks whether this server's holder client (`HOLDER_PROTOCOL_VERSION`) falls
- * within the protocol range advertised by `pa-holder`'s `hello` response.
- * Reuses PA-61's pure `negotiateProtocol` helper so protocol-range checks
- * across PocketAgent share one definition.
+ * Checks whether `pa-holder`'s advertised protocol range intersects this
+ * server's supported range (`HOLDER_PROTOCOL_SUPPORTED_RANGE`: current plus
+ * two previous additive protocol versions, PA-292).
  */
-export function checkHolderProtocol(holderRange: ProtocolRange | null): HostCompatibility {
-  return negotiateProtocol(HOLDER_PROTOCOL_VERSION, holderRange);
+export function checkHolderProtocol(
+  holderRange: ProtocolRange | null,
+  serverRange: ProtocolRange = HOLDER_PROTOCOL_SUPPORTED_RANGE,
+): HolderProtocolCompatibility {
+  if (holderRange === null) {
+    return {
+      compatible: false,
+      reason: 'unreachable',
+      clientVersion: serverRange.max,
+      hostRange: null,
+    };
+  }
+  if (holderRange.min > serverRange.max) {
+    return {
+      compatible: false,
+      reason: 'below_min',
+      clientVersion: serverRange.max,
+      hostRange: holderRange,
+    };
+  }
+  if (holderRange.max < serverRange.min) {
+    return {
+      compatible: false,
+      reason: 'above_max',
+      clientVersion: serverRange.min,
+      hostRange: holderRange,
+    };
+  }
+  const negotiatedVersion = Math.min(serverRange.max, holderRange.max);
+  return {
+    compatible: true,
+    clientVersion: negotiatedVersion,
+    negotiatedVersion,
+    hostRange: holderRange,
+  };
 }
 
 export function describeHolderIncompatibility(
   compatibility: Extract<HostCompatibility, { compatible: false }>,
+  serverRange: ProtocolRange = HOLDER_PROTOCOL_SUPPORTED_RANGE,
 ): string {
   if (compatibility.reason === 'unreachable' || compatibility.hostRange === null) {
     return 'Session holder did not report a valid protocol range.';
   }
   const { min, max } = compatibility.hostRange;
-  const span = min === max ? `v${min}` : `v${min}–v${max}`;
+  const holderSpan = min === max ? `v${min}` : `v${min}–v${max}`;
+  const serverSpan =
+    serverRange.min === serverRange.max
+      ? `v${serverRange.min}`
+      : `v${serverRange.min}–v${serverRange.max}`;
   if (compatibility.reason === 'below_min') {
-    return `PocketAgent speaks holder protocol v${compatibility.clientVersion}, but pa-holder requires ${span}. Upgrade PocketAgent.`;
+    return `PocketAgent supports holder protocol ${serverSpan}, but pa-holder requires ${holderSpan}. Upgrade PocketAgent.`;
   }
-  return `PocketAgent speaks holder protocol v${compatibility.clientVersion}, but pa-holder only speaks ${span}. Upgrade pa-holder.`;
+  return `PocketAgent supports holder protocol ${serverSpan}, but pa-holder only speaks ${holderSpan}. Upgrade pa-holder.`;
 }

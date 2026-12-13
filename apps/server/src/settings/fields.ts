@@ -183,6 +183,9 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   // PA-289: keep supported coding agents running in `pa-holder` across PA restarts
   // (default on when a holder is available; applies to new sessions only, live).
   bool('keepAgentsRunningAcrossRestarts', 'keep_agents_running_across_restarts', true),
+  // PA-292: automatically upgrade `pa-holder` on boot when shipped version is newer
+  // (default on; human-only, live).
+  bool('upgradeHolderAutomatically', 'upgrade_holder_automatically', true),
 ] as unknown as readonly SettingsField[];
 
 export const RESTART_REQUIRED_KEYS: readonly string[] = SETTINGS_FIELDS.filter((f) => !f.live).map(

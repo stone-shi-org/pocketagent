@@ -113,6 +113,10 @@ run 'helper:windows:check (dotnet)' bash scripts/helper-windows-check.sh
 # Session holder daemon (Rust, PA-289): unit tests. Skips itself when cargo is absent.
 run 'holder:check (cargo)' bash scripts/holder-check.sh
 
+# Session holder oldest-supported protocol compatibility (PA-292): runs reattach tests
+# against protocol v1 when a pa-holder binary is available.
+run 'holder:compat (oldest supported protocol)' bash scripts/holder-compat-test.sh
+
 run 'pnpm lint' pnpm lint
 run 'pnpm typecheck' pnpm typecheck
 

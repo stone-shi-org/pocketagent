@@ -2587,6 +2587,9 @@ export class SessionManager {
       if (hpId && !(session instanceof OpencodeSession) && !(session instanceof CodexSession)) {
         void this.opts.holder?.forgetProcess(hpId);
       }
+      if (hpId) {
+        this.opts.holder?.notifyHeldSessionStopped();
+      }
       this.persist(session);
       // A dead session holds nothing, so its tree may now be free.
       this.notifyTreeIdle(session.spec.cwd);

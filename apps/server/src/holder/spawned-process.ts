@@ -320,6 +320,7 @@ export class HolderSpawnedProcess implements SpawnedProcess {
   }
 
   private handleEvent(event: HolderStreamEvent): void {
+    if (event.event === 'upgrade_starting') return;
     if (event.id !== this.holderProcessId) return;
     switch (event.event) {
       case 'output': {

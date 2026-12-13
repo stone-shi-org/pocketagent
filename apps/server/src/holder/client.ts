@@ -7,11 +7,14 @@ import {
   type HolderAttachResponse,
   type HolderHelloResponse,
   type HolderProcessSummary,
+  type HolderShutdownResponse,
   type HolderSignalName,
   type HolderSignalResponse,
   type HolderSpawnParams,
   type HolderSpawnResponse,
   type HolderStreamEvent,
+  type HolderUpgradeResult,
+  type HolderWireLastUpgrade,
 } from './protocol.js';
 
 export interface HolderClientOptions {
@@ -124,14 +127,33 @@ export class HolderClient {
     if (!compat.compatible) {
       throw new HolderProtocolError(compat, describeHolderIncompatibility(compat));
     }
+    const rawLastUpgrade = res.lastUpgrade as Record<string, unknown> | null | undefined;
+    let lastUpgrade: HolderWireLastUpgrade | null = null;
+    if (
+      rawLastUpgrade &&
+      typeof rawLastUpgrade === 'object' &&
+      typeof rawLastUpgrade.fromVersion === 'string' &&
+      typeof rawLastUpgrade.toVersion === 'string'
+    ) {
+      lastUpgrade = {
+        fromVersion: rawLastUpgrade.fromVersion,
+        toVersion: rawLastUpgrade.toVersion,
+        processesKept: Number(rawLastUpgrade.processesKept ?? 0),
+        upgradedAtMs: Number(rawLastUpgrade.upgradedAtMs ?? 0),
+      };
+    }
     return {
       holderVersion: String(res.holderVersion ?? ''),
       protocol: compat.hostRange,
+      negotiatedProtocol: compat.negotiatedVersion,
       pid: Number(res.pid ?? 0),
       processCount: Number(res.processCount ?? 0),
       maxProcesses: Number(res.maxProcesses ?? 0),
       bufferBytes: Number(res.bufferBytes ?? 0),
       exitRetentionSecs: Number(res.exitRetentionSecs ?? 0),
+      supportsInPlaceUpgrade:
+        compat.negotiatedVersion >= 2 && Boolean(res.supportsInPlaceUpgrade),
+      lastUpgrade,
     };
   }
 
@@ -210,16 +232,91 @@ export class HolderClient {
     await this.rpc({ op: 'forget', id });
   }
 
-  private rpc(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  /**
+   * Protocol v2: requests an in-place `execve` upgrade to `binaryPath`.
+   *
+   * On pre-exec refusal (`self_test_failed`, `invalid_binary`, `in_place_unavailable`,
+   * `unsupported_op`, `handoff_failed`) or `execve_failed`, rejects with the holder's
+   * `HolderError`. On successful `execve`, the holder emits `upgrade_starting` and the
+   * kernel closes the client socket atomically (`FD_CLOEXEC`), resolving with the
+   * handoff metadata so the caller can reconnect and verify `hello()`.
+   */
+  async upgrade(binaryPath: string, timeoutMs = 10_000): Promise<HolderUpgradeResult> {
+    if (this.closed) {
+      throw new HolderError('closed', 'Holder client connection is closed');
+    }
+
+    let startingInfo: HolderUpgradeResult | null = null;
+    const unsubEvent = this.onEvent((ev) => {
+      if (ev.event === 'upgrade_starting') {
+        startingInfo = {
+          executing: true,
+          fromVersion: ev.fromVersion,
+          toVersion: ev.toVersion,
+          processCount: ev.processCount,
+        };
+      }
+    });
+
+    try {
+      await this.rpc({ op: 'upgrade', binaryPath }, timeoutMs);
+      // If a mock or future holder sends an explicit ok response after upgrade_starting.
+      if (startingInfo) return startingInfo;
+      return {
+        executing: true,
+        fromVersion: '',
+        toVersion: '',
+        processCount: 0,
+      };
+    } catch (err) {
+      // Expected success signal for execve handoff: `upgrade_starting` arrived
+      // and then the kernel closed this FD_CLOEXEC socket atomically.
+      if (
+        startingInfo !== null &&
+        err instanceof HolderError &&
+        (err.code === 'socket_closed' || err.code === 'socket_error')
+      ) {
+        return startingInfo;
+      }
+      throw err;
+    } finally {
+      unsubEvent();
+    }
+  }
+
+  /**
+   * Protocol v2: requests graceful holder shutdown (used for idle-restart fallback
+   * with `onlyIfIdle: true` and `exitCode: 75` so systemd `Restart=on-failure`
+   * restarts the daemon onto the newly staged binary).
+   */
+  async shutdown(
+    opts: { onlyIfIdle?: boolean; exitCode?: number } = {},
+  ): Promise<HolderShutdownResponse> {
+    const res = await this.rpc({
+      op: 'shutdown',
+      ...(opts.onlyIfIdle !== undefined ? { onlyIfIdle: opts.onlyIfIdle } : {}),
+      ...(opts.exitCode !== undefined ? { exitCode: opts.exitCode } : {}),
+    });
+    return {
+      shuttingDown: Boolean(res.shuttingDown),
+      exitCode: Number(res.exitCode ?? 0),
+    };
+  }
+
+  private rpc(
+    payload: Record<string, unknown>,
+    timeoutOverrideMs?: number,
+  ): Promise<Record<string, unknown>> {
     if (this.closed) {
       return Promise.reject(new HolderError('closed', 'Holder client connection is closed'));
     }
     const reqId = `r${this.nextReqId++}`;
+    const effectiveTimeout = timeoutOverrideMs ?? this.timeoutMs;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId);
         reject(new HolderError('rpc_timeout', `Holder RPC timed out (${String(payload.op)})`));
-      }, this.timeoutMs);
+      }, effectiveTimeout);
 
       this.pending.set(reqId, { resolve, reject, timer });
 
@@ -321,6 +418,13 @@ export class HolderClient {
           event: 'detached',
           id,
           reason: typeof parsed.reason === 'string' ? parsed.reason : 'unknown',
+        };
+      case 'upgrade_starting':
+        return {
+          event: 'upgrade_starting',
+          fromVersion: typeof parsed.fromVersion === 'string' ? parsed.fromVersion : '',
+          toVersion: typeof parsed.toVersion === 'string' ? parsed.toVersion : '',
+          processCount: Number(parsed.processCount ?? 0),
         };
       default:
         return null;

@@ -619,6 +619,14 @@ export const RuntimeSettings = z.object({
    * Refused for MCP principals and the planner's `update_settings` tool.
    */
   keepAgentsRunningAcrossRestarts: z.boolean(),
+  /**
+   * PA-292: "Upgrade holder automatically". Default on (`true`). On boot,
+   * PocketAgent compares the shipped `pa-holder` binary version against the
+   * running holder (`hello`) and upgrades in place via `execve` (keeping live
+   * children), falling back to idle-restart when in-place upgrade is
+   * unavailable. Refused for MCP principals and the planner's `update_settings` tool.
+   */
+  upgradeHolderAutomatically: z.boolean(),
 });
 export type RuntimeSettings = z.infer<typeof RuntimeSettings>;
 

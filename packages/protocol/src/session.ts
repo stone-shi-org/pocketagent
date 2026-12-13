@@ -655,7 +655,49 @@ export const ConversationInfo = z.object({
 export type ConversationInfo = z.infer<typeof ConversationInfo>;
 
 /**
- * PA-289: Status of this host's `pa-holder` session holder daemon, reported on
+ * PA-292: Record of the most recent completed `pa-holder` upgrade.
+ */
+export const HolderLastUpgradeInfo = z.object({
+  fromVersion: z.string(),
+  toVersion: z.string(),
+  processesKept: z.number().int().nonnegative(),
+  method: z.enum(['in_place', 'idle_restart']),
+  upgradedAt: z.number().int(),
+});
+export type HolderLastUpgradeInfo = z.infer<typeof HolderLastUpgradeInfo>;
+
+/**
+ * PA-292: Why a newer shipped `pa-holder` version has not yet been applied.
+ */
+export const HolderUpgradePendingState = z.enum([
+  'pending_until_idle',
+  'refused',
+  'disabled',
+  'failed',
+]);
+export type HolderUpgradePendingState = z.infer<typeof HolderUpgradePendingState>;
+
+/**
+ * PA-292: Automatic `pa-holder` upgrade status reported on `HostHolderStatus`
+ * so Settings can show the last completed upgrade ("0.3 → 0.4, 12 processes kept")
+ * or why an upgrade is pending ("holder upgrade pending until idle", etc.).
+ */
+export const HolderUpgradeStatus = z.object({
+  /** Semver of the `pa-holder` binary shipped with this PocketAgent build, or null. */
+  shippedVersion: z.string().nullable(),
+  /** True when a newer shipped holder version is waiting to be applied. */
+  pending: z.boolean(),
+  /** Machine-readable reason when `pending` is true, or null. */
+  pendingState: HolderUpgradePendingState.nullable(),
+  /** Human-readable explanation when `pending` is true, or null. */
+  pendingReason: z.string().nullable(),
+  /** Most recent completed upgrade (persisted across restarts), or null. */
+  lastUpgrade: HolderLastUpgradeInfo.nullable(),
+});
+export type HolderUpgradeStatus = z.infer<typeof HolderUpgradeStatus>;
+
+/**
+ * PA-289 / PA-292: Status of this host's `pa-holder` session holder daemon, reported on
  * `GET /api/hosts` (behind auth) and Settings — NEVER on unauthenticated `/health`.
  */
 export const HostHolderStatus = z.object({
@@ -679,6 +721,8 @@ export const HostHolderStatus = z.object({
   orphanCount: z.number().int().nonnegative().optional(),
   /** Human-readable reason when configured but unreachable or incompatible. */
   error: z.string().nullable().optional(),
+  /** PA-292: Automatic holder upgrade status (last upgrade or pending reason). */
+  upgrade: HolderUpgradeStatus.optional(),
 });
 export type HostHolderStatus = z.infer<typeof HostHolderStatus>;
 
