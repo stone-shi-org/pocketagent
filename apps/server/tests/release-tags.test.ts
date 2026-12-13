@@ -163,7 +163,7 @@ describe("docker/build.sh's target table", () => {
     }
   });
 
-  it('keeps COPY --from=build and POCKETAGENT_BUILD_VERSION out of runtime-base/claude-base/all-base so tool layers stay cached', () => {
+  it('keeps prod-deps, holder-build, entrypoints, build dist, and POCKETAGENT_BUILD_VERSION out of runtime-base/claude-base/all-base so tool layers stay cached', () => {
     const dockerfile = fs.readFileSync(new URL('../../../docker/Dockerfile', import.meta.url), 'utf8');
     const stageRegex = /^FROM\s+\S+\s+AS\s+(\S+)\s*$/gm;
     const stages = [...dockerfile.matchAll(stageRegex)].map((m) => ({
@@ -184,11 +184,20 @@ describe("docker/build.sh's target table", () => {
 
     for (const base of ['runtime-base', 'claude-base', 'all-base']) {
       const body = bodyOf(base);
+      expect(body, `${base} must not copy from deps`).not.toContain('COPY --from=deps');
+      expect(body, `${base} must not copy from prod-deps`).not.toContain('COPY --from=prod-deps');
+      expect(body, `${base} must not copy from holder-build`).not.toContain('COPY --from=holder-build');
       expect(body, `${base} must not copy from build`).not.toContain('COPY --from=build');
+      expect(body, `${base} must not copy entrypoint scripts`).not.toContain('docker/docker-entrypoint.sh');
+      expect(body, `${base} must not copy holder runner shim`).not.toContain('docker/pa-holder-runner.sh');
       expect(body, `${base} must not depend on POCKETAGENT_BUILD_VERSION`).not.toContain('POCKETAGENT_BUILD_VERSION');
     }
     for (const target of ['runtime', 'claude', 'all']) {
       const body = bodyOf(target);
+      expect(body, `${target} must copy prod-deps`).toContain('COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules');
+      expect(body, `${target} must copy pa-holder`).toContain('COPY --from=holder-build --chown=root:root --chmod=0755 /build/target/release/pa-holder /usr/local/bin/pa-holder');
+      expect(body, `${target} must copy pa-holder-runner`).toContain('docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner');
+      expect(body, `${target} must copy docker-entrypoint.sh`).toContain('docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh');
       expect(body, `${target} must copy built server dist`).toContain('COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist');
       expect(body, `${target} must copy built web dist`).toContain('COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist');
       expect(body, `${target} must stamp POCKETAGENT_BUILD_VERSION`).toContain('ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}');

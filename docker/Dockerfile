@@ -50,20 +50,25 @@ WORKDIR /build
 COPY holder/Cargo.toml holder/Cargo.lock ./
 COPY holder/src ./src
 
-RUN cargo rustc --release --bin pa-holder -- -C target-feature=+crt-static \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    cargo rustc --release --bin pa-holder -- -C target-feature=+crt-static \
     && /build/target/release/pa-holder --self-test
 
 # ---------------------------------------------------------------------------
-# deps — the full dependency tree, with the toolchain the native modules need
+# node-toolchain — Node 22 + corepack pnpm + native module build toolchain
 # ---------------------------------------------------------------------------
-# Separate from `build` so a source-only change does not re-run `pnpm install`.
-FROM ${NODE_IMAGE} AS deps
+# Shared between `deps`, `hub-deps`, and `runtime-base` (which copies only
+# `/usr/local` for Node/npm/pnpm). Keeping manifests and `pnpm install` out of
+# this stage guarantees `runtime-base` never waits on or depends on `deps`.
+FROM ${NODE_IMAGE} AS node-toolchain
 
 # Corepack resolves the exact pnpm named in package.json's `packageManager`
 # field, so the image cannot drift from what the repo is developed against.
 # The prompt suppression is required because a build has no tty to answer it.
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 ENV PNPM_HOME=/pnpm
+ENV PNPM_STORE_DIR=/pnpm/store
 ENV CI=true
 
 RUN apt-get -o Acquire::Retries=3 update \
@@ -75,6 +80,12 @@ RUN apt-get -o Acquire::Retries=3 update \
     && corepack enable pnpm
 
 WORKDIR /app
+
+# ---------------------------------------------------------------------------
+# deps — the full dependency tree, with the toolchain the native modules need
+# ---------------------------------------------------------------------------
+# Separate from `build` so a source-only change does not re-run `pnpm install`.
+FROM node-toolchain AS deps
 
 # Manifests and pnpm patches only, so this layer is reused until a dependency actually changes.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -89,7 +100,8 @@ COPY packages/node-kit/package.json packages/node-kit/
 # `allowBuilds` in pnpm-workspace.yaml is what permits node-pty,
 # better-sqlite3 and esbuild to run their build scripts; without the toolchain
 # above this install fails rather than falling back to a prebuild.
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
 # ---------------------------------------------------------------------------
 # build — protocol -> server -> web, in that order
@@ -116,21 +128,24 @@ RUN pnpm build:docker
 # the runtime image deliberately has no compiler.
 FROM deps AS prod-deps
 
-RUN pnpm install --frozen-lockfile --prod
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod
 
 # ---------------------------------------------------------------------------
-# runtime-base — OS packages, user, Oh-My-Zsh, and production node_modules
+# runtime-base — static OS packages, Node toolchain, user, and Oh-My-Zsh
 # ---------------------------------------------------------------------------
-# Kept strictly free of `COPY --from=build` and `POCKETAGENT_BUILD_VERSION` so
-# `claude-base` and `all-base` (apt tooling, agent CLIs, Playwright/Chromium,
-# LibreOffice) remain 100% cached across ordinary application code commits.
+# Kept strictly free of `prod-deps`, `holder-build`, `build`, entrypoint
+# scripts, and `POCKETAGENT_BUILD_VERSION` so `claude-base` and `all-base`
+# (apt tooling, agent CLIs, Playwright/Chromium, LibreOffice) remain 100%
+# cached across application code, dependency/lockfile, holder, and release
+# version commits.
 # Ubuntu 26.04 LTS (PA-79), glibc-based for node-pty, better-sqlite3, and agent
-# binaries (agy, etc.). Node 22 and npm/corepack/pnpm are copied from the deps
-# stage so the runtime receives the exact official Node toolchain without
-# pulling compilers into the runtime image.
+# binaries (agy, etc.). Node 22 and npm/corepack/pnpm are copied from
+# `node-toolchain` so the runtime receives the exact official Node toolchain
+# without pulling compilers into the runtime image.
 FROM ${SERVER_BASE_IMAGE} AS runtime-base
 
-COPY --from=deps /usr/local /usr/local
+COPY --from=node-toolchain /usr/local /usr/local
 
 # Every package here is required by something the server actually does:
 #   ca-certificates  TLS to the agent APIs and MCP endpoints
@@ -280,28 +295,6 @@ RUN install -d -o pocketagent -g pocketagent -m 0755 /data \
     && install -d -o pocketagent -g pocketagent -m 0700 /run/pocketagent
 
 WORKDIR /app
-
-# The repo layout is preserved deliberately. config/index.ts derives REPO_ROOT
-# as `resolve(dirname(import.meta.url), '../../../..')`, so `dist/config/` must
-# sit four levels below the root for REPO_ROOT to be /app. Flattening the tree
-# (as `pnpm deploy` does) silently re-points REPO_ROOT at `/`, taking .env
-# loading, the webDist default and the data-dir default with it.
-COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
-COPY --from=prod-deps --chown=root:root /app/apps/server/node_modules ./apps/server/node_modules
-COPY --from=prod-deps --chown=root:root /app/apps/web/node_modules ./apps/web/node_modules
-COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./packages/protocol/node_modules
-# PA-66: `@pocketagent/node-kit` is a workspace dependency of the server, so
-# omitting it here is not a smaller image, it is a server that cannot resolve
-# `crypto/secret-box` at boot.
-COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
-
-# PA-289 / PA-293: the static pa-holder binary and the runner shim. Both change
-# only when `holder/` or the shim changes, so this stays cached across ordinary
-# application commits like the rest of runtime-base.
-COPY --from=holder-build --chown=root:root /build/target/release/pa-holder /usr/local/bin/pa-holder
-COPY --chown=root:root docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner
-COPY --chown=root:root docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/pa-holder /usr/local/bin/pa-holder-runner /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8787
 
@@ -551,11 +544,28 @@ RUN /usr/local/libexec/pa-apt-consistent sh -c ' \
 # ---------------------------------------------------------------------------
 # Final backend targets (runtime / claude / all)
 # ---------------------------------------------------------------------------
-# Built artifacts (`dist/`) and `POCKETAGENT_BUILD_VERSION` are layered last on
-# top of each pre-cached base stage so code-only commits only rebuild and push
-# these tiny application layers instead of reinstalling apt packages, CLIs,
-# Chromium, and LibreOffice.
+# Production `node_modules`, the static `pa-holder` binary + entrypoint shims,
+# built `dist/` artifacts, and `POCKETAGENT_BUILD_VERSION` are all layered last
+# on top of each pre-cached base stage (`runtime-base`, `claude-base`,
+# `all-base`). That way code, dependency/lockfile, holder, entrypoint, and
+# release version commits never invalidate the slow apt, agent CLI, Chromium,
+# or LibreOffice layers.
+#
+# The repo layout is preserved deliberately: config/index.ts derives REPO_ROOT
+# as `resolve(dirname(import.meta.url), '../../../..')`, so `dist/config/` must
+# sit four levels below `/app`. Flattening the tree (as `pnpm deploy` does)
+# silently re-points REPO_ROOT at `/`.
+# PA-66: `@pocketagent/node-kit` is a workspace dependency of the server, so
+# its `node_modules` directory is copied alongside the other workspace trees.
 FROM runtime-base AS runtime
+COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/server/node_modules ./apps/server/node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/web/node_modules ./apps/web/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./packages/protocol/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
+COPY --from=holder-build --chown=root:root --chmod=0755 /build/target/release/pa-holder /usr/local/bin/pa-holder
+COPY --chown=root:root --chmod=0755 docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner
+COPY --chown=root:root --chmod=0755 docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=build --chown=root:root /app/package.json ./package.json
 COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
 COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
@@ -571,6 +581,14 @@ ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
 ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
 
 FROM claude-base AS claude
+COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/server/node_modules ./apps/server/node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/web/node_modules ./apps/web/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./packages/protocol/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
+COPY --from=holder-build --chown=root:root --chmod=0755 /build/target/release/pa-holder /usr/local/bin/pa-holder
+COPY --chown=root:root --chmod=0755 docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner
+COPY --chown=root:root --chmod=0755 docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=build --chown=root:root /app/package.json ./package.json
 COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
 COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
@@ -584,6 +602,14 @@ ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
 ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
 
 FROM all-base AS all
+COPY --from=prod-deps --chown=root:root /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/server/node_modules ./apps/server/node_modules
+COPY --from=prod-deps --chown=root:root /app/apps/web/node_modules ./apps/web/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./packages/protocol/node_modules
+COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
+COPY --from=holder-build --chown=root:root --chmod=0755 /build/target/release/pa-holder /usr/local/bin/pa-holder
+COPY --chown=root:root --chmod=0755 docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner
+COPY --chown=root:root --chmod=0755 docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=build --chown=root:root /app/package.json ./package.json
 COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
 COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
@@ -615,21 +641,7 @@ ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
 # On the toolchain base rather than the runtime one for the same reason
 # `prod-deps` is: better-sqlite3 is a native module, and the runtime image
 # deliberately has no compiler.
-FROM ${NODE_IMAGE} AS hub-deps
-
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-ENV PNPM_HOME=/pnpm
-ENV CI=true
-
-RUN apt-get -o Acquire::Retries=3 update \
-    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        python3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && corepack enable pnpm
-
-WORKDIR /app
+FROM node-toolchain AS hub-deps
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches/ patches/
@@ -640,7 +652,8 @@ COPY apps/extension/package.json apps/extension/
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/node-kit/package.json packages/node-kit/
 
-RUN pnpm install --frozen-lockfile --prod --filter '@pocketagent/hub...'
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod --filter '@pocketagent/hub...'
 
 # `node-kit` has no runtime dependencies — it only uses `node:crypto` — so a
 # --prod install creates no directory for it and the COPY below would fail on
