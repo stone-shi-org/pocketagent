@@ -66,6 +66,12 @@ export interface SessionRow {
   explicit_skip_permissions?: number;
   /** PA-199 / PA-169: 1 when this session was started with Hub Fleet MCP attached. */
   attach_fleet_mcp?: number;
+  /**
+   * PA-289: `pa-holder` process id when this session runs in held mode
+   * (survives PocketAgent restarts), or `null` for direct mode. Single source
+   * of truth read by boot reconcile, drain blockers, PA-199, and UI.
+   */
+  holder_process_id?: string | null;
 }
 
 export interface AuthSessionRow {
@@ -2679,6 +2685,11 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // PA-281 (Notes Annotations 1/5): derived per-vault annotation index tables.
   NOTE_ANNOTATION_INDEX_DDL,
+  // PA-289: per-session holder process id (null = direct, non-null = held by pa-holder).
+  `
+  ALTER TABLE sessions ADD COLUMN holder_process_id TEXT;
+  CREATE INDEX IF NOT EXISTS idx_sessions_holder_process_id ON sessions (holder_process_id);
+  `,
 ];
 
 /**
@@ -3432,6 +3443,11 @@ export function openDatabase(databasePath: string): Db {
   if (pa199SessionColumns.size > 0) {
     for (const { column, ddl } of PA199_SESSION_COLUMNS) {
       if (!pa199SessionColumns.has(column)) db.exec(ddl);
+    }
+    // PA-289: positional-migration guard for `sessions.holder_process_id`.
+    if (!pa199SessionColumns.has('holder_process_id')) {
+      db.exec('ALTER TABLE sessions ADD COLUMN holder_process_id TEXT');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_holder_process_id ON sessions (holder_process_id)');
     }
   }
   // PA-199 (Round 6 Nit 2): persist `failed_reason` on `session_prompt_queue`

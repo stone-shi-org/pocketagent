@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DesktopControlSection, ProcessBackendSection } from './SettingsPage.js';
+import { DesktopControlSection, ProcessBackendSection, SessionHolderSection } from './SettingsPage.js';
 import { WINDOWS_NO_TMUX_REASON } from '../hosts/host-profile.js';
 
 const baseSettings = {
@@ -217,5 +217,99 @@ describe('DesktopControlSection (PA-278)', () => {
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Screen Recording');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Accessibility');
     expect(missingPermHtml).not.toContain('disabled=""');
+  });
+});
+
+describe('SessionHolderSection (PA-289)', () => {
+  it('shows Not configured when POCKETAGENT_HOLDER_SOCKET is unset and hides Stop all button', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: false,
+            reachable: false,
+            compatible: false,
+            version: null,
+            protocol: null,
+            processCount: 0,
+            heldSessions: 0,
+            directSessions: 2,
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Session Holder');
+    expect(html).toContain('Not configured');
+    expect(html).toContain('0 held');
+    expect(html).toContain('2 direct');
+    expect(html).toContain('Keep agents running across restarts');
+    expect(html).not.toContain('Stop all held agents');
+  });
+
+  it('shows connected holder status, held/direct counts, behaviour notice, and Stop all held agents button', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.0',
+            protocol: { min: 1, max: 1 },
+            processCount: 3,
+            heldSessions: 2,
+            directSessions: 1,
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Connected (0.1.0, protocol v1)');
+    expect(html).toContain('3 processes owned by pa-holder');
+    expect(html).toContain('2 held');
+    expect(html).toContain('1 direct');
+    expect(html).toContain('Stopping PocketAgent does not stop held agents');
+    expect(html).toContain('Stop all held agents');
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it('shows Unreachable fallback notice when holder socket cannot be reached', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: false,
+            compatible: false,
+            version: null,
+            protocol: null,
+            processCount: 0,
+            heldSessions: 0,
+            directSessions: 1,
+            error: 'Could not connect to holder socket: ENOENT',
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Unreachable');
+    expect(html).toContain('ENOENT');
+    expect(html).not.toContain('Stop all held agents');
   });
 });

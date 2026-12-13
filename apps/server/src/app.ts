@@ -146,6 +146,7 @@ import { PromptHistoryStore } from './prompt-history/store.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
+import { HolderService, type HolderServiceOptions } from './holder/index.js';
 import { GeminiLiveService } from './planner/gemini-live.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
 import { TelegramLinksStore } from './telegram/links-store.js';
@@ -361,6 +362,8 @@ export interface BuildAppOptions {
   hostPlatform?: NodeJS.Platform;
   hostProfileLookupOpts?: ExecutableLookupOptions;
   findSystemdRunFn?: () => string | null;
+  /** PA-289: injectable overrides for the session holder service (e.g. supportedEngines in tests). */
+  holderOptions?: Partial<Pick<HolderServiceOptions, 'supportedEngines' | 'probeTimeoutMs'>>;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -676,6 +679,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...options.desktopOptions,
   });
+  // PA-289: optional `pa-holder` session holder client/service. Unset or
+  // unreachable falls back cleanly to direct spawn without failing boot.
+  const holder = new HolderService({
+    socketPath: config.holderSocket ?? null,
+    isEnabled: () => config.keepAgentsRunningAcrossRestarts,
+    logger: app.log,
+    ...options.holderOptions,
+  });
+  await holder.probe();
   // `plannerChats` itself is constructed further down, once `sessions`,
   // `conversations`, and the transcript stores it needs for read-only tools
   // (PA-6 phase 3) exist.
@@ -791,6 +803,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     getNoteVaultPaths: () => notesVaults.getVaultPaths(),
     getHostProfile: () => getHostProfile(),
     getDesktopControl: () => desktop.cachedStatus(),
+    getHolderStatus: () => holder.getStatus(sessions.sessionModeCounts()),
     platform: hostPlatform,
   });
   const worktrees = new WorktreeService({ workspaces });
@@ -1429,6 +1442,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     browserMcpAttach,
     browserController,
     desktop,
+    holder,
     desktopMcpAttach,
     webhookRouting,
     pageWatchTokens,

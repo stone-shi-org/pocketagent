@@ -180,6 +180,9 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   bool('durableTurnsUnattendedEnabled', 'durable_turns_unattended_enabled', true),
   // PA-278: host-level opt-in for native desktop control (off by default, live).
   bool('desktopControlEnabled', 'desktop_control_enabled', true),
+  // PA-289: keep supported coding agents running in `pa-holder` across PA restarts
+  // (default on when a holder is available; applies to new sessions only, live).
+  bool('keepAgentsRunningAcrossRestarts', 'keep_agents_running_across_restarts', true),
 ] as unknown as readonly SettingsField[];
 
 export const RESTART_REQUIRED_KEYS: readonly string[] = SETTINGS_FIELDS.filter((f) => !f.live).map(

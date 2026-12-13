@@ -376,6 +376,12 @@ export class SessionManager {
   private readonly shutdownInterruptedIds = new Set<string>();
   /** PA-199: creation-time caller opt-in (`input.skipPermissions === true` only, excluding global/forced). */
   private readonly explicitSkipPermissionsBySession = new Map<string, boolean>();
+  /**
+   * PA-289: per-session holder process id (`null` = direct, string = held in
+   * `pa-holder`). Persisted onto `sessions.holder_process_id` as the single
+   * source of truth read by boot reconcile, drain blockers, PA-199, and UI.
+   */
+  private readonly holderProcessIds = new Map<string, string | null>();
   private readonly pendingTurnContext = new Map<string, SessionTurnContext>();
   private readonly lastTurnContext = new Map<string, SessionTurnContext>();
   private readonly currentEffort = new Map<string, { set: boolean; value: string | null }>();
@@ -3358,6 +3364,37 @@ export class SessionManager {
     return count;
   }
 
+  /**
+   * PA-289: live session counts split by mode (`held` = backed by `pa-holder`,
+   * `direct` = spawned directly under PocketAgent).
+   */
+  sessionModeCounts(): { held: number; direct: number } {
+    let held = 0;
+    let direct = 0;
+    for (const session of this.live.values()) {
+      if (session.status !== 'running' && session.status !== 'starting') continue;
+      if (this.getHolderProcessId(session.id) !== null) held += 1;
+      else direct += 1;
+    }
+    return { held, direct };
+  }
+
+  /** PA-289: read the recorded holder process id (`null` = direct) for a session. */
+  getHolderProcessId(id: string): string | null {
+    return this.holderProcessIds.get(id) ?? null;
+  }
+
+  /**
+   * PA-289: record a session's holder process id (`null` = direct) both in
+   * memory and on its SQLite session row.
+   */
+  setHolderProcessId(id: string, holderProcessId: string | null): void {
+    this.holderProcessIds.set(id, holderProcessId);
+    this.opts.db
+      .prepare('UPDATE sessions SET holder_process_id = ? WHERE id = ?')
+      .run(holderProcessId, id);
+  }
+
   /** PA-20 Phase 2: flip a session's live-listen/talk-back toggle. */
   setVoiceModeEnabled(id: string, enabled: boolean): void {
     if (enabled) this.voiceModeSessions.add(id);
@@ -3566,6 +3603,8 @@ export class SessionManager {
       browserMcpAttached: 'browserMcpAttached' in session && session.browserMcpAttached === true,
       // PA-278: disclosed in the session header on every visit while the session lives.
       desktopMcpAttached: 'desktopMcpAttached' in session && session.desktopMcpAttached === true,
+      // PA-289: recorded mode (holder process id or null = direct).
+      holderProcessId: this.getHolderProcessId(session.id),
       providerDisclosure: this.opts.agents.get(session.spec.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(session.spec.agent)),
       ...((session instanceof AgySession || session instanceof StructuredSession) &&
@@ -3664,6 +3703,7 @@ export class SessionManager {
       adoptTargetId: row.adopt_target_id,
       adoptSessionName: row.adopt_target_id ? extractSessionNameFromArgsJson(row.args_json) : null,
       plannerChatId: row.planner_chat_id ?? null,
+      holderProcessId: row.holder_process_id ?? null,
       skipPermissionsEnabled: row.skip_permissions === 1,
       providerDisclosure: this.opts.agents.get(row.agent)?.providerDisclosure ?? null,
       approvalDisclosure: resolveApprovalDisclosure(this.opts.agents.get(row.agent)),
@@ -3732,8 +3772,9 @@ export class SessionManager {
             cols, rows, exit_code, exit_signal, created_at, started_at, ended_at,
             last_activity_at, backend, external_id, transport, agent_session_id,
             skip_permissions, adopt_target_id, planner_chat_id,
-            model, effort, effort_set, mode, explicit_skip_permissions, attach_fleet_mcp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            model, effort, effort_set, mode, explicit_skip_permissions, attach_fleet_mcp,
+            holder_process_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -3771,6 +3812,7 @@ export class SessionManager {
         restore.mode,
         restore.explicitSkipPermissions,
         restore.attachFleetMcp,
+        this.getHolderProcessId(session.id),
       );
   }
 
@@ -3798,7 +3840,8 @@ export class SessionManager {
                 effort = CASE WHEN ? = 1 THEN ? ELSE effort END,
                 effort_set = MAX(effort_set, ?),
                 mode = COALESCE(?, mode),
-                attach_fleet_mcp = MAX(attach_fleet_mcp, ?)
+                attach_fleet_mcp = MAX(attach_fleet_mcp, ?),
+                holder_process_id = COALESCE(?, holder_process_id)
           WHERE id = ?`,
       )
       .run(
@@ -3834,6 +3877,7 @@ export class SessionManager {
         restore.effortSet,
         restore.mode,
         restore.attachFleetMcp,
+        this.getHolderProcessId(session.id),
         session.id,
       );
   }
@@ -3881,6 +3925,7 @@ export class SessionManager {
         this.pendingTurnContext.delete(id);
         this.lastTurnContext.delete(id);
         this.explicitSkipPermissionsBySession.delete(id);
+        this.holderProcessIds.delete(id);
         this.sessionModels.delete(id);
         // A dead session's voice mode is definitionally off — nothing is
         // listening for it anymore — and `rowToInfo` (used once it's out of

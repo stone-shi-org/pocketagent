@@ -193,6 +193,14 @@ export const SessionInfo = z.object({
    */
   desktopMcpAttached: z.boolean().optional(),
   /**
+   * PA-289: holder process id when this session is owned by `pa-holder`
+   * (held mode, survives PocketAgent restarts), or `null` when spawned
+   * directly under PocketAgent (direct mode). Recorded once on the session row
+   * and read as the single source of truth by boot reconcile, drain blockers,
+   * PA-199, and UI. Optional so older servers' frames still parse (absent = direct).
+   */
+  holderProcessId: z.string().nullable().optional(),
+  /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
    * like `skipPermissionsEnabled` — a client turns it on/off per chat, so
@@ -613,6 +621,32 @@ export const ConversationInfo = z.object({
 export type ConversationInfo = z.infer<typeof ConversationInfo>;
 
 /**
+ * PA-289: Status of this host's `pa-holder` session holder daemon, reported on
+ * `GET /api/hosts` (behind auth) and Settings — NEVER on unauthenticated `/health`.
+ */
+export const HostHolderStatus = z.object({
+  /** True when `POCKETAGENT_HOLDER_SOCKET` was configured at boot. */
+  configured: z.boolean(),
+  /** True when the holder answered `hello` over its Unix socket. */
+  reachable: z.boolean(),
+  /** True when the holder's protocol range is compatible with this server. */
+  compatible: z.boolean(),
+  /** Holder binary semver, or null when unreachable. */
+  version: z.string().nullable(),
+  /** Holder wire-protocol version range, or null when unreachable. */
+  protocol: ProtocolRange.nullable(),
+  /** Number of live processes currently owned by the holder. */
+  processCount: z.number().int().nonnegative(),
+  /** Live PocketAgent sessions backed by the holder (`holder_process_id != null`). */
+  heldSessions: z.number().int().nonnegative(),
+  /** Live PocketAgent sessions running directly (`holder_process_id == null`). */
+  directSessions: z.number().int().nonnegative(),
+  /** Human-readable reason when configured but unreachable or incompatible. */
+  error: z.string().nullable().optional(),
+});
+export type HostHolderStatus = z.infer<typeof HostHolderStatus>;
+
+/**
  * A machine that PocketAgent can run agents on.
  *
  * On a backend, GET /api/hosts answers with itself. When fronted by a Hub
@@ -698,6 +732,12 @@ export const HostInfo = z.object({
    * Optional so older backends remain compatible.
    */
   desktopControl: HostCapabilityDesktopControl.optional(),
+  /**
+   * PA-289: Session holder daemon (`pa-holder`) reachability, version, protocol
+   * range, process count, and live held vs direct session counts. Exposed on
+   * authenticated `GET /api/hosts` / Settings only — never on `/health`.
+   */
+  holder: HostHolderStatus.optional(),
 });
 export type HostInfo = z.infer<typeof HostInfo>;
 

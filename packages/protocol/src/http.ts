@@ -468,6 +468,8 @@ export const FixedServerInfo = z.object({
   isNetworkExposed: z.boolean(),
   /** PA-228: true when `POCKETAGENT_CODE_SERVER_SOCKET` enables the auth-gated `/code/` proxy. */
   codeServerProxyEnabled: z.boolean().optional(),
+  /** PA-289: true when `POCKETAGENT_HOLDER_SOCKET` was configured at boot. */
+  holderSocketConfigured: z.boolean().optional(),
 });
 export type FixedServerInfo = z.infer<typeof FixedServerInfo>;
 
@@ -609,6 +611,14 @@ export const RuntimeSettings = z.object({
    * `update_settings`.
    */
   desktopControlEnabled: z.boolean(),
+  /**
+   * PA-289: "Keep agents running across restarts". Default on when a session
+   * holder (`pa-holder`) is available; off causes new sessions to spawn
+   * directly under PocketAgent even when a holder is present. Applies to new
+   * sessions only (already-running sessions keep the mode they started with).
+   * Refused for MCP principals and the planner's `update_settings` tool.
+   */
+  keepAgentsRunningAcrossRestarts: z.boolean(),
 });
 export type RuntimeSettings = z.infer<typeof RuntimeSettings>;
 

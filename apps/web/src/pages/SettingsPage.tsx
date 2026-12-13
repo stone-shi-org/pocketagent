@@ -16,6 +16,7 @@ import {
 } from '../hosts/host-profile.js';
 import { ApiError } from '../api/client.js';
 import { Icon, type IconName } from '../components/Icon.js';
+import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CustomClaudeProvidersSection } from '../components/CustomClaudeProvidersSection.js';
 import { CiServersSection } from '../components/CiServersSection.js';
 import { CodingAgentsSection } from '../components/CodingAgentsSection.js';
@@ -81,6 +82,14 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
   // there is the Hub's, not this host's.
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const serverVersion = hostInfo?.version ?? null;
+  const refreshHostInfo = useCallback(async () => {
+    try {
+      const response = await api.listHosts();
+      setHostInfo(response.hosts[0] ?? null);
+    } catch {
+      // Non-fatal; settings form can still load.
+    }
+  }, [api]);
   useEffect(() => {
     let cancelled = false;
     api
@@ -631,6 +640,19 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             saveDebounced={saveDebounced}
           />
 
+          <SessionHolderSection
+            enabled={settings.keepAgentsRunningAcrossRestarts}
+            hostInfo={hostInfo}
+            busy={busy('keepAgentsRunningAcrossRestarts')}
+            onToggle={(v) => saveNow('keepAgentsRunningAcrossRestarts', v)}
+            onStopAllHeld={async () => {
+              const res = await api.stopAllHeldAgents();
+              await refreshHostInfo();
+              return res;
+            }}
+            onApiError={onApiError}
+          />
+
           <DesktopControlSection
             enabled={settings.desktopControlEnabled}
             hostInfo={hostInfo}
@@ -1104,6 +1126,165 @@ export function BoolRow({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * PA-289: Session Holder (`pa-holder`) status, runtime mode toggle
+ * ("Keep agents running across restarts"), held vs direct live session counts,
+ * and confirmed "Stop all held agents" action.
+ *
+ * Exported standalone so SettingsPage.test.tsx can verify unconfigured,
+ * reachable, unreachable, and incompatible states directly.
+ */
+export function SessionHolderSection({
+  enabled,
+  hostInfo,
+  busy,
+  onToggle,
+  onStopAllHeld,
+  onApiError,
+}: {
+  enabled: boolean;
+  hostInfo: { holder?: HostInfo['holder'] } | null | undefined;
+  busy: boolean;
+  onToggle: (value: boolean) => void;
+  onStopAllHeld: () => Promise<{ stoppedCount: number; processIds: string[] }>;
+  onApiError: (error: unknown) => void;
+}): JSX.Element {
+  const holder = hostInfo?.holder;
+  const [confirmingStopAll, setConfirmingStopAll] = useState(false);
+  const [stoppingAll, setStoppingAll] = useState(false);
+  const [stopMessage, setStopMessage] = useState<string | null>(null);
+  const [stopError, setStopError] = useState<string | null>(null);
+
+  const protocolLabel = holder?.protocol
+    ? holder.protocol.min === holder.protocol.max
+      ? `v${holder.protocol.min}`
+      : `v${holder.protocol.min}–v${holder.protocol.max}`
+    : null;
+
+  let statusLabel = 'Not configured';
+  let statusDetail =
+    'POCKETAGENT_HOLDER_SOCKET is unset. Every session spawns directly under PocketAgent.';
+  if (holder?.configured) {
+    if (holder.reachable && holder.compatible) {
+      statusLabel = `Connected (${holder.version ?? 'unknown'}, protocol ${protocolLabel ?? '?'})`;
+      statusDetail = `${holder.processCount} ${holder.processCount === 1 ? 'process' : 'processes'} owned by pa-holder.`;
+    } else if (holder.reachable && !holder.compatible) {
+      statusLabel = 'Protocol incompatible';
+      statusDetail =
+        holder.error ??
+        'pa-holder is running an incompatible wire protocol version. New sessions fall back to direct spawn.';
+    } else {
+      statusLabel = 'Unreachable';
+      statusDetail =
+        holder.error ??
+        'Could not reach pa-holder over its Unix socket. New sessions fall back to direct spawn.';
+    }
+  }
+
+  const heldSessions = holder?.heldSessions ?? 0;
+  const directSessions = holder?.directSessions ?? 0;
+  const holderReady = Boolean(holder?.configured && holder.reachable && holder.compatible);
+
+  async function confirmStopAll(): Promise<void> {
+    setStoppingAll(true);
+    setStopError(null);
+    setStopMessage(null);
+    try {
+      const res = await onStopAllHeld();
+      setConfirmingStopAll(false);
+      setStopMessage(
+        res.stoppedCount === 0
+          ? 'No running held processes were found.'
+          : `Stopped ${res.stoppedCount} held ${res.stoppedCount === 1 ? 'process' : 'processes'}. Direct sessions were not affected.`,
+      );
+    } catch (err) {
+      onApiError(err);
+      setStopError(err instanceof ApiError ? err.message : 'Could not stop held agents.');
+      setConfirmingStopAll(false);
+    } finally {
+      setStoppingAll(false);
+    }
+  }
+
+  return (
+    <SectionCard
+      title="Session Holder"
+      icon="server"
+      desc="Keeps supported coding agent processes running inside pa-holder across PocketAgent restarts. Stopping PocketAgent does not stop held agents — stop the holder too (systemctl --user stop pocketagent-holder, or docker compose down) to stop everything."
+    >
+      <div className="settings-row">
+        <div className="settings-row-main">
+          <div className="settings-row-info">
+            <span className="settings-row-label">Holder status</span>
+            <p className="transport-hint">
+              <strong>{statusLabel}</strong> — {statusDetail}
+            </p>
+            <p className="transport-hint">
+              Live sessions: <strong>{heldSessions} held</strong> ·{' '}
+              <strong>{directSessions} direct</strong>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <BoolRow
+        label="Keep agents running across restarts"
+        help="Default on when a session holder is available. Turning this off forces new sessions to spawn directly under PocketAgent even with a holder running (already-running sessions keep the mode they started with). Engines join held mode as their reattach support lands; native terminal sessions stay on tmux."
+        checked={enabled}
+        busy={busy}
+        onChange={onToggle}
+      />
+
+      {stopError && (
+        <div className="error-box" role="alert">
+          {stopError}
+        </div>
+      )}
+      {stopMessage && (
+        <div className="notice inline info" role="status">
+          {stopMessage}
+        </div>
+      )}
+
+      {holderReady && (
+        <div className="settings-row">
+          <div className="settings-row-main">
+            <div className="settings-row-info">
+              <span className="settings-row-label">Stop all held agents</span>
+              <p className="transport-hint">
+                Sends SIGTERM (then SIGKILL) to every live process owned by <code>pa-holder</code>.
+                Direct PocketAgent sessions are not touched.
+              </p>
+            </div>
+            <div className="settings-row-control">
+              <button
+                type="button"
+                className="danger"
+                disabled={stoppingAll || (holder?.processCount ?? 0) === 0}
+                onClick={() => setConfirmingStopAll(true)}
+              >
+                {stoppingAll ? 'Stopping…' : 'Stop all held agents'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmingStopAll && (
+        <ConfirmDialog
+          title="Stop all held agents?"
+          body={`This will terminate ${holder?.processCount ?? 0} live process${(holder?.processCount ?? 0) === 1 ? '' : 'es'} currently owned by pa-holder. Direct PocketAgent sessions will keep running.`}
+          confirmLabel={stoppingAll ? 'Stopping…' : 'Stop all held agents'}
+          danger
+          busy={stoppingAll}
+          onConfirm={() => void confirmStopAll()}
+          onCancel={() => setConfirmingStopAll(false)}
+        />
+      )}
+    </SectionCard>
   );
 }
 

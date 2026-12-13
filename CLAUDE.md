@@ -4872,6 +4872,49 @@ on both the standalone backend and the Hub, sharing the calculation and cookie h
   machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
   tokens) are untouched.
 
+### Session holder (`pa-holder`, PA-289)
+
+A small, protocol-agnostic Rust daemon (`holder/`, static musl binary on Linux `x86_64`/`aarch64`
+plus macOS `arm64`/`x86_64`) owns held coding-agent child processes outside the Node server so they
+can survive PocketAgent restarts and container updates (epic PA-287; Phase 1 ships the daemon,
+installers, server client, and Settings controls, with `SUPPORTED_HOLDER_ENGINES` empty until
+Phase 2 moves `claude` onto it):
+
+- **Holder daemon (`holder/`):** NDJSON over a Unix domain socket only (`0600` inside a `0700`
+  directory, checked per connection with `SO_PEERCRED` on Linux / `getpeereid` on macOS — refusing
+  any other UID). Operations: `hello` (version + additive-only protocol range), `spawn` (mode
+  `pipe`; `pty` reserved for phase 5), `attach` (newest attach wins; replays strictly after
+  `fromSeq` with `OutputBuffer`-matching eviction/truncation reporting, then live), `write`, `eof`,
+  `signal` (to `-pgid`, the child's own process group created via `setpgid(0, 0)`), `list`,
+  `forget`. In-memory bounded output ring buffer (default 8 MiB/process, never written to disk) and
+  retained exit status (default 24 h). Configured via CLI flags only (no config file, no `.env`,
+  no reload). Logs lifecycle metadata only (`id`, `pid`, `pgid`, `label`, executable basename,
+  `exitCode`, `signal`) — never stdio bytes, `argv[1..]`, or `env`.
+- **Supervision & install:** independent Linux systemd user unit
+  (`scripts/linux/pocketagent-holder.service`, socket `%t/pocketagent/holder.sock`), independent
+  macOS LaunchAgent (`com.pocketagent.holder` via `scripts/macos/pocketagent-launchagent.sh holder …`,
+  documenting the macOS TCC responsible-process caveat — Desktop MCP helper stays under `node`),
+  `pnpm holder:install` (`scripts/holder-install.mjs`, downloads prebuilt binary with mandatory
+  SHA-256 verification; `cargo` optional via `--build`), and cached CI builds
+  (`scripts/build-holder.sh`, hashes `holder/**` and reuses cached artifacts when unchanged).
+- **PA client & mixed held/direct modes (`apps/server/src/holder/`):**
+  - `POCKETAGENT_HOLDER_SOCKET` is strictly boot-time only (never in `SETTINGS_FIELDS`, Unix socket
+    paths only — TCP/HTTP URLs and relative paths fail boot). Unset or unreachable falls back to
+    direct spawn, logged once per outage.
+  - `HolderClient` validates wire protocol compatibility via PA-61's `negotiateProtocol`;
+    `HolderSpawnedProcess` implements the Claude Agent SDK's `SpawnedProcess` interface and supports
+    `detach()` / `setDetachOnClose(true)` so graceful PA shutdown leaves children running.
+  - Holder status (version, protocol range, live process count, reachability, held vs direct live
+    session counts) is reported on authenticated `GET /api/hosts` and Settings — **never** on
+    unauthenticated `/health`.
+  - Runtime setting `"Keep agents running across restarts"` (`keepAgentsRunningAcrossRestarts`,
+    `SETTINGS_FIELDS` live, default on when a holder is available) applies to new sessions only, is
+    audited on change, and is refused (`403` / refusal string) from MCP principals and the planner's
+    `update_settings` tool.
+  - Each session records its own mode on `sessions.holder_process_id` (`null` = direct, string =
+    held) as the single source of truth; `POST /api/admin/holder/stop-all` ("Stop all held agents"
+    in Settings, confirmed and audited, refused for MCP principals) terminates only holder children.
+
 ## Invariants
 
 These are load-bearing. Several were bugs first.
@@ -6484,6 +6527,15 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
+- **Session holder boundaries (`pa-holder`, PA-289):** the holder listens **exclusively on a Unix
+  domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub) and
+  enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
+  output ring buffer is **memory-only** (never written to disk) and neither the holder nor PA logs
+  stdio bytes, `argv[1..]`, or child `env`; `POCKETAGENT_HOLDER_SOCKET` is boot-time only (never in
+  `SETTINGS_FIELDS`); holder status is never exposed on unauthenticated `/health`;
+  `keepAgentsRunningAcrossRestarts` and `POST /api/admin/holder/stop-all` are human/Hub-operator
+  only (refused from MCP principals and planner `update_settings`); and each session's
+  `sessions.holder_process_id` (`null` = direct) is the single source of truth for its mode.
 
 ## Conventions
 
@@ -6601,6 +6653,13 @@ legacy external `POCKETAGENT_CODE_SERVER_URL`), which standalone UIs open at `/c
 Hub UIs open at `/h/<hostId>/code/?folder=...` for both default and named hosts. Run code-server with
 `--auth none --abs-proxy-base-path /code` (or `--abs-proxy-base-path /h/<hostId>/code` for Hub-only
 `/absproxy/<port>` previews) only once it is reachable solely through PocketAgent.
+
+**`POCKETAGENT_HOLDER_SOCKET` (PA-289) is strictly boot-time only** (never in `SETTINGS_FIELDS`),
+accepting only an absolute Unix domain socket path (or `unix:///...`); TCP/HTTP URLs and relative
+paths fail boot with exit 78. Unset or unreachable falls back cleanly to direct spawn (logged once).
+Stopping PocketAgent does not stop processes held by `pa-holder`; stop the holder service too
+(`systemctl --user stop pocketagent-holder` / `scripts/macos/pocketagent-launchagent.sh holder
+uninstall`) or use **Settings → Session Holder → Stop all held agents**.
 
 **`POCKETAGENT_HUB_*` is read by `apps/hub` and by nothing else** (PA-66). A backend ignores
 every one of them, which is what keeps "a backend needs no Hub-specific configuration" true.

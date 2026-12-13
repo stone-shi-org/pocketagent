@@ -51,6 +51,7 @@ function buildSettingsResponse(context: PocketContext): SettingsResponse {
       nodeEnv: config.nodeEnv,
       isNetworkExposed: config.isNetworkExposed,
       codeServerProxyEnabled: config.codeServerTarget !== null,
+      holderSocketConfigured: Boolean(config.holderSocket),
     },
     settings: snapshot.settings as SettingsResponse['settings'],
     restartRequiredKeys: snapshot.restartRequiredKeys,
@@ -166,6 +167,18 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
+    // PA-289: changing whether agents survive restarts is a host lifecycle
+    // decision a human must make from Settings — never an MCP principal.
+    if (patch.keepAgentsRunningAcrossRestarts !== undefined && request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message:
+            'An MCP client cannot change whether agents keep running across restarts on this host.',
+        },
+      });
+    }
+
     if (patch.skipPermissionsEnabled !== undefined) {
       await sessions.setGlobalSkipPermissions(patch.skipPermissionsEnabled as boolean);
     }
@@ -215,6 +228,12 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       request.log.warn(
         { desktopControlEnabled: patch.desktopControlEnabled },
         'desktop control switch changed',
+      );
+    }
+    if (patch.keepAgentsRunningAcrossRestarts !== undefined) {
+      request.log.warn(
+        { keepAgentsRunningAcrossRestarts: patch.keepAgentsRunningAcrossRestarts },
+        'session holder keep-running-across-restarts switch changed',
       );
     }
     if (updatedFields.length > 0) {

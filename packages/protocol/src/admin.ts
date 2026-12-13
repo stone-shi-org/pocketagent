@@ -175,3 +175,14 @@ export const RestartRefusedResponse = z.object({
   blockers: z.array(DrainBlocker),
 });
 export type RestartRefusedResponse = z.infer<typeof RestartRefusedResponse>;
+
+/**
+ * PA-289: `POST /api/admin/holder/stop-all` — stop every live process owned
+ * by `pa-holder` on this host, leaving direct PocketAgent sessions untouched.
+ */
+export const StopAllHeldAgentsResponse = z.object({
+  ok: z.literal(true),
+  stoppedCount: z.number().int().nonnegative(),
+  processIds: z.array(z.string()),
+});
+export type StopAllHeldAgentsResponse = z.infer<typeof StopAllHeldAgentsResponse>;

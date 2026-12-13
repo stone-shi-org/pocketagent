@@ -325,8 +325,50 @@ It is a **per-user interactive logon task, deliberately not a Windows service**:
   under **Settings → This Host** to run `tscon <id> /dest:console` without a password or UAC prompt.
 
 With the default `direct` backend, restarting the service **kills every running session**.
-Set `POCKETAGENT_BACKEND=tmux` (Linux/macOS only) and they survive restarts — see
+Set `POCKETAGENT_BACKEND=tmux` (Linux/macOS only) and terminal sessions survive restarts — see
 [Process backends](#process-backends).
+
+### Session holder (`pa-holder`, PA-289)
+
+To keep structured coding agents running across PocketAgent restarts (without tying their
+lifetime to the Node server process), install the standalone Rust session holder daemon
+`pa-holder` alongside PocketAgent:
+
+```bash
+pnpm holder:install                  # downloads prebuilt binary (verified via SHA-256) + writes unit/plist
+# Optional: pnpm holder:install --build   # compile locally with cargo (never required by default)
+```
+
+- **Linux (`systemd`):** installs `~/.local/bin/pa-holder` and writes a separate user unit
+  `~/.config/systemd/user/pocketagent-holder.service` (see
+  `scripts/linux/pocketagent-holder.service`), independent of `pocketagent.service` so restarting
+  PocketAgent never touches the holder. Enable it with:
+
+  ```bash
+  systemctl --user daemon-reload
+  systemctl --user enable --now pocketagent-holder
+  loginctl enable-linger "$USER"
+  ```
+
+  Then set `POCKETAGENT_HOLDER_SOCKET=/run/user/<uid>/pocketagent/holder.sock` in `.env`
+  (boot-time only; unset or unreachable falls back to direct spawn).
+- **macOS (`launchd`):** installs a second independent LaunchAgent (`com.pocketagent.holder`) via
+  `scripts/macos/pocketagent-launchagent.sh holder install` (also supports `status`, `logs`,
+  `restart`, `uninstall`, and `render`).
+  - **macOS TCC caveat:** if anything TCC-sensitive is ever spawned under `pa-holder`, `pa-holder`
+    becomes the responsible process rather than `node`. The native Desktop MCP helper stays under
+    `node`, never under the holder.
+- **Held vs direct mode (user choice):** with a holder reachable, **Settings → Session Holder →
+  "Keep agents running across restarts"** defaults to **on** (applying to new sessions only;
+  already-running sessions keep their mode, and engines join held mode as their reattach support
+  lands). Turning it off forces new sessions to spawn directly even with a holder present (useful
+  for debugging or enforcing `MemoryMax` / cgroup limits on `pocketagent.service`).
+- **Important behaviour difference:** with the session holder running, **stopping PocketAgent does
+  not stop held agents**. To stop everything, stop the holder too
+  (`systemctl --user stop pocketagent-holder`,
+  `scripts/macos/pocketagent-launchagent.sh holder uninstall`, or `docker compose down` for
+  two-container Docker deployments), or click **Stop all held agents** under **Settings → Session
+  Holder** (confirmed and audited; direct sessions are untouched).
 
 A note on the restart policy, because it interacts with
 [Restarting a host](#restarting-a-host). When asked to restart over the API the server drains

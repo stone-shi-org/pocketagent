@@ -27,6 +27,7 @@ import type { NotesMcpAttachRegistry } from './mcp-server/notes-attach.js';
 import type { BrowserMcpAttachRegistry, BrowserMcpPrincipal } from './mcp-server/browser-attach.js';
 import type { BrowserMcpServerService } from './mcp-server/browser-server.js';
 import type { DesktopHelperService } from './desktop/service.js';
+import type { HolderService } from './holder/index.js';
 import type { DesktopMcpAttachRegistry, DesktopMcpPrincipal } from './mcp-server/desktop-attach.js';
 import type { DesktopMcpServerService } from './mcp-server/desktop-server.js';
 import type { WebhookRoutingStore } from './webhooks/routing-store.js';
@@ -185,6 +186,8 @@ export interface PocketContext {
   browserMcpServer: BrowserMcpServerService;
   /** PA-278: native desktop helper service, ephemeral `pad_` tokens, and dedicated loopback MCP server. */
   desktop: DesktopHelperService;
+  /** PA-289: optional `pa-holder` session holder client/service (direct fallback when unset/unreachable). */
+  holder: HolderService;
   desktopMcpAttach: DesktopMcpAttachRegistry;
   desktopMcpServer: DesktopMcpServerService;
   /** PA-171: where this host's webhooks dispatch remote runs, through the Hub. */

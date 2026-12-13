@@ -4,8 +4,11 @@ import {
   type DrainStateResponse,
   type RestartAcceptedResponse,
   type ReturnToConsoleResponse,
+  type StopAllHeldAgentsResponse,
 } from '@pocketagent/protocol';
 import { RESTART_EXIT_CODE } from '../admin/index.js';
+import { HolderError } from '../holder/index.js';
+import { auditConfigChange } from './shared.js';
 
 /**
  * Draining and restarting this backend (PA-69).
@@ -141,6 +144,54 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         taskName: result.taskName,
       };
       return reply.code(200).send(response);
+    },
+  );
+
+  /**
+   * PA-289: Stop all processes currently held by `pa-holder` on this host,
+   * leaving direct PocketAgent sessions untouched. Audited and refused for MCP
+   * principals (human / Hub operator decision only).
+   */
+  app.post(
+    '/api/admin/holder/stop-all',
+    { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      if (request.mcpPrincipal) {
+        return reply.code(403).send({
+          error: {
+            code: 'forbidden',
+            message: 'An MCP client cannot stop all held agents on this host.',
+          },
+        });
+      }
+      const { holder } = app.pocket;
+      if (!holder.configured) {
+        return reply.code(400).send({
+          error: {
+            code: 'holder_not_configured',
+            message: 'No session holder is configured on this host (POCKETAGENT_HOLDER_SOCKET is unset).',
+          },
+        });
+      }
+      try {
+        const result = await holder.stopAllHeldProcesses();
+        auditConfigChange(request, 'stopped all held agents', {
+          stoppedCount: result.stoppedCount,
+          processIds: result.processIds,
+        });
+        const response: StopAllHeldAgentsResponse = {
+          ok: true,
+          stoppedCount: result.stoppedCount,
+          processIds: result.processIds,
+        };
+        return reply.code(200).send(response);
+      } catch (err) {
+        const code = err instanceof HolderError ? err.code : 'holder_unreachable';
+        const message = err instanceof Error ? err.message : 'Could not reach session holder.';
+        return reply.code(503).send({
+          error: { code, message },
+        });
+      }
     },
   );
 };

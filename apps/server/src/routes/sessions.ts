@@ -491,7 +491,12 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
   }
 
   /** On a backend, always answers with itself; the Hub (PA-66) provides the multi-host registry. */
-  app.get('/api/hosts', async () => ({ hosts: [projects.host()] }));
+  app.get('/api/hosts', async () => {
+    // PA-289: refresh live holder probe (bounded timeout, falls back cleanly when
+    // unreachable) so Settings and host views see current version/processCount.
+    await app.pocket.holder.probe(sessions.sessionModeCounts());
+    return { hosts: [projects.host()] };
+  });
 
   app.get('/api/workspaces', async () => ({ workspaces: await workspaces.list() }));
 

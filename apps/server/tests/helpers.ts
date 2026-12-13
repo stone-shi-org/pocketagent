@@ -165,6 +165,8 @@ export async function createTestApp(
     findSystemdRunFn?: BuildAppOptions['findSystemdRunFn'];
     /** PA-278: inject desktop helper spawn command / platform options in tests. */
     desktopOptions?: BuildAppOptions['desktopOptions'];
+    /** PA-289: inject session holder options in tests. */
+    holderOptions?: BuildAppOptions['holderOptions'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -204,6 +206,7 @@ export async function createTestApp(
     ...(extra.remoteRunTimings ? { remoteRunTimings: extra.remoteRunTimings } : {}),
     browserOptions: extra.browserOptions ?? { findExecutable: () => null },
     ...(extra.desktopOptions ? { desktopOptions: extra.desktopOptions } : {}),
+    ...(extra.holderOptions ? { holderOptions: extra.holderOptions } : {}),
     ...(extra.enableDocWorkspaceWatchers !== undefined
       ? { enableDocWorkspaceWatchers: extra.enableDocWorkspaceWatchers }
       : {}),
