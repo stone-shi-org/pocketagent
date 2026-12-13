@@ -882,7 +882,21 @@ describe('Notes Vaults (PA-188)', () => {
     const trashAfter = (await get(`/api/doc-workspaces/${vault.id}/trash`)).json<DocTrashListResponse>();
     expect(trashAfter.entries).toHaveLength(0);
     expect(events.some((e) => (e as { type?: string }).type === 'file_deleted')).toBe(false);
-  });
+
+    // Regression guard: chunk reuse by sha256 during large vault scans must stay indexed
+    // (avoiding an O(N^2) full table scan over doc_chunks).
+    const plan = t.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT ordinal, location, content
+         FROM doc_chunks
+         WHERE sha256 = ?
+         GROUP BY ordinal
+         ORDER BY ordinal ASC`,
+      )
+      .all('0'.repeat(64)) as Array<{ detail: string }>;
+    expect(plan.some((p) => p.detail.includes('idx_doc_chunks_sha256'))).toBe(true);
+  }, 60_000);
 
   it('serializes concurrent saves with per-file mutex, preserves 0600 mode and hard links, and respects the sync lock', async () => {
     const createRes = await post('/api/notes/vaults', {

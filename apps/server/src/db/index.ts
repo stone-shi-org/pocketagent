@@ -730,6 +730,8 @@ export const DOC_WORKSPACES_DDL = `
     ON doc_chunks (workspace_id, rel_path);
   CREATE INDEX IF NOT EXISTS idx_doc_chunks_ws_sha256
     ON doc_chunks (workspace_id, sha256, ordinal);
+  CREATE INDEX IF NOT EXISTS idx_doc_chunks_sha256
+    ON doc_chunks (sha256, ordinal);
 
   CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
     content,

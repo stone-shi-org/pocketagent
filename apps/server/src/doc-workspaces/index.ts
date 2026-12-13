@@ -1675,10 +1675,21 @@ export class DocWorkspaceService {
     );
   }
 
-  get(id: string): DocWorkspace | null {
+  private getWorkspaceRow(id: string): DocWorkspaceRow | null {
     const row = this.db
       .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
+    return row ?? null;
+  }
+
+  private requireWorkspaceRow(id: string): DocWorkspaceRow {
+    const row = this.getWorkspaceRow(id);
+    if (!row) throw new DocWorkspaceNotFoundError(id);
+    return row;
+  }
+
+  get(id: string): DocWorkspace | null {
+    const row = this.getWorkspaceRow(id);
     return row
       ? rowToWorkspace(
           row,
@@ -1982,17 +1993,36 @@ export class DocWorkspaceService {
    * disk, verifying `realpath` containment and rejecting symlinks escaping the
    * workspace root.
    */
-  resolveExistingPath(workspaceId: string, relPathRaw: string): { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string } {
-    const workspace = this.require(workspaceId);
+  /**
+   * Lightweight path validation and canonicalization that avoids the expensive
+   * `getIndexStatus()` / `readPlannerSettings()` / chunk-count work done by
+   * `get()`. Callers running bulk scans may pass a preloaded root + gitignore
+   * matcher so `.gitignore` is parsed once per scan rather than once per file.
+   */
+  private resolveExistingPathRow(
+    workspaceId: string,
+    relPathRaw: string,
+    preloaded?: {
+      workspaceRow: DocWorkspaceRow;
+      realRoot: string;
+      isGitIgnored: ((relPath: string, isDir: boolean) => boolean) | null;
+    },
+  ): { workspaceRow: DocWorkspaceRow; realRoot: string; absPath: string; relPath: string } {
+    const workspaceRow = preloaded?.workspaceRow ?? this.requireWorkspaceRow(workspaceId);
     let realRoot: string;
-    try {
-      realRoot = fs.realpathSync(workspace.path);
-    } catch {
-      throw new DocWorkspaceValidationError(`Workspace directory is not accessible: ${workspace.path}`);
+    if (preloaded) {
+      realRoot = preloaded.realRoot;
+    } else {
+      try {
+        realRoot = fs.realpathSync(workspaceRow.path);
+      } catch {
+        throw new DocWorkspaceValidationError(`Workspace directory is not accessible: ${workspaceRow.path}`);
+      }
     }
     const relPath = normalizeWorkspaceRelPath(relPathRaw);
     assertNotProtectedWorkspacePath(relPath);
-    if (workspace.kind === 'notes') {
+    const kind = normalizeDocWorkspaceKind(workspaceRow.kind);
+    if (kind === 'notes') {
       assertNotHiddenNotePath(relPath);
     }
     const joined = relPath ? path.resolve(realRoot, ...relPath.split('/')) : realRoot;
@@ -2007,9 +2037,9 @@ export class DocWorkspaceService {
     }
     const canonicalRel = path.relative(realRoot, realTarget).split(path.sep).filter(Boolean).join('/');
     assertNotProtectedWorkspacePath(canonicalRel);
-    if (workspace.kind === 'notes' && canonicalRel) {
+    if (kind === 'notes' && canonicalRel) {
       assertNotHiddenNotePath(canonicalRel);
-      const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+      const isGitIgnored = preloaded?.isGitIgnored ?? loadWorkspaceGitignoreMatcher(realRoot);
       let isDir = false;
       try {
         isDir = fs.lstatSync(realTarget).isDirectory();
@@ -2020,7 +2050,18 @@ export class DocWorkspaceService {
         throw new DocWorkspaceValidationError(`Access to ignored vault path is not allowed: ${canonicalRel}`);
       }
     }
-    return { workspace, realRoot, absPath: realTarget, relPath: canonicalRel };
+    return { workspaceRow, realRoot, absPath: realTarget, relPath: canonicalRel };
+  }
+
+  resolveExistingPath(workspaceId: string, relPathRaw: string): { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string } {
+    const { workspaceRow, realRoot, absPath, relPath } = this.resolveExistingPathRow(workspaceId, relPathRaw);
+    const workspace = rowToWorkspace(
+      workspaceRow,
+      this.isVersionStoreAvailable(workspaceRow.id),
+      this.getIndexStatus(workspaceRow.id, indexModeFromInt(workspaceRow.index_enabled)),
+      this.getWatcherStatus(workspaceRow.id),
+    );
+    return { workspace, realRoot, absPath, relPath };
   }
 
   /**
@@ -2689,14 +2730,19 @@ export class DocWorkspaceService {
       scanContext?: {
         seenFiles: ReadonlySet<string>;
         missingCandidatesByHash: Map<string, Array<{ rel_path: string; size: number }>> | null;
+        pathContext?: {
+          workspaceRow: DocWorkspaceRow;
+          realRoot: string;
+          isGitIgnored: ((relPath: string, isDir: boolean) => boolean) | null;
+        };
       };
     },
   ): Promise<DocFileRow | null> {
     const suppressExternalVersion = opts?.suppressExternalVersion ?? false;
     const forceHashCheck = opts?.forceHashCheck ?? false;
-    let resolved: { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string };
+    let resolved: { realRoot: string; absPath: string; relPath: string };
     try {
-      resolved = this.resolveExistingPath(workspaceId, relPathRaw);
+      resolved = this.resolveExistingPathRow(workspaceId, relPathRaw, opts?.scanContext?.pathContext);
     } catch {
       return null;
     }
@@ -3120,14 +3166,16 @@ export class DocWorkspaceService {
   }
 
   private async runBackgroundScan(workspaceId: string, hintedPaths: Set<string> | null = null): Promise<void> {
-    const ws = this.get(workspaceId);
-    if (!ws) return;
+    const wsRow = this.getWorkspaceRow(workspaceId);
+    if (!wsRow) return;
+    const ws = rowToWorkspace(wsRow, this.isVersionStoreAvailable(wsRow.id));
     let realRoot: string;
     try {
       realRoot = fs.realpathSync(ws.path);
     } catch {
       return;
     }
+    const notesGitignoreMatcher = ws.kind === 'notes' ? loadWorkspaceGitignoreMatcher(realRoot) : null;
 
     const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(ws));
     const seenFiles = new Set<string>();
@@ -3242,17 +3290,36 @@ export class DocWorkspaceService {
         bucket.push({ rel_path: oldRow.rel_path, size: oldRow.size });
       }
     }
-    const scanContext = { seenFiles, missingCandidatesByHash };
+    const scanContext = {
+      seenFiles,
+      missingCandidatesByHash,
+      pathContext: {
+        workspaceRow: wsRow,
+        realRoot,
+        isGitIgnored: notesGitignoreMatcher,
+      },
+    };
 
     const batchEvents: NoteVaultEvent[] = [];
     let completed = 0;
     for (const { relPath, forceHashCheck } of staleFiles) {
-      if (this.closed || !this.get(workspaceId)) break;
+      const currentWsRow = this.getWorkspaceRow(workspaceId);
+      if (this.closed || !currentWsRow) break;
       const beforeRow = rowByPath.get(relPath) ?? null;
       let movedFrom: string | null = null;
       const freshRow = await this.ensureFileFresh(workspaceId, relPath, {
         forceHashCheck,
-        scanContext,
+        scanContext:
+          currentWsRow.path === wsRow.path
+            ? {
+                ...scanContext,
+                pathContext: {
+                  workspaceRow: currentWsRow,
+                  realRoot,
+                  isGitIgnored: notesGitignoreMatcher,
+                },
+              }
+            : { seenFiles, missingCandidatesByHash },
         onMovedFrom: (from) => {
           movedFrom = from;
         },
@@ -3384,8 +3451,8 @@ export class DocWorkspaceService {
       }
     }
 
-    const latestWs = this.get(workspaceId);
-    if (latestWs && latestWs.indexMode === 'embeddings') {
+    const latestWsRow = this.getWorkspaceRow(workspaceId);
+    if (latestWsRow && indexModeFromInt(latestWsRow.index_enabled) === 'embeddings') {
       void this.scheduleEmbeddingPass(workspaceId);
     }
   }
@@ -3571,7 +3638,7 @@ export class DocWorkspaceService {
         row.extract_status !== 'extracted' ||
         fs.existsSync(this.derivedMainPath(workspaceId, row.sha256));
 
-      let kind: DocFileKind = row?.kind ?? classifyFileKind(item.absPath);
+      let kind: DocFileKind = row?.kind ?? 'other';
       let extractStatus: DocFileExtractStatus = row?.extract_status ?? 'none';
 
       if (!statMatches || !derivedIntact) {
