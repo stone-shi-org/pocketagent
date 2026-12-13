@@ -221,6 +221,8 @@ export interface UseNoteAnnotationsOptions {
   vaultId: string;
   notePath: string | null;
   mode: 'read' | 'live' | 'source';
+  /** True when the Read article DOM is mounted (single Read mode OR Split view). Defaults to `mode === 'read'`. */
+  readPaneMounted?: boolean;
   /** True when Read mode is showing the Markdown article (not a custom view like Canvas/Excalidraw). */
   isMarkdownReadView: boolean;
   /** True on desktop where Live/Source uses CodeMirror 6 with live annotation decorations. */
@@ -351,6 +353,7 @@ export function useNoteAnnotations({
   vaultId,
   notePath,
   mode,
+  readPaneMounted = mode === 'read',
   isMarkdownReadView,
   isDesktop = true,
   renderedHtml,
@@ -716,7 +719,7 @@ export function useNoteAnnotations({
   // reloads, this automatically re-anchors with zero fetch.
   useLayoutEffect(() => {
     const el = articleRef.current;
-    if (mode !== 'read' || !isMarkdownReadView || !notePath || !el) {
+    if (!readPaneMounted || !isMarkdownReadView || !notePath || !el) {
       setResolution({ resolved: [], orphaned: [] });
       setInlineHosts([]);
       return;
@@ -741,7 +744,7 @@ export function useNoteAnnotations({
     return () => {
       unwrapAnnotations(el);
     };
-  }, [articleRef, mode, isMarkdownReadView, notePath, renderedHtml, domStructureKey, annotationsVisible]);
+  }, [articleRef, readPaneMounted, isMarkdownReadView, notePath, renderedHtml, domStructureKey, annotationsVisible]);
 
   const toggleAnnotationsVisible = useCallback(() => {
     setAnnotationsVisible((prev) => {
@@ -1623,10 +1626,11 @@ export function useNoteAnnotations({
   useEffect(() => {
     if (!pendingFocusId || !annotationsVisible) return;
     const targetAnn = annotations.find((a) => a.id === pendingFocusId) ?? null;
-    if (mode !== 'read') {
-      // Ink annotations are displayed & focused in Read mode; keep pendingFocusId
-      // alive across the mode switch until Read mode mounts.
-      if (targetAnn?.kind === 'ink') return;
+    if (targetAnn?.kind === 'ink') {
+      // Ink annotations are displayed & focused in the Read pane; keep pendingFocusId
+      // alive across a mode switch until the Read pane mounts.
+      if (!readPaneMounted) return;
+    } else if (mode !== 'read') {
       if (!isDesktop || !onEditorFocusAnnotation) return;
       const rect = onEditorFocusAnnotation(pendingFocusId);
       if (rect) {
@@ -1710,6 +1714,7 @@ export function useNoteAnnotations({
   }, [
     pendingFocusId,
     mode,
+    readPaneMounted,
     isDesktop,
     isMarkdownReadView,
     articleRef,

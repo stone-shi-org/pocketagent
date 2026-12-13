@@ -47,6 +47,7 @@ import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteContentToolbar } from '../components/NoteContentToolbar.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
 import { NoteOutlinePanel } from '../components/NoteOutlinePanel.js';
+import { NoteSplitView } from '../components/NoteSplitView.js';
 import { NotesRightDock, type NotesRightDockTab } from '../components/NotesRightDock.js';
 import { TabBar, type Tab } from '../components/TabBar.js';
 import {
@@ -193,6 +194,15 @@ import {
   type ToolbarHeadingDepth,
 } from '../notes/outline-panel-pref.js';
 import {
+  enterSplitPref,
+  loadSplitViewPref,
+  saveSplitViewPref,
+  SPLIT_VIEW_MIN_CONTAINER_WIDTH,
+  swapSplitSides,
+  type SplitEditorMode,
+  type SplitViewPref,
+} from '../notes/split-view-pref.js';
+import {
   describeVaultSyncBadge,
   formatAheadBehind,
   formatRelativeSyncTime,
@@ -283,6 +293,7 @@ import {
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const TREE_REFRESH_DEBOUNCE_MS = 150;
 const OUTLINE_DEBOUNCE_MS = 200;
+const PREVIEW_RENDER_DEBOUNCE_MS = 120;
 
 const resolveVirtualNavLabel = (path: string): string | null =>
   defaultNoteViewRegistry.matchVirtualView(path)?.label ?? null;
@@ -754,6 +765,72 @@ export function NotesVaultPage({
   useEffect(() => {
     setOutlineLevelPrefState(loadOutlineLevelPref(endpoint.id));
   }, [endpoint.id]);
+
+  // Split-view layout preference (per host, vault, and main/breakout scope).
+  const [splitPref, setSplitPrefState] = useState<SplitViewPref>(() =>
+    loadSplitViewPref(storageHostId, vaultId, storageScope),
+  );
+  const splitPrefRef = useRef<SplitViewPref>(splitPref);
+  splitPrefRef.current = splitPref;
+
+  const updateSplitPref = useCallback(
+    (updater: (prev: SplitViewPref) => SplitViewPref, persist = true) => {
+      setSplitPrefState((prev) => {
+        const next = updater(prev);
+        splitPrefRef.current = next;
+        if (persist) {
+          saveSplitViewPref(storageHostId, vaultId, next, storageScope);
+        }
+        return next;
+      });
+    },
+    [storageHostId, vaultId, storageScope],
+  );
+
+  useEffect(() => {
+    const loaded = loadSplitViewPref(storageHostId, vaultId, storageScope);
+    splitPrefRef.current = loaded;
+    setSplitPrefState(loaded);
+  }, [storageHostId, vaultId, storageScope]);
+
+  const contentPaneRef = useRef<HTMLElement | null>(null);
+  const [contentPaneWidth, setContentPaneWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const el = contentPaneRef.current;
+    if (!el || !isDesktop) {
+      setContentPaneWidth(null);
+      return;
+    }
+    const measure = (): void => {
+      const w = el.getBoundingClientRect().width;
+      setContentPaneWidth(w > 0 ? Math.round(w) : null);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isDesktop, breakout, notePath]);
+
+  const isNarrowSplitFallback =
+    contentPaneWidth !== null && contentPaneWidth > 0 && contentPaneWidth < SPLIT_VIEW_MIN_CONTAINER_WIDTH;
+  const isSplitActive = isDesktop && splitPref.open && !isNarrowSplitFallback;
+  const hasReadPane = isSplitActive || mode === 'read';
+  const hasEditorPane = isSplitActive || mode !== 'read';
+  const effectiveEditorMode: SplitEditorMode = isSplitActive
+    ? splitPref.editorMode
+    : mode === 'source'
+      ? 'source'
+      : 'live';
+  const annotationMode: NoteViewMode = isSplitActive ? splitPref.editorMode : mode;
+  const isSplitActiveRef = useRef<boolean>(isSplitActive);
+  isSplitActiveRef.current = isSplitActive;
+  const hasReadPaneRef = useRef<boolean>(hasReadPane);
+  hasReadPaneRef.current = hasReadPane;
+  const hasEditorPaneRef = useRef<boolean>(hasEditorPane);
+  hasEditorPaneRef.current = hasEditorPane;
+  /** Guards against bidirectional scroll-sync feedback loops between editor and preview. */
+  const scrollSyncLockRef = useRef<{ source: 'editor' | 'preview'; until: number } | null>(null);
   const [lastRenameUndo, setLastRenameUndo] = useState<{
     changeId: string;
     fromPath: string;
@@ -1400,7 +1477,7 @@ export function NotesVaultPage({
       const readerEl = readerScrollRef.current;
       const editorEl = editorTextareaRef.current;
       const cmHandle = cmEditorRef.current;
-      const usingCm = isDesktopRef.current && modeRef.current !== 'read' && cmHandle !== null;
+      const usingCm = isDesktopRef.current && hasEditorPaneRef.current && cmHandle !== null;
       const prevReaderScroll = readerEl ? readerEl.scrollTop : 0;
       const prevEditorScroll = usingCm
         ? cmHandle.getScrollTop()
@@ -1477,7 +1554,7 @@ export function NotesVaultPage({
       const nextCursor = usingCm
         ? preserveCodeMirrorCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd)
         : preserveCursorPosition(prevText, loaded.content, prevSelStart, prevSelEnd);
-      if (isDesktopRef.current && modeRef.current !== 'read' && cmEditorRef.current) {
+      if (isDesktopRef.current && hasEditorPaneRef.current && cmEditorRef.current) {
         annotationWriteBackSchedulerRef.current.cancel();
         setEditorSelectionSnapshot(null);
         cmEditorRef.current.applyExternalContent(
@@ -1486,12 +1563,20 @@ export function NotesVaultPage({
           prevEditorScroll,
           editorHadFocus,
         );
+        if (hasReadPaneRef.current) {
+          requestAnimationFrame(() => {
+            if (activePathRef.current !== targetPath) return;
+            if (hasReadPaneRef.current && readerScrollRef.current) {
+              readerScrollRef.current.scrollTop = prevReaderScroll;
+            }
+          });
+        }
       } else {
         requestAnimationFrame(() => {
           if (activePathRef.current !== targetPath) return;
-          if (modeRef.current === 'read' && readerScrollRef.current) {
+          if (hasReadPaneRef.current && readerScrollRef.current) {
             readerScrollRef.current.scrollTop = prevReaderScroll;
-          } else if (modeRef.current !== 'read' && editorTextareaRef.current) {
+          } else if (hasEditorPaneRef.current && editorTextareaRef.current) {
             const ta = editorTextareaRef.current;
             ta.scrollTop = prevEditorScroll;
             ta.setSelectionRange(nextCursor.start, nextCursor.end, prevSelDir ?? 'none');
@@ -2260,12 +2345,12 @@ export function NotesVaultPage({
     };
   }, []);
 
-  // Fetch embedded notes referenced via `![[note]]` in Read and Live Preview modes
+  // Fetch embedded notes referenced via `![[note]]` in Read, Split, and Live Preview modes
   const markdownSource = doc ? draft : '';
   const embeddedTargets = useMemo(() => {
-    if (!doc || (mode !== 'read' && mode !== 'live')) return [];
+    if (!doc || (!hasReadPane && effectiveEditorMode !== 'live')) return [];
     return extractEmbeddedNotePaths(markdownSource, entries, doc.path);
-  }, [doc, mode, markdownSource, entries]);
+  }, [doc, hasReadPane, effectiveEditorMode, markdownSource, entries]);
   embeddedTargetsRef.current = embeddedTargets;
 
   useEffect(() => {
@@ -2297,20 +2382,23 @@ export function NotesVaultPage({
     if (!pendingHeading || loadingNote || !doc) return;
     setPendingModeRestore(null);
     lastAppliedReadScrollTopRef.current = null;
-    if (mode === 'read') {
-      const container = articleRef.current;
-      if (!container) return;
+    let scrolled = false;
+    if (hasReadPane && articleRef.current) {
       const slug = headingSlug(pendingHeading);
-      const el = container.querySelector<HTMLElement>(`[id="${CSS.escape(slug)}"]`);
+      const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(slug)}"]`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
-      setPendingHeading(null);
-    } else if (isDesktop && cmEditorRef.current) {
+      scrolled = true;
+    }
+    if (hasEditorPane && isDesktop && cmEditorRef.current) {
       cmEditorRef.current.scrollToHeading(pendingHeading);
+      scrolled = true;
+    }
+    if (scrolled) {
       setPendingHeading(null);
     }
-  }, [pendingHeading, loadingNote, mode, doc, isDesktop]);
+  }, [pendingHeading, loadingNote, hasReadPane, hasEditorPane, doc, isDesktop]);
 
   // PA-191 + PA-193: Reset note-context dismissal & selection, track recent notes, and load backlinks.
   useEffect(() => {
@@ -2358,10 +2446,10 @@ export function NotesVaultPage({
     };
   }, [api, active, isChatPanelVisible, vault]);
 
-  // PA-191: Capture selection in Read mode without losing it when focus moves to the chat panel.
+  // PA-191: Capture selection in Read pane (single Read or Split preview) without losing it when focus moves to chat.
   const captureArticleSelection = useCallback(() => {
     const article = articleRef.current;
-    if (!article || modeRef.current !== 'read') return;
+    if (!article || !hasReadPaneRef.current) return;
     const sel = window.getSelection();
     if (!sel) return;
     const anchorIn = sel.anchorNode !== null && article.contains(sel.anchorNode);
@@ -2399,18 +2487,18 @@ export function NotesVaultPage({
   }, [vaultId]);
 
   useEffect(() => {
-    if (mode !== 'read' || !doc) return;
+    if (!hasReadPane || !doc) return;
     const onSelectionChange = (): void => {
       captureArticleSelection();
     };
     document.addEventListener('selectionchange', onSelectionChange);
     return () => document.removeEventListener('selectionchange', onSelectionChange);
-  }, [mode, doc, captureArticleSelection]);
+  }, [hasReadPane, doc, captureArticleSelection]);
 
   // PA-191: Capture selection + 1-based line range in plain Edit mode textarea.
   const captureEditorSelection = useCallback(() => {
     const ta = editorTextareaRef.current;
-    if (!ta || modeRef.current === 'read') return;
+    if (!ta || !hasEditorPaneRef.current) return;
     const start = ta.selectionStart ?? 0;
     const end = ta.selectionEnd ?? 0;
     if (end <= start) {
@@ -2955,7 +3043,9 @@ export function NotesVaultPage({
     async (nextMode: NoteViewMode, opts?: { fromKeyboard?: boolean }): Promise<void> => {
       const activeDocPath = activePathRef.current;
       const currentMode = modeRef.current;
-      if (!activeDocPath || !doc || nextMode === currentMode) return;
+      const wasSplit = isSplitActiveRef.current;
+      if (!activeDocPath || !doc) return;
+      if (!wasSplit && nextMode === currentMode) return;
 
       const fromKeyboard = opts?.fromKeyboard === true;
 
@@ -2964,7 +3054,7 @@ export function NotesVaultPage({
         if (draftRef.current !== savedContentRef.current) {
           const ok = await runSave();
           if (!ok) return; // Stay in edit mode when conflict banner is showing
-          if (activePathRef.current !== activeDocPath || modeRef.current === 'read') return;
+          if (activePathRef.current !== activeDocPath || (!isSplitActiveRef.current && modeRef.current === 'read')) return;
         }
         // Flush any debounced idle annotation anchor write-back before unmounting CodeMirror.
         await annotationWriteBackSchedulerRef.current.flushNow();
@@ -3005,11 +3095,14 @@ export function NotesVaultPage({
         } else {
           setPendingModeRestore(null);
         }
+        if (splitPrefRef.current.open) {
+          updateSplitPref((prev) => ({ ...prev, open: false }));
+        }
         setMode('read');
         return;
       }
 
-      if (currentMode !== 'read') {
+      if (currentMode !== 'read' || wasSplit) {
         if (isDesktopRef.current && cmEditorRef.current) {
           const snap = cmEditorRef.current.getViewportSnapshot();
           if (snap) {
@@ -3023,6 +3116,9 @@ export function NotesVaultPage({
           }
         }
         lastEditModeRef.current = nextMode;
+        if (wasSplit) {
+          updateSplitPref((prev) => ({ ...prev, editorMode: nextMode }));
+        }
         setMode(nextMode);
         return;
       }
@@ -3069,19 +3165,142 @@ export function NotesVaultPage({
       lastEditModeRef.current = nextMode;
       setMode(nextMode);
     },
-    [doc, cancelDebounce, runSave],
+    [doc, cancelDebounce, runSave, updateSplitPref],
   );
 
   const handleToggleMode = useCallback(
     async (opts?: { fromKeyboard?: boolean }): Promise<void> => {
       if (!doc) return;
-      if (modeRef.current !== 'read') {
+      if (isSplitActiveRef.current || modeRef.current !== 'read') {
         await handleSelectMode('read', opts);
       } else {
         await handleSelectMode(lastEditModeRef.current, opts);
       }
     },
     [doc, handleSelectMode],
+  );
+
+  const handleCloseSplit = useCallback(() => {
+    const keepEditMode = splitPrefRef.current.editorMode;
+    lastEditModeRef.current = keepEditMode;
+    setMode(keepEditMode);
+    updateSplitPref((prev) => ({ ...prev, open: false }));
+  }, [updateSplitPref]);
+
+  const handleToggleSplit = useCallback(
+    (opts?: { fromKeyboard?: boolean }) => {
+      if (!isDesktopRef.current || !doc) return;
+      if (splitPrefRef.current.open) {
+        handleCloseSplit();
+        return;
+      }
+      const activeDocPath = activePathRef.current;
+      const currentMode = modeRef.current;
+      const nextPref = enterSplitPref(splitPrefRef.current, currentMode);
+      const fromKeyboard = opts?.fromKeyboard === true;
+
+      if (activeDocPath) {
+        if (currentMode === 'read') {
+          const container = readerScrollRef.current;
+          const article = articleRef.current;
+          if (container && article) {
+            const content = draftRef.current;
+            const totalLines = countSourceLines(content);
+            const blocks = collectReadModeBlockAnchors(article, container, 'viewport');
+            const atTop = container.scrollTop <= 1;
+            const found = findTopVisibleRenderedBlock(blocks, { totalLines });
+            const anchor: ModeScrollAnchor = atTop
+              ? { line: found?.line ?? 1, offsetPx: found?.offsetPx ?? 0, atTop: true }
+              : (found ?? { line: 1, offsetPx: 0, atTop: true });
+            const visibleLineRange = findVisibleLineRange(blocks, container.clientHeight, totalLines);
+            const savedEdit =
+              lastEditPositionRef.current && lastEditPositionRef.current.notePath === activeDocPath
+                ? lastEditPositionRef.current
+                : null;
+            const readScrolledAway =
+              lastAppliedReadScrollTopRef.current === null ||
+              Math.abs(container.scrollTop - lastAppliedReadScrollTopRef.current) > 32;
+            const selection = resolveReadToEditCursor({
+              content,
+              anchor,
+              savedEdit,
+              readScrolledAway,
+              visibleLineRange,
+              targetCoordinateSpace: 'codemirror',
+              frontmatterBodyLine: frontmatterBodyStartLine(content),
+            });
+            setPendingModeRestore({
+              seq: ++modeRestoreSeqRef.current,
+              notePath: activeDocPath,
+              anchor,
+              selection,
+              restoreFocus: fromKeyboard,
+            });
+          }
+        } else if (cmEditorRef.current) {
+          const snap = cmEditorRef.current.getViewportSnapshot();
+          if (snap) {
+            setPendingModeRestore({
+              seq: ++modeRestoreSeqRef.current,
+              notePath: activeDocPath,
+              anchor: snap.anchor,
+              preserveExistingSelection: true,
+              restoreFocus: snap.hasFocus || fromKeyboard,
+            });
+          }
+        }
+      }
+
+      lastEditModeRef.current = nextPref.editorMode;
+      setMode(nextPref.editorMode);
+      updateSplitPref(() => nextPref);
+    },
+    [doc, handleCloseSplit, updateSplitPref],
+  );
+
+  const handleChangeSplitEditorMode = useCallback(
+    (nextEditorMode: SplitEditorMode) => {
+      if (splitPrefRef.current.editorMode === nextEditorMode) return;
+      const activeDocPath = activePathRef.current;
+      if (activeDocPath && isDesktopRef.current && cmEditorRef.current) {
+        const snap = cmEditorRef.current.getViewportSnapshot();
+        if (snap) {
+          setPendingModeRestore({
+            seq: ++modeRestoreSeqRef.current,
+            notePath: activeDocPath,
+            anchor: snap.anchor,
+            preserveExistingSelection: true,
+            restoreFocus: snap.hasFocus,
+          });
+        }
+      }
+      lastEditModeRef.current = nextEditorMode;
+      setMode(nextEditorMode);
+      updateSplitPref((prev) => ({ ...prev, editorMode: nextEditorMode }));
+    },
+    [updateSplitPref],
+  );
+
+  const handleToggleSplitScrollSync = useCallback(() => {
+    updateSplitPref((prev) => ({ ...prev, scrollSync: !prev.scrollSync }));
+  }, [updateSplitPref]);
+
+  const handleSwapSplitSides = useCallback(() => {
+    updateSplitPref((prev) => swapSplitSides(prev));
+  }, [updateSplitPref]);
+
+  const handleSplitRatioChange = useCallback(
+    (ratio: number) => {
+      updateSplitPref((prev) => ({ ...prev, ratio }), false);
+    },
+    [updateSplitPref],
+  );
+
+  const handleSplitRatioCommit = useCallback(
+    (ratio: number) => {
+      updateSplitPref((prev) => ({ ...prev, ratio }), true);
+    },
+    [updateSplitPref],
   );
 
   useEffect(() => {
@@ -3156,7 +3375,10 @@ export function NotesVaultPage({
       } else if (keyLower === 'l' && e.shiftKey) {
         e.preventDefault();
         handleToggleChatPanel();
-      } else if (keyLower === 'e' && doc) {
+      } else if (keyLower === 'e' && e.shiftKey && !e.altKey && doc && isDesktopRef.current) {
+        e.preventDefault();
+        handleToggleSplit({ fromKeyboard: true });
+      } else if (keyLower === 'e' && !e.shiftKey && doc) {
         e.preventDefault();
         void handleToggleMode({ fromKeyboard: true });
       } else if (keyLower === 'f' && !e.shiftKey && !e.altKey && showNoteToolbarRef.current) {
@@ -3165,7 +3387,7 @@ export function NotesVaultPage({
           e.preventDefault();
           focusNoteFindInput();
         }
-      } else if (keyLower === 's' && doc && mode !== 'read') {
+      } else if (keyLower === 's' && doc && hasEditorPane) {
         e.preventDefault();
         cancelDebounce();
         void runSave();
@@ -3177,7 +3399,7 @@ export function NotesVaultPage({
     active,
     breakout,
     doc,
-    mode,
+    hasEditorPane,
     cancelDebounce,
     runSave,
     handleToggleChatPanel,
@@ -3189,6 +3411,7 @@ export function NotesVaultPage({
     handleCloseActiveNoteTab,
     handleCycleNoteTab,
     handleToggleMode,
+    handleToggleSplit,
     focusNoteFindInput,
   ]);
 
@@ -3298,10 +3521,11 @@ export function NotesVaultPage({
   };
 
   const scrollToHeadingInActiveNote = (heading: string): void => {
-    if (modeRef.current === 'read' && articleRef.current) {
+    if (hasReadPaneRef.current && articleRef.current) {
       const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(headingSlug(heading))}"]`);
       el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else if (isDesktopRef.current && cmEditorRef.current) {
+    }
+    if (isDesktopRef.current && hasEditorPaneRef.current && cmEditorRef.current) {
       cmEditorRef.current.scrollToHeading(heading);
     }
   };
@@ -4391,8 +4615,27 @@ export function NotesVaultPage({
     return map;
   }, [indexNotes]);
 
-  const parsedFrontmatter = useMemo(() => parseFrontmatter(markdownSource), [markdownSource]);
-  const bodyStartLine = useMemo(() => frontmatterBodyStartLine(markdownSource), [markdownSource]);
+  // Debounce live preview rendering slightly while typing in Split view so
+  // heavy markdown/Mermaid/annotation re-renders stay silky smooth without
+  // waiting for the 800ms disk autosave.
+  const [debouncedPreviewSource, setDebouncedPreviewSource] = useState(markdownSource);
+  const lastPreviewDocPathRef = useRef<string | null>(doc?.path ?? null);
+  useEffect(() => {
+    const curPath = doc?.path ?? null;
+    if (!isSplitActive || lastPreviewDocPathRef.current !== curPath) {
+      lastPreviewDocPathRef.current = curPath;
+      setDebouncedPreviewSource(markdownSource);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedPreviewSource(markdownSource);
+    }, PREVIEW_RENDER_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [isSplitActive, doc?.path, markdownSource]);
+
+  const previewSource = isSplitActive ? debouncedPreviewSource : markdownSource;
+  const parsedFrontmatter = useMemo(() => parseFrontmatter(previewSource), [previewSource]);
+  const bodyStartLine = useMemo(() => frontmatterBodyStartLine(previewSource), [previewSource]);
 
   const matchedNoteView = useMemo(() => {
     if (!doc) return null;
@@ -4415,9 +4658,9 @@ export function NotesVaultPage({
   );
 
   const renderedHtml = useMemo(() => {
-    if (!doc || mode !== 'read') return '';
+    if (!doc || !hasReadPane) return '';
     return renderNoteMarkdownHtml(parsedFrontmatter.body, bodyStartLine);
-  }, [doc, mode, parsedFrontmatter.body, bodyStartLine, renderNoteMarkdownHtml]);
+  }, [doc, hasReadPane, parsedFrontmatter.body, bodyStartLine, renderNoteMarkdownHtml]);
 
   const annotationNoteRenderContext = useMemo(() => {
     if (!doc) return null;
@@ -4461,7 +4704,8 @@ export function NotesVaultPage({
     hostId: storageHostId,
     vaultId,
     notePath: doc?.path ?? null,
-    mode,
+    mode: annotationMode,
+    readPaneMounted: hasReadPane,
     isMarkdownReadView,
     isDesktop,
     renderedHtml,
@@ -4496,7 +4740,7 @@ export function NotesVaultPage({
     savedContent: string,
     opts: { immediate: boolean },
   ): Promise<void> => {
-    if (!isDesktopRef.current || modeRef.current === 'read') return;
+    if (!isDesktopRef.current || !hasEditorPaneRef.current) return;
     if (activePathRef.current !== targetPath) return;
     const editor = cmEditorRef.current;
     if (!editor) return;
@@ -4588,12 +4832,12 @@ export function NotesVaultPage({
         if (mode !== 'read') {
           void handleSelectMode('read');
         }
-      } else if (ann.kind === 'ink' && mode !== 'read') {
+      } else if (ann.kind === 'ink' && !hasReadPane) {
         void handleSelectMode('read');
       }
       noteAnnotations.focusAnnotation(ann);
     },
-    [isDesktop, mode, handleSelectMode, noteAnnotations, setChatPanelOpen],
+    [isDesktop, mode, hasReadPane, handleSelectMode, noteAnnotations, setChatPanelOpen],
   );
 
   // PA-285: Apple Pencil swipe-to-highlight & Freehand Ink (diagram markup, sketch cards, page ink).
@@ -4637,19 +4881,19 @@ export function NotesVaultPage({
   }, [doc?.path]);
 
   useEffect(() => {
-    if (mode !== 'read' || !isMarkdownReadView) {
+    if (!hasReadPane || !isMarkdownReadView) {
       setActiveDiagramTargetRef(null);
       setPageInkActive(false);
       setInkPaletteOpen(false);
       setDiagramTargets([]);
       setOrphanedProseIds([]);
     }
-  }, [mode, isMarkdownReadView]);
+  }, [hasReadPane, isMarkdownReadView]);
 
   const pencil = usePencilHighlight({
     bodyRef: articleRef,
     disabled:
-      mode !== 'read' ||
+      !hasReadPane ||
       !isMarkdownReadView ||
       noteAnnotations.sidecarState === 'invalid' ||
       pageInkActive ||
@@ -4666,7 +4910,7 @@ export function NotesVaultPage({
   // Measure eligible vault images inside Read-mode article for DiagramInkOverlay.
   const measureDiagramTargets = useCallback(() => {
     const articleEl = articleRef.current;
-    if (!articleEl || mode !== 'read' || !isMarkdownReadView) {
+    if (!articleEl || !hasReadPane || !isMarkdownReadView) {
       setDiagramTargets([]);
       return;
     }
@@ -4691,10 +4935,10 @@ export function NotesVaultPage({
       });
     }
     setDiagramTargets(measured);
-  }, [mode, isMarkdownReadView]);
+  }, [hasReadPane, isMarkdownReadView]);
 
   useEffect(() => {
-    if (mode !== 'read' || !isMarkdownReadView || !doc) {
+    if (!hasReadPane || !isMarkdownReadView || !doc) {
       setDiagramTargets([]);
       return;
     }
@@ -4944,7 +5188,7 @@ export function NotesVaultPage({
       }
       if (
         e.pointerType === 'pen' &&
-        mode === 'read' &&
+        hasReadPane &&
         !pageInkActive &&
         activeDiagramTargetRef === null &&
         noteAnnotations.sidecarState !== 'invalid'
@@ -4960,7 +5204,7 @@ export function NotesVaultPage({
     },
     [
       handlePenDetected,
-      mode,
+      hasReadPane,
       pageInkActive,
       activeDiagramTargetRef,
       noteAnnotations.sidecarState,
@@ -4985,28 +5229,28 @@ export function NotesVaultPage({
 
   const handleOpenInkInReadMode = useCallback(
     (ann: NoteAnnotation) => {
-      if (mode !== 'read') {
+      if (!hasReadPane) {
         void handleSelectMode('read');
       }
       noteAnnotations.focusAnnotation(ann);
     },
-    [mode, handleSelectMode, noteAnnotations],
+    [hasReadPane, handleSelectMode, noteAnnotations],
   );
 
   const handleFocusAnnotationAnyMode = useCallback(
     (ann: NoteAnnotation) => {
-      if (ann.kind === 'ink' && mode !== 'read') {
+      if (ann.kind === 'ink' && !hasReadPane) {
         void handleSelectMode('read');
       }
       noteAnnotations.focusAnnotation(ann);
     },
-    [mode, handleSelectMode, noteAnnotations],
+    [hasReadPane, handleSelectMode, noteAnnotations],
   );
 
   const handleEditAnnotationAnyMode = useCallback(
     (ann: NoteAnnotation) => {
       if (ann.kind === 'ink') {
-        if (mode !== 'read') {
+        if (!hasReadPane) {
           void handleSelectMode('read');
         }
         setInkPaletteOpen(true);
@@ -5023,7 +5267,7 @@ export function NotesVaultPage({
       }
       noteAnnotations.editAnnotation(ann);
     },
-    [mode, handleSelectMode, noteAnnotations],
+    [hasReadPane, handleSelectMode, noteAnnotations],
   );
 
   const combinedOrphaned = useMemo(() => {
@@ -5031,7 +5275,7 @@ export function NotesVaultPage({
     for (const ann of noteAnnotations.orphaned) {
       byId.set(ann.id, ann);
     }
-    if (mode === 'read' && isMarkdownReadView && !loadingNote) {
+    if (hasReadPane && isMarkdownReadView && !loadingNote) {
       const orphanedProseSet = new Set(orphanedProseIds);
       const diagramRefSet = new Set(diagramTargets.map((d) => d.targetRef));
       for (const ann of noteAnnotations.annotations) {
@@ -5051,7 +5295,7 @@ export function NotesVaultPage({
   }, [
     noteAnnotations.orphaned,
     noteAnnotations.annotations,
-    mode,
+    hasReadPane,
     isMarkdownReadView,
     loadingNote,
     orphanedProseIds,
@@ -5059,21 +5303,21 @@ export function NotesVaultPage({
   ]);
 
   useEffect(() => {
-    if (mode !== 'read') return;
+    if (!hasReadPane) return;
     enhanceCodeBlocks(articleRef.current);
-  }, [renderedHtml, mode]);
+  }, [renderedHtml, hasReadPane]);
 
-  useMermaidHydration(articleRef, [renderedHtml, mode], { enabled: mode === 'read' });
-  useExcalidrawEmbedHydration(articleRef, [renderedHtml, mode], {
-    enabled: mode === 'read',
+  useMermaidHydration(articleRef, [renderedHtml, hasReadPane], { enabled: hasReadPane });
+  useExcalidrawEmbedHydration(articleRef, [renderedHtml, hasReadPane], {
+    enabled: hasReadPane,
     entries,
     embeddedNotes,
     resolveDownloadUrl: resolveVaultDownloadUrl,
   });
 
-  // PA-256: Restore Read-mode scroll position after switching from Live, Source, or Phone Edit.
+  // PA-256: Restore Read-pane scroll position after switching from Live, Source, Phone Edit, or entering Split.
   useLayoutEffect(() => {
-    if (mode !== 'read' || !doc || loadingNote) return;
+    if (!hasReadPane || !doc || loadingNote) return;
     if (!pendingModeRestore || pendingModeRestore.notePath !== doc.path) return;
     if (appliedNonCmRestoreSeqRef.current === pendingModeRestore.seq) return;
     const container = readerScrollRef.current;
@@ -5120,10 +5364,12 @@ export function NotesVaultPage({
     rafId = requestAnimationFrame(() => {
       rafId = null;
       cleanup();
-      if (!aborted && modeRef.current === 'read' && activePathRef.current === restore.notePath) {
+      if (!aborted && hasReadPaneRef.current && activePathRef.current === restore.notePath) {
         applyReadScroll();
       }
-      setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+      if (!isSplitActiveRef.current) {
+        setPendingModeRestore((prev) => (prev?.seq === restore.seq ? null : prev));
+      }
     });
 
     return () => {
@@ -5131,11 +5377,11 @@ export function NotesVaultPage({
       if (rafId !== null) cancelAnimationFrame(rafId);
       cleanup();
     };
-  }, [mode, doc?.path, loadingNote, renderedHtml, pendingModeRestore]);
+  }, [hasReadPane, doc?.path, loadingNote, renderedHtml, pendingModeRestore]);
 
   // PA-256: Restore Phone `<textarea>` selection and scroll after switching Read → Edit.
   useLayoutEffect(() => {
-    if (mode === 'read' || isDesktop || !doc || loadingNote) return;
+    if (!hasEditorPane || isDesktop || !doc || loadingNote) return;
     if (!pendingModeRestore || pendingModeRestore.notePath !== doc.path) return;
     if (appliedNonCmRestoreSeqRef.current === pendingModeRestore.seq) return;
     const ta = editorTextareaRef.current;
@@ -5224,17 +5470,37 @@ export function NotesVaultPage({
     return () => clearTimeout(timer);
   }, [doc?.path, draft]);
 
-  // PA-204: Track heading in view while scrolling in Read mode.
+  // PA-204 + Split View: Track heading in view while scrolling Read pane, and sync
+  // Preview -> Editor scroll when Split View scroll-sync is enabled.
   useEffect(() => {
-    if (mode !== 'read' || !doc || loadingNote || outlineHeadings.length === 0) return;
+    if (!hasReadPane || !doc || loadingNote) return;
     const container = readerScrollRef.current;
     const article = articleRef.current;
     if (!container || !article) return;
 
     let rafId: number | null = null;
-    const syncActive = (): void => {
+    const syncOnReadScroll = (fromUserScroll: boolean): void => {
       rafId = null;
-      if (Date.now() < outlineClickLockUntilRef.current) return;
+      const now = Date.now();
+      const lock = scrollSyncLockRef.current;
+      const lockedByEditor = Boolean(lock && lock.source === 'editor' && now < lock.until);
+
+      if (fromUserScroll && isSplitActiveRef.current && splitPrefRef.current.scrollSync && !lockedByEditor) {
+        const cm = cmEditorRef.current;
+        if (cm) {
+          const totalLines = countSourceLines(draftRef.current);
+          const blocks = collectReadModeBlockAnchors(article, container, 'viewport');
+          const targetLine =
+            container.scrollTop <= 1
+              ? 1
+              : (findTopVisibleRenderedBlock(blocks, { totalLines })?.line ?? 1);
+          scrollSyncLockRef.current = { source: 'preview', until: now + 180 };
+          cm.scrollToLine(targetLine);
+        }
+      }
+
+      if (now < outlineClickLockUntilRef.current) return;
+      if (isSplitActiveRef.current && lockedByEditor) return;
       const headings = outlineHeadingsRef.current;
       if (headings.length === 0) return;
       const containerRect = container.getBoundingClientRect();
@@ -5254,13 +5520,15 @@ export function NotesVaultPage({
 
     const onScroll = (): void => {
       if (rafId !== null) return;
-      rafId = requestAnimationFrame(syncActive);
+      rafId = requestAnimationFrame(() => syncOnReadScroll(true));
     };
     const releaseClickLock = (): void => {
       outlineClickLockUntilRef.current = 0;
     };
 
-    syncActive();
+    if (!isSplitActive) {
+      syncOnReadScroll(false);
+    }
     container.addEventListener('scroll', onScroll, { passive: true });
     container.addEventListener('wheel', releaseClickLock, { passive: true });
     container.addEventListener('touchstart', releaseClickLock, { passive: true });
@@ -5270,11 +5538,39 @@ export function NotesVaultPage({
       container.removeEventListener('wheel', releaseClickLock);
       container.removeEventListener('touchstart', releaseClickLock);
     };
-  }, [mode, doc?.path, renderedHtml, outlineHeadings, loadingNote]);
+  }, [hasReadPane, isSplitActive, doc?.path, renderedHtml, outlineHeadings, loadingNote]);
 
-  // PA-204: Track heading in view while scrolling in Live/Source mode (CodeMirror 6).
+  // PA-204 + Split View: Track heading in view while scrolling CodeMirror 6 and
+  // sync Editor -> Preview scroll when Split View scroll-sync is enabled.
   const handleCmScrollTopLineChange = useCallback((topLine: number) => {
-    if (Date.now() < outlineClickLockUntilRef.current) return;
+    const now = Date.now();
+    const lock = scrollSyncLockRef.current;
+    const lockedByPreview = Boolean(lock && lock.source === 'preview' && now < lock.until);
+
+    if (isSplitActiveRef.current && splitPrefRef.current.scrollSync && !lockedByPreview) {
+      const container = readerScrollRef.current;
+      const article = articleRef.current;
+      if (container && article) {
+        const totalLines = countSourceLines(draftRef.current);
+        const blocks = collectReadModeBlockAnchors(article, container, 'content');
+        const targetTop = computeReadScrollTopForAnchor(
+          blocks,
+          { line: topLine, offsetPx: 0, atTop: topLine <= 1 },
+          {
+            viewportHeight: container.clientHeight,
+            scrollHeight: container.scrollHeight,
+            totalLines,
+          },
+        );
+        if (Math.abs(container.scrollTop - targetTop) > 2) {
+          scrollSyncLockRef.current = { source: 'editor', until: now + 180 };
+          container.scrollTop = targetTop;
+          lastAppliedReadScrollTopRef.current = container.scrollTop;
+        }
+      }
+    }
+
+    if (now < outlineClickLockUntilRef.current) return;
     const headings = outlineHeadingsRef.current;
     const idx = findActiveHeadingIndexByLine(headings, topLine);
     if (idx >= 0 && headings[idx]) {
@@ -5282,9 +5578,9 @@ export function NotesVaultPage({
     }
   }, []);
 
-  // PA-204: Sync active heading when switching into Live/Source mode or when headings refresh.
+  // PA-204: Sync active heading when switching into Live/Source/Split mode or when headings refresh.
   useEffect(() => {
-    if (mode === 'read' || !doc || loadingNote || outlineHeadings.length === 0) return;
+    if (!hasEditorPane || !doc || loadingNote || outlineHeadings.length === 0) return;
     if (isDesktop && cmEditorRef.current) {
       const topLine = cmEditorRef.current.getTopVisibleLine();
       const idx = findActiveHeadingIndexByLine(outlineHeadings, topLine);
@@ -5292,7 +5588,7 @@ export function NotesVaultPage({
         setActiveHeadingId(outlineHeadings[idx]!.id);
       }
     }
-  }, [mode, isDesktop, doc?.path, loadingNote, outlineHeadings]);
+  }, [hasEditorPane, effectiveEditorMode, isDesktop, doc?.path, loadingNote, outlineHeadings]);
 
   // PA-204: Track heading in view while scrolling in Phone plain-textarea Edit mode.
   const handlePlainTextareaScroll = useCallback(() => {
@@ -5307,25 +5603,28 @@ export function NotesVaultPage({
     }
   }, []);
 
-  // PA-204: Jump to clicked outline heading in Read, Live, Source, or Phone textarea modes.
+  // PA-204: Jump to clicked outline heading in Read, Live, Source, Split, or Phone textarea modes.
   const handleSelectOutlineHeading = useCallback((heading: OutlineHeading) => {
     setActiveHeadingId(heading.id);
     outlineClickLockUntilRef.current = Date.now() + 700;
     const headings = outlineHeadingsRef.current;
     const idx = headings.findIndex((h) => h.id === heading.id);
 
-    if (modeRef.current === 'read') {
+    if (hasReadPaneRef.current) {
       const container = readerScrollRef.current;
       const article = articleRef.current;
-      if (!container || !article) return;
-      const targetEl = findReadModeHeadingElement(article, heading, Math.max(0, idx));
-      if (!targetEl) return;
-      lastAppliedReadScrollTopRef.current = null;
-      const containerRect = container.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
-      const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
-      container.scrollTo({ top: targetTop });
-      return;
+      if (container && article) {
+        const targetEl = findReadModeHeadingElement(article, heading, Math.max(0, idx));
+        if (targetEl) {
+          lastAppliedReadScrollTopRef.current = null;
+          scrollSyncLockRef.current = { source: 'editor', until: Date.now() + 250 };
+          const containerRect = container.getBoundingClientRect();
+          const targetRect = targetEl.getBoundingClientRect();
+          const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
+          container.scrollTo({ top: targetTop });
+        }
+      }
+      if (!hasEditorPaneRef.current) return;
     }
 
     if (isDesktopRef.current && cmEditorRef.current) {
@@ -5360,35 +5659,39 @@ export function NotesVaultPage({
     lastFindQueryRef.current = '';
   }, [doc?.path]);
 
-  // Read mode: highlight matches in the rendered article DOM after annotations paint.
+  // Read pane: highlight matches in the rendered article DOM after annotations paint.
+  // In Split view, CodeMirror owns the toolbar count/index so raw vs. rendered counts never flicker.
   useEffect(() => {
     const article = articleRef.current;
-    if (mode !== 'read' || !isMarkdownReadView || !doc || loadingNote || !article) {
+    if (!hasReadPane || !isMarkdownReadView || !doc || loadingNote || !article) {
       return;
     }
     const count = applyReadModeFindHighlights(article, noteFindQuery);
-    setNoteFindMatchCount(count);
-    const queryChanged = lastFindQueryRef.current !== noteFindQuery;
-    lastFindQueryRef.current = noteFindQuery;
-    if (count === 0) {
-      setNoteFindActiveIndex(-1);
-    } else {
-      const prev = noteFindActiveIndexRef.current;
-      const next = queryChanged || prev < 0 ? 0 : Math.min(prev, count - 1);
-      setNoteFindActiveIndex(next);
-      if (queryChanged) {
-        lastAppliedReadScrollTopRef.current = null;
+    if (!isSplitActive) {
+      setNoteFindMatchCount(count);
+      const queryChanged = lastFindQueryRef.current !== noteFindQuery;
+      lastFindQueryRef.current = noteFindQuery;
+      if (count === 0) {
+        setNoteFindActiveIndex(-1);
+      } else {
+        const prev = noteFindActiveIndexRef.current;
+        const next = queryChanged || prev < 0 ? 0 : Math.min(prev, count - 1);
+        setNoteFindActiveIndex(next);
+        if (queryChanged) {
+          lastAppliedReadScrollTopRef.current = null;
+        }
+        setActiveReadModeFindMatch(article, next, {
+          scrollContainer: readerScrollRef.current,
+          scroll: queryChanged,
+        });
       }
-      setActiveReadModeFindMatch(article, next, {
-        scrollContainer: readerScrollRef.current,
-        scroll: queryChanged,
-      });
     }
     return () => {
       clearReadModeFindHighlights(article);
     };
   }, [
-    mode,
+    hasReadPane,
+    isSplitActive,
     isMarkdownReadView,
     doc?.path,
     renderedHtml,
@@ -5398,9 +5701,9 @@ export function NotesVaultPage({
     noteAnnotations.annotationsVisible,
   ]);
 
-  // Desktop Live/Source mode: when the query changes, jump to the first match once CM6 updates.
+  // Desktop Live/Source/Split mode: when the query changes, jump to the first match once CM6 updates.
   useEffect(() => {
-    if (mode === 'read' || !isDesktop || !doc || loadingNote) return;
+    if (!hasEditorPane || !isDesktop || !doc || loadingNote) return;
     const queryChanged = lastFindQueryRef.current !== noteFindQuery;
     lastFindQueryRef.current = noteFindQuery;
     if (!noteFindQuery.trim()) {
@@ -5414,11 +5717,11 @@ export function NotesVaultPage({
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [mode, isDesktop, doc?.path, loadingNote, noteFindQuery]);
+  }, [hasEditorPane, effectiveEditorMode, isDesktop, doc?.path, loadingNote, noteFindQuery]);
 
   // Phone plain-textarea edit mode: keep match count and active index in sync.
   useEffect(() => {
-    if (mode === 'read' || isDesktop || !doc || loadingNote) return;
+    if (!hasEditorPane || isDesktop || !doc || loadingNote) return;
     const matches = findTextMatches(draft, noteFindQuery);
     setNoteFindMatchCount(matches.length);
     const queryChanged = lastFindQueryRef.current !== noteFindQuery;
@@ -5467,7 +5770,7 @@ export function NotesVaultPage({
       if (next < 0) return;
       setNoteFindActiveIndex(next);
 
-      if (modeRef.current === 'read') {
+      if (!hasEditorPaneRef.current && hasReadPaneRef.current) {
         const article = articleRef.current;
         if (!article) return;
         lastAppliedReadScrollTopRef.current = null;
@@ -5725,7 +6028,7 @@ export function NotesVaultPage({
     breakout && isDesktop && !breakoutLayout.zen && noteTabsForBar.length > 0;
   const showNestedTabs = !breakout && isDesktop && noteTabsForBar.length > 0;
   const showNoteToolbar = Boolean(
-    doc && !loadingNote && !matchedVirtualView && (mode !== 'read' || isMarkdownReadView),
+    doc && !loadingNote && !matchedVirtualView && (hasEditorPane || isMarkdownReadView),
   );
   showNoteToolbarRef.current = showNoteToolbar;
   const showStatusBar =
@@ -6407,41 +6710,63 @@ export function NotesVaultPage({
             )}
             {breakout && renderSyncStatusControl('down')}
             {isDesktop ? (
-              <div className="notes-mode-switch" role="group" aria-label="Editor mode">
+              <>
+                {!isSplitActive && (
+                  <div className="notes-mode-switch" role="group" aria-label="Editor mode">
+                    <button
+                      type="button"
+                      className={`notes-mode-btn${mode === 'read' ? ' active' : ''}`}
+                      aria-pressed={mode === 'read'}
+                      data-note-mode="read"
+                      onClick={() => void handleSelectMode('read')}
+                      title="Read mode (Ctrl/Cmd+E)"
+                    >
+                      <Icon name="eye" size={14} />
+                      <span>Read</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`notes-mode-btn${mode === 'live' ? ' active' : ''}`}
+                      aria-pressed={mode === 'live'}
+                      data-note-mode="live"
+                      onClick={() => void handleSelectMode('live')}
+                      title="Live preview editor (Ctrl/Cmd+E)"
+                    >
+                      <Icon name="edit" size={14} />
+                      <span>Live</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`notes-mode-btn${mode === 'source' ? ' active' : ''}`}
+                      aria-pressed={mode === 'source'}
+                      data-note-mode="source"
+                      onClick={() => void handleSelectMode('source')}
+                      title="Source mode (raw markdown)"
+                    >
+                      <Icon name="code" size={14} />
+                      <span>Source</span>
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
-                  className={`notes-mode-btn${mode === 'read' ? ' active' : ''}`}
-                  aria-pressed={mode === 'read'}
-                  data-note-mode="read"
-                  onClick={() => void handleSelectMode('read')}
-                  title="Read mode (Ctrl/Cmd+E)"
+                  className={`notes-btn small notes-split-toggle-btn${isSplitActive ? ' primary' : ''}`}
+                  aria-pressed={isSplitActive}
+                  disabled={!isSplitActive && isNarrowSplitFallback}
+                  data-testid="notes-split-toggle-btn"
+                  onClick={() => handleToggleSplit()}
+                  title={
+                    isNarrowSplitFallback
+                      ? 'Widen the notes pane to use Split view'
+                      : isSplitActive
+                        ? 'Close split view (Ctrl/Cmd+Shift+E)'
+                        : 'Split view: edit and preview side-by-side (Ctrl/Cmd+Shift+E)'
+                  }
                 >
-                  <Icon name="eye" size={14} />
-                  <span>Read</span>
+                  <Icon name="columns" size={14} />
+                  {(showToolbarLabels || isSplitActive || breakout) && <span>Split</span>}
                 </button>
-                <button
-                  type="button"
-                  className={`notes-mode-btn${mode === 'live' ? ' active' : ''}`}
-                  aria-pressed={mode === 'live'}
-                  data-note-mode="live"
-                  onClick={() => void handleSelectMode('live')}
-                  title="Live preview editor (Ctrl/Cmd+E)"
-                >
-                  <Icon name="edit" size={14} />
-                  <span>Live</span>
-                </button>
-                <button
-                  type="button"
-                  className={`notes-mode-btn${mode === 'source' ? ' active' : ''}`}
-                  aria-pressed={mode === 'source'}
-                  data-note-mode="source"
-                  onClick={() => void handleSelectMode('source')}
-                  title="Source mode (raw markdown)"
-                >
-                  <Icon name="code" size={14} />
-                  <span>Source</span>
-                </button>
-              </div>
+              </>
             ) : (
               <button
                 type="button"
@@ -6508,7 +6833,7 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {doc && mode === 'read' && isMarkdownReadView && pencil.pencilDetected && (
+        {doc && hasReadPane && isMarkdownReadView && pencil.pencilDetected && (
           <button
             type="button"
             className={`notes-btn small pa-pencil-mode-pill${pencil.pencilEnabled ? ' primary' : ''}`}
@@ -6526,7 +6851,7 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {doc && mode === 'read' && isMarkdownReadView && (
+        {doc && hasReadPane && isMarkdownReadView && (
           <button
             type="button"
             className={`notes-btn small${inkPaletteOpen || pageInkActive || activeDiagramTargetRef ? ' primary' : ''}`}
@@ -6789,7 +7114,7 @@ export function NotesVaultPage({
         )}
 
         {showContentPane && (
-          <section className="notes-content-pane">
+          <section ref={contentPaneRef} className="notes-content-pane">
             {showNestedTabs && renderNoteTabBar()}
             {showNoteToolbar && (
               <NoteContentToolbar
@@ -7066,7 +7391,8 @@ export function NotesVaultPage({
               </div>
             ) : doc ? (
               <>
-                {mode === 'read' ? (
+                {(() => {
+                  const readPane = hasReadPane ? (
                 <div ref={readerScrollRef} className="notes-reader-scroll">
                   {matchedNoteView && !customViewBypass ? (
                     <RegisteredNoteViewHost
@@ -7075,7 +7401,7 @@ export function NotesVaultPage({
                       viewProps={{
                         vaultId,
                         path: doc.path,
-                        content: draft,
+                        content: previewSource,
                         version: versionRef.current ?? doc.version,
                         frontmatter: parsedFrontmatter,
                         entries,
@@ -7108,13 +7434,15 @@ export function NotesVaultPage({
                             <button type="button" className="notes-btn small active" aria-pressed="true">
                               Markdown
                             </button>
-                            <button
-                              type="button"
-                              className="notes-btn small"
-                              onClick={() => void handleSelectMode('source')}
-                            >
-                              Source
-                            </button>
+                            {!isSplitActive && (
+                              <button
+                                type="button"
+                                className="notes-btn small"
+                                onClick={() => void handleSelectMode('source')}
+                              >
+                                Source
+                              </button>
+                            )}
                           </div>
                         </div>
                       )}
@@ -7440,7 +7768,10 @@ export function NotesVaultPage({
                     </>
                   )}
                 </div>
-              ) : isDesktop ? (
+                  ) : null;
+
+                  const desktopEditorPane =
+                    hasEditorPane && isDesktop ? (
                 <div className="notes-editor-wrap notes-cm-wrap">
                   {noteAnnotations.sidecarState === 'invalid' && (
                     <div
@@ -7500,7 +7831,7 @@ export function NotesVaultPage({
                       notePath={doc.path}
                       noteName={doc.name}
                       content={draft}
-                      mode={mode}
+                      mode={effectiveEditorMode}
                       entries={entries}
                       indexNotes={indexNotes}
                       vaultTags={vaultTags}
@@ -7590,7 +7921,34 @@ export function NotesVaultPage({
                     onCancelReattach={noteAnnotations.cancelReattach}
                   />
                 </div>
-              ) : (
+                    ) : null;
+
+                  if (isSplitActive) {
+                    return (
+                      <NoteSplitView
+                        editorMode={splitPref.editorMode}
+                        editorSide={splitPref.editorSide}
+                        ratio={splitPref.ratio}
+                        scrollSync={splitPref.scrollSync}
+                        previewLabel={
+                          matchedNoteView && !customViewBypass
+                            ? `${matchedNoteView.label} Preview`
+                            : 'Read Preview'
+                        }
+                        onChangeEditorMode={handleChangeSplitEditorMode}
+                        onToggleScrollSync={handleToggleSplitScrollSync}
+                        onSwapSides={handleSwapSplitSides}
+                        onCloseSplit={handleCloseSplit}
+                        onChangeRatio={handleSplitRatioChange}
+                        onCommitRatio={handleSplitRatioCommit}
+                        editorPane={desktopEditorPane}
+                        previewPane={readPane}
+                      />
+                    );
+                  }
+                  if (mode === 'read') return readPane;
+                  if (isDesktop) return desktopEditorPane;
+                  return (
                 <div className="notes-editor-wrap">
                   <textarea
                     ref={editorTextareaRef}
@@ -7605,7 +7963,8 @@ export function NotesVaultPage({
                     spellCheck
                   />
                 </div>
-              )}
+                  );
+                })()}
               {doc && noteAnnotations.popoverState && (
                 <AnnotationPopover
                   annotations={noteAnnotations.popoverState.annIds
@@ -8073,7 +8432,7 @@ export function NotesVaultPage({
           onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
           onStartReattach={(ann) => {
             setAnnotationsOpen(false);
-            if (mode !== 'read') void handleSelectMode('read');
+            if (!hasReadPane) void handleSelectMode('read');
             noteAnnotations.startReattach(ann);
           }}
           onCancelReattach={noteAnnotations.cancelReattach}

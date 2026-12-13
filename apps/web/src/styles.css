@@ -18130,6 +18130,209 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   box-shadow: var(--shadow-sm);
 }
 
+/* ---- Notes Split View (side-by-side edit + live read preview) ---- */
+
+.notes-split-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.notes-split-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.notes-split-pane-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+
+.notes-split-pane-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.notes-split-pane-body .notes-reader-scroll {
+  padding: 18px 22px 48px;
+}
+
+.notes-split-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  background: color-mix(in srgb, var(--border) 45%, var(--bg-elev));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.notes-split-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.notes-split-mode-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.notes-split-mode-btn.active {
+  background: var(--bg-elev-2);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.notes-split-preview-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notes-split-preview-title .icon {
+  color: var(--text-dim);
+  flex: 0 0 auto;
+}
+
+.notes-split-pane-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.notes-split-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-elev-2);
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.notes-split-action-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.notes-split-sync-btn.active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev-2));
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.notes-split-close-btn {
+  padding: 3px 6px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.notes-split-close-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--border) 60%, transparent);
+  border-color: transparent;
+}
+
+.notes-split-divider {
+  flex: 0 0 9px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+}
+
+.notes-split-divider::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border);
+  transition: background-color 120ms ease, width 120ms ease;
+}
+
+.notes-split-divider:hover::before,
+.notes-split-divider:focus-visible::before,
+.notes-split-view.is-dragging .notes-split-divider::before {
+  width: 2px;
+  background: var(--accent);
+}
+
+.notes-split-divider:focus-visible {
+  outline: none;
+}
+
+.notes-split-divider-grip {
+  position: relative;
+  z-index: 1;
+  width: 5px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  opacity: 0.75;
+  transition: opacity 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.notes-split-divider:hover .notes-split-divider-grip,
+.notes-split-divider:focus-visible .notes-split-divider-grip,
+.notes-split-view.is-dragging .notes-split-divider-grip {
+  opacity: 1;
+  border-color: var(--accent);
+  background: var(--bg-elev-2);
+}
+
+.notes-split-view.is-dragging .notes-split-pane {
+  pointer-events: none;
+}
+
 .notes-cm-wrap {
   position: relative;
   overflow: hidden;
