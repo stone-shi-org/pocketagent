@@ -7,8 +7,10 @@ import type Database from 'better-sqlite3';
 import { zipSync } from 'fflate';
 import {
   formatTruncationDetail,
+  inkNotebookDirRelPath,
   isAnnotationSidecarOrInkPath,
   isAnnotationsDirPath,
+  isInkNotebookPath,
   NOTE_ANNOTATIONS_DIR,
   sanitizeUntrustedText,
   VAULT_CONFIG_REL_PATH,
@@ -4154,6 +4156,33 @@ export class DocWorkspaceService {
               { actor, turnId: normActor.turnId, chatId: normActor.chatId, toolUseId: normActor.toolUseId },
             )
           : [];
+      // PA-296: Keep companion `<name>.ink/` page directory paired when renaming a `.ink.md` notebook.
+      if (
+        from.workspace.kind === 'notes' &&
+        isInkNotebookPath(from.relPath) &&
+        isInkNotebookPath(to.relPath)
+      ) {
+        const fromInkRel = inkNotebookDirRelPath(from.relPath);
+        const toInkRel = inkNotebookDirRelPath(to.relPath);
+        if (fromInkRel !== toInkRel) {
+          try {
+            const fromInk = this.resolveExistingPath(workspaceId, fromInkRel);
+            if (fs.lstatSync(fromInk.absPath).isDirectory()) {
+              const toInk = this.resolveCreatablePath(workspaceId, toInkRel, { isDir: true });
+              if (!fs.existsSync(toInk.absPath)) {
+                this.rename(workspaceId, fromInkRel, toInkRel, {
+                  actor,
+                  chatId: normActor.chatId,
+                  turnId: normActor.turnId,
+                  toolUseId: normActor.toolUseId,
+                });
+              }
+            }
+          } catch {
+            // Companion folder absent or already moved; notebook manifest rename still succeeded.
+          }
+        }
+      }
       return {
         fromPath: from.relPath,
         toPath: to.relPath,
@@ -4554,6 +4583,18 @@ export class DocWorkspaceService {
        * captures, renames, or syncs in the vault.
        */
       withCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+      /**
+       * PA-296: Refuse to overwrite an existing file at the destination path.
+       */
+      noOverwrite?: boolean;
+      /**
+       * PA-296: Defer synchronous PDF/document text extraction so importing a
+       * 500-page planner PDF completes immediately without blocking the commit
+       * lock or rasterizing pages.
+       */
+      skipExtraction?: boolean;
+      /** Optional page count hint recorded in `doc_files.total_pages` when `skipExtraction` is true. */
+      totalPagesHint?: number;
     },
   ): Promise<DocFileEntry> {
     this.assertVersionStoreAvailable(workspaceId);
@@ -4606,10 +4647,15 @@ export class DocWorkspaceService {
           const lockedTarget = this.resolveCreatablePath(workspaceId, targetRel);
           const lockedAbs = lockedTarget.absPath;
           let prevSha256: string | null = null;
-          if (fs.existsSync(lockedAbs) && fs.lstatSync(lockedAbs).isFile()) {
-            await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
-            const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
-            prevSha256 = prevBlob.sha256;
+          if (fs.existsSync(lockedAbs)) {
+            if (opts?.noOverwrite) {
+              throw new DocWorkspaceAlreadyExistsError(`File already exists: ${lockedTarget.relPath}`);
+            }
+            if (fs.lstatSync(lockedAbs).isFile()) {
+              await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
+              const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
+              prevSha256 = prevBlob.sha256;
+            }
           }
 
           fs.mkdirSync(path.dirname(lockedAbs), { recursive: true });
@@ -4636,10 +4682,39 @@ export class DocWorkspaceService {
             }
           }
 
-          const row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
           const stat = fs.statSync(lockedAbs);
-          const kind = row?.kind ?? classifyFileKind(lockedAbs);
-          const newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+          let row: DocFileRow | null;
+          let kind: DocFileKind;
+          let newSha256: string;
+          if (opts?.skipExtraction) {
+            kind = classifyFileKind(lockedAbs);
+            newSha256 = computeFileSha256(lockedAbs);
+            const reused = kind !== 'text' && kind !== 'other' ? this.findExistingDerivedByHash(workspaceId, newSha256) : null;
+            const fastRow: DocFileRow = {
+              workspace_id: workspaceId,
+              rel_path: lockedTarget.relPath,
+              size: stat.size,
+              mtime_ms: Math.floor(stat.mtimeMs),
+              sha256: newSha256,
+              kind,
+              extract_status: reused ? reused.extractStatus : 'none',
+              extract_error: reused?.extractError ?? null,
+              extracted_chars: reused?.extractedChars ?? 0,
+              pages: reused?.pages ?? null,
+              total_pages: reused?.totalPages ?? opts.totalPagesHint ?? null,
+              truncated: reused?.truncated ? 1 : 0,
+              truncated_reason: reused?.truncatedReason ?? null,
+              stopped_at: reused?.stoppedAt ?? null,
+              derived_paths_json: JSON.stringify(reused?.derivedFiles ?? []),
+              updated_at: Date.now(),
+            };
+            this.upsertDocFileRow(fastRow);
+            row = fastRow;
+          } else {
+            row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
+            kind = row?.kind ?? classifyFileKind(lockedAbs);
+            newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+          }
 
           if (stat.size <= MAX_VERSION_BLOB_BYTES) {
             this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);

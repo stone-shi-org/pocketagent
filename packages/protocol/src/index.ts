@@ -38,6 +38,7 @@ export * from './notes-dashboard.js';
 export * from './notes-tasks.js';
 export * from './notes-daily.js';
 export * from './notes-calendar.js';
+export * from './ink-notebook.js';
 export * from './gemini-live.js';
 export * from './planner-memory.js';
 export * from './mcp-registry.js';

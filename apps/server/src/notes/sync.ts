@@ -7,9 +7,12 @@ import {
   isAnnotationInkJsonPath,
   isAnnotationSidecarJsonPath,
   isAnnotationSidecarOrInkPath,
+  isInkNotebookPageJsonPath,
   mergeAnnotationInkFiles,
   mergeAnnotationSidecars,
+  mergeInkNotebookPages,
   noteRelPathFromSidecarPath,
+  parseInkNotebookPageRelPath,
   VAULT_CONFIG_REL_PATH,
   VAULT_CUSTOM_ICONS_DIR,
   type DocWorkspace,
@@ -2946,20 +2949,24 @@ export class NotesSyncService {
   }
 
   /**
-   * PA-281 (Notes Annotations 1/5): Second documented exception to "sync never
-   * auto-resolves conflicts" (after PA-195's `tryAutoMergeDailyCaptureConflict`).
+   * PA-281 / PA-296: Documented exception to "sync never auto-resolves conflicts"
+   * (alongside PA-195's `tryAutoMergeDailyCaptureConflict`).
    *
-   * Auto-merges ONLY when EVERY conflicted path is a valid annotation sidecar
-   * (`.annotations/<note>.json`) or ink stroke file (`.annotations/<note>.ink/<id>.json`).
-   * Any conflict touching even a single non-sidecar path (e.g. a `.md` note)
-   * returns `false` immediately so PA-190's conflict-pause runs unchanged (no
-   * partial auto-merge).
+   * Auto-merges ONLY when EVERY conflicted path is:
+   * - a valid annotation sidecar (`.annotations/<note>.json`),
+   * - an annotation ink file (`.annotations/<note>.ink/<id>.json`), OR
+   * - an ink notebook page file (`<notebook>.ink/page-NNNN.json`, PA-296).
    *
-   * For each conflicted sidecar: parses ours/theirs/base, unions records by ULID
-   * `id`, resolves same-`id` conflicts by newer `updatedAt` (exact tie:
-   * lexicographically larger canonical serialized record), and resolves tombstone
-   * vs edit by newer `updatedAt`. Invalid JSON, newer schema version, or cap
-   * overflow on ANY side falls back immediately to PA-190's conflict pause.
+   * Any conflict touching even a single other path (e.g. a `.md` note, `.ink.md`
+   * manifest, or non-page `.json`) returns `false` immediately so PA-190's
+   * conflict-pause runs unchanged (no partial auto-merge).
+   *
+   * For each conflicted ink notebook page: parses ours/theirs/base, unions
+   * strokes and tombstones by stroke `id`, resolves same-`id` conflicts by
+   * newer `updatedAt` / `deletedAt` (with deterministic tie-break), respects
+   * tombstone compaction, and enforces stroke/byte caps. Invalid JSON, newer
+   * schema version, or cap overflow on ANY side falls back immediately to
+   * PA-190's conflict pause.
    */
   private async tryAutoMergeAnnotationSidecarConflicts(
     vaultId: string,
@@ -2972,12 +2979,14 @@ export class NotesSyncService {
     baseSha: string | null,
   ): Promise<boolean> {
     if (allPaths.length === 0) return false;
-    if (!allPaths.every((p) => isAnnotationSidecarOrInkPath(p))) {
+    if (!allPaths.every((p) => isAnnotationSidecarOrInkPath(p) || isInkNotebookPageJsonPath(p))) {
       return false;
     }
 
     const mergedPayloads = new Map<string, string>();
     const absPaths: string[] = [];
+    const mergedNotebookPagePaths: string[] = [];
+    let mergedAnnotationCount = 0;
 
     for (const relPath of allPaths) {
       let abs: string;
@@ -3026,6 +3035,7 @@ export class NotesSyncService {
         }
         mergedPayloads.set(relPath, merged.serialized);
         absPaths.push(abs);
+        mergedAnnotationCount += 1;
       } else if (isAnnotationInkJsonPath(relPath)) {
         const merged = mergeAnnotationInkFiles({ oursRaw, theirsRaw });
         if (!merged.ok) {
@@ -3037,13 +3047,37 @@ export class NotesSyncService {
         }
         mergedPayloads.set(relPath, merged.serialized);
         absPaths.push(abs);
+        mergedAnnotationCount += 1;
+      } else if (isInkNotebookPageJsonPath(relPath)) {
+        const parsedPath = parseInkNotebookPageRelPath(relPath);
+        if (!parsedPath) return false;
+        const merged = mergeInkNotebookPages({
+          oursRaw,
+          theirsRaw,
+          baseRaw,
+          nowMs: Date.now(),
+        });
+        if (!merged.ok || merged.page.page !== parsedPath.page) {
+          this.logger?.debug?.(
+            {
+              vaultId,
+              relPath,
+              reason: merged.ok ? 'page_number_path_mismatch' : merged.reason,
+            },
+            'ink notebook page auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        mergedPayloads.set(relPath, merged.serialized);
+        absPaths.push(abs);
+        mergedNotebookPagePaths.push(relPath);
       } else {
         return false;
       }
     }
 
     // Abort the failed rebase/merge back to clean `localHeadSha`, then record a
-    // clean 2-parent merge commit with `remoteSha` applying the merged sidecars.
+    // clean 2-parent merge commit with `remoteSha` applying the merged files.
     await this.runGit(vaultRealPath, [inProgressOp, '--abort']).catch(() => undefined);
 
     const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
@@ -3088,14 +3122,30 @@ export class NotesSyncService {
         return false;
       }
 
+      const mergeLabel =
+        mergedNotebookPagePaths.length > 0 && mergedAnnotationCount === 0
+          ? `ink notebook ${mergedNotebookPagePaths.length === 1 ? 'page' : 'pages'}`
+          : mergedAnnotationCount > 0 && mergedNotebookPagePaths.length === 0
+            ? `annotation ${mergedAnnotationCount === 1 ? 'sidecar' : 'sidecars'}`
+            : 'annotation sidecars and ink pages';
       await this.commitChanges(
         vaultRealPath,
-        `Vault sync: merge annotation sidecars (${mergedPayloads.size} ${mergedPayloads.size === 1 ? 'file' : 'files'})`,
+        `Vault sync: merge ${mergeLabel} (${mergedPayloads.size} ${mergedPayloads.size === 1 ? 'file' : 'files'})`,
       );
-      this.onAnnotationsSynced?.(vaultId);
+      if (mergedAnnotationCount > 0) {
+        this.onAnnotationsSynced?.(vaultId);
+      }
+      if (mergedNotebookPagePaths.length > 0) {
+        void this.docWorkspaces.scheduleScan(vaultId, new Set(mergedNotebookPagePaths));
+      }
       this.logger?.info?.(
-        { vaultId, mergedCount: mergedPayloads.size },
-        'auto-merged annotation sidecar conflict with remote',
+        {
+          vaultId,
+          mergedCount: mergedPayloads.size,
+          annotationCount: mergedAnnotationCount,
+          notebookPageCount: mergedNotebookPagePaths.length,
+        },
+        'auto-merged sidecar/ink page conflict with remote',
       );
       return true;
     } catch (err) {

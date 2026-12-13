@@ -63,6 +63,7 @@ import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
 import type { NoteAnnotationsService } from './notes/annotations.js';
+import type { NotesInkNotebookService } from './notes/ink-notebooks.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
@@ -129,6 +130,8 @@ export interface PocketContext {
   notesCalendar: NotesCalendarService;
   /** PA-281 (Notes Annotations 1/5): Personal sidecar annotation store & derived SQLite index. */
   noteAnnotations: NoteAnnotationsService;
+  /** PA-296 (Epic PA-295, Ink Notebooks 1): PDF-backed ink notebook import and sparse per-page storage. */
+  notesInkNotebooks: NotesInkNotebookService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */

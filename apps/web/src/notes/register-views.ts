@@ -6,6 +6,10 @@ import {
   DASHBOARD_SUPPORTED_VERSION,
   EXCALIDRAW_EXTENSIONS,
   EXCALIDRAW_FRONTMATTER_KEY,
+  INK_NOTEBOOK_EXTENSIONS,
+  INK_NOTEBOOK_FORMAT_ID,
+  INK_NOTEBOOK_FRONTMATTER_KEY,
+  INK_NOTEBOOK_SUPPORTED_VERSION,
   KANBAN_FRONTMATTER_KEY,
   MINDMAP_FENCE_LANGUAGES,
   MINDMAP_FRONTMATTER_KEY,
@@ -141,6 +145,24 @@ export function registerBuiltInNoteViews(): void {
       extensions: CANVAS_EXTENSIONS,
     },
     loader: () => import('../components/JsonCanvasView.js'),
+  });
+
+  // PA-296: PDF-backed Ink Notebook (`.ink.md`) — lazy-loads pdf.js + ink canvas
+  // engine so startup bundle stays lean.
+  defaultNoteViewRegistry.registerNoteView({
+    id: 'ink-notebook',
+    label: 'Notebook',
+    priority: 26,
+    match: {
+      kind: 'extension',
+      extensions: INK_NOTEBOOK_EXTENSIONS,
+    },
+    formatVersion: {
+      formatId: INK_NOTEBOOK_FORMAT_ID,
+      frontmatterKey: INK_NOTEBOOK_FRONTMATTER_KEY,
+      supportedVersion: INK_NOTEBOOK_SUPPORTED_VERSION,
+    },
+    loader: () => import('../components/InkNotebookView.js'),
   });
 
   // PA-211: Dashboards (`pa-dashboard: "1.0"`, `pa-dashboard-min: "1.0"`).

@@ -266,6 +266,12 @@ import type {
   NoteAnnotationsAllResponse,
   NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
+  CreateInkNotebookFromPdfRequest,
+  InkNotebookCreateResponse,
+  InkNotebookPageReadResponse,
+  InkNotebookPagesListResponse,
+  SaveInkNotebookPageRequest,
+  SaveInkNotebookPageResponse,
   NoteTranslateRequest,
   NoteTranslateSseEvent,
   UpdateNoteAnnotationRequest,
@@ -2633,6 +2639,66 @@ export function createApiClient(endpoint: HostEndpoint) {
         {
           method: 'DELETE',
           body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-296 (Ink Notebooks 1): Import a local PDF into a vault as a new `<name>.ink.md` notebook. */
+    importInkNotebookPdf: (
+      id: string,
+      file: File | Blob,
+      opts: { name: string; dir?: string; pdfName?: string; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams({ name: opts.name });
+      if (opts.dir) qs.set('dir', opts.dir);
+      const pdfName = opts.pdfName ?? (file instanceof File ? file.name : undefined);
+      if (pdfName) qs.set('pdfName', pdfName);
+      return request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/import-pdf?${qs.toString()}`,
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/pdf' },
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        },
+      );
+    },
+
+    /** PA-296 (Ink Notebooks 1): Create a new `<name>.ink.md` notebook backed by an existing vault PDF. */
+    createInkNotebookFromPdf: (id: string, body: CreateInkNotebookFromPdfRequest) =>
+      request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-296 (Ink Notebooks 1): List written-on sparse page files (`page-NNNN.json`) for a notebook. */
+    listInkNotebookPages: (id: string, notebookPath: string, signal?: AbortSignal) =>
+      request<InkNotebookPagesListResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/pages?path=${encodeURIComponent(notebookPath)}`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-296 (Ink Notebooks 1): Read a single notebook page (`page-NNNN.json`) or sparse empty state. */
+    readInkNotebookPage: (id: string, notebookPath: string, page: number, signal?: AbortSignal) =>
+      request<InkNotebookPageReadResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page?path=${encodeURIComponent(notebookPath)}&page=${page}`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-296 (Ink Notebooks 1): Save a single notebook page (`page-NNNN.json`) with optimistic `baseVersion`. */
+    saveInkNotebookPage: (
+      id: string,
+      body: SaveInkNotebookPageRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
+      request<SaveInkNotebookPageResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
         },
       ),
 

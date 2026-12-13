@@ -8,6 +8,7 @@ import {
   createNewExcalidrawContent,
   normalizeVaultDashboardsConfig,
   VAULT_SETTINGS_VIRTUAL_PATH,
+  type DocFileEntry,
   type DocWorkspaceIndexMode,
   type NoteCaptureResponse,
   type NoteVaultInfo,
@@ -38,6 +39,7 @@ import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
 import { MenuItem, MenuSeparator } from './MenuItem.js';
+import { NewNotebookDialog, type CreateNotebookRequestPayload } from './NewNotebookDialog.js';
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
 import {
@@ -131,6 +133,10 @@ export function NotesSection({
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
   const [confirmEmbeddingsVault, setConfirmEmbeddingsVault] = useState<NoteVaultInfo | null>(null);
+  const [newNotebookVault, setNewNotebookVault] = useState<{
+    vault: NoteVaultInfo;
+    entries: DocFileEntry[];
+  } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -347,6 +353,45 @@ export function NotesSection({
     } finally {
       setBusyId(null);
     }
+  };
+
+  /** PA-296: Opens the New Notebook modal for a vault from the vault context menu. */
+  const handleOpenNewNotebook = async (vault: NoteVaultInfo): Promise<void> => {
+    setBusyId(vault.id);
+    setError(null);
+    try {
+      let vaultEntries: DocFileEntry[] = [];
+      try {
+        const tree = await api.getVaultTree(vault.id);
+        vaultEntries = tree.entries;
+      } catch {
+        // Proceed even if tree preview could not be loaded.
+      }
+      setNewNotebookVault({ vault, entries: vaultEntries });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSubmitNewNotebook = async (
+    vault: NoteVaultInfo,
+    payload: CreateNotebookRequestPayload,
+  ): Promise<void> => {
+    const created =
+      payload.kind === 'upload'
+        ? await api.importInkNotebookPdf(vault.id, payload.file, {
+            ...(payload.dir ? { dir: payload.dir } : {}),
+            name: payload.name,
+          })
+        : await api.createInkNotebookFromPdf(vault.id, {
+            existingPdfPath: payload.existingPdfPath,
+            ...(payload.dir ? { dir: payload.dir } : {}),
+            name: payload.name,
+          });
+    emitVaultTreeChanged({ hostId, vaultId: vault.id });
+    if (inlineVaultExplorer) expandVault(vault.id);
+    emitVaultNoteOpenIntent({ hostId, vaultId: vault.id, path: created.notebook.path, mode: 'permanent' });
+    onOpenVault(vault.id, created.notebook.path);
   };
 
   /** PA-209: Creates a new Excalidraw drawing in the plugin's configured folder and naming pattern. */
@@ -841,6 +886,13 @@ export function NotesSection({
                       }}
                     />
                     <MenuItem
+                      label="New notebook"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void handleOpenNewNotebook(vault);
+                      }}
+                    />
+                    <MenuItem
                       label="New drawing"
                       onClick={() => {
                         setOpenMenu(null);
@@ -1025,6 +1077,15 @@ export function NotesSection({
           danger
           onCancel={() => setConfirmRemove(null)}
           onConfirm={() => void handleRemove(confirmRemove)}
+        />
+      )}
+
+      {newNotebookVault && (
+        <NewNotebookDialog
+          initialFolder=""
+          entries={newNotebookVault.entries}
+          onClose={() => setNewNotebookVault(null)}
+          onSubmit={(payload) => handleSubmitNewNotebook(newNotebookVault.vault, payload)}
         />
       )}
     </div>

@@ -7,6 +7,8 @@ import {
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  isInkNotebookPageJsonPath,
+  isInkNotebookPath,
   normalizeVaultDashboardsConfig,
   plannerChatDotState,
   spliceFrontmatterIcon,
@@ -63,6 +65,7 @@ import type { PendingInlineImageAttachment } from '../components/PromptBox.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
+import type { CreateNotebookRequestPayload } from '../components/NewNotebookDialog.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import {
   VaultIconPickerDialog,
@@ -280,6 +283,7 @@ import {
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import { setLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
+import { emitVaultInkEvent } from '../notes/vault-ink-bus.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
 import '../notes/register-views.js';
 import {
@@ -1925,6 +1929,14 @@ export function NotesVaultPage({
         if (activePathRef.current && event.path === activePathRef.current) {
           void refreshAnnotationsRef.current({ eventVersion: event.version ?? null });
         }
+        return;
+      }
+      if (
+        (event.type === 'file_changed' || event.type === 'file_deleted') &&
+        event.path &&
+        isInkNotebookPageJsonPath(event.path)
+      ) {
+        emitVaultInkEvent(vaultId, event);
         return;
       }
       const actions = classifyVaultEvent(event, {
@@ -3679,6 +3691,28 @@ export function NotesVaultPage({
       setCustomViewBypass(false);
       setMode('read');
       openCreatedNoteInTab(created.path);
+    });
+  };
+
+  /** PA-296: Creates a PDF-backed Ink Notebook (`<name>.ink.md` + `<name>.ink/`) and opens it in Notebook view. */
+  const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created =
+        payload.kind === 'upload'
+          ? await api.importInkNotebookPdf(vaultId, payload.file, {
+              ...(payload.dir ? { dir: payload.dir } : {}),
+              name: payload.name,
+            })
+          : await api.createInkNotebookFromPdf(vaultId, {
+              existingPdfPath: payload.existingPdfPath,
+              ...(payload.dir ? { dir: payload.dir } : {}),
+              name: payload.name,
+            });
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      setCustomViewBypass(false);
+      setMode('read');
+      openCreatedNoteInTab(created.notebook.path);
     });
   };
 
@@ -5991,7 +6025,7 @@ export function NotesVaultPage({
           <VaultIcon
             icon={iconsData?.icons[tab.path]}
             svgs={iconsData?.svgs}
-            fallback={isImagePath(tab.path) ? 'attach' : 'file'}
+            fallback={isInkNotebookPath(tab.path) ? 'notebook' : isImagePath(tab.path) ? 'attach' : 'file'}
             size={14}
             className="tab-note-icon"
           />
@@ -6305,6 +6339,15 @@ export function NotesVaultPage({
             <button
               type="button"
               className="notes-nav-btn"
+              onClick={() => breakoutTreeRef.current?.openNewNotebook()}
+              title="New notebook"
+              aria-label="New notebook"
+            >
+              <Icon name="notebook" size={14} />
+            </button>
+            <button
+              type="button"
+              className="notes-nav-btn"
               onClick={() => breakoutTreeRef.current?.openNewFolder()}
               title="New folder"
               aria-label="New folder"
@@ -6401,6 +6444,10 @@ export function NotesVaultPage({
             onCreateNote={async (p) => {
               closeSheet();
               await handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`);
+            }}
+            onCreateNotebook={async (payload) => {
+              closeSheet();
+              await handleCreateNotebook(payload);
             }}
             onCreateBoard={async (p) => {
               closeSheet();

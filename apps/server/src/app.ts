@@ -175,6 +175,7 @@ import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
 import { NoteAnnotationsService } from './notes/annotations.js';
+import { NotesInkNotebookService } from './notes/ink-notebooks.js';
 import { notesRoutes } from './routes/notes.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -997,6 +998,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     logger: app.log,
   });
+  // PA-296 (Epic PA-295, Ink Notebooks 1): PDF-backed ink notebooks & sparse page storage.
+  const notesInkNotebooks = new NotesInkNotebookService({
+    docWorkspaces,
+    workspaces,
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    logger: app.log,
+  });
 
   const plannerChats = new PlannerChatService({
     db,
@@ -1271,6 +1279,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
   noteAnnotations.attachSyncService(notesSync);
+  notesInkNotebooks.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1437,6 +1446,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesTasks,
     notesCalendar,
     noteAnnotations,
+    notesInkNotebooks,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -2286,7 +2296,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         isCodeServerPath(request.url) ||
         request.url.startsWith('/assets/') ||
         request.url.startsWith('/excalidraw-assets/') ||
-        request.url.startsWith('/icon-packs/')
+        request.url.startsWith('/icon-packs/') ||
+        request.url.startsWith('/pdfjs-assets/')
       ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }

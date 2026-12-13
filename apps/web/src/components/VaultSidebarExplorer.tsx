@@ -29,6 +29,7 @@ import {
 import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
 import { Icon, type IconName } from './Icon.js';
 import { MenuItem } from './MenuItem.js';
+import type { CreateNotebookRequestPayload } from './NewNotebookDialog.js';
 import {
   PortalContextMenu,
   positionFromTriggerElement,
@@ -309,6 +310,23 @@ export function VaultSidebarExplorer({
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
     openNotePermanent(created.path);
+  };
+
+  const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
+    const created =
+      payload.kind === 'upload'
+        ? await api.importInkNotebookPdf(vaultId, payload.file, {
+            ...(payload.dir ? { dir: payload.dir } : {}),
+            name: payload.name,
+          })
+        : await api.createInkNotebookFromPdf(vaultId, {
+            existingPdfPath: payload.existingPdfPath,
+            ...(payload.dir ? { dir: payload.dir } : {}),
+            name: payload.name,
+          });
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    openNotePermanent(created.notebook.path);
   };
 
   const handleCreateBoard = async (relPath: string): Promise<void> => {
@@ -597,6 +615,14 @@ export function VaultSidebarExplorer({
       ariaLabel: `New note in ${vault.name}`,
       menuLabel: 'New note',
       onClick: () => treeRef.current?.openNewNote(),
+    },
+    {
+      id: 'new-notebook',
+      icon: 'notebook',
+      title: 'New notebook',
+      ariaLabel: `New notebook in ${vault.name}`,
+      menuLabel: 'New notebook',
+      onClick: () => treeRef.current?.openNewNotebook(),
     },
     {
       id: 'filter',
@@ -893,6 +919,7 @@ export function VaultSidebarExplorer({
             onSelectFile={(p) => openNotePreview(p)}
             onOpenFilePermanent={(p) => openNotePermanent(p)}
             onCreateNote={handleCreateNote}
+            onCreateNotebook={handleCreateNotebook}
             onCreateBoard={handleCreateBoard}
             onCreateDrawing={handleCreateDrawing}
             excalidrawConfig={vault.excalidrawConfig}

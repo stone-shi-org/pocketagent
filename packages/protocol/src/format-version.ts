@@ -27,7 +27,7 @@ export type FormatVersion = z.infer<typeof FormatVersion>;
 export const ReaderTier = z.enum(['full', 'notice', 'refuse']);
 export type ReaderTier = z.infer<typeof ReaderTier>;
 
-export const KnownFormatId = z.enum(['vault-config', 'pa-dashboard', 'pa-widget']);
+export const KnownFormatId = z.enum(['vault-config', 'pa-dashboard', 'pa-widget', 'pa-ink-notebook']);
 export type KnownFormatId = z.infer<typeof KnownFormatId>;
 
 export interface ParsedFormatVersion {
@@ -55,6 +55,7 @@ export const SUPPORTED_FORMAT_VERSIONS: Readonly<Record<KnownFormatId, string>> 
   'vault-config': '1.0',
   'pa-dashboard': '1.0',
   'pa-widget': '1.0',
+  'pa-ink-notebook': '1.0',
 };
 
 /**
@@ -80,6 +81,12 @@ export const FORMAT_RELEASES: readonly FormatReleaseEntry[] = [
     version: '1.0',
     appRelease: '0.1.0',
     summary: 'Initial PocketAgent fenced widget block format.',
+  },
+  {
+    formatId: 'pa-ink-notebook',
+    version: '1.0',
+    appRelease: '0.1.0',
+    summary: 'Initial PDF-backed ink notebook frontmatter format.',
   },
 ];
 

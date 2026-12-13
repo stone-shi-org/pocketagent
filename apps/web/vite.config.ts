@@ -171,12 +171,100 @@ function appVersion(): string {
   }
 }
 
+/**
+ * PA-296: Self-hosts `pdfjs-dist`'s legacy worker, CMaps, and standard fonts at
+ * `/pdfjs-assets/...` in both dev and production builds so pdf.js runs strictly
+ * from `'self'` under `APP_CSP` with zero external CDN requests or blob workers.
+ */
+function pdfjsAssetsPlugin(): Plugin {
+  let pdfjsRoot: string | null = null;
+  try {
+    const pkgPath = require.resolve('pdfjs-dist/package.json');
+    pdfjsRoot = path.dirname(pkgPath);
+  } catch {
+    pdfjsRoot = null;
+  }
+
+  const pdfLibFile = pdfjsRoot ? path.join(pdfjsRoot, 'legacy', 'build', 'pdf.min.mjs') : null;
+  const workerFile = pdfjsRoot ? path.join(pdfjsRoot, 'legacy', 'build', 'pdf.worker.min.mjs') : null;
+  const cmapsDir = pdfjsRoot ? path.join(pdfjsRoot, 'cmaps') : null;
+  const stdFontsDir = pdfjsRoot ? path.join(pdfjsRoot, 'standard_fonts') : null;
+
+  let rootDir = process.cwd();
+  let outDir = 'dist';
+  let isBuild = false;
+  return {
+    name: 'pocketagent-pdfjs-assets',
+    configResolved(cfg) {
+      rootDir = cfg.root;
+      outDir = cfg.build.outDir;
+      isBuild = cfg.command === 'build' && cfg.mode !== 'test' && !process.env.VITEST;
+    },
+    configureServer(server) {
+      if (!pdfjsRoot) return;
+      server.middlewares.use('/pdfjs-assets', (req, res, next) => {
+        const reqPath = (req.url ?? '').split('?')[0] ?? '';
+        const rel = decodeURIComponent(reqPath).replace(/^\/+/, '');
+        if (!rel || rel.includes('..') || rel.includes('\0')) return next();
+
+        let abs: string | null = null;
+        if (rel === 'pdf.min.mjs' && pdfLibFile && fs.existsSync(pdfLibFile)) {
+          abs = pdfLibFile;
+        } else if (rel === 'pdf.worker.min.mjs' && workerFile && fs.existsSync(workerFile)) {
+          abs = workerFile;
+        } else if (rel.startsWith('cmaps/') && cmapsDir) {
+          const candidate = path.resolve(cmapsDir, rel.slice('cmaps/'.length));
+          if (candidate.startsWith(cmapsDir + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            abs = candidate;
+          }
+        } else if (rel.startsWith('standard_fonts/') && stdFontsDir) {
+          const candidate = path.resolve(stdFontsDir, rel.slice('standard_fonts/'.length));
+          if (candidate.startsWith(stdFontsDir + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            abs = candidate;
+          }
+        }
+        if (!abs) return next();
+
+        const ext = path.extname(abs).toLowerCase();
+        const mime =
+          ext === '.mjs' || ext === '.js'
+            ? 'text/javascript; charset=utf-8'
+            : ext === '.bcmap'
+              ? 'application/octet-stream'
+              : ext === '.pfb' || ext === '.ttf'
+                ? 'application/octet-stream'
+                : 'application/octet-stream';
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        fs.createReadStream(abs).pipe(res);
+      });
+    },
+    closeBundle() {
+      if (!isBuild || !pdfjsRoot) return;
+      const destBase = path.resolve(rootDir, outDir, 'pdfjs-assets');
+      fs.mkdirSync(destBase, { recursive: true });
+      if (pdfLibFile && fs.existsSync(pdfLibFile)) {
+        fs.copyFileSync(pdfLibFile, path.join(destBase, 'pdf.min.mjs'));
+      }
+      if (workerFile && fs.existsSync(workerFile)) {
+        fs.copyFileSync(workerFile, path.join(destBase, 'pdf.worker.min.mjs'));
+      }
+      if (cmapsDir && fs.existsSync(cmapsDir)) {
+        fs.cpSync(cmapsDir, path.join(destBase, 'cmaps'), { recursive: true, force: true });
+      }
+      if (stdFontsDir && fs.existsSync(stdFontsDir)) {
+        fs.cpSync(stdFontsDir, path.join(destBase, 'standard_fonts'), { recursive: true, force: true });
+      }
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(appVersion()),
     __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },
-  plugins: [react(), excalidrawAssetsPlugin(), iconPacksPlugin()],
+  plugins: [react(), excalidrawAssetsPlugin(), iconPacksPlugin(), pdfjsAssetsPlugin()],
   server: {
     host: process.env.VITE_HOST ?? '127.0.0.1',
     port: 5173,
