@@ -329,3 +329,98 @@ export function NotebookPlacementApprovalPreview({
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// PA-299: Approval preview for `generate_sticker`
+
+export interface StickerGenerateApprovalPreviewData {
+  prompt: string;
+  style: string;
+  occasions: string[];
+  removeBackground: boolean;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export function stickerGeneratePreviewFromToolInput(
+  toolName: string,
+  input: Record<string, unknown>,
+): StickerGenerateApprovalPreviewData | null {
+  if (toolName !== 'generate_sticker') return null;
+  const raw =
+    input._stickerGeneratePreview &&
+    typeof input._stickerGeneratePreview === 'object' &&
+    !Array.isArray(input._stickerGeneratePreview)
+      ? (input._stickerGeneratePreview as Record<string, unknown>)
+      : null;
+
+  const prompt =
+    (typeof raw?.prompt === 'string' && raw.prompt) ||
+    (typeof input.prompt === 'string' && input.prompt) ||
+    '';
+  const style =
+    (typeof raw?.style === 'string' && raw.style) ||
+    (typeof input.style === 'string' && input.style) ||
+    'flat-sticker';
+  const occasions = Array.isArray(raw?.occasions)
+    ? raw.occasions.filter((x): x is string => typeof x === 'string')
+    : Array.isArray(input.occasions)
+      ? input.occasions.filter((x): x is string => typeof x === 'string')
+      : [];
+  const removeBackground =
+    typeof raw?.removeBackground === 'boolean'
+      ? raw.removeBackground
+      : typeof input.removeBackground === 'boolean'
+        ? input.removeBackground
+        : true;
+  const modelLabel = typeof raw?.modelLabel === 'string' ? raw.modelLabel : 'Configured image model';
+  const providerLabel = typeof raw?.providerLabel === 'string' ? raw.providerLabel : 'Configured provider';
+  const providerBaseUrl = typeof raw?.providerBaseUrl === 'string' ? raw.providerBaseUrl : null;
+  const costDisclosure =
+    typeof raw?.costDisclosure === 'string' && raw.costDisclosure
+      ? raw.costDisclosure
+      : `Calls ${modelLabel} (${providerLabel}), incurs image generation cost, and adds the result to the shared sticker library.`;
+
+  return {
+    prompt,
+    style,
+    occasions,
+    removeBackground,
+    modelLabel,
+    providerLabel,
+    providerBaseUrl,
+    costDisclosure,
+  };
+}
+
+export function StickerGenerateApprovalPreview({
+  preview,
+}: {
+  preview: StickerGenerateApprovalPreviewData;
+}): JSX.Element {
+  return (
+    <div
+      className="pa-nb-approval-preview pa-sticker-gen-approval"
+      data-testid="sticker-generate-approval-preview"
+    >
+      <div className="pa-nb-approval-head">
+        <span className="pa-nb-approval-badge">AI Sticker ({preview.style})</span>
+        <span className="pa-nb-approval-path">
+          {preview.modelLabel} · {preview.providerLabel}
+        </span>
+      </div>
+      <blockquote className="pa-nb-approval-tb-quote">{preview.prompt}</blockquote>
+      {preview.occasions.length > 0 && (
+        <div className="pa-sticker-gen-approval-meta">
+          Occasions: {preview.occasions.join(', ')}
+        </div>
+      )}
+      <div className="pa-sticker-gen-approval-cost" role="note">
+        {preview.costDisclosure}
+        {preview.removeBackground ? ' Background removal enabled.' : ''}
+      </div>
+    </div>
+  );
+}

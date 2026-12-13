@@ -198,8 +198,9 @@ describe('PLANNER_TOOLS catalog', () => {
     );
     expect(mutatingNames).toEqual(
       [
-        // PA-297: mutating ink notebook sticker/text-box placement tools.
+        // PA-297 / PA-299: mutating ink notebook sticker/text-box/generation tools.
         'add_notebook_text_box',
+        'generate_sticker',
         'place_stickers',
         'bash',
         'browser_click',

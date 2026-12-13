@@ -13,6 +13,8 @@ import {
   computeStickerPlacementRect,
   generateUlid,
   INK_PAGE_SCHEMA_VERSION,
+  INK_TEXT_BOX_COLORS,
+  INK_TEXT_BOX_FONT_SIZES,
   inkNotebookDirRelPath,
   pageSizeForNotebookPage,
   parseInkNotebookFrontmatter,
@@ -31,6 +33,7 @@ import {
   type NotebookDailyCrossLinksResponse,
   type NoteSearchHit,
 } from '@pocketagent/protocol';
+import { type NoteRenderContext } from '../agent/markdown.js';
 import { ApiError } from '../api/client.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -99,6 +102,8 @@ interface PageStateEntry {
   stickers: InkNotebookSticker[];
   textBoxes: InkNotebookTextBox[];
   tombstones: InkNotebookStrokeTombstone[];
+  stickerTombstones: InkNotebookStrokeTombstone[];
+  textBoxTombstones: InkNotebookStrokeTombstone[];
   loaded: boolean;
   invalidError: string | null;
 }
@@ -112,6 +117,7 @@ export default function InkNotebookView({
   vaultId,
   path,
   content,
+  entries,
   initialPage,
   initialDate,
   initialHighlightGroupId,
@@ -168,9 +174,20 @@ export default function InkNotebookView({
 
   // Tool & palette state (phone starts in 'hand' view mode; desktop starts in 'pen' or 'hand')
   const [tool, setTool] = useState<NotebookTool>(() => (isDesktop ? 'pen' : 'hand'));
-  const [lastInkTool, setLastInkTool] = useState<Exclude<NotebookTool, 'hand'>>('pen');
+  const [lastInkTool, setLastInkTool] = useState<Exclude<NotebookTool, 'hand' | 'text'>>('pen');
   const [phoneDrawBarOpen, setPhoneDrawBarOpen] = useState(false);
   const [touchDraw, setTouchDraw] = useState(false);
+  const [textFontSizePt, setTextFontSizePt] = useState<number>(14);
+  const [textColor, setTextColor] = useState<string>(INK_TEXT_BOX_COLORS[0].hex);
+
+  const noteRenderContext = useMemo<NoteRenderContext>(
+    () => ({
+      entries,
+      sourcePath: path,
+      resolveDownloadUrl: (relPath, inline) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
+    }),
+    [api, entries, path, vaultId],
+  );
 
   const defaultWidthPt = background?.defaultSize[0] ?? 612;
   const penPresets = useMemo(
@@ -264,7 +281,7 @@ export default function InkNotebookView({
   // Select tool helper keeping `lastInkTool` in sync so Apple Pencil always writes
   const selectTool = useCallback((next: NotebookTool) => {
     setTool(next);
-    if (next !== 'hand') {
+    if (next !== 'hand' && next !== 'text') {
       setLastInkTool(next);
     }
   }, []);
@@ -303,6 +320,8 @@ export default function InkNotebookView({
                 stickers: res.data.stickers ?? [],
                 textBoxes: res.data.textBoxes ?? [],
                 tombstones: res.data.tombstones ?? [],
+                stickerTombstones: res.data.stickerTombstones ?? [],
+                textBoxTombstones: res.data.textBoxTombstones ?? [],
                 loaded: true,
                 invalidError: null,
               });
@@ -436,6 +455,8 @@ export default function InkNotebookView({
               stickers: prev.get(pageNumber)?.stickers ?? [],
               textBoxes: prev.get(pageNumber)?.textBoxes ?? [],
               tombstones: prev.get(pageNumber)?.tombstones ?? [],
+              stickerTombstones: prev.get(pageNumber)?.stickerTombstones ?? [],
+              textBoxTombstones: prev.get(pageNumber)?.textBoxTombstones ?? [],
               loaded: true,
               invalidError: res.error ?? 'Invalid JSON',
             });
@@ -445,6 +466,8 @@ export default function InkNotebookView({
               stickers: res.data.stickers ?? [],
               textBoxes: res.data.textBoxes ?? [],
               tombstones: res.data.tombstones ?? [],
+              stickerTombstones: res.data.stickerTombstones ?? [],
+              textBoxTombstones: res.data.textBoxTombstones ?? [],
               loaded: true,
               invalidError: null,
             });
@@ -454,6 +477,8 @@ export default function InkNotebookView({
               stickers: [],
               textBoxes: [],
               tombstones: [],
+              stickerTombstones: [],
+              textBoxTombstones: [],
               loaded: true,
               invalidError: null,
             });
@@ -503,6 +528,8 @@ export default function InkNotebookView({
               stickers: [],
               textBoxes: [],
               tombstones: [],
+              stickerTombstones: [],
+              textBoxTombstones: [],
               loaded: true,
               invalidError: null,
             });
@@ -1002,6 +1029,8 @@ export default function InkNotebookView({
       tombstones: InkNotebookStrokeTombstone[],
       stickers: InkNotebookSticker[] = [],
       textBoxes: InkNotebookTextBox[] = [],
+      stickerTombstones: InkNotebookStrokeTombstone[] = [],
+      textBoxTombstones: InkNotebookStrokeTombstone[] = [],
     ) => {
       if (!background) return;
       const [widthPt, heightPt] = pageSizeForNotebookPage(background, pageNumber);
@@ -1014,6 +1043,8 @@ export default function InkNotebookView({
         ...(stickers.length > 0 ? { stickers } : {}),
         ...(textBoxes.length > 0 ? { textBoxes } : {}),
         ...(tombstones.length > 0 ? { tombstones } : {}),
+        ...(stickerTombstones.length > 0 ? { stickerTombstones } : {}),
+        ...(textBoxTombstones.length > 0 ? { textBoxTombstones } : {}),
         updatedAt: new Date().toISOString(),
       };
       saveQueueRef.current?.enqueueSave(pageNumber, pageData);
@@ -1030,17 +1061,23 @@ export default function InkNotebookView({
       const prevEntry = pagesStateRef.current.get(pageNumber);
       const curStickers = prevEntry?.stickers ?? [];
       const curTextBoxes = prevEntry?.textBoxes ?? [];
+      const curStickerTombstones = prevEntry?.stickerTombstones ?? [];
+      const curTextBoxTombstones = prevEntry?.textBoxTombstones ?? [];
       const before = {
         strokes: prevEntry?.strokes ?? [],
         stickers: curStickers,
         textBoxes: curTextBoxes,
         tombstones: prevEntry?.tombstones ?? [],
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
       };
       const after = {
         strokes: nextStrokes,
         stickers: curStickers,
         textBoxes: curTextBoxes,
         tombstones: nextTombstones,
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
       };
 
       const hState = pushNotebookUndoEntry(undoHistoryRef.current, {
@@ -1057,12 +1094,22 @@ export default function InkNotebookView({
           stickers: curStickers,
           textBoxes: curTextBoxes,
           tombstones: nextTombstones,
+          stickerTombstones: curStickerTombstones,
+          textBoxTombstones: curTextBoxTombstones,
           loaded: true,
           invalidError: null,
         });
         return next;
       });
-      persistPage(pageNumber, nextStrokes, nextTombstones, curStickers, curTextBoxes);
+      persistPage(
+        pageNumber,
+        nextStrokes,
+        nextTombstones,
+        curStickers,
+        curTextBoxes,
+        curStickerTombstones,
+        curTextBoxTombstones,
+      );
     },
     [persistPage],
   );
@@ -1074,6 +1121,8 @@ export default function InkNotebookView({
         stickers?: InkNotebookSticker[];
         textBoxes?: InkNotebookTextBox[];
         tombstones?: InkNotebookStrokeTombstone[];
+        stickerTombstones?: InkNotebookStrokeTombstone[];
+        textBoxTombstones?: InkNotebookStrokeTombstone[];
       },
     ) => {
       const prevEntry = pagesStateRef.current.get(pageNumber);
@@ -1081,9 +1130,13 @@ export default function InkNotebookView({
       const curStickers = prevEntry?.stickers ?? [];
       const curTextBoxes = prevEntry?.textBoxes ?? [];
       const curTombstones = prevEntry?.tombstones ?? [];
+      const curStickerTombstones = prevEntry?.stickerTombstones ?? [];
+      const curTextBoxTombstones = prevEntry?.textBoxTombstones ?? [];
       const nextStickers = patch.stickers ?? curStickers;
       const nextTextBoxes = patch.textBoxes ?? curTextBoxes;
       const nextTombstones = patch.tombstones ?? curTombstones;
+      const nextStickerTombstones = patch.stickerTombstones ?? curStickerTombstones;
+      const nextTextBoxTombstones = patch.textBoxTombstones ?? curTextBoxTombstones;
 
       const hState = pushNotebookUndoEntry(undoHistoryRef.current, {
         page: pageNumber,
@@ -1092,12 +1145,16 @@ export default function InkNotebookView({
           stickers: curStickers,
           textBoxes: curTextBoxes,
           tombstones: curTombstones,
+          stickerTombstones: curStickerTombstones,
+          textBoxTombstones: curTextBoxTombstones,
         },
         after: {
           strokes: curStrokes,
           stickers: nextStickers,
           textBoxes: nextTextBoxes,
           tombstones: nextTombstones,
+          stickerTombstones: nextStickerTombstones,
+          textBoxTombstones: nextTextBoxTombstones,
         },
       });
       setUndoRedoState(hState);
@@ -1109,12 +1166,22 @@ export default function InkNotebookView({
           stickers: nextStickers,
           textBoxes: nextTextBoxes,
           tombstones: nextTombstones,
+          stickerTombstones: nextStickerTombstones,
+          textBoxTombstones: nextTextBoxTombstones,
           loaded: true,
           invalidError: null,
         });
         return next;
       });
-      persistPage(pageNumber, curStrokes, nextTombstones, nextStickers, nextTextBoxes);
+      persistPage(
+        pageNumber,
+        curStrokes,
+        nextTombstones,
+        nextStickers,
+        nextTextBoxes,
+        nextStickerTombstones,
+        nextTextBoxTombstones,
+      );
     },
     [persistPage],
   );
@@ -1209,6 +1276,8 @@ export default function InkNotebookView({
     const curStickers = prevEntry?.stickers ?? [];
     const curTextBoxes = prevEntry?.textBoxes ?? [];
     const curTombstones = prevEntry?.tombstones ?? [];
+    const curStickerTombstones = prevEntry?.stickerTombstones ?? [];
+    const curTextBoxTombstones = prevEntry?.textBoxTombstones ?? [];
 
     const nowIso = new Date().toISOString();
     const boxW = Math.min(pageW - 12, Math.max(72, convertDialog.bbox.widthPt + 16));
@@ -1254,12 +1323,16 @@ export default function InkNotebookView({
         stickers: curStickers,
         textBoxes: curTextBoxes,
         tombstones: curTombstones,
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
       },
       after: {
         strokes: nextStrokes,
         stickers: curStickers,
         textBoxes: nextTextBoxes,
         tombstones: nextTombstones,
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
       },
     });
     setUndoRedoState(hState);
@@ -1271,12 +1344,22 @@ export default function InkNotebookView({
         stickers: curStickers,
         textBoxes: nextTextBoxes,
         tombstones: nextTombstones,
+        stickerTombstones: curStickerTombstones,
+        textBoxTombstones: curTextBoxTombstones,
         loaded: true,
         invalidError: null,
       });
       return next;
     });
-    persistPage(pageNumber, nextStrokes, nextTombstones, curStickers, nextTextBoxes);
+    persistPage(
+      pageNumber,
+      nextStrokes,
+      nextTombstones,
+      curStickers,
+      nextTextBoxes,
+      curStickerTombstones,
+      curTextBoxTombstones,
+    );
     if (removeSet.size > 0 && highlightedTarget?.page === pageNumber) {
       setHighlightedTarget(null);
     }
@@ -1369,12 +1452,16 @@ export default function InkNotebookView({
         stickers: e?.stickers ?? [],
         textBoxes: e?.textBoxes ?? [],
         tombstones: e?.tombstones ?? [],
+        stickerTombstones: e?.stickerTombstones ?? [],
+        textBoxTombstones: e?.textBoxTombstones ?? [],
       };
     });
     if (!res) return;
     setUndoRedoState({ canUndo: res.canUndo, canRedo: res.canRedo });
     const nextStickers = res.snapshot.stickers ?? [];
     const nextTextBoxes = res.snapshot.textBoxes ?? [];
+    const nextStickerTombstones = res.snapshot.stickerTombstones ?? [];
+    const nextTextBoxTombstones = res.snapshot.textBoxTombstones ?? [];
     setPagesState((prev) => {
       const next = new Map(prev);
       next.set(res.page, {
@@ -1382,12 +1469,22 @@ export default function InkNotebookView({
         stickers: nextStickers,
         textBoxes: nextTextBoxes,
         tombstones: res.snapshot.tombstones,
+        stickerTombstones: nextStickerTombstones,
+        textBoxTombstones: nextTextBoxTombstones,
         loaded: true,
         invalidError: null,
       });
       return next;
     });
-    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones, nextStickers, nextTextBoxes);
+    persistPage(
+      res.page,
+      res.snapshot.strokes,
+      res.snapshot.tombstones,
+      nextStickers,
+      nextTextBoxes,
+      nextStickerTombstones,
+      nextTextBoxTombstones,
+    );
   }, [persistPage]);
 
   const handleRedo = useCallback(() => {
@@ -1398,12 +1495,16 @@ export default function InkNotebookView({
         stickers: e?.stickers ?? [],
         textBoxes: e?.textBoxes ?? [],
         tombstones: e?.tombstones ?? [],
+        stickerTombstones: e?.stickerTombstones ?? [],
+        textBoxTombstones: e?.textBoxTombstones ?? [],
       };
     });
     if (!res) return;
     setUndoRedoState({ canUndo: res.canUndo, canRedo: res.canRedo });
     const nextStickers = res.snapshot.stickers ?? [];
     const nextTextBoxes = res.snapshot.textBoxes ?? [];
+    const nextStickerTombstones = res.snapshot.stickerTombstones ?? [];
+    const nextTextBoxTombstones = res.snapshot.textBoxTombstones ?? [];
     setPagesState((prev) => {
       const next = new Map(prev);
       next.set(res.page, {
@@ -1411,12 +1512,22 @@ export default function InkNotebookView({
         stickers: nextStickers,
         textBoxes: nextTextBoxes,
         tombstones: res.snapshot.tombstones,
+        stickerTombstones: nextStickerTombstones,
+        textBoxTombstones: nextTextBoxTombstones,
         loaded: true,
         invalidError: null,
       });
       return next;
     });
-    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones, nextStickers, nextTextBoxes);
+    persistPage(
+      res.page,
+      res.snapshot.strokes,
+      res.snapshot.tombstones,
+      nextStickers,
+      nextTextBoxes,
+      nextStickerTombstones,
+      nextTextBoxTombstones,
+    );
   }, [persistPage]);
 
   useEffect(() => {
@@ -1733,7 +1844,51 @@ export default function InkNotebookView({
               >
                 <Icon name="lasso" size={14} />
               </button>
+              <button
+                type="button"
+                className={`notes-btn small${tool === 'text' ? ' active' : ''}`}
+                title="Text box (Markdown, [[wikilinks]], #tags, Scribble)"
+                aria-label="Text box tool"
+                aria-pressed={tool === 'text'}
+                data-testid="ink-nb-tool-text"
+                onClick={() => selectTool('text')}
+              >
+                <span className="ink-nb-tool-text-glyph" aria-hidden="true">T</span>
+              </button>
             </div>
+
+            {tool === 'text' && (
+              <div className="ink-nb-tool-group ink-nb-palette-group" data-testid="ink-nb-text-presets">
+                <div className="ink-nb-swatches" role="group" aria-label="Text box color presets">
+                  {INK_TEXT_BOX_COLORS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className={`ink-nb-swatch${textColor.toLowerCase() === c.hex.toLowerCase() ? ' active' : ''}`}
+                      style={{ backgroundColor: c.hex }}
+                      title={c.label}
+                      aria-label={`Text color ${c.label}`}
+                      aria-pressed={textColor.toLowerCase() === c.hex.toLowerCase()}
+                      onClick={() => setTextColor(c.hex)}
+                    />
+                  ))}
+                </div>
+                <div className="ink-nb-widths" role="group" aria-label="Text box font size presets">
+                  {INK_TEXT_BOX_FONT_SIZES.map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      className={`notes-btn small ink-nb-width-btn${textFontSizePt === sz ? ' active' : ''}`}
+                      title={`${sz} pt`}
+                      aria-pressed={textFontSizePt === sz}
+                      onClick={() => setTextFontSizePt(sz)}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {showPaletteControls && (
               <div className="ink-nb-tool-group ink-nb-palette-group">
@@ -2149,6 +2304,8 @@ export default function InkNotebookView({
                     stickers={st?.stickers ?? []}
                     textBoxes={st?.textBoxes ?? []}
                     tombstones={st?.tombstones ?? []}
+                    stickerTombstones={st?.stickerTombstones ?? []}
+                    textBoxTombstones={st?.textBoxTombstones ?? []}
                     pageDate={pageDates[String(item.page)] ?? null}
                     pageInvalidError={st?.invalidError ?? null}
                     highlightedGroup={resolveHighlightForPage(item.page)}
@@ -2159,6 +2316,10 @@ export default function InkNotebookView({
                     penWidthPt={penWidthPt}
                     highlighterColor={highlighterColor}
                     highlighterWidthPt={highlighterWidthPt}
+                    textFontSizePt={textFontSizePt}
+                    textColor={textColor}
+                    noteRenderContext={noteRenderContext}
+                    onNavigateNote={onNavigateNote}
                     touchDraw={touchDraw}
                     resolveStickerUrl={(stk) =>
                       stk.assetPath
@@ -2236,6 +2397,15 @@ export default function InkNotebookView({
             onClick={() => selectTool('lasso')}
           >
             <Icon name="lasso" size={14} />
+          </button>
+          <button
+            type="button"
+            className={`notes-btn small${tool === 'text' ? ' active' : ''}`}
+            aria-label="Text box tool"
+            data-testid="ink-nb-phone-tool-text"
+            onClick={() => selectTool('text')}
+          >
+            <span className="ink-nb-tool-text-glyph" aria-hidden="true">T</span>
           </button>
           <button
             type="button"

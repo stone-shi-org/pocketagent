@@ -198,6 +198,8 @@ const DEFAULT_NOTICE_CONTENT = `# PocketAgent Clipart Library Notices
 - **PocketAgent Starter Clipart Pack** (\`pocketagent-starter\`): MIT License, Copyright (c) 2026 Stone Shi / PocketAgent Contributors.
 - **date-holidays** (holiday calendar engine & data): ISC License (code) and CC BY-SA 4.0 (holiday data).
 - **lunar-javascript** (Chinese lunisolar & solar-term calendar): MIT License, Copyright (c) 2018 6tail.
+- **Iconify API** (<https://api.iconify.design>): Free-to-use open-source icon sets only; each downloaded sticker records its collection's license and attribution.
+- **Openclipart** (<https://openclipart.org>): CC0-1.0 Public Domain clipart.
 `;
 
 export class ClipartService {
@@ -517,6 +519,23 @@ export class ClipartService {
     });
   }
 
+  /**
+   * Appends a single deduplicated attribution bullet line to `<dataDir>/clipart/NOTICE.md`.
+   */
+  async appendNoticeEntry(entryLine: string): Promise<void> {
+    const trimmed = entryLine.trim();
+    if (!trimmed) return;
+    await this.ensureInitialized();
+    await this.withWriteLock(async () => {
+      const existing = fs.existsSync(this.noticePath)
+        ? await fsp.readFile(this.noticePath, 'utf8').catch(() => DEFAULT_NOTICE_CONTENT)
+        : DEFAULT_NOTICE_CONTENT;
+      if (existing.includes(trimmed)) return;
+      const sep = existing.endsWith('\n') ? '' : '\n';
+      await fsp.writeFile(this.noticePath, `${existing}${sep}${trimmed}\n`, 'utf8');
+    });
+  }
+
   private async ingestSingleValidatedAsset(opts: {
     fileName: string;
     bytes: Buffer;
@@ -525,12 +544,16 @@ export class ClipartService {
     tags?: string[];
     occasions?: StickerOccasion[];
     category?: string;
+    style?: string;
     pack?: string;
     defaultSize?: StickerDefaultSizeHint;
     source?: string;
     license?: string;
     attribution?: string;
+    aiPrompt?: string;
+    aiModel?: string;
     autoTagger?: StickerAutoTagger | null;
+    mergeAutoTag?: boolean;
   }): Promise<{ duplicate: boolean; sticker: ClipartSticker; autoTagModel?: string | null }> {
     const fmt = detectFormatFromNameOrBytes(opts.fileName, opts.bytes);
     if (!fmt) {
@@ -585,14 +608,16 @@ export class ClipartService {
     await fsp.writeFile(path.join(this.assetsDir, storedFileName), finalBytes);
 
     const nowIso = new Date().toISOString();
+    const initialTags = [...new Set((opts.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))].slice(0, 30);
+    const initialOccasions = [...new Set((opts.occasions ?? []).filter((o) => OCCASION_SET.has(o)))].slice(0, 12);
     let sticker: ClipartSticker = {
       id,
       name: opts.name?.trim() || humanizeFilename(opts.fileName),
       description: opts.description?.trim() ?? '',
-      tags: opts.tags ?? [],
-      occasions: (opts.occasions ?? []).filter((o) => OCCASION_SET.has(o)),
+      tags: initialTags,
+      occasions: initialOccasions,
       category: opts.category?.trim() || 'icon',
-      style: fmt === 'svg' ? 'vector' : 'raster',
+      style: opts.style?.trim() || (fmt === 'svg' ? 'vector' : 'raster'),
       pack: opts.pack?.trim() || 'imported',
       aspect: Math.round((widthPx / Math.max(1, heightPx)) * 1000) / 1000,
       defaultSize: opts.defaultSize ?? 'small',
@@ -605,6 +630,8 @@ export class ClipartService {
       widthPx,
       heightPx,
       fileName: storedFileName,
+      ...(opts.aiModel ? { aiModel: opts.aiModel.slice(0, 160) } : {}),
+      ...(opts.aiPrompt ? { aiPrompt: opts.aiPrompt.slice(0, 1000) } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -616,15 +643,32 @@ export class ClipartService {
         if (tagged) {
           autoTagModel = tagged.modelUsed ?? null;
           const validOccasions = (tagged.occasions ?? []).filter((o): o is StickerOccasion => OCCASION_SET.has(o));
+          const mergedTags = opts.mergeAutoTag
+            ? [
+                ...new Set([
+                  ...sticker.tags,
+                  ...(tagged.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+                ]),
+              ].slice(0, 30)
+            : tagged.tags?.length
+              ? [...new Set(tagged.tags.map((t) => t.trim()).filter(Boolean))].slice(0, 30)
+              : sticker.tags;
+          const mergedOccasions = opts.mergeAutoTag
+            ? [...new Set([...sticker.occasions, ...validOccasions])].slice(0, 12)
+            : validOccasions.length
+              ? [...new Set(validOccasions)].slice(0, 12)
+              : sticker.occasions;
           sticker = {
             ...sticker,
-            ...(tagged.name?.trim() ? { name: tagged.name.trim().slice(0, 160) } : {}),
+            ...(tagged.name?.trim() && (!opts.mergeAutoTag || !opts.name?.trim())
+              ? { name: tagged.name.trim().slice(0, 160) }
+              : {}),
             ...(tagged.description?.trim() ? { description: tagged.description.trim().slice(0, 500) } : {}),
-            ...(tagged.tags?.length ? { tags: [...new Set(tagged.tags.map((t) => t.trim()).filter(Boolean))].slice(0, 30) } : {}),
-            ...(validOccasions.length ? { occasions: [...new Set(validOccasions)].slice(0, 12) } : {}),
+            tags: mergedTags,
+            occasions: mergedOccasions,
             ...(tagged.category?.trim() ? { category: tagged.category.trim().slice(0, 60) } : {}),
             aiTagged: true,
-            ...(autoTagModel ? { aiModel: autoTagModel } : {}),
+            ...(autoTagModel && !sticker.aiModel ? { aiModel: autoTagModel } : {}),
           };
         }
       } catch (err) {
@@ -635,6 +679,17 @@ export class ClipartService {
     this.stickers.push(sticker);
     await this.atomicWriteJson(this.catalogPath, this.stickers);
     return { duplicate: false, sticker, autoTagModel };
+  }
+
+  /**
+   * Public locked helper for single-sticker ingestion (used by Iconify/Openclipart
+   * downloads and AI sticker generation).
+   */
+  async ingestSticker(
+    opts: Parameters<ClipartService['ingestSingleValidatedAsset']>[0],
+  ): Promise<{ duplicate: boolean; sticker: ClipartSticker; autoTagModel?: string | null }> {
+    await this.ensureInitialized();
+    return this.withWriteLock(() => this.ingestSingleValidatedAsset(opts));
   }
 
   async importFiles(

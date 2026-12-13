@@ -288,6 +288,13 @@ import type {
   UpdateClipartStickerRequest,
   ClipartPrefsUpdateRequest,
   ClipartImportResponse,
+  DownloadRemoteStickerRequest,
+  DownloadRemoteStickerResponse,
+  GenerateStickerRequest,
+  GenerateStickerResponse,
+  RemoteStickerSearchResponse,
+  RemoteStickerSource,
+  StickerGenerateStatusResponse,
   StageStickerInVaultResponse,
   ListHolidaysResponse,
   NoteTranslateRequest,
@@ -2834,6 +2841,53 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     clipartFileUrl: (stickerId: string): string =>
       hostUrl(endpoint, `/api/clipart/${encodeURIComponent(stickerId)}/file`),
+
+    /** PA-299: Closed-allowlist remote sticker search (Iconify / Openclipart, free licenses only). */
+    searchRemoteClipart: (
+      params: { source: RemoteStickerSource; q: string; limit?: number; prefix?: string },
+      signal?: AbortSignal,
+    ) => {
+      const qs = new URLSearchParams({ source: params.source, q: params.q });
+      if (params.limit) qs.set('limit', String(params.limit));
+      if (params.prefix) qs.set('prefix', params.prefix);
+      return request<RemoteStickerSearchResponse>(
+        `/api/clipart/remote/search?${qs.toString()}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    clipartRemotePreviewUrl: (
+      params:
+        | { source: 'iconify'; prefix: string; name: string }
+        | { source: 'openclipart'; id: string },
+    ): string => {
+      const qs = new URLSearchParams({ source: params.source });
+      if (params.source === 'iconify') {
+        qs.set('prefix', params.prefix);
+        qs.set('name', params.name);
+      } else {
+        qs.set('id', params.id);
+      }
+      return hostUrl(endpoint, `/api/clipart/remote/preview?${qs.toString()}`);
+    },
+
+    downloadRemoteClipart: (body: DownloadRemoteStickerRequest) =>
+      request<DownloadRemoteStickerResponse>('/api/clipart/remote/download', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    getStickerGenerateStatus: (signal?: AbortSignal) =>
+      request<StickerGenerateStatusResponse>(
+        '/api/clipart/generate/status',
+        signal ? { signal } : undefined,
+      ),
+
+    generateClipartSticker: (body: GenerateStickerRequest) =>
+      request<GenerateStickerResponse>('/api/clipart/generate', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
     getClipartNotice: () => request<{ content: string }>('/api/clipart/notice'),
 

@@ -132,19 +132,23 @@ import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
-import type { ClipartService } from '../clipart/index.js';
+import type { ClipartGenerateService } from '../clipart/generate.js';
+import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
 import {
   executeAddNotebookTextBoxTool,
+  executeGenerateStickerTool,
   executeGetPlannerLayoutTool,
   executeListHolidaysTool,
   executePlaceStickersTool,
   executeRenderInkPageTool,
   executeSearchStickersTool,
   prepareAddNotebookTextBoxApproval,
+  prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
   type NotebookPlacementApprovalPreview,
+  type StickerGenerateApprovalPreview,
 } from './ink-notebook-tools.js';
-import { STICKER_OCCASIONS } from '@pocketagent/protocol';
+import { STICKER_OCCASIONS, STICKER_STYLE_PRESETS } from '@pocketagent/protocol';
 import {
   formatDocReadText,
   previewAndApplyDocxEdits,
@@ -427,6 +431,9 @@ export interface PlannerToolDeps {
   notesVaultConfig?: NotesVaultConfigService;
   /** PA-297 (Ink Notebooks 2): Host-wide shared sticker/clipart library. */
   clipart?: ClipartService;
+  /** PA-299 (Ink Notebooks 4): AI sticker generation using configured `image`-capable model. */
+  clipartGenerate?: ClipartGenerateService;
+  stickerAutoTagger?: StickerAutoTagger | null;
   /** PA-198: review-loop orchestration ledger and server-side guards. */
   reviewLoop?: ReviewLoopService | null;
   /** PA-200: epic orchestration ledger and server-side guards. */
@@ -1721,8 +1728,10 @@ function resolveNotesVaultForTool(
 
 export {
   prepareAddNotebookTextBoxApproval,
+  prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
   type NotebookPlacementApprovalPreview,
+  type StickerGenerateApprovalPreview,
 };
 
 export interface NoteAnnotationApprovalPreview {
@@ -7536,6 +7545,43 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     readOnly: false,
     execute(deps, args) {
       return executeAddNotebookTextBoxTool(deps, args);
+    },
+  },
+  {
+    name: 'generate_sticker',
+    description:
+      'Generate a new sticker with the configured Sticker image model and add it to the host-wide shared library ' +
+      'with full metadata (occasions, category, tags, ai-generated). Always requires user approval because it incurs ' +
+      'image generation cost and adds to the shared library. The returned sticker ID can be used immediately in ' +
+      'search_stickers or place_stickers in the same turn.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Description of the single sticker subject to generate (e.g. "festive red Lunar New Year lantern").',
+        },
+        style: {
+          type: 'string',
+          enum: [...STICKER_STYLE_PRESETS],
+          description: 'Visual style preset: flat-sticker (default), line-icon, watercolor, or emoji.',
+        },
+        occasions: {
+          type: 'array',
+          items: { type: 'string', enum: [...STICKER_OCCASIONS] },
+          description: 'Optional controlled occasion slugs to tag the generated sticker with.',
+        },
+        removeBackground: {
+          type: 'boolean',
+          description: 'Optional background removal for raster output (default true).',
+        },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executeGenerateStickerTool(deps, args);
     },
   },
 ];

@@ -8,6 +8,7 @@ import {
   generateUlid,
   INK_PAGE_SCHEMA_VERSION,
   STICKER_OCCASIONS,
+  STICKER_STYLE_PRESETS,
   type DocWorkspace,
   type InkNotebookLayoutRegion,
   type InkNotebookPageData,
@@ -19,8 +20,10 @@ import {
   type StickerOccasion,
   type StickerPlacementAnchor,
   type StickerPlacementSize,
+  type StickerStylePreset,
 } from '@pocketagent/protocol';
-import type { ClipartService } from '../clipart/index.js';
+import type { ClipartGenerateService } from '../clipart/generate.js';
+import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
 import type { DocWorkspaceService, DocMutationActor } from '../doc-workspaces/index.js';
 import { listHolidays } from '../notes/holidays.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
@@ -48,6 +51,8 @@ export interface InkToolVaultDeps {
   notesInkNotebooks?: NotesInkNotebookService;
   notesVaultConfig?: NotesVaultConfigService;
   clipart?: ClipartService;
+  clipartGenerate?: ClipartGenerateService;
+  stickerAutoTagger?: StickerAutoTagger | null;
   plannerChatId?: string | null;
   plannerTurnId?: string | null;
   plannerToolUseId?: string | null;
@@ -996,4 +1001,152 @@ export async function executeRenderInkPageTool(
     image: { mediaType: 'image/png', data: res.pngBase64 },
     ephemeralImage: true,
   };
+}
+
+// ---------------------------------------------------------------------------
+// PA-299: Approval-gated `generate_sticker` Pocket Agent tool
+
+const VALID_STYLE_PRESET_SET = new Set<string>(STICKER_STYLE_PRESETS);
+
+export interface StickerGenerateApprovalPreview {
+  kind: 'generate_sticker';
+  prompt: string;
+  style: StickerStylePreset;
+  occasions: StickerOccasion[];
+  removeBackground: boolean;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export interface PreparedGenerateSticker {
+  ok: true;
+  prompt: string;
+  style: StickerStylePreset;
+  occasions: StickerOccasion[];
+  removeBackground: boolean;
+  preview: StickerGenerateApprovalPreview;
+}
+
+export function prepareGenerateStickerApproval(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): PreparedGenerateSticker | { ok: false; error: string } {
+  if (!deps.clipartGenerate) {
+    return { ok: false, error: 'AI sticker generation service is not available on this server.' };
+  }
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) {
+    return { ok: false, error: 'Parameter `prompt` must be a non-empty description.' };
+  }
+  if (prompt.length > 600) {
+    return { ok: false, error: 'Parameter `prompt` exceeds 600 characters.' };
+  }
+  const rawStyle = typeof args.style === 'string' ? args.style.trim() : 'flat-sticker';
+  if (!VALID_STYLE_PRESET_SET.has(rawStyle)) {
+    return {
+      ok: false,
+      error: `Unknown sticker style "${rawStyle}". Valid styles: ${STICKER_STYLE_PRESETS.join(', ')}`,
+    };
+  }
+  const style = rawStyle as StickerStylePreset;
+
+  const occasions: StickerOccasion[] = [];
+  if (args.occasions !== undefined) {
+    if (!Array.isArray(args.occasions)) {
+      return { ok: false, error: 'Parameter `occasions` must be an array of occasion slugs.' };
+    }
+    for (const rawOcc of args.occasions) {
+      if (typeof rawOcc !== 'string' || !VALID_OCCASIONS.has(rawOcc.trim())) {
+        return {
+          ok: false,
+          error: `Unknown occasion "${String(rawOcc)}". Valid occasions: ${STICKER_OCCASIONS.join(', ')}`,
+        };
+      }
+      const slug = rawOcc.trim() as StickerOccasion;
+      if (!occasions.includes(slug)) occasions.push(slug);
+    }
+  }
+  const removeBackground = typeof args.removeBackground === 'boolean' ? args.removeBackground : true;
+
+  const modelDesc = deps.clipartGenerate.describeConfiguredModel();
+  if (!modelDesc.configured || !modelDesc.modelLabel || !modelDesc.providerLabel) {
+    return {
+      ok: false,
+      error:
+        modelDesc.costDisclosure ||
+        'No Sticker image model is configured in Settings → Providers and Models.',
+    };
+  }
+
+  return {
+    ok: true,
+    prompt,
+    style,
+    occasions,
+    removeBackground,
+    preview: {
+      kind: 'generate_sticker',
+      prompt,
+      style,
+      occasions,
+      removeBackground,
+      modelLabel: modelDesc.modelLabel,
+      providerLabel: modelDesc.providerLabel,
+      providerBaseUrl: modelDesc.providerBaseUrl,
+      costDisclosure: modelDesc.costDisclosure,
+    },
+  };
+}
+
+export async function executeGenerateStickerTool(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): Promise<{ content: string; isError?: boolean }> {
+  const prep = prepareGenerateStickerApproval(deps, args);
+  if (!prep.ok) return { content: prep.error, isError: true };
+
+  try {
+    const res = await deps.clipartGenerate!.generateSticker(
+      {
+        prompt: prep.prompt,
+        style: prep.style,
+        ...(prep.occasions.length > 0 ? { occasions: prep.occasions } : {}),
+        removeBackground: prep.removeBackground,
+      },
+      { autoTagger: deps.stickerAutoTagger ?? null },
+    );
+
+    const s = res.sticker;
+    return {
+      content: JSON.stringify({
+        ok: true,
+        modelLabel: res.modelLabel,
+        providerLabel: res.providerLabel,
+        backgroundRemoved: res.backgroundRemoved,
+        sticker: {
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          tags: s.tags,
+          occasions: s.occasions,
+          category: s.category,
+          style: s.style,
+          format: s.format,
+          aspect: s.aspect,
+          defaultSize: s.defaultSize,
+          license: s.license,
+          source: s.source,
+          aiPrompt: s.aiPrompt,
+          aiModel: s.aiModel,
+        },
+      }),
+    };
+  } catch (err) {
+    return {
+      content: err instanceof Error ? err.message : String(err),
+      isError: true,
+    };
+  }
 }

@@ -39,7 +39,8 @@ export type NotebookTool =
   | 'highlighter'
   | 'stroke_eraser'
   | 'partial_eraser'
-  | 'lasso';
+  | 'lasso'
+  | 'text';
 
 export type NotebookInkWidthPresetId = 'XS' | 'S' | 'M' | 'L';
 
@@ -152,6 +153,11 @@ export function classifyNotebookPointerInput(opts: {
     return 'ignore';
   }
 
+  // Text tool: tapping/clicking with mouse, touch, or pen places a text box.
+  if (tool === 'text') {
+    return 'ink';
+  }
+
   // Apple Pencil / stylus ALWAYS writes (never follows PDF links).
   if (pointerType === 'pen') {
     return 'ink';
@@ -182,6 +188,7 @@ export function shouldNotebookPreventTouch(opts: {
   touchCount: number;
   touchType?: string;
 }): boolean {
+  if (opts.tool === 'text') return false;
   if (opts.touchCount !== 1) return false;
   if (opts.touchType === 'stylus') return true;
   if (opts.touchDraw && opts.tool !== 'hand') return true;
@@ -1160,6 +1167,8 @@ export interface NotebookPageSnapshot {
   stickers?: InkNotebookSticker[];
   textBoxes?: InkNotebookTextBox[];
   tombstones: InkNotebookStrokeTombstone[];
+  stickerTombstones?: InkNotebookStrokeTombstone[];
+  textBoxTombstones?: InkNotebookStrokeTombstone[];
 }
 
 export interface NotebookUndoEntry {
@@ -1180,6 +1189,8 @@ function cloneSnapshot(snap: NotebookPageSnapshot): NotebookPageSnapshot {
     ...(snap.stickers ? { stickers: snap.stickers.map((st) => ({ ...st })) } : {}),
     ...(snap.textBoxes ? { textBoxes: snap.textBoxes.map((tb) => ({ ...tb })) } : {}),
     tombstones: snap.tombstones.map((t) => ({ ...t })),
+    ...(snap.stickerTombstones ? { stickerTombstones: snap.stickerTombstones.map((t) => ({ ...t })) } : {}),
+    ...(snap.textBoxTombstones ? { textBoxTombstones: snap.textBoxTombstones.map((t) => ({ ...t })) } : {}),
   };
 }
 
@@ -1244,30 +1255,41 @@ function buildSyncSafeRestoredSnapshot(
     return { ...tb, updatedAt: nowIso };
   });
 
-  const extraTombstones: InkNotebookStrokeTombstone[] = [];
+  const extraStrokeTombstones: InkNotebookStrokeTombstone[] = [];
   for (const s of current.strokes) {
-    if (!targetStrokeIds.has(s.id)) extraTombstones.push({ id: s.id, deletedAt: nowIso });
+    if (!targetStrokeIds.has(s.id)) extraStrokeTombstones.push({ id: s.id, deletedAt: nowIso });
   }
+  const extraStickerTombstones: InkNotebookStrokeTombstone[] = [];
   for (const st of current.stickers ?? []) {
-    if (!targetStickerIds.has(st.id)) extraTombstones.push({ id: st.id, deletedAt: nowIso });
+    if (!targetStickerIds.has(st.id)) extraStickerTombstones.push({ id: st.id, deletedAt: nowIso });
   }
+  const extraTextBoxTombstones: InkNotebookStrokeTombstone[] = [];
   for (const tb of current.textBoxes ?? []) {
-    if (!targetTbIds.has(tb.id)) extraTombstones.push({ id: tb.id, deletedAt: nowIso });
+    if (!targetTbIds.has(tb.id)) extraTextBoxTombstones.push({ id: tb.id, deletedAt: nowIso });
   }
 
-  const resurrectedIds = new Set<string>([...targetStrokeIds, ...targetStickerIds, ...targetTbIds]);
-
-  // Keep existing tombstones only for IDs NOT resurrected in target.
   const survivingTombstones = mergeTombstoneLists(
     [...current.tombstones, ...target.tombstones],
-    extraTombstones,
-  ).filter((t) => !resurrectedIds.has(t.id));
+    extraStrokeTombstones,
+  ).filter((t) => !targetStrokeIds.has(t.id));
+
+  const survivingStickerTombstones = mergeTombstoneLists(
+    [...(current.stickerTombstones ?? []), ...(target.stickerTombstones ?? [])],
+    extraStickerTombstones,
+  ).filter((t) => !targetStickerIds.has(t.id));
+
+  const survivingTextBoxTombstones = mergeTombstoneLists(
+    [...(current.textBoxTombstones ?? []), ...(target.textBoxTombstones ?? [])],
+    extraTextBoxTombstones,
+  ).filter((t) => !targetTbIds.has(t.id));
 
   return {
     strokes: nextStrokes,
     ...(current.stickers !== undefined || target.stickers !== undefined ? { stickers: nextStickers } : {}),
     ...(current.textBoxes !== undefined || target.textBoxes !== undefined ? { textBoxes: nextTextBoxes } : {}),
     tombstones: survivingTombstones,
+    ...(survivingStickerTombstones.length > 0 ? { stickerTombstones: survivingStickerTombstones } : {}),
+    ...(survivingTextBoxTombstones.length > 0 ? { textBoxTombstones: survivingTextBoxTombstones } : {}),
   };
 }
 

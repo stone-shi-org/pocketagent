@@ -65,7 +65,9 @@ import type { NotesCalendarService } from './notes/calendar.js';
 import type { NoteAnnotationsService } from './notes/annotations.js';
 import type { NotesInkNotebookService } from './notes/ink-notebooks.js';
 import type { NotesInkRecognitionService } from './notes/ink-recognition.js';
+import type { ClipartGenerateService } from './clipart/generate.js';
 import type { ClipartService } from './clipart/index.js';
+import type { ClipartRemoteService } from './clipart/remote-sources.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
@@ -138,6 +140,10 @@ export interface PocketContext {
   notesInkRecognition: NotesInkRecognitionService;
   /** PA-297 (Epic PA-295, Ink Notebooks 2): Host-wide shared clipart/sticker library under `<dataDir>/clipart/`. */
   clipart: ClipartService;
+  /** PA-299 (Epic PA-295, Ink Notebooks 4): Closed-allowlist Iconify & Openclipart sticker downloader. */
+  clipartRemote: ClipartRemoteService;
+  /** PA-299 (Epic PA-295, Ink Notebooks 4): AI sticker generation via configured `image`-capable model. */
+  clipartGenerate: ClipartGenerateService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */
   plannerChats: PlannerChatService;
   /** PA-29: the memory system — see `planner/memory.ts`'s doc comment. */

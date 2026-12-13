@@ -1014,6 +1014,12 @@ export const PlannerSettingsDto = z.object({
    */
   handwritingModelId: z.string().nullable().optional(),
   /**
+   * PA-299: the image-generation model (`PlannerModel.id`, capability `image`)
+   * used to generate AI stickers for the shared clipart library.
+   * Null disables AI sticker generation.
+   */
+  stickerImageModelId: z.string().nullable().optional(),
+  /**
    * PA-244: the model (`PlannerModel.id`) used for model-backed inline prompt
    * continuation (`POST /api/complete`) when phases 1-2 (history, frecency,
    * n-gram, vocabulary) have nothing to show. Must belong to a non-subscription
@@ -1124,6 +1130,8 @@ export const UpdatePlannerSettingsRequest = z.object({
   titleModelId: z.string().max(200).nullable().optional(),
   /** PA-298: see `PlannerSettingsDto.handwritingModelId`. Must be an image-capable chat model. */
   handwritingModelId: z.string().max(200).nullable().optional(),
+  /** PA-299: see `PlannerSettingsDto.stickerImageModelId`. Must be a model with the `image` capability. */
+  stickerImageModelId: z.string().max(200).nullable().optional(),
   /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. `null` (or `''`)
       disables model-backed inline completion. Subscription providers are
       refused with 400. */

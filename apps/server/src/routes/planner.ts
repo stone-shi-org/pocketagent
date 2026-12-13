@@ -206,6 +206,7 @@ import {
   writePlannerYoloEnabled,
   writePlannerTitleModelId,
   writePlannerHandwritingModelId,
+  writePlannerStickerImageModelId,
   writePlannerAutocompleteModelId,
   writePlannerAutocompleteModelLatencyMs,
   writePlannerAutocompleteRequestType,
@@ -1386,6 +1387,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       attachmentInlineExtractMaxTokens,
       titleModelId,
       handwritingModelId,
+      stickerImageModelId,
       autocompleteModelId,
       autocompleteRequestType,
       autocompleteLogText,
@@ -1400,13 +1402,15 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         autocompleteRequestType !== undefined ||
         autocompleteLogText !== undefined ||
         autocompleteContextLevel !== undefined ||
-        handwritingModelId !== undefined) &&
+        handwritingModelId !== undefined ||
+        stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',
-          message: 'An MCP client cannot change prompt autocomplete or handwriting model settings on this host.',
+          message:
+            'An MCP client cannot change prompt autocomplete, handwriting, or sticker image model settings on this host.',
         },
       });
     }
@@ -1438,6 +1442,21 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         return badRequest(
           reply,
           'Selected model does not support image input. Choose an image-capable model (such as Claude).',
+        );
+      }
+    }
+    // PA-299: sticker image model must be a catalogued model with the `image` capability (PA-253 tags).
+    const stickerImageModelRef =
+      stickerImageModelId === undefined ? undefined : stickerImageModelId?.trim() || null;
+    if (stickerImageModelRef) {
+      const imgModel = readPlannerModelById(db, stickerImageModelRef);
+      if (!imgModel) {
+        return badRequest(reply, 'Sticker image model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(imgModel, 'image')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `image` capability. Choose an image-generation model (e.g. Imagen, DALL-E, GPT-Image, or Gemini Image).',
         );
       }
     }
@@ -1529,6 +1548,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     });
     if (titleModelRef !== undefined) writePlannerTitleModelId(db, titleModelRef);
     if (handwritingModelRef !== undefined) writePlannerHandwritingModelId(db, handwritingModelRef);
+    if (stickerImageModelRef !== undefined) writePlannerStickerImageModelId(db, stickerImageModelRef);
     if (autocompleteModelRef !== undefined) {
       writePlannerAutocompleteModelId(db, autocompleteModelRef);
       if (autocompleteModelRef !== prevAutocompleteModelId) {

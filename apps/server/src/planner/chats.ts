@@ -80,6 +80,8 @@ import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
+import { createPlannerStickerAutoTagger } from '../clipart/auto-tag.js';
+import type { ClipartGenerateService } from '../clipart/generate.js';
 import type { ClipartService } from '../clipart/index.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
@@ -192,6 +194,7 @@ import {
   prepareAddNotebookTextBoxApproval,
   prepareArtifactCreateApproval,
   prepareDocEditApproval,
+  prepareGenerateStickerApproval,
   prepareNoteAnnotationCreateApproval,
   preparePlaceStickersApproval,
   prepareSheetEditApproval,
@@ -357,7 +360,9 @@ export function basePlannerSystemPrompt(
                   'For PDF-backed ink notebooks (.ink.md), use list_holidays(year, regions?) for deterministic holiday dates, ' +
                   'search_stickers(query?, occasion?, category?) to find stickers, get_planner_layout(notebook, page|date, view?) ' +
                   'to inspect planner regions, render_ink_page(notebook, page|date, view?) to visually inspect a rendered page PNG ' +
-                  '(ephemeral for the turn only), and place_stickers / add_notebook_text_box to propose approval-gated sticker or ' +
+                  '(ephemeral for the turn only), generate_sticker(prompt, style, occasions?) to propose generating a new AI sticker ' +
+                  'into the shared library when search_stickers has no match (approval-gated; result is immediately usable by ' +
+                  'place_stickers in the same turn), and place_stickers / add_notebook_text_box to propose approval-gated sticker or ' +
                   'text box placements by date (never draw strokes).',
                 `- ${DASHBOARD_AGENT_FORMAT_GUIDE}`,
               ]
@@ -589,6 +594,8 @@ export interface PlannerChatServiceOptions {
   notesVaultConfig?: NotesVaultConfigService;
   /** PA-297 (Ink Notebooks 2): Host-wide shared clipart/sticker library. */
   clipart?: ClipartService;
+  /** PA-299 (Ink Notebooks 4): AI sticker generation using configured `image`-capable model. */
+  clipartGenerate?: ClipartGenerateService;
   sessions: SessionManager;
   worktrees: WorktreeService;
   historyDeps: SessionHistoryDeps;
@@ -4292,7 +4299,8 @@ export class PlannerChatService {
       const mcpAllowed = this.effectiveMcpToolIdentity(pending.workspaceId, pendingCall)?.rememberScopes;
       const builtInDisallowed =
         pendingCall.function.name === 'place_stickers' ||
-        pendingCall.function.name === 'add_notebook_text_box'
+        pendingCall.function.name === 'add_notebook_text_box' ||
+        pendingCall.function.name === 'generate_sticker'
           ? ([] as const)
           : undefined;
       const allowed = mcpAllowed ?? builtInDisallowed;
@@ -5657,7 +5665,12 @@ export class PlannerChatService {
     if (this.isArtifactsOperation(chat, tool.name, prepared.args)) {
       return { kind: 'run', tool };
     }
-    if (!mcpIdentity && (tool.name === 'place_stickers' || tool.name === 'add_notebook_text_box')) {
+    if (
+      !mcpIdentity &&
+      (tool.name === 'place_stickers' ||
+        tool.name === 'add_notebook_text_box' ||
+        tool.name === 'generate_sticker')
+    ) {
       return { kind: 'needs_approval', tool, mcpIdentity: null };
     }
     // PA-134: a chat pre-approved by its unattended trigger
@@ -6138,7 +6151,8 @@ export class PlannerChatService {
       name !== 'export_pdf' &&
       name !== 'create_note_annotation' &&
       name !== 'place_stickers' &&
-      name !== 'add_notebook_text_box'
+      name !== 'add_notebook_text_box' &&
+      name !== 'generate_sticker'
     ) {
       return args;
     }
@@ -6167,6 +6181,19 @@ export class PlannerChatService {
           const enriched: Record<string, unknown> = {
             ...args,
             _notebookPlacementPreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
+      if (name === 'generate_sticker') {
+        const prep = prepareGenerateStickerApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _stickerGeneratePreview: prep.preview,
           };
           call.function.arguments = JSON.stringify(enriched);
           return enriched;
@@ -6250,6 +6277,12 @@ export class PlannerChatService {
       ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
       ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
       ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),
+      ...(this.opts.clipartGenerate
+        ? {
+            clipartGenerate: this.opts.clipartGenerate,
+            stickerAutoTagger: createPlannerStickerAutoTagger(this),
+          }
+        : {}),
       docWorkspaceId: docWs?.id ?? null,
       docWorkspacePath: docWs?.path ?? null,
       sessions: this.opts.sessions,
@@ -7510,7 +7543,9 @@ function permissionRequestEvent(
   const rememberScopes =
     mcpIdentity?.rememberScopes !== undefined
       ? [...mcpIdentity.rememberScopes]
-      : tool.name === 'place_stickers' || tool.name === 'add_notebook_text_box'
+      : tool.name === 'place_stickers' ||
+          tool.name === 'add_notebook_text_box' ||
+          tool.name === 'generate_sticker'
         ? []
         : undefined;
   return {

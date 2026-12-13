@@ -167,6 +167,9 @@ export async function createTestApp(
     desktopOptions?: BuildAppOptions['desktopOptions'];
     /** PA-289: inject session holder options in tests. */
     holderOptions?: BuildAppOptions['holderOptions'];
+    /** PA-299: inject fake Iconify/Openclipart & image generation test seams. */
+    clipartRemoteOptions?: BuildAppOptions['clipartRemoteOptions'];
+    clipartGenerateFetch?: BuildAppOptions['clipartGenerateFetch'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -220,6 +223,8 @@ export async function createTestApp(
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
     ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),
+    ...(extra.clipartRemoteOptions ? { clipartRemoteOptions: extra.clipartRemoteOptions } : {}),
+    ...(extra.clipartGenerateFetch ? { clipartGenerateFetch: extra.clipartGenerateFetch } : {}),
     durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),

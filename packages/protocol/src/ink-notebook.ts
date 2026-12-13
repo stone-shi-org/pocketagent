@@ -921,8 +921,17 @@ export function syncInkNotebookDateSectionsInMarkdown(
       }
       if (entry.textBoxes.length > 0) {
         for (const tb of entry.textBoxes) {
-          const clean = tb.trim().replace(/\r?\n+/g, ' ');
-          if (clean) out.push(`- ${clean}`);
+          const sanitized = tb.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+          if (!sanitized) continue;
+          const lines = sanitized.split(/\r?\n/).map((l) => l.trimEnd());
+          if (lines.length === 1) {
+            out.push(`- ${lines[0]}`);
+          } else {
+            out.push(`- ${lines[0]}`);
+            for (let li = 1; li < lines.length; li++) {
+              out.push(lines[li] ? `  ${lines[li]}` : '');
+            }
+          }
         }
       }
       if (entry.stickerNames.length > 0) {
@@ -1000,6 +1009,17 @@ export type InkNotebookStroke = z.infer<typeof InkNotebookStroke>;
 
 export const MAX_INK_PAGE_STICKERS = 500;
 export const MAX_INK_PAGE_TEXT_BOXES = 200;
+
+/** PA-299: Font size (pt) and color presets for ink notebook text boxes. */
+export const INK_TEXT_BOX_FONT_SIZES = [11, 14, 18, 24, 32] as const;
+export const INK_TEXT_BOX_COLORS = [
+  { id: 'charcoal', label: 'Charcoal', hex: '#1f2937' },
+  { id: 'navy', label: 'Navy', hex: '#1d4ed8' },
+  { id: 'crimson', label: 'Crimson', hex: '#dc2626' },
+  { id: 'forest', label: 'Forest', hex: '#15803d' },
+  { id: 'plum', label: 'Plum', hex: '#7c3aed' },
+  { id: 'amber', label: 'Amber', hex: '#b45309' },
+] as const;
 
 export const InkNotebookStrokeTombstone = z
   .object({

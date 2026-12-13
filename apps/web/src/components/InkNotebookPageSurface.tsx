@@ -5,18 +5,23 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import type {
-  InkNotebookPageDate,
-  InkNotebookPoint,
-  InkNotebookRectPt,
-  InkNotebookSticker,
-  InkNotebookStroke,
-  InkNotebookStrokeTombstone,
-  InkNotebookTextBox,
-  InkNotebookTool,
+import {
+  generateUlid,
+  INK_TEXT_BOX_COLORS,
+  INK_TEXT_BOX_FONT_SIZES,
+  type InkNotebookPageDate,
+  type InkNotebookPoint,
+  type InkNotebookRectPt,
+  type InkNotebookSticker,
+  type InkNotebookStroke,
+  type InkNotebookStrokeTombstone,
+  type InkNotebookTextBox,
+  type InkNotebookTool,
 } from '@pocketagent/protocol';
+import { renderMarkdown, type NoteRenderContext } from '../agent/markdown.js';
 import {
   NOTEBOOK_DEFAULT_OPACITY,
   NOTEBOOK_HIGHLIGHTER_COLORS,
@@ -88,17 +93,25 @@ export interface InkNotebookPageSurfaceProps {
   stickers?: readonly InkNotebookSticker[];
   textBoxes?: readonly InkNotebookTextBox[];
   tombstones: readonly InkNotebookStrokeTombstone[];
+  stickerTombstones?: readonly InkNotebookStrokeTombstone[];
+  textBoxTombstones?: readonly InkNotebookStrokeTombstone[];
   pageDate?: InkNotebookPageDate | null;
   pageInvalidError?: string | null;
   /** PA-298: Highlighted ink stroke group from search hit navigation. */
   highlightedGroup?: InkHighlightedGroupOverlay | null;
   onDismissHighlight?: () => void;
   tool: NotebookTool;
-  lastInkTool: Exclude<NotebookTool, 'hand'>;
+  lastInkTool: Exclude<NotebookTool, 'hand' | 'text'>;
   penColor: string;
   penWidthPt: number;
   highlighterColor: string;
   highlighterWidthPt: number;
+  /** PA-299: Default font size & color for newly placed text boxes. */
+  textFontSizePt?: number;
+  textColor?: string;
+  /** PA-299: Vault context so Markdown text boxes resolve [[wikilinks]] and #tags. */
+  noteRenderContext?: NoteRenderContext | null;
+  onNavigateNote?: (targetPath: string, heading?: string) => void;
   touchDraw: boolean;
   resolveStickerUrl?: (sticker: InkNotebookSticker) => string;
   onPenDetected: () => void;
@@ -113,6 +126,8 @@ export interface InkNotebookPageSurfaceProps {
       stickers?: InkNotebookSticker[];
       textBoxes?: InkNotebookTextBox[];
       tombstones?: InkNotebookStrokeTombstone[];
+      stickerTombstones?: InkNotebookStrokeTombstone[];
+      textBoxTombstones?: InkNotebookStrokeTombstone[];
     },
   ) => void;
   onAskAiWithImage?: (file: File, promptHint: string) => void;
@@ -149,6 +164,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   stickers = [],
   textBoxes = [],
   tombstones,
+  stickerTombstones = [],
+  textBoxTombstones = [],
   pageDate = null,
   pageInvalidError,
   highlightedGroup = null,
@@ -159,6 +176,10 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   penWidthPt,
   highlighterColor,
   highlighterWidthPt,
+  textFontSizePt = 14,
+  textColor = '#1f2937',
+  noteRenderContext = null,
+  onNavigateNote,
   touchDraw,
   resolveStickerUrl,
   onPenDetected,
@@ -186,8 +207,23 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   const lassoAreaBoundsRef = useRef<StrokeBoundsPt | null>(lassoAreaBounds);
   lassoAreaBoundsRef.current = lassoAreaBounds;
 
-  // Placed sticker / textBox selection + drag preview state
+  // Placed sticker / textBox selection + drag preview + active text editor state
   const [selectedElement, setSelectedElement] = useState<{ kind: 'sticker' | 'textBox'; id: string } | null>(null);
+  const [editingTextBox, setEditingTextBox] = useState<{
+    id: string;
+    isNew: boolean;
+    xPt: number;
+    yPt: number;
+    widthPt: number;
+    heightPt: number;
+    fontSizePt: number;
+    color: string;
+    draftText: string;
+  } | null>(null);
+  const editingTextBoxRef = useRef(editingTextBox);
+  editingTextBoxRef.current = editingTextBox;
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const [dragPreviewRect, setDragPreviewRect] = useState<{
     id: string;
     xPt: number;
@@ -217,6 +253,10 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   textBoxesRef.current = textBoxes;
   const tombstonesRef = useRef(tombstones);
   tombstonesRef.current = tombstones;
+  const stickerTombstonesRef = useRef(stickerTombstones);
+  stickerTombstonesRef.current = stickerTombstones;
+  const textBoxTombstonesRef = useRef(textBoxTombstones);
+  textBoxTombstonesRef.current = textBoxTombstones;
   const linksRef = useRef(links);
   linksRef.current = links;
 
@@ -555,6 +595,11 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     const el = surfaceRef.current;
     if (!el) return;
     const onTouch = (e: TouchEvent) => {
+      // Never preventDefault inside a text box editor so iPad Safari Apple Pencil Scribble works natively.
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('textarea, input, [data-textbox-editing="true"]')) {
+        return;
+      }
       const first = e.touches[0] as (Touch & { touchType?: string }) | undefined;
       if (
         shouldNotebookPreventTouch({
@@ -574,6 +619,14 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       el.removeEventListener('touchmove', onTouch);
     };
   }, [tool, touchDraw]);
+
+  useEffect(() => {
+    if (editingTextBox?.id) {
+      requestAnimationFrame(() => {
+        textAreaRef.current?.focus();
+      });
+    }
+  }, [editingTextBox?.id]);
 
   const getRect = (): PageBoxRect => {
     const el = surfaceRef.current;
@@ -620,9 +673,17 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   // Pointer handlers
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    // Let clicks on floating lasso toolbar buttons pass through untouched.
-    if ((e.target as HTMLElement)?.closest?.('[data-ink-lasso-bar="true"]')) {
+    // Let clicks on floating lasso toolbar or active text inputs pass through untouched (preserves Apple Pencil Scribble).
+    if (
+      (e.target as HTMLElement)?.closest?.(
+        '[data-ink-lasso-bar="true"], textarea, input, [data-textbox-editing="true"], .ink-nb-element-actions',
+      )
+    ) {
       return;
+    }
+
+    if (editingTextBoxRef.current) {
+      commitEditingTextBox(editingTextBoxRef.current);
     }
 
     if (e.pointerType === 'pen') {
@@ -641,6 +702,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     if (action === 'ignore') return;
 
     if (action === 'link_or_scroll') {
+      setSelectedElement(null);
       // Do NOT call preventDefault so native scroll / pinch-zoom stays smooth on iPad/phone.
       if (e.isPrimary) {
         tapCandidateRef.current = {
@@ -657,8 +719,36 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     // Refuse writes onto a corrupt/newer-schema page JSON file.
     if (pageInvalidError) return;
 
+    // PA-299: Text tool — click/tap places a new text box and opens the real `<textarea>` immediately.
+    if (tool === 'text') {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = getRect();
+      const [rawX, rawY] = clientToPagePt(e.clientX, e.clientY, rect, widthPt, heightPt);
+      const boxW = Math.min(240, Math.max(110, widthPt * 0.34));
+      const boxH = Math.min(84, Math.max(48, textFontSizePt * 3.4));
+      const xPt = Number(Math.max(8, Math.min(widthPt - boxW - 8, rawX)).toFixed(2));
+      const yPt = Number(Math.max(8, Math.min(heightPt - boxH - 8, rawY)).toFixed(2));
+      const newId = `tb_${generateUlid()}`;
+      setSelectedElement({ kind: 'textBox', id: newId });
+      setEditingTextBox({
+        id: newId,
+        isNew: true,
+        xPt,
+        yPt,
+        widthPt: Number(boxW.toFixed(2)),
+        heightPt: Number(boxH.toFixed(2)),
+        fontSizePt: textFontSizePt,
+        color: textColor,
+        draftText: '',
+      });
+      return;
+    }
+
+    setSelectedElement(null);
+
     // Ink action (pen ALWAYS writes using lastInkTool if toolbar was on 'hand').
-    const effectiveTool: Exclude<NotebookTool, 'hand'> =
+    const effectiveTool: Exclude<NotebookTool, 'hand' | 'text'> =
       tool === 'hand' ? lastInkTool : tool;
 
     e.preventDefault();
@@ -1233,20 +1323,141 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   };
 
   const deleteElement = (kind: 'sticker' | 'textBox', id: string) => {
+    if (editingTextBoxRef.current?.id === id) {
+      setEditingTextBox(null);
+      if (editingTextBoxRef.current.isNew) {
+        setSelectedElement(null);
+        return;
+      }
+    }
     if (!onCommitElementsMutation) return;
     const nowIso = new Date().toISOString();
     setSelectedElement(null);
-    const nextTombstones = mergeTombstoneLists(tombstonesRef.current, [{ id, deletedAt: nowIso }]);
     if (kind === 'sticker') {
+      const nextStickerTombstones = mergeTombstoneLists(stickerTombstonesRef.current, [
+        { id, deletedAt: nowIso },
+      ]);
       onCommitElementsMutation(pageNumber, {
         stickers: stickersRef.current.filter((s) => s.id !== id),
-        tombstones: nextTombstones,
+        stickerTombstones: nextStickerTombstones,
       });
     } else {
+      const nextTextBoxTombstones = mergeTombstoneLists(textBoxTombstonesRef.current, [
+        { id, deletedAt: nowIso },
+      ]);
       onCommitElementsMutation(pageNumber, {
         textBoxes: textBoxesRef.current.filter((tb) => tb.id !== id),
-        tombstones: nextTombstones,
+        textBoxTombstones: nextTextBoxTombstones,
       });
+    }
+  };
+
+  const commitEditingTextBox = (draft: NonNullable<typeof editingTextBox>) => {
+    setEditingTextBox(null);
+    if (!onCommitElementsMutation) return;
+    const trimmed = draft.draftText.trim();
+    const nowIso = new Date().toISOString();
+    if (!trimmed) {
+      if (!draft.isNew) {
+        deleteElement('textBox', draft.id);
+      } else {
+        setSelectedElement(null);
+      }
+      return;
+    }
+    if (draft.isNew) {
+      const created: InkNotebookTextBox = {
+        id: draft.id,
+        text: trimmed,
+        xPt: draft.xPt,
+        yPt: draft.yPt,
+        widthPt: draft.widthPt,
+        heightPt: draft.heightPt,
+        fontSizePt: draft.fontSizePt,
+        color: draft.color,
+        source: 'user',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      onCommitElementsMutation(pageNumber, {
+        textBoxes: [...textBoxesRef.current, created],
+      });
+      setSelectedElement({ kind: 'textBox', id: draft.id });
+      return;
+    }
+    const existing = textBoxesRef.current.find((t) => t.id === draft.id);
+    if (!existing) return;
+    if (
+      existing.text === trimmed &&
+      existing.fontSizePt === draft.fontSizePt &&
+      existing.color.toLowerCase() === draft.color.toLowerCase()
+    ) {
+      return;
+    }
+    onCommitElementsMutation(pageNumber, {
+      textBoxes: textBoxesRef.current.map((t) =>
+        t.id === draft.id
+          ? {
+              ...t,
+              text: trimmed,
+              fontSizePt: draft.fontSizePt,
+              color: draft.color,
+              updatedAt: nowIso,
+            }
+          : t,
+      ),
+    });
+  };
+
+  const updateTextBoxStyle = (
+    tbId: string,
+    patch: { fontSizePt?: number; color?: string },
+  ) => {
+    if (editingTextBoxRef.current?.id === tbId) {
+      setEditingTextBox((prev) => (prev ? { ...prev, ...patch } : prev));
+      return;
+    }
+    if (!onCommitElementsMutation) return;
+    const nowIso = new Date().toISOString();
+    onCommitElementsMutation(pageNumber, {
+      textBoxes: textBoxesRef.current.map((t) =>
+        t.id === tbId
+          ? {
+              ...t,
+              ...(patch.fontSizePt !== undefined ? { fontSizePt: patch.fontSizePt } : {}),
+              ...(patch.color !== undefined ? { color: patch.color } : {}),
+              updatedAt: nowIso,
+            }
+          : t,
+      ),
+    });
+  };
+
+  const openTextBoxEditor = (tb: InkNotebookTextBox) => {
+    setSelectedElement({ kind: 'textBox', id: tb.id });
+    setEditingTextBox({
+      id: tb.id,
+      isNew: false,
+      xPt: tb.xPt,
+      yPt: tb.yPt,
+      widthPt: tb.widthPt,
+      heightPt: tb.heightPt,
+      fontSizePt: tb.fontSizePt ?? 14,
+      color: tb.color || '#1f2937',
+      draftText: tb.text,
+    });
+  };
+
+  const handleTextBoxMarkdownClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const link = target?.closest<HTMLAnchorElement>('a.note-wikilink');
+    if (!link) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const targetPath = link.getAttribute('data-note-path');
+    const heading = link.getAttribute('data-note-heading') ?? undefined;
+    if (targetPath && onNavigateNote) {
+      onNavigateNote(targetPath, heading);
     }
   };
 
@@ -1255,9 +1466,11 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       ? 'pointer'
       : tool === 'hand'
         ? 'grab'
-        : tool === 'stroke_eraser' || tool === 'partial_eraser'
-          ? 'cell'
-          : 'crosshair';
+        : tool === 'text'
+          ? 'text'
+          : tool === 'stroke_eraser' || tool === 'partial_eraser'
+            ? 'cell'
+            : 'crosshair';
 
   const touchActionStyle = touchDraw && tool !== 'hand' ? 'none' : 'pan-x pan-y pinch-zoom';
 
@@ -1317,54 +1530,191 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       />
 
       {/* Layer 3: Placed stickers & text boxes */}
-      {(stickers.length > 0 || textBoxes.length > 0) && (
-        <div className="ink-nb-elements-layer" data-sticker-count={stickers.length} data-textbox-count={textBoxes.length}>
-          {textBoxes.map((tb) => {
+      {(stickers.length > 0 || textBoxes.length > 0 || editingTextBox !== null) && (
+        <div
+          className="ink-nb-elements-layer"
+          data-sticker-count={stickers.length}
+          data-textbox-count={textBoxes.length + (editingTextBox?.isNew ? 1 : 0)}
+        >
+          {[
+            ...textBoxes,
+            ...(editingTextBox?.isNew
+              ? [
+                  {
+                    id: editingTextBox.id,
+                    text: editingTextBox.draftText,
+                    xPt: editingTextBox.xPt,
+                    yPt: editingTextBox.yPt,
+                    widthPt: editingTextBox.widthPt,
+                    heightPt: editingTextBox.heightPt,
+                    fontSizePt: editingTextBox.fontSizePt,
+                    color: editingTextBox.color,
+                    createdAt: '',
+                    updatedAt: '',
+                  } as InkNotebookTextBox,
+                ]
+              : []),
+          ].map((tb) => {
             const boxRect = dragPreviewRect?.id === tb.id ? dragPreviewRect : tb;
-            const isSel = selectedElement?.kind === 'textBox' && selectedElement.id === tb.id;
+            const isEditing = editingTextBox?.id === tb.id;
+            const isSel = isEditing || (selectedElement?.kind === 'textBox' && selectedElement.id === tb.id);
+            const activeFontSizePt = isEditing ? editingTextBox.fontSizePt : (tb.fontSizePt ?? 14);
+            const activeColor = isEditing ? editingTextBox.color : (tb.color || '#1f2937');
+            const renderedHtml = isEditing
+              ? ''
+              : renderMarkdown(tb.text, null, noteRenderContext ?? undefined);
             return (
               <div
                 key={tb.id}
-                className={`ink-nb-textbox-item${isSel ? ' selected' : ''}`}
+                className={`ink-nb-textbox-item${isSel ? ' selected' : ''}${isEditing ? ' editing' : ''}`}
                 data-textbox-id={tb.id}
+                data-textbox-editing={isEditing ? 'true' : 'false'}
                 style={{
                   left: `${boxRect.xPt * cssToPtScale}px`,
                   top: `${boxRect.yPt * cssToPtScale}px`,
                   width: `${boxRect.widthPt * cssToPtScale}px`,
                   height: `${boxRect.heightPt * cssToPtScale}px`,
-                  color: tb.color || '#1f2937',
-                  backgroundColor: 'rgba(255,255,255,0.88)',
-                  fontSize: `${Math.max(9, (tb.fontSizePt ?? 12) * cssToPtScale)}px`,
+                  color: activeColor,
+                  backgroundColor: 'rgba(255,255,255,0.92)',
+                  fontSize: `${Math.max(9, activeFontSizePt * cssToPtScale)}px`,
                 }}
-                onPointerDown={(e) => beginElementDrag(e, 'textBox', tb.id, 'move', tb)}
-                onPointerMove={moveElementDrag}
-                onPointerUp={endElementDrag}
-                onPointerCancel={endElementDrag}
+                onPointerDown={(e) => {
+                  if (isEditing) {
+                    e.stopPropagation();
+                    return;
+                  }
+                  // Let clicks on wikilinks trigger navigation instead of drag
+                  if ((e.target as HTMLElement | null)?.closest?.('a.note-wikilink')) {
+                    e.stopPropagation();
+                    return;
+                  }
+                  beginElementDrag(e, 'textBox', tb.id, 'move', tb);
+                }}
+                onPointerMove={isEditing ? undefined : moveElementDrag}
+                onPointerUp={isEditing ? undefined : endElementDrag}
+                onPointerCancel={isEditing ? undefined : endElementDrag}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (!isEditing) openTextBoxEditor(tb);
+                }}
               >
-                <span className="ink-nb-textbox-content">{tb.text}</span>
+                {isEditing ? (
+                  <textarea
+                    ref={textAreaRef}
+                    className="ink-nb-textbox-input"
+                    data-testid="ink-nb-textbox-input"
+                    aria-label="Notebook text box editor"
+                    inputMode="text"
+                    spellCheck={true}
+                    placeholder="Write Markdown, [[wikilinks]], #tags…"
+                    value={editingTextBox.draftText}
+                    style={{
+                      color: activeColor,
+                      fontSize: `${Math.max(11, activeFontSizePt * cssToPtScale)}px`,
+                    }}
+                    onChange={(e) =>
+                      setEditingTextBox((prev) =>
+                        prev ? { ...prev, draftText: e.target.value } : prev,
+                      )
+                    }
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
+                        e.preventDefault();
+                        commitEditingTextBox(editingTextBox);
+                      }
+                    }}
+                  />
+                ) : (
+                  <div
+                    className="ink-nb-textbox-markdown note-markdown-content"
+                    data-testid="ink-nb-textbox-rendered"
+                    onClick={handleTextBoxMarkdownClick}
+                    dangerouslySetInnerHTML={{ __html: renderedHtml }}
+                  />
+                )}
                 {isSel && (
                   <>
                     <div
-                      className="ink-nb-element-actions"
+                      className="ink-nb-element-actions ink-nb-textbox-actions"
+                      data-testid="ink-nb-textbox-toolbar"
                       onPointerDown={(e) => e.stopPropagation()}
                     >
+                      {isEditing ? (
+                        <button
+                          type="button"
+                          className="notes-btn small primary"
+                          title="Finish editing (Ctrl/Cmd+Enter)"
+                          data-testid="ink-nb-textbox-done"
+                          onClick={() => commitEditingTextBox(editingTextBox)}
+                        >
+                          <Icon name="check" size={12} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="notes-btn small"
+                          title="Edit text box (double-click)"
+                          aria-label="Edit text box"
+                          data-testid="ink-nb-textbox-edit"
+                          onClick={() => openTextBoxEditor(tb)}
+                        >
+                          <Icon name="edit" size={12} />
+                        </button>
+                      )}
+                      <select
+                        className="ink-nb-textbox-size-select"
+                        aria-label="Text box font size"
+                        data-testid="ink-nb-textbox-size"
+                        value={activeFontSizePt}
+                        onChange={(e) =>
+                          updateTextBoxStyle(tb.id, { fontSizePt: Number(e.target.value) })
+                        }
+                      >
+                        {INK_TEXT_BOX_FONT_SIZES.map((sz) => (
+                          <option key={sz} value={sz}>
+                            {sz}pt
+                          </option>
+                        ))}
+                        {!INK_TEXT_BOX_FONT_SIZES.includes(activeFontSizePt as 11 | 14 | 18 | 24 | 32) && (
+                          <option value={activeFontSizePt}>{activeFontSizePt}pt</option>
+                        )}
+                      </select>
+                      <div className="ink-nb-textbox-color-dots" role="group" aria-label="Text box color">
+                        {INK_TEXT_BOX_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            className={`ink-nb-textbox-color-dot${activeColor.toLowerCase() === c.hex.toLowerCase() ? ' active' : ''}`}
+                            style={{ backgroundColor: c.hex }}
+                            title={c.label}
+                            aria-label={`Text color ${c.label}`}
+                            onClick={() => updateTextBoxStyle(tb.id, { color: c.hex })}
+                          />
+                        ))}
+                      </div>
                       <button
                         type="button"
                         className="notes-btn small danger"
                         title="Delete text box"
                         aria-label="Delete text box"
+                        data-testid="ink-nb-textbox-delete"
                         onClick={() => deleteElement('textBox', tb.id)}
                       >
                         <Icon name="trash" size={12} />
                       </button>
                     </div>
-                    <div
-                      className="ink-nb-element-resize-handle"
-                      onPointerDown={(e) => beginElementDrag(e, 'textBox', tb.id, 'resize', tb)}
-                      onPointerMove={moveElementDrag}
-                      onPointerUp={endElementDrag}
-                      onPointerCancel={endElementDrag}
-                    />
+                    {!isEditing && (
+                      <div
+                        className="ink-nb-element-resize-handle"
+                        data-testid="ink-nb-textbox-resize"
+                        onPointerDown={(e) => beginElementDrag(e, 'textBox', tb.id, 'resize', tb)}
+                        onPointerMove={moveElementDrag}
+                        onPointerUp={endElementDrag}
+                        onPointerCancel={endElementDrag}
+                      />
+                    )}
                   </>
                 )}
               </div>

@@ -771,6 +771,7 @@ describe('planner routes over HTTP', () => {
       toolsInstruction: null,
       titleModelId: null,
       handwritingModelId: null,
+      stickerImageModelId: null,
       autocompleteModelId: null,
       autocompleteModelLatencyMs: null,
       autocompleteRequestType: 'auto',

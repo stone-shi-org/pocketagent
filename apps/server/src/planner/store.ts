@@ -1087,12 +1087,23 @@ export function deletePlannerProvider(db: Db, id: string): boolean {
       clearHandwriting = true;
     }
   }
+  const currentStickerImageId = readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null;
+  let clearStickerImage = false;
+  if (currentStickerImageId) {
+    const model = readPlannerModelById(db, currentStickerImageId);
+    if (!model || model.providerId === id) {
+      clearStickerImage = true;
+    }
+  }
   const removed = db.prepare('DELETE FROM planner_providers WHERE id = ?').run(id).changes > 0;
   if (removed && clearAutocomplete) {
     writePlannerAutocompleteModelId(db, null);
   }
   if (removed && clearHandwriting) {
     writePlannerHandwritingModelId(db, null);
+  }
+  if (removed && clearStickerImage) {
+    writePlannerStickerImageModelId(db, null);
   }
   return removed;
 }
@@ -1574,6 +1585,9 @@ export function deletePlannerModel(db: Db, id: string): boolean {
   if (removed && readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) === id) {
     writePlannerHandwritingModelId(db, null);
   }
+  if (removed && readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) === id) {
+    writePlannerStickerImageModelId(db, null);
+  }
   return removed;
 }
 
@@ -1606,6 +1620,18 @@ export function deleteAllPlannerModels(db: Db, providerId?: string): number {
       }
     }
   }
+  const currentStickerImageId = readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null;
+  let clearStickerImage = false;
+  if (currentStickerImageId) {
+    if (providerId === undefined) {
+      clearStickerImage = true;
+    } else {
+      const model = readPlannerModelById(db, currentStickerImageId);
+      if (!model || model.providerId === providerId) {
+        clearStickerImage = true;
+      }
+    }
+  }
   const changes =
     providerId !== undefined
       ? db.prepare('DELETE FROM planner_models WHERE provider_id = ?').run(providerId).changes
@@ -1615,6 +1641,9 @@ export function deleteAllPlannerModels(db: Db, providerId?: string): number {
   }
   if (changes > 0 && clearHandwriting) {
     writePlannerHandwritingModelId(db, null);
+  }
+  if (changes > 0 && clearStickerImage) {
+    writePlannerStickerImageModelId(db, null);
   }
   return changes;
 }
@@ -1764,6 +1793,10 @@ export const PLANNER_TITLE_MODEL_ID_KEY = 'planner_title_model_id';
     handwriting recognition host-wide. Must be an image-capable chat model. */
 export const PLANNER_HANDWRITING_MODEL_ID_KEY = 'planner_handwriting_model_id';
 
+/** PA-299: see `PlannerSettingsDto.stickerImageModelId`. Empty/absent disables
+    AI sticker generation. Must be a model with the `image` capability. */
+export const PLANNER_STICKER_IMAGE_MODEL_ID_KEY = 'planner_sticker_image_model_id';
+
 /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. Empty/absent disables
     model-backed inline completion (phases 1-2 still run locally). */
 export const PLANNER_AUTOCOMPLETE_MODEL_ID_KEY = 'planner_autocomplete_model_id';
@@ -1896,6 +1929,7 @@ export interface PlannerSettingsSnapshot {
   attachmentInlineExtractMaxTokens: number;
   titleModelId: string | null;
   handwritingModelId: string | null;
+  stickerImageModelId: string | null;
   autocompleteModelId: string | null;
   autocompleteModelLatencyMs: number | null;
   autocompleteRequestType: AutocompleteRequestType;
@@ -1964,6 +1998,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     ),
     titleModelId: readSetting(db, PLANNER_TITLE_MODEL_ID_KEY) || null,
     handwritingModelId: readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) || null,
+    stickerImageModelId: readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null,
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
     autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
     autocompleteRequestType: readPlannerAutocompleteRequestType(db),
@@ -2058,6 +2093,12 @@ export function writePlannerTitleModelId(db: Db, modelId: string | null): void {
 export function writePlannerHandwritingModelId(db: Db, modelId: string | null): void {
   const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
   writeSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY, next ?? '');
+}
+
+/** PA-299: see `PLANNER_STICKER_IMAGE_MODEL_ID_KEY`. */
+export function writePlannerStickerImageModelId(db: Db, modelId: string | null): void {
+  const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
+  writeSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY, next ?? '');
 }
 
 /** PA-244 / PA-245: see `PLANNER_AUTOCOMPLETE_MODEL_ID_KEY`. Changing or

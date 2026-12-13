@@ -178,7 +178,9 @@ import { NoteAnnotationsService } from './notes/annotations.js';
 import { NotesInkNotebookService } from './notes/ink-notebooks.js';
 import { NotesInkRecognitionService } from './notes/ink-recognition.js';
 import { notesRoutes } from './routes/notes.js';
+import { ClipartGenerateService } from './clipart/generate.js';
 import { ClipartService } from './clipart/index.js';
+import { ClipartRemoteService, type ClipartRemoteServiceOptions } from './clipart/remote-sources.js';
 import { clipartRoutes } from './routes/clipart.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
@@ -333,6 +335,9 @@ export interface BuildAppOptions {
   notesSyncGitEnv?: Record<string, string>;
   /** PA-195: override bounded pre-pull / post-capture sync wait timeouts (test seam). */
   notesVaultOptions?: Pick<NotesVaultServiceOptions, 'captureSyncWaitMs' | 'capturePrePullWaitMs'>;
+  /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
+  clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
+  clipartGenerateFetch?: typeof fetch;
   /** PA-137: tests drive the retention sweep by hand. */
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
@@ -1048,6 +1053,28 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-299 (Epic PA-295, Ink Notebooks 4): Closed-allowlist Iconify/Openclipart
+  // downloader & AI sticker generation via separately configured `image` model.
+  const clipartRemote = new ClipartRemoteService({
+    clipart,
+    iconifyBaseUrl:
+      options.clipartRemoteOptions?.iconifyBaseUrl ??
+      process.env.POCKETAGENT_CLIPART_ICONIFY_TEST_BASE_URL ??
+      null,
+    openclipartBaseUrl:
+      options.clipartRemoteOptions?.openclipartBaseUrl ??
+      process.env.POCKETAGENT_CLIPART_OPENCLIPART_TEST_BASE_URL ??
+      null,
+    fetchImpl: options.clipartRemoteOptions?.fetchImpl,
+  });
+
+  const clipartGenerate = new ClipartGenerateService({
+    db,
+    clipart,
+    settingsEncKey: config.settingsEncKey,
+    fetchImpl: options.clipartGenerateFetch ?? options.plannerLlmFetch,
+  });
+
   const plannerChats = new PlannerChatService({
     db,
     browsers,
@@ -1071,6 +1098,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesInkNotebooks,
     notesVaultConfig,
     clipart,
+    clipartGenerate,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -1496,6 +1524,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesInkNotebooks,
     notesInkRecognition,
     clipart,
+    clipartRemote,
+    clipartGenerate,
     plannerChats,
     plannerMemory,
     mcpRegistry,

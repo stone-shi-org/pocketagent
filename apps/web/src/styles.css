@@ -31906,8 +31906,106 @@ input.ink-nb-page-input {
 .ink-nb-textbox-item {
   padding: 4px 6px;
   border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-  overflow: hidden;
-  line-height: 1.3;
+  overflow: visible;
+  line-height: 1.35;
+}
+
+.ink-nb-textbox-item.editing {
+  cursor: text;
+  user-select: text;
+  z-index: 6;
+}
+
+.ink-nb-textbox-input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-family: inherit;
+  line-height: 1.35;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  touch-action: auto;
+}
+
+.ink-nb-textbox-markdown {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  word-break: break-word;
+  font-size: inherit;
+  color: inherit;
+}
+
+.ink-nb-textbox-markdown > :first-child {
+  margin-top: 0;
+}
+
+.ink-nb-textbox-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.ink-nb-textbox-markdown p {
+  margin: 0 0 4px 0;
+}
+
+.ink-nb-textbox-markdown a.note-wikilink {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.ink-nb-tool-text-glyph {
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1;
+  font-family: Georgia, 'Times New Roman', serif;
+  display: inline-block;
+  width: 14px;
+  text-align: center;
+}
+
+.ink-nb-textbox-actions {
+  top: -36px;
+  left: 0;
+  right: auto;
+  align-items: center;
+  white-space: nowrap;
+  z-index: 10;
+}
+
+.ink-nb-textbox-size-select {
+  height: 22px;
+  font-size: 11px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.ink-nb-textbox-color-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px;
+}
+
+.ink-nb-textbox-color-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 0 1px var(--border);
+  padding: 0;
+  cursor: pointer;
+}
+
+.ink-nb-textbox-color-dot.active {
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .ink-nb-sticker-item.selected,
@@ -32761,4 +32859,167 @@ input.ink-nb-page-input {
   font-size: 12.5px;
   color: var(--text);
   cursor: pointer;
+}
+
+/* PA-299: StickerTray Download (Iconify / Openclipart) & AI Generate panels */
+.sticker-tray-remote-panel,
+.sticker-tray-generate-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.sticker-tray-remote-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.sticker-tray-remote-form .sticker-tray-search {
+  flex: 1 1 180px;
+}
+
+.sticker-tray-remote-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
+.sticker-remote-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+}
+
+.sticker-remote-preview {
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sticker-remote-preview img {
+  max-width: 40px;
+  max-height: 40px;
+  object-fit: contain;
+}
+
+.sticker-remote-license {
+  font-size: 10px;
+  color: var(--text-dim);
+  text-align: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticker-tray-generate-disclosure {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  background: var(--bg-soft, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  line-height: 1.4;
+}
+
+.sticker-tray-generate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sticker-tray-generate-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.sticker-tray-generate-field textarea,
+.sticker-tray-generate-field select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.sticker-tray-generate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.sticker-tray-generate-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.sticker-tray-generated-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.06));
+}
+
+.sticker-tray-generated-result img {
+  width: 56px;
+  height: 56px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: repeating-conic-gradient(#d1d5db 0% 25%, #ffffff 0% 50%) 50% / 12px 12px;
+  flex-shrink: 0;
+}
+
+.sticker-tray-generated-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.sticker-tray-generated-info span {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.sticker-tray-editor-prompt-note {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 4px 6px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.08));
+  border-radius: 5px;
+}
+
+.pa-sticker-gen-approval-meta {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
+
+.pa-sticker-gen-approval-cost {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
 }

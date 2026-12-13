@@ -6,9 +6,12 @@ import {
   ClipartListQuery,
   ClipartPrefsUpdateRequest,
   DEFAULT_HOLIDAY_REGIONS,
+  DownloadRemoteStickerRequest,
+  GenerateStickerRequest,
   MAX_CLIPART_PDF_BYTES,
   MAX_CLIPART_ZIP_BYTES,
   MAX_STICKER_RASTER_BYTES,
+  RemoteStickerSource,
   StageStickerInVaultRequest,
   StickerOccasion,
   UpdateClipartStickerRequest,
@@ -346,6 +349,123 @@ export const clipartRoutes: FastifyPluginAsync = async (app) => {
         return mapClipartError(reply, err);
       }
     });
+  });
+
+  // PA-299 (Ink Notebooks 4): Closed-allowlist remote sticker search, sanitized preview, and download
+  app.get('/api/clipart/remote/search', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+    const q = request.query as Record<string, unknown>;
+    if (q.url !== undefined || q.baseUrl !== undefined || q.host !== undefined) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Browser-supplied URLs or hosts are not permitted.' },
+      });
+    }
+    const sourceParsed = RemoteStickerSource.safeParse(
+      typeof q.source === 'string' && q.source.trim() ? q.source.trim() : 'iconify',
+    );
+    if (!sourceParsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Invalid remote sticker source (expected iconify or openclipart).' },
+      });
+    }
+    const query = typeof q.q === 'string' ? q.q.trim() : '';
+    const prefix = typeof q.prefix === 'string' && q.prefix.trim() ? q.prefix.trim() : undefined;
+    const limit = q.limit !== undefined && Number.isFinite(Number(q.limit)) ? Number(q.limit) : 32;
+    try {
+      const res = await app.pocket.clipartRemote.search({
+        source: sourceParsed.data,
+        query,
+        limit,
+        ...(prefix ? { prefix } : {}),
+      });
+      return noStore(reply).send(res);
+    } catch (err) {
+      return mapClipartError(reply, err);
+    }
+  });
+
+  app.get('/api/clipart/remote/preview', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+    const q = request.query as Record<string, unknown>;
+    if (q.url !== undefined || q.baseUrl !== undefined || q.host !== undefined) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Browser-supplied URLs or hosts are not permitted.' },
+      });
+    }
+    const source = typeof q.source === 'string' && q.source.trim() ? q.source.trim() : 'iconify';
+    try {
+      let svg: string;
+      if (source === 'iconify') {
+        const prefix = typeof q.prefix === 'string' ? q.prefix.trim() : '';
+        const name = typeof q.name === 'string' ? q.name.trim() : '';
+        svg = await app.pocket.clipartRemote.fetchPreviewSvg({ source: 'iconify', prefix, name });
+      } else if (source === 'openclipart') {
+        const id = typeof q.id === 'string' ? q.id.trim() : '';
+        svg = await app.pocket.clipartRemote.fetchPreviewSvg({ source: 'openclipart', id });
+      } else {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Invalid remote preview source.' },
+        });
+      }
+      reply.header('content-security-policy', SVG_ICON_CSP);
+      reply.header('x-content-type-options', 'nosniff');
+      reply.header('cache-control', 'private, max-age=600');
+      return reply.type('image/svg+xml; charset=utf-8').send(svg);
+    } catch (err) {
+      return mapClipartError(reply, err);
+    }
+  });
+
+  app.post('/api/clipart/remote/download', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+    if (
+      request.body &&
+      typeof request.body === 'object' &&
+      ('url' in request.body || 'baseUrl' in request.body || 'host' in request.body)
+    ) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Browser-supplied URLs or hosts are not permitted.' },
+      });
+    }
+    const parsed = DownloadRemoteStickerRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid remote download request.' },
+      });
+    }
+    try {
+      // Refine occasions/category/tags via auto-tagging unless explicitly disabled.
+      const wantAutoTag = parsed.data.autoTag !== false;
+      const autoTagger = wantAutoTag ? createPlannerStickerAutoTagger(app.pocket.plannerChats) : null;
+      const res = await app.pocket.clipartRemote.downloadToLibrary(parsed.data, { autoTagger });
+      return noStore(reply).code(res.duplicate ? 200 : 201).send(res);
+    } catch (err) {
+      return mapClipartError(reply, err);
+    }
+  });
+
+  // PA-299 (Ink Notebooks 4): AI sticker generation status & generation endpoint
+  app.get('/api/clipart/generate/status', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+    return noStore(reply).send(app.pocket.clipartGenerate.getStatus());
+  });
+
+  app.post('/api/clipart/generate', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply)) return reply;
+    const parsed = GenerateStickerRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid generate sticker payload.' },
+      });
+    }
+    try {
+      const wantAutoTag = parsed.data.autoTag !== false;
+      const autoTagger = wantAutoTag ? createPlannerStickerAutoTagger(app.pocket.plannerChats) : null;
+      const res = await app.pocket.clipartGenerate.generateSticker(parsed.data, { autoTagger });
+      return noStore(reply).code(201).send(res);
+    } catch (err) {
+      return mapClipartError(reply, err);
+    }
   });
 
   // Vault staging endpoint: copy sticker into `<vault>/Assets/clipart/` (deduped by sha256)

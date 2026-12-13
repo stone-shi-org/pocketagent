@@ -91,6 +91,8 @@ export const ClipartSticker = z.object({
   fileName: z.string().min(1).max(200),
   aiTagged: z.boolean().optional(),
   aiModel: z.string().max(160).optional(),
+  /** PA-299: Original user/agent prompt when `source === 'ai-generated'`. */
+  aiPrompt: z.string().max(1000).optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });
@@ -199,3 +201,105 @@ export const ListHolidaysResponse = z.object({
   holidays: z.array(HolidayItem),
 });
 export type ListHolidaysResponse = z.infer<typeof ListHolidaysResponse>;
+
+// ---------------------------------------------------------------------------
+// PA-299 (Ink Notebooks 4): Remote sticker search/download (Iconify / Openclipart)
+// and AI-generated stickers
+
+export const REMOTE_STICKER_SOURCES = ['iconify', 'openclipart'] as const;
+export type RemoteStickerSource = (typeof REMOTE_STICKER_SOURCES)[number];
+export const RemoteStickerSource = z.enum(REMOTE_STICKER_SOURCES);
+
+export const ICONIFY_PREFIX_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const ICONIFY_NAME_RE = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
+export const OPENCLIPART_ID_RE = /^\d{1,10}$/;
+
+export const RemoteStickerSearchItem = z.object({
+  source: RemoteStickerSource,
+  /** Canonical remote identifier (`prefix:name` for Iconify, numeric id string for Openclipart). */
+  remoteId: z.string().min(1).max(200),
+  /** Iconify collection prefix (e.g. `lucide`, `twemoji`, `fluent-emoji`). */
+  prefix: z.string().min(1).max(80).optional(),
+  /** Iconify icon name within collection (e.g. `plane`, `christmas-tree`). */
+  name: z.string().min(1).max(160),
+  /** Human-readable display title. */
+  title: z.string().min(1).max(200),
+  /** Collection display name (e.g. `Lucide`, `Openclipart`). */
+  collection: z.string().min(1).max(160),
+  /** Normalized license string (free-to-use only, e.g. `MIT`, `ISC`, `CC0-1.0`). */
+  license: z.string().min(1).max(120),
+  licenseSpdx: z.string().max(80).optional(),
+  licenseUrl: z.string().max(400).optional(),
+  author: z.string().max(160).optional(),
+  authorUrl: z.string().max(400).optional(),
+  attribution: z.string().max(400),
+  tags: z.array(z.string().max(60)).max(30).default([]),
+});
+export type RemoteStickerSearchItem = z.infer<typeof RemoteStickerSearchItem>;
+
+export const RemoteStickerSearchResponse = z.object({
+  source: RemoteStickerSource,
+  query: z.string(),
+  items: z.array(RemoteStickerSearchItem),
+  total: z.number().int().nonnegative(),
+  filteredOutNonFree: z.number().int().nonnegative(),
+});
+export type RemoteStickerSearchResponse = z.infer<typeof RemoteStickerSearchResponse>;
+
+export const DownloadRemoteStickerRequest = z.discriminatedUnion('source', [
+  z.object({
+    source: z.literal('iconify'),
+    prefix: z.string().trim().regex(ICONIFY_PREFIX_RE, 'Invalid Iconify collection prefix.'),
+    name: z.string().trim().regex(ICONIFY_NAME_RE, 'Invalid Iconify icon name.'),
+    autoTag: z.boolean().optional(),
+  }),
+  z.object({
+    source: z.literal('openclipart'),
+    id: z.string().trim().regex(OPENCLIPART_ID_RE, 'Invalid Openclipart numeric ID.'),
+    title: z.string().trim().max(160).optional(),
+    tags: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+    autoTag: z.boolean().optional(),
+  }),
+]);
+export type DownloadRemoteStickerRequest = z.infer<typeof DownloadRemoteStickerRequest>;
+
+export const DownloadRemoteStickerResponse = z.object({
+  ok: z.literal(true),
+  sticker: ClipartSticker,
+  duplicate: z.boolean(),
+  autoTagModel: z.string().nullable().optional(),
+});
+export type DownloadRemoteStickerResponse = z.infer<typeof DownloadRemoteStickerResponse>;
+
+export const STICKER_STYLE_PRESETS = ['flat-sticker', 'line-icon', 'watercolor', 'emoji'] as const;
+export type StickerStylePreset = (typeof STICKER_STYLE_PRESETS)[number];
+export const StickerStylePreset = z.enum(STICKER_STYLE_PRESETS);
+
+export const GenerateStickerRequest = z.object({
+  prompt: z.string().trim().min(1).max(600),
+  style: StickerStylePreset.default('flat-sticker'),
+  occasions: z.array(StickerOccasion).max(12).optional(),
+  removeBackground: z.boolean().default(true),
+  autoTag: z.boolean().optional(),
+});
+export type GenerateStickerRequest = z.infer<typeof GenerateStickerRequest>;
+
+export const GenerateStickerResponse = z.object({
+  ok: z.literal(true),
+  sticker: ClipartSticker,
+  modelLabel: z.string(),
+  providerLabel: z.string(),
+  backgroundRemoved: z.boolean(),
+  autoTagModel: z.string().nullable().optional(),
+});
+export type GenerateStickerResponse = z.infer<typeof GenerateStickerResponse>;
+
+export const StickerGenerateStatusResponse = z.object({
+  configured: z.boolean(),
+  modelId: z.string().nullable(),
+  modelLabel: z.string().nullable(),
+  providerLabel: z.string().nullable(),
+  providerBaseUrl: z.string().nullable(),
+  costDisclosure: z.string(),
+});
+export type StickerGenerateStatusResponse = z.infer<typeof StickerGenerateStatusResponse>;
