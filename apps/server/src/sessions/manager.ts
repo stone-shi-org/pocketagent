@@ -18,6 +18,7 @@ import type { AgentDefaultsRow, Db, SessionRow } from '../db/index.js';
 import {
   GLOBAL_SKIP_PERMISSIONS_KEY,
   deleteActiveTurn,
+  deleteHolderSharedServer,
   deleteSessionMcpTokens,
   hideChat,
   isHumanTurnOrigin,
@@ -27,24 +28,29 @@ import {
   readActiveTurn,
   readAgentDefaults,
   readHiddenChats,
+  readHolderSharedServer,
   readMcpOwnedWork,
   readSetting,
   recordAgentRefresh,
   unhideChat,
   updateActiveTurnBackgroundCommands,
   updateActiveTurnParkedKind,
+  updateHolderSharedServer,
   updateSessionHolderState,
   upsertActiveTurn,
+  upsertHolderSharedServer,
   writeAgentCommandsCache,
   writeAgentDefaults,
   writeSetting,
   type ActiveTurnOrigin,
   type ActiveTurnParkedKind,
+  type HolderSharedServerEngine,
 } from '../db/index.js';
 import {
   ClaudeHolderProcess,
-  HOLDER_SESSION_LABEL_PREFIX,
+  holderLabelForServer,
   holderLabelForSession,
+  isPocketAgentHolderLabel,
   type ClaudeHolderProcessCallbacks,
   type HolderService,
   type PersistedControlRequest,
@@ -64,13 +70,13 @@ import type { ProcessBackend } from '../backends/index.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { PtySession } from './pty-session.js';
 import { StructuredSession } from './structured-session.js';
-import { AgySession } from './agy-session.js';
+import { AgySession, type AgyHeldState, type AgyPersistedControlItem } from './agy-session.js';
 import { formatAgySettingsAutoApproveNotice, readAgySettingsAutoApprove } from '../agents/agy.js';
 import { OpencodeSession } from './opencode-session.js';
-import { OpencodeServerManager } from './opencode-server.js';
+import { OpencodeServerManager, type OpencodeServerHeldSpawnInfo } from './opencode-server.js';
 import { CodexSession } from './codex-session.js';
-import { CodexServerManager } from './codex-server.js';
-import { PiSession } from './pi-session.js';
+import { CodexServerManager, type CodexHeldServerState } from './codex-server.js';
+import { PiSession, type PiHeldState } from './pi-session.js';
 import { buildChildEnv } from './env.js';
 import { deleteChatReadMark } from '../chats/read-marks.js';
 import { codexHistoryEvents, normalizeCodexModels, normalizeOpencodeModels, opencodeHistoryEvents } from './normalize.js';
@@ -415,6 +421,11 @@ export class SessionManager {
   private readonly heldReattachFallbackNotices = new Map<string, string>();
   /** PA-290: throttled SQLite seq persistence timers for high-frequency `stream_event` chunks. */
   private readonly seqFlushTimers = new Map<string, { seq: number; timer: NodeJS.Timeout }>();
+  /** PA-291: throttled SQLite seq persistence timers for shared held engine daemons (`codex`). */
+  private readonly sharedServerSeqTimers = new Map<
+    HolderSharedServerEngine,
+    { seq: number; timer: NodeJS.Timeout }
+  >();
   /** PA-290: grace timer before terminating orphan holder processes discovered at boot. */
   private orphanReapTimer: NodeJS.Timeout | null = null;
   /** PA-290: re-hydrates persisted hashed per-session MCP tokens on held-session reattach. */
@@ -587,11 +598,18 @@ export class SessionManager {
   /**
    * Lazily started on the first opencode session and shared by every one
    * after that — see `OpencodeServerManager`'s own docs for why one process
-   * serves every directory rather than one per chat.
+   * serves every directory rather than one per chat. PA-291: mode (held vs
+   * direct) is per server instance — a held server and a direct server are
+   * never both live simultaneously.
    */
   private opencodeServer: OpencodeServerManager | null = null;
-  /** Same idea as `opencodeServer`, for `codex app-server` — see `CodexServerManager`. */
-  private codexServer: CodexServerManager | null = null;
+  /**
+   * PA-291: Held shared `codex app-server` running inside `pa-holder`, and
+   * direct shared `codex app-server` running as a child of Node. Kept separate
+   * so held and direct Codex sessions can live side-by-side in mixed mode.
+   */
+  private codexServerHeld: CodexServerManager | null = null;
+  private codexServerDirect: CodexServerManager | null = null;
 
   constructor(private readonly opts: ManagerOptions) {
     const stored = readSetting(opts.db, GLOBAL_SKIP_PERMISSIONS_KEY);
@@ -687,28 +705,65 @@ export class SessionManager {
         });
       },
       onProcessedSeqChanged: (seq, { immediate }) => {
-        if (immediate) {
-          this.cancelSeqFlushTimer(sessionId);
-          updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: seq });
-          return;
-        }
-        const existing = this.seqFlushTimers.get(sessionId);
-        if (existing) {
-          existing.seq = Math.max(existing.seq, seq);
-          return;
-        }
-        const entry = {
-          seq,
-          timer: setTimeout(() => {
-            this.seqFlushTimers.delete(sessionId);
-            if (!this.opts.db.open) return;
-            updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: entry.seq });
-          }, 100),
-        };
-        entry.timer.unref?.();
-        this.seqFlushTimers.set(sessionId, entry);
+        this.persistSessionHolderSeq(sessionId, seq, immediate);
       },
     };
+  }
+
+  private persistSessionHolderSeq(sessionId: string, seq: number, immediate: boolean): void {
+    if (!this.opts.db.open) return;
+    if (immediate) {
+      this.cancelSeqFlushTimer(sessionId);
+      updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: seq });
+      return;
+    }
+    const existing = this.seqFlushTimers.get(sessionId);
+    if (existing) {
+      existing.seq = Math.max(existing.seq, seq);
+      return;
+    }
+    const entry = {
+      seq,
+      timer: setTimeout(() => {
+        this.seqFlushTimers.delete(sessionId);
+        if (!this.opts.db.open) return;
+        updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: entry.seq });
+      }, 100),
+    };
+    entry.timer.unref?.();
+    this.seqFlushTimers.set(sessionId, entry);
+  }
+
+  private persistSharedServerSeq(
+    engine: HolderSharedServerEngine,
+    seq: number,
+    immediate: boolean,
+  ): void {
+    if (!this.opts.db.open) return;
+    if (immediate) {
+      const existing = this.sharedServerSeqTimers.get(engine);
+      if (existing) {
+        clearTimeout(existing.timer);
+        this.sharedServerSeqTimers.delete(engine);
+      }
+      updateHolderSharedServer(this.opts.db, engine, { last_seq: seq });
+      return;
+    }
+    const existing = this.sharedServerSeqTimers.get(engine);
+    if (existing) {
+      existing.seq = Math.max(existing.seq, seq);
+      return;
+    }
+    const entry = {
+      seq,
+      timer: setTimeout(() => {
+        this.sharedServerSeqTimers.delete(engine);
+        if (!this.opts.db.open) return;
+        updateHolderSharedServer(this.opts.db, engine, { last_seq: entry.seq });
+      }, 100),
+    };
+    entry.timer.unref?.();
+    this.sharedServerSeqTimers.set(engine, entry);
   }
 
   private persistHolderSeenUuids(sessionId: string, uuids: string[]): void {
@@ -731,6 +786,13 @@ export class SessionManager {
       this.seqFlushTimers.delete(sessionId);
       if (this.opts.db.open) {
         updateSessionHolderState(this.opts.db, sessionId, { holder_last_seq: entry.seq });
+      }
+    }
+    for (const [engine, entry] of [...this.sharedServerSeqTimers]) {
+      clearTimeout(entry.timer);
+      this.sharedServerSeqTimers.delete(engine);
+      if (this.opts.db.open) {
+        updateHolderSharedServer(this.opts.db, engine, { last_seq: entry.seq });
       }
     }
   }
@@ -817,36 +879,134 @@ export class SessionManager {
     const matchedHolderIds = new Set<string>();
     let recovered = 0;
 
-    for (const row of heldRows) {
-      const expectedLabel = holderLabelForSession(row.id);
-      const proc =
-        byLabel.get(expectedLabel) ??
-        (row.holder_process_id ? byId.get(row.holder_process_id) : undefined);
-
-      if (!proc) {
-        this.heldReattachFallbackNotices.set(
-          row.id,
-          'The previous held agent process was no longer running after restart; resumed as a new process.',
-        );
-        continue;
-      }
-
-      matchedHolderIds.add(proc.id);
-
-      const savedInitReply = safeParseJsonObject(row.holder_init_reply_json);
-      if (!savedInitReply) {
-        if (!proc.exited) {
-          void holder.signalProcess(proc.id, 'SIGTERM').catch(() => undefined);
+    // PA-291 Phase A: Reattach shared held engine daemons (`opencode serve`, `codex app-server`).
+    const opencodeServerRow = readHolderSharedServer(this.opts.db, 'opencode');
+    if (opencodeServerRow) {
+      const ocProc =
+        byLabel.get(holderLabelForServer('opencode')) ??
+        byId.get(opencodeServerRow.holder_process_id);
+      const ocState = safeParseOpencodeServerState(opencodeServerRow.state_json);
+      const ocAdapter = this.opts.agents.get('opencode');
+      if (ocProc && !ocProc.exited && ocState && ocAdapter) {
+        const rootCwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
+        const built = ocAdapter.buildCommand({ cwd: rootCwd, cols: 80, rows: 24, skipPermissions: false });
+        const executable = resolveExecutable(built.command);
+        if (executable) {
+          const env = buildChildEnv({ cwd: rootCwd, overrides: built.env });
+          try {
+            const reattachedOc = await OpencodeServerManager.reattach({
+              executablePath: executable,
+              env,
+              cwd: rootCwd,
+              logger: this.opts.logger,
+              holderSocketPath: holder.socketPath!,
+              holderProcessId: ocProc.id,
+              pid: ocProc.pid,
+              fromSeq: ocProc.seq,
+              baseUrl: ocState.baseUrl,
+              apiVersion: ocState.apiVersion,
+              password: ocState.password,
+              onExited: () => {
+                if (this.opts.db.open) deleteHolderSharedServer(this.opts.db, 'opencode');
+                if (this.opencodeServer === reattachedOc) this.opencodeServer = null;
+                void holder.forgetProcess(ocProc.id);
+              },
+            });
+            reattachedOc.on('crashed', () => {
+              if (this.opencodeServer === reattachedOc) this.opencodeServer = null;
+              for (const session of this.live.values()) {
+                if (session instanceof OpencodeSession) session.markServerCrashed();
+              }
+            });
+            this.opencodeServer = reattachedOc;
+            matchedHolderIds.add(ocProc.id);
+          } catch (err) {
+            this.opts.logger?.warn(
+              { holderProcessId: ocProc.id, err: err instanceof Error ? err.message : String(err) },
+              'failed to reattach held opencode serve on boot',
+            );
+            deleteHolderSharedServer(this.opts.db, 'opencode');
+          }
+        } else {
+          deleteHolderSharedServer(this.opts.db, 'opencode');
         }
-        this.heldReattachFallbackNotices.set(
-          row.id,
-          'Could not reattach to the previous held session after restart (missing handshake state); resumed as a new process.',
-        );
-        continue;
+      } else {
+        deleteHolderSharedServer(this.opts.db, 'opencode');
+        if (ocProc?.exited) void holder.forgetProcess(ocProc.id);
       }
+    }
 
+    const codexServerRow = readHolderSharedServer(this.opts.db, 'codex');
+    let codexReattachedForReplay = false;
+    if (codexServerRow) {
+      const cxProc =
+        byLabel.get(holderLabelForServer('codex')) ??
+        byId.get(codexServerRow.holder_process_id);
+      const cxState = safeParseCodexServerState(codexServerRow.state_json);
+      const cxAdapter = this.opts.agents.get('codex');
+      if (cxProc && !cxProc.exited && cxState && cxAdapter) {
+        const rootCwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
+        const built = cxAdapter.buildCommand({ cwd: rootCwd, cols: 80, rows: 24, skipPermissions: false });
+        const executable = resolveExecutable(built.command);
+        if (executable) {
+          const env = buildChildEnv({ cwd: rootCwd, overrides: built.env });
+          try {
+            const reattachedCx = await CodexServerManager.reattach({
+              executablePath: executable,
+              env,
+              cwd: rootCwd,
+              holderSocketPath: holder.socketPath!,
+              holderProcessId: cxProc.id,
+              pid: cxProc.pid,
+              fromSeq: codexServerRow.last_seq ?? 0,
+              savedState: cxState,
+              onStateChanged: (nextState) => {
+                if (!this.opts.db.open) return;
+                updateHolderSharedServer(this.opts.db, 'codex', {
+                  state_json: JSON.stringify(nextState),
+                });
+              },
+              onProcessedSeqChanged: (seq, { immediate }) => {
+                this.persistSharedServerSeq('codex', seq, immediate);
+              },
+              onExited: () => {
+                if (this.opts.db.open) deleteHolderSharedServer(this.opts.db, 'codex');
+                if (this.codexServerHeld === reattachedCx) this.codexServerHeld = null;
+                void holder.forgetProcess(cxProc.id);
+              },
+            });
+            reattachedCx.on('crashed', () => {
+              if (this.codexServerHeld === reattachedCx) this.codexServerHeld = null;
+              for (const session of this.live.values()) {
+                if (session instanceof CodexSession && session.survivesServerRestart) {
+                  session.markServerCrashed();
+                }
+              }
+            });
+            this.codexServerHeld = reattachedCx;
+            matchedHolderIds.add(cxProc.id);
+            codexReattachedForReplay = true;
+          } catch (err) {
+            this.opts.logger?.warn(
+              { holderProcessId: cxProc.id, err: err instanceof Error ? err.message : String(err) },
+              'failed to reattach held codex app-server on boot',
+            );
+            deleteHolderSharedServer(this.opts.db, 'codex');
+          }
+        } else {
+          deleteHolderSharedServer(this.opts.db, 'codex');
+        }
+      } else {
+        deleteHolderSharedServer(this.opts.db, 'codex');
+        if (cxProc?.exited) void holder.forgetProcess(cxProc.id);
+      }
+    }
+
+    const reattachedCodexSessions: CodexSession[] = [];
+
+    for (const row of heldRows) {
       const adapter = this.opts.agents.get(row.agent);
-      if (!adapter || !adapter.transports.includes('structured') || adapter.structuredKind !== undefined) {
+      if (!adapter || !adapter.transports.includes('structured')) {
         this.heldReattachFallbackNotices.set(
           row.id,
           `Could not reattach to the previous held session (agent "${row.agent}" is unavailable); resumed as a new process.`,
@@ -889,13 +1049,446 @@ export class SessionManager {
         continue;
       }
 
+      const env = buildChildEnv({
+        cwd: resolvedCwd,
+        overrides: { ...this.sessionEnvFor(resolvedCwd), ...built.env },
+      });
+      const workspaceLabel = this.opts.workspaces.labelFor(resolvedCwd);
+      const model = row.model ?? undefined;
+      const effort =
+        row.effort_set === 1 ? ((row.effort ?? null) as EffortLevel | null) : undefined;
+      const mode = row.mode ?? undefined;
+      const activeTurn = readActiveTurn(this.opts.db, 'session', row.id);
+      const activeBgCommands = safeParseStringArray(activeTurn?.background_commands_json);
+
+      // ---- PA-291: opencode reattach (shared held `opencode serve`) ----
+      if (adapter.structuredKind === 'opencode-server') {
+        if (!this.opencodeServer?.isHeld || !this.opencodeServer.holderProcessId || !row.agent_session_id) {
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'The previous held opencode server was no longer running after restart; resumed as a new process.',
+          );
+          continue;
+        }
+        const ocHolderId = this.opencodeServer.holderProcessId;
+        const persistedPerms = safeParsePermissionRequests(row.holder_pending_control_requests_json);
+        this.reattachingSessionIds.add(row.id);
+        const session = new OpencodeSession(
+          {
+            id: row.id,
+            title: row.title,
+            agent: adapter.id,
+            agentDisplayName: adapter.displayName,
+            cwd: resolvedCwd,
+            workspaceLabel,
+            eventBufferBytes: this.opts.outputBufferBytes,
+            createdAt: row.created_at,
+            resumeAgentSessionId: row.agent_session_id,
+            ...(model !== undefined ? { model } : {}),
+            plannerChatId: row.planner_chat_id ?? null,
+            skipPermissions,
+            holder: {
+              mode: 'reattach',
+              initialStartedAt: row.started_at,
+              initialBusySince: activeTurn?.started_at ?? null,
+              initialBusy: Boolean(activeTurn),
+              persistedPermissions: persistedPerms,
+              onPendingPermissionsChanged: (pending) => {
+                if (!this.opts.db.open) return;
+                updateSessionHolderState(this.opts.db, row.id, {
+                  holder_pending_control_requests_json:
+                    pending.length > 0 ? JSON.stringify(pending) : null,
+                });
+              },
+            },
+          },
+          this.opencodeServer,
+        );
+        this.holderProcessIds.set(row.id, ocHolderId);
+        this.holderDirectReasons.set(row.id, null);
+        this.explicitSkipPermissionsBySession.set(row.id, callerExplicitSkipPermissions);
+        if (activeTurn) {
+          this.lastTurnContext.set(row.id, {
+            origin: activeTurn.origin,
+            ...(activeTurn.parent_chat_id ? { parentChatId: activeTurn.parent_chat_id } : {}),
+            ...(activeTurn.webhook_delivery_id ? { webhookDeliveryId: activeTurn.webhook_delivery_id } : {}),
+            ...(activeTurn.cron_run_id ? { cronRunId: activeTurn.cron_run_id } : {}),
+          });
+        }
+        this.live.set(row.id, session);
+        this.wire(session);
+        session.on('event', (_seq, event) => {
+          if (event.kind === 'session_started') this.persist(session);
+        });
+        try {
+          await session.start();
+        } catch (err) {
+          this.live.delete(row.id);
+          this.holderProcessIds.delete(row.id);
+          session.dispose();
+          this.opts.logger?.warn({ sessionId: row.id, holderProcessId: ocHolderId, err }, 'held opencode session reattach failed');
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held opencode session after restart; resumed as a new process.',
+          );
+          continue;
+        } finally {
+          this.reattachingSessionIds.delete(row.id);
+        }
+        if (!session.busy) {
+          deleteActiveTurn(this.opts.db, 'session', row.id);
+        }
+        this.persist(session);
+        this.reattachedHeldSessionIds.add(row.id);
+        recovered += 1;
+        this.opts.logger?.info(
+          {
+            sessionId: row.id,
+            holderProcessId: ocHolderId,
+            pid: session.pid,
+            busy: session.busy,
+            pendingApprovals: session.pendingPermissions().length,
+          },
+          'reattached held opencode session',
+        );
+        continue;
+      }
+
+      // ---- PA-291: codex reattach (shared held `codex app-server`) ----
+      if (adapter.structuredKind === 'codex-app-server') {
+        if (!this.codexServerHeld?.isHeld || !this.codexServerHeld.holderProcessId || !row.agent_session_id) {
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'The previous held codex app-server was no longer running after restart; resumed as a new process.',
+          );
+          continue;
+        }
+        const cxHolderId = this.codexServerHeld.holderProcessId;
+        const cxSessionMeta = safeParseJsonObject(row.holder_init_reply_json);
+        const initialTurnId =
+          typeof cxSessionMeta?.currentTurnId === 'string' ? cxSessionMeta.currentTurnId : null;
+        this.reattachingSessionIds.add(row.id);
+        const session = new CodexSession(
+          {
+            id: row.id,
+            title: row.title,
+            agent: adapter.id,
+            agentDisplayName: adapter.displayName,
+            cwd: resolvedCwd,
+            workspaceLabel,
+            eventBufferBytes: this.opts.outputBufferBytes,
+            createdAt: row.created_at,
+            resumeAgentSessionId: row.agent_session_id,
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
+            ...(mode !== undefined ? { mode } : {}),
+            plannerChatId: row.planner_chat_id ?? null,
+            skipPermissions,
+            holder: {
+              mode: 'reattach',
+              initialStartedAt: row.started_at,
+              initialBusySince: activeTurn?.started_at ?? null,
+              initialBusy: Boolean(activeTurn),
+              initialTurnId,
+              onTurnIdChanged: (turnId) => {
+                if (!this.opts.db.open) return;
+                updateSessionHolderState(this.opts.db, row.id, {
+                  holder_init_reply_json: turnId ? JSON.stringify({ currentTurnId: turnId }) : null,
+                });
+              },
+            },
+          },
+          this.codexServerHeld,
+        );
+        this.holderProcessIds.set(row.id, cxHolderId);
+        this.holderDirectReasons.set(row.id, null);
+        this.explicitSkipPermissionsBySession.set(row.id, callerExplicitSkipPermissions);
+        if (activeTurn) {
+          this.lastTurnContext.set(row.id, {
+            origin: activeTurn.origin,
+            ...(activeTurn.parent_chat_id ? { parentChatId: activeTurn.parent_chat_id } : {}),
+            ...(activeTurn.webhook_delivery_id ? { webhookDeliveryId: activeTurn.webhook_delivery_id } : {}),
+            ...(activeTurn.cron_run_id ? { cronRunId: activeTurn.cron_run_id } : {}),
+          });
+        }
+        this.live.set(row.id, session);
+        this.wire(session);
+        session.on('event', (_seq, event) => {
+          if (event.kind === 'session_started') this.persist(session);
+          if (event.kind === 'turn_complete') void this.refreshDerivedTitle(session);
+        });
+        try {
+          await session.start();
+          reattachedCodexSessions.push(session);
+        } catch (err) {
+          this.live.delete(row.id);
+          this.holderProcessIds.delete(row.id);
+          session.dispose();
+          this.opts.logger?.warn({ sessionId: row.id, holderProcessId: cxHolderId, err }, 'held codex session reattach failed');
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held codex session after restart; resumed as a new process.',
+          );
+        } finally {
+          this.reattachingSessionIds.delete(row.id);
+        }
+        continue;
+      }
+
+      // Per-session held processes (`claude`, `pi`, `agy`)
+      const expectedLabel = holderLabelForSession(row.id);
+      const proc =
+        byLabel.get(expectedLabel) ??
+        (row.holder_process_id ? byId.get(row.holder_process_id) : undefined);
+
+      if (!proc) {
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'The previous held agent process was no longer running after restart; resumed as a new process.',
+        );
+        continue;
+      }
+
+      matchedHolderIds.add(proc.id);
+
+      // ---- PA-291: pi RPC reattach ----
+      if (adapter.structuredKind === 'pi-rpc') {
+        const savedPiState = safeParsePiHeldState(row.holder_init_reply_json);
+        this.reattachingSessionIds.add(row.id);
+        const session = new PiSession({
+          id: row.id,
+          title: row.title,
+          agent: adapter.id,
+          agentDisplayName: adapter.displayName,
+          cwd: resolvedCwd,
+          env,
+          workspaceLabel,
+          eventBufferBytes: this.opts.outputBufferBytes,
+          createdAt: row.created_at,
+          executablePath: executable,
+          ...(row.agent_session_id ? { resumeAgentSessionId: row.agent_session_id } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          plannerChatId: row.planner_chat_id ?? null,
+          skipPermissions: true,
+          holder: {
+            mode: 'reattach',
+            socketPath: holder.socketPath!,
+            holderProcessId: proc.id,
+            fromSeq: row.holder_last_seq ?? 0,
+            savedState: savedPiState,
+            initialStartedAt: row.started_at,
+            initialBusySince: activeTurn?.started_at ?? null,
+            initialBusy: !proc.exited && Boolean(activeTurn),
+            onStateChanged: (state) => {
+              if (!this.opts.db.open) return;
+              updateSessionHolderState(this.opts.db, row.id, {
+                holder_init_reply_json: JSON.stringify(state),
+              });
+            },
+            onProcessedSeqChanged: (seq, { immediate }) => {
+              this.persistSessionHolderSeq(row.id, seq, immediate);
+            },
+          },
+        });
+        this.holderProcessIds.set(row.id, proc.id);
+        this.holderDirectReasons.set(row.id, null);
+        this.explicitSkipPermissionsBySession.set(row.id, callerExplicitSkipPermissions);
+        if (activeTurn) {
+          this.lastTurnContext.set(row.id, {
+            origin: activeTurn.origin,
+            ...(activeTurn.parent_chat_id ? { parentChatId: activeTurn.parent_chat_id } : {}),
+            ...(activeTurn.webhook_delivery_id ? { webhookDeliveryId: activeTurn.webhook_delivery_id } : {}),
+            ...(activeTurn.cron_run_id ? { cronRunId: activeTurn.cron_run_id } : {}),
+          });
+        }
+        this.live.set(row.id, session);
+        this.wire(session);
+        session.on('event', (_seq, event) => {
+          if (event.kind === 'session_started') this.persist(session);
+        });
+        try {
+          await session.start();
+        } catch (err) {
+          this.live.delete(row.id);
+          this.holderProcessIds.delete(row.id);
+          session.detachProcess();
+          session.dispose();
+          this.opts.logger?.warn({ sessionId: row.id, holderProcessId: proc.id, err }, 'held pi session reattach failed');
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held pi session after restart; resumed as a new process.',
+          );
+          continue;
+        } finally {
+          this.reattachingSessionIds.delete(row.id);
+        }
+        this.persist(session);
+        if (session.isAlive()) {
+          if (!session.busy) deleteActiveTurn(this.opts.db, 'session', row.id);
+          this.reattachedHeldSessionIds.add(row.id);
+          recovered += 1;
+          this.opts.logger?.info(
+            { sessionId: row.id, holderProcessId: proc.id, pid: session.pid, busy: session.busy },
+            'reattached held pi session',
+          );
+        } else {
+          deleteActiveTurn(this.opts.db, 'session', row.id);
+          void holder.forgetProcess(proc.id);
+        }
+        continue;
+      }
+
+      // ---- PA-291: agy ACP reattach ----
+      if (adapter.structuredKind === 'agy-cli') {
+        const savedAgyState = safeParseAgyHeldState(row.holder_init_reply_json);
+        if (!savedAgyState) {
+          if (!proc.exited) {
+            void holder.signalProcess(proc.id, 'SIGTERM').catch(() => undefined);
+          }
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held agy session after restart (missing handshake state); resumed as a new process.',
+          );
+          continue;
+        }
+        const persistedItems = safeParseAgyControlItems(row.holder_pending_control_requests_json);
+        this.reattachingSessionIds.add(row.id);
+        const session = new AgySession({
+          id: row.id,
+          title: row.title,
+          agent: adapter.id,
+          agentDisplayName: adapter.displayName,
+          cwd: resolvedCwd,
+          env,
+          workspaceLabel,
+          eventBufferBytes: this.opts.outputBufferBytes,
+          createdAt: row.created_at,
+          executablePath: executable,
+          ...(row.agent_session_id ? { resumeAgentSessionId: row.agent_session_id } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          plannerChatId: row.planner_chat_id ?? null,
+          skipPermissions,
+          bypassedBySettings: savedAgyState.bypassedBySettings,
+          shouldAppendSpokenSummary: () =>
+            (this.opts.voiceSpokenSummaryEnabled?.() ?? true) && this.isVoiceModeEnabled(row.id),
+          holder: {
+            mode: 'reattach',
+            socketPath: holder.socketPath!,
+            holderProcessId: proc.id,
+            fromSeq: row.holder_last_seq ?? 0,
+            savedState: savedAgyState,
+            persistedControlItems: persistedItems,
+            initialStartedAt: row.started_at,
+            initialBusySince: activeTurn?.started_at ?? null,
+            onSpawned: ({ holderProcessId, pid }) => {
+              this.holderProcessIds.set(row.id, holderProcessId);
+              this.holderDirectReasons.set(row.id, null);
+              if (this.opts.db.open) {
+                this.opts.db
+                  .prepare('UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?')
+                  .run(holderProcessId, pid, row.id);
+              }
+            },
+            onStateChanged: (state) => {
+              if (!this.opts.db.open) return;
+              updateSessionHolderState(this.opts.db, row.id, {
+                holder_init_reply_json: JSON.stringify(state),
+              });
+            },
+            onPendingControlItemsChanged: (items) => {
+              if (!this.opts.db.open) return;
+              updateSessionHolderState(this.opts.db, row.id, {
+                holder_pending_control_requests_json:
+                  items.length > 0 ? JSON.stringify(items) : null,
+              });
+            },
+            onProcessedSeqChanged: (seq, { immediate }) => {
+              this.persistSessionHolderSeq(row.id, seq, immediate);
+            },
+          },
+        });
+        this.holderProcessIds.set(row.id, proc.id);
+        this.holderDirectReasons.set(row.id, null);
+        this.explicitSkipPermissionsBySession.set(row.id, callerExplicitSkipPermissions);
+        if (activeTurn) {
+          this.lastTurnContext.set(row.id, {
+            origin: activeTurn.origin,
+            ...(activeTurn.parent_chat_id ? { parentChatId: activeTurn.parent_chat_id } : {}),
+            ...(activeTurn.webhook_delivery_id ? { webhookDeliveryId: activeTurn.webhook_delivery_id } : {}),
+            ...(activeTurn.cron_run_id ? { cronRunId: activeTurn.cron_run_id } : {}),
+          });
+        }
+        this.live.set(row.id, session);
+        this.wire(session);
+        session.on('title', (rawTitle) => {
+          const clamped = clampTitle(rawTitle);
+          if (!clamped || clamped === session.derivedTitle) return;
+          session.setDerivedTitle(clamped);
+          this.persist(session);
+        });
+        session.on('event', (_seq, event) => {
+          if (event.kind === 'session_started') this.persist(session);
+          if (event.kind === 'turn_complete') void this.refreshDerivedTitle(session);
+        });
+        try {
+          await session.start();
+        } catch (err) {
+          this.live.delete(row.id);
+          this.holderProcessIds.delete(row.id);
+          session.detachProcess();
+          session.dispose();
+          this.opts.logger?.warn({ sessionId: row.id, holderProcessId: proc.id, err }, 'held agy session reattach failed');
+          this.heldReattachFallbackNotices.set(
+            row.id,
+            'Could not reattach to the previous held agy session after restart; resumed as a new process.',
+          );
+          continue;
+        } finally {
+          this.reattachingSessionIds.delete(row.id);
+        }
+        this.persist(session);
+        if (session.isAlive()) {
+          if (!session.busy) deleteActiveTurn(this.opts.db, 'session', row.id);
+          this.reattachedHeldSessionIds.add(row.id);
+          recovered += 1;
+          this.opts.logger?.info(
+            {
+              sessionId: row.id,
+              holderProcessId: proc.id,
+              pid: session.pid,
+              busy: session.busy,
+              pendingApprovals: session.pendingPermissions().length,
+              backgroundCommands: session.backgroundCommands.length,
+            },
+            'reattached held agy session',
+          );
+        } else {
+          deleteActiveTurn(this.opts.db, 'session', row.id);
+          void holder.forgetProcess(proc.id);
+        }
+        continue;
+      }
+
+      // ---- PA-290: Claude (`StructuredSession`) reattach ----
+      const savedInitReply = safeParseJsonObject(row.holder_init_reply_json);
+      if (!savedInitReply) {
+        if (!proc.exited) {
+          void holder.signalProcess(proc.id, 'SIGTERM').catch(() => undefined);
+        }
+        this.heldReattachFallbackNotices.set(
+          row.id,
+          'Could not reattach to the previous held session after restart (missing handshake state); resumed as a new process.',
+        );
+        continue;
+      }
+
       const persistedControlRequests = safeParseControlRequests(
         row.holder_pending_control_requests_json,
       );
       const seenUuids = safeParseStringArray(row.holder_seen_uuids_json);
       const additionalDirectories = safeParseStringArray(row.additional_directories_json);
-      const activeTurn = readActiveTurn(this.opts.db, 'session', row.id);
-      const activeBgCommands = safeParseStringArray(activeTurn?.background_commands_json);
 
       this.reattachingSessionIds.add(row.id);
       let reattachProc: ClaudeHolderProcess;
@@ -924,16 +1517,6 @@ export class SessionManager {
         browserMcpAttached: false,
         desktopMcpAttached: false,
       };
-
-      const env = buildChildEnv({
-        cwd: resolvedCwd,
-        overrides: { ...this.sessionEnvFor(resolvedCwd), ...built.env },
-      });
-      const workspaceLabel = this.opts.workspaces.labelFor(resolvedCwd);
-      const model = row.model ?? undefined;
-      const effort =
-        row.effort_set === 1 ? ((row.effort ?? null) as EffortLevel | null) : undefined;
-      const mode = row.mode ?? undefined;
 
       const initialTurnActive =
         !proc.exited &&
@@ -1051,12 +1634,39 @@ export class SessionManager {
       }
     }
 
-    // PA-290: Detect orphan holder processes (live processes with no matching session row).
+    // PA-291: Now that every surviving CodexSession has registered its threadId
+    // on `codexServerHeld`, re-inject persisted approvals and replay buffered stdout.
+    if (codexReattachedForReplay && this.codexServerHeld) {
+      await this.codexServerHeld.finishReattachReplay();
+      for (const session of reattachedCodexSessions) {
+        session.refreshReadOnlyCapabilitiesAfterReattach();
+        if (!session.busy) {
+          deleteActiveTurn(this.opts.db, 'session', session.id);
+        }
+        this.persist(session);
+        if (session.isAlive()) {
+          this.reattachedHeldSessionIds.add(session.id);
+          recovered += 1;
+          this.opts.logger?.info(
+            {
+              sessionId: session.id,
+              holderProcessId: this.codexServerHeld?.holderProcessId,
+              pid: session.pid,
+              busy: session.busy,
+              pendingApprovals: session.pendingPermissions().length,
+            },
+            'reattached held codex session',
+          );
+        }
+      }
+    }
+
+    // PA-290 / PA-291: Detect orphan holder processes (live processes with no matching session or shared server row).
     const orphans = processes.filter(
       (p) =>
         !p.exited &&
         !matchedHolderIds.has(p.id) &&
-        (p.label === null || p.label.startsWith(HOLDER_SESSION_LABEL_PREFIX)),
+        (p.label === null || isPocketAgentHolderLabel(p.label)),
     );
     holder.setOrphanProcessIds(orphans.map((o) => o.id));
     if (orphans.length > 0) {
@@ -1090,6 +1700,12 @@ export class SessionManager {
         if (!session.isAlive()) continue;
         const hpId = this.getHolderProcessId(session.id);
         if (hpId) liveOwnedHolderIds.add(hpId);
+      }
+      if (this.opencodeServer?.isHeld && this.opencodeServer.holderProcessId) {
+        liveOwnedHolderIds.add(this.opencodeServer.holderProcessId);
+      }
+      if (this.codexServerHeld?.isHeld && this.codexServerHeld.holderProcessId) {
+        liveOwnedHolderIds.add(this.codexServerHeld.holderProcessId);
       }
       const stillOrphan = current.filter(
         (p) => !p.exited && candidateIds.includes(p.id) && !liveOwnedHolderIds.has(p.id),
@@ -1968,7 +2584,7 @@ export class SessionManager {
         });
       }
       const hpId = this.getHolderProcessId(session.id);
-      if (hpId) {
+      if (hpId && !(session instanceof OpencodeSession) && !(session instanceof CodexSession)) {
         void this.opts.holder?.forgetProcess(hpId);
       }
       this.persist(session);
@@ -2825,6 +3441,17 @@ export class SessionManager {
     const mode = row.mode ?? undefined;
     const plannerChatId = row.planner_chat_id ?? null;
 
+    const wasDirect = !row.holder_process_id;
+    const fallbackDirectReason = parseHolderDirectReason(row.holder_direct_reason);
+    const holderModeOverride = wasDirect
+      ? {
+          forceDirect: true as const,
+          directReason:
+            fallbackDirectReason ??
+            this.computeDirectReason(adapter.id, 'structured'),
+        }
+      : { fallbackDirectReason: 'reattach_failed' as const };
+
     let session: StructuredLikeSession;
     if (adapter.structuredKind === 'agy-cli') {
       session = await this.startAgy({
@@ -2842,6 +3469,7 @@ export class SessionManager {
         ...(plannerChatId ? { plannerChatId } : {}),
         skipPermissions,
         reuseExistingRow: true,
+        ...holderModeOverride,
       });
     } else if (adapter.structuredKind === 'opencode-server') {
       session = await this.startOpencode({
@@ -2858,6 +3486,7 @@ export class SessionManager {
         ...(plannerChatId ? { plannerChatId } : {}),
         skipPermissions,
         reuseExistingRow: true,
+        ...holderModeOverride,
       });
     } else if (adapter.structuredKind === 'codex-app-server') {
       session = await this.startCodex({
@@ -2876,6 +3505,7 @@ export class SessionManager {
         ...(plannerChatId ? { plannerChatId } : {}),
         skipPermissions,
         reuseExistingRow: true,
+        ...holderModeOverride,
       });
     } else if (adapter.structuredKind === 'pi-rpc') {
       session = await this.startPi({
@@ -2892,11 +3522,10 @@ export class SessionManager {
         ...(effort !== undefined ? { effort } : {}),
         ...(plannerChatId ? { plannerChatId } : {}),
         reuseExistingRow: true,
+        ...holderModeOverride,
       });
     } else {
       const notesMcp = this.notesMcpAcquire?.(id, resolvedCwd) ?? undefined;
-      const wasDirect = !row.holder_process_id;
-      const fallbackDirectReason = parseHolderDirectReason(row.holder_direct_reason);
       try {
         session = await this.startStructured({
           id,
@@ -2920,14 +3549,7 @@ export class SessionManager {
           // Direct sessions stay direct across PA-199 resume; held sessions
           // that fell back to PA-199 record `reattach_failed` if they still
           // cannot spawn through the holder.
-          ...(wasDirect
-            ? {
-                forceDirect: true,
-                directReason:
-                  fallbackDirectReason ??
-                  this.computeDirectReason(adapter.id, 'structured'),
-              }
-            : { fallbackDirectReason: 'reattach_failed' as const }),
+          ...holderModeOverride,
         });
       } catch (err) {
         if (notesMcp) this.notesMcpRelease?.(id);
@@ -3178,6 +3800,39 @@ export class SessionManager {
    * SDK — see that class for why it is a distinct code path rather than a flag
    * on `startStructured`.
    */
+  private resolveEngineHolderMode(
+    engineId: string,
+    opts?: {
+      forceDirect?: boolean;
+      directReason?: SessionHolderDirectReason;
+      fallbackDirectReason?: SessionHolderDirectReason;
+    },
+  ): { useHeld: boolean; directReason: SessionHolderDirectReason | null } {
+    const holder = this.opts.holder;
+    if (opts?.forceDirect) {
+      return {
+        useHeld: false,
+        directReason: opts.directReason ?? this.computeDirectReason(engineId, 'structured'),
+      };
+    }
+    if (!holder) {
+      return {
+        useHeld: false,
+        directReason: opts?.fallbackDirectReason ?? 'holder_not_configured',
+      };
+    }
+    const decision = holder.resolveSessionMode(engineId, 'structured');
+    if (decision.mode === 'held' && holder.socketPath) {
+      return { useHeld: true, directReason: null };
+    }
+    return {
+      useHeld: false,
+      directReason:
+        opts?.fallbackDirectReason ??
+        (decision.mode === 'direct' ? decision.reason : 'holder_not_configured'),
+    };
+  }
+
   private async startAgy(args: {
     id: string;
     title: string;
@@ -3193,15 +3848,13 @@ export class SessionManager {
     plannerChatId?: string | null;
     skipPermissions?: boolean;
     reuseExistingRow?: boolean;
+    forceDirect?: boolean;
+    directReason?: SessionHolderDirectReason;
+    fallbackDirectReason?: SessionHolderDirectReason;
   }): Promise<AgySession> {
-    // `agy acp` in `default` mode still respects `~/.gemini/antigravity-cli/settings.json`.
-    // If the host's settings.json sets a non-supervised `toolPermission` (anything
-    // other than `request-review` / `strict` / unset), agy may auto-approve commands
-    // on its own. Keep `spec.skipPermissions` strictly equal to what the caller
-    // requested so we NEVER escalate `agy`'s argv with `--dangerously-skip-permissions`
-    // (e.g. stripping sandbox limits from `proceed-in-sandbox`), and record
-    // `bypassedBySettings` separately for honest disclosure (`skipPermissionsEnabled`
-    // and the persisted `skip_permissions` flag) plus a startup warning.
+    const holder = this.opts.holder;
+    const { useHeld, directReason } = this.resolveEngineHolderMode(args.adapter.id, args);
+
     const settingsCheck = readAgySettingsAutoApprove({ homeDir: args.env.HOME });
     const bypassedBySettings = !args.skipPermissions && settingsCheck.autoApproves;
     const settingsAutoApproveNotice = bypassedBySettings
@@ -3230,7 +3883,46 @@ export class SessionManager {
       ...(settingsAutoApproveNotice ? { settingsAutoApproveNotice } : {}),
       shouldAppendSpokenSummary: () =>
         (this.opts.voiceSpokenSummaryEnabled?.() ?? true) && this.isVoiceModeEnabled(args.id),
+      ...(useHeld && holder?.socketPath
+        ? {
+            holder: {
+              mode: 'spawn' as const,
+              socketPath: holder.socketPath,
+              label: holderLabelForSession(args.id),
+              onSpawned: ({ holderProcessId, pid }) => {
+                this.holderProcessIds.set(args.id, holderProcessId);
+                this.holderDirectReasons.set(args.id, null);
+                if (this.opts.db.open) {
+                  this.opts.db
+                    .prepare(
+                      'UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?',
+                    )
+                    .run(holderProcessId, pid, args.id);
+                }
+              },
+              onStateChanged: (state) => {
+                if (!this.opts.db.open) return;
+                updateSessionHolderState(this.opts.db, args.id, {
+                  holder_init_reply_json: JSON.stringify(state),
+                });
+              },
+              onPendingControlItemsChanged: (items) => {
+                if (!this.opts.db.open) return;
+                updateSessionHolderState(this.opts.db, args.id, {
+                  holder_pending_control_requests_json:
+                    items.length > 0 ? JSON.stringify(items) : null,
+                });
+              },
+              onProcessedSeqChanged: (seq, { immediate }) => {
+                this.persistSessionHolderSeq(args.id, seq, immediate);
+              },
+            },
+          }
+        : {}),
     });
+
+    this.holderProcessIds.set(args.id, null);
+    this.holderDirectReasons.set(args.id, useHeld ? null : directReason);
 
     if (args.reuseExistingRow) {
       this.resetRowForReactivation(session);
@@ -3261,6 +3953,8 @@ export class SessionManager {
     } catch (err) {
       this.persist(session);
       this.live.delete(args.id);
+      this.holderProcessIds.delete(args.id);
+      this.holderDirectReasons.delete(args.id);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -3268,9 +3962,22 @@ export class SessionManager {
       );
     }
 
+    if (useHeld && session.holderProcessId) {
+      this.holderProcessIds.set(args.id, session.holderProcessId);
+      this.holderDirectReasons.set(args.id, null);
+    }
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: args.id, agent: args.adapter.id, transport: 'structured', backend: 'agy-cli' },
+      {
+        sessionId: args.id,
+        agent: args.adapter.id,
+        transport: 'structured',
+        backend: 'agy-cli',
+        mode: useHeld ? 'held' : 'direct',
+        ...(useHeld && session.holderProcessId
+          ? { holderProcessId: session.holderProcessId, pid: session.pid }
+          : {}),
+      },
       'session started',
     );
     return session;
@@ -3298,7 +4005,13 @@ export class SessionManager {
     additionalDirectories?: string[];
     plannerChatId?: string | null;
     reuseExistingRow?: boolean;
+    forceDirect?: boolean;
+    directReason?: SessionHolderDirectReason;
+    fallbackDirectReason?: SessionHolderDirectReason;
   }): Promise<PiSession> {
+    const holder = this.opts.holder;
+    const { useHeld, directReason } = this.resolveEngineHolderMode(args.adapter.id, args);
+
     const session = new PiSession({
       id: args.id,
       title: args.title,
@@ -3321,7 +4034,39 @@ export class SessionManager {
         : {}),
       plannerChatId: args.plannerChatId ?? null,
       skipPermissions: true,
+      ...(useHeld && holder?.socketPath
+        ? {
+            holder: {
+              mode: 'spawn' as const,
+              socketPath: holder.socketPath,
+              label: holderLabelForSession(args.id),
+              onSpawned: ({ holderProcessId, pid }) => {
+                this.holderProcessIds.set(args.id, holderProcessId);
+                this.holderDirectReasons.set(args.id, null);
+                if (this.opts.db.open) {
+                  this.opts.db
+                    .prepare(
+                      'UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?',
+                    )
+                    .run(holderProcessId, pid, args.id);
+                }
+              },
+              onStateChanged: (state) => {
+                if (!this.opts.db.open) return;
+                updateSessionHolderState(this.opts.db, args.id, {
+                  holder_init_reply_json: JSON.stringify(state),
+                });
+              },
+              onProcessedSeqChanged: (seq, { immediate }) => {
+                this.persistSessionHolderSeq(args.id, seq, immediate);
+              },
+            },
+          }
+        : {}),
     });
+
+    this.holderProcessIds.set(args.id, null);
+    this.holderDirectReasons.set(args.id, useHeld ? null : directReason);
 
     if (args.reuseExistingRow) {
       this.resetRowForReactivation(session);
@@ -3341,6 +4086,8 @@ export class SessionManager {
     } catch (err) {
       this.persist(session);
       this.live.delete(args.id);
+      this.holderProcessIds.delete(args.id);
+      this.holderDirectReasons.delete(args.id);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -3348,9 +4095,22 @@ export class SessionManager {
       );
     }
 
+    if (useHeld && session.holderProcessId) {
+      this.holderProcessIds.set(args.id, session.holderProcessId);
+      this.holderDirectReasons.set(args.id, null);
+    }
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: args.id, agent: args.adapter.id, transport: 'structured', backend: 'pi-rpc' },
+      {
+        sessionId: args.id,
+        agent: args.adapter.id,
+        transport: 'structured',
+        backend: 'pi-rpc',
+        mode: useHeld ? 'held' : 'direct',
+        ...(useHeld && session.holderProcessId
+          ? { holderProcessId: session.holderProcessId, pid: session.pid }
+          : {}),
+      },
       'session started',
     );
     return session;
@@ -3358,23 +4118,65 @@ export class SessionManager {
 
   /**
    * The one `opencode serve` process shared by every `OpencodeSession`.
-   * Spawned on first use; `executable`/`env` come from whichever session
-   * happens to trigger that, but every opencode session uses the same
-   * adapter and therefore the same resolved binary, so this is stable.
+   * PA-291: mode (held vs direct) is per server instance — a held server and
+   * a direct server must NEVER both be live. If a server is already live, it
+   * is reused regardless of subsequent setting changes; switching the setting
+   * takes effect when the current server is next started.
    */
-  private getOrCreateOpencodeServer(executable: string, env: Record<string, string>): OpencodeServerManager {
-    if (this.opencodeServer) return this.opencodeServer;
+  private getOrCreateOpencodeServer(
+    executable: string,
+    env: Record<string, string>,
+    modeOpts?: {
+      forceDirect?: boolean;
+      directReason?: SessionHolderDirectReason;
+      fallbackDirectReason?: SessionHolderDirectReason;
+    },
+  ): OpencodeServerManager {
+    if (this.opencodeServer && this.opencodeServer.isLive) return this.opencodeServer;
+
+    const holder = this.opts.holder;
+    const { useHeld, directReason } = this.resolveEngineHolderMode('opencode', modeOpts);
 
     const server = new OpencodeServerManager({
       executablePath: executable,
       env,
       cwd: this.opts.workspaces.getRoots()[0] ?? process.cwd(),
       logger: this.opts.logger,
+      ...(useHeld && holder?.socketPath
+        ? {
+            holder: {
+              socketPath: holder.socketPath,
+              label: holderLabelForServer('opencode'),
+              onSpawned: (info: OpencodeServerHeldSpawnInfo) => {
+                if (!this.opts.db.open) return;
+                upsertHolderSharedServer(this.opts.db, {
+                  engine: 'opencode',
+                  holder_process_id: info.holderProcessId,
+                  pid: info.pid,
+                  last_seq: 0,
+                  state_json: JSON.stringify({
+                    baseUrl: info.baseUrl,
+                    apiVersion: info.apiVersion,
+                    password: info.password,
+                  }),
+                  updated_at: Date.now(),
+                });
+              },
+              onExited: () => {
+                const hpId = server.holderProcessId;
+                if (this.opts.db.open) deleteHolderSharedServer(this.opts.db, 'opencode');
+                if (this.opencodeServer === server) this.opencodeServer = null;
+                if (hpId) void holder.forgetProcess(hpId);
+              },
+            },
+          }
+        : { directReason }),
     });
     // A crash after startup takes every live opencode session's server-side
     // state with it — there is nothing left to reconnect to, so each one is
     // told directly rather than left to time out silently.
     server.on('crashed', () => {
+      if (this.opencodeServer === server) this.opencodeServer = null;
       for (const session of this.live.values()) {
         if (session instanceof OpencodeSession) session.markServerCrashed();
       }
@@ -3403,8 +4205,16 @@ export class SessionManager {
     plannerChatId?: string | null;
     skipPermissions?: boolean;
     reuseExistingRow?: boolean;
+    forceDirect?: boolean;
+    directReason?: SessionHolderDirectReason;
+    fallbackDirectReason?: SessionHolderDirectReason;
   }): Promise<OpencodeSession> {
-    const server = this.getOrCreateOpencodeServer(args.executable, args.env);
+    const server = this.getOrCreateOpencodeServer(args.executable, args.env, args);
+    const useHeld = server.isHeld;
+    const directReason = useHeld
+      ? null
+      : (server.directReason ?? this.computeDirectReason(args.adapter.id, 'structured'));
+
     const session = new OpencodeSession(
       {
         id: args.id,
@@ -3421,9 +4231,26 @@ export class SessionManager {
         ...(args.model !== undefined ? { model: args.model } : {}),
         plannerChatId: args.plannerChatId ?? null,
         skipPermissions: args.skipPermissions === true,
+        ...(useHeld
+          ? {
+              holder: {
+                mode: 'spawn' as const,
+                onPendingPermissionsChanged: (pending) => {
+                  if (!this.opts.db.open) return;
+                  updateSessionHolderState(this.opts.db, args.id, {
+                    holder_pending_control_requests_json:
+                      pending.length > 0 ? JSON.stringify(pending) : null,
+                  });
+                },
+              },
+            }
+          : {}),
       },
       server,
     );
+
+    this.holderProcessIds.set(args.id, useHeld ? server.holderProcessId : null);
+    this.holderDirectReasons.set(args.id, useHeld ? null : directReason);
 
     if (args.reuseExistingRow) {
       this.resetRowForReactivation(session);
@@ -3443,6 +4270,8 @@ export class SessionManager {
     } catch (err) {
       this.persist(session);
       this.live.delete(args.id);
+      this.holderProcessIds.delete(args.id);
+      this.holderDirectReasons.delete(args.id);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -3450,44 +4279,120 @@ export class SessionManager {
       );
     }
 
+    if (useHeld && server.holderProcessId) {
+      this.holderProcessIds.set(args.id, server.holderProcessId);
+      this.holderDirectReasons.set(args.id, null);
+      if (this.opts.db.open) {
+        this.opts.db
+          .prepare(
+            'UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?',
+          )
+          .run(server.holderProcessId, session.pid, args.id);
+      }
+    }
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: args.id, agent: args.adapter.id, transport: 'structured', backend: 'opencode-server' },
+      {
+        sessionId: args.id,
+        agent: args.adapter.id,
+        transport: 'structured',
+        backend: 'opencode-server',
+        mode: useHeld ? 'held' : 'direct',
+        ...(useHeld && server.holderProcessId
+          ? { holderProcessId: server.holderProcessId, pid: session.pid }
+          : {}),
+      },
       'session started',
     );
     return session;
   }
 
   /**
-   * The one `codex app-server` process shared by every `CodexSession`. Same
-   * reasoning as `getOrCreateOpencodeServer`.
+   * The shared `codex app-server` process for either held mode (`pa-holder`)
+   * or direct mode (child of Node). Keeping the two pools separate allows
+   * held and direct Codex sessions to coexist cleanly in mixed mode.
    */
-  private getOrCreateCodexServer(executable: string, env: Record<string, string>): CodexServerManager {
-    if (this.codexServer) return this.codexServer;
+  private getOrCreateCodexServer(
+    executable: string,
+    env: Record<string, string>,
+    mode: 'held' | 'direct',
+  ): CodexServerManager {
+    if (mode === 'held') {
+      if (this.codexServerHeld && this.codexServerHeld.isLive) return this.codexServerHeld;
+      const holder = this.opts.holder!;
+      const server = new CodexServerManager({
+        executablePath: executable,
+        env,
+        cwd: this.opts.workspaces.getRoots()[0] ?? process.cwd(),
+        holder: {
+          socketPath: holder.socketPath!,
+          label: holderLabelForServer('codex'),
+          onSpawned: ({ holderProcessId, pid, state }) => {
+            if (!this.opts.db.open) return;
+            upsertHolderSharedServer(this.opts.db, {
+              engine: 'codex',
+              holder_process_id: holderProcessId,
+              pid,
+              last_seq: 0,
+              state_json: JSON.stringify(state),
+              updated_at: Date.now(),
+            });
+          },
+          onStateChanged: (state) => {
+            if (!this.opts.db.open) return;
+            updateHolderSharedServer(this.opts.db, 'codex', {
+              state_json: JSON.stringify(state),
+            });
+          },
+          onProcessedSeqChanged: (seq, { immediate }) => {
+            this.persistSharedServerSeq('codex', seq, immediate);
+          },
+          onExited: () => {
+            const hpId = server.holderProcessId;
+            if (this.opts.db.open) deleteHolderSharedServer(this.opts.db, 'codex');
+            if (this.codexServerHeld === server) this.codexServerHeld = null;
+            if (hpId) void holder.forgetProcess(hpId);
+          },
+        },
+      });
+      server.on('crashed', () => {
+        if (this.codexServerHeld === server) this.codexServerHeld = null;
+        for (const session of this.live.values()) {
+          if (session instanceof CodexSession && session.survivesServerRestart) {
+            session.markServerCrashed();
+          }
+        }
+      });
+      this.codexServerHeld = server;
+      return server;
+    }
 
+    if (this.codexServerDirect && this.codexServerDirect.isLive) return this.codexServerDirect;
     const server = new CodexServerManager({
       executablePath: executable,
       env,
       cwd: this.opts.workspaces.getRoots()[0] ?? process.cwd(),
     });
     server.on('crashed', () => {
+      if (this.codexServerDirect === server) this.codexServerDirect = null;
       for (const session of this.live.values()) {
-        if (session instanceof CodexSession) session.markServerCrashed();
+        if (session instanceof CodexSession && !session.survivesServerRestart) {
+          session.markServerCrashed();
+        }
       }
     });
-    this.codexServer = server;
+    this.codexServerDirect = server;
     return server;
   }
 
   /**
    * The same shared `codex app-server` process a real Codex session would
    * use, for reading account-level data (rate limits) that has nothing to do
-   * with any one session. Started on first call, same as
-   * `getOrCreateCodexServer` — a usage poll pays the one-time cost of
-   * spawning the process, not a fresh one every time. Null when the `codex`
-   * binary is not configured or not on PATH, mirroring `AgentInfo.available`.
+   * with any one session. Prefers an already-live held or direct server.
    */
   getCodexServerForUsage(): CodexServerManager | null {
+    if (this.codexServerHeld?.isLive) return this.codexServerHeld;
+    if (this.codexServerDirect?.isLive) return this.codexServerDirect;
     const adapter = this.opts.agents.get('codex');
     if (!adapter) return null;
 
@@ -3497,7 +4402,8 @@ export class SessionManager {
     if (!executable) return null;
 
     const env = buildChildEnv({ cwd, overrides: built.env });
-    return this.getOrCreateCodexServer(executable, env);
+    const { useHeld } = this.resolveEngineHolderMode('codex');
+    return this.getOrCreateCodexServer(executable, env, useHeld ? 'held' : 'direct');
   }
 
   /**
@@ -3507,6 +4413,7 @@ export class SessionManager {
    * binary is not configured" contract as `getCodexServerForUsage`.
    */
   private getOpencodeServerForHistory(): OpencodeServerManager | null {
+    if (this.opencodeServer?.isLive) return this.opencodeServer;
     const adapter = this.opts.agents.get('opencode');
     if (!adapter) return null;
 
@@ -3599,8 +4506,12 @@ export class SessionManager {
     plannerChatId?: string | null;
     skipPermissions?: boolean;
     reuseExistingRow?: boolean;
+    forceDirect?: boolean;
+    directReason?: SessionHolderDirectReason;
+    fallbackDirectReason?: SessionHolderDirectReason;
   }): Promise<CodexSession> {
-    const server = this.getOrCreateCodexServer(args.executable, args.env);
+    const { useHeld, directReason } = this.resolveEngineHolderMode(args.adapter.id, args);
+    const server = this.getOrCreateCodexServer(args.executable, args.env, useHeld ? 'held' : 'direct');
     const session = new CodexSession(
       {
         id: args.id,
@@ -3620,9 +4531,25 @@ export class SessionManager {
         ...(args.forkSession !== undefined ? { forkSession: args.forkSession } : {}),
         plannerChatId: args.plannerChatId ?? null,
         skipPermissions: args.skipPermissions === true,
+        ...(useHeld
+          ? {
+              holder: {
+                mode: 'spawn' as const,
+                onTurnIdChanged: (turnId) => {
+                  if (!this.opts.db.open) return;
+                  updateSessionHolderState(this.opts.db, args.id, {
+                    holder_init_reply_json: turnId ? JSON.stringify({ currentTurnId: turnId }) : null,
+                  });
+                },
+              },
+            }
+          : {}),
       },
       server,
     );
+
+    this.holderProcessIds.set(args.id, useHeld ? server.holderProcessId : null);
+    this.holderDirectReasons.set(args.id, useHeld ? null : directReason);
 
     if (args.reuseExistingRow) {
       this.resetRowForReactivation(session);
@@ -3647,6 +4574,8 @@ export class SessionManager {
     } catch (err) {
       this.persist(session);
       this.live.delete(args.id);
+      this.holderProcessIds.delete(args.id);
+      this.holderDirectReasons.delete(args.id);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -3654,9 +4583,29 @@ export class SessionManager {
       );
     }
 
+    if (useHeld && server.holderProcessId) {
+      this.holderProcessIds.set(args.id, server.holderProcessId);
+      this.holderDirectReasons.set(args.id, null);
+      if (this.opts.db.open) {
+        this.opts.db
+          .prepare(
+            'UPDATE sessions SET holder_process_id = ?, pid = ?, holder_direct_reason = NULL WHERE id = ?',
+          )
+          .run(server.holderProcessId, session.pid, args.id);
+      }
+    }
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: args.id, agent: args.adapter.id, transport: 'structured', backend: 'codex-app-server' },
+      {
+        sessionId: args.id,
+        agent: args.adapter.id,
+        transport: 'structured',
+        backend: 'codex-app-server',
+        mode: useHeld ? 'held' : 'direct',
+        ...(useHeld && server.holderProcessId
+          ? { holderProcessId: server.holderProcessId, pid: session.pid }
+          : {}),
+      },
       'session started',
     );
     return session;
@@ -4751,12 +5700,19 @@ export class SessionManager {
     for (const timer of this.approvalTimers.values()) clearTimeout(timer);
     this.approvalTimers.clear();
     this.opts.backend.dispose?.();
-    // Every opencode/codex session above has already been asked to stop; the
-    // shared process outlives any one of them, so it is only killed here.
-    this.opencodeServer?.dispose();
+    // Every opencode/codex session above has already been detached or stopped;
+    // held shared daemons detach so they survive PA restarts inside pa-holder,
+    // while direct shared daemons are terminated cleanly.
+    if (this.opencodeServer?.isHeld) {
+      this.opencodeServer.detach();
+    } else {
+      this.opencodeServer?.dispose();
+    }
     this.opencodeServer = null;
-    this.codexServer?.dispose();
-    this.codexServer = null;
+    this.codexServerHeld?.detach();
+    this.codexServerHeld = null;
+    this.codexServerDirect?.dispose();
+    this.codexServerDirect = null;
     this.live.clear();
     this.attachCounts.clear();
     this.explicitSkipPermissionsBySession.clear();
@@ -4848,7 +5804,11 @@ export class SessionManager {
       case 'pi-rpc':
         return probePiModels(executable, cwd, env);
       case 'codex-app-server': {
-        const server = this.getOrCreateCodexServer(executable, env);
+        const { useHeld } = this.resolveEngineHolderMode('codex');
+        const server =
+          (this.codexServerHeld?.isLive ? this.codexServerHeld : null) ??
+          (this.codexServerDirect?.isLive ? this.codexServerDirect : null) ??
+          this.getOrCreateCodexServer(executable, env, useHeld ? 'held' : 'direct');
         const res = await server.sendRequest<{ data?: unknown[] }>('model/list', {});
         return normalizeCodexModels(res.data);
       }
@@ -4918,6 +5878,180 @@ function safeParseControlRequests(json: string | null | undefined): PersistedCon
           requestId: (item as { requestId: string }).requestId,
           seq: (item as { seq: number }).seq,
           line: (item as { line: string }).line,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function safeParseOpencodeServerState(
+  json: string | null | undefined,
+): { baseUrl: string; apiVersion: 'v1' | 'v2'; password: string | null } | null {
+  const obj = safeParseJsonObject(json);
+  if (!obj || typeof obj.baseUrl !== 'string' || !obj.baseUrl.startsWith('http://')) return null;
+  const apiVersion = obj.apiVersion === 'v2' ? 'v2' : 'v1';
+  const password = typeof obj.password === 'string' ? obj.password : null;
+  return { baseUrl: obj.baseUrl, apiVersion, password };
+}
+
+function safeParseCodexServerState(json: string | null | undefined): CodexHeldServerState | null {
+  const obj = safeParseJsonObject(json);
+  if (!obj) return null;
+  return {
+    codexHome: typeof obj.codexHome === 'string' ? obj.codexHome : null,
+    nextRequestId: typeof obj.nextRequestId === 'number' ? obj.nextRequestId : 1,
+    outboundInFlight: Array.isArray(obj.outboundInFlight)
+      ? obj.outboundInFlight.filter(
+          (x): x is CodexHeldServerState['outboundInFlight'][number] =>
+            Boolean(x && typeof x === 'object' && typeof (x as { id?: unknown }).id === 'string' && typeof (x as { method?: unknown }).method === 'string'),
+        )
+      : [],
+    pendingServerRequests: Array.isArray(obj.pendingServerRequests)
+      ? obj.pendingServerRequests.filter(
+          (x): x is CodexHeldServerState['pendingServerRequests'][number] =>
+            Boolean(
+              x &&
+                typeof x === 'object' &&
+                typeof (x as { id?: unknown }).id === 'number' &&
+                typeof (x as { threadId?: unknown }).threadId === 'string' &&
+                typeof (x as { method?: unknown }).method === 'string',
+            ),
+        )
+      : [],
+  };
+}
+
+function safeParsePermissionRequests(json: string | null | undefined): PermissionRequestEvent[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PermissionRequestEvent =>
+        Boolean(
+          item &&
+            typeof item === 'object' &&
+            (item as { kind?: unknown }).kind === 'permission_request' &&
+            typeof (item as { id?: unknown }).id === 'string',
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function safeParsePiHeldState(json: string | null | undefined): PiHeldState | null {
+  const obj = safeParseJsonObject(json);
+  if (!obj) return null;
+  return {
+    nextRequestId: typeof obj.nextRequestId === 'number' ? obj.nextRequestId : 1,
+    messageSeq: typeof obj.messageSeq === 'number' ? obj.messageSeq : 0,
+    currentModel: typeof obj.currentModel === 'string' ? obj.currentModel : null,
+    currentThinkingLevel: typeof obj.currentThinkingLevel === 'string' ? obj.currentThinkingLevel : null,
+    outboundInFlight: Array.isArray(obj.outboundInFlight)
+      ? obj.outboundInFlight.filter(
+          (x): x is PiHeldState['outboundInFlight'][number] =>
+            Boolean(x && typeof x === 'object' && typeof (x as { id?: unknown }).id === 'string' && typeof (x as { method?: unknown }).method === 'string'),
+        )
+      : [],
+  };
+}
+
+function safeParseAgyHeldState(json: string | null | undefined): AgyHeldState | null {
+  const obj = safeParseJsonObject(json);
+  if (!obj) return null;
+  const agentSessionId = typeof obj.agentSessionId === 'string' ? obj.agentSessionId : null;
+  if (!agentSessionId) return null;
+  const reactivePhase =
+    obj.reactivePhase === 'awaiting_background' ||
+    obj.reactivePhase === 'awaiting_llm' ||
+    obj.reactivePhase === 'running_tool' ||
+    obj.reactivePhase === 'settling'
+      ? obj.reactivePhase
+      : 'idle';
+  return {
+    agentSessionId,
+    nextRpcId: typeof obj.nextRpcId === 'number' ? obj.nextRpcId : 1,
+    messageSeq: typeof obj.messageSeq === 'number' ? obj.messageSeq : 0,
+    thoughtSeq: typeof obj.thoughtSeq === 'number' ? obj.thoughtSeq : 0,
+    childSpawnedAt: typeof obj.childSpawnedAt === 'number' ? obj.childSpawnedAt : Date.now(),
+    availableModels: Array.isArray(obj.availableModels)
+      ? (obj.availableModels as AgyHeldState['availableModels'])
+      : [],
+    currentModel: typeof obj.currentModel === 'string' ? obj.currentModel : null,
+    desiredModel: typeof obj.desiredModel === 'string' ? obj.desiredModel : null,
+    availableModes: Array.isArray(obj.availableModes)
+      ? (obj.availableModes as AgyHeldState['availableModes'])
+      : [],
+    currentMode: typeof obj.currentMode === 'string' ? obj.currentMode : null,
+    desiredMode: typeof obj.desiredMode === 'string' ? obj.desiredMode : null,
+    bypassedBySettings: obj.bypassedBySettings === true,
+    everBypassedBySettings: obj.everBypassedBySettings === true,
+    everAutoApprovedByMode: obj.everAutoApprovedByMode === true,
+    supportsSystemPromptAppend: obj.supportsSystemPromptAppend === true,
+    appliedSystemPromptAppend:
+      typeof obj.appliedSystemPromptAppend === 'string' ? obj.appliedSystemPromptAppend : null,
+    inFlightToolCalls: Array.isArray(obj.inFlightToolCalls)
+      ? obj.inFlightToolCalls.filter(
+          (x): x is AgyHeldState['inFlightToolCalls'][number] =>
+            Boolean(x && typeof x === 'object' && typeof (x as { callId?: unknown }).callId === 'string'),
+        )
+      : [],
+    reactivePhase,
+    pendingTurnComplete:
+      obj.pendingTurnComplete && typeof obj.pendingTurnComplete === 'object'
+        ? (obj.pendingTurnComplete as AgyHeldState['pendingTurnComplete'])
+        : null,
+    outboundInFlight: Array.isArray(obj.outboundInFlight)
+      ? obj.outboundInFlight.filter(
+          (x): x is AgyHeldState['outboundInFlight'][number] =>
+            Boolean(
+              x &&
+                typeof x === 'object' &&
+                typeof (x as { id?: unknown }).id === 'number' &&
+                typeof (x as { method?: unknown }).method === 'string',
+            ),
+        )
+      : [],
+  };
+}
+
+function safeParseAgyControlItems(json: string | null | undefined): AgyPersistedControlItem[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    const out: AgyPersistedControlItem[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        rec.kind === 'permission' &&
+        (typeof rec.rpcId === 'string' || typeof rec.rpcId === 'number')
+      ) {
+        out.push({
+          kind: 'permission',
+          rpcId: rec.rpcId,
+          params: rec.params,
+          seq: typeof rec.seq === 'number' ? rec.seq : 0,
+        });
+      } else if (
+        rec.kind === 'question' &&
+        typeof rec.toolCallId === 'string' &&
+        rec.input &&
+        typeof rec.input === 'object'
+      ) {
+        out.push({
+          kind: 'question',
+          toolCallId: rec.toolCallId,
+          input: rec.input as Record<string, unknown>,
+          heldQuestionTurnComplete:
+            rec.heldQuestionTurnComplete && typeof rec.heldQuestionTurnComplete === 'object'
+              ? (rec.heldQuestionTurnComplete as AgentEvent)
+              : null,
         });
       }
     }

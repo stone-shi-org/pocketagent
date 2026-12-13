@@ -305,10 +305,14 @@ describe('Session holder config, settings, and protocol checks (PA-289)', () => 
     );
 
     try {
-      // PA-290 adds `claude` (and `custom-claude:*`) to the engine support gate;
-      // other engines stay direct until phase 3.
+      // PA-290 / PA-291: all structured engines (`claude`, `opencode`, `codex`,
+      // `pi`, `agy`) are in the engine support gate; unknown engines stay gated out.
       expect(SUPPORTED_HOLDER_ENGINES.has('claude')).toBe(true);
-      expect(SUPPORTED_HOLDER_ENGINES.has('codex')).toBe(false);
+      expect(SUPPORTED_HOLDER_ENGINES.has('opencode')).toBe(true);
+      expect(SUPPORTED_HOLDER_ENGINES.has('codex')).toBe(true);
+      expect(SUPPORTED_HOLDER_ENGINES.has('pi')).toBe(true);
+      expect(SUPPORTED_HOLDER_ENGINES.has('agy')).toBe(true);
+      expect(SUPPORTED_HOLDER_ENGINES.has('unknown-engine')).toBe(false);
 
       // Default setting is ON (`true`).
       const initialSettings = await t.app.inject({
@@ -499,7 +503,8 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder integration tests (PA-289)', (
         processCount: 0,
       });
 
-      // Engine gate + setting check: ON -> held, OFF -> direct even with holder present.
+      // Engine gate + setting check: this test overrides `supportedEngines` to
+      // `['claude']` only, so `claude` is held while `codex` is `engine_unsupported`.
       expect(t1.context.holder.resolveSessionMode('claude', 'structured')).toEqual({ mode: 'held' });
       expect(t1.context.holder.resolveSessionMode('codex', 'structured')).toEqual({
         mode: 'direct',

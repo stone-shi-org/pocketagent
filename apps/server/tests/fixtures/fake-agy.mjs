@@ -136,6 +136,9 @@ function runAcpServer() {
     const { id, method, params = {} } = msg;
 
     if (method === 'initialize') {
+      if (process.env.AGY_FIXTURE_RPC_LOG && process.env.AGY_FIXTURE_LOG_INIT === '1') {
+        fs.appendFileSync(process.env.AGY_FIXTURE_RPC_LOG, JSON.stringify({ method }) + '\n');
+      }
       if (process.env.AGY_FIXTURE_HANG_INIT === '1') {
         return; // Simulate a wedged CLI that never responds to initialize.
       }
@@ -421,6 +424,74 @@ function runAcpServer() {
         sessionUpdate: 'session_info_update',
         title: `Title for ${text.slice(0, 24)}`,
       });
+    }
+
+    if (text === 'DELAYED_TOOL') {
+      const toolCallId = `call_delayed_${turnCounter}`;
+      notifyUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        name: 'run_command',
+        rawInput: { CommandLine: 'sleep 0.35 && echo done' },
+        status: 'in_progress',
+        kind: 'execute',
+        title: 'sleep 0.35 && echo done',
+      });
+      await new Promise((r) => setTimeout(r, 350));
+      notifyUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        name: 'run_command',
+        status: 'completed',
+        kind: 'execute',
+        rawOutput: { output: 'done\n' },
+      });
+      notifyUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'delayed tool finished' },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 25, outputTokens: 12 } },
+      });
+      return;
+    }
+
+    if (text === 'BG_SURVIVE') {
+      const toolCallId = `call_bg_survive_${turnCounter}`;
+      notifyUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        name: 'run_command',
+        rawInput: { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500 },
+        status: 'in_progress',
+        kind: 'execute',
+        title: 'npm run dev',
+      });
+      send({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 8 } },
+      });
+      const t = setTimeout(() => {
+        activeBgTimers.delete(t);
+        notifyUpdate({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          name: 'run_command',
+          status: 'completed',
+          kind: 'execute',
+          rawOutput: { output: 'server ready\n' },
+        });
+        notifyUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'background dev server finished' },
+        });
+        notifyUpdate({ sessionUpdate: 'usage_update', used: 12000, size: 1048576 });
+      }, 450);
+      activeBgTimers.add(t);
+      return;
     }
 
     if (text === 'NEED_APPROVAL') {

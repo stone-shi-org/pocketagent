@@ -41,3 +41,12 @@ export {
   type ClaudeHolderSpawnOptions,
   type PersistedControlRequest,
 } from './claude-process.js';
+export {
+  HOLDER_SERVER_LABEL_PREFIX,
+  JsonRpcHolderProcess,
+  holderLabelForServer,
+  isPocketAgentHolderLabel,
+  sanitizeHolderEnv,
+  type JsonRpcHolderProcessCallbacks,
+  type JsonRpcHolderSpawnParams,
+} from './jsonrpc-process.js';

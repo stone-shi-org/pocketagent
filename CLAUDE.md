@@ -4873,13 +4873,14 @@ on both the standalone backend and the Hub, sharing the calculation and cookie h
   machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
   tokens) are untouched.
 
-### Session holder (`pa-holder`, PA-289 & PA-290)
+### Session holder (`pa-holder`, PA-289, PA-290 & PA-291)
 
 A small, protocol-agnostic Rust daemon (`holder/`, static musl binary on Linux `x86_64`/`aarch64`
 plus macOS `arm64`/`x86_64`) owns held coding-agent child processes outside the Node server so they
 can survive PocketAgent restarts and container updates (epic PA-287; Phase 1 / PA-289 shipped the
-daemon, installers, server client, and Settings controls; Phase 2 / PA-290 moves structured `claude`
-and `custom-claude:*` sessions onto it):
+daemon, installers, server client, and Settings controls; Phase 2 / PA-290 moved structured `claude`
+and `custom-claude:*` sessions onto it; Phase 3 / PA-291 extends held mode and boot reattach to the
+remaining four structured engines — `opencode`, `codex`, `pi`, and `agy`):
 
 - **Holder daemon (`holder/`):** NDJSON over a Unix domain socket only (`0600` inside a `0700`
   directory, checked per connection with `SO_PEERCRED` on Linux / `getpeereid` on macOS — refusing
@@ -4955,6 +4956,50 @@ and `custom-claude:*` sessions onto it):
     indicator chip with a tooltip explaining why. Pinned by CI handshake + real-holder tests in
     `apps/server/tests/session-holder-claude.test.ts` (opt-in `PA_HOLDER_REAL_CLAUDE=1` for real
     `claude`) and `pnpm demo:session-holder`.
+- **Remaining structured engines (`opencode`, `codex`, `pi`, `agy` — PA-291):**
+  - `SUPPORTED_HOLDER_ENGINES` includes all five structured engines (`claude`, `opencode`, `codex`,
+    `pi`, `agy`). Shared newline-delimited JSON-RPC held process lifecycle (`JsonRpcHolderProcess`,
+    `apps/server/src/holder/jsonrpc-process.ts`) splits strictly on `\n` (never U+2028/U+2029,
+    preserving `pi` RPC safety), advances `processedSeq` strictly *after* each line is handled,
+    defers replay until listeners/handlers are registered (`attach()` + `drainReplay()`), and detaches
+    on PA shutdown without killing the held child. Shared held daemon metadata (`opencode`, `codex`)
+    lives in `holder_shared_servers` (`engine`, `holder_process_id`, `pid`, `last_seq`, `state_json`).
+  - **`opencode` (`opencode serve` v1 & v2):** spawned once via `pa-holder` with label
+    `pa:server:opencode`; persists `baseUrl`, `apiVersion`, and v2 `password` (never logged) in
+    `holder_shared_servers`. Mode is per server instance — held and direct `opencode serve` daemons
+    are never both live simultaneously; toggling `keepAgentsRunningAcrossRestarts` takes effect when
+    the next `opencode serve` starts. On boot, probes HTTP (`/api/command` for v2, `/command` for v1),
+    attaches to the holder process for exit monitoring, reconnects SSE per workspace directory first,
+    backfills missed messages via HTTP (`fetchHistory`), and reconciles live busy state
+    (`GET /api/session/active` on v2 / `GET /session/status` on v1) plus live & persisted pending
+    permissions (`GET /api/session/:id/permission` on v2 / `GET /permission` on v1).
+  - **`codex` (`codex app-server`):** spawned via `pa-holder` (`pa:server:codex`) separately from
+    direct `codexServerDirect` so held and direct Codex sessions run side-by-side in mixed mode.
+    On boot, `CodexServerManager.reattach()` attaches without sending a second `initialize` or
+    `thread/start`, waits until every surviving `CodexSession` registers its `threadId`, then
+    `finishReattachReplay()` re-injects persisted unanswered server approval requests and drains
+    buffered stdout after `holder_shared_servers.last_seq`. Tracks outbound in-flight requests
+    (`id -> method`, never re-sent if mutating) so late `turn/start` replies reconcile cleanly.
+  - **`pi` (`pi --mode rpc`):** per-session `JsonRpcHolderProcess` (`pa:session:<id>`). Persists
+    `PiHeldState` (`nextRequestId`, `messageSeq`, `currentModel`, `currentThinkingLevel`,
+    `outboundInFlight`) in `sessions.holder_init_reply_json`, replays buffered stdout after
+    `holder_last_seq`, matches late replies to in-flight outbound requests without re-sending
+    mutating RPCs (`prompt`/`steer`/`abort`), and runs read-only `get_state` reconciliation.
+  - **`agy` (`agy acp`):** per-session `JsonRpcHolderProcess` (`pa:session:<id>`). Persists
+    `AgyHeldState` (handshake capabilities, model/mode catalogs, PA-183 `inFlightToolCalls` /
+    `reactivePhase` / `pendingTurnComplete` / `childSpawnedAt` / `bypassedBySettings` /
+    `everBypassedBySettings`, PA-184 `everAutoApprovedByMode`, PA-185 `supportsSystemPromptAppend` /
+    `appliedSystemPromptAppend`, and `outboundInFlight`) plus unanswered `session/request_permission`
+    and `ask_question` items (`heldQuestionTurnComplete`). On boot, attaches without a new
+    `initialize`/`session/new`/`session/resume`, re-raises parked permissions (answered on the same
+    process with the same RPC id) and `ask_question` cards, gates queued prompts on any in-flight
+    reattached `session/prompt`, and preserves PA-183 background-command wakeups across restarts.
+  - **Buffer sizing & tests:** `pa-holder` continuously drains stdout/stderr into its 8 MiB per-process
+    in-memory ring buffer (configurable via `--buffer-bytes`) while keeping child stdin open, so chatty
+    JSON-RPC engines never block or hit `EPIPE` during PA downtime; truncation is surfaced cleanly.
+    Pinned by fake-agent, mixed-mode, real-`SIGKILL`, and opt-in real-binary tests
+    (`PA_HOLDER_REAL_ENGINES=1` or per-engine `PA_HOLDER_REAL_{OPENCODE,CODEX,PI,AGY}=1`) in
+    `apps/server/tests/session-holder-engines.test.ts`.
 
 ## Invariants
 
@@ -6568,18 +6613,21 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
-- **Session holder boundaries (`pa-holder`, PA-289 & PA-290):** the holder listens **exclusively on
+- **Session holder boundaries (`pa-holder`, PA-289, PA-290 & PA-291):** the holder listens **exclusively on
   a Unix domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub)
   and enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
   output ring buffer is **memory-only** (never written to disk) and neither the holder nor PA logs
-  stdio bytes, `argv[1..]`, or child `env`; `POCKETAGENT_HOLDER_SOCKET` is boot-time only (never in
-  `SETTINGS_FIELDS`); holder status is never exposed on unauthenticated `/health`;
-  `keepAgentsRunningAcrossRestarts` and `POST /api/admin/holder/stop-all` are human/Hub-operator
-  only (refused from MCP principals and planner `update_settings`); each session's
+  stdio bytes, `argv[1..]`, child `env`, or `opencode` v2 server passwords; `POCKETAGENT_HOLDER_SOCKET`
+  is boot-time only (never in `SETTINGS_FIELDS`); holder status is never exposed on unauthenticated
+  `/health`; `keepAgentsRunningAcrossRestarts` and `POST /api/admin/holder/stop-all` are
+  human/Hub-operator only (refused from MCP principals and planner `update_settings`); each session's
   `sessions.holder_process_id` (`null` = direct) is the single source of truth for its mode (drain
-  blockers skip held sessions while `RunQueue` still enforces one agent per working tree);
-  re-raised `can_use_tool` approvals keep the standing no-timeout/no-decay rule; held Claude spawns
-  always pass the PA-104 resolved official `executablePath` (never `node_modules`); and
+  blockers skip held sessions while `RunQueue` still enforces one agent per working tree; `opencode`
+  mode is per server instance so held and direct `opencode serve` daemons are never both live);
+  re-raised approvals (`claude` `can_use_tool`, `opencode` v1/v2 permissions, `codex` approval
+  requests, `agy` `session/request_permission` and `ask_question`) keep the standing no-timeout /
+  no-decay rule, and in-flight mutating outbound requests are never re-sent on reattach; held Claude
+  spawns always pass the PA-104 resolved official `executablePath` (never `node_modules`); and
   `session_mcp_tokens` stores only one-way `sha256` digests (never plaintext) pruned on boot for any
   non-live session.
 

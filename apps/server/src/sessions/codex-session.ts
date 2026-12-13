@@ -14,7 +14,7 @@ import type {
 import { execSafeGit } from '../git/safe-git.js';
 import { EventBuffer } from '../terminal/event-buffer.js';
 import { codexHistoryEvents, normalizeCodexEvent, normalizeCodexModels, type CodexIncoming } from './normalize.js';
-import type { CodexServerManager } from './codex-server.js';
+import type { CodexRecoveredOutboundReply, CodexServerManager } from './codex-server.js';
 import {
   expandCodexCustomPrompt,
   loadCodexCustomPrompts,
@@ -74,6 +74,18 @@ export interface CodexSessionSpec {
    * `start_subagent_session`, or null for human/trigger sessions.
    */
   plannerChatId?: string | null;
+  /**
+   * PA-291: Optional `pa-holder` lifecycle options for sessions attached to a
+   * held `CodexServerManager`.
+   */
+  holder?: {
+    mode: 'spawn' | 'reattach';
+    initialStartedAt?: number | null;
+    initialBusySince?: number | null;
+    initialBusy?: boolean;
+    initialTurnId?: string | null;
+    onTurnIdChanged?: (turnId: string | null) => void;
+  };
 }
 
 interface PendingApproval {
@@ -185,7 +197,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     return this._status;
   }
   get pid(): number | null {
-    return null;
+    return this.server.pid;
   }
   get cols(): number {
     return 0;
@@ -218,9 +230,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     return 'codex-app-server';
   }
   get survivesServerRestart(): boolean {
-    // Same reasoning as the other two: the wrapper does not survive, but
-    // codex persists the thread itself, resumable via `agentSessionId`.
-    return false;
+    return this.server.isHeld;
   }
   get agentSessionId(): string | null {
     return this._threadId;
@@ -265,6 +275,11 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   // ---- Lifecycle -------------------------------------------------------------
 
   async start(): Promise<void> {
+    if (this.spec.holder?.mode === 'reattach') {
+      await this.startReattached();
+      return;
+    }
+
     // `thread/start`'s response carries the real starting `model` directly on
     // its result (confirmed live, v0.147.0) — not nested under `thread`, and
     // never inspected before now, which is why `session_started.model` used
@@ -322,7 +337,11 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     this._currentEffort = this.spec.effort ?? null;
     this._currentMode = startMode ?? 'default';
 
-    this.server.register(this._threadId, (message) => this.handleMessage(message));
+    this.server.register(
+      this._threadId,
+      (message) => this.handleMessage(message),
+      (reply) => this.handleRecoveredOutboundReply(reply),
+    );
 
     this._startedAt = Date.now();
     this._lastActivityAt = this._startedAt;
@@ -371,6 +390,102 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
 
     void this.fetchInitialModels();
     void this.fetchInitialCapabilities();
+  }
+
+  /**
+   * PA-291: Reattach to an already-live thread on a held `codex app-server`.
+   * Restores `threadId`, `model`, `effort`, `mode`, and `currentTurnId` from
+   * SQLite and registers the thread handler BEFORE `CodexServerManager` drains
+   * buffered stdout replay — never sending a new `thread/start`, `thread/resume`,
+   * or mutating `thread/settings/update`.
+   */
+  private async startReattached(): Promise<void> {
+    if (!this._threadId) {
+      throw new Error('Cannot reattach Codex session without threadId.');
+    }
+    const holderOpts = this.spec.holder!;
+
+    this._currentModel = this.spec.model ?? null;
+    this._currentEffort = this.spec.effort ?? null;
+    this._currentMode = this.spec.mode ?? 'default';
+    this._currentTurnId = holderOpts.initialTurnId ?? null;
+
+    this._startedAt = holderOpts.initialStartedAt ?? Date.now();
+    this._lastActivityAt = Date.now();
+    this.setStatus('running');
+
+    if (holderOpts.initialBusy) {
+      this._busy = true;
+      this._busySince = holderOpts.initialBusySince ?? Date.now();
+      this.emit('busy', true);
+    }
+
+    this.server.register(
+      this._threadId,
+      (message) => this.handleMessage(message),
+      (reply) => this.handleRecoveredOutboundReply(reply),
+    );
+
+    this.emitEvent({
+      kind: 'session_started',
+      agentSessionId: this._threadId,
+      model: this._currentModel,
+      cwd: this.spec.cwd,
+      tools: [],
+      permissionMode: this.spec.skipPermissions ? 'bypassPermissions' : 'default',
+    });
+    if (this._currentModel) {
+      this.emitEvent({ kind: 'model_changed', model: this._currentModel });
+    }
+    if (this._currentEffort !== null) {
+      this.emitEvent({ kind: 'effort_changed', effort: this._currentEffort });
+    }
+
+    await this.loadCustomPromptsSafe();
+    this.emitCommandsAvailable();
+  }
+
+  /**
+   * PA-291: Called by `SessionManager` after reattach replay has finished to
+   * refresh read-only model/skills/mode catalogs without sending mutating RPCs.
+   */
+  refreshReadOnlyCapabilitiesAfterReattach(): void {
+    if (!this.isAlive()) return;
+    void this.fetchInitialModels();
+    void this.fetchInitialCapabilities(true);
+  }
+
+  private handleRecoveredOutboundReply(reply: CodexRecoveredOutboundReply): void {
+    if (!this.isAlive()) return;
+    if (reply.method === 'turn/start' || reply.method === 'review/start') {
+      if (reply.error) {
+        this.setCurrentTurnId(null);
+        this.setBusy(false);
+        this.emitEvent({
+          kind: 'notice',
+          level: 'error',
+          text: `Failed to send the prompt: ${reply.error}`,
+        });
+      } else {
+        const turnId = turnIdFromStartResponse(reply.result);
+        if (turnId) this.setCurrentTurnId(turnId);
+      }
+      return;
+    }
+    if (reply.method === 'thread/settings/update' && reply.error) {
+      this.emitEvent({
+        kind: 'notice',
+        level: 'warn',
+        text: `Previous settings update failed: ${reply.error}`,
+      });
+    }
+    // All other in-flight requests from before restart are deliberately ignored; never re-sent.
+  }
+
+  private setCurrentTurnId(turnId: string | null): void {
+    if (this._currentTurnId === turnId) return;
+    this._currentTurnId = turnId;
+    this.spec.holder?.onTurnIdChanged?.(turnId);
   }
 
   private resolvePromptsDir(): string {
@@ -471,7 +586,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
    * Re-emits `commands_available` (REPLACE semantics) and, when `plan`
    * collaboration mode is exposed, emits `modes_available` + `mode_changed`.
    */
-  private async fetchInitialCapabilities(): Promise<void> {
+  private async fetchInitialCapabilities(readOnly = false): Promise<void> {
     const [skillsResult, modesResult] = await Promise.allSettled([
       this.server.sendRequest<{ data?: unknown[] }>('skills/list', { cwds: [this.spec.cwd] }),
       this.server.sendRequest<{ data?: unknown[] }>('collaborationMode/list', {}),
@@ -500,7 +615,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         const modes = buildCodexAgentModes(presets);
         this.emitEvent({ kind: 'modes_available', modes });
         this.emitEvent({ kind: 'mode_changed', mode: this._currentMode ?? 'default' });
-        if (this.spec.mode && this.spec.mode.toLowerCase() !== (this._currentMode ?? 'default')) {
+        if (!readOnly && this.spec.mode && this.spec.mode.toLowerCase() !== (this._currentMode ?? 'default')) {
           void this.setMode(this.spec.mode);
         }
       } else {
@@ -583,7 +698,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         // target — drop the id we captured at start. A turn parked on an
         // approval has not emitted `turn_complete`, so its id survives until a
         // human answers (or interrupts) it.
-        this._currentTurnId = null;
+        this.setCurrentTurnId(null);
         this.emitEvent(this._lastUsage ? { ...event, ...usageFields(this._lastUsage) } : event);
         this._lastUsage = null;
         if (
@@ -777,7 +892,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
     void this.server
       .sendRequest('turn/start', params)
       .then((res) => {
-        this._currentTurnId = turnIdFromStartResponse(res);
+        this.setCurrentTurnId(turnIdFromStartResponse(res));
       })
       .catch((err: unknown) => {
         this.setBusy(false);
@@ -843,7 +958,7 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
         // A review runs as a real turn on this thread and is interruptible the
         // same way — `review/start`'s response carries `{ turn: { id } }`, so
         // capture it for `interrupt()` exactly like `prompt()` does.
-        this._currentTurnId = turnIdFromStartResponse(res);
+        this.setCurrentTurnId(turnIdFromStartResponse(res));
       })
       .catch((err: unknown) => {
         this.setBusy(false);
@@ -1389,6 +1504,10 @@ export class CodexSession extends EventEmitter<StructuredSessionEvents> {
   }
 
   detachProcess(): void {
+    if (this.server.isHeld) {
+      if (this._threadId) this.server.unregister(this._threadId);
+      return;
+    }
     this.terminate();
   }
 

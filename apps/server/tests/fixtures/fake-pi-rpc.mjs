@@ -64,66 +64,77 @@ let lastAssistantText =
     ? process.env.FAKE_PI_LAST_ASSISTANT_TEXT || null
     : 'Default synthetic assistant reply.';
 let aborted = false;
+let streaming = false;
 
 async function runTurn(text) {
   aborted = false;
-  write({ type: 'agent_start' });
-  write({ type: 'turn_start' });
-  write({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  streaming = true;
+  try {
+    write({ type: 'agent_start' });
+    write({ type: 'turn_start' });
+    write({ type: 'message_start', message: { role: 'assistant', content: [] } });
 
-  if (text === 'FAIL') {
+    if (text === 'FAIL') {
+      await sleep(10);
+      write({
+        type: 'message_end',
+        message: { role: 'assistant', content: [], usage: { input: 5, output: 1, cost: { total: 0.001 } }, stopReason: 'error' },
+      });
+      write({ type: 'agent_end', messages: [] });
+      write({ type: 'agent_settled' });
+      return;
+    }
+
+    const toolCallId = `call_${crypto.randomUUID()}`;
+    write({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'toolcall_end', contentIndex: 0, toolCall: { id: toolCallId, name: 'bash', arguments: { command: 'echo hi' } } },
+    });
+    write({ type: 'tool_execution_start', toolCallId, toolName: 'bash', args: { command: 'echo hi' } });
     await sleep(10);
+    if (aborted) return;
+
+    if (text === 'DELAYED_TOOL') {
+      await sleep(350);
+      if (aborted) return;
+    }
+
+    if (text === 'SLOW') {
+      await sleep(5000);
+      if (aborted) return;
+    }
+
+    write({
+      type: 'tool_execution_end',
+      toolCallId,
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: 'hi\n' }] },
+      isError: false,
+    });
+
+    write({ type: 'message_update', assistantMessageEvent: { type: 'text_start', contentIndex: 1 } });
+    write({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: `echo: ${text}` } });
+    write({ type: 'message_update', assistantMessageEvent: { type: 'text_end', contentIndex: 1, content: `echo: ${text}` } });
+
+    userMessages++;
+    assistantMessages++;
+    lastAssistantText = `echo: ${text}`;
+
     write({
       type: 'message_end',
-      message: { role: 'assistant', content: [], usage: { input: 5, output: 1, cost: { total: 0.001 } }, stopReason: 'error' },
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: `echo: ${text}` }],
+        usage: { input: 10, output: 5, cost: { total: 0.002 } },
+        stopReason: 'stop',
+      },
     });
+    write({ type: 'turn_end', message: {}, toolResults: [] });
     write({ type: 'agent_end', messages: [] });
     write({ type: 'agent_settled' });
-    return;
+  } finally {
+    streaming = false;
   }
-
-  const toolCallId = `call_${crypto.randomUUID()}`;
-  write({
-    type: 'message_update',
-    assistantMessageEvent: { type: 'toolcall_end', contentIndex: 0, toolCall: { id: toolCallId, name: 'bash', arguments: { command: 'echo hi' } } },
-  });
-  write({ type: 'tool_execution_start', toolCallId, toolName: 'bash', args: { command: 'echo hi' } });
-  await sleep(10);
-  if (aborted) return;
-
-  if (text === 'SLOW') {
-    await sleep(5000);
-    if (aborted) return;
-  }
-
-  write({
-    type: 'tool_execution_end',
-    toolCallId,
-    toolName: 'bash',
-    result: { content: [{ type: 'text', text: 'hi\n' }] },
-    isError: false,
-  });
-
-  write({ type: 'message_update', assistantMessageEvent: { type: 'text_start', contentIndex: 1 } });
-  write({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: `echo: ${text}` } });
-  write({ type: 'message_update', assistantMessageEvent: { type: 'text_end', contentIndex: 1, content: `echo: ${text}` } });
-
-  userMessages++;
-  assistantMessages++;
-  lastAssistantText = `echo: ${text}`;
-
-  write({
-    type: 'message_end',
-    message: {
-      role: 'assistant',
-      content: [{ type: 'text', text: `echo: ${text}` }],
-      usage: { input: 10, output: 5, cost: { total: 0.002 } },
-      stopReason: 'stop',
-    },
-  });
-  write({ type: 'turn_end', message: {}, toolResults: [] });
-  write({ type: 'agent_end', messages: [] });
-  write({ type: 'agent_settled' });
 }
 
 let buffer = '';
@@ -145,6 +156,14 @@ function handleLine(line) {
     msg = JSON.parse(trimmed);
   } catch {
     return;
+  }
+
+  if (process.env.FAKE_PI_RPC_LOG) {
+    fs.appendFileSync(
+      process.env.FAKE_PI_RPC_LOG,
+      JSON.stringify({ id: msg.id, type: msg.type }) + '\n',
+      'utf8',
+    );
   }
 
   if (msg.type === 'prompt') {
@@ -195,7 +214,7 @@ function handleLine(line) {
       data: {
         model: currentModel,
         thinkingLevel: currentThinkingLevel,
-        isStreaming: false,
+        isStreaming: streaming,
         isCompacting: false,
         steeringMode: 'one-at-a-time',
         followUpMode: 'one-at-a-time',

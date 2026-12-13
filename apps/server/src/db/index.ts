@@ -117,6 +117,34 @@ export const SESSION_MCP_TOKENS_DDL = `
   CREATE INDEX IF NOT EXISTS idx_session_mcp_tokens_session ON session_mcp_tokens (session_id);
 `;
 
+/**
+ * PA-291: Shared-daemon holder state (`opencode serve`, `codex app-server`).
+ * Tracks the single held daemon process per shared engine so PocketAgent can
+ * reattach to its live HTTP port / JSON-RPC stream on boot without spawning a
+ * duplicate server.
+ */
+export type HolderSharedServerEngine = 'opencode' | 'codex';
+
+export interface HolderSharedServerRow {
+  engine: HolderSharedServerEngine;
+  holder_process_id: string;
+  pid: number | null;
+  last_seq: number;
+  state_json: string;
+  updated_at: number;
+}
+
+export const HOLDER_SHARED_SERVERS_DDL = `
+  CREATE TABLE IF NOT EXISTS holder_shared_servers (
+    engine            TEXT PRIMARY KEY CHECK (engine IN ('opencode', 'codex')),
+    holder_process_id TEXT NOT NULL,
+    pid               INTEGER,
+    last_seq          INTEGER NOT NULL DEFAULT 0,
+    state_json        TEXT NOT NULL,
+    updated_at        INTEGER NOT NULL
+  );
+`;
+
 const PA290_SESSION_COLUMNS: readonly { column: string; ddl: string }[] = [
   {
     column: 'holder_last_seq',
@@ -2765,6 +2793,8 @@ export const MIGRATIONS: readonly string[] = [
   ${PA290_SESSION_COLUMNS.map((c) => `${c.ddl};`).join('\n  ')}
   ${SESSION_MCP_TOKENS_DDL}
   `,
+  // PA-291: Shared-daemon holder state (`opencode serve`, `codex app-server`).
+  HOLDER_SHARED_SERVERS_DDL,
 ];
 
 /**
@@ -3530,6 +3560,7 @@ export function openDatabase(databasePath: string): Db {
     }
   }
   db.exec(SESSION_MCP_TOKENS_DDL);
+  db.exec(HOLDER_SHARED_SERVERS_DDL);
   // PA-199 (Round 6 Nit 2): persist `failed_reason` on `session_prompt_queue`
   // rows kept after failed boot re-activation rather than inferring it from
   // `sessions.status = 'error'`.
@@ -6931,4 +6962,61 @@ export function pruneSessionMcpTokensExcept(db: Db, liveSessionIds: readonly str
   db.prepare(`DELETE FROM session_mcp_tokens WHERE session_id NOT IN (${placeholders})`).run(
     ...liveSessionIds,
   );
+}
+
+// ---- PA-291: Shared-daemon holder state (`opencode`, `codex`) ----
+
+export function upsertHolderSharedServer(db: Db, row: HolderSharedServerRow): void {
+  db.prepare(
+    `INSERT INTO holder_shared_servers (engine, holder_process_id, pid, last_seq, state_json, updated_at)
+     VALUES (@engine, @holder_process_id, @pid, @last_seq, @state_json, @updated_at)
+     ON CONFLICT (engine) DO UPDATE SET
+       holder_process_id = excluded.holder_process_id,
+       pid               = excluded.pid,
+       last_seq          = excluded.last_seq,
+       state_json        = excluded.state_json,
+       updated_at        = excluded.updated_at`,
+  ).run(row);
+}
+
+export function updateHolderSharedServer(
+  db: Db,
+  engine: HolderSharedServerEngine,
+  patch: { last_seq?: number; state_json?: string; pid?: number | null },
+): void {
+  const assignments: string[] = ['updated_at = @updated_at'];
+  const params: Record<string, unknown> = { engine, updated_at: Date.now() };
+  if (patch.last_seq !== undefined) {
+    assignments.push('last_seq = @last_seq');
+    params.last_seq = patch.last_seq;
+  }
+  if (patch.state_json !== undefined) {
+    assignments.push('state_json = @state_json');
+    params.state_json = patch.state_json;
+  }
+  if (patch.pid !== undefined) {
+    assignments.push('pid = @pid');
+    params.pid = patch.pid;
+  }
+  db.prepare(`UPDATE holder_shared_servers SET ${assignments.join(', ')} WHERE engine = @engine`).run(
+    params,
+  );
+}
+
+export function readHolderSharedServer(
+  db: Db,
+  engine: HolderSharedServerEngine,
+): HolderSharedServerRow | null {
+  const row = db
+    .prepare('SELECT * FROM holder_shared_servers WHERE engine = ?')
+    .get(engine) as HolderSharedServerRow | undefined;
+  return row ?? null;
+}
+
+export function readAllHolderSharedServers(db: Db): HolderSharedServerRow[] {
+  return db.prepare('SELECT * FROM holder_shared_servers').all() as HolderSharedServerRow[];
+}
+
+export function deleteHolderSharedServer(db: Db, engine: HolderSharedServerEngine): void {
+  db.prepare('DELETE FROM holder_shared_servers WHERE engine = ?').run(engine);
 }

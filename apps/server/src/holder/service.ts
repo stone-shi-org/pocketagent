@@ -19,11 +19,18 @@ import {
 } from './spawned-process.js';
 
 /**
- * PA-289 / PA-290 engine support gate: an engine is routed through `pa-holder`
- * ONLY once its reattach path is implemented. PA-290 adds `claude` (which also
- * covers `custom-claude:*` provider variants); other engines join in phase 3.
+ * PA-289 / PA-290 / PA-291 engine support gate: an engine is routed through
+ * `pa-holder` ONLY once its reattach path is implemented and tested.
+ * - PA-290: `claude` (including `custom-claude:*` provider variants)
+ * - PA-291: `opencode`, `codex`, `pi`, `agy`
  */
-export const SUPPORTED_HOLDER_ENGINES: ReadonlySet<string> = new Set(['claude']);
+export const SUPPORTED_HOLDER_ENGINES: ReadonlySet<string> = new Set([
+  'claude',
+  'opencode',
+  'codex',
+  'pi',
+  'agy',
+]);
 
 export type SessionModeDecision =
   | { readonly mode: 'held' }
