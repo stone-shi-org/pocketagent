@@ -9,6 +9,20 @@ import {
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import {
+  DEFAULT_MERMAID_STYLE_PREF,
+  isDefaultMermaidStylePref,
+  loadMermaidStylePref,
+  MERMAID_LAYOUT_OPTIONS,
+  MERMAID_LOOK_OPTIONS,
+  MERMAID_THEME_OPTIONS,
+  saveMermaidStylePref,
+  subscribeMermaidStylePref,
+  type MermaidLayoutPref,
+  type MermaidLookPref,
+  type MermaidStylePref,
+  type MermaidThemePref,
+} from '../notes/mermaid-style-pref.js';
+import {
   describeVaultSyncBadge,
   formatAheadBehind,
   formatRelativeSyncTime,
@@ -77,6 +91,16 @@ export function VaultSettingsView({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [mermaidStyle, setMermaidStyle] = useState<MermaidStylePref>(() => loadMermaidStylePref());
+
+  useEffect(() => {
+    return subscribeMermaidStylePref((next) => setMermaidStyle(next));
+  }, []);
+
+  const handleMermaidStylePatch = useCallback((patch: Partial<MermaidStylePref>) => {
+    const next = saveMermaidStylePref({ ...loadMermaidStylePref(), ...patch });
+    setMermaidStyle(next);
+  }, []);
 
   // Sync local mirror when parent supplies a new vault object (e.g. vault switched).
   useEffect(() => {
@@ -751,6 +775,121 @@ export function VaultSettingsView({
               </div>
             </div>
           </div>
+        </VaultSettingsSection>
+
+        <VaultSettingsSection
+          title="Diagrams (Mermaid)"
+          icon="sparkles"
+          desc="Default look, theme, and layout for Mermaid v12 diagrams in this browser. Individual diagrams with frontmatter config still take precedence."
+        >
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-mermaid-look">
+                  Default look
+                </label>
+                <p className="transport-hint">
+                  Auto uses Mermaid v12 defaults (Neo for flowcharts and core diagrams).
+                </p>
+              </div>
+              <div className="settings-row-control settings-select-control">
+                <select
+                  id="vault-settings-mermaid-look"
+                  className="settings-select"
+                  value={mermaidStyle.look}
+                  data-testid="vault-settings-mermaid-look"
+                  onChange={(e) => handleMermaidStylePatch({ look: e.target.value as MermaidLookPref })}
+                >
+                  {MERMAID_LOOK_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-mermaid-theme">
+                  Default theme
+                </label>
+                <p className="transport-hint">
+                  Auto uses Mermaid v12 defaults (Redux Color for flowcharts and core diagrams).
+                </p>
+              </div>
+              <div className="settings-row-control settings-select-control">
+                <select
+                  id="vault-settings-mermaid-theme"
+                  className="settings-select"
+                  value={mermaidStyle.theme}
+                  data-testid="vault-settings-mermaid-theme"
+                  onChange={(e) => handleMermaidStylePatch({ theme: e.target.value as MermaidThemePref })}
+                >
+                  {MERMAID_THEME_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-mermaid-layout">
+                  Default layout engine
+                </label>
+                <p className="transport-hint">
+                  ELK is bundled with Mermaid v12 for cleaner edge routing; Dagre restores legacy layout.
+                </p>
+              </div>
+              <div className="settings-row-control settings-select-control">
+                <select
+                  id="vault-settings-mermaid-layout"
+                  className="settings-select"
+                  value={mermaidStyle.layout}
+                  data-testid="vault-settings-mermaid-layout"
+                  onChange={(e) =>
+                    handleMermaidStylePatch({ layout: e.target.value as MermaidLayoutPref })
+                  }
+                >
+                  {MERMAID_LAYOUT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {!isDefaultMermaidStylePref(mermaidStyle) && (
+            <div className="settings-row">
+              <div className="settings-row-main">
+                <div className="settings-row-info">
+                  <span className="settings-row-label">Reset to Mermaid v12 defaults</span>
+                  <p className="transport-hint">
+                    Restore Auto (v12) for look, theme, and layout.
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    data-testid="vault-settings-mermaid-reset"
+                    onClick={() => handleMermaidStylePatch(DEFAULT_MERMAID_STYLE_PREF)}
+                  >
+                    Reset defaults
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </VaultSettingsSection>
       </div>
 

@@ -9,6 +9,20 @@ import {
 import DOMPurify from 'dompurify';
 import { copyText } from '../agent/clipboard.js';
 import { renderMermaid } from '../notes/mermaid-render.js';
+import {
+  DEFAULT_MERMAID_STYLE_PREF,
+  isDefaultMermaidStylePref,
+  loadMermaidStylePref,
+  MERMAID_LAYOUT_OPTIONS,
+  MERMAID_LOOK_OPTIONS,
+  MERMAID_THEME_OPTIONS,
+  saveMermaidStylePref,
+  subscribeMermaidStylePref,
+  type MermaidLayoutPref,
+  type MermaidLookPref,
+  type MermaidStylePref,
+  type MermaidThemePref,
+} from '../notes/mermaid-style-pref.js';
 import { Icon } from './Icon.js';
 
 /** How long an error must persist before the parser message is shown (avoids flicker while typing). */
@@ -73,12 +87,47 @@ export function MermaidDiagram({ code, onEdit, className }: MermaidDiagramProps)
   const [view, setView] = useState<View>(FIT);
   const [fullscreen, setFullscreen] = useState(false);
   const [copied, setCopied] = useState<'svg' | 'mermaid' | null>(null);
+  const [stylePref, setStylePref] = useState<MermaidStylePref>(() => loadMermaidStylePref());
+  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const styleAnchorRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ px: number; py: number; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return subscribeMermaidStylePref((next) => {
+      setStylePref(next);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!styleMenuOpen) return;
+    const onPointerDown = (e: PointerEvent): void => {
+      if (styleAnchorRef.current && !styleAnchorRef.current.contains(e.target as Node)) {
+        setStyleMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setStyleMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [styleMenuOpen]);
+
+  const updateStylePref = useCallback((patch: Partial<MermaidStylePref>) => {
+    const next = saveMermaidStylePref({ ...loadMermaidStylePref(), ...patch });
+    setStylePref(next);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     setPending(true);
-    void renderMermaid(code).then((result) => {
+    void renderMermaid(code, stylePref).then((result) => {
       if (cancelled) return;
       setPending(false);
       setState((prev) => applyMermaidRenderResult(prev, result));
@@ -87,7 +136,7 @@ export function MermaidDiagram({ code, onEdit, className }: MermaidDiagramProps)
     return () => {
       cancelled = true;
     };
-  }, [code]);
+  }, [code, stylePref.theme, stylePref.look, stylePref.layout]);
 
   // Only surface the parser error once it has persisted (the source may be mid-edit).
   const hasError = Boolean(error);
@@ -203,6 +252,94 @@ export function MermaidDiagram({ code, onEdit, className }: MermaidDiagramProps)
         <Icon name={copied === 'mermaid' ? 'check' : 'copy'} size={12} />
         <span>{copied === 'mermaid' ? 'Copied!' : 'Copy Mermaid'}</span>
       </button>
+      <div ref={styleAnchorRef} className="dg-mermaid-style-anchor">
+        <button
+          type="button"
+          className={`dg-text-btn dg-mermaid-style-trigger${styleMenuOpen || !isDefaultMermaidStylePref(stylePref) ? ' active' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={styleMenuOpen}
+          data-testid="mermaid-style-trigger"
+          title="Mermaid diagram look, theme, and layout (default for all diagrams)"
+          onClick={() => setStyleMenuOpen((open) => !open)}
+        >
+          <Icon name="sparkles" size={12} />
+          <span>Style</span>
+          <Icon name="chevron-down" size={11} />
+        </button>
+        {styleMenuOpen && (
+          <div
+            className="dg-mermaid-style-popover"
+            role="dialog"
+            aria-label="Mermaid diagram style"
+            data-testid="mermaid-style-popover"
+          >
+            <div className="dg-mermaid-style-field">
+              <label className="dg-mermaid-style-label">
+                <span>Look</span>
+                <select
+                  className="dg-mermaid-style-select"
+                  value={stylePref.look}
+                  data-testid="mermaid-style-look"
+                  onChange={(e) => updateStylePref({ look: e.target.value as MermaidLookPref })}
+                >
+                  {MERMAID_LOOK_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="dg-mermaid-style-field">
+              <label className="dg-mermaid-style-label">
+                <span>Theme</span>
+                <select
+                  className="dg-mermaid-style-select"
+                  value={stylePref.theme}
+                  data-testid="mermaid-style-theme"
+                  onChange={(e) => updateStylePref({ theme: e.target.value as MermaidThemePref })}
+                >
+                  {MERMAID_THEME_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="dg-mermaid-style-field">
+              <label className="dg-mermaid-style-label">
+                <span>Layout</span>
+                <select
+                  className="dg-mermaid-style-select"
+                  value={stylePref.layout}
+                  data-testid="mermaid-style-layout"
+                  onChange={(e) => updateStylePref({ layout: e.target.value as MermaidLayoutPref })}
+                >
+                  {MERMAID_LAYOUT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="dg-mermaid-style-footer">
+              <span className="dg-mermaid-style-note">Applies as default (frontmatter overrides)</span>
+              {!isDefaultMermaidStylePref(stylePref) && (
+                <button
+                  type="button"
+                  className="dg-mermaid-style-reset"
+                  data-testid="mermaid-style-reset"
+                  onClick={() => updateStylePref(DEFAULT_MERMAID_STYLE_PREF)}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
       {onEdit && !fullscreen && (
         <button
           type="button"
