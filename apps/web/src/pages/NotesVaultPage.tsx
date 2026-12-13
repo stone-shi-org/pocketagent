@@ -76,6 +76,7 @@ import {
 } from '../components/VaultIconPickerDialog.js';
 import { VaultPinnedDashboards } from '../components/VaultPinnedDashboards.js';
 import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
+import { VaultSearchPanel } from '../components/VaultSearchPanel.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
@@ -347,9 +348,10 @@ type NoteViewMode = 'read' | 'live' | 'source';
 interface Props {
   vaultId: string;
   notePath?: string;
-  /** PA-297: Optional deep-link date (`today` or `YYYY-MM-DD`) or 1-based notebook page. */
+  /** PA-297 / PA-298: Optional deep-link date (`today` or `YYYY-MM-DD`), 1-based notebook page, or highlighted ink group id. */
   initialDate?: string;
   initialPage?: number;
+  initialHighlightGroupId?: string;
   /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
   active?: boolean;
   /** PA-255 / PA-263: focused breakout window (tree + note tabs + note + collapsible vault AI chat, no app shell). */
@@ -477,6 +479,7 @@ export function NotesVaultPage({
   notePath,
   initialDate,
   initialPage,
+  initialHighlightGroupId,
   active = true,
   breakout = false,
   onSelectNote,
@@ -555,9 +558,12 @@ export function NotesVaultPage({
   const [dailyPlannerLinks, setDailyPlannerLinks] = useState<NotebookDailyCrossLinksResponse | null>(null);
   const [pendingNotebookJump, setPendingNotebookJump] = useState<{
     notebookPath: string;
-    page: number;
-    date: string;
+    page?: number;
+    date?: string;
+    highlightGroupId?: string;
+    seq: number;
   } | null>(null);
+  const notebookJumpSeqRef = useRef(0);
   const deepLinkResolvedRef = useRef<string | null>(null);
   const [noteChipDismissed, setNoteChipDismissed] = useState(false);
   const [selectionChipDismissed, setSelectionChipDismissed] = useState(false);
@@ -690,7 +696,7 @@ export function NotesVaultPage({
   const { iconsData, refresh: refreshIcons } = useVaultIcons(api, endpoint.id, vaultId);
 
   // PA-193 (Notes 6): Link index — Backlinks panel, Tags view, Quick Switcher, and link-updating rename Undo
-  const [sidebarTab, setSidebarTab] = useState<'files' | 'tags'>('files');
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'search' | 'tags'>('files');
   const [vaultTags, setVaultTags] = useState<VaultTagItem[]>([]);
   const [loadingTags, setLoadingTags] = useState(false);
   const [activeTag, setActiveTag] = useState<string | null>(null);
@@ -2143,6 +2149,17 @@ export function NotesVaultPage({
           if (isDesktopRef.current) {
             if (intent) {
               if (intent.heading) setPendingHeading(intent.heading);
+              if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
+                setPendingNotebookJump({
+                  notebookPath: path,
+                  ...(intent.page !== undefined ? { page: intent.page } : {}),
+                  ...(intent.date !== undefined ? { date: intent.date } : {}),
+                  ...(intent.highlightGroupId !== undefined
+                    ? { highlightGroupId: intent.highlightGroupId }
+                    : {}),
+                  seq: ++notebookJumpSeqRef.current,
+                });
+              }
               applyNoteTabsAction({
                 type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
                 path,
@@ -2152,6 +2169,20 @@ export function NotesVaultPage({
             }
           } else {
             if (intent?.heading) setPendingHeading(intent.heading);
+            if (
+              intent &&
+              (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined)
+            ) {
+              setPendingNotebookJump({
+                notebookPath: path,
+                ...(intent.page !== undefined ? { page: intent.page } : {}),
+                ...(intent.date !== undefined ? { date: intent.date } : {}),
+                ...(intent.highlightGroupId !== undefined
+                  ? { highlightGroupId: intent.highlightGroupId }
+                  : {}),
+                seq: ++notebookJumpSeqRef.current,
+              });
+            }
             if (intent) {
               updatePhoneNavHistory(() => singleEntryNoteHistory(path));
             } else {
@@ -2220,6 +2251,17 @@ export function NotesVaultPage({
       }
       consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, intent.path);
       if (intent.heading) setPendingHeading(intent.heading);
+      if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
+        setPendingNotebookJump({
+          notebookPath: intent.path,
+          ...(intent.page !== undefined ? { page: intent.page } : {}),
+          ...(intent.date !== undefined ? { date: intent.date } : {}),
+          ...(intent.highlightGroupId !== undefined
+            ? { highlightGroupId: intent.highlightGroupId }
+            : {}),
+          seq: ++notebookJumpSeqRef.current,
+        });
+      }
       if (!samePath) {
         setMode('read');
         internalTargetPathRef.current = intent.path;
@@ -4594,6 +4636,7 @@ export function NotesVaultPage({
             notebookPath: firstPlanner.notebookPath,
             page: firstPlanner.page,
             date: firstPlanner.date,
+            seq: ++notebookJumpSeqRef.current,
           });
           onSelectNote(firstPlanner.notebookPath);
         } else if (res.dailyNoteExists && res.dailyNotePath) {
@@ -6424,6 +6467,17 @@ export function NotesVaultPage({
           <button
             type="button"
             role="tab"
+            aria-selected={sidebarTab === 'search'}
+            data-testid="vault-sidebar-tab-search"
+            className={`vault-sidebar-tab${sidebarTab === 'search' ? ' active' : ''}`}
+            onClick={() => setSidebarTab('search')}
+          >
+            <Icon name="search" size={14} />
+            <span>Search</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={sidebarTab === 'tags'}
             className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
             onClick={() => {
@@ -6518,7 +6572,27 @@ export function NotesVaultPage({
           <span>Calendar</span>
         </button>
 
-        {sidebarTab === 'tags' ? (
+        {sidebarTab === 'search' ? (
+          <VaultSearchPanel
+            vaultId={vaultId}
+            vaultName={vault.name}
+            iconsData={iconsData}
+            onSelectHit={(hit) => {
+              closeSheet();
+              if (hit.inkMatch?.page) {
+                setPendingNotebookJump({
+                  notebookPath: hit.path,
+                  page: hit.inkMatch.page,
+                  ...(hit.inkMatch.date ? { date: hit.inkMatch.date } : {}),
+                  ...(hit.inkMatch.groupId ? { highlightGroupId: hit.inkMatch.groupId } : {}),
+                  seq: ++notebookJumpSeqRef.current,
+                });
+              }
+              void openNoteDirect(hit.path, { mode: 'permanent' });
+            }}
+            onApiError={onApiError}
+          />
+        ) : sidebarTab === 'tags' ? (
           <VaultTagsView
             tags={vaultTags}
             loading={loadingTags}
@@ -7323,6 +7397,7 @@ export function NotesVaultPage({
                         notebookPath: m.notebookPath,
                         page: m.page,
                         date: m.date,
+                        seq: ++notebookJumpSeqRef.current,
                       });
                       onSelectNote(m.notebookPath);
                     }}
@@ -7620,6 +7695,14 @@ export function NotesVaultPage({
                           pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
                             ? pendingNotebookJump.page
                             : initialPage,
+                        initialHighlightGroupId:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.highlightGroupId
+                            : initialHighlightGroupId,
+                        notebookJumpSeq:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.seq
+                            : undefined,
                         onNotebookPageContextChange: setNotebookPageContext,
                         onAskAiWithImage: handleAskAiWithImage,
                       }}

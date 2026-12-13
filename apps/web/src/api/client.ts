@@ -90,6 +90,10 @@ import type {
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
   ClearAutocompleteMetricsResponse,
+  ConvertInkToTextRequest,
+  ConvertInkToTextResponse,
+  InkNotebookPageRecognitionResponse,
+  InkRecognitionStatusResponse,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
@@ -2765,6 +2769,53 @@ export function createApiClient(endpoint: HostEndpoint) {
         signal ? { signal: signal } : undefined,
       );
     },
+
+    /** PA-298 (Ink Notebooks 3): Per-vault handwriting recognition status & model/provider disclosure. */
+    getInkRecognitionStatus: (id: string, signal?: AbortSignal) =>
+      request<InkRecognitionStatusResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognition-status`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-298 (Ink Notebooks 3): Read cached recognized ink groups for one notebook page. */
+    getInkNotebookPageRecognition: (
+      id: string,
+      notebookPath: string,
+      page: number,
+      signal?: AbortSignal,
+    ) => {
+      const qs = new URLSearchParams({ path: notebookPath, page: String(page) });
+      return request<InkNotebookPageRecognitionResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognition?${qs.toString()}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /** PA-298 (Ink Notebooks 3): Trigger recognition for one page or backfill all notebooks in a vault. */
+    recognizeInkNotebook: (
+      id: string,
+      body: { path: string; page: number } | { backfill: true },
+    ) =>
+      request<{
+        ok: boolean;
+        queued?: number;
+        totalGroups?: number;
+        recognizedFromModel?: number;
+        fromCacheCount?: number;
+      }>(`/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognize`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-298 (Ink Notebooks 3): Lasso → Convert to text (uses cache or vision model if enabled on vault). */
+    convertInkToText: (id: string, body: ConvertInkToTextRequest) =>
+      request<ConvertInkToTextResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/convert-to-text`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
 
     /** PA-297 (Ink Notebooks 2): Host-wide sticker / clipart library list & URL helper. */
     listClipart: (query?: Partial<ClipartListQuery>, signal?: AbortSignal) => {

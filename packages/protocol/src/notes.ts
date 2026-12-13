@@ -258,6 +258,8 @@ export const NoteVaultInfo = z.object({
   syncStatus: VaultSyncStatus.optional(),
   worktreeCount: z.number().int().nonnegative().optional(),
   autoApproveEdits: z.boolean(),
+  /** PA-298: Per-vault opt-in for handwriting recognition (strictly OFF by default). */
+  handwritingRecognitionEnabled: z.boolean().optional(),
   inboxDir: z.string(),
   versionStoreAvailable: z.boolean(),
   /** Vaults edit in place by default; worktrees are opt-in for large reorganizations. */
@@ -345,6 +347,8 @@ export const UpdateVaultRequest = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
+  /** PA-298: Per-vault opt-in for handwriting recognition (OFF by default; backfills when enabled). */
+  handwritingRecognitionEnabled: z.boolean().optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
   syncPaused: z.boolean().optional(),
   syncIntervalSeconds: z
@@ -623,6 +627,7 @@ export const NOTES_MCP_TOOL_NAMES = [
   'search_stickers',
   'list_holidays',
   'get_planner_layout',
+  'render_ink_page',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 
@@ -637,6 +642,17 @@ export const NotesSearchRequest = z.object({
   limit: z.number().int().min(1).max(50).optional(),
 });
 export type NotesSearchRequest = z.infer<typeof NotesSearchRequest>;
+
+export const NoteSearchInkMatch = z.object({
+  page: z.number().int().min(1).max(2_000),
+  groupId: z.string().min(1).max(80).optional(),
+  date: z.string().max(32).optional(),
+  displayDate: z.string().max(64).optional(),
+  context: z.string().max(120).optional(),
+  matchedText: z.string().max(300).optional(),
+  summary: z.string().max(400).optional(),
+});
+export type NoteSearchInkMatch = z.infer<typeof NoteSearchInkMatch>;
 
 export const NoteSearchHit = z.object({
   vaultId: z.string(),
@@ -655,6 +671,8 @@ export const NoteSearchHit = z.object({
   matchType: DocSearchMatchType,
   /** PA-205: Optional resolved icon for this note (frontmatter / vault.json / Iconize). */
   icon: ResolvedVaultIcon.nullable().optional(),
+  /** PA-298: Optional parsed ink notebook hit metadata (page, groupId, date, context). */
+  inkMatch: NoteSearchInkMatch.optional(),
 });
 export type NoteSearchHit = z.infer<typeof NoteSearchHit>;
 
@@ -942,6 +960,8 @@ export const HubNotesSearchHit = z.object({
   deepLink: z.string(),
   /** PA-205: Optional resolved icon for this note. */
   icon: ResolvedVaultIcon.nullable().optional(),
+  /** PA-298: Optional parsed ink notebook hit metadata (page, groupId, date, context). */
+  inkMatch: NoteSearchInkMatch.optional(),
 });
 export type HubNotesSearchHit = z.infer<typeof HubNotesSearchHit>;
 

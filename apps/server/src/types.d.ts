@@ -64,6 +64,7 @@ import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
 import type { NoteAnnotationsService } from './notes/annotations.js';
 import type { NotesInkNotebookService } from './notes/ink-notebooks.js';
+import type { NotesInkRecognitionService } from './notes/ink-recognition.js';
 import type { ClipartService } from './clipart/index.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
@@ -133,6 +134,8 @@ export interface PocketContext {
   noteAnnotations: NoteAnnotationsService;
   /** PA-296 (Epic PA-295, Ink Notebooks 1): PDF-backed ink notebook import and sparse per-page storage. */
   notesInkNotebooks: NotesInkNotebookService;
+  /** PA-298 (Epic PA-295, Ink Notebooks 3): Opt-in per-vault handwriting recognition & Convert to text. */
+  notesInkRecognition: NotesInkRecognitionService;
   /** PA-297 (Epic PA-295, Ink Notebooks 2): Host-wide shared clipart/sticker library under `<dataDir>/clipart/`. */
   clipart: ClipartService;
   /** PA-6 phase 2: planner chat CRUD and the turn loop. */

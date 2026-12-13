@@ -30,6 +30,10 @@ export interface VaultNoteOpenIntent {
   path: string;
   mode: NoteOpenMode;
   heading?: string | null;
+  /** PA-298: Optional ink notebook target page, date, and highlighted stroke group id. */
+  page?: number;
+  date?: string;
+  highlightGroupId?: string;
 }
 
 export type VaultPathMutationNotice =

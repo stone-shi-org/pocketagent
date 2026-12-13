@@ -181,9 +181,10 @@ describe('PLANNER_TOOLS catalog', () => {
         'read_file',
         'read_session_output',
         'read_settings',
-        // PA-297: read-only sticker, holiday, and planner layout tools.
+        // PA-297 / PA-298: read-only sticker, holiday, planner layout, and ink page rendering tools.
         'get_planner_layout',
         'list_holidays',
+        'render_ink_page',
         'search_stickers',
         'search_documents',
         'sheet_check',

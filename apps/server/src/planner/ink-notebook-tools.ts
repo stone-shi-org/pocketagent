@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import {
   collectPageObstacleRects,
   computeStickerPlacementRect,
@@ -13,6 +15,7 @@ import {
   type InkNotebookRectPt,
   type InkNotebookSticker,
   type InkNotebookTextBox,
+  type PromptImage,
   type StickerOccasion,
   type StickerPlacementAnchor,
   type StickerPlacementSize,
@@ -21,6 +24,12 @@ import type { ClipartService } from '../clipart/index.js';
 import type { DocWorkspaceService, DocMutationActor } from '../doc-workspaces/index.js';
 import { listHolidays } from '../notes/holidays.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
+import {
+  RENDER_INK_PAGE_DEFAULT_MAX_DIM_PX,
+  RENDER_INK_PAGE_MAX_DIM_PX,
+  RENDER_INK_PAGE_MIN_DIM_PX,
+  renderInkNotebookPagePng,
+} from '../notes/ink-rasterizer.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
 
 /**
@@ -831,5 +840,160 @@ export async function executeAddNotebookTextBoxTool(
       page: prep.page,
       textBox: newBox,
     }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PA-298: Read-only `render_ink_page` tool (background + ink + stickers + text boxes)
+
+const MAX_STICKER_READ_BYTES = 2 * 1024 * 1024;
+
+export type RenderInkPageToolOutput =
+  | {
+      ok: true;
+      text: string;
+      pngBase64: string;
+      width: number;
+      height: number;
+      bytes: number;
+      page: number;
+      notebookPath: string;
+      vaultName: string;
+      date: string | null;
+    }
+  | { ok: false; error: string };
+
+export async function renderInkPageForTool(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): Promise<RenderInkPageToolOutput> {
+  if (!deps.notesInkNotebooks) {
+    return { ok: false, error: 'Ink notebook service is not available on this server.' };
+  }
+  const resolvedVault = resolveNotesVault(deps, args.vault);
+  if (!resolvedVault.ok) return { ok: false, error: resolvedVault.error };
+
+  const notebook = typeof args.notebook === 'string' ? args.notebook.trim() : '';
+  if (!notebook) return { ok: false, error: 'Parameter `notebook` is required.' };
+
+  const page = typeof args.page === 'number' && Number.isInteger(args.page) ? args.page : undefined;
+  const date = typeof args.date === 'string' && args.date.trim() ? args.date.trim() : undefined;
+  const view =
+    args.view === 'day' || args.view === 'week' || args.view === 'month' || args.view === 'year' || args.view === 'other'
+      ? (args.view as InkNotebookPageKind)
+      : undefined;
+
+  if (page === undefined && !date) {
+    return { ok: false, error: 'Provide either `page` or `date` to render an ink notebook page.' };
+  }
+
+  const rawMaxDim =
+    typeof args.maxDimPx === 'number' && Number.isFinite(args.maxDimPx)
+      ? Math.trunc(args.maxDimPx)
+      : RENDER_INK_PAGE_DEFAULT_MAX_DIM_PX;
+  const maxDimPx = Math.max(
+    RENDER_INK_PAGE_MIN_DIM_PX,
+    Math.min(RENDER_INK_PAGE_MAX_DIM_PX, rawMaxDim),
+  );
+
+  try {
+    const resolved = await deps.notesInkNotebooks.resolveNotebookPageForDate(resolvedVault.vault.id, notebook, {
+      ...(page !== undefined ? { page } : {}),
+      ...(date ? { date } : {}),
+      ...(view ? { view } : {}),
+    });
+    const pageRead = await deps.notesInkNotebooks.readPage(
+      resolvedVault.vault.id,
+      resolved.notebookPath,
+      resolved.page,
+    );
+    const pdfAbsPath = await deps.notesInkNotebooks.resolveBackgroundPdfAbsPath(
+      resolvedVault.vault.id,
+      resolved.notebookPath,
+    );
+
+    const loadStickerBytes = async (
+      stk: InkNotebookSticker,
+    ): Promise<{ bytes: Buffer; format: 'svg' | 'png' | 'webp' } | null> => {
+      if (stk.assetPath && deps.docWorkspaces) {
+        try {
+          const asset = deps.docWorkspaces.resolveExistingPath(resolvedVault.vault.id, stk.assetPath);
+          const st = fs.lstatSync(asset.absPath);
+          if (st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= MAX_STICKER_READ_BYTES) {
+            const bytes = await fsp.readFile(asset.absPath);
+            const lower = stk.assetPath.toLowerCase();
+            const format: 'svg' | 'png' | 'webp' = lower.endsWith('.svg')
+              ? 'svg'
+              : lower.endsWith('.webp')
+                ? 'webp'
+                : 'png';
+            return { bytes, format };
+          }
+        } catch {
+          // Fall back to clipart catalog asset
+        }
+      }
+      if (deps.clipart && stk.stickerId) {
+        try {
+          const res = await deps.clipart.readStickerAsset(stk.stickerId);
+          return { bytes: res.bytes, format: res.sticker.format };
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    };
+
+    const rendered = await renderInkNotebookPagePng({
+      pdfAbsPath,
+      page: resolved.page,
+      widthPt: resolved.widthPt,
+      heightPt: resolved.heightPt,
+      pageData: pageRead.state === 'ok' ? pageRead.data : null,
+      regions: resolved.regions,
+      loadStickerBytes,
+      maxDimPx,
+    });
+
+    const dateStr = resolved.pageDate?.date ?? null;
+    const strokeCount = pageRead.data?.strokes.length ?? 0;
+    const stickerCount = pageRead.data?.stickers?.length ?? 0;
+    const textBoxCount = pageRead.data?.textBoxes?.length ?? 0;
+    const text =
+      `Rendered ink notebook page: ${resolved.notebookPath} page ${resolved.page}` +
+      `${dateStr ? ` (${dateStr})` : ''}, ${rendered.width}x${rendered.height} PNG ` +
+      `(${Math.max(1, Math.round(rendered.png.byteLength / 1024))} KB, ` +
+      `${strokeCount} strokes, ${stickerCount} stickers, ${textBoxCount} text boxes). ` +
+      `Image is ephemeral for this turn only and is never persisted to transcripts.`;
+
+    return {
+      ok: true,
+      text,
+      pngBase64: rendered.png.toString('base64'),
+      width: rendered.width,
+      height: rendered.height,
+      bytes: rendered.png.byteLength,
+      page: resolved.page,
+      notebookPath: resolved.notebookPath,
+      vaultName: resolvedVault.vault.name,
+      date: dateStr,
+    };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+export async function executeRenderInkPageTool(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): Promise<{ content: string; isError?: boolean; image?: PromptImage; ephemeralImage?: boolean }> {
+  const res = await renderInkPageForTool(deps, args);
+  if (!res.ok) {
+    return { content: res.error, isError: true };
+  }
+  return {
+    content: res.text,
+    image: { mediaType: 'image/png', data: res.pngBase64 },
+    ephemeralImage: true,
   };
 }

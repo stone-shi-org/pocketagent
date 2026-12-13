@@ -39,14 +39,14 @@ export type Route =
   | { name: 'browser'; browserId: string }
   /** PA-178: every shared browser on the host — see `BrowsersPage`. */
   | { name: 'browsers' }
-  /** PA-188 / PA-297: an Obsidian-style Notes vault, optionally deep-linked to a note/notebook page or date. */
-  | { name: 'notes-vault'; vaultId: string; notePath?: string; date?: string; page?: number }
+  /** PA-188 / PA-297 / PA-298: an Obsidian-style Notes vault, optionally deep-linked to a note/notebook page, date, or highlighted ink group. */
+  | { name: 'notes-vault'; vaultId: string; notePath?: string; date?: string; page?: number; highlight?: string }
   /**
    * PA-255: distraction-free Notes breakout window (tree + note tabs + note only).
    * Served on the normal app shell (`/`), never `/embed/`, so `X-Frame-Options: DENY`
    * and `frame-ancestors 'none'` remain unchanged.
    */
-  | { name: 'notes-breakout'; vaultId: string; notePath?: string; date?: string; page?: number }
+  | { name: 'notes-breakout'; vaultId: string; notePath?: string; date?: string; page?: number; highlight?: string }
   /**
    * The Hub's config templates (PA-70) — see `HubTemplatesPage`.
    *
@@ -140,7 +140,8 @@ export function locationToHash(route: Route, hostId: string | null): string {
  * it drops the user onto a different machine's view of the same id.
  */
 export function hashForCurrentHost(route: Route): string {
-  return locationToHash(route, parseLocation(window.location.hash).hostId);
+  const hostId = typeof window === 'undefined' ? null : parseLocation(window.location.hash).hostId;
+  return locationToHash(route, hostId);
 }
 
 function parse(hash: string): Route {
@@ -223,12 +224,14 @@ function parse(hash: string): Route {
     const dateParam = qs?.get('date')?.trim() || undefined;
     const rawPage = qs?.get('page');
     const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
+    const highlightParam = qs?.get('highlight')?.trim() || undefined;
     return {
       name: 'notes-breakout',
       vaultId,
       ...(rawNote ? { notePath: rawNote } : {}),
       ...(dateParam ? { date: dateParam } : {}),
       ...(pageNum !== undefined ? { page: pageNum } : {}),
+      ...(highlightParam ? { highlight: highlightParam } : {}),
     };
   }
 
@@ -240,12 +243,14 @@ function parse(hash: string): Route {
     const dateParam = qs?.get('date')?.trim() || undefined;
     const rawPage = qs?.get('page');
     const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
+    const highlightParam = qs?.get('highlight')?.trim() || undefined;
     return {
       name: 'notes-vault',
       vaultId,
       ...(rawNote ? { notePath: rawNote } : {}),
       ...(dateParam ? { date: dateParam } : {}),
       ...(pageNum !== undefined ? { page: pageNum } : {}),
+      ...(highlightParam ? { highlight: highlightParam } : {}),
     };
   }
 
@@ -297,6 +302,7 @@ function toHash(route: Route): string {
       const qs = new URLSearchParams();
       if (route.date) qs.set('date', route.date);
       if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
+      if (route.highlight) qs.set('highlight', route.highlight);
       const suffix = qs.toString();
       return suffix ? `${base}?${suffix}` : base;
     }
@@ -307,6 +313,7 @@ function toHash(route: Route): string {
       const qs = new URLSearchParams();
       if (route.date) qs.set('date', route.date);
       if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
+      if (route.highlight) qs.set('highlight', route.highlight);
       const suffix = qs.toString();
       return suffix ? `${base}?${suffix}` : base;
     }

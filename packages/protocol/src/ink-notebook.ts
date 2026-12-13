@@ -832,6 +832,37 @@ export function spliceInkNotebookFrontmatter(
 const INK_PAGES_SECTION_START = '<!-- pa-ink-pages:start -->';
 const INK_PAGES_SECTION_END = '<!-- pa-ink-pages:end -->';
 
+export interface InkRecognizedMarkdownLine {
+  groupId: string;
+  text: string;
+  contextLabel?: string | null;
+  effectiveDate?: string | null;
+  confidence?: number;
+}
+
+/**
+ * PA-298: Formats one recognized ink group into a Markdown bullet tagged with
+ * an Obsidian-invisible HTML comment carrying its group id:
+ * e.g. `- 12:00 · Promo <!-- pa-ink:g_a1b2c3d4e5 -->`
+ */
+export function formatInkRecognizedMarkdownLine(line: InkRecognizedMarkdownLine): string | null {
+  const cleanText = line.text
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleanText) return null;
+  const cleanCtx = line.contextLabel
+    ? line.contextLabel
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/[\r\n\t]+/g, ' ')
+        .trim()
+    : null;
+  const safeId = line.groupId.replace(/[^A-Za-z0-9_.:-]/g, '');
+  const marker = safeId ? ` <!-- pa-ink:${safeId} -->` : '';
+  return cleanCtx ? `- ${cleanCtx} · ${cleanText}${marker}` : `- ${cleanText}${marker}`;
+}
+
 export interface InkNotebookPageMarkdownSummary {
   page: number;
   pageDate?: InkNotebookPageDate | null;
@@ -839,6 +870,7 @@ export interface InkNotebookPageMarkdownSummary {
   stickerNames: string[];
   textBoxes: string[];
   recognizedText?: string;
+  recognizedGroups?: readonly InkRecognizedMarkdownLine[];
 }
 
 /**
@@ -852,7 +884,14 @@ export function syncInkNotebookDateSectionsInMarkdown(
 ): string {
   const eol = markdown.includes('\r\n') ? '\r\n' : '\n';
   const sorted = [...pages]
-    .filter((p) => p.strokeCount > 0 || p.stickerNames.length > 0 || p.textBoxes.length > 0 || Boolean(p.recognizedText?.trim()))
+    .filter(
+      (p) =>
+        p.strokeCount > 0 ||
+        p.stickerNames.length > 0 ||
+        p.textBoxes.length > 0 ||
+        Boolean(p.recognizedText?.trim()) ||
+        Boolean(p.recognizedGroups && p.recognizedGroups.some((g) => g.text.trim().length > 0)),
+    )
     .sort((a, b) => a.page - b.page);
 
   let sectionBlock = '';
@@ -865,19 +904,36 @@ export function syncInkNotebookDateSectionsInMarkdown(
         ? `## ${dateStr}${kindStr && kindStr !== 'day' ? ` (${kindStr})` : ''} — Page ${entry.page}`
         : `## Page ${entry.page}`;
       out.push('', heading);
+      const formattedRecLines: string[] = [];
+      if (entry.recognizedGroups && entry.recognizedGroups.length > 0) {
+        for (const rg of entry.recognizedGroups) {
+          const ctx =
+            rg.contextLabel ||
+            (rg.effectiveDate && rg.effectiveDate !== dateStr ? rg.effectiveDate : null);
+          const formatted = formatInkRecognizedMarkdownLine({ ...rg, contextLabel: ctx });
+          if (formatted) formattedRecLines.push(formatted);
+        }
+      }
+      if (formattedRecLines.length > 0) {
+        for (const line of formattedRecLines) out.push(line);
+      } else if (entry.recognizedText?.trim()) {
+        out.push('', entry.recognizedText.trim());
+      }
       if (entry.textBoxes.length > 0) {
         for (const tb of entry.textBoxes) {
           const clean = tb.trim().replace(/\r?\n+/g, ' ');
           if (clean) out.push(`- ${clean}`);
         }
       }
-      if (entry.recognizedText?.trim()) {
-        out.push('', entry.recognizedText.trim());
-      }
       if (entry.stickerNames.length > 0) {
         out.push(`- Stickers: ${entry.stickerNames.join(', ')}`);
       }
-      if (entry.strokeCount > 0 && entry.textBoxes.length === 0 && !entry.recognizedText?.trim()) {
+      if (
+        entry.strokeCount > 0 &&
+        entry.textBoxes.length === 0 &&
+        formattedRecLines.length === 0 &&
+        !entry.recognizedText?.trim()
+      ) {
         out.push(`- ${entry.strokeCount} ink ${entry.strokeCount === 1 ? 'stroke' : 'strokes'}`);
       }
     }

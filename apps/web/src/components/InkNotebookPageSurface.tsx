@@ -10,6 +10,7 @@ import {
 import type {
   InkNotebookPageDate,
   InkNotebookPoint,
+  InkNotebookRectPt,
   InkNotebookSticker,
   InkNotebookStroke,
   InkNotebookStrokeTombstone,
@@ -66,6 +67,13 @@ import { Icon } from './Icon.js';
  *    lasso marquee, and live lasso move/resize preview at 60–120 fps)
  */
 
+export interface InkHighlightedGroupOverlay {
+  groupId: string;
+  bbox: InkNotebookRectPt;
+  strokeIds?: readonly string[];
+  label?: string;
+}
+
 export interface InkNotebookPageSurfaceProps {
   pageNumber: number;
   widthPt: number;
@@ -82,6 +90,9 @@ export interface InkNotebookPageSurfaceProps {
   tombstones: readonly InkNotebookStrokeTombstone[];
   pageDate?: InkNotebookPageDate | null;
   pageInvalidError?: string | null;
+  /** PA-298: Highlighted ink stroke group from search hit navigation. */
+  highlightedGroup?: InkHighlightedGroupOverlay | null;
+  onDismissHighlight?: () => void;
   tool: NotebookTool;
   lastInkTool: Exclude<NotebookTool, 'hand'>;
   penColor: string;
@@ -105,6 +116,8 @@ export interface InkNotebookPageSurfaceProps {
     },
   ) => void;
   onAskAiWithImage?: (file: File, promptHint: string) => void;
+  /** PA-298: Lasso → Convert to text action for selected pen strokes. */
+  onConvertToText?: (pageNumber: number, strokeIds: string[], clearSelection: () => void) => void;
   onFollowInternalLink: (targetPage: number, fromPage: number) => void;
   onRequestExternalLink: (url: string) => void;
 }
@@ -138,6 +151,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   tombstones,
   pageDate = null,
   pageInvalidError,
+  highlightedGroup = null,
+  onDismissHighlight,
   tool,
   lastInkTool,
   penColor,
@@ -150,6 +165,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   onCommitPageMutation,
   onCommitElementsMutation,
   onAskAiWithImage,
+  onConvertToText,
   onFollowInternalLink,
   onRequestExternalLink,
 }: InkNotebookPageSurfaceProps): JSX.Element {
@@ -191,6 +207,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   } | null>(null);
 
   // Refs for low-latency 120Hz pointer handling without per-sample React re-renders
+  const highlightedGroupRef = useRef(highlightedGroup);
+  highlightedGroupRef.current = highlightedGroup;
   const strokesRef = useRef(strokes);
   strokesRef.current = strokes;
   const stickersRef = useRef(stickers);
@@ -485,6 +503,24 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       return;
     }
 
+    // PA-298: Highlighted ink group halo from search hit navigation
+    const hl = highlightedGroupRef.current;
+    if (hl && hl.strokeIds && hl.strokeIds.length > 0) {
+      const idSet = new Set(hl.strokeIds);
+      const matchedStrokes = strokesRef.current
+        .filter((s) => idSet.has(s.id))
+        .map((s) => ({
+          ...s,
+          tool: 'highlighter' as const,
+          color: '#f59e0b',
+          widthPt: Math.max(8, s.widthPt * 3.2),
+          opacity: 0.42,
+        }));
+      if (matchedStrokes.length > 0) {
+        renderNotebookStrokesToCanvas(ctx, matchedStrokes, ptToBackingScale);
+      }
+    }
+
     // Idle lasso selection outline
     if (selectedIdsRef.current.size > 0) {
       const b = computeStrokesBounds(strokesRef.current, selectedIdsRef.current);
@@ -504,7 +540,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
   useEffect(() => {
     drawLiveCanvasNow();
-  }, [selectedIds, lassoAreaBounds, strokes, drawLiveCanvasNow]);
+  }, [selectedIds, lassoAreaBounds, strokes, highlightedGroup, drawLiveCanvasNow]);
 
   useEffect(() => {
     return () => {
@@ -1431,6 +1467,40 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         </div>
       )}
 
+      {/* PA-298: Highlighted ink group overlay when opening a search hit */}
+      {highlightedGroup && (
+        <div
+          className="ink-nb-search-highlight"
+          data-testid="ink-nb-search-highlight"
+          data-highlight-group-id={highlightedGroup.groupId}
+          style={{
+            left: `${Math.max(0, (highlightedGroup.bbox.xPt - 6) * cssToPtScale)}px`,
+            top: `${Math.max(0, (highlightedGroup.bbox.yPt - 6) * cssToPtScale)}px`,
+            width: `${Math.max(24, (highlightedGroup.bbox.widthPt + 12) * cssToPtScale)}px`,
+            height: `${Math.max(18, (highlightedGroup.bbox.heightPt + 12) * cssToPtScale)}px`,
+          }}
+        >
+          {highlightedGroup.label && (
+            <span className="ink-nb-search-highlight-pill">
+              {highlightedGroup.label}
+              {onDismissHighlight && (
+                <button
+                  type="button"
+                  className="ink-nb-search-highlight-dismiss"
+                  aria-label="Dismiss search highlight"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDismissHighlight();
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Floating Lasso Selection action bar (Recolor + Delete + Ask AI + Done) */}
       {(selectionBounds && selectedIds.size > 0) || lassoAreaBounds ? (
         <div
@@ -1467,6 +1537,29 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
               >
                 <Icon name="trash" size={13} />
               </button>
+              {onConvertToText &&
+                strokes.some((s) => selectedIds.has(s.id) && s.tool !== 'highlighter') && (
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    title="Convert selected handwriting to text"
+                    aria-label="Convert to text"
+                    data-testid="ink-nb-lasso-convert-text"
+                    onClick={() => {
+                      const penIds = strokes
+                        .filter((s) => selectedIds.has(s.id) && s.tool !== 'highlighter')
+                        .map((s) => s.id);
+                      if (penIds.length === 0) return;
+                      onConvertToText(pageNumber, penIds, () => {
+                        setSelectedIds(new Set());
+                        setLassoAreaBounds(null);
+                      });
+                    }}
+                  >
+                    <Icon name="file" size={13} />
+                    <span>Convert to text</span>
+                  </button>
+                )}
             </>
           )}
           {onAskAiWithImage && (

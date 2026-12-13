@@ -381,6 +381,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
               {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
               {...(route.date !== undefined ? { initialDate: route.date } : {})}
               {...(route.page !== undefined ? { initialPage: route.page } : {})}
+              {...(route.highlight !== undefined ? { initialHighlightGroupId: route.highlight } : {})}
               breakout
               onSelectNote={(nextPath) =>
                 navigate(
@@ -874,6 +875,7 @@ function PhoneRoute({
           {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
           {...(route.date !== undefined ? { initialDate: route.date } : {})}
           {...(route.page !== undefined ? { initialPage: route.page } : {})}
+          {...(route.highlight !== undefined ? { initialHighlightGroupId: route.highlight } : {})}
           onSelectNote={(nextPath) =>
             navigate(
               nextPath

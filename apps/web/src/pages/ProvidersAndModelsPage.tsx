@@ -13,6 +13,7 @@ import {
   isSubscriptionProviderKind,
   parseTemplatePayload,
   plannerModelHasCapability,
+  plannerModelSupportsImages,
   type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
@@ -474,6 +475,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       the other one-control settings here. */
   const saveTitleModel = (value: string): void => {
     void withBusy(() => api.updatePlannerSettings({ titleModelId: value || null }));
+  };
+
+  /** PA-298: see `PlannerSettingsDto.handwritingModelId`. Must be an image-capable chat model. */
+  const saveHandwritingModel = (value: string): void => {
+    void withBusy(() => api.updatePlannerSettings({ handwritingModelId: value || null }));
   };
 
   const runAutocompleteProbe = useCallback(async () => {
@@ -1457,6 +1463,51 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             {titleModelDisclosure(plannerSettings?.titleModelId ?? null, models, providers) && (
               <p className="planner-row-meta" style={{ marginTop: 8 }}>
                 {titleModelDisclosure(plannerSettings?.titleModelId ?? null, models, providers)}
+              </p>
+            )}
+          </div>
+
+          <div className="planner-section" data-testid="handwriting-model-section">
+            <h3>Handwriting recognition</h3>
+            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
+              Image-capable model used to transcribe handwritten ink notebook strokes into searchable
+              Markdown (Claude recommended; English + Chinese supported). Recognition stays strictly
+              off per vault until explicitly enabled in Vault Settings.
+            </p>
+            <div className="planner-field">
+              <label htmlFor="planner-handwriting-model">Handwriting model</label>
+              <select
+                id="planner-handwriting-model"
+                data-testid="planner-handwriting-model"
+                value={plannerSettings?.handwritingModelId ?? ''}
+                disabled={busy || !plannerSettings}
+                onChange={(e) => saveHandwritingModel(e.target.value)}
+              >
+                <option value="">Not set (disabled)</option>
+                {(providers ?? []).map((provider) => {
+                  const providerModels = (models ?? []).filter(
+                    (m) =>
+                      m.providerId === provider.id &&
+                      ((plannerModelHasCapability(m, 'chat') &&
+                        plannerModelSupportsImages(m.modelId, m.supportsImages)) ||
+                        m.id === plannerSettings?.handwritingModelId),
+                  );
+                  if (providerModels.length === 0) return null;
+                  return (
+                    <optgroup key={provider.id} label={provider.label}>
+                      {providerModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  );
+                })}
+              </select>
+            </div>
+            {handwritingModelDisclosure(plannerSettings?.handwritingModelId ?? null, models, providers) && (
+              <p className="planner-row-meta" style={{ marginTop: 8 }} data-testid="handwriting-model-disclosure">
+                {handwritingModelDisclosure(plannerSettings?.handwritingModelId ?? null, models, providers)}
               </p>
             )}
           </div>
@@ -3953,6 +4004,38 @@ function titleModelDisclosure(
   if (!model) return 'This model is no longer in the catalog, so each chat titles itself with its own model.';
   const provider = providers?.find((p) => p.id === model.providerId);
   return `Each new chat's first message is sent to ${provider?.label ?? 'this provider'} to be titled, whichever provider the chat itself uses.`;
+}
+
+/**
+ * PA-298: privacy disclosure for the configured handwriting recognition model —
+ * names the provider and its base URL.
+ */
+function handwritingModelDisclosure(
+  handwritingModelId: string | null,
+  models: PlannerModel[] | null,
+  providers: PlannerProvider[] | null,
+): string | null {
+  if (!handwritingModelId) {
+    return 'No handwriting model selected. Pick an image-capable model here before turning recognition on in a vault.';
+  }
+  const model = models?.find((m) => m.id === handwritingModelId);
+  if (!model) {
+    return 'This model is no longer in the catalog; handwriting recognition will not run until a new image-capable model is selected.';
+  }
+  const provider = providers?.find((p) => p.id === model.providerId);
+  const baseUrlHint =
+    provider?.baseUrl ||
+    (provider?.kind === 'claude-oauth'
+      ? 'https://api.anthropic.com'
+      : provider?.kind === 'codex-oauth'
+        ? 'https://chatgpt.com/backend-api/codex'
+        : provider?.kind === 'gemini'
+          ? 'https://generativelanguage.googleapis.com'
+          : '');
+  const target = provider
+    ? `${provider.label}${baseUrlHint ? ` (${baseUrlHint})` : ''}`
+    : 'this provider';
+  return `When handwriting recognition is enabled on a vault, cropped handwritten ink groups and page layout context (dates, time slots, sections) are sent to ${target}. Page images and recognized text are never logged.`;
 }
 
 /**

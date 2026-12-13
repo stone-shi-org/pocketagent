@@ -356,7 +356,8 @@ export function basePlannerSystemPrompt(
                   'to propose a non-destructive personal annotation anchored to an exact quote from the note. ' +
                   'For PDF-backed ink notebooks (.ink.md), use list_holidays(year, regions?) for deterministic holiday dates, ' +
                   'search_stickers(query?, occasion?, category?) to find stickers, get_planner_layout(notebook, page|date, view?) ' +
-                  'to inspect planner regions, and place_stickers / add_notebook_text_box to propose approval-gated sticker or ' +
+                  'to inspect planner regions, render_ink_page(notebook, page|date, view?) to visually inspect a rendered page PNG ' +
+                  '(ephemeral for the turn only), and place_stickers / add_notebook_text_box to propose approval-gated sticker or ' +
                   'text box placements by date (never draw strokes).',
                 `- ${DASHBOARD_AGENT_FORMAT_GUIDE}`,
               ]

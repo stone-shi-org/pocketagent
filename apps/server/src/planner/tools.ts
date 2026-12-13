@@ -138,6 +138,7 @@ import {
   executeGetPlannerLayoutTool,
   executeListHolidaysTool,
   executePlaceStickersTool,
+  executeRenderInkPageTool,
   executeSearchStickersTool,
   prepareAddNotebookTextBoxApproval,
   preparePlaceStickersApproval,
@@ -7426,6 +7427,36 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
+    name: 'render_ink_page',
+    description:
+      'Render one page of a PDF-backed ink notebook as a size-capped PNG (PDF background + ink strokes + placed stickers + text boxes). ' +
+      'Read-only. The image is kept in memory for the current turn only and is never logged or persisted to transcripts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Vault-relative path to the .ink.md notebook.' },
+        page: { type: 'number', description: 'Optional 1-based page number.' },
+        date: { type: 'string', description: 'Optional ISO date (YYYY-MM-DD, YYYY-MM, YYYY-Www, or YYYY).' },
+        view: {
+          type: 'string',
+          enum: ['day', 'week', 'month', 'year', 'other'],
+          description: 'Optional planner view kind when resolving a date.',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID.' },
+        maxDimPx: {
+          type: 'integer',
+          description: 'Optional max width/height in pixels (256..1600, default 1200).',
+        },
+      },
+      required: ['notebook'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    execute(deps, args) {
+      return executeRenderInkPageTool(deps, args);
+    },
+  },
+  {
     name: 'place_stickers',
     description:
       'Propose placing one or more stickers onto a PDF-backed ink notebook by date or page. ' +
@@ -9095,6 +9126,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'search_stickers',
   'list_holidays',
   'get_planner_layout',
+  'render_ink_page',
   'grep_files',
   'find_files',
   'get_current_time',

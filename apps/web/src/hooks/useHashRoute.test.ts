@@ -228,4 +228,41 @@ describe('hashForCurrentHost', () => {
       ),
     ).toBe('#/notes/v-1/Planner.ink.md?date=2026-12-20&page=5');
   });
+
+  it('parses and formats ?highlight= query param on notes-vault and notes-breakout (PA-298)', () => {
+    expect(parseLocation('#/notes/v-1/Planner.ink.md?page=2&highlight=g_a1b2c3d4e5f6')).toEqual({
+      hostId: null,
+      route: {
+        name: 'notes-vault',
+        vaultId: 'v-1',
+        notePath: 'Planner.ink.md',
+        page: 2,
+        highlight: 'g_a1b2c3d4e5f6',
+      },
+    });
+    expect(
+      parseLocation('#/h/dev01/breakout/notes/v-1/Planner.ink.md?page=4&highlight=g_deadbeef1234'),
+    ).toEqual({
+      hostId: 'dev01',
+      route: {
+        name: 'notes-breakout',
+        vaultId: 'v-1',
+        notePath: 'Planner.ink.md',
+        page: 4,
+        highlight: 'g_deadbeef1234',
+      },
+    });
+    expect(
+      locationToHash(
+        {
+          name: 'notes-vault',
+          vaultId: 'v-1',
+          notePath: 'Planner.ink.md',
+          page: 2,
+          highlight: 'g_a1b2c3d4e5f6',
+        },
+        null,
+      ),
+    ).toBe('#/notes/v-1/Planner.ink.md?page=2&highlight=g_a1b2c3d4e5f6');
+  });
 });

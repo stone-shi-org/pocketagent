@@ -2168,6 +2168,9 @@ export function DesktopShell({
                           {...(vaultRoute.notePath !== undefined ? { notePath: vaultRoute.notePath } : {})}
                           {...(vaultRoute.date !== undefined ? { initialDate: vaultRoute.date } : {})}
                           {...(vaultRoute.page !== undefined ? { initialPage: vaultRoute.page } : {})}
+                          {...(vaultRoute.highlight !== undefined
+                            ? { initialHighlightGroupId: vaultRoute.highlight }
+                            : {})}
                           active={tab.id === activeTabId}
                           onSelectNote={(nextPath) =>
                             nav.openOn(

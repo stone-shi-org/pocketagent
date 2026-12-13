@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  clusterInkStrokes,
   collectPageObstacleRects,
   computeStickerPlacementRect,
   generateUlid,
@@ -20,12 +21,17 @@ import {
   type ClipartSticker,
   type InkNotebookPageData,
   type InkNotebookPageDate,
+  type InkNotebookRectPt,
   type InkNotebookSticker,
   type InkNotebookStroke,
   type InkNotebookStrokeTombstone,
   type InkNotebookTextBox,
+  type InkRecognitionStatusResponse,
+  type InkRecognizedGroupDto,
   type NotebookDailyCrossLinksResponse,
+  type NoteSearchHit,
 } from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import {
@@ -70,7 +76,10 @@ import type { NoteViewComponentProps } from '../notes/view-registry.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import { InkNotebookCalendarDrawer } from './InkNotebookCalendarDrawer.js';
-import { InkNotebookPageSurface } from './InkNotebookPageSurface.js';
+import {
+  InkNotebookPageSurface,
+  type InkHighlightedGroupOverlay,
+} from './InkNotebookPageSurface.js';
 import { InkNotebookThumbnailStrip } from './InkNotebookThumbnailStrip.js';
 import { StickerTray } from './StickerTray.js';
 
@@ -105,6 +114,8 @@ export default function InkNotebookView({
   content,
   initialPage,
   initialDate,
+  initialHighlightGroupId,
+  notebookJumpSeq,
   onReloadNote,
   onNavigateNote,
   onNotebookPageContextChange,
@@ -202,6 +213,45 @@ export default function InkNotebookView({
 
   // External link confirmation modal
   const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null);
+
+  // PA-298: Highlighted ink group target from search hit navigation & cached recognition metadata
+  const [highlightedTarget, setHighlightedTarget] = useState<{
+    page: number;
+    groupId: string;
+    label?: string;
+  } | null>(null);
+  const [pageRecognitionByPage, setPageRecognitionByPage] = useState<
+    Map<number, InkRecognizedGroupDto[]>
+  >(() => new Map());
+
+  // PA-298: Inline search within this notebook
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchHits, setSearchHits] = useState<NoteSearchHit[]>([]);
+  const [searchExecuted, setSearchExecuted] = useState(false);
+
+  // PA-298: Lasso -> Convert to text dialog + opt-in confirmation
+  const [convertDialog, setConvertDialog] = useState<{
+    page: number;
+    strokeIds: string[];
+    text: string;
+    bbox: InkNotebookRectPt;
+    fromCache: boolean;
+    confidence: number;
+    removeOriginalStrokes: boolean;
+    copied: boolean;
+    clearSelection: () => void;
+  } | null>(null);
+  const [convertBusy, setConvertBusy] = useState(false);
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const [convertEnableConfirm, setConvertEnableConfirm] = useState<{
+    page: number;
+    strokeIds: string[];
+    clearSelection: () => void;
+    status: InkRecognitionStatusResponse;
+  } | null>(null);
 
   // Export dialog state
   const [exportOpen, setExportOpen] = useState(false);
@@ -712,14 +762,33 @@ export default function InkNotebookView({
 
   const todayPage = useMemo(() => findPageForDate(localTodayIso()), [findPageForDate]);
 
-  // Apply deep links (`?date=today|YYYY-MM-DD` or `?page=N`) once PDF canvas & layout are ready
+  // Reset PA-298 search/highlight/convert state when switching notebooks
+  useEffect(() => {
+    setHighlightedTarget(null);
+    setPageRecognitionByPage(new Map());
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchHits([]);
+    setSearchError(null);
+    setSearchExecuted(false);
+    setConvertDialog(null);
+    setConvertError(null);
+    setConvertEnableConfirm(null);
+  }, [vaultId, path]);
+
+  // Apply deep links (`?date=today|YYYY-MM-DD`, `?page=N`, `?highlight=<groupId>`) once PDF canvas & layout are ready
   useEffect(() => {
     if (!pdfDoc || layout.items.length === 0) return;
-    const key = `${path}|${initialDate ?? ''}|${initialPage ?? ''}`;
+    const key = `${path}|${initialDate ?? ''}|${initialPage ?? ''}|${initialHighlightGroupId ?? ''}|${notebookJumpSeq ?? 0}`;
     if (deepLinkAppliedRef.current === key) return;
     if (initialPage && initialPage >= 1 && initialPage <= effectivePageCount) {
       deepLinkAppliedRef.current = key;
       scrollToPage(initialPage, { recordHistory: false });
+      if (initialHighlightGroupId) {
+        setHighlightedTarget({ page: initialPage, groupId: initialHighlightGroupId });
+      } else {
+        setHighlightedTarget(null);
+      }
       return;
     }
     if (initialDate) {
@@ -728,9 +797,135 @@ export default function InkNotebookView({
       if (hit) {
         deepLinkAppliedRef.current = key;
         scrollToPage(hit, { recordHistory: false });
+        if (initialHighlightGroupId) {
+          setHighlightedTarget({ page: hit, groupId: initialHighlightGroupId });
+        } else {
+          setHighlightedTarget(null);
+        }
       }
     }
-  }, [pdfDoc, path, initialDate, initialPage, effectivePageCount, layout.items.length, findPageForDate, scrollToPage]);
+  }, [
+    pdfDoc,
+    path,
+    initialDate,
+    initialPage,
+    initialHighlightGroupId,
+    notebookJumpSeq,
+    effectivePageCount,
+    layout.items.length,
+    findPageForDate,
+    scrollToPage,
+  ]);
+
+  // PA-298: Fetch cached recognized groups + strokes for a highlighted target page so bbox & label resolve
+  useEffect(() => {
+    if (!highlightedTarget) return;
+    const targetPage = highlightedTarget.page;
+    const cur = pagesStateRef.current.get(targetPage);
+    if (!cur || !cur.loaded) {
+      void loadPageFromServer(targetPage);
+    }
+    const ac = new AbortController();
+    void api
+      .getInkNotebookPageRecognition(vaultId, path, targetPage, ac.signal)
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        setPageRecognitionByPage((prev) => {
+          const next = new Map(prev);
+          next.set(targetPage, res.groups);
+          return next;
+        });
+      })
+      .catch(() => {
+        // Local clustering fallback still highlights the group bbox if strokes are loaded.
+      });
+    return () => ac.abort();
+  }, [api, vaultId, path, highlightedTarget, loadPageFromServer]);
+
+  const resolveHighlightForPage = useCallback(
+    (pageNumber: number): InkHighlightedGroupOverlay | null => {
+      if (!highlightedTarget || highlightedTarget.page !== pageNumber) return null;
+      const recognizedGroups = pageRecognitionByPage.get(pageNumber);
+      const recMatch = recognizedGroups?.find((g) => g.groupId === highlightedTarget.groupId);
+      if (recMatch) {
+        const label =
+          highlightedTarget.label ??
+          [recMatch.contextLabel, recMatch.text].filter(Boolean).join(' · ') ??
+          undefined;
+        return {
+          groupId: recMatch.groupId,
+          bbox: recMatch.bbox,
+          strokeIds: recMatch.strokeIds,
+          ...(label ? { label } : {}),
+        };
+      }
+      const st = pagesState.get(pageNumber);
+      if (st && st.strokes.length > 0) {
+        const clustered = clusterInkStrokes(st.strokes);
+        const grp = clustered.groups.find((g) => g.id === highlightedTarget.groupId);
+        if (grp) {
+          return {
+            groupId: grp.id,
+            bbox: grp.bbox,
+            strokeIds: grp.strokeIds,
+            ...(highlightedTarget.label ? { label: highlightedTarget.label } : {}),
+          };
+        }
+      }
+      return null;
+    },
+    [highlightedTarget, pageRecognitionByPage, pagesState],
+  );
+
+  const handleRunNotebookSearch = useCallback(
+    async (e?: FormEvent) => {
+      if (e) e.preventDefault();
+      const q = searchQuery.trim();
+      if (!q) {
+        setSearchHits([]);
+        setSearchError(null);
+        setSearchExecuted(false);
+        return;
+      }
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const res = await api.searchNotes({
+          query: q,
+          vaults: [vaultId],
+          path,
+          limit: 20,
+        });
+        setSearchHits(res.results);
+        setSearchExecuted(true);
+      } catch (err) {
+        setSearchError(err instanceof Error ? err.message : 'Search failed.');
+        setSearchHits([]);
+      } finally {
+        setSearchLoading(false);
+      }
+    },
+    [api, vaultId, path, searchQuery],
+  );
+
+  const handleSelectNotebookSearchHit = useCallback(
+    (hit: NoteSearchHit) => {
+      const targetPage = hit.inkMatch?.page;
+      if (targetPage && targetPage >= 1 && targetPage <= effectivePageCount) {
+        scrollToPage(targetPage, { fromPage: currentPage });
+        if (hit.inkMatch?.groupId) {
+          setHighlightedTarget({
+            page: targetPage,
+            groupId: hit.inkMatch.groupId,
+            label: hit.inkMatch.summary ?? hit.inkMatch.matchedText,
+          });
+        } else {
+          setHighlightedTarget(null);
+        }
+      }
+    },
+    [effectivePageCount, scrollToPage, currentPage],
+  );
 
   // Report active page context for the AI composer chip & clear on unmount
   const currentPageDate = pageDates[String(currentPage)] ?? null;
@@ -923,6 +1118,171 @@ export default function InkNotebookView({
     },
     [persistPage],
   );
+
+  // PA-298: Lasso -> Convert to text
+  const executeConvertToTextRequest = useCallback(
+    async (pageNumber: number, strokeIds: string[], clearSelection: () => void) => {
+      if (strokeIds.length === 0) return;
+      setConvertBusy(true);
+      setConvertError(null);
+      try {
+        // Flush any pending ink saves so the server sees the newly lassoed strokes.
+        saveQueueRef.current?.flushAll();
+        await saveQueueRef.current?.waitForIdle();
+        const res = await api.convertInkToText(vaultId, {
+          path,
+          page: pageNumber,
+          strokeIds,
+        });
+        setConvertDialog({
+          page: pageNumber,
+          strokeIds,
+          text: res.text,
+          bbox: res.bbox,
+          fromCache: res.fromCache,
+          confidence: res.confidence,
+          removeOriginalStrokes: false,
+          copied: false,
+          clearSelection,
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403 && err.code === 'recognition_disabled') {
+          try {
+            const status = await api.getInkRecognitionStatus(vaultId);
+            if (status.configured) {
+              setConvertEnableConfirm({ page: pageNumber, strokeIds, clearSelection, status });
+              return;
+            }
+            setConvertError(
+              'Select an image-capable Handwriting model in Settings → Providers and Models first.',
+            );
+            return;
+          } catch {
+            // Fall through to generic message below
+          }
+        }
+        setConvertError(
+          err instanceof Error ? err.message : 'Failed to convert handwriting to text.',
+        );
+      } finally {
+        setConvertBusy(false);
+      }
+    },
+    [api, vaultId, path],
+  );
+
+  const handleConfirmEnableForConvert = useCallback(async () => {
+    const pending = convertEnableConfirm;
+    if (!pending) return;
+    setConvertEnableConfirm(null);
+    setConvertBusy(true);
+    setConvertError(null);
+    try {
+      await api.updateVault(vaultId, { handwritingRecognitionEnabled: true });
+      await executeConvertToTextRequest(pending.page, pending.strokeIds, pending.clearSelection);
+    } catch (err) {
+      setConvertError(
+        err instanceof Error ? err.message : 'Failed to enable handwriting recognition.',
+      );
+      setConvertBusy(false);
+    }
+  }, [api, vaultId, convertEnableConfirm, executeConvertToTextRequest]);
+
+  const handleCopyConvertedText = useCallback(async () => {
+    if (!convertDialog) return;
+    try {
+      await navigator.clipboard.writeText(convertDialog.text);
+      setConvertDialog((prev) => (prev ? { ...prev, copied: true } : null));
+    } catch {
+      setConvertError('Could not copy to clipboard — copy the text directly from the box.');
+    }
+  }, [convertDialog]);
+
+  const handleInsertConvertedTextBox = useCallback(() => {
+    if (!convertDialog || !background) return;
+    const trimmed = convertDialog.text.trim();
+    if (!trimmed) return;
+    const pageNumber = convertDialog.page;
+    const [pageW, pageH] = pageSizeForNotebookPage(background, pageNumber);
+    const prevEntry = pagesStateRef.current.get(pageNumber);
+    const curStrokes = prevEntry?.strokes ?? [];
+    const curStickers = prevEntry?.stickers ?? [];
+    const curTextBoxes = prevEntry?.textBoxes ?? [];
+    const curTombstones = prevEntry?.tombstones ?? [];
+
+    const nowIso = new Date().toISOString();
+    const boxW = Math.min(pageW - 12, Math.max(72, convertDialog.bbox.widthPt + 16));
+    const boxH = Math.min(pageH - 12, Math.max(24, convertDialog.bbox.heightPt + 10));
+    const xPt = Math.max(6, Math.min(pageW - boxW - 6, convertDialog.bbox.xPt));
+    const yPt = Math.max(6, Math.min(pageH - boxH - 6, convertDialog.bbox.yPt));
+    const fontSizePt = Math.max(10, Math.min(24, Math.round(convertDialog.bbox.heightPt * 0.65) || 14));
+
+    const newTextBox: InkNotebookTextBox = {
+      id: `tb_${generateUlid()}`,
+      text: trimmed,
+      xPt,
+      yPt,
+      widthPt: boxW,
+      heightPt: boxH,
+      fontSizePt,
+      color: '#1f2937',
+      source: 'user',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const removeSet = convertDialog.removeOriginalStrokes
+      ? new Set(convertDialog.strokeIds)
+      : new Set<string>();
+    const nextStrokes =
+      removeSet.size > 0 ? curStrokes.filter((s) => !removeSet.has(s.id)) : curStrokes;
+    const existingTombIds = new Set(curTombstones.map((t) => t.id));
+    const addedTombstones: InkNotebookStrokeTombstone[] = [];
+    for (const sid of removeSet) {
+      if (!existingTombIds.has(sid)) {
+        addedTombstones.push({ id: sid, deletedAt: nowIso });
+      }
+    }
+    const nextTombstones =
+      addedTombstones.length > 0 ? [...curTombstones, ...addedTombstones] : curTombstones;
+    const nextTextBoxes = [...curTextBoxes, newTextBox];
+
+    const hState = pushNotebookUndoEntry(undoHistoryRef.current, {
+      page: pageNumber,
+      before: {
+        strokes: curStrokes,
+        stickers: curStickers,
+        textBoxes: curTextBoxes,
+        tombstones: curTombstones,
+      },
+      after: {
+        strokes: nextStrokes,
+        stickers: curStickers,
+        textBoxes: nextTextBoxes,
+        tombstones: nextTombstones,
+      },
+    });
+    setUndoRedoState(hState);
+
+    setPagesState((prev) => {
+      const next = new Map(prev);
+      next.set(pageNumber, {
+        strokes: nextStrokes,
+        stickers: curStickers,
+        textBoxes: nextTextBoxes,
+        tombstones: nextTombstones,
+        loaded: true,
+        invalidError: null,
+      });
+      return next;
+    });
+    persistPage(pageNumber, nextStrokes, nextTombstones, curStickers, nextTextBoxes);
+    if (removeSet.size > 0 && highlightedTarget?.page === pageNumber) {
+      setHighlightedTarget(null);
+    }
+    convertDialog.clearSelection();
+    setConvertDialog(null);
+  }, [convertDialog, background, persistPage, highlightedTarget]);
 
   const handleOneTapStickerPlace = useCallback(
     async (sticker: ClipartSticker) => {
@@ -1510,6 +1870,21 @@ export default function InkNotebookView({
           )}
           <button
             type="button"
+            className={`notes-btn small${searchOpen ? ' active' : ''}`}
+            title="Search recognized handwriting in this notebook"
+            aria-pressed={searchOpen}
+            data-testid="ink-nb-search-btn"
+            onClick={() => {
+              setSearchOpen((v) => !v);
+              setStickerTrayOpen(false);
+              setCalendarOpen(false);
+            }}
+          >
+            <Icon name="search" size={13} />
+            {isDesktop && <span>Search</span>}
+          </button>
+          <button
+            type="button"
             className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
             title="Stickers tray (tap once to place)"
             aria-pressed={stickerTrayOpen}
@@ -1517,6 +1892,7 @@ export default function InkNotebookView({
             onClick={() => {
               setStickerTrayOpen((v) => !v);
               setCalendarOpen(false);
+              setSearchOpen(false);
             }}
           >
             <Icon name="sparkles" size={13} />
@@ -1531,6 +1907,7 @@ export default function InkNotebookView({
             onClick={() => {
               setCalendarOpen((v) => !v);
               setStickerTrayOpen(false);
+              setSearchOpen(false);
             }}
           >
             <Icon name="calendar" size={13} />
@@ -1626,6 +2003,84 @@ export default function InkNotebookView({
         </div>
       )}
 
+      {convertError && (
+        <div className="ink-nb-status-banner error" role="alert" data-testid="ink-nb-convert-error">
+          <span>{convertError}</span>
+          <button type="button" className="notes-btn small" onClick={() => setConvertError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {convertBusy && (
+        <div className="ink-nb-status-banner" role="status" data-testid="ink-nb-convert-busy">
+          <span>Recognizing selected handwriting…</span>
+        </div>
+      )}
+
+      {/* PA-298: Inline notebook handwriting search popover */}
+      {searchOpen && (
+        <div className="ink-nb-search-popover" data-testid="ink-nb-search-popover">
+          <form className="ink-nb-search-bar" onSubmit={(e) => void handleRunNotebookSearch(e)}>
+            <input
+              type="search"
+              className="ink-nb-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search recognized handwriting in this notebook…"
+              aria-label="Search notebook handwriting"
+              data-testid="ink-nb-search-input"
+              autoFocus
+            />
+            <button
+              type="submit"
+              className="notes-btn small primary"
+              disabled={searchLoading || !searchQuery.trim()}
+              data-testid="ink-nb-search-submit"
+            >
+              {searchLoading ? 'Searching…' : 'Find'}
+            </button>
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => setSearchOpen(false)}
+              aria-label="Close notebook search"
+            >
+              Close
+            </button>
+          </form>
+          {searchError && (
+            <div className="ink-nb-search-status error" role="alert">
+              {searchError}
+            </div>
+          )}
+          {searchExecuted && !searchLoading && searchHits.length === 0 && !searchError && (
+            <div className="ink-nb-search-status" data-testid="ink-nb-search-empty">
+              No matching recognized handwriting found in this notebook.
+            </div>
+          )}
+          {searchHits.length > 0 && (
+            <ul className="ink-nb-search-results" role="list" data-testid="ink-nb-search-results">
+              {searchHits.map((hit, idx) => (
+                <li key={`${hit.path}:${hit.ordinal}:${idx}`}>
+                  <button
+                    type="button"
+                    className="ink-nb-search-hit"
+                    data-testid="ink-nb-search-hit"
+                    onClick={() => handleSelectNotebookSearchHit(hit)}
+                  >
+                    <span>{hit.inkMatch?.summary ?? hit.snippet}</span>
+                    {hit.inkMatch?.page && (
+                      <span className="ink-nb-search-hit-page">p.{hit.inkMatch.page}</span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Main body: optional Thumbnail Strip + Virtualized Scroll Viewport */}
       <div className="ink-nb-body">
         {thumbsOpen && (
@@ -1696,6 +2151,8 @@ export default function InkNotebookView({
                     tombstones={st?.tombstones ?? []}
                     pageDate={pageDates[String(item.page)] ?? null}
                     pageInvalidError={st?.invalidError ?? null}
+                    highlightedGroup={resolveHighlightForPage(item.page)}
+                    onDismissHighlight={() => setHighlightedTarget(null)}
                     tool={tool}
                     lastInkTool={lastInkTool}
                     penColor={penColor}
@@ -1712,6 +2169,9 @@ export default function InkNotebookView({
                     onCommitPageMutation={handleCommitPageMutation}
                     onCommitElementsMutation={handleCommitElementsMutation}
                     onAskAiWithImage={onAskAiWithImage}
+                    onConvertToText={(p, sids, clearSel) =>
+                      void executeConvertToTextRequest(p, sids, clearSel)
+                    }
                     onFollowInternalLink={(target, from) =>
                       scrollToPage(target, { fromPage: from })
                     }
@@ -1826,6 +2286,102 @@ export default function InkNotebookView({
           }}
         />
       )}
+
+      {/* PA-298: Opt-in confirmation when Convert to text is used on a vault with recognition off */}
+      {convertEnableConfirm && (
+        <ConfirmDialog
+          title="Enable handwriting recognition for this vault?"
+          body={`Handwriting recognition is currently off for this vault. Enabling it sends cropped ink images to ${convertEnableConfirm.status.providerLabel ?? 'your configured provider'} (${convertEnableConfirm.status.providerBaseUrl ?? 'provider URL not set'}) using model ${convertEnableConfirm.status.modelLabel ?? convertEnableConfirm.status.modelId ?? 'configured model'}.\n\nEnable it for this vault and convert the selected ink?`}
+          confirmLabel="Enable & convert"
+          onCancel={() => setConvertEnableConfirm(null)}
+          onConfirm={() => void handleConfirmEnableForConvert()}
+        />
+      )}
+
+      {/* PA-298: Lasso -> Convert to text review & insert dialog */}
+      {convertDialog &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="dialog-backdrop"
+            role="presentation"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setConvertDialog(null);
+            }}
+          >
+            <div
+              className="dialog notes-small-dialog ink-nb-convert-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Convert handwriting to text"
+              data-testid="ink-nb-convert-dialog"
+            >
+              <h2>Convert handwriting to text</h2>
+              <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                {convertDialog.fromCache ? 'From recognition cache' : 'Recognized with vision model'} ·
+                Confidence {Math.round(convertDialog.confidence * 100)}%
+              </p>
+              <label className="notes-field">
+                <span>Recognized text</span>
+                <textarea
+                  className="ink-nb-convert-textarea"
+                  rows={3}
+                  value={convertDialog.text}
+                  data-testid="ink-nb-convert-textarea"
+                  onChange={(e) =>
+                    setConvertDialog((prev) =>
+                      prev ? { ...prev, text: e.target.value, copied: false } : null,
+                    )
+                  }
+                />
+              </label>
+              <label className="ink-nb-convert-checkbox">
+                <input
+                  type="checkbox"
+                  checked={convertDialog.removeOriginalStrokes}
+                  data-testid="ink-nb-convert-remove-strokes"
+                  onChange={(e) =>
+                    setConvertDialog((prev) =>
+                      prev ? { ...prev, removeOriginalStrokes: e.target.checked } : null,
+                    )
+                  }
+                />
+                <span>
+                  Remove original {convertDialog.strokeIds.length} handwritten{' '}
+                  {convertDialog.strokeIds.length === 1 ? 'stroke' : 'strokes'}
+                </span>
+              </label>
+              <div className="dialog-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setConvertDialog(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={!convertDialog.text.trim()}
+                  data-testid="ink-nb-convert-copy"
+                  onClick={() => void handleCopyConvertedText()}
+                >
+                  {convertDialog.copied ? 'Copied' : 'Copy text'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!convertDialog.text.trim()}
+                  data-testid="ink-nb-convert-insert-textbox"
+                  onClick={handleInsertConvertedTextBox}
+                >
+                  Insert as text box
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Export PDF / PNG dialog */}
       {exportOpen &&

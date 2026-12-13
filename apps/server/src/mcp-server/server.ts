@@ -28,7 +28,7 @@ import {
 } from '@pocketagent/protocol';
 import type { McpClientIdentity } from '../auth/mcp-tokens.js';
 import { summarizeEvents, truncateTail } from '../planner/tools.js';
-import { MCP_TOOLS, toolAllowed, type McpToolDefinition, type McpToolDeps } from './tools.js';
+import { isMcpImageToolResult, MCP_TOOLS, toolAllowed, type McpToolDefinition, type McpToolDeps } from './tools.js';
 
 /**
  * PA-118: the Streamable HTTP endpoint, serving **both protocol eras** from one
@@ -642,6 +642,14 @@ async function sendWebResponse(reply: FastifyReply, response: Response, abort: A
 }
 
 function okResult(result: unknown) {
+  if (isMcpImageToolResult(result)) {
+    return {
+      content: [
+        { type: 'text' as const, text: result.text },
+        { type: 'image' as const, data: result.data, mimeType: result.mimeType },
+      ],
+    };
+  }
   const structured = result !== null && typeof result === 'object' && !Array.isArray(result);
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],

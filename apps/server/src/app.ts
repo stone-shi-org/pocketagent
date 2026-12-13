@@ -176,6 +176,7 @@ import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
 import { NoteAnnotationsService } from './notes/annotations.js';
 import { NotesInkNotebookService } from './notes/ink-notebooks.js';
+import { NotesInkRecognitionService } from './notes/ink-recognition.js';
 import { notesRoutes } from './routes/notes.js';
 import { ClipartService } from './clipart/index.js';
 import { clipartRoutes } from './routes/clipart.js';
@@ -340,6 +341,10 @@ export interface BuildAppOptions {
   durableTurnSpacingMs?: number;
   /** Injected in tests so a planner chat turn never makes a real network call. */
   plannerLlmFetch?: typeof fetch;
+  /** PA-298: Optional override for ink recognition debounce delay in ms (tests/demos). */
+  inkRecognitionDebounceMs?: number;
+  /** PA-298: Optional test seam to intercept handwriting recognition vision model batches. */
+  inkRecognitionBatchOverride?: ConstructorParameters<typeof NotesInkRecognitionService>[0]['recognizeBatchOverride'];
   /**
    * PA-171: injected in tests — the fetch the Hub dispatch client uses, and the
    * remote wait loop's timings (a real run polls every 10 s).
@@ -1008,6 +1013,34 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  const envInkRecDebounce = Number(process.env.POCKETAGENT_INK_RECOGNITION_DEBOUNCE_MS);
+  const resolvedInkRecDebounceMs =
+    options.inkRecognitionDebounceMs !== undefined
+      ? options.inkRecognitionDebounceMs
+      : Number.isFinite(envInkRecDebounce) && envInkRecDebounce >= 50 && envInkRecDebounce <= 60_000
+        ? Math.trunc(envInkRecDebounce)
+        : undefined;
+  // PA-298 (Epic PA-295, Ink Notebooks 3): Per-vault opt-in handwriting recognition.
+  const notesInkRecognition = new NotesInkRecognitionService({
+    db,
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    docWorkspaces,
+    notesInkNotebooks,
+    logger: app.log,
+    ...(resolvedInkRecDebounceMs !== undefined ? { debounceMs: resolvedInkRecDebounceMs } : {}),
+    ...(options.inkRecognitionBatchOverride
+      ? { recognizeBatchOverride: options.inkRecognitionBatchOverride }
+      : {}),
+  });
+  notesInkNotebooks.attachRecognitionService(notesInkRecognition);
+  notesVaults.attachHandwritingRecognitionListener((vaultId, enabled, prevEnabled) => {
+    if (enabled && !prevEnabled) {
+      notesInkRecognition.scheduleVaultBackfill(vaultId);
+    } else if (!enabled) {
+      notesInkRecognition.cancelVaultJobs(vaultId);
+    }
+  });
+
   // PA-297 (Epic PA-295, Ink Notebooks 2): Host-wide sticker & clipart library.
   const clipart = new ClipartService({
     dataDir: options.docWorkspacesRoot ?? config.dataDir,
@@ -1292,6 +1325,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesCalendar.attachSyncService(notesSync);
   noteAnnotations.attachSyncService(notesSync);
   notesInkNotebooks.attachSyncService(notesSync);
+  notesInkRecognition.attachPlannerChats(plannerChats);
   clipart.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
@@ -1460,6 +1494,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesCalendar,
     noteAnnotations,
     notesInkNotebooks,
+    notesInkRecognition,
     clipart,
     plannerChats,
     plannerMemory,
@@ -2373,6 +2408,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks.close();
     notesTasks.close();
     notesVaultConfig.close();
+    notesInkRecognition.close();
     notesIcons.close();
     noteAnnotations.close();
     await notesSync.stop();

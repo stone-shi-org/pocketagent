@@ -10,6 +10,7 @@ import {
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
   type NoteRenamePreviewResponse,
+  type NoteSearchHit,
   type NoteVaultInfo,
   type VaultConfigResponse,
   type VaultTagItem,
@@ -41,6 +42,7 @@ import {
   type VaultIconPickerTarget,
 } from './VaultIconPickerDialog.js';
 import { VaultPinnedDashboards } from './VaultPinnedDashboards.js';
+import { VaultSearchPanel } from './VaultSearchPanel.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
@@ -90,7 +92,7 @@ export function VaultSidebarExplorer({
   const hostId = endpoint.id;
   const vaultId = vault.id;
 
-  const [tab, setTab] = useState<'files' | 'tags'>('files');
+  const [tab, setTab] = useState<'files' | 'search' | 'tags'>('files');
   const [filterOpen, setFilterOpen] = useState(false);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
   const [truncated, setTruncated] = useState(false);
@@ -280,6 +282,22 @@ export function VaultSidebarExplorer({
     (path: string) => {
       emitVaultNoteOpenIntent({ hostId, vaultId, path, mode: 'permanent' });
       onSelectNote(path);
+    },
+    [hostId, vaultId, onSelectNote],
+  );
+
+  const openSearchHit = useCallback(
+    (hit: NoteSearchHit) => {
+      emitVaultNoteOpenIntent({
+        hostId,
+        vaultId,
+        path: hit.path,
+        mode: 'permanent',
+        ...(hit.inkMatch?.page ? { page: hit.inkMatch.page } : {}),
+        ...(hit.inkMatch?.date ? { date: hit.inkMatch.date } : {}),
+        ...(hit.inkMatch?.groupId ? { highlightGroupId: hit.inkMatch.groupId } : {}),
+      });
+      onSelectNote(hit.path);
     },
     [hostId, vaultId, onSelectNote],
   );
@@ -741,6 +759,17 @@ export function VaultSidebarExplorer({
           <button
             type="button"
             role="tab"
+            aria-selected={tab === 'search'}
+            data-testid="vault-sidebar-tab-search"
+            className={`vault-sidebar-seg-btn${tab === 'search' ? ' active' : ''}`}
+            onClick={() => setTab('search')}
+          >
+            <Icon name="search" size={12} className="vault-sidebar-seg-icon" />
+            <span className="vault-sidebar-seg-label">Search</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={tab === 'tags'}
             className={`vault-sidebar-seg-btn${tab === 'tags' ? ' active' : ''}`}
             onClick={() => {
@@ -888,6 +917,14 @@ export function VaultSidebarExplorer({
         </div>
         {loadingTree ? (
           <div className="vault-sidebar-loading">Loading files…</div>
+        ) : tab === 'search' ? (
+          <VaultSearchPanel
+            vaultId={vaultId}
+            vaultName={vault.name}
+            iconsData={iconsData}
+            onSelectHit={openSearchHit}
+            onApiError={onApiError}
+          />
         ) : tab === 'tags' ? (
           <VaultTagsView
             tags={vaultTags}

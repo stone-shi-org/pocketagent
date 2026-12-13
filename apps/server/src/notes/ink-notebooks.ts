@@ -69,6 +69,7 @@ import {
 } from './ink-planner-meta.js';
 import { readObsidianVaultConfig } from './obsidian-config.js';
 import type { NotesSyncService } from './sync.js';
+import type { NotesInkRecognitionService } from './ink-recognition.js';
 
 /**
  * PA-296 (Epic PA-295, Ink Notebooks 1): Server-side service for PDF-backed
@@ -274,6 +275,7 @@ export class NotesInkNotebookService {
   private readonly stagingDir: string;
   private readonly logger?: NotesInkNotebookServiceOptions['logger'];
   private notesSync: NotesSyncService | null = null;
+  private recognition: NotesInkRecognitionService | null = null;
 
   constructor(opts: NotesInkNotebookServiceOptions) {
     this.docWorkspaces = opts.docWorkspaces;
@@ -285,6 +287,40 @@ export class NotesInkNotebookService {
 
   attachSyncService(sync: NotesSyncService): void {
     this.notesSync = sync;
+  }
+
+  attachRecognitionService(recognition: NotesInkRecognitionService): void {
+    this.recognition = recognition;
+  }
+
+  /**
+   * Resolves the immutable background PDF's real absolute path on disk (for
+   * `render_ink_page`), returning `null` if unavailable or outside vault roots.
+   */
+  async resolveBackgroundPdfAbsPath(vaultId: string, rawNotebookPath: string): Promise<string | null> {
+    const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
+    const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+    const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+    if (!parsed.ok || !parsed.backgroundPath) return null;
+    try {
+      const resolved = this.docWorkspaces.resolveExistingPath(vaultId, parsed.backgroundPath);
+      const st = fs.lstatSync(resolved.absPath);
+      return st.isFile() ? resolved.absPath : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Rebuilds the date-headed index sections in `.ink.md` under the vault sync lock. */
+  async syncNotebookMarkdown(
+    vaultId: string,
+    rawNotebookPath: string,
+    actor: DocMutationActor = 'system',
+  ): Promise<void> {
+    const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
+    await this.runUnderSyncLock(vaultId, async () => {
+      await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, actor);
+    });
   }
 
   private async runUnderSyncLock<T>(vaultId: string, fn: () => Promise<T>): Promise<T> {
@@ -907,6 +943,7 @@ export class NotesInkNotebookService {
           actor,
         );
         await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, actor).catch(() => undefined);
+        this.recognition?.schedulePage(vaultId, notebookPath, input.page);
         return {
           ok: true,
           path: created.path,
@@ -928,6 +965,7 @@ export class NotesInkNotebookService {
       );
       if (!saved.unchanged) {
         await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, actor).catch(() => undefined);
+        this.recognition?.schedulePage(vaultId, notebookPath, input.page);
       }
       return {
         ok: true,
@@ -971,12 +1009,17 @@ export class NotesInkNotebookService {
         (s) => s.name || path.posix.basename(s.assetPath).replace(/\.[^.]+$/, ''),
       );
       const textBoxes = (pData.textBoxes ?? []).map((tb) => tb.text);
+      const liveStrokeIds = new Set(pData.strokes.map((s) => s.id));
+      const recognizedGroups = this.recognition
+        ? this.recognition.getPageRecognizedLines(vaultId, notebookPath, wp.page, liveStrokeIds)
+        : [];
       summaries.push({
         page: wp.page,
         pageDate: pageDates[String(wp.page)] ?? null,
         strokeCount: pData.strokes.length,
         stickerNames,
         textBoxes,
+        ...(recognizedGroups.length > 0 ? { recognizedGroups } : {}),
       });
     }
 

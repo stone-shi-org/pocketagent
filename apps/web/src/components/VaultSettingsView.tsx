@@ -4,10 +4,12 @@ import {
   resolveVaultPeriodicNoteRules,
   type CalendarTaskDragDateField,
   type DocWorkspaceIndexMode,
+  type InkRecognitionStatusResponse,
   type NoteVaultInfo,
   type VaultSyncStatus,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
+import { hashForCurrentHost } from '../hooks/useHashRoute.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import {
   DEFAULT_MERMAID_STYLE_PREF,
@@ -89,6 +91,8 @@ export function VaultSettingsView({
   const [nameDraft, setNameDraft] = useState(initialVault?.name ?? '');
   const [inboxDraft, setInboxDraft] = useState(initialVault?.inboxDir ?? 'Inbox');
   const [pendingEmbeddingsConfirm, setPendingEmbeddingsConfirm] = useState(false);
+  const [pendingHandwritingConfirm, setPendingHandwritingConfirm] = useState(false);
+  const [handwritingStatus, setHandwritingStatus] = useState<InkRecognitionStatusResponse | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -140,7 +144,25 @@ export function VaultSettingsView({
   // Refresh live vault status on mount and when vault SSE triggers a refresh.
   useEffect(() => {
     void refreshVault({ silent: true });
-  }, [vaultId, refreshNonce]);
+    void api
+      .getInkRecognitionStatus(vaultId)
+      .then((st) => setHandwritingStatus(st))
+      .catch(() => undefined);
+  }, [api, vaultId, refreshNonce]);
+
+  const pollingHandwriting = Boolean(
+    handwritingStatus && handwritingStatus.enabled && handwritingStatus.state === 'running',
+  );
+  useEffect(() => {
+    if (!pollingHandwriting) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getInkRecognitionStatus(vaultId)
+        .then((st) => setHandwritingStatus(st))
+        .catch(() => undefined);
+    }, INDEX_POLL_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [pollingHandwriting, api, vaultId]);
 
   const pollingEmbeddings = shouldPollVaultEmbeddings(liveVault);
 
@@ -197,6 +219,67 @@ export function VaultSettingsView({
   const handleConfirmEnableEmbeddings = async (): Promise<void> => {
     setPendingEmbeddingsConfirm(false);
     await runVaultPatch('indexMode', { indexMode: 'embeddings' });
+  };
+
+  const handleToggleHandwritingRecognition = async (nextEnabled: boolean): Promise<void> => {
+    if (!activeVault) return;
+    if (nextEnabled) {
+      // Refresh latest model/provider disclosure before showing ConfirmDialog.
+      try {
+        const freshStatus = await api.getInkRecognitionStatus(activeVault.id);
+        setHandwritingStatus(freshStatus);
+      } catch {
+        // Keep last status
+      }
+      setPendingHandwritingConfirm(true);
+      return;
+    }
+    await runVaultPatch(
+      'handwritingRecognition',
+      { handwritingRecognitionEnabled: false },
+      'Handwriting recognition turned off for this vault.',
+    );
+    try {
+      setHandwritingStatus(await api.getInkRecognitionStatus(activeVault.id));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConfirmEnableHandwriting = async (): Promise<void> => {
+    if (!activeVault) return;
+    setPendingHandwritingConfirm(false);
+    await runVaultPatch(
+      'handwritingRecognition',
+      { handwritingRecognitionEnabled: true },
+      'Handwriting recognition enabled. Existing ink notebook pages are backfilling in the background.',
+    );
+    try {
+      setHandwritingStatus(await api.getInkRecognitionStatus(activeVault.id));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleBackfillHandwriting = async (): Promise<void> => {
+    if (!activeVault) return;
+    setBusyKey('handwritingBackfill');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.recognizeInkNotebook(activeVault.id, { backfill: true });
+      setHandwritingStatus(await api.getInkRecognitionStatus(activeVault.id));
+      setNotice(
+        res.queued && res.queued > 0
+          ? `Queued ${res.queued} ink notebook ${res.queued === 1 ? 'page' : 'pages'} for background recognition.`
+          : 'All existing ink notebook pages are already up to date.',
+      );
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not backfill ink notebooks.');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleRetryIndexing = async (): Promise<void> => {
@@ -522,6 +605,114 @@ export function VaultSettingsView({
               </div>
             </div>
           )}
+        </VaultSettingsSection>
+
+        <VaultSettingsSection
+          title="Handwriting recognition (Ink notebooks)"
+          icon="pen-tool"
+          desc="Transcribes handwritten ink notebook strokes into searchable Markdown anchored to planner dates, time slots, and sections. Off by default per vault; cropped ink images and recognized text are never logged."
+        >
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-handwriting-toggle">
+                  Enable handwriting recognition
+                </label>
+                <p className="transport-hint">
+                  When off, zero page images are ever sent to any model for this vault.
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <select
+                  id="vault-settings-handwriting-toggle"
+                  className="settings-select"
+                  data-testid="vault-settings-handwriting-toggle"
+                  value={activeVault.handwritingRecognitionEnabled ? 'on' : 'off'}
+                  disabled={busyKey === 'handwritingRecognition'}
+                  onChange={(e) => void handleToggleHandwritingRecognition(e.target.value === 'on')}
+                >
+                  <option value="off">Off (private, local ink only)</option>
+                  <option value="on">On (send changed ink crops to Handwriting model)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="vault-settings-status-card" data-testid="vault-settings-handwriting-status">
+              <div className="vault-settings-status-head">
+                <span
+                  className={`vault-settings-pill tone-${
+                    !activeVault.handwritingRecognitionEnabled
+                      ? 'muted'
+                      : !handwritingStatus?.configured
+                        ? 'warn'
+                        : handwritingStatus.state === 'error'
+                          ? 'warn'
+                          : handwritingStatus.state === 'running'
+                            ? 'info'
+                            : 'ok'
+                  }`}
+                >
+                  {!activeVault.handwritingRecognitionEnabled
+                    ? 'Off'
+                    : !handwritingStatus?.configured
+                      ? 'Model not configured'
+                      : handwritingStatus.state === 'running'
+                        ? `Recognizing (${handwritingStatus.pendingPages} queued)…`
+                        : handwritingStatus.state === 'error'
+                          ? 'Error'
+                          : 'Ready'}
+                </span>
+                <span className="vault-settings-status-counts">
+                  {handwritingStatus
+                    ? `${handwritingStatus.recognizedPages} ${handwritingStatus.recognizedPages === 1 ? 'page' : 'pages'} · ${handwritingStatus.recognizedGroups} recognized ${handwritingStatus.recognizedGroups === 1 ? 'group' : 'groups'}`
+                    : 'Loading…'}
+                </span>
+              </div>
+
+              {handwritingStatus?.configured ? (
+                <p className="transport-hint" style={{ margin: '8px 0 0' }}>
+                  Provider: <strong>{handwritingStatus.providerLabel}</strong> · Endpoint:{' '}
+                  <code>{handwritingStatus.providerBaseUrl}</code> · Model:{' '}
+                  <code>{handwritingStatus.modelLabel}</code>
+                </p>
+              ) : (
+                <p className="transport-hint" style={{ margin: '8px 0 0' }}>
+                  No image-capable Handwriting model selected yet. Configure one in{' '}
+                  <a href={hashForCurrentHost({ name: 'providers' })}>
+                    Settings → Providers and Models
+                  </a>
+                  .
+                </p>
+              )}
+
+              {activeVault.handwritingRecognitionEnabled && handwritingStatus?.lastError && (
+                <div className="vault-settings-degraded-box" role="status">
+                  {handwritingStatus.lastError}
+                </div>
+              )}
+
+              {activeVault.handwritingRecognitionEnabled && handwritingStatus?.configured && (
+                <div className="vault-settings-status-actions">
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    data-testid="vault-settings-handwriting-backfill"
+                    disabled={busyKey !== null}
+                    onClick={() => void handleBackfillHandwriting()}
+                  >
+                    <Icon
+                      name="rotate"
+                      size={13}
+                      className={busyKey === 'handwritingBackfill' ? 'spin' : undefined}
+                    />
+                    <span>Backfill existing pages</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         </VaultSettingsSection>
 
         <VaultSettingsSection
@@ -999,6 +1190,27 @@ export function VaultSettingsView({
           busy={busyKey === 'indexMode'}
           onConfirm={() => void handleConfirmEnableEmbeddings()}
           onCancel={() => setPendingEmbeddingsConfirm(false)}
+        />
+      )}
+
+      {pendingHandwritingConfirm && (
+        <ConfirmDialog
+          title={`Enable handwriting recognition for ${activeVault.name}?`}
+          body={
+            handwritingStatus?.configured
+              ? `Turning on handwriting recognition sends cropped handwritten ink images and page layout context ` +
+                `(dates, schedule time slots, section headers) from ink notebooks in this vault to ` +
+                `${handwritingStatus.providerLabel} (${handwritingStatus.providerBaseUrl}) using model ` +
+                `${handwritingStatus.modelLabel}. Existing written notebook pages will be backfilled in the background. ` +
+                `Page images and recognized text are never logged.`
+              : `No image-capable Handwriting model is configured yet in Settings → Providers and Models. ` +
+                `Enabling this now marks the vault ready, and recognition will begin once you select a Handwriting model.`
+          }
+          confirmLabel={busyKey === 'handwritingRecognition' ? 'Enabling…' : 'Enable recognition'}
+          danger={false}
+          busy={busyKey === 'handwritingRecognition'}
+          onConfirm={() => void handleConfirmEnableHandwriting()}
+          onCancel={() => setPendingHandwritingConfirm(false)}
         />
       )}
     </div>

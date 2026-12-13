@@ -41,9 +41,12 @@ export interface NoteViewComponentProps {
   onNavigateNote?: (targetPath: string, heading?: string) => void;
   onShowMarkdown?: () => void;
   onShowSource?: () => void;
-  /** PA-297: Optional initial page or date deep link (e.g. `?date=today` or `?page=3`). */
+  /** PA-297 / PA-298: Optional initial page, date, or highlighted ink group deep link (`?page=3&highlight=g_...`). */
   initialPage?: number;
   initialDate?: string;
+  initialHighlightGroupId?: string;
+  /** Monotonic sequence bumped on repeated search-hit jumps to the same notebook/group. */
+  notebookJumpSeq?: number;
   /** PA-297: Reports active ink page metadata/date/view to the Vault AI composer chip. */
   onNotebookPageContextChange?: (ctx: NotebookPagePromptContext | null) => void;
   /** PA-297: Opens Vault Ask AI panel with a cropped lasso image staged cleanly. */
