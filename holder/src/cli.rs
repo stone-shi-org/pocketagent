@@ -13,6 +13,36 @@ pub struct HolderConfig {
     pub exit_retention_secs: u64,
     pub max_processes: usize,
     pub log_level: LogLevel,
+    /// Internal: memory-only state fd passed across `execve` during in-place upgrade.
+    pub handoff_fd: Option<i32>,
+    /// Internal: inherited Unix listening socket fd passed across `execve`.
+    pub listener_fd: Option<i32>,
+    /// Optional cap on advertised wire protocol max (for oldest-supported-holder compat testing).
+    pub compat_protocol_max: Option<u32>,
+    /// Optional advertised version override for upgrade/compat testing (never propagated across execve).
+    pub compat_version: Option<String>,
+}
+
+impl HolderConfig {
+    /// Builds CLI args for `execve` handoff preserving all daemon configuration flags.
+    pub fn to_exec_args(&self, handoff_fd: i32, listener_fd: i32) -> Vec<String> {
+        vec![
+            "--socket".to_string(),
+            self.socket_path.to_string_lossy().into_owned(),
+            "--buffer-bytes".to_string(),
+            self.buffer_bytes.to_string(),
+            "--exit-retention-secs".to_string(),
+            self.exit_retention_secs.to_string(),
+            "--max-processes".to_string(),
+            self.max_processes.to_string(),
+            "--log-level".to_string(),
+            self.log_level.as_str().to_string(),
+            "--handoff-fd".to_string(),
+            handoff_fd.to_string(),
+            "--listener-fd".to_string(),
+            listener_fd.to_string(),
+        ]
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +50,7 @@ pub enum CliAction {
     Run(HolderConfig),
     PrintHelp,
     PrintVersion,
+    SelfTest,
 }
 
 impl PartialEq for HolderConfig {
@@ -29,6 +60,10 @@ impl PartialEq for HolderConfig {
             && self.exit_retention_secs == other.exit_retention_secs
             && self.max_processes == other.max_processes
             && self.log_level == other.log_level
+            && self.handoff_fd == other.handoff_fd
+            && self.listener_fd == other.listener_fd
+            && self.compat_protocol_max == other.compat_protocol_max
+            && self.compat_version == other.compat_version
     }
 }
 impl Eq for HolderConfig {}
@@ -72,6 +107,7 @@ OPTIONS:
   --exit-retention-secs <SECS>   How long exited process status/buffer is retained (default: {DEFAULT_EXIT_RETENTION_SECS})
   --max-processes <COUNT>        Safety cap on concurrent live processes (default: {DEFAULT_MAX_PROCESSES})
   --log-level <LEVEL>            error | warn | info | debug (default: info)
+  --self-test                    Verify binary & memory handoff support and exit
   -V, --version                  Print version and protocol range
   -h, --help                     Print help
 
@@ -94,6 +130,10 @@ where
     let mut exit_retention_secs = DEFAULT_EXIT_RETENTION_SECS;
     let mut max_processes = DEFAULT_MAX_PROCESSES;
     let mut log_level = LogLevel::Info;
+    let mut handoff_fd: Option<i32> = None;
+    let mut listener_fd: Option<i32> = None;
+    let mut compat_protocol_max: Option<u32> = None;
+    let mut compat_version: Option<String> = None;
 
     let mut iter = args.into_iter();
     // Skip argv[0]
@@ -104,6 +144,7 @@ where
         match arg {
             "-h" | "--help" => return Ok(CliAction::PrintHelp),
             "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "--self-test" => return Ok(CliAction::SelfTest),
             "--socket" => {
                 let v = iter
                     .next()
@@ -157,6 +198,57 @@ where
                 log_level = LogLevel::parse(v.as_ref())
                     .ok_or_else(|| format!("invalid --log-level: {}", v.as_ref()))?;
             }
+            "--handoff-fd" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--handoff-fd requires a file descriptor".to_string())?;
+                let fd: i32 = v
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid --handoff-fd: {}", v.as_ref()))?;
+                if fd < 3 {
+                    return Err("--handoff-fd must be >= 3".to_string());
+                }
+                handoff_fd = Some(fd);
+            }
+            "--listener-fd" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--listener-fd requires a file descriptor".to_string())?;
+                let fd: i32 = v
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid --listener-fd: {}", v.as_ref()))?;
+                if fd < 3 {
+                    return Err("--listener-fd must be >= 3".to_string());
+                }
+                listener_fd = Some(fd);
+            }
+            "--compat-protocol-max" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--compat-protocol-max requires an integer".to_string())?;
+                let p: u32 = v
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid --compat-protocol-max: {}", v.as_ref()))?;
+                if p < PROTOCOL_MIN || p > PROTOCOL_MAX {
+                    return Err(format!(
+                        "--compat-protocol-max must be between {PROTOCOL_MIN} and {PROTOCOL_MAX}"
+                    ));
+                }
+                compat_protocol_max = Some(p);
+            }
+            "--compat-version" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--compat-version requires a semver string".to_string())?;
+                let trimmed = v.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--compat-version cannot be empty".to_string());
+                }
+                compat_version = Some(trimmed.to_string());
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -169,6 +261,10 @@ where
         exit_retention_secs,
         max_processes,
         log_level,
+        handoff_fd,
+        listener_fd,
+        compat_protocol_max,
+        compat_version,
     }))
 }
 
@@ -201,8 +297,40 @@ mod tests {
                 exit_retention_secs: 120,
                 max_processes: 16,
                 log_level: LogLevel::Debug,
+                handoff_fd: None,
+                listener_fd: None,
+                compat_protocol_max: None,
+                compat_version: None,
             })
         );
+    }
+
+    #[test]
+    fn parses_self_test_and_handoff_flags() {
+        assert_eq!(
+            parse_args(["pa-holder", "--self-test"]).expect("self-test"),
+            CliAction::SelfTest
+        );
+        let action = parse_args([
+            "pa-holder",
+            "--socket",
+            "/tmp/test/holder.sock",
+            "--handoff-fd",
+            "7",
+            "--listener-fd",
+            "8",
+            "--compat-protocol-max",
+            "1",
+        ])
+        .expect("handoff args");
+        match action {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.handoff_fd, Some(7));
+                assert_eq!(cfg.listener_fd, Some(8));
+                assert_eq!(cfg.compat_protocol_max, Some(1));
+            }
+            _ => panic!("expected Run"),
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use pa_holder::cli::{help_text, parse_args, version_text, CliAction};
+use pa_holder::handoff::run_local_self_test;
 use pa_holder::log::Logger;
 use pa_holder::server::HolderServer;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,20 +38,70 @@ fn main() {
             println!("{}", version_text());
             return;
         }
+        CliAction::SelfTest => match run_local_self_test() {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("serialize self-test report")
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("pa-holder self-test failed: {err}");
+                std::process::exit(1);
+            }
+        },
         CliAction::Run(config) => {
             install_signal_handlers();
             let logger = Logger::stderr(config.log_level);
-            let server = match HolderServer::bind(&config, logger.clone()) {
-                Ok(s) => s,
-                Err(err) => {
-                    logger.error(
-                        "holder_bind_failed",
-                        serde_json::json!({
-                            "socket": config.socket_path.to_string_lossy(),
-                            "error": err.to_string(),
-                        }),
-                    );
-                    std::process::exit(1);
+            let server = if let Some(handoff_fd) = config.handoff_fd {
+                match HolderServer::restore_from_handoff(
+                    &config,
+                    handoff_fd,
+                    config.listener_fd,
+                    logger.clone(),
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        logger.error(
+                            "holder_handoff_import_failed",
+                            serde_json::json!({
+                                "socket": config.socket_path.to_string_lossy(),
+                                "error": err.to_string(),
+                            }),
+                        );
+                        match HolderServer::bind_after_failed_handoff(
+                            &config,
+                            config.listener_fd,
+                            logger.clone(),
+                        ) {
+                            Ok(s) => s,
+                            Err(bind_err) => {
+                                logger.error(
+                                    "holder_bind_failed",
+                                    serde_json::json!({
+                                        "socket": config.socket_path.to_string_lossy(),
+                                        "error": bind_err.to_string(),
+                                    }),
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+            } else {
+                match HolderServer::bind(&config, logger.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        logger.error(
+                            "holder_bind_failed",
+                            serde_json::json!({
+                                "socket": config.socket_path.to_string_lossy(),
+                                "error": err.to_string(),
+                            }),
+                        );
+                        std::process::exit(1);
+                    }
                 }
             };
 
@@ -69,6 +120,11 @@ fn main() {
                     serde_json::json!({ "error": err.to_string() }),
                 );
                 std::process::exit(1);
+            }
+
+            let code = server.shutdown_exit_code();
+            if code != 0 {
+                std::process::exit(code);
             }
         }
     }

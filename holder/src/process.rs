@@ -1,4 +1,9 @@
 use crate::buffer::RingBuffer;
+use crate::cli::HolderConfig;
+use crate::handoff::{
+    set_cloexec, set_nonblocking, HandoffProcess, HandoffRingBuffer, HandoffState,
+    HANDOFF_STATE_VERSION, HANDOFF_STATE_VERSION_MAX, HANDOFF_STATE_VERSION_MIN,
+};
 use crate::log::{safe_exe_name, Logger};
 use crate::protocol::{
     parse_signal, signal_name, EventPayload, OutputStream, ProcessSummary, ServerFrame, SpawnMode,
@@ -7,12 +12,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::os::unix::io::{IntoRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const READ_CHUNK_SIZE: usize = 16 * 1024;
@@ -48,6 +54,8 @@ struct ActiveSubscriber {
 struct ProcessState {
     buffer: RingBuffer,
     subscriber: Option<ActiveSubscriber>,
+    /// Set once `waitpid` reaps the process while waiting briefly for stdout/stderr EOF.
+    pending_exit: Option<(Option<i32>, Option<String>, Instant)>,
     exited: bool,
     exit_code: Option<i32>,
     signal: Option<String>,
@@ -60,8 +68,32 @@ struct ManagedProcess {
     label: Option<String>,
     pid: u32,
     started_at_ms: u64,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin_fd: Mutex<Option<RawFd>>,
+    stdout_fd: Mutex<Option<RawFd>>,
+    stderr_fd: Mutex<Option<RawFd>>,
+    stdout_eof: AtomicBool,
+    stderr_eof: AtomicBool,
     state: Mutex<ProcessState>,
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.stdin_fd.lock() {
+            if let Some(fd) = g.take() {
+                unsafe { libc::close(fd) };
+            }
+        }
+        if let Ok(mut g) = self.stdout_fd.lock() {
+            if let Some(fd) = g.take() {
+                unsafe { libc::close(fd) };
+            }
+        }
+        if let Ok(mut g) = self.stderr_fd.lock() {
+            if let Some(fd) = g.take() {
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
 }
 
 pub struct SpawnOutcome {
@@ -69,6 +101,11 @@ pub struct SpawnOutcome {
     pub pid: u32,
     pub label: Option<String>,
     pub seq: u64,
+}
+
+struct WorkerHandles {
+    io_thread: JoinHandle<()>,
+    reaper_thread: JoinHandle<()>,
 }
 
 pub struct ProcessManager {
@@ -80,6 +117,39 @@ pub struct ProcessManager {
     exit_retention: Duration,
     max_processes: usize,
     logger: Logger,
+    wake_read_fd: RawFd,
+    wake_write_fd: RawFd,
+    workers_stop: AtomicBool,
+    workers: Mutex<Option<WorkerHandles>>,
+}
+
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        self.stop_workers();
+        if self.wake_read_fd >= 0 {
+            unsafe { libc::close(self.wake_read_fd) };
+        }
+        if self.wake_write_fd >= 0 {
+            unsafe { libc::close(self.wake_write_fd) };
+        }
+    }
+}
+
+fn create_wake_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in fds {
+        if let Err(err) = set_cloexec(fd, true).and_then(|_| set_nonblocking(fd, true)) {
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(err);
+        }
+    }
+    Ok((fds[0], fds[1]))
 }
 
 impl ProcessManager {
@@ -88,8 +158,10 @@ impl ProcessManager {
         exit_retention: Duration,
         max_processes: usize,
         logger: Logger,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        let (wake_read_fd, wake_write_fd) =
+            create_wake_pipe().expect("failed to create holder wake pipe");
+        let mgr = Arc::new(Self {
             processes: Mutex::new(HashMap::new()),
             next_proc_seq: AtomicU64::new(1),
             next_attach_id: AtomicU64::new(1),
@@ -98,7 +170,525 @@ impl ProcessManager {
             exit_retention,
             max_processes,
             logger,
+            wake_read_fd,
+            wake_write_fd,
+            workers_stop: AtomicBool::new(false),
+            workers: Mutex::new(None),
+        });
+        mgr.start_workers();
+        mgr
+    }
+
+    /// Reconstructs a `ProcessManager` from serialized in-memory handoff state
+    /// after an `execve` upgrade, re-arming `FD_CLOEXEC` and `O_NONBLOCK` on all
+    /// inherited child pipe fds and starting the I/O + reaper loops immediately.
+    pub fn from_handoff(
+        state: HandoffState,
+        config: &HolderConfig,
+        logger: Logger,
+    ) -> io::Result<(Arc<Self>, usize)> {
+        if state.state_version < HANDOFF_STATE_VERSION_MIN
+            || state.state_version > HANDOFF_STATE_VERSION_MAX
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported handoff state version {} (supported {}..={})",
+                    state.state_version, HANDOFF_STATE_VERSION_MIN, HANDOFF_STATE_VERSION_MAX
+                ),
+            ));
         }
+
+        let (wake_read_fd, wake_write_fd) = create_wake_pipe()?;
+        let retention = Duration::from_secs(config.exit_retention_secs);
+        let now_wall = now_ms();
+        let now_mono = Instant::now();
+        let mut map: HashMap<String, Arc<ManagedProcess>> = HashMap::new();
+        let mut live_kept = 0usize;
+
+        for hp in state.processes {
+            let mut stdin_fd = hp.stdin_fd;
+            let mut stdout_fd = hp.stdout_fd;
+            let mut stderr_fd = hp.stderr_fd;
+
+            let exited_at = if hp.exited {
+                // Ensure no stray fds remain attached to already-exited records.
+                stdin_fd = None;
+                stdout_fd = None;
+                stderr_fd = None;
+                let elapsed_ms = hp
+                    .exited_at_ms
+                    .map(|ts| now_wall.saturating_sub(ts))
+                    .unwrap_or(0);
+                if elapsed_ms >= retention.as_millis() as u64 {
+                    continue;
+                }
+                Some(
+                    now_mono
+                        .checked_sub(Duration::from_millis(elapsed_ms))
+                        .unwrap_or(now_mono),
+                )
+            } else {
+                // Re-arm FD_CLOEXEC on every inherited child pipe so future spawns
+                // cannot leak sibling pipes, and ensure O_NONBLOCK on read pipes.
+                if let Some(fd) = stdin_fd {
+                    set_cloexec(fd, true)?;
+                }
+                if let Some(fd) = stdout_fd {
+                    set_cloexec(fd, true)?;
+                    set_nonblocking(fd, true)?;
+                }
+                if let Some(fd) = stderr_fd {
+                    set_cloexec(fd, true)?;
+                    set_nonblocking(fd, true)?;
+                }
+                live_kept += 1;
+                None
+            };
+
+            let buffer = hp.buffer.into_ring_buffer()?;
+            let managed = Arc::new(ManagedProcess {
+                id: hp.id.clone(),
+                label: hp.label,
+                pid: hp.pid,
+                started_at_ms: hp.started_at_ms,
+                stdin_fd: Mutex::new(stdin_fd),
+                stdout_fd: Mutex::new(stdout_fd),
+                stderr_fd: Mutex::new(stderr_fd),
+                stdout_eof: AtomicBool::new(stdout_fd.is_none()),
+                stderr_eof: AtomicBool::new(stderr_fd.is_none()),
+                state: Mutex::new(ProcessState {
+                    buffer,
+                    subscriber: None,
+                    pending_exit: None,
+                    exited: hp.exited,
+                    exit_code: hp.exit_code,
+                    signal: hp.signal,
+                    exited_at,
+                    exited_at_ms: hp.exited_at_ms,
+                }),
+            });
+            map.insert(hp.id, managed);
+        }
+
+        let mgr = Arc::new(Self {
+            processes: Mutex::new(map),
+            next_proc_seq: AtomicU64::new(state.next_proc_seq.max(1)),
+            next_attach_id: AtomicU64::new(state.next_attach_id.max(1)),
+            run_nonce: state.run_nonce,
+            buffer_bytes: config.buffer_bytes,
+            exit_retention: retention,
+            max_processes: config.max_processes,
+            logger,
+            wake_read_fd,
+            wake_write_fd,
+            workers_stop: AtomicBool::new(false),
+            workers: Mutex::new(None),
+        });
+        mgr.start_workers();
+        Ok((mgr, live_kept))
+    }
+
+    pub fn start_workers(self: &Arc<Self>) {
+        let mut guard = self.workers.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        self.workers_stop.store(false, Ordering::SeqCst);
+        self.drain_wake_pipe();
+
+        let io_mgr = Arc::clone(self);
+        let io_thread = thread::spawn(move || {
+            io_mgr.io_loop();
+        });
+
+        let reaper_mgr = Arc::clone(self);
+        let reaper_thread = thread::spawn(move || {
+            reaper_mgr.reaper_loop();
+        });
+
+        *guard = Some(WorkerHandles {
+            io_thread,
+            reaper_thread,
+        });
+    }
+
+    pub fn stop_workers(&self) {
+        self.workers_stop.store(true, Ordering::SeqCst);
+        self.wake_io();
+        let handles = { self.workers.lock().unwrap().take() };
+        if let Some(h) = handles {
+            let _ = h.io_thread.join();
+            let _ = h.reaper_thread.join();
+        }
+    }
+
+    fn wake_io(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            libc::write(
+                self.wake_write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            );
+        }
+    }
+
+    fn drain_wake_pipe(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let rc = unsafe {
+                libc::read(
+                    self.wake_read_fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if rc <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn io_loop(&self) {
+        while !self.workers_stop.load(Ordering::Relaxed) {
+            let pipe_entries: Vec<(Arc<ManagedProcess>, OutputStream, RawFd)> = {
+                let map = self.processes.lock().unwrap();
+                let mut entries = Vec::new();
+                for proc in map.values() {
+                    if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
+                        entries.push((Arc::clone(proc), OutputStream::Stdout, fd));
+                    }
+                    if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
+                        entries.push((Arc::clone(proc), OutputStream::Stderr, fd));
+                    }
+                }
+                entries
+            };
+
+            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(pipe_entries.len() + 1);
+            pollfds.push(libc::pollfd {
+                fd: self.wake_read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for (_, _, fd) in &pipe_entries {
+                pollfds.push(libc::pollfd {
+                    fd: *fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            let rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    50,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                self.drain_wake_pipe();
+            }
+
+            for (idx, (proc, stream, fd)) in pipe_entries.into_iter().enumerate() {
+                let revents = pollfds[idx + 1].revents;
+                if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                {
+                    self.drain_pipe_nonblocking(&proc, stream, fd);
+                }
+            }
+        }
+    }
+
+    fn drain_pipe_nonblocking(&self, proc: &ManagedProcess, stream: OutputStream, fd: RawFd) {
+        let mut buf = [0u8; READ_CHUNK_SIZE];
+        loop {
+            let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+            if rc > 0 {
+                let data = buf[..(rc as usize)].to_vec();
+                let mut state = proc.state.lock().unwrap();
+                let seq = state.buffer.append(stream, data.clone());
+                if let Some(sub) = &state.subscriber {
+                    let frame = ServerFrame::Event {
+                        payload: EventPayload::Output {
+                            id: proc.id.clone(),
+                            stream,
+                            seq,
+                            data: BASE64.encode(&data),
+                            replay: false,
+                        },
+                    };
+                    if sub.tx.send(frame).is_err() {
+                        state.subscriber = None;
+                    }
+                }
+            } else if rc == 0 {
+                self.close_read_pipe(proc, stream, fd);
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                self.close_read_pipe(proc, stream, fd);
+                break;
+            }
+        }
+    }
+
+    fn close_read_pipe(&self, proc: &ManagedProcess, stream: OutputStream, expected_fd: RawFd) {
+        let slot = match stream {
+            OutputStream::Stdout => &proc.stdout_fd,
+            OutputStream::Stderr => &proc.stderr_fd,
+        };
+        let closed = {
+            let mut guard = slot.lock().unwrap();
+            if *guard == Some(expected_fd) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if closed {
+            unsafe { libc::close(expected_fd) };
+        }
+        match stream {
+            OutputStream::Stdout => proc.stdout_eof.store(true, Ordering::Release),
+            OutputStream::Stderr => proc.stderr_eof.store(true, Ordering::Release),
+        }
+    }
+
+    fn reaper_loop(&self) {
+        while !self.workers_stop.load(Ordering::Relaxed) {
+            self.reap_once();
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn reap_once(&self) {
+        let candidates: Vec<Arc<ManagedProcess>> = {
+            let map = self.processes.lock().unwrap();
+            map.values()
+                .filter(|p| !p.state.lock().unwrap().exited)
+                .cloned()
+                .collect()
+        };
+
+        for proc in candidates {
+            let has_pending = proc.state.lock().unwrap().pending_exit.is_some();
+            if !has_pending {
+                let mut status: libc::c_int = 0;
+                let rc = unsafe {
+                    libc::waitpid(proc.pid as libc::pid_t, &mut status, libc::WNOHANG)
+                };
+                if rc == proc.pid as libc::pid_t {
+                    let (exit_code, signal) = decode_wait_status(status);
+                    let mut state = proc.state.lock().unwrap();
+                    if !state.exited && state.pending_exit.is_none() {
+                        state.pending_exit = Some((exit_code, signal, Instant::now()));
+                    }
+                } else if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ECHILD) {
+                        let mut state = proc.state.lock().unwrap();
+                        if !state.exited && state.pending_exit.is_none() {
+                            state.pending_exit = Some((None, None, Instant::now()));
+                        }
+                    }
+                }
+            }
+
+            let should_finalize = {
+                let state = proc.state.lock().unwrap();
+                if state.exited {
+                    false
+                } else if let Some((_, _, detected_at)) = &state.pending_exit {
+                    (proc.stdout_eof.load(Ordering::Acquire)
+                        && proc.stderr_eof.load(Ordering::Acquire))
+                        || detected_at.elapsed() >= PIPE_DRAIN_WAIT
+                } else {
+                    false
+                }
+            };
+
+            if should_finalize {
+                // Close stdin once the process has exited.
+                if let Ok(mut guard) = proc.stdin_fd.lock() {
+                    if let Some(fd) = guard.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+                let exit_ts = now_ms();
+                let (exit_code, signal) = {
+                    let mut state = proc.state.lock().unwrap();
+                    if state.exited {
+                        continue;
+                    }
+                    let (ec, sig) = state
+                        .pending_exit
+                        .take()
+                        .map(|(c, s, _)| (c, s))
+                        .unwrap_or((None, None));
+                    state.exited = true;
+                    state.exit_code = ec;
+                    state.signal = sig.clone();
+                    state.exited_at = Some(Instant::now());
+                    state.exited_at_ms = Some(exit_ts);
+                    if let Some(sub) = &state.subscriber {
+                        let _ = sub.tx.send(ServerFrame::Event {
+                            payload: EventPayload::Exit {
+                                id: proc.id.clone(),
+                                exit_code: ec,
+                                signal: sig.clone(),
+                            },
+                        });
+                    }
+                    (ec, sig)
+                };
+
+                self.logger.info(
+                    "process_exit",
+                    json!({
+                        "id": proc.id,
+                        "pid": proc.pid,
+                        "exitCode": exit_code,
+                        "signal": signal,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Quiesces background I/O and reaper threads, drains any immediately ready
+    /// pipe data / child exits, and exports the complete versioned `HandoffState`
+    /// plus the list of live child pipe fds whose `FD_CLOEXEC` must be cleared
+    /// across `execve`.
+    pub fn export_handoff(
+        &self,
+        listener_fd: Option<RawFd>,
+        from_version: &str,
+    ) -> (HandoffState, Vec<RawFd>) {
+        self.stop_workers();
+        self.prune_expired();
+
+        // Final non-blocking drain pass while workers are stopped so zero
+        // ready bytes are left sitting in pipes ahead of serialization.
+        let procs: Vec<Arc<ManagedProcess>> = {
+            let map = self.processes.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for proc in &procs {
+            if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
+                self.drain_pipe_nonblocking(proc, OutputStream::Stdout, fd);
+            }
+            if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
+                self.drain_pipe_nonblocking(proc, OutputStream::Stderr, fd);
+            }
+        }
+        self.reap_once();
+
+        // If any process was already reaped by `waitpid` (`pending_exit`) while
+        // waiting on pipe drain, finalize it now so its exit code / signal is
+        // never lost across `execve` (the new image cannot waitpid it again).
+        for proc in &procs {
+            let needs_finalize = {
+                let st = proc.state.lock().unwrap();
+                !st.exited && st.pending_exit.is_some()
+            };
+            if needs_finalize {
+                if let Ok(mut g) = proc.stdin_fd.lock() {
+                    if let Some(fd) = g.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+                let exit_ts = now_ms();
+                let mut st = proc.state.lock().unwrap();
+                if !st.exited {
+                    let (ec, sig) = st
+                        .pending_exit
+                        .take()
+                        .map(|(c, s, _)| (c, s))
+                        .unwrap_or((None, None));
+                    st.exited = true;
+                    st.exit_code = ec;
+                    st.signal = sig;
+                    st.exited_at = Some(Instant::now());
+                    st.exited_at_ms = Some(exit_ts);
+                }
+            }
+        }
+
+        let map = self.processes.lock().unwrap();
+        let mut exported = Vec::with_capacity(map.len());
+        let mut keep_fds = Vec::new();
+
+        for proc in map.values() {
+            let state = proc.state.lock().unwrap();
+            let (stdin_fd, stdout_fd, stderr_fd) = if state.exited {
+                (None, None, None)
+            } else {
+                let i = *proc.stdin_fd.lock().unwrap();
+                let o = *proc.stdout_fd.lock().unwrap();
+                let e = *proc.stderr_fd.lock().unwrap();
+                if let Some(fd) = i {
+                    keep_fds.push(fd);
+                }
+                if let Some(fd) = o {
+                    keep_fds.push(fd);
+                }
+                if let Some(fd) = e {
+                    keep_fds.push(fd);
+                }
+                (i, o, e)
+            };
+
+            exported.push(HandoffProcess {
+                id: proc.id.clone(),
+                label: proc.label.clone(),
+                pid: proc.pid,
+                started_at_ms: proc.started_at_ms,
+                stdin_fd,
+                stdout_fd,
+                stderr_fd,
+                exited: state.exited,
+                exit_code: state.exit_code,
+                signal: state.signal.clone(),
+                exited_at_ms: state.exited_at_ms,
+                buffer: HandoffRingBuffer::from_ring_buffer(&state.buffer),
+            });
+        }
+
+        let handoff = HandoffState {
+            state_version: HANDOFF_STATE_VERSION,
+            from_version: from_version.to_string(),
+            listener_fd,
+            run_nonce: self.run_nonce,
+            next_proc_seq: self.next_proc_seq.load(Ordering::Relaxed),
+            next_attach_id: self.next_attach_id.load(Ordering::Relaxed),
+            buffer_bytes: self.buffer_bytes,
+            exit_retention_secs: self.exit_retention.as_secs(),
+            max_processes: self.max_processes,
+            processes: exported,
+        };
+
+        (handoff, keep_fds)
     }
 
     pub fn buffer_bytes(&self) -> usize {
@@ -137,7 +727,8 @@ impl ProcessManager {
             true
         });
         for id in removed_ids {
-            self.logger.debug("exit_retention_pruned", json!({ "id": id }));
+            self.logger
+                .debug("exit_retention_pruned", json!({ "id": id }));
         }
     }
 
@@ -210,9 +801,23 @@ impl ProcessManager {
         })?;
 
         let pid = child.id();
-        let child_stdin = child.stdin.take();
-        let child_stdout = child.stdout.take();
-        let child_stderr = child.stderr.take();
+        let stdin_fd = child.stdin.take().map(|s| s.into_raw_fd());
+        let stdout_fd = child.stdout.take().map(|s| s.into_raw_fd());
+        let stderr_fd = child.stderr.take().map(|s| s.into_raw_fd());
+
+        // Ensure FD_CLOEXEC on all child pipes and O_NONBLOCK on stdout/stderr
+        // so the unified poll loop never blocks.
+        if let Some(fd) = stdin_fd {
+            let _ = set_cloexec(fd, true);
+        }
+        if let Some(fd) = stdout_fd {
+            let _ = set_cloexec(fd, true);
+            let _ = set_nonblocking(fd, true);
+        }
+        if let Some(fd) = stderr_fd {
+            let _ = set_cloexec(fd, true);
+            let _ = set_nonblocking(fd, true);
+        }
 
         let seq_num = self.next_proc_seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("hproc-{:x}-{seq_num}", self.run_nonce);
@@ -223,10 +828,15 @@ impl ProcessManager {
             label: label.clone(),
             pid,
             started_at_ms,
-            stdin: Mutex::new(child_stdin),
+            stdin_fd: Mutex::new(stdin_fd),
+            stdout_fd: Mutex::new(stdout_fd),
+            stderr_fd: Mutex::new(stderr_fd),
+            stdout_eof: AtomicBool::new(stdout_fd.is_none()),
+            stderr_eof: AtomicBool::new(stderr_fd.is_none()),
             state: Mutex::new(ProcessState {
                 buffer: RingBuffer::new(self.buffer_bytes),
                 subscriber: None,
+                pending_exit: None,
                 exited: false,
                 exit_code: None,
                 signal: None,
@@ -260,6 +870,9 @@ impl ProcessManager {
             }
         }
 
+        // Wake the poll loop immediately so it starts watching the new pipes.
+        self.wake_io();
+
         // Lifecycle-only log: executable basename only, never argv[1..] or env.
         self.logger.info(
             "process_spawn",
@@ -271,77 +884,6 @@ impl ProcessManager {
                 "label": label,
             }),
         );
-
-        let (stdout_done_tx, stdout_done_rx) = mpsc::channel::<()>();
-        if let Some(stdout) = child_stdout {
-            let proc_ref = Arc::clone(&managed);
-            thread::spawn(move || {
-                pump_stream(proc_ref, OutputStream::Stdout, stdout);
-                let _ = stdout_done_tx.send(());
-            });
-        } else {
-            let _ = stdout_done_tx.send(());
-        }
-
-        let (stderr_done_tx, stderr_done_rx) = mpsc::channel::<()>();
-        if let Some(stderr) = child_stderr {
-            let proc_ref = Arc::clone(&managed);
-            thread::spawn(move || {
-                pump_stream(proc_ref, OutputStream::Stderr, stderr);
-                let _ = stderr_done_tx.send(());
-            });
-        } else {
-            let _ = stderr_done_tx.send(());
-        }
-
-        let proc_ref = Arc::clone(&managed);
-        let logger = self.logger.clone();
-        thread::spawn(move || {
-            let status = child.wait();
-            // Wait briefly for stdout/stderr pipes to flush to EOF so every
-            // buffered byte is delivered before the `exit` event.
-            let _ = stdout_done_rx.recv_timeout(PIPE_DRAIN_WAIT);
-            let _ = stderr_done_rx.recv_timeout(PIPE_DRAIN_WAIT);
-
-            // Drop stdin handle once the process has exited.
-            if let Ok(mut guard) = proc_ref.stdin.lock() {
-                *guard = None;
-            }
-
-            let (exit_code, signal) = match status {
-                Ok(st) => (st.code(), st.signal().map(signal_name)),
-                Err(_) => (None, None),
-            };
-
-            let exit_ts = now_ms();
-            {
-                let mut state = proc_ref.state.lock().unwrap();
-                state.exited = true;
-                state.exit_code = exit_code;
-                state.signal = signal.clone();
-                state.exited_at = Some(Instant::now());
-                state.exited_at_ms = Some(exit_ts);
-                if let Some(sub) = &state.subscriber {
-                    let _ = sub.tx.send(ServerFrame::Event {
-                        payload: EventPayload::Exit {
-                            id: proc_ref.id.clone(),
-                            exit_code,
-                            signal: signal.clone(),
-                        },
-                    });
-                }
-            }
-
-            logger.info(
-                "process_exit",
-                json!({
-                    "id": proc_ref.id,
-                    "pid": proc_ref.pid,
-                    "exitCode": exit_code,
-                    "signal": signal,
-                }),
-            );
-        });
 
         Ok(SpawnOutcome {
             id,
@@ -510,16 +1052,31 @@ impl ProcessManager {
             ));
         }
 
-        let mut guard = proc.stdin.lock().unwrap();
-        let stdin = guard.as_mut().ok_or_else(|| {
+        let guard = proc.stdin_fd.lock().unwrap();
+        let fd = guard.ok_or_else(|| {
             ManagerError::new("stdin_closed", format!("stdin for {id} is already closed"))
         })?;
-        stdin.write_all(data).map_err(|err| {
-            ManagerError::new("write_failed", format!("failed writing stdin: {err}"))
-        })?;
-        stdin.flush().map_err(|err| {
-            ManagerError::new("write_failed", format!("failed flushing stdin: {err}"))
-        })?;
+        let mut written = 0usize;
+        while written < data.len() {
+            let rc = unsafe {
+                libc::write(
+                    fd,
+                    data[written..].as_ptr().cast::<libc::c_void>(),
+                    data.len() - written,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ManagerError::new(
+                    "write_failed",
+                    format!("failed writing stdin: {err}"),
+                ));
+            }
+            written += rc as usize;
+        }
         Ok(data.len())
     }
 
@@ -530,8 +1087,10 @@ impl ProcessManager {
         }
         .ok_or_else(|| ManagerError::new("not_found", format!("unknown process id: {id}")))?;
 
-        let mut guard = proc.stdin.lock().unwrap();
-        *guard = None;
+        let mut guard = proc.stdin_fd.lock().unwrap();
+        if let Some(fd) = guard.take() {
+            unsafe { libc::close(fd) };
+        }
         Ok(())
     }
 
@@ -640,6 +1199,7 @@ impl ProcessManager {
         };
 
         if live.is_empty() {
+            self.stop_workers();
             return;
         }
 
@@ -657,6 +1217,7 @@ impl ProcessManager {
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if live.iter().all(|p| p.state.lock().unwrap().exited) {
+                self.stop_workers();
                 return;
             }
             thread::sleep(Duration::from_millis(25));
@@ -673,39 +1234,20 @@ impl ProcessManager {
         let kill_deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < kill_deadline {
             if live.iter().all(|p| p.state.lock().unwrap().exited) {
-                return;
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
+        self.stop_workers();
     }
 }
 
-fn pump_stream<R: Read>(proc: Arc<ManagedProcess>, stream: OutputStream, mut reader: R) {
-    let mut buf = vec![0u8; READ_CHUNK_SIZE];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let data = buf[..n].to_vec();
-                let mut state = proc.state.lock().unwrap();
-                let seq = state.buffer.append(stream, data.clone());
-                if let Some(sub) = &state.subscriber {
-                    let frame = ServerFrame::Event {
-                        payload: EventPayload::Output {
-                            id: proc.id.clone(),
-                            stream,
-                            seq,
-                            data: BASE64.encode(&data),
-                            replay: false,
-                        },
-                    };
-                    if sub.tx.send(frame).is_err() {
-                        state.subscriber = None;
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+fn decode_wait_status(status: libc::c_int) -> (Option<i32>, Option<String>) {
+    if libc::WIFEXITED(status) {
+        (Some(libc::WEXITSTATUS(status)), None)
+    } else if libc::WIFSIGNALED(status) {
+        (None, Some(signal_name(libc::WTERMSIG(status))))
+    } else {
+        (None, None)
     }
 }

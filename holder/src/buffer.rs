@@ -99,6 +99,42 @@ impl RingBuffer {
         self.dropped_bytes
     }
 
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn chunks_iter(&self) -> impl Iterator<Item = &Chunk> {
+        self.chunks.iter()
+    }
+
+    /// Reconstructs a `RingBuffer` from serialized handoff state during an
+    /// in-place `execve` upgrade, preserving exact sequence numbers and
+    /// eviction/truncation counters.
+    pub fn from_parts(
+        max_bytes: usize,
+        chunks: Vec<Chunk>,
+        last_seq: u64,
+        dropped_chunks: u64,
+        dropped_bytes: u64,
+    ) -> Self {
+        let mut total_bytes = 0usize;
+        let mut deque = VecDeque::with_capacity(chunks.len());
+        for c in chunks {
+            total_bytes = total_bytes.saturating_add(c.data.len());
+            deque.push_back(c);
+        }
+        let mut buf = Self {
+            max_bytes: max_bytes.max(1),
+            chunks: deque,
+            total_bytes,
+            last_seq,
+            dropped_chunks,
+            dropped_bytes,
+        };
+        buf.evict();
+        buf
+    }
+
     pub fn replay_after(&self, after_seq: u64) -> ReplaySnapshot {
         let first_retained = self.first_retained_seq();
         let truncated = !self.chunks.is_empty() && after_seq.saturating_add(1) < first_retained;

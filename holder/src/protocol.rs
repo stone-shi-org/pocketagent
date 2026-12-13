@@ -2,11 +2,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Current wire protocol range supported by this holder binary.
-/// Protocol changes from here on must be strictly additive.
+/// Protocol changes from here on must be strictly additive:
+/// - v1: hello, spawn, attach, write, eof, signal, list, forget
+/// - v2: upgrade (in-place execve handoff), shutdown (idle-restart fallback),
+///       additive hello fields (supportsInPlaceUpgrade, lastUpgrade)
 pub const PROTOCOL_MIN: u32 = 1;
-pub const PROTOCOL_MAX: u32 = 1;
+pub const PROTOCOL_MAX: u32 = 2;
 
-pub const HOLDER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Compile-time version string. Normal builds use Cargo.toml's package version;
+/// test builds may stamp `PA_HOLDER_VERSION_OVERRIDE` at compile time.
+pub const HOLDER_VERSION: &str = match option_env!("PA_HOLDER_VERSION_OVERRIDE") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolRange {
@@ -38,6 +46,16 @@ impl Default for SpawnMode {
     fn default() -> Self {
         Self::Pipe
     }
+}
+
+/// Summary of the most recent in-place `execve` handoff completed by this holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastUpgradeRecord {
+    pub from_version: String,
+    pub to_version: String,
+    pub processes_kept: usize,
+    pub upgraded_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +111,19 @@ pub enum ClientOp {
     #[serde(rename_all = "camelCase")]
     Forget {
         id: String,
+    },
+    /// Protocol v2: in-place `execve` upgrade to `binaryPath` keeping children alive.
+    #[serde(rename_all = "camelCase")]
+    Upgrade {
+        binary_path: String,
+    },
+    /// Protocol v2: graceful shutdown (used for idle-restart fallback when `onlyIfIdle` is true).
+    #[serde(rename_all = "camelCase")]
+    Shutdown {
+        #[serde(default)]
+        only_if_idle: bool,
+        #[serde(default)]
+        exit_code: Option<i32>,
     },
 }
 
@@ -172,6 +203,15 @@ pub enum EventPayload {
     Detached {
         id: String,
         reason: String,
+    },
+    /// Protocol v2: emitted right before `execve` replaces the running image.
+    /// If `execve` succeeds, the client socket closes atomically via `FD_CLOEXEC`;
+    /// if `execve` fails, an error `res` follows on the still-open socket.
+    #[serde(rename_all = "camelCase")]
+    UpgradeStarting {
+        from_version: String,
+        to_version: String,
+        process_count: usize,
     },
 }
 
