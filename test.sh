@@ -110,6 +110,9 @@ run 'pnpm test (vitest)' pnpm exec vitest run \
 # installed, so this stays green on a runner without one.
 run 'helper:windows:check (dotnet)' bash scripts/helper-windows-check.sh
 
+# Session holder daemon (Rust, PA-289): unit tests. Skips itself when cargo is absent.
+run 'holder:check (cargo)' bash scripts/holder-check.sh
+
 run 'pnpm lint' pnpm lint
 run 'pnpm typecheck' pnpm typecheck
 

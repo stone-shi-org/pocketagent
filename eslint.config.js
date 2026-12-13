@@ -20,6 +20,8 @@ export default tseslint.config(
       '**/.worktrees/**',
       '**/*.d.ts',
       'helpers/**',
+      'holder/**',
+      'holder-artifacts/**',
       'smoke.mts',
     ],
   },

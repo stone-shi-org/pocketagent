@@ -76,6 +76,14 @@ Default Job:
               exit $test_status
             fi
 
+            # Build (or reuse cached) pa-holder static binaries only when holder/** changes (PA-289).
+            ./scripts/build-holder.sh
+            holder_status=$?
+            if [ $holder_status -ne 0 ]; then
+              echo "pa-holder build failed."
+              exit $holder_status
+            fi
+
             # `-p` is load-bearing: without it this pushes nothing and the
             # build still goes green. build.sh itself refuses to push unless
             # HEAD carries a release tag, so a branch build is a build-only
@@ -101,6 +109,11 @@ Default Job:
     - name: release-digests
       location: .
       pattern: release-digests.txt
+      shared: true
+      required: false
+    - name: holder-artifacts
+      location: holder-artifacts
+      pattern: '**/*'
       shared: true
       required: false
 
