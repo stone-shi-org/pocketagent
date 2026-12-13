@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
   DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
+  FORGEJO_ACTIONS_PROMPT_TEMPLATES,
   FORGEJO_ACTIONS_SAMPLE_PAYLOAD,
+  FORGEJO_ISSUE_PROMPT_TEMPLATES,
   FORGEJO_ISSUE_SAMPLE_PAYLOAD,
   describeForgejoIssueChange,
   forgejoActionsTemplateVariables,
@@ -264,7 +266,43 @@ describe('Forgejo Actions parser & filter', () => {
     });
     expect(rendered.text).toContain('Repository: stoneshi/interview-question-bank');
     expect(rendered.text).toContain('Add context-aware Fast AI Translate action');
+    expect(rendered.text).toContain(
+      'https://git.shifamily.com/api/v1/repos/stoneshi/interview-question-bank/actions/runs/375/jobs',
+    );
     expect(rendered.missing).toEqual([]);
+  });
+
+  it('derives forgejo.apiUrl (including subpath deployments) and includes v17 log API guidance in all Actions presets', () => {
+    const subpathVars = forgejoActionsTemplateVariables(
+      {
+        action: 'failure',
+        run: { id: 99, index_in_repo: 7, workflow_id: 'ci.yml', status: 'failure' },
+        repository: {
+          full_name: 'acme/app',
+          html_url: 'https://code.example.com/git/acme/app',
+        },
+      },
+      { webhookName: 'CI', deliveryId: 'del-sub' },
+    );
+    expect(subpathVars['forgejo.apiUrl']).toBe('https://code.example.com/git/api/v1');
+
+    const vars = forgejoActionsTemplateVariables(FORGEJO_ACTIONS_SAMPLE_PAYLOAD, {
+      webhookName: 'CI',
+      deliveryId: 'del-presets',
+      headerEvent: 'action_run_failure',
+    });
+    expect(vars['forgejo.apiUrl']).toBe('https://git.shifamily.com/api/v1');
+    for (const preset of FORGEJO_ACTIONS_PROMPT_TEMPLATES) {
+      const rendered = renderForgejoActionsTemplate(preset.template, vars, {
+        nonce: 'deadbeef12345678',
+      });
+      expect(rendered.missing).toEqual([]);
+      expect(rendered.text).toContain('FORGEJO_API_KEY');
+      expect(rendered.text).toContain(
+        'https://git.shifamily.com/api/v1/repos/stoneshi/interview-question-bank/actions/runs/1428/jobs',
+      );
+      expect(rendered.text).toContain('/actions/jobs/<job_id>/logs?step=<number>');
+    }
   });
 });
 
@@ -386,5 +424,16 @@ describe('Forgejo Issue parser & filter', () => {
     expect(rendered.text).toContain('<<<FORGEJO change.headline cafebabe12345678>>>');
     expect(rendered.text).toContain('Stone Shi approved');
     expect(rendered.missing).toEqual([]);
+
+    for (const preset of FORGEJO_ISSUE_PROMPT_TEMPLATES) {
+      const presetRendered = renderForgejoIssueTemplate(preset.template, vars, {
+        nonce: 'cafebabe12345678',
+      });
+      expect(presetRendered.missing).toEqual([]);
+      expect(presetRendered.text).toContain('FORGEJO_API_KEY');
+      expect(presetRendered.text).toContain(
+        'https://git.shifamily.com/api/v1/repos/stoneshi/interview-question-bank/issues/42/comments',
+      );
+    }
   });
 });

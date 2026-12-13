@@ -156,6 +156,7 @@ export const FORGEJO_ACTIONS_TEMPLATE_VARS: readonly TemplateVarSpec[] = [
   { name: 'repo.name', kind: 'structured', description: 'Repository name.', example: 'interview-question-bank' },
   { name: 'repo.owner', kind: 'structured', description: 'Repository owner login.', example: 'stoneshi' },
   { name: 'repo.url', kind: 'structured', description: 'Repository HTML URL.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank' },
+  { name: 'forgejo.apiUrl', kind: 'structured', description: 'Forgejo REST API v1 base URL derived from the payload (e.g. https://git.example.com/api/v1).', example: 'https://git.shifamily.com/api/v1' },
   { name: 'run.id', kind: 'structured', description: 'Action run ID.', example: '1428' },
   { name: 'run.number', kind: 'structured', description: 'Run index/number within the repository.', example: '42' },
   { name: 'run.workflow', kind: 'structured', description: 'Workflow filename or ID.', example: 'build-image.yml' },
@@ -192,6 +193,7 @@ export const FORGEJO_ISSUE_TEMPLATE_VARS: readonly TemplateVarSpec[] = [
   { name: 'repo.name', kind: 'structured', description: 'Repository name.', example: 'interview-question-bank' },
   { name: 'repo.owner', kind: 'structured', description: 'Repository owner login.', example: 'stoneshi' },
   { name: 'repo.url', kind: 'structured', description: 'Repository HTML URL.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank' },
+  { name: 'forgejo.apiUrl', kind: 'structured', description: 'Forgejo REST API v1 base URL derived from the payload (e.g. https://git.example.com/api/v1).', example: 'https://git.shifamily.com/api/v1' },
   { name: 'issue.key', kind: 'structured', description: 'Unique issue key (owner/repo#number).', example: 'stoneshi/interview-question-bank#42' },
   { name: 'issue.number', kind: 'structured', description: 'Issue number within the repository.', example: '42' },
   { name: 'issue.url', kind: 'structured', description: 'HTML URL to the issue in Forgejo.', example: 'https://git.shifamily.com/stoneshi/interview-question-bank/issues/42' },
@@ -404,6 +406,23 @@ export const BAMBOO_PROMPT_TEMPLATES: readonly BambooPromptTemplatePreset[] = [
   },
 ];
 
+export const FORGEJO_ACTIONS_API_INSTRUCTIONS = `## Inspecting Forgejo Actions logs & runs via API
+
+Always fetch the actual failing step log from Forgejo first before guessing or reproducing locally.
+Authenticate with \`FORGEJO_API_KEY\` (in the environment; if unset, \`source ~/.secrets/forgejo.env\` when present) using header \`Authorization: token $FORGEJO_API_KEY\` against \`{{forgejo.apiUrl}}\` (or \`\${FORGEJO_URL}/api/v1\`):
+1. List jobs for this run (find the failing job \`id\`):
+   \`curl -fsS -H "Authorization: token $FORGEJO_API_KEY" "{{forgejo.apiUrl}}/repos/{{repo.fullName}}/actions/runs/{{run.id}}/jobs"\`
+2. Inspect a job's steps (find the failing step \`number\`):
+   \`curl -fsS -H "Authorization: token $FORGEJO_API_KEY" "{{forgejo.apiUrl}}/repos/{{repo.fullName}}/actions/jobs/<job_id>"\`
+3. Fetch the failing step's log (Forgejo v16+; omit \`?step=\` for the full job log, or filter lines with \`?q=<text>&qi=true\`):
+   \`curl -fsS -H "Authorization: token $FORGEJO_API_KEY" "{{forgejo.apiUrl}}/repos/{{repo.fullName}}/actions/jobs/<job_id>/logs?step=<number>"\`
+4. Check the status of a run triggered by a new commit \`<sha>\`:
+   \`curl -fsS -H "Authorization: token $FORGEJO_API_KEY" "{{forgejo.apiUrl}}/repos/{{repo.fullName}}/actions/runs?head_sha=<sha>&limit=5"\``;
+
+export const FORGEJO_ISSUE_API_INSTRUCTIONS = `## Interacting with Forgejo via API
+
+Use the Forgejo REST API at \`{{forgejo.apiUrl}}\` (or \`\${FORGEJO_URL}/api/v1\`) with \`Authorization: token $FORGEJO_API_KEY\` (in the environment; if unset, \`source ~/.secrets/forgejo.env\` when present) to post comments (\`POST {{forgejo.apiUrl}}/repos/{{repo.fullName}}/issues/{{issue.number}}/comments\`) and update labels.`;
+
 export const DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE = `A Forgejo Actions build event arrived: {{event}}.
 
 Repository: {{repo.fullName}} ({{repo.url}})
@@ -422,10 +441,12 @@ Commit message:
 The Forgejo workflow {{run.workflow}} on {{repo.fullName}} (branch {{run.branch}}, run #{{run.number}}) finished with state {{run.state}}.
 Investigate the failure in this repository: find what went wrong (or confirm what fixed it if state is Recovered / Successful), and fix the underlying issue if the build failed.
 
+${FORGEJO_ACTIONS_API_INSTRUCTIONS}
+
 After the fix:
 1. Run relevant local checks (typecheck, tests, build) to verify the fix.
 2. Commit the change and push it to {{run.branch}}.
-3. Wait for the Forgejo Actions build triggered by the push to finish. The first successful build (action_run_recover / Recovered) also triggers this webhook, so a green result on {{run.workflow}} is the signal that the work is done.
+3. Wait for the Forgejo Actions build triggered by the push to finish and check its result via the API above. If it fails, inspect its failing step log and keep fixing until it passes. The first successful build (action_run_recover / Recovered) also triggers this webhook, so a green result on {{run.workflow}} is the signal that the work is done.
 
 Do not change anything outside this working tree.`;
 
@@ -445,7 +466,9 @@ Commit message:
 {{commit.message}}
 
 The Forgejo workflow {{run.workflow}} on {{repo.fullName}} (branch {{run.branch}}, run #{{run.number}}) finished with state {{run.state}}.
-Investigate what went wrong (or confirm what fixed it) and fix the underlying issue locally if the build failed. Do not push a branch or change anything outside this working tree unless told to above.`;
+Investigate what went wrong (or confirm what fixed it) and fix the underlying issue locally if the build failed. Do not push a branch or change anything outside this working tree unless told to above.
+
+${FORGEJO_ACTIONS_API_INSTRUCTIONS}`;
 
 export interface ForgejoActionsPromptTemplatePreset {
   id: string;
@@ -495,7 +518,9 @@ Description:
 Comment:
 {{comment.body}}
 
-Investigate issue #{{issue.number}} ({{issue.key}}) in this repository: find the relevant code, work out what is going on, and post your findings and analysis as a comment on issue #{{issue.number}}. If this event is an assignment or explicit instruction by a user, treat it and the attached comment as active instructions. Do not push a branch or change anything outside this working tree unless told to above.`;
+Investigate issue #{{issue.number}} ({{issue.key}}) in this repository: find the relevant code, work out what is going on, and post your findings and analysis as a comment on issue #{{issue.number}}. If this event is an assignment or explicit instruction by a user, treat it and the attached comment as active instructions. Do not push a branch or change anything outside this working tree unless told to above.
+
+${FORGEJO_ISSUE_API_INSTRUCTIONS}`;
 
 export const FORGEJO_ISSUE_PROMPT_TEMPLATE_FIX_ISSUE = `A Forgejo issue event arrived: {{event}}.
 
@@ -533,7 +558,9 @@ Workflow Instructions:
       - Commit the changes referencing #{{issue.number}} (e.g. "fix: ... (#{{issue.number}})").
       - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
       - Remove the "agent-ready" label from issue #{{issue.number}}.
-3. If not yet approved or ready, analyze the root cause and post your findings and proposed fix plan as a comment on issue #{{issue.number}} without modifying code.`;
+3. If not yet approved or ready, analyze the root cause and post your findings and proposed fix plan as a comment on issue #{{issue.number}} without modifying code.
+
+${FORGEJO_ISSUE_API_INSTRUCTIONS}`;
 
 export const FORGEJO_ISSUE_PROMPT_TEMPLATE_NEW_FEATURE = `A Forgejo feature request event arrived: {{event}}.
 
@@ -570,7 +597,9 @@ Workflow Instructions:
       - Before committing, rebase your branch onto the latest main/master branch.
       - Commit the changes referencing #{{issue.number}} (e.g. "feat: ... (#{{issue.number}})").
       - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
-      - Remove the "agent-ready" label from issue #{{issue.number}}.`;
+      - Remove the "agent-ready" label from issue #{{issue.number}}.
+
+${FORGEJO_ISSUE_API_INSTRUCTIONS}`;
 
 export const FORGEJO_ISSUE_PROMPT_TEMPLATE_TASK = `A Forgejo task/improvement event arrived: {{event}}.
 
@@ -607,7 +636,9 @@ Workflow Instructions:
       - Before committing, rebase your branch onto the latest main/master branch.
       - Commit the changes referencing #{{issue.number}}.
       - Post a comment on Forgejo issue #{{issue.number}} with a "Summary of Changes" including the commit hash, files modified, and verification results.
-      - Remove the "agent-ready" label from issue #{{issue.number}}.`;
+      - Remove the "agent-ready" label from issue #{{issue.number}}.
+
+${FORGEJO_ISSUE_API_INSTRUCTIONS}`;
 
 export interface ForgejoIssuePromptTemplatePreset {
   id: string;
@@ -1884,12 +1915,21 @@ export function forgejoActionsTemplateVariables(
   const finishedAt = str(runSrc['stopped']) || str(runSrc['completed_at']) || str(runSrc['updated']) || str(runSrc['updated_at']);
   const commitMessage = str(headCommit['message']) || str(runSrc['commit_message']);
 
+  const repoHtmlUrl = str(repo['html_url']);
+  const forgejoApiUrl = deriveForgejoApiUrl({
+    repoApiUrl: str(repo['url']),
+    repoHtmlUrl,
+    repoFullName,
+    fallbackUrl: runUrl,
+  });
+
   const vars: Record<string, string> = {
     event: rawEvent || (normalizedState === 'Recovered' ? 'action_run_recover' : normalizedState === 'Failed' ? 'action_run_failure' : 'action_run'),
     'repo.fullName': repoFullName,
     'repo.name': repoName,
     'repo.owner': repoOwnerLogin,
-    'repo.url': str(repo['html_url']),
+    'repo.url': repoHtmlUrl,
+    'forgejo.apiUrl': forgejoApiUrl,
     'run.id': runId,
     'run.number': runNumber,
     'run.workflow': workflow,
@@ -2041,16 +2081,26 @@ export function forgejoIssueTemplateVariables(
     }
   }
 
+  const repoHtmlUrl = str(repo['html_url']);
+  const issueUrl = str(issue['html_url']);
+  const forgejoApiUrl = deriveForgejoApiUrl({
+    repoApiUrl: str(repo['url']),
+    repoHtmlUrl,
+    repoFullName,
+    fallbackUrl: issueUrl,
+  });
+
   const vars: Record<string, string> = {
     event: normalizedEvent,
     action,
     'repo.fullName': repoFullName,
     'repo.name': repoName,
     'repo.owner': repoOwnerLogin,
-    'repo.url': str(repo['html_url']),
+    'repo.url': repoHtmlUrl,
+    'forgejo.apiUrl': forgejoApiUrl,
     'issue.key': issueKey,
     'issue.number': issueNumber,
-    'issue.url': str(issue['html_url']),
+    'issue.url': issueUrl,
     'issue.state': str(issue['state']),
     'issue.milestone': str(asRecord(issue['milestone'])['title']),
     'issue.title': str(issue['title']),
@@ -2363,6 +2413,43 @@ function assembleCommentThread(comments: unknown[], agentIdentity: string): stri
       return `${header}\n${body}`;
     })
     .join('\n\n');
+}
+
+/**
+ * Derive the Forgejo REST API v1 base URL (e.g. `https://git.example.com/api/v1`
+ * or `https://example.com/git/api/v1` for subpath deployments) from the webhook
+ * payload's repository/run/issue URLs so built-in prompts never hardcode a host.
+ */
+function deriveForgejoApiUrl(opts: {
+  repoApiUrl: string;
+  repoHtmlUrl: string;
+  repoFullName: string;
+  fallbackUrl: string;
+}): string {
+  const apiMatch = /^(https?:\/\/[^?#]+?\/api\/v1)\/repos\//i.exec(opts.repoApiUrl.trim());
+  if (apiMatch?.[1]) return apiMatch[1];
+
+  const html = opts.repoHtmlUrl.trim().replace(/\/+$/, '');
+  const fullName = opts.repoFullName.trim().replace(/^\/+|\/+$/g, '');
+  if (html !== '' && fullName !== '' && /^https?:\/\//i.test(html)) {
+    const suffix = `/${fullName}`;
+    if (html.toLowerCase().endsWith(suffix.toLowerCase())) {
+      return `${html.slice(0, html.length - suffix.length)}/api/v1`;
+    }
+  }
+
+  for (const candidate of [html, opts.fallbackUrl.trim()]) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `${parsed.origin}/api/v1`;
+      }
+    } catch {
+      // Ignore malformed URLs in untrusted payloads.
+    }
+  }
+  return '';
 }
 
 /**
