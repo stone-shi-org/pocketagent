@@ -778,6 +778,88 @@ heading('An unwritable mount is refused with the fix in the message');
   );
 }
 
+heading('PA-293: pa-holder binary, runner shim, and socket permissions');
+{
+  const selfTest = tryRun('docker', [
+    'run', '--rm', '--entrypoint', '/usr/local/bin/pa-holder', `${IMAGE}:latest`, '--self-test',
+  ]);
+  check(
+    selfTest.status === 0 && selfTest.stdout.includes('"ok":true'),
+    '/usr/local/bin/pa-holder passes --self-test in image',
+    selfTest.stdout.slice(0, 100),
+  );
+
+  const runnerRunDir = path.join(tmp, 'holder-run');
+  const runnerBinDir = path.join(runnerRunDir, 'bin');
+  fs.mkdirSync(runnerBinDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(runnerRunDir, 0o700);
+  fs.chmodSync(runnerBinDir, 0o700);
+
+  // Plant invalid higher-version candidates that the shim MUST ignore:
+  // a symlink and a group-writable file.
+  const badSymTarget = path.join(runnerRunDir, 'outside-holder');
+  fs.writeFileSync(badSymTarget, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+  fs.symlinkSync(badSymTarget, path.join(runnerBinDir, 'pa-holder-9.9.9'));
+  fs.writeFileSync(
+    path.join(runnerBinDir, 'pa-holder-8.8.8'),
+    '#!/bin/sh\nif [ "$1" = "--self-test" ]; then echo "{\\"ok\\":true}"; exit 0; fi\nif [ "$1" = "--version" ]; then echo "pa-holder 8.8.8"; exit 0; fi\nexit 99\n',
+    { mode: 0o775 },
+  );
+  fs.chmodSync(path.join(runnerBinDir, 'pa-holder-8.8.8'), 0o775);
+
+  const runnerName = 'pocketagent-smoke-runner';
+  tryRun('docker', ['rm', '-f', runnerName]);
+  run('docker', [
+    'run', '--detach', '--name', runnerName,
+    '--env', `PUID=${HOST_UID}`,
+    '--env', `PGID=${HOST_GID}`,
+    '--env', 'POCKETAGENT_HOLDER_SOCKET=/run/pocketagent/holder.sock',
+    '--volume', `${homeDir}:/home/pocketagent`,
+    '--volume', `${runnerRunDir}:/run/pocketagent`,
+    `${IMAGE}:latest`,
+    '/usr/local/bin/pa-holder-runner', '--socket', '/run/pocketagent/holder.sock',
+  ]);
+
+  const sockPath = path.join(runnerRunDir, 'holder.sock');
+  const sockDeadline = Date.now() + 15_000;
+  while (Date.now() < sockDeadline && !fs.existsSync(sockPath)) {
+    await sleep(100);
+  }
+  const sockExists = fs.existsSync(sockPath);
+  check(sockExists, 'pa-holder-runner ignored invalid binaries and bound holder.sock');
+  if (sockExists) {
+    const st = fs.lstatSync(sockPath);
+    const dirSt = fs.lstatSync(runnerRunDir);
+    check(st.isSocket(), 'holder.sock is a Unix domain socket');
+    check((st.mode & 0o777) === 0o600, 'holder.sock has mode 0600', `0${(st.mode & 0o777).toString(8)}`);
+    check(st.uid === HOST_UID, 'holder.sock is owned by the mapped host uid', `uid=${st.uid}`);
+    check((dirSt.mode & 0o777) === 0o700, 'socket directory has mode 0700', `0${(dirSt.mode & 0o777).toString(8)}`);
+  }
+  const runnerLogs = tryRun('docker', ['logs', runnerName]);
+  check(
+    runnerLogs.stderr.includes('group- or world-writable'),
+    'runner shim logged rejection of group-writable candidate',
+  );
+  tryRun('docker', ['rm', '-f', runnerName]);
+
+  // Verify unwritable /run/pocketagent mount is refused with exit 78 and not chowned.
+  const lockedRun = path.join(tmp, 'locked-run');
+  fs.mkdirSync(lockedRun, { recursive: true });
+  fs.chmodSync(lockedRun, 0o500);
+  const badRunRes = tryRun('docker', [
+    'run', '--rm',
+    '--env', 'PUID=65534',
+    '--env', 'PGID=65534',
+    '--env', 'POCKETAGENT_HOLDER_SOCKET=/run/pocketagent/holder.sock',
+    '--volume', `${lockedRun}:/run/pocketagent`,
+    `${IMAGE}:latest`,
+    '/usr/local/bin/pa-holder-runner', '--socket', '/run/pocketagent/holder.sock',
+  ]);
+  check(badRunRes.status === 78, 'unwritable holder socket mount exits 78', `exit ${badRunRes.status}`);
+  check(badRunRes.stderr.includes('chown'), 'unwritable holder socket mount names the chown fix');
+  check(fs.statSync(lockedRun).uid === HOST_UID, 'unwritable holder socket mount was NOT chowned');
+}
+
 console.log('\n' + '='.repeat(60));
 if (failures > 0) {
   console.log(`${failures} check(s) failed.`);

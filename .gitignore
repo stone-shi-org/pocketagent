@@ -32,3 +32,7 @@ helpers/**/obj/
 helpers/**/dist/
 helpers/**/.build/
 helpers/**/*.exe
+
+# Session holder Rust build outputs and CI artifacts (PA-289). Never commit binaries.
+holder/target/
+holder-artifacts/

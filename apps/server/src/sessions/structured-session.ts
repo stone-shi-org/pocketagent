@@ -34,6 +34,11 @@ import {
   isAutoApprovingAgentMode,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
+import { resolveExecutable } from '../agents/registry.js';
+import {
+  ClaudeHolderProcess,
+  type ClaudeHolderProcessCallbacks,
+} from '../holder/index.js';
 import {
   createBackgroundTaskState,
   normalizeModels,
@@ -43,6 +48,29 @@ import {
   summarizeToolUse,
   type BackgroundTaskState,
 } from './normalize.js';
+
+export type StructuredSessionHolderConfig =
+  | {
+      readonly mode: 'spawn';
+      readonly socketPath: string;
+      readonly label: string;
+      readonly callbacks?: ClaudeHolderProcessCallbacks;
+      readonly onSeenUuidsChanged?: (uuids: string[]) => void;
+    }
+  | {
+      readonly mode: 'reattach';
+      readonly process: ClaudeHolderProcess;
+      readonly initialStartedAt?: number | null;
+      readonly initialBusySince?: number | null;
+      readonly initialTurnActive?: boolean;
+      readonly initialBackgroundCommands?: string[];
+      readonly initialSeenUuids?: string[];
+      readonly fleetMcpAttached?: boolean;
+      readonly notesMcpAttached?: boolean;
+      readonly browserMcpAttached?: boolean;
+      readonly desktopMcpAttached?: boolean;
+      readonly onSeenUuidsChanged?: (uuids: string[]) => void;
+    };
 
 /**
  * PA-233: Operating permission modes exposed to the PocketAgent mode picker
@@ -245,6 +273,12 @@ export interface StructuredSessionSpec {
    * revoked on session exit.
    */
   desktopMcp?: { url: string; token: string };
+  /**
+   * PA-290: optional `pa-holder` configuration for held structured Claude
+   * sessions (fresh spawn through `pa-holder` or boot reattach to a live
+   * process). Undefined means direct spawn, identical to pre-PA-290 behavior.
+   */
+  holder?: StructuredSessionHolderConfig;
 }
 
 export interface StructuredSessionEvents {
@@ -287,6 +321,10 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   readonly epoch: string;
 
   private queryHandle: Query | null = null;
+  private holderProcess: ClaudeHolderProcess | null = null;
+  private _detaching = false;
+  private readonly seenMessageUuids = new Set<string>();
+  private readonly seenDurableUuids: string[] = [];
   private abort = new AbortController();
   private inbox: SDKUserMessage[] = [];
   private waiter: (() => void) | null = null;
@@ -391,7 +429,15 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     return this._status;
   }
   get pid(): number | null {
-    return null;
+    return this.holderProcess?.pid ?? null;
+  }
+  /** PA-290: underlying `pa-holder` process id when held, or null when direct. */
+  get holderProcessId(): string | null {
+    return this.holderProcess?.holderProcessId ?? null;
+  }
+  /** PA-290: true when this instance was created by reattaching to an existing held process. */
+  get isReattached(): boolean {
+    return this.spec.holder?.mode === 'reattach';
   }
   get cols(): number {
     return 0;
@@ -418,15 +464,15 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     return this._startError;
   }
   get externalId(): string | null {
-    return null;
+    return this.holderProcess?.holderProcessId ?? null;
   }
   get backendId(): string {
-    return 'agent-sdk';
+    return this.spec.holder ? 'pa-holder' : 'agent-sdk';
   }
   get survivesServerRestart(): boolean {
-    // The process does not survive, but the *conversation* does: the agent
-    // persists its own history, so a new session can resume from the id.
-    return false;
+    // Held sessions survive PocketAgent restarts in `pa-holder`; direct
+    // sessions die with PA and fall back to PA-199 transcript resume.
+    return this.spec.holder !== undefined;
   }
   get agentSessionId(): string | null {
     return this._agentSessionId;
@@ -504,19 +550,31 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   }
   /** PA-169: whether the Hub's `/mcp` was attached at spawn. */
   get fleetMcpAttached(): boolean {
-    return this.spec.fleetMcp !== undefined;
+    return (
+      this.spec.fleetMcp !== undefined ||
+      (this.spec.holder?.mode === 'reattach' && this.spec.holder.fleetMcpAttached === true)
+    );
   }
   /** PA-192 (Notes 5): whether read-only Notes search `/mcp` was auto-attached at spawn. */
   get notesMcpAttached(): boolean {
-    return this.spec.notesMcp !== undefined;
+    return (
+      this.spec.notesMcp !== undefined ||
+      (this.spec.holder?.mode === 'reattach' && this.spec.holder.notesMcpAttached === true)
+    );
   }
   /** PA-277: whether the loopback Browser MCP server was attached at spawn. */
   get browserMcpAttached(): boolean {
-    return this.spec.browserMcp !== undefined;
+    return (
+      this.spec.browserMcp !== undefined ||
+      (this.spec.holder?.mode === 'reattach' && this.spec.holder.browserMcpAttached === true)
+    );
   }
   /** PA-278: whether the loopback Desktop MCP server was attached at spawn. */
   get desktopMcpAttached(): boolean {
-    return this.spec.desktopMcp !== undefined;
+    return (
+      this.spec.desktopMcp !== undefined ||
+      (this.spec.holder?.mode === 'reattach' && this.spec.holder.desktopMcpAttached === true)
+    );
   }
   /** Claude Code's own generated title for this conversation, if found yet. */
   get derivedTitle(): string | null {
@@ -580,6 +638,25 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         ? requestedInitialMode
         : 'default';
 
+    // PA-290 / PA-104: always resolve `executablePath` to the official install
+    // (never let the SDK default to its version-dependent binary inside
+    // `node_modules`, which breaks across upgrades and Docker two-container split).
+    const resolvedExecutable =
+      (this.spec.executablePath
+        ? resolveExecutable(this.spec.executablePath) ?? this.spec.executablePath
+        : resolveExecutable('claude')) ?? undefined;
+
+    const holderCfg = this.spec.holder;
+    if (holderCfg?.mode === 'reattach') {
+      for (const uuid of holderCfg.initialSeenUuids ?? []) {
+        this.seenMessageUuids.add(uuid);
+        this.seenDurableUuids.push(uuid);
+      }
+      if (this.seenDurableUuids.length > 64) {
+        this.seenDurableUuids.splice(0, this.seenDurableUuids.length - 64);
+      }
+    }
+
     const options: Options = {
       cwd: this.spec.cwd,
       // `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` makes the CLI emit
@@ -601,11 +678,30 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         : {}),
       ...(this.spec.model ? { model: this.spec.model } : {}),
       ...(this.spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: this.spec.maxBudgetUsd } : {}),
-      ...(this.spec.executablePath ? { pathToClaudeCodeExecutable: this.spec.executablePath } : {}),
+      ...(resolvedExecutable ? { pathToClaudeCodeExecutable: resolvedExecutable } : {}),
       ...(this.spec.additionalDirectories && this.spec.additionalDirectories.length > 0
         ? { additionalDirectories: [...this.spec.additionalDirectories] }
         : {}),
       ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      ...(holderCfg?.mode === 'spawn'
+        ? {
+            spawnClaudeCodeProcess: (spawnOpts) => {
+              const proc = ClaudeHolderProcess.forSpawn(holderCfg.socketPath, spawnOpts, {
+                label: holderCfg.label,
+                ...(holderCfg.callbacks ? { callbacks: holderCfg.callbacks } : {}),
+              });
+              this.holderProcess = proc;
+              return proc;
+            },
+          }
+        : holderCfg?.mode === 'reattach'
+          ? {
+              spawnClaudeCodeProcess: () => {
+                this.holderProcess = holderCfg.process;
+                return holderCfg.process;
+              },
+            }
+          : {}),
       // Claude Code's own system prompt, plus one line about this UI. Without
       // `systemPrompt` the SDK runs its minimal "You are a Claude agent, built
       // on Anthropic's Claude Agent SDK" prompt, and every way of appending
@@ -618,21 +714,56 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
 
     try {
       this.queryHandle = query({ prompt: this.inputStream(), options });
+      if (this.holderProcess) {
+        await this.holderProcess.ready;
+        if (this.holderProcess.exitCode !== null) {
+          this._exitCode = this.holderProcess.exitCode;
+        }
+        this.holderProcess.on('exit', (code) => {
+          if (code !== null) this._exitCode = code;
+        });
+      }
     } catch (err) {
+      this.abort.abort();
       this._startError = err instanceof Error ? err.message : String(err);
       this._endedAt = Date.now();
       this.setStatus('error');
       throw err;
     }
 
-    this._startedAt = Date.now();
-    this._lastActivityAt = this._startedAt;
+    this._startedAt =
+      holderCfg?.mode === 'reattach' && holderCfg.initialStartedAt != null
+        ? holderCfg.initialStartedAt
+        : Date.now();
+    this._lastActivityAt = Date.now();
     this._currentModel = this.spec.model ?? null;
     this._currentEffort = this.spec.effort ?? null;
     this._currentMode = initialPermissionMode;
     if (isAutoApprovingAgentMode(initialPermissionMode)) {
       this._everAutoApprovedByMode = true;
     }
+
+    // PA-290: seed pre-restart busy/background state before replay runs so a
+    // long-running tool call with no new output yet stays busy immediately on
+    // boot; replay then updates or clears it if the turn finished while detached.
+    if (holderCfg?.mode === 'reattach' && !holderCfg.process.exitedBeforeAttach) {
+      if (holderCfg.initialBackgroundCommands && holderCfg.initialBackgroundCommands.length > 0) {
+        holderCfg.initialBackgroundCommands.forEach((desc, idx) => {
+          this.liveBackgroundTasks.set(`reattach_bg_${idx}`, {
+            type: 'background',
+            description: desc,
+          });
+        });
+      }
+      if (holderCfg.initialTurnActive) {
+        this.turnActive = true;
+      }
+      if (this.turnActive || this.liveBackgroundTasks.size > 0) {
+        this._busy = true;
+        this._busySince = holderCfg.initialBusySince ?? Date.now();
+      }
+    }
+
     this.setStatus('running');
     this.emitEvent({ kind: 'modes_available', modes: this.availableModes() });
     this.emitEvent({ kind: 'mode_changed', mode: initialPermissionMode });
@@ -642,7 +773,19 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     void this.pump();
     void this.fetchInitialCommands();
     void this.fetchInitialModels();
-    if (this.spec.effort !== undefined) void this.setEffort(this.spec.effort);
+    // On reattach, the live CLI already has its effort configured; do not re-send.
+    if (this.spec.effort !== undefined && holderCfg?.mode !== 'reattach') {
+      void this.setEffort(this.spec.effort);
+    }
+  }
+
+  /**
+   * PA-290: wait until reattach replay has been flushed and processed through
+   * `pump()` + `EventBuffer` so boot state (`busy`, `busySince`, approvals,
+   * background tasks, or exit-while-detached) is settled before boot continues.
+   */
+  async waitForReattachDrain(timeoutMs = 1_500): Promise<void> {
+    await this.holderProcess?.waitForPumpDrain(timeoutMs);
   }
 
   /**
@@ -966,12 +1109,46 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
     waiter?.();
   }
 
+  private recordSeenMessageUuid(uuid: string, message: unknown): void {
+    this.seenMessageUuids.add(uuid);
+    if (this.seenMessageUuids.size > 4096) {
+      const oldest = this.seenMessageUuids.values().next().value;
+      if (oldest !== undefined) this.seenMessageUuids.delete(oldest);
+    }
+    const type =
+      message && typeof message === 'object' ? (message as { type?: unknown }).type : undefined;
+    // Keep the persisted 64-entry ring for durable messages (not ephemeral
+    // streaming deltas) so a long stream never evicts the last assistant/result UUID.
+    if (type !== 'stream_event') {
+      this.seenDurableUuids.push(uuid);
+      if (this.seenDurableUuids.length > 64) {
+        this.seenDurableUuids.shift();
+      }
+      this.spec.holder?.onSeenUuidsChanged?.([...this.seenDurableUuids]);
+    }
+  }
+
   private async pump(): Promise<void> {
     const handle = this.queryHandle;
     if (!handle) return;
 
     try {
       for await (const message of handle) {
+        if (this._detaching) return;
+        const msgUuid =
+          message &&
+          typeof message === 'object' &&
+          typeof (message as { uuid?: unknown }).uuid === 'string'
+            ? (message as { uuid: string }).uuid
+            : null;
+        if (msgUuid !== null && this.seenMessageUuids.has(msgUuid)) {
+          this.holderProcess?.ackMessage(message);
+          continue;
+        }
+        if (msgUuid !== null) {
+          this.recordSeenMessageUuid(msgUuid, message);
+        }
+
         this._lastActivityAt = Date.now();
         this.trackActivity(message);
         const events = reconcileBackgroundTasks(
@@ -1027,8 +1204,11 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
           }
           this.emitEvent(event);
         }
+        // PA-290: advance holder processed seq strictly AFTER EventBuffer handled this line.
+        this.holderProcess?.ackMessage(message);
       }
     } catch (err) {
+      if (this._detaching) return;
       if (!this.abort.signal.aborted) {
         this._pumpErrored = true;
         this.emitEvent({
@@ -1066,7 +1246,9 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
         }
       }
     } finally {
-      this.finish();
+      if (!this._detaching) {
+        this.finish();
+      }
     }
   }
 
@@ -1097,6 +1279,9 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       this.emitEvent(held);
     }
     this._endedAt = Date.now();
+    if (this._exitCode === null && this.holderProcess && this.holderProcess.exitCode !== null) {
+      this._exitCode = this.holderProcess.exitCode;
+    }
     this.setBusy(false);
     // A pump-loop exception is reported as `error`, not `exited` — `exited`
     // reads as a clean stop, which contradicts the error notice already in
@@ -1414,6 +1599,13 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
       questions: toolName === ASK_USER_QUESTION_TOOL ? parseAskUserQuestion(input) : null,
     };
 
+    // A re-injected or self-started approval proves a turn is actively parked.
+    if (!this.turnActive) {
+      this.turnActive = true;
+      this.clearWakeGrace();
+      this.updateBusy();
+    }
+
     return new Promise<PermissionResult>((resolve) => {
       this.pending.set(id, { event, suggestions, resolve });
       this.emitEvent(event);
@@ -1496,11 +1688,22 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
 
   // ---- Teardown ------------------------------------------------------------
 
-  terminate(_graceMs?: number): void {
+  terminate(graceMs = 2_000): void {
     if (!this.isAlive()) return;
     this.rejectAllPending('Session terminated.');
     this.closed = true;
     this.wake();
+    if (this.holderProcess && !this._detaching) {
+      const hp = this.holderProcess;
+      hp.setDetachOnClose(false);
+      hp.kill('SIGTERM');
+      const killTimer = setTimeout(() => {
+        if (hp.exitCode === null && hp.signalCode === null && !hp.detached) {
+          hp.kill('SIGKILL');
+        }
+      }, Math.max(250, graceMs));
+      killTimer.unref?.();
+    }
     this.abort.abort();
     // `finish()` returns early once the status is `killed`, so release what
     // background work was holding here: a held `turn_complete` would otherwise
@@ -1513,7 +1716,18 @@ export class StructuredSession extends EventEmitter<StructuredSessionEvents> {
   }
 
   detachProcess(): void {
-    this.terminate();
+    if (!this.spec.holder) {
+      this.terminate();
+      return;
+    }
+    if (!this.isAlive() || this._detaching) return;
+    this._detaching = true;
+    this.clearWakeGrace();
+    this.closed = true;
+    this.wake();
+    this.holderProcess?.setDetachOnClose(true);
+    this.holderProcess?.detach();
+    this.abort.abort();
   }
 
   dispose(): void {

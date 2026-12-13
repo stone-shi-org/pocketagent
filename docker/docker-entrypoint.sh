@@ -129,7 +129,7 @@ if [ "$(id -u)" = '0' ]; then
     # PA-104: the `claude`/`all` targets install agent CLIs under
     # AGENT_IMAGE_HOME (an image path, never a volume) and pi updates its
     # managed install there in place, so it must follow the remapped uid too.
-    for dir in "$HOME" "${POCKETAGENT_DATA_DIR:-/data}" ${AGENT_IMAGE_HOME:+"$AGENT_IMAGE_HOME"}; do
+    for dir in "$HOME" "${POCKETAGENT_DATA_DIR:-/data}" /run/pocketagent ${AGENT_IMAGE_HOME:+"$AGENT_IMAGE_HOME"}; do
         [ -d "$dir" ] || continue
         if is_mount_point "$dir"; then
             log "$dir is a mount point; leaving its ownership alone"
@@ -161,6 +161,15 @@ fi
 
 require_writable "${POCKETAGENT_DATA_DIR:-/data}" 'The data root' 'POCKETAGENT_DATA_DIR'
 require_writable "$HOME" 'HOME' 'HOME'
+if [ -n "${POCKETAGENT_HOLDER_SOCKET:-}" ]; then
+    require_writable "$(dirname "$POCKETAGENT_HOLDER_SOCKET")" 'The holder socket directory' 'POCKETAGENT_HOLDER_SOCKET'
+else
+    case "${1:-}" in
+        pa-holder|pa-holder-runner|*/pa-holder|*/pa-holder-runner)
+            require_writable /run/pocketagent 'The holder socket directory' 'POCKETAGENT_HOLDER_SOCKET'
+            ;;
+    esac
+fi
 
 if [ "$(id -u)" = '0' ]; then
     exec gosu "$APP_USER" "$@"

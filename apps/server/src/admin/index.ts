@@ -135,6 +135,10 @@ export class AdminService {
     const blockers: DrainBlocker[] = [];
 
     for (const session of this.opts.sessions.midTurnSessions()) {
+      // PA-290: held sessions keep running inside `pa-holder` across a PA
+      // restart and reattach on boot — only direct sessions and Pocket Agent
+      // turns would be disrupted by a restart.
+      if (session.held) continue;
       const detail =
         session.backgroundCommands && session.backgroundCommands.length > 0
           ? `Background command: ${session.backgroundCommands.join(', ')}`

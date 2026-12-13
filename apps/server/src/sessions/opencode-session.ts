@@ -55,6 +55,18 @@ export interface OpencodeSessionSpec {
    * `start_subagent_session`, or null for human/trigger sessions.
    */
   plannerChatId?: string | null;
+  /**
+   * PA-291: Optional `pa-holder` lifecycle options for sessions attached to a
+   * held `OpencodeServerManager`.
+   */
+  holder?: {
+    mode: 'spawn' | 'reattach';
+    initialStartedAt?: number | null;
+    initialBusySince?: number | null;
+    initialBusy?: boolean;
+    persistedPermissions?: PermissionRequestEvent[];
+    onPendingPermissionsChanged?: (pending: PermissionRequestEvent[]) => void;
+  };
 }
 
 interface CreatedSession {
@@ -146,7 +158,7 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     return this._status;
   }
   get pid(): number | null {
-    return null;
+    return this.server.pid;
   }
   get cols(): number {
     return 0;
@@ -179,10 +191,7 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     return 'opencode-server';
   }
   get survivesServerRestart(): boolean {
-    // Same reasoning as the other two structured engines: the wrapper does
-    // not survive, but opencode persists the conversation itself, so a new
-    // session can attach to `agentSessionId` after a restart.
-    return false;
+    return this.server.isHeld;
   }
   get agentSessionId(): string | null {
     return this._opencodeSessionId;
@@ -228,7 +237,13 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
   // ---- Lifecycle -------------------------------------------------------------
 
   async start(): Promise<void> {
+    if (this.spec.holder?.mode === 'reattach') {
+      await this.startReattached();
+      return;
+    }
+
     try {
+      await this.server.ensureStarted();
       if (!this._opencodeSessionId) {
         if (this.server.isV2) {
           let modelRef: { providerID: string; id: string } | undefined;
@@ -299,6 +314,199 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     // model field, only `setModel`'s own switch endpoint does. Fire-and-
     // forget, same as `fetchInitialModels`.
     if (this.spec.model) void this.setModel(this.spec.model);
+  }
+
+  /**
+   * PA-291: Reattach to an existing session on a live held `opencode serve`.
+   * Reconnects the SSE stream first (so live events cannot be missed while
+   * backfilling), then fetches messages, live active state, and pending
+   * permissions over HTTP (v1 and v2) instead of relying on stdout replay.
+   */
+  private async startReattached(): Promise<void> {
+    if (!this._opencodeSessionId) {
+      throw new Error('Cannot reattach opencode session without agentSessionId.');
+    }
+    const holderOpts = this.spec.holder!;
+
+    this.server.register(this._opencodeSessionId, this.spec.cwd, (raw) => this.handleRaw(raw));
+    await this.server.waitForEventStreamConnected(this.spec.cwd, 2_000);
+
+    this._startedAt = holderOpts.initialStartedAt ?? Date.now();
+    this._lastActivityAt = Date.now();
+    this.setStatus('running');
+
+    this.emitEvent({
+      kind: 'session_started',
+      agentSessionId: this._opencodeSessionId,
+      model: this._currentModel,
+      cwd: this.spec.cwd,
+      tools: [],
+      permissionMode: this.spec.skipPermissions ? 'bypassPermissions' : 'default',
+    });
+    if (this._currentModel) {
+      this.emitEvent({ kind: 'model_changed', model: this._currentModel });
+    }
+
+    // Backfill messages/state missed while PocketAgent was disconnected.
+    await this.fetchHistory();
+    await this.reconcileLiveStateAfterReattach(holderOpts);
+
+    void this.fetchInitialCommands();
+    void this.fetchInitialModels();
+  }
+
+  private async reconcileLiveStateAfterReattach(
+    holderOpts: NonNullable<OpencodeSessionSpec['holder']>,
+  ): Promise<void> {
+    if (!this._opencodeSessionId) return;
+
+    const [activeResult, livePermsResult] = await Promise.all([
+      this.fetchServerBusyState(),
+      this.fetchServerPendingPermissions(),
+    ]);
+
+    // Merge live HTTP pending permissions with persisted unanswered ones so
+    // parked approvals re-raise cleanly for both v1 and v2 (including approvals
+    // that arrived either before or during PocketAgent downtime).
+    const toRaise = new Map<string, PermissionRequestEvent>();
+    if (livePermsResult.known) {
+      for (const perm of livePermsResult.permissions) {
+        toRaise.set(perm.id, perm);
+      }
+      // If the server confirms zero live pending permissions and the session is
+      // no longer active, clear any stale persisted permissions.
+      if (livePermsResult.permissions.length === 0 && activeResult === false) {
+        holderOpts.onPendingPermissionsChanged?.([]);
+      } else if (livePermsResult.permissions.length === 0 && activeResult !== false) {
+        for (const perm of holderOpts.persistedPermissions ?? []) {
+          if (!toRaise.has(perm.id)) toRaise.set(perm.id, perm);
+        }
+      }
+    } else {
+      // Server did not expose a live pending-permissions route; fall back to
+      // persisted unanswered permissions unless the server explicitly reported idle.
+      if (activeResult === false) {
+        holderOpts.onPendingPermissionsChanged?.([]);
+      } else {
+        for (const perm of holderOpts.persistedPermissions ?? []) {
+          toRaise.set(perm.id, perm);
+        }
+      }
+    }
+
+    for (const perm of toRaise.values()) {
+      if (!this.pending.has(perm.id)) {
+        this.handlePermissionRequest(perm);
+      }
+    }
+
+    const shouldBeBusy =
+      this.pending.size > 0 ||
+      activeResult === true ||
+      (activeResult === null && holderOpts.initialBusy === true);
+    if (shouldBeBusy) {
+      if (!this._busy) {
+        this._busy = true;
+        this._busySince = holderOpts.initialBusySince ?? Date.now();
+        this.emit('busy', true);
+      }
+    } else if (this._busy) {
+      this.setBusy(false);
+    }
+  }
+
+  /**
+   * Probes whether opencode currently considers this session active/busy.
+   * Returns `true`, `false`, or `null` if the route is unavailable on this server build.
+   */
+  private async fetchServerBusyState(): Promise<boolean | null> {
+    if (!this._opencodeSessionId) return null;
+    try {
+      if (this.server.isV2) {
+        const res = await this.server.request<unknown>('/api/session/active', { method: 'GET' });
+        if (isRecord(res) && isRecord(res.data)) {
+          return Object.prototype.hasOwnProperty.call(res.data, this._opencodeSessionId);
+        }
+        return null;
+      }
+      const res = await this.server.request<unknown>('/session/status', {
+        method: 'GET',
+        query: { directory: this.spec.cwd },
+      });
+      if (!isRecord(res)) return null;
+      const entry = res[this._opencodeSessionId];
+      if (!entry) return false;
+      if (isRecord(entry) && typeof entry.type === 'string') {
+        return entry.type === 'busy' || entry.type === 'running' || entry.type === 'retry';
+      }
+      return true;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Probes live pending permission requests for this session over HTTP (v1 and v2).
+   * Returns `{ known: true, permissions }` when the server answers, or `{ known: false }`
+   * when the endpoint is absent on older builds.
+   */
+  private async fetchServerPendingPermissions(): Promise<{
+    known: boolean;
+    permissions: PermissionRequestEvent[];
+  }> {
+    if (!this._opencodeSessionId) return { known: false, permissions: [] };
+    try {
+      if (this.server.isV2) {
+        const res = await this.server.request<unknown>(
+          `/api/session/${this._opencodeSessionId}/permission`,
+          { method: 'GET' },
+        );
+        const rawList =
+          isRecord(res) && Array.isArray(res.data)
+            ? res.data
+            : Array.isArray(res)
+              ? res
+              : [];
+        const permissions: PermissionRequestEvent[] = [];
+        for (const item of rawList) {
+          if (!isRecord(item)) continue;
+          const events = normalizeOpencodeEventSafe({
+            type: 'permission.asked',
+            data: { sessionID: this._opencodeSessionId, ...item },
+          });
+          for (const ev of events) {
+            if (ev.kind === 'permission_request') permissions.push(ev);
+          }
+        }
+        return { known: true, permissions };
+      }
+      const res = await this.server.request<unknown>('/permission', {
+        method: 'GET',
+        query: { directory: this.spec.cwd },
+      });
+      const rawList = Array.isArray(res)
+        ? res
+        : isRecord(res) && Array.isArray(res.data)
+          ? res.data
+          : [];
+      const permissions: PermissionRequestEvent[] = [];
+      for (const item of rawList) {
+        if (!isRecord(item)) continue;
+        if (typeof item.sessionID === 'string' && item.sessionID !== this._opencodeSessionId) {
+          continue;
+        }
+        const events = normalizeOpencodeEventSafe({
+          type: 'permission.updated',
+          properties: { sessionID: this._opencodeSessionId, ...item },
+        });
+        for (const ev of events) {
+          if (ev.kind === 'permission_request') permissions.push(ev);
+        }
+      }
+      return { known: true, permissions };
+    } catch {
+      return { known: false, permissions: [] };
+    }
   }
 
   /**
@@ -456,12 +664,22 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
         continue;
       }
       if (event.kind === 'turn_complete') {
+        if (this.pending.size > 0) {
+          this.pending.clear();
+          this.spec.holder?.onPendingPermissionsChanged?.([]);
+          this.emit('permission', []);
+        }
         this.setBusy(false);
         this.emitEvent(this._lastUsage ? { ...event, ...usageFields(this._lastUsage) } : event);
         this._lastUsage = null;
         continue;
       }
       if (isRecord(raw) && (raw.type === 'session.error' || raw.type === 'session.execution.failed')) {
+        if (this.pending.size > 0) {
+          this.pending.clear();
+          this.spec.holder?.onPendingPermissionsChanged?.([]);
+          this.emit('permission', []);
+        }
         this.setBusy(false);
       }
       this.emitEvent(event);
@@ -478,6 +696,7 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
       return;
     }
     this.pending.set(event.id, event);
+    this.spec.holder?.onPendingPermissionsChanged?.(this.pendingPermissions());
     this.emitEvent(event);
     this.emit('permission', this.pendingPermissions());
   }
@@ -1043,6 +1262,7 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
     const event = this.pending.get(id);
     if (!event) return false;
     this.pending.delete(id);
+    this.spec.holder?.onPendingPermissionsChanged?.(this.pendingPermissions());
     this._lastActivityAt = Date.now();
 
     const reply = decision === 'deny' ? 'reject' : decision === 'allow_session' ? 'always' : 'once';
@@ -1116,6 +1336,10 @@ export class OpencodeSession extends EventEmitter<StructuredSessionEvents> {
   }
 
   detachProcess(): void {
+    if (this.server.isHeld) {
+      if (this._opencodeSessionId) this.server.unregister(this._opencodeSessionId);
+      return;
+    }
     this.terminate();
   }
 

@@ -7,6 +7,7 @@ import type {
   CronJobSummary,
   CronRunStatus,
   HostCapabilityDesktopControl,
+  HostHolderStatus,
   HostInfo,
   NoteVaultCodingChat,
   ProjectInfo,
@@ -153,6 +154,11 @@ export interface ProjectServiceOptions {
    * Optional so direct unit constructions stay compatible.
    */
   getDesktopControl?: () => HostCapabilityDesktopControl;
+  /**
+   * PA-289: Session holder daemon status and held vs direct live counts.
+   * Optional so direct unit constructions stay compatible.
+   */
+  getHolderStatus?: () => HostHolderStatus;
   /** Injectable platform for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
 }
@@ -171,6 +177,7 @@ export class ProjectService {
   private readonly getNoteVaultPaths: () => ReadonlySet<string>;
   private readonly getHostProfile: (() => HostProfileCapabilities) | null;
   private readonly getDesktopControl: (() => HostCapabilityDesktopControl) | null;
+  private readonly getHolderStatus: (() => HostHolderStatus) | null;
   private readonly platform: NodeJS.Platform;
 
   constructor(options: ProjectServiceOptions) {
@@ -187,6 +194,7 @@ export class ProjectService {
     this.getNoteVaultPaths = options.getNoteVaultPaths ?? ((): ReadonlySet<string> => new Set());
     this.getHostProfile = options.getHostProfile ?? null;
     this.getDesktopControl = options.getDesktopControl ?? null;
+    this.getHolderStatus = options.getHolderStatus ?? null;
     this.platform = options.platform ?? process.platform;
   }
 
@@ -201,6 +209,7 @@ export class ProjectService {
     const seed = `${this.hostname} ${this.workspaces.getRoots().join(' ')}`;
     const hostProfile = this.getHostProfile?.();
     const desktopControl = this.getDesktopControl?.();
+    const holder = this.getHolderStatus?.();
     return {
       id: crypto.createHash('sha256').update(seed).digest('base64url').slice(0, 16),
       name: shortHostname(this.hostname),
@@ -227,6 +236,7 @@ export class ProjectService {
           }
         : {}),
       ...(desktopControl ? { desktopControl } : {}),
+      ...(holder ? { holder } : {}),
     };
   }
 

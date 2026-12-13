@@ -68,6 +68,29 @@ export function clampTitle(s: string, max: unknown = MAX_SESSION_TITLE_CHARS): s
   return `${normalized.slice(0, end)}…`;
 }
 
+/**
+ * PA-290: Whether a structured session runs inside `pa-holder` (`held`,
+ * survives PocketAgent restarts) or directly under PocketAgent (`direct`).
+ */
+export const SessionHolderMode = z.enum(['held', 'direct']);
+export type SessionHolderMode = z.infer<typeof SessionHolderMode>;
+
+/**
+ * PA-290: Why a session is running in direct mode rather than held mode.
+ * Recorded at spawn (or fallback) so the UI tooltip stays truthful even if
+ * host settings change later while the session is still running.
+ */
+export const SessionHolderDirectReason = z.enum([
+  'terminal_transport',
+  'holder_not_configured',
+  'holder_unreachable',
+  'holder_incompatible',
+  'setting_disabled',
+  'engine_unsupported',
+  'reattach_failed',
+]);
+export type SessionHolderDirectReason = z.infer<typeof SessionHolderDirectReason>;
+
 /** Session metadata as exposed to clients. Never includes env or resolved argv. */
 export const SessionInfo = z.object({
   id: z.string(),
@@ -192,6 +215,25 @@ export const SessionInfo = z.object({
    * frames still parse.
    */
   desktopMcpAttached: z.boolean().optional(),
+  /**
+   * PA-289: holder process id when this session is owned by `pa-holder`
+   * (held mode, survives PocketAgent restarts), or `null` when spawned
+   * directly under PocketAgent (direct mode). Recorded once on the session row
+   * and read as the single source of truth by boot reconcile, drain blockers,
+   * PA-199, and UI. Optional so older servers' frames still parse (absent = direct).
+   */
+  holderProcessId: z.string().nullable().optional(),
+  /**
+   * PA-290: explicit per-session mode (`'held'` when `holderProcessId` is set,
+   * `'direct'` otherwise), exposed so the UI, Hub, and MCP `get_session` can
+   * render the restart-survival indicator without guessing from host config.
+   */
+  holderMode: SessionHolderMode.optional(),
+  /**
+   * PA-290: why this session is running directly (`null` when held), surfaced
+   * in the session header tooltip and MCP `get_session`.
+   */
+  holderDirectReason: SessionHolderDirectReason.nullable().optional(),
   /**
    * PA-20 Phase 2: true while this session's live-listen/talk-back mode is
    * on. Runtime-togglable (the `voice_mode` WS message), not creation-time
@@ -613,6 +655,84 @@ export const ConversationInfo = z.object({
 export type ConversationInfo = z.infer<typeof ConversationInfo>;
 
 /**
+ * PA-292: Record of the most recent completed `pa-holder` upgrade.
+ */
+export const HolderLastUpgradeInfo = z.object({
+  fromVersion: z.string(),
+  toVersion: z.string(),
+  processesKept: z.number().int().nonnegative(),
+  method: z.enum(['in_place', 'idle_restart']),
+  upgradedAt: z.number().int(),
+});
+export type HolderLastUpgradeInfo = z.infer<typeof HolderLastUpgradeInfo>;
+
+/**
+ * PA-292: Why a newer shipped `pa-holder` version has not yet been applied.
+ */
+export const HolderUpgradePendingState = z.enum([
+  'pending_until_idle',
+  'refused',
+  'disabled',
+  'failed',
+]);
+export type HolderUpgradePendingState = z.infer<typeof HolderUpgradePendingState>;
+
+/**
+ * PA-292: Automatic `pa-holder` upgrade status reported on `HostHolderStatus`
+ * so Settings can show the last completed upgrade ("0.3 → 0.4, 12 processes kept")
+ * or why an upgrade is pending ("holder upgrade pending until idle", etc.).
+ */
+export const HolderUpgradeStatus = z.object({
+  /** Semver of the `pa-holder` binary shipped with this PocketAgent build, or null. */
+  shippedVersion: z.string().nullable(),
+  /** True when a newer shipped holder version is waiting to be applied. */
+  pending: z.boolean(),
+  /** Machine-readable reason when `pending` is true, or null. */
+  pendingState: HolderUpgradePendingState.nullable(),
+  /** Human-readable explanation when `pending` is true, or null. */
+  pendingReason: z.string().nullable(),
+  /** Most recent completed upgrade (persisted across restarts), or null. */
+  lastUpgrade: HolderLastUpgradeInfo.nullable(),
+});
+export type HolderUpgradeStatus = z.infer<typeof HolderUpgradeStatus>;
+
+/**
+ * PA-289 / PA-292: Status of this host's `pa-holder` session holder daemon, reported on
+ * `GET /api/hosts` (behind auth) and Settings — NEVER on unauthenticated `/health`.
+ */
+export const HostHolderStatus = z.object({
+  /** True when `POCKETAGENT_HOLDER_SOCKET` was configured at boot. */
+  configured: z.boolean(),
+  /** True when the holder answered `hello` over its Unix socket. */
+  reachable: z.boolean(),
+  /** True when the holder's protocol range is compatible with this server. */
+  compatible: z.boolean(),
+  /** Holder binary semver, or null when unreachable. */
+  version: z.string().nullable(),
+  /** Holder wire-protocol version range, or null when unreachable. */
+  protocol: ProtocolRange.nullable(),
+  /** Number of live processes currently owned by the holder. */
+  processCount: z.number().int().nonnegative(),
+  /** Live PocketAgent sessions backed by the holder (`holder_process_id != null`). */
+  heldSessions: z.number().int().nonnegative(),
+  /** Live PocketAgent sessions running directly (`holder_process_id == null`). */
+  directSessions: z.number().int().nonnegative(),
+  /** PA-290: live holder processes with no matching session row, pending grace cleanup. */
+  orphanCount: z.number().int().nonnegative().optional(),
+  /** Human-readable reason when configured but unreachable or incompatible. */
+  error: z.string().nullable().optional(),
+  /** PA-292: Automatic holder upgrade status (last upgrade or pending reason). */
+  upgrade: HolderUpgradeStatus.optional(),
+  /** PA-293: True when the connected holder supports protocol v3 PTY mode. */
+  supportsPty: z.boolean().optional(),
+  /** PA-293: Container image version reported by the runner container (`--image-version`), or null outside Docker split. */
+  runnerImageVersion: z.string().nullable().optional(),
+  /** PA-293: Informational count of releases the runner container image is behind the server image (null when up to date or non-Docker). */
+  runnerImageReleasesBehind: z.number().int().nonnegative().nullable().optional(),
+});
+export type HostHolderStatus = z.infer<typeof HostHolderStatus>;
+
+/**
  * A machine that PocketAgent can run agents on.
  *
  * On a backend, GET /api/hosts answers with itself. When fronted by a Hub
@@ -698,6 +818,12 @@ export const HostInfo = z.object({
    * Optional so older backends remain compatible.
    */
   desktopControl: HostCapabilityDesktopControl.optional(),
+  /**
+   * PA-289: Session holder daemon (`pa-holder`) reachability, version, protocol
+   * range, process count, and live held vs direct session counts. Exposed on
+   * authenticated `GET /api/hosts` / Settings only — never on `/health`.
+   */
+  holder: HostHolderStatus.optional(),
 });
 export type HostInfo = z.infer<typeof HostInfo>;
 

@@ -1,6 +1,38 @@
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
+import type { SessionHolderDirectReason } from '@pocketagent/protocol';
+import { HolderSpawnedProcess, sanitizeHolderEnv } from '../holder/index.js';
+
+export interface OpencodeServerHeldSpawnInfo {
+  holderProcessId: string;
+  pid: number;
+  baseUrl: string;
+  apiVersion: 'v1' | 'v2';
+  password: string | null;
+}
+
+export interface OpencodeServerHolderOptions {
+  socketPath: string;
+  label: string;
+  onSpawned?: (info: OpencodeServerHeldSpawnInfo) => void;
+  onExited?: () => void;
+}
+
+export interface OpencodeServerReattachOptions {
+  executablePath: string;
+  env: Record<string, string>;
+  cwd: string;
+  logger?: { warn: (o: object, m?: string) => void };
+  holderSocketPath: string;
+  holderProcessId: string;
+  pid: number;
+  fromSeq: number;
+  baseUrl: string;
+  apiVersion: 'v1' | 'v2';
+  password: string | null;
+  onExited?: () => void;
+}
 
 /**
  * One `opencode serve` process, shared by every `OpencodeSession` on this
@@ -27,12 +59,20 @@ import readline from 'node:readline';
  */
 export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
   private child: ChildProcessWithoutNullStreams | null = null;
+  private holderProc: HolderSpawnedProcess | null = null;
+  private _holderProcessId: string | null = null;
+  private _pid: number | null = null;
+  private _isHeld = false;
+  private readonly _directReason: SessionHolderDirectReason | null;
   private baseUrl: string | null = null;
   private password: string | null = null;
   private _apiVersion: 'v1' | 'v2' = 'v1';
   private starting: Promise<string> | null = null;
   private ready = false;
-  private readonly eventStreams = new Map<string, { abort: AbortController; refCount: number }>();
+  private readonly eventStreams = new Map<
+    string,
+    { abort: AbortController; refCount: number; connected: Promise<void>; resolveConnected: () => void }
+  >();
   private readonly handlers = new Map<string, { directory: string; handler: (raw: unknown) => void }>();
 
   constructor(
@@ -41,9 +81,82 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
       env: Record<string, string>;
       cwd: string;
       logger?: { warn: (o: object, m?: string) => void };
+      holder?: OpencodeServerHolderOptions;
+      directReason?: SessionHolderDirectReason | null;
     },
   ) {
     super();
+    this._isHeld = Boolean(opts.holder);
+    this._directReason = opts.holder ? null : (opts.directReason ?? null);
+  }
+
+  /**
+   * PA-291: Reattach to an already-running held `opencode serve` process owned
+   * by `pa-holder`, verifying HTTP reachability on its persisted loopback port
+   * and attaching to `pa-holder` from `fromSeq` to monitor future exits.
+   */
+  static async reattach(opts: OpencodeServerReattachOptions): Promise<OpencodeServerManager> {
+    const manager = new OpencodeServerManager({
+      executablePath: opts.executablePath,
+      env: opts.env,
+      cwd: opts.cwd,
+      logger: opts.logger,
+      holder: {
+        socketPath: opts.holderSocketPath,
+        label: 'pa:server:opencode',
+        onExited: opts.onExited,
+      },
+    });
+    manager.baseUrl = opts.baseUrl;
+    manager._apiVersion = opts.apiVersion;
+    manager.password = opts.password;
+    manager._holderProcessId = opts.holderProcessId;
+    manager._pid = opts.pid;
+    manager._isHeld = true;
+    manager.ready = true;
+
+    // Verify the held HTTP server is genuinely reachable before accepting reattach.
+    const probePath = opts.apiVersion === 'v2' ? '/api/command' : '/command';
+    const probeQuery =
+      opts.apiVersion === 'v2'
+        ? { 'location[directory]': opts.cwd }
+        : { directory: opts.cwd };
+    const probeUrl = new URL(probePath, opts.baseUrl);
+    for (const [k, v] of Object.entries(probeQuery)) {
+      probeUrl.searchParams.set(k, v);
+    }
+    const headers: Record<string, string> = {};
+    if (opts.apiVersion === 'v2' && opts.password) {
+      headers['Authorization'] = `Basic ${Buffer.from(`opencode:${opts.password}`).toString('base64')}`;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3_000);
+    timer.unref?.();
+    try {
+      const res = await fetch(probeUrl, { method: 'GET', headers, signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`opencode reattach probe ${probePath} returned HTTP ${res.status}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const holderProc = await HolderSpawnedProcess.attach(
+      opts.holderSocketPath,
+      opts.holderProcessId,
+      opts.fromSeq,
+      { suppressStreamWrites: true },
+    );
+    if (holderProc.exitCode !== null || holderProc.signalCode !== null) {
+      holderProc.detach();
+      throw new Error('held opencode serve exited before reattach completed');
+    }
+    manager.holderProc = holderProc;
+    manager._pid = holderProc.pid;
+    holderProc.on('exit', () => {
+      manager.handleProcessExit(true);
+    });
+    return manager;
   }
 
   get apiVersion(): 'v1' | 'v2' {
@@ -54,6 +167,46 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
     return this._apiVersion === 'v2';
   }
 
+  get isHeld(): boolean {
+    return this._isHeld;
+  }
+
+  get holderProcessId(): string | null {
+    return this._holderProcessId;
+  }
+
+  get directReason(): SessionHolderDirectReason | null {
+    return this._directReason;
+  }
+
+  get pid(): number | null {
+    return this._pid ?? this.child?.pid ?? null;
+  }
+
+  /** True while this server instance is starting or ready (live). */
+  get isLive(): boolean {
+    return this.ready || this.starting !== null;
+  }
+
+  private handleProcessExit(wasReady: boolean): void {
+    this.child = null;
+    this.holderProc = null;
+    this._holderProcessId = null;
+    this._pid = null;
+    this.baseUrl = null;
+    this.password = null;
+    this._apiVersion = 'v1';
+    this.ready = false;
+    for (const { abort, resolveConnected } of this.eventStreams.values()) {
+      abort.abort();
+      resolveConnected();
+    }
+    this.eventStreams.clear();
+    this.starting = null;
+    this.opts.holder?.onExited?.();
+    if (wasReady) this.emit('crashed');
+  }
+
   /** Spawns the server on first call; every later call reuses it. */
   async ensureStarted(): Promise<string> {
     if (this.baseUrl) return this.baseUrl;
@@ -62,6 +215,9 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
   }
 
   private spawnAndWait(): Promise<string> {
+    if (this.opts.holder) {
+      return this.spawnHeldAndWait(this.opts.holder);
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       const settle = (fn: () => void): void => {
@@ -77,6 +233,7 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
         { cwd: this.opts.cwd, env: this.opts.env },
       );
       this.child = child;
+      this._pid = child.pid ?? null;
 
       const timeout = setTimeout(() => {
         settle(() => {
@@ -146,20 +303,7 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
 
       child.on('exit', (code) => {
         const wasReady = this.ready;
-        this.child = null;
-        this.baseUrl = null;
-        this.password = null;
-        this._apiVersion = 'v1';
-        this.ready = false;
-        for (const { abort } of this.eventStreams.values()) abort.abort();
-        this.eventStreams.clear();
-        // `starting` must be cleared too, not just `baseUrl`: it is a settled
-        // promise at this point (resolved if `wasReady`, rejected otherwise),
-        // and a settled promise is still truthy, so leaving it in place would
-        // make every future `ensureStarted()` return that same dead promise
-        // forever instead of spawning a replacement — the shared server would
-        // never recover from one crash for the rest of this process's life.
-        this.starting = null;
+        this.handleProcessExit(wasReady);
         settle(() =>
           reject(
             new Error(
@@ -167,11 +311,112 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
             ),
           ),
         );
-        // A crash *after* startup is a different situation from a bad spawn:
-        // every live OpencodeSession's HTTP calls are now talking to nothing,
-        // and their opencode-side state is gone with the process. The manager
-        // owning this instance is responsible for surfacing that to them.
-        if (wasReady) this.emit('crashed');
+      });
+    });
+  }
+
+  private async spawnHeldAndWait(holderOpts: OpencodeServerHolderOptions): Promise<string> {
+    const holderProc = await HolderSpawnedProcess.spawn(holderOpts.socketPath, {
+      argv: [this.opts.executablePath, 'serve', '--port', '0', '--hostname', '127.0.0.1'],
+      env: sanitizeHolderEnv(this.opts.env),
+      cwd: this.opts.cwd,
+      mode: 'pipe',
+      label: holderOpts.label,
+    });
+    this.holderProc = holderProc;
+    this._holderProcessId = holderProc.holderProcessId;
+    this._pid = holderProc.pid;
+    this._isHeld = true;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        fn();
+      };
+
+      const finishReady = (): void => {
+        this.ready = true;
+        holderOpts.onSpawned?.({
+          holderProcessId: holderProc.holderProcessId,
+          pid: holderProc.pid,
+          baseUrl: this.baseUrl!,
+          apiVersion: this._apiVersion,
+          password: this.password,
+        });
+        settle(() => resolve(this.baseUrl!));
+      };
+
+      const timeout = setTimeout(() => {
+        settle(() => {
+          holderProc.kill('SIGTERM');
+          reject(new Error('opencode serve did not report a listening address in time.'));
+        });
+      }, 15_000);
+      timeout.unref?.();
+
+      let stderrTail = '';
+      const onLine = (line: string): void => {
+        const v1Match = /^opencode server listening on (http:\/\/\S+)/.exec(line);
+        if (v1Match && v1Match[1]) {
+          this._apiVersion = 'v1';
+          this.baseUrl = v1Match[1];
+          finishReady();
+          return;
+        }
+
+        const v2Match = /^server listening on (http:\/\/\S+)/.exec(line);
+        if (v2Match && v2Match[1]) {
+          this._apiVersion = 'v2';
+          this.baseUrl = v2Match[1];
+          if (this.password) {
+            finishReady();
+          } else {
+            setTimeout(() => {
+              if (this.baseUrl && !this.ready) {
+                finishReady();
+              }
+            }, 1000).unref?.();
+          }
+          return;
+        }
+
+        const pwMatch = /^server password (\S+)/.exec(line);
+        if (pwMatch && pwMatch[1]) {
+          this.password = pwMatch[1];
+          this._apiVersion = 'v2';
+          if (this.baseUrl && !this.ready) {
+            finishReady();
+          }
+          return;
+        }
+      };
+
+      readline.createInterface({ input: holderProc.stdout }).on('line', (line) => {
+        stderrTail = (stderrTail + line + '\n').slice(-4000);
+        onLine(line);
+      });
+      readline.createInterface({ input: holderProc.stderr }).on('line', (line) => {
+        stderrTail = (stderrTail + line + '\n').slice(-4000);
+        onLine(line);
+      });
+
+      holderProc.on('error', (err) => {
+        settle(() => reject(err));
+      });
+
+      holderProc.on('exit', (code) => {
+        const wasReady = this.ready;
+        this.handleProcessExit(wasReady);
+        settle(() =>
+          reject(
+            new Error(
+              stderrTail.trim() || `opencode serve exited with code ${code} before it was ready.`,
+            ),
+          ),
+        );
       });
     });
   }
@@ -191,23 +436,49 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
       return;
     }
     const abort = new AbortController();
-    this.eventStreams.set(directory, { abort, refCount: 1 });
+    let resolveConnected!: () => void;
+    const connected = new Promise<void>((resolve) => {
+      resolveConnected = resolve;
+    });
+    this.eventStreams.set(directory, { abort, refCount: 1, connected, resolveConnected });
     this.ensureStarted()
       .then((url) => {
-        if (abort.signal.aborted) return;
-        void this.readEventStream(url, directory, abort.signal);
+        if (abort.signal.aborted) {
+          resolveConnected();
+          return;
+        }
+        void this.readEventStream(url, directory, abort.signal, resolveConnected);
       })
       .catch(() => {
-        // `ensureStarted` rejecting means the spawn itself failed; whatever
-        // triggered `register` is already surfacing that failure through its
-        // own `request` call, so just stop tracking a stream for a server
-        // that never came up.
+        resolveConnected();
         this.eventStreams.delete(directory);
       });
   }
 
+  /**
+   * Resolves once the SSE event stream for `directory` has received its HTTP
+   * response headers (or `timeoutMs` elapses), ensuring live events cannot be
+   * missed during a boot-reattach HTTP backfill.
+   */
+  async waitForEventStreamConnected(directory: string, timeoutMs = 2_000): Promise<void> {
+    const entry = this.eventStreams.get(directory);
+    if (!entry) return;
+    await Promise.race([
+      entry.connected,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  }
+
   /** Reconnects on a transient drop; gives up once the directory's last session unregisters. */
-  private async readEventStream(baseUrl: string, directory: string, signal: AbortSignal): Promise<void> {
+  private async readEventStream(
+    baseUrl: string,
+    directory: string,
+    signal: AbortSignal,
+    onConnected?: () => void,
+  ): Promise<void> {
     for (;;) {
       if (signal.aborted) return;
       try {
@@ -223,6 +494,7 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
           headers['Authorization'] = `Basic ${Buffer.from(`opencode:${this.password}`).toString('base64')}`;
         }
         const res = await fetch(url, { headers, signal });
+        onConnected?.();
         const body = res.body;
         if (!body) return;
         const reader = body.getReader();
@@ -375,20 +647,52 @@ export class OpencodeServerManager extends EventEmitter<{ crashed: [] }> {
     return data;
   }
 
-  /** Kills the shared process. Every registered session must have already stopped using it. */
-  dispose(): void {
-    for (const { abort } of this.eventStreams.values()) abort.abort();
+  /**
+   * Detaches SSE streams and the holder socket on PocketAgent shutdown without
+   * killing a held `opencode serve` process inside `pa-holder`.
+   */
+  detach(): void {
+    for (const { abort, resolveConnected } of this.eventStreams.values()) {
+      abort.abort();
+      resolveConnected();
+    }
     this.eventStreams.clear();
     this.handlers.clear();
     this.removeAllListeners();
+    if (this.holderProc) {
+      this.holderProc.setDetachOnClose(true);
+      this.holderProc.detach();
+      this.holderProc = null;
+    }
+    this.ready = false;
+    this.starting = null;
+  }
+
+  /** Kills the shared process. Every registered session must have already stopped using it. */
+  dispose(): void {
+    for (const { abort, resolveConnected } of this.eventStreams.values()) {
+      abort.abort();
+      resolveConnected();
+    }
+    this.eventStreams.clear();
+    this.handlers.clear();
+    this.removeAllListeners();
+    if (this.holderProc) {
+      this.holderProc.kill('SIGTERM');
+      this.holderProc.detach();
+      this.holderProc = null;
+    }
     if (this.child) {
       this.child.kill('SIGTERM');
       this.child = null;
     }
+    this._holderProcessId = null;
+    this._pid = null;
     this.baseUrl = null;
     this.password = null;
     this._apiVersion = 'v1';
     this.ready = false;
+    this.starting = null;
   }
 }
 

@@ -2878,6 +2878,32 @@ input[type='number']::-webkit-outer-spin-button {
   font-weight: 600;
 }
 
+/* PA-290: Per-session held vs direct restart-survival indicator. */
+.session-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.session-mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: 0 0 auto;
+}
+.session-mode-chip--held,
+.agent-chip--held {
+  background: color-mix(in srgb, var(--ok, #1b7f4b) 12%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--ok, #1b7f4b) 32%, var(--border));
+  color: var(--ok, #1b7f4b);
+  font-weight: 600;
+}
+.session-mode-chip--direct,
+.agent-chip--direct {
+  color: var(--text-dim);
+}
+
 .context-meter-chip {
   display: inline-flex;
   align-items: center;

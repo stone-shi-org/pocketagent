@@ -46,7 +46,19 @@ export class AgentRegistry {
    * registry has to remember which binary that is in order to build one after
    * boot, when `RegistryOptions` is long out of scope.
    */
-  constructor(private readonly claudeBin: string = 'claude') {}
+  constructor(
+    private readonly claudeBin: string = 'claude',
+    private readonly resolveBin: (name: string) => string | null = resolveExecutable,
+  ) {}
+
+  /** PA-293: Unique binary names configured across registered adapters (for runner executable probing). */
+  allBins(): string[] {
+    const out = new Set<string>();
+    for (const adapter of this.adapters.values()) {
+      if (adapter.bin) out.add(adapter.bin);
+    }
+    return [...out];
+  }
 
   register(adapter: AgentAdapter): void {
     this.adapters.set(adapter.id, adapter);
@@ -89,6 +101,7 @@ export class AgentRegistry {
         // this is used: "runs Claude Code against <label>, not Anthropic."
         providerLabel: `${provider.name} (${provider.baseUrl})`,
         bin: this.claudeBin,
+        resolveBin: this.resolveBin,
         baseUrl: provider.baseUrl,
         apiKey: provider.apiKey,
         model: provider.defaultModel,
@@ -182,6 +195,8 @@ export interface RegistryOptions {
   opencodeBin: string;
   codexBin: string;
   piBin: string;
+  /** PA-293: Optional runner-aware executable resolver (defaults to local `resolveExecutable`). */
+  resolveExecutable?: (name: string) => string | null;
 }
 
 /** Resolve static or dynamic `approvalDisclosure` from an adapter. */
@@ -194,13 +209,14 @@ export function resolveApprovalDisclosure(adapter: AgentAdapter | undefined): st
 }
 
 export function createDefaultRegistry(options: RegistryOptions): AgentRegistry {
-  const registry = new AgentRegistry(options.claudeBin);
-  registry.register(createClaudeAdapter(options.claudeBin));
-  registry.register(createAgyAdapter(options.agyBin));
-  registry.register(createOpencodeAdapter(options.opencodeBin));
-  registry.register(createCodexAdapter(options.codexBin));
-  registry.register(createPiAdapter(options.piBin));
-  registry.register(createShellAdapter(options.shell));
+  const resolveBin = options.resolveExecutable ?? resolveExecutable;
+  const registry = new AgentRegistry(options.claudeBin, resolveBin);
+  registry.register(createClaudeAdapter(options.claudeBin, resolveBin));
+  registry.register(createAgyAdapter(options.agyBin, resolveBin));
+  registry.register(createOpencodeAdapter(options.opencodeBin, resolveBin));
+  registry.register(createCodexAdapter(options.codexBin, resolveBin));
+  registry.register(createPiAdapter(options.piBin, resolveBin));
+  registry.register(createShellAdapter(options.shell, resolveBin));
   return registry;
 }
 

@@ -174,7 +174,9 @@ export function fleetSummary(sessions: readonly SessionInfo[]): string {
 export function terminalKindTag(session: SessionInfo): string | null {
   if (session.transport !== 'terminal') return null;
   if (session.adopted) return 'adopted pane';
-  return session.backend === 'tmux' ? 'tmux' : 'direct';
+  if (session.backend === 'tmux') return 'tmux';
+  if (session.backend === 'holder') return 'holder';
+  return 'direct';
 }
 
 export interface StopAffordance {

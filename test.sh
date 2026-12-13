@@ -111,6 +111,13 @@ run 'pnpm test (vitest)' pnpm exec vitest run \
 # installed, so this stays green on a runner without one.
 run 'helper:windows:check (dotnet)' bash scripts/helper-windows-check.sh
 
+# Session holder daemon (Rust, PA-289): unit tests. Skips itself when cargo is absent.
+run 'holder:check (cargo)' bash scripts/holder-check.sh
+
+# Session holder oldest-supported protocol compatibility (PA-292): runs reattach tests
+# against protocol v1 when a pa-holder binary is available.
+run 'holder:compat (oldest supported protocol)' bash scripts/holder-compat-test.sh
+
 # `pnpm protocol` already succeeded above, so run eslint and workspace
 # typechecks directly in parallel without rebuilding protocol twice more.
 echo '==> eslint + typecheck (parallel)'

@@ -218,6 +218,27 @@ const RawEnv = z.object({
    * executable or argv).
    */
   POCKETAGENT_DESKTOP_HELPER_BIN: z.string().optional(),
+  /**
+   * PA-289: Boot-time Unix domain socket path for the `pa-holder` session
+   * holder daemon (e.g. `/run/user/1000/pocketagent/holder.sock`). Strictly
+   * boot-time only (never in `SETTINGS_FIELDS`, never writable over HTTP/MCP)
+   * and Unix socket only (TCP/HTTP URLs and relative paths are rejected).
+   * Unset or unreachable falls back to direct spawning.
+   */
+  POCKETAGENT_HOLDER_SOCKET: z.string().optional(),
+  /**
+   * PA-292: Optional boot-time override for the shipped `pa-holder` binary
+   * used for automatic in-place upgrades. Strictly boot-time only (never in
+   * `SETTINGS_FIELDS`, never writable over HTTP/MCP).
+   */
+  POCKETAGENT_HOLDER_SHIPPED_BIN: z.string().optional(),
+  /**
+   * PA-293: Route terminal sessions through `pa-holder` PTY mode when
+   * `POCKETAGENT_BACKEND=direct`. Automatically enabled when connected to a
+   * Docker `runner` container (`--image-version` present); native `tmux`
+   * deployments always keep tmux. Strictly boot-time only.
+   */
+  POCKETAGENT_HOLDER_TERMINALS: z.enum(['true', 'false']).optional(),
 
   POCKETAGENT_TMUX_SESSION_SCOPE_SLICE: z.string().default(''),
 });
@@ -444,6 +465,35 @@ export interface Config {
    * in `settings` (`desktop_control_enabled`).
    */
   desktopControlEnabled: boolean;
+  /**
+   * PA-289: Boot-time Unix socket path for `pa-holder`, or `null` when unset.
+   * Strictly boot-time (`POCKETAGENT_HOLDER_SOCKET`), never in `SETTINGS_FIELDS`.
+   */
+  holderSocket?: string | null;
+  /**
+   * PA-289: "Keep agents running across restarts". Default on (`true`) when a
+   * holder is available; off (`false`) forces new sessions to spawn directly
+   * even with a holder present. Persisted in `settings`
+   * (`keep_agents_running_across_restarts`); live for new sessions only.
+   */
+  keepAgentsRunningAcrossRestarts: boolean;
+  /**
+   * PA-292: Optional boot-time override for the shipped `pa-holder` binary
+   * path (`POCKETAGENT_HOLDER_SHIPPED_BIN`). Strictly boot-time only.
+   */
+  holderShippedBin?: string | null;
+  /**
+   * PA-292: "Upgrade holder automatically". Default on (`true`); compares
+   * shipped `pa-holder` version vs running (`hello`) on boot and upgrades
+   * in place via `execve` (or falls back to idle-restart). Persisted in
+   * `settings` (`upgrade_holder_automatically`); human-only.
+   */
+  upgradeHolderAutomatically: boolean;
+  /**
+   * PA-293: Route terminal sessions through `pa-holder` PTY mode when backend
+   * is `direct` (auto-enabled for Docker `runner` containers; native keeps tmux).
+   */
+  holderTerminals?: boolean;
 }
 
 const MIN_TOKEN_LENGTH = 24;
@@ -772,6 +822,39 @@ export function ensureDataDirReady(
   }
 }
 
+/**
+ * PA-289: Validate and normalize `POCKETAGENT_HOLDER_SOCKET`.
+ *
+ * Strictly Unix domain socket paths only — never TCP, HTTP, or relative paths.
+ * Returns `null` when unset or blank (direct-spawn mode).
+ */
+export function parseHolderSocketPath(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    if (trimmed.toLowerCase().startsWith('unix://')) {
+      const stripped = trimmed.slice('unix://'.length);
+      if (!path.posix.isAbsolute(stripped)) {
+        throw new ConfigError(
+          `POCKETAGENT_HOLDER_SOCKET must be an absolute Unix socket path, got ${JSON.stringify(raw)}.`,
+        );
+      }
+      return stripped;
+    }
+    throw new ConfigError(
+      `POCKETAGENT_HOLDER_SOCKET must be a Unix domain socket path (TCP/HTTP URLs are never allowed), got ${JSON.stringify(raw)}.`,
+    );
+  }
+  const expanded = trimmed.startsWith('~') ? path.join(os.homedir(), trimmed.slice(1)) : trimmed;
+  if (!path.posix.isAbsolute(expanded)) {
+    throw new ConfigError(
+      `POCKETAGENT_HOLDER_SOCKET must be an absolute Unix socket path, got ${JSON.stringify(raw)}.`,
+    );
+  }
+  return expanded;
+}
+
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -913,6 +996,8 @@ export function loadConfig(
     throw new ConfigError(err instanceof Error ? err.message : String(err));
   }
 
+  const holderSocket = parseHolderSocketPath(e.POCKETAGENT_HOLDER_SOCKET);
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -973,5 +1058,10 @@ export function loadConfig(
     durableTurnsUnattendedEnabled: true,
     desktopHelperBin: e.POCKETAGENT_DESKTOP_HELPER_BIN?.trim() || null,
     desktopControlEnabled: false,
+    holderSocket,
+    keepAgentsRunningAcrossRestarts: true,
+    holderShippedBin: e.POCKETAGENT_HOLDER_SHIPPED_BIN?.trim() || null,
+    upgradeHolderAutomatically: true,
+    holderTerminals: e.POCKETAGENT_HOLDER_TERMINALS === 'true',
   };
 }

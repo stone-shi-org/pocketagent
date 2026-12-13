@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
 import { generateToken } from '../auth/index.js';
+import {
+  deleteAllSessionMcpTokensByKind,
+  deleteSessionMcpTokenKind,
+  upsertSessionMcpToken,
+  type Db,
+  type SessionMcpTokenRow,
+} from '../db/index.js';
 
 /**
  * PA-278: Distinct prefix for in-memory, session-scoped Desktop MCP tokens
@@ -45,6 +52,8 @@ export class DesktopMcpAttachRegistry {
   private readonly bySessionId = new Map<string, EphemeralDesktopEntry>();
   private readonly byPrincipalId = new Map<string, EphemeralDesktopEntry>();
 
+  constructor(private readonly db?: Db) {}
+
   issue(sessionId: string, label: string): { principalId: string; token: string } {
     this.revokeSession(sessionId);
 
@@ -66,7 +75,47 @@ export class DesktopMcpAttachRegistry {
     this.byDigest.set(tokenDigest, entry);
     this.bySessionId.set(sessionId, entry);
     this.byPrincipalId.set(principalId, entry);
+    if (this.db) {
+      upsertSessionMcpToken(this.db, {
+        session_id: sessionId,
+        kind: 'desktop',
+        principal_id: principalId,
+        token_sha256: tokenDigest,
+        meta_json: JSON.stringify({ label }),
+        created_at: Date.now(),
+      });
+    }
     return { principalId, token };
+  }
+
+  /**
+   * PA-290: Re-hydrate a persisted one-way `sha256` token digest for a
+   * reattached held session so Desktop MCP keeps authenticating across PA restart.
+   */
+  restoreFromRow(row: SessionMcpTokenRow): boolean {
+    if (row.kind !== 'desktop') return false;
+    let label = 'Desktop';
+    try {
+      const parsed = JSON.parse(row.meta_json) as { label?: unknown };
+      if (typeof parsed.label === 'string' && parsed.label) label = parsed.label;
+    } catch {
+      // use fallback label
+    }
+    const principal: DesktopMcpPrincipal = {
+      id: row.principal_id,
+      sessionId: row.session_id,
+      label: `Desktop (${label})`,
+    };
+    const entry: EphemeralDesktopEntry = {
+      principalId: row.principal_id,
+      sessionId: row.session_id,
+      digest: row.token_sha256,
+      principal,
+    };
+    this.byDigest.set(row.token_sha256, entry);
+    this.bySessionId.set(row.session_id, entry);
+    this.byPrincipalId.set(row.principal_id, entry);
+    return true;
   }
 
   validate(token: string | null | undefined): DesktopMcpPrincipal | null {
@@ -80,6 +129,9 @@ export class DesktopMcpAttachRegistry {
 
   /** Revokes the session's ephemeral token and returns its principal id (or null if none). */
   revokeSession(sessionId: string): string | null {
+    if (this.db) {
+      deleteSessionMcpTokenKind(this.db, sessionId, 'desktop');
+    }
     const entry = this.bySessionId.get(sessionId);
     if (!entry) return null;
     this.bySessionId.delete(sessionId);
@@ -90,6 +142,9 @@ export class DesktopMcpAttachRegistry {
 
   /** Returns all active principal ids and clears the registry (used when disabling desktop control). */
   revokeAll(): string[] {
+    if (this.db) {
+      deleteAllSessionMcpTokensByKind(this.db, 'desktop');
+    }
     const ids = [...this.byPrincipalId.keys()];
     this.clearAll();
     return ids;

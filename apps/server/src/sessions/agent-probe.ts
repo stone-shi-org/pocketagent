@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
-import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { PassThrough, Writable } from 'node:stream';
+import { query, type SDKUserMessage, type SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import type { ModelInfo } from '@pocketagent/protocol';
+import {
+  sanitizeHolderEnv,
+  type HolderService,
+  type HolderSpawnedProcess,
+} from '../holder/index.js';
 import { normalizeAgyModelList, normalizeModels, normalizePiModels } from './normalize.js';
 
 /**
@@ -34,11 +41,25 @@ const PROBE_TIMEOUT_MS = 15_000;
  * the same reason it does in `AgySession.fetchInitialModels`: `agy models`
  * hangs forever against a still-open stdin pipe.
  */
-export function probeAgyModels(
+export async function probeAgyModels(
   executable: string,
   cwd: string,
   env: Record<string, string>,
+  holder?: HolderService,
 ): Promise<ModelInfo[]> {
+  if (holder?.isAvailable()) {
+    const res = await holder.runOneShot({
+      argv: [executable, 'models'],
+      cwd,
+      env,
+      timeoutMs: PROBE_TIMEOUT_MS,
+      label: 'pa:probe:models:agy',
+    });
+    if (res.startError !== null) throw new Error(res.startError);
+    if (res.timedOut) throw new Error('agy models timed out.');
+    if (res.exitCode !== 0) throw new Error(`agy models exited with code ${res.exitCode}.`);
+    return normalizeAgyModelList(res.stdout);
+  }
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -98,11 +119,69 @@ export function probeAgyModels(
  * nothing about it is conversational and there is nothing for a later resume
  * to find.
  */
-export function probePiModels(
+export async function probePiModels(
   executable: string,
   cwd: string,
   env: Record<string, string>,
+  holder?: HolderService,
 ): Promise<ModelInfo[]> {
+  if (holder?.isAvailable()) {
+    const proc = await holder.spawnProcess({
+      argv: [executable, '--mode', 'rpc', '--session-id', crypto.randomUUID()],
+      cwd,
+      env: sanitizeHolderEnv(env),
+      mode: 'pipe',
+      label: 'pa:probe:models:pi',
+    });
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killer);
+        proc.kill('SIGKILL');
+        proc.detach();
+        void holder.forgetProcess(proc.holderProcessId);
+        fn();
+      };
+      const killer = setTimeout(
+        () => finish(() => reject(new Error('pi did not respond in time.'))),
+        PROBE_TIMEOUT_MS,
+      );
+      proc.on('error', (err) => finish(() => reject(err)));
+      proc.on('exit', (code, signal) => {
+        finish(() =>
+          reject(new Error(`pi exited before responding (code ${code}, signal ${signal}).`)),
+        );
+      });
+      const rl = readline.createInterface({ input: proc.stdout });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          (parsed as Record<string, unknown>).type === 'response' &&
+          (parsed as Record<string, unknown>).id === 'refresh'
+        ) {
+          const data = (parsed as Record<string, unknown>).data;
+          const models =
+            typeof data === 'object' && data !== null
+              ? (data as Record<string, unknown>).models
+              : undefined;
+          finish(() => resolve(normalizePiModels(models)));
+        }
+      });
+      proc.stdin.on('error', () => undefined);
+      proc.stdin.write(`${JSON.stringify({ id: 'refresh', type: 'get_available_models' })}\n`);
+    });
+  }
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -184,13 +263,9 @@ export async function probeClaudeModels(
   executable: string,
   cwd: string,
   env: Record<string, string>,
+  holder?: HolderService,
 ): Promise<ModelInfo[]> {
   const abortController = new AbortController();
-  // A plain `AsyncIterable` object rather than an `async function*` — a
-  // generator with no `yield` anywhere in its body is a lint error
-  // (`require-yield`) precisely because it usually signals a mistake, which
-  // is not the case here: never yielding a message is the entire point,
-  // since sending one would turn this probe into a real, billed turn.
   const neverYields: AsyncIterable<SDKUserMessage> = {
     [Symbol.asyncIterator]() {
       return {
@@ -202,9 +277,33 @@ export async function probeClaudeModels(
     },
   };
 
+  let spawnedHolderProc: HolderSpawnedProcess | null = null;
+  const useHolder = holder?.isAvailable() === true;
   const q = query({
     prompt: neverYields,
-    options: { cwd, env, abortController, pathToClaudeCodeExecutable: executable },
+    options: {
+      cwd,
+      env,
+      abortController,
+      pathToClaudeCodeExecutable: executable,
+      ...(useHolder
+        ? {
+            spawnClaudeCodeProcess: (spawnOpts) => {
+              const holderProm = holder.spawnProcess({
+                argv: [spawnOpts.command, ...spawnOpts.args],
+                cwd: spawnOpts.cwd || cwd,
+                env: sanitizeHolderEnv(spawnOpts.env),
+                mode: 'pipe',
+                label: 'pa:probe:models:claude',
+              });
+              // Wrap async spawn into a synchronous SpawnedProcess proxy matching the SDK contract.
+              return createAsyncHolderSpawnProxy(holderProm, (p) => {
+                spawnedHolderProc = p;
+              });
+            },
+          }
+        : {}),
+    },
   });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -217,5 +316,125 @@ export async function probeClaudeModels(
   } finally {
     if (timer) clearTimeout(timer);
     abortController.abort();
+    const proc = spawnedHolderProc as HolderSpawnedProcess | null;
+    if (proc) {
+      proc.kill('SIGKILL');
+      proc.detach();
+      if (holder) void holder.forgetProcess(proc.holderProcessId);
+    }
   }
+}
+
+function createAsyncHolderSpawnProxy(
+  procPromise: Promise<HolderSpawnedProcess>,
+  onReady: (proc: HolderSpawnedProcess) => void,
+): SpawnedProcess {
+  // Lazy synchronous Stream/EventEmitter wrapper so SDK's sync `spawnClaudeCodeProcess`
+  // callback can spawn through the async Unix-socket holder cleanly.
+  const emitter = new EventEmitter();
+  const stdout = new PassThrough({ highWaterMark: 1024 * 1024 });
+  const stderr = new PassThrough({ highWaterMark: 1024 * 1024 });
+  let resolved: HolderSpawnedProcess | null = null;
+  let killed = false;
+  let exitCode: number | null = null;
+  let signalCode: NodeJS.Signals | null = null;
+  let pendingKill: NodeJS.Signals | null = null;
+
+  const stdin = new Writable({
+    write(chunk, encoding, cb) {
+      if (killed) {
+        cb();
+        return;
+      }
+      if (resolved) {
+        resolved.stdin.write(chunk, encoding, () => cb());
+      } else {
+        void procPromise.then(
+          (p) => {
+            if (killed) cb();
+            else p.stdin.write(chunk, encoding, () => cb());
+          },
+          () => cb(),
+        );
+      }
+    },
+    final(cb) {
+      if (resolved) {
+        resolved.stdin.end(() => cb());
+      } else {
+        void procPromise.then(
+          (p) => p.stdin.end(() => cb()),
+          () => cb(),
+        );
+      }
+    },
+  });
+  stdin.on('error', () => undefined);
+
+  void procPromise.then(
+    (p) => {
+      resolved = p;
+      p.stdin.on('error', () => undefined);
+      onReady(p);
+      p.stdout.pipe(stdout);
+      p.stderr.pipe(stderr);
+      p.on('exit', (code, sig) => {
+        exitCode = code;
+        signalCode = sig;
+        emitter.emit('exit', code, sig);
+      });
+      p.on('error', (err) => emitter.emit('error', err));
+      if (pendingKill) {
+        p.kill(pendingKill);
+      }
+    },
+    (err) => {
+      emitter.emit('error', err instanceof Error ? err : new Error(String(err)));
+    },
+  );
+
+  const proxy: SpawnedProcess = {
+    stdin,
+    stdout,
+    get killed() {
+      return killed;
+    },
+    get exitCode() {
+      return exitCode;
+    },
+    get signalCode() {
+      return signalCode;
+    },
+    kill(signal: NodeJS.Signals = 'SIGTERM') {
+      killed = true;
+      if (resolved) return resolved.kill(signal);
+      pendingKill = signal;
+      return true;
+    },
+    on(
+      event: 'exit' | 'error',
+      listener:
+        | ((code: number | null, signal: NodeJS.Signals | null) => void)
+        | ((error: Error) => void),
+    ): void {
+      emitter.on(event, listener);
+    },
+    once(
+      event: 'exit' | 'error',
+      listener:
+        | ((code: number | null, signal: NodeJS.Signals | null) => void)
+        | ((error: Error) => void),
+    ): void {
+      emitter.once(event, listener);
+    },
+    off(
+      event: 'exit' | 'error',
+      listener:
+        | ((code: number | null, signal: NodeJS.Signals | null) => void)
+        | ((error: Error) => void),
+    ): void {
+      emitter.off(event, listener);
+    },
+  };
+  return proxy;
 }

@@ -51,6 +51,7 @@ function buildSettingsResponse(context: PocketContext): SettingsResponse {
       nodeEnv: config.nodeEnv,
       isNetworkExposed: config.isNetworkExposed,
       codeServerProxyEnabled: config.codeServerTarget !== null,
+      holderSocketConfigured: Boolean(config.holderSocket),
     },
     settings: snapshot.settings as SettingsResponse['settings'],
     restartRequiredKeys: snapshot.restartRequiredKeys,
@@ -166,6 +167,30 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
+    // PA-289: changing whether agents survive restarts is a host lifecycle
+    // decision a human must make from Settings — never an MCP principal.
+    if (patch.keepAgentsRunningAcrossRestarts !== undefined && request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message:
+            'An MCP client cannot change whether agents keep running across restarts on this host.',
+        },
+      });
+    }
+
+    // PA-292: changing whether `pa-holder` upgrades automatically is a human
+    // operational decision — never an MCP principal.
+    if (patch.upgradeHolderAutomatically !== undefined && request.mcpPrincipal) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message:
+            'An MCP client cannot change whether the session holder upgrades automatically on this host.',
+        },
+      });
+    }
+
     if (patch.skipPermissionsEnabled !== undefined) {
       await sessions.setGlobalSkipPermissions(patch.skipPermissionsEnabled as boolean);
     }
@@ -215,6 +240,22 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       request.log.warn(
         { desktopControlEnabled: patch.desktopControlEnabled },
         'desktop control switch changed',
+      );
+    }
+    if (patch.keepAgentsRunningAcrossRestarts !== undefined) {
+      request.log.warn(
+        { keepAgentsRunningAcrossRestarts: patch.keepAgentsRunningAcrossRestarts },
+        'session holder keep-running-across-restarts switch changed',
+      );
+    }
+    if (patch.upgradeHolderAutomatically !== undefined) {
+      request.log.warn(
+        { upgradeHolderAutomatically: patch.upgradeHolderAutomatically },
+        'session holder auto-upgrade switch changed',
+      );
+      await app.pocket.holder.onAutoUpgradeSettingChanged(
+        patch.upgradeHolderAutomatically as boolean,
+        sessions.sessionModeCounts().held,
       );
     }
     if (updatedFields.length > 0) {

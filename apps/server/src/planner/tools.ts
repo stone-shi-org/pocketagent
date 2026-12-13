@@ -6885,8 +6885,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         general: snapshot.settings,
         restartRequiredKeys: snapshot.restartRequiredKeys,
         note:
-          'general.skipPermissionsEnabled cannot be changed through update_settings — a human must flip ' +
-          'that switch from the Settings page.',
+          'general.skipPermissionsEnabled, general.webhookDispatchSkipApprovals, general.desktopControlEnabled, general.keepAgentsRunningAcrossRestarts, and general.upgradeHolderAutomatically cannot be changed through update_settings — a human must flip those switches from the Settings page.',
         customClaudeProviders: deps.customClaudeProviders.list(),
         plannerProviders: readPlannerProviders(deps.db).map((p) =>
           toPlannerProviderDto(p, deps.config.settingsEncKey),
@@ -6947,6 +6946,20 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       if ('desktopControlEnabled' in rawPatch) {
         return (
           'Refusing: desktopControlEnabled cannot be changed through this tool. ' +
+          'A human must flip that switch from the Settings page.'
+        );
+      }
+      // PA-289: whether agents survive server restarts is a human operational decision.
+      if ('keepAgentsRunningAcrossRestarts' in rawPatch) {
+        return (
+          'Refusing: keepAgentsRunningAcrossRestarts cannot be changed through this tool. ' +
+          'A human must flip that switch from the Settings page.'
+        );
+      }
+      // PA-292: automatic holder upgrades are a human operational decision.
+      if ('upgradeHolderAutomatically' in rawPatch) {
+        return (
+          'Refusing: upgradeHolderAutomatically cannot be changed through this tool. ' +
           'A human must flip that switch from the Settings page.'
         );
       }

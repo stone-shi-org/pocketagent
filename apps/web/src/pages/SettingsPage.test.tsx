@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DesktopControlSection, ProcessBackendSection } from './SettingsPage.js';
+import { DesktopControlSection, ProcessBackendSection, SessionHolderSection } from './SettingsPage.js';
 import { WINDOWS_NO_TMUX_REASON } from '../hosts/host-profile.js';
 
 const baseSettings = {
@@ -217,5 +217,248 @@ describe('DesktopControlSection (PA-278)', () => {
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Screen Recording');
     expect(missingPermHtml).toContain('System Settings &gt; Privacy &amp; Security &gt; Accessibility');
     expect(missingPermHtml).not.toContain('disabled=""');
+  });
+});
+
+describe('SessionHolderSection (PA-289)', () => {
+  it('shows Not configured when POCKETAGENT_HOLDER_SOCKET is unset and hides Stop all button', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: false,
+            reachable: false,
+            compatible: false,
+            version: null,
+            protocol: null,
+            processCount: 0,
+            heldSessions: 0,
+            directSessions: 2,
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Session Holder');
+    expect(html).toContain('Not configured');
+    expect(html).toContain('0 held');
+    expect(html).toContain('2 direct');
+    expect(html).toContain('Keep agents running across restarts');
+    expect(html).not.toContain('Stop all held agents');
+  });
+
+  it('shows connected holder status, held/direct counts, behaviour notice, and Stop all held agents button', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.0',
+            protocol: { min: 1, max: 1 },
+            processCount: 3,
+            heldSessions: 2,
+            directSessions: 1,
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Connected (0.1.0, protocol v1)');
+    expect(html).toContain('3 processes owned by pa-holder');
+    expect(html).toContain('2 held');
+    expect(html).toContain('1 direct');
+    expect(html).toContain('Stopping PocketAgent does not stop held agents');
+    expect(html).toContain('Stop all held agents');
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it('shows Unreachable fallback notice when holder socket cannot be reached', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: false,
+            compatible: false,
+            version: null,
+            protocol: null,
+            processCount: 0,
+            heldSessions: 0,
+            directSessions: 1,
+            error: 'Could not connect to holder socket: ENOENT',
+          },
+        }}
+        busy={false}
+        onToggle={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Unreachable');
+    expect(html).toContain('ENOENT');
+    expect(html).not.toContain('Stop all held agents');
+  });
+
+  it('shows Upgrade holder automatically toggle, last upgrade summary, and pending until idle state (PA-292)', () => {
+    const upgradedHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.4.0',
+            protocol: { min: 1, max: 2 },
+            processCount: 12,
+            heldSessions: 12,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.4.0',
+              pending: false,
+              pendingState: null,
+              pendingReason: null,
+              lastUpgrade: {
+                fromVersion: '0.3.0',
+                toVersion: '0.4.0',
+                processesKept: 12,
+                method: 'in_place',
+                upgradedAt: 1_700_000_000_000,
+              },
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(upgradedHtml).toContain('Upgrade holder automatically');
+    expect(upgradedHtml).toContain('0.3.0 → 0.4.0, 12 processes kept');
+    expect(upgradedHtml).not.toContain('Holder upgrade pending');
+
+    const pendingIdleHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.0',
+            protocol: { min: 1, max: 1 },
+            processCount: 2,
+            heldSessions: 2,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.2.0',
+              pending: true,
+              pendingState: 'pending_until_idle',
+              pendingReason:
+                'Holder upgrade pending until idle (0.1.0 → 0.2.0; 2 live processes). Running holder speaks protocol v1.',
+              lastUpgrade: null,
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(pendingIdleHtml).toContain('Holder upgrade pending until idle');
+    expect(pendingIdleHtml).toContain('0.1.0 → 0.2.0');
+
+    const refusedHtml = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={false}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.1.9',
+            protocol: { min: 1, max: 2 },
+            processCount: 1,
+            heldSessions: 1,
+            directSessions: 0,
+            upgrade: {
+              shippedVersion: '0.2.0',
+              pending: true,
+              pendingState: 'refused',
+              pendingReason: 'new holder --self-test failed (exit status 1)',
+              lastUpgrade: null,
+            },
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(refusedHtml).toContain('Holder upgrade pending');
+    expect(refusedHtml).toContain('--self-test failed');
+  });
+
+  it('shows runner image releases behind as informational text only (PA-293)', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.3.0',
+            protocol: { min: 1, max: 3 },
+            processCount: 2,
+            heldSessions: 2,
+            directSessions: 0,
+            supportsPty: true,
+            runnerImageVersion: '1.2.0',
+            runnerImageReleasesBehind: 3,
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Runner image 3 releases behind');
+    expect(html).toContain('1.2.0');
+    expect(html).toContain('informational only');
   });
 });

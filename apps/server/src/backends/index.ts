@@ -10,6 +10,7 @@ export {
   type DirectPtyBackendOptions,
 } from './direct.js';
 export { TmuxBackend, tmuxSessionName, sessionIdFromTmuxName } from './tmux.js';
+export { HolderPtyBackend, HolderPtyHandle } from './holder-pty.js';
 
 export interface CreateBackendOptions {
   id: BackendId;

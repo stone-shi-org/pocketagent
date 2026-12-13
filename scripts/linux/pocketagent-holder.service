@@ -1,0 +1,37 @@
+# ~/.config/systemd/user/pocketagent-holder.service
+#
+# Session holder daemon (pa-holder) for PocketAgent (PA-289).
+#
+# Kept deliberately independent of pocketagent.service: restarting or upgrading
+# pocketagent.service NEVER touches pocketagent-holder.service, so held coding
+# agents stay alive across PocketAgent restarts.
+#
+# IMPORTANT behaviour difference:
+#   Stopping pocketagent.service does NOT stop held agents.
+#   To stop everything, stop the holder too:
+#     systemctl --user stop pocketagent-holder
+#   (or use Settings -> Session Holder -> "Stop all held agents").
+#
+# Install:
+#   pnpm holder:install
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pocketagent-holder
+#   loginctl enable-linger "$USER"
+#
+# Then point PocketAgent at the socket in .env (boot-time only):
+#   POCKETAGENT_HOLDER_SOCKET=/run/user/<uid>/pocketagent/holder.sock
+
+[Unit]
+Description=PocketAgent Session Holder (pa-holder)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pa-holder --socket %t/pocketagent/holder.sock --buffer-bytes 8388608 --exit-retention-secs 86400 --max-processes 64 --log-level info
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

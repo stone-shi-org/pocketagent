@@ -36,6 +36,8 @@ export interface ClaudeProviderOptions {
   description: string;
   /** The `claude` binary. Same one the stock adapter uses. */
   bin: string;
+  /** Optional runner-aware executable resolver (PA-293). */
+  resolveBin?: (name: string) => string | null;
   /** Anthropic-shaped base URL, e.g. `https://api.deepseek.com/anthropic`. */
   baseUrl: string | null;
   /** Provider API key. Null (unconfigured) makes the adapter unavailable. */
@@ -124,7 +126,7 @@ export function createClaudeProviderAdapter(opts: ClaudeProviderOptions): AgentA
       // binary means Claude Code is not installed. Either way the row greys
       // out instead of offering a chat that cannot start.
       if (!opts.apiKey || !opts.baseUrl) return false;
-      return resolveExecutable(opts.bin) !== null;
+      return (opts.resolveBin ?? resolveExecutable)(opts.bin) !== null;
     },
   };
 }

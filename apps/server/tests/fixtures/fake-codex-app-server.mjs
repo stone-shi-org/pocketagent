@@ -7,6 +7,13 @@
 // replied to) to exercise CodexServerManager/CodexSession end to end.
 import readline from 'node:readline';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+function logRpc(entry) {
+  if (process.env.FAKE_CODEX_RPC_LOG) {
+    fs.appendFileSync(process.env.FAKE_CODEX_RPC_LOG, JSON.stringify(entry) + '\n', 'utf8');
+  }
+}
 
 const threads = new Map(); // threadId -> { cwd }
 const pendingAborts = new Map(); // threadId -> flag object
@@ -61,7 +68,11 @@ async function runTurn(threadId, text) {
   await sleep(10);
   if (flag.aborted) return;
 
-  if (text === 'NEEDS_PERMISSION') {
+  if (text === 'NEEDS_PERMISSION' || text === 'DELAYED_APPROVAL') {
+    if (text === 'DELAYED_APPROVAL') {
+      await sleep(250);
+      if (flag.aborted) return;
+    }
     const decision = await requestApproval('item/commandExecution/requestApproval', {
       threadId,
       turnId: 'turn_1',
@@ -79,6 +90,11 @@ async function runTurn(threadId, text) {
       finishTurn(threadId, flag);
       return;
     }
+  }
+
+  if (text === 'DELAYED_TOOL') {
+    await sleep(350);
+    if (flag.aborted) return;
   }
 
   if (text === 'SLOW') {
@@ -134,6 +150,7 @@ rl.on('line', (line) => {
   // A client->server request (has both id and method).
   if (msg.method && msg.id !== undefined) {
     const { id, method, params } = msg;
+    logRpc({ id, method, threadId: params?.threadId ?? null });
     if (method === 'initialize') {
       return respond(id, {
         userAgent: 'fake-codex/0.174.0',

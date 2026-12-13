@@ -15,6 +15,7 @@ import {
 } from '@pocketagent/protocol';
 import { AttachmentError, prepareSessionExportPath } from '../attachments/index.js';
 import { EventBuffer } from '../terminal/event-buffer.js';
+import { JsonRpcHolderProcess } from '../holder/index.js';
 import {
   normalizePiEvent,
   normalizePiModels,
@@ -23,6 +24,52 @@ import {
   piHistoryEvents,
 } from './normalize.js';
 import type { StructuredSessionEvents } from './structured-session.js';
+
+export interface PiOutboundRequest {
+  id: string;
+  method: string;
+  sentAt: number;
+}
+
+export interface PiHeldState {
+  nextRequestId: number;
+  messageSeq: number;
+  currentModel: string | null;
+  currentThinkingLevel: string | null;
+  outboundInFlight: PiOutboundRequest[];
+}
+
+export type PiHolderOptions =
+  | {
+      mode: 'spawn';
+      socketPath: string;
+      label: string;
+      onSpawned?: (info: { holderProcessId: string; pid: number }) => void;
+      onStateChanged?: (state: PiHeldState) => void;
+      onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+    }
+  | {
+      mode: 'reattach';
+      socketPath: string;
+      holderProcessId: string;
+      fromSeq: number;
+      savedState: PiHeldState | null;
+      initialStartedAt: number | null;
+      initialBusySince: number | null;
+      initialBusy: boolean;
+      onStateChanged?: (state: PiHeldState) => void;
+      onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+    };
+
+const PI_READ_ONLY_COMMANDS = new Set<string>([
+  'get_state',
+  'get_messages',
+  'get_commands',
+  'get_available_models',
+  'get_session_stats',
+  'get_available_thinking_levels',
+  'get_last_assistant_text',
+]);
 
 /** Documented pi thinking/reasoning levels (docs/rpc-commands.md). */
 export const PI_THINKING_LEVELS = [
@@ -147,6 +194,8 @@ export interface PiSessionSpec {
    * `start_subagent_session`, or null for human/trigger sessions.
    */
   plannerChatId?: string | null;
+  /** PA-291: Optional `pa-holder` lifecycle options for held pi RPC sessions. */
+  holder?: PiHolderOptions;
 }
 
 interface CommandResponse {
@@ -180,9 +229,14 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   /** Generated once at construction — `--session-id` both creates (fresh) and attaches (resume) by that same id. Updated if `new_session` RPC starts a fresh pi session in-place. */
   private piSessionId: string;
   private child: ChildProcessWithoutNullStreams | null = null;
+  private holderProc: JsonRpcHolderProcess | null = null;
+  private _holderProcessId: string | null = null;
+  private _pid: number | null = null;
   private stdoutBuffer = '';
   private nextRequestId = 1;
   private readonly pending = new Map<string, (response: CommandResponse) => void>();
+  private readonly outboundInFlight = new Map<string, PiOutboundRequest>();
+  private readonly recoveredOutboundInFlight = new Map<string, PiOutboundRequest>();
   private messageSeq = 0;
   private lastAssistant: { input: number | null; output: number | null; cost: number | null; stopReason: string | null } | null = null;
   /** Lowercased names/aliases returned by pi's `get_commands` (extensions, prompt templates, skills). */
@@ -221,7 +275,10 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   // persistent process for the session's whole life, so — like `PtySession`
   // — it has an honest pid/exit status to report instead of a fixed `null`.
   get pid(): number | null {
-    return this.child?.pid ?? null;
+    return this._pid ?? this.holderProc?.pid ?? this.child?.pid ?? null;
+  }
+  get holderProcessId(): string | null {
+    return this._holderProcessId ?? this.holderProc?.holderProcessId ?? null;
   }
   get cols(): number {
     return 0;
@@ -254,9 +311,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     return 'pi-rpc';
   }
   get survivesServerRestart(): boolean {
-    // The process does not survive, but pi persists the session file itself,
-    // so a new session can resume from `agentSessionId`.
-    return false;
+    return Boolean(this.spec.holder);
   }
   get agentSessionId(): string | null {
     return this.piSessionId;
@@ -300,6 +355,15 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   // ---- Lifecycle -------------------------------------------------------------
 
   async start(): Promise<void> {
+    if (this.spec.holder?.mode === 'reattach') {
+      await this.startReattached(this.spec.holder);
+      return;
+    }
+    if (this.spec.holder?.mode === 'spawn') {
+      await this.startHeldSpawn(this.spec.holder);
+      return;
+    }
+
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(
@@ -342,6 +406,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     }
 
     this.child = child;
+    this._pid = child.pid ?? null;
     child.stdout.on('data', (chunk: Buffer) => this.handleChunk(chunk));
     let stderrTail = '';
     child.stderr.on('data', (chunk: Buffer) => {
@@ -349,26 +414,158 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     });
     child.on('exit', (code, signal) => {
       this.child = null;
-      const failure: CommandResponse = { success: false, error: 'pi exited before this command completed.' };
-      for (const resolve of this.pending.values()) resolve(failure);
-      this.pending.clear();
-      if (!this.isAlive()) return; // Already ended via terminate().
-      this._exitCode = code;
-      this._exitSignal = signal ? 1 : null;
-      this._endedAt = Date.now();
-      this.setBusy(false);
-      if (signal) {
-        this.setStatus('killed');
-      } else if (code === 0) {
-        this.setStatus('exited');
-      } else {
-        this._startError = stderrTail.trim() || `pi exited with code ${code}`;
-        this.emitEvent({ kind: 'notice', level: 'error', text: this._startError });
-        this.setStatus('error');
-      }
-      this.emit('exit', this._exitCode, this._exitSignal);
+      this.handleProcessExit(code, signal, stderrTail);
     });
 
+    await this.finishFreshStart();
+  }
+
+  private async startHeldSpawn(
+    holderOpts: Extract<PiHolderOptions, { mode: 'spawn' }>,
+  ): Promise<void> {
+    let stderrTail = '';
+    let holderProc: JsonRpcHolderProcess;
+    try {
+      holderProc = await JsonRpcHolderProcess.spawn(
+        holderOpts.socketPath,
+        {
+          argv: [this.spec.executablePath ?? 'pi', '--mode', 'rpc', '--session-id', this.piSessionId],
+          env: this.spec.env,
+          cwd: this.spec.cwd,
+          label: holderOpts.label,
+        },
+        {
+          onStdoutLine: (line) => this.handleLine(line),
+          onStderrText: (text) => {
+            stderrTail = (stderrTail + text).slice(-4000);
+          },
+          onProcessedSeqChanged: (seq, flushOpts) =>
+            holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
+          onExit: (code, signal) => {
+            this.holderProc = null;
+            this.handleProcessExit(code, signal, stderrTail);
+          },
+          onError: (err) => {
+            this.holderProc = null;
+            this.handleProcessExit(1, null, err.message);
+          },
+        },
+      );
+    } catch (err) {
+      this._startError = err instanceof Error ? err.message : String(err);
+      this._endedAt = Date.now();
+      this.setStatus('error');
+      throw err;
+    }
+
+    this.holderProc = holderProc;
+    this._holderProcessId = holderProc.holderProcessId;
+    this._pid = holderProc.pid;
+    holderOpts.onSpawned?.({
+      holderProcessId: holderProc.holderProcessId,
+      pid: holderProc.pid,
+    });
+    this.notifyHeldStateChanged();
+
+    await this.finishFreshStart();
+  }
+
+  private async startReattached(
+    holderOpts: Extract<PiHolderOptions, { mode: 'reattach' }>,
+  ): Promise<void> {
+    const saved = holderOpts.savedState;
+    let maxIdNum = saved?.nextRequestId ?? 1;
+    for (const req of saved?.outboundInFlight ?? []) {
+      this.recoveredOutboundInFlight.set(req.id, req);
+      const m = /^pa_(\d+)$/.exec(req.id);
+      if (m) maxIdNum = Math.max(maxIdNum, Number(m[1]) + 1);
+    }
+    this.nextRequestId = maxIdNum + 100;
+    this.messageSeq = (saved?.messageSeq ?? 0) + 10;
+    this._currentModel = saved?.currentModel ?? this.spec.model ?? null;
+    this._currentThinkingLevel = saved?.currentThinkingLevel ?? (this.spec.effort ?? null);
+
+    let stderrTail = '';
+    const holderProc = await JsonRpcHolderProcess.attach(
+      holderOpts.socketPath,
+      holderOpts.holderProcessId,
+      holderOpts.fromSeq,
+      {
+        onStdoutLine: (line) => this.handleLine(line),
+        onStderrText: (text) => {
+          stderrTail = (stderrTail + text).slice(-4000);
+        },
+        onProcessedSeqChanged: (seq, flushOpts) =>
+          holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
+        onExit: (code, signal) => {
+          this.holderProc = null;
+          this.handleProcessExit(code, signal, stderrTail);
+        },
+        onError: (err) => {
+          this.holderProc = null;
+          this.handleProcessExit(1, null, err.message);
+        },
+      },
+    );
+
+    this.holderProc = holderProc;
+    this._holderProcessId = holderProc.holderProcessId;
+    this._pid = holderProc.pid;
+    this._startedAt = holderOpts.initialStartedAt ?? Date.now();
+    this._lastActivityAt = Date.now();
+    this.setStatus('running');
+
+    if (holderOpts.initialBusy && !holderProc.exitedBeforeAttach) {
+      this._busy = true;
+      this._busySince = holderOpts.initialBusySince ?? Date.now();
+      this.emit('busy', true);
+    }
+
+    this.emitEvent({
+      kind: 'session_started',
+      agentSessionId: this.piSessionId,
+      model: this._currentModel,
+      cwd: this.spec.cwd,
+      tools: [],
+      permissionMode: null,
+    });
+    if (this._currentModel) {
+      this.emitEvent({ kind: 'model_changed', model: this._currentModel });
+    }
+    if (this._currentThinkingLevel) {
+      this.emitEvent({ kind: 'effort_changed', effort: this._currentThinkingLevel });
+    }
+
+    await holderProc.drainReplay();
+    this.notifyHeldStateChanged();
+
+    if (this.isAlive()) {
+      void this.fetchInitialCommands();
+      void this.fetchInitialModels();
+      void this.reconcileStateAfterReattach();
+    }
+  }
+
+  private async reconcileStateAfterReattach(): Promise<void> {
+    const state = await this.getState();
+    if (!state.ok || !this.isAlive()) return;
+    if (state.state.model && state.state.model !== this._currentModel) {
+      this._currentModel = state.state.model;
+      this.emitEvent({ kind: 'model_changed', model: state.state.model });
+    }
+    if (state.state.thinkingLevel && state.state.thinkingLevel !== this._currentThinkingLevel) {
+      this._currentThinkingLevel = state.state.thinkingLevel;
+      this.emitEvent({ kind: 'effort_changed', effort: state.state.thinkingLevel });
+    }
+    // If pi reports it is no longer streaming and we started busy from a stale
+    // active_turns row whose turn_end was already processed before crash, clear busy.
+    if (!state.state.isStreaming && this._busy) {
+      this.setBusy(false);
+    }
+    this.notifyHeldStateChanged();
+  }
+
+  private async finishFreshStart(): Promise<void> {
     this._startedAt = Date.now();
     this._lastActivityAt = this._startedAt;
     this.setStatus('running');
@@ -406,6 +603,50 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
         await this.reportCurrentModelAndEffort();
       }
     })();
+  }
+
+  private handleProcessExit(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stderrTail: string,
+  ): void {
+    const failure: CommandResponse = { success: false, error: 'pi exited before this command completed.' };
+    for (const resolve of this.pending.values()) resolve(failure);
+    this.pending.clear();
+    this.outboundInFlight.clear();
+    this.recoveredOutboundInFlight.clear();
+    if (!this.isAlive()) return; // Already ended via terminate().
+    this._exitCode = code;
+    this._exitSignal = signal ? 1 : null;
+    this._endedAt = Date.now();
+    this.setBusy(false);
+    if (signal) {
+      this.setStatus('killed');
+    } else if (code === 0) {
+      this.setStatus('exited');
+    } else {
+      this._startError = stderrTail.trim() || `pi exited with code ${code}`;
+      this.emitEvent({ kind: 'notice', level: 'error', text: this._startError });
+      this.setStatus('error');
+    }
+    this.emit('exit', this._exitCode, this._exitSignal);
+  }
+
+  private snapshotHeldState(): PiHeldState {
+    return {
+      nextRequestId: this.nextRequestId,
+      messageSeq: this.messageSeq,
+      currentModel: this._currentModel,
+      currentThinkingLevel: this._currentThinkingLevel,
+      outboundInFlight: [
+        ...this.recoveredOutboundInFlight.values(),
+        ...this.outboundInFlight.values(),
+      ],
+    };
+  }
+
+  private notifyHeldStateChanged(): void {
+    this.spec.holder?.onStateChanged?.(this.snapshotHeldState());
   }
 
   /**
@@ -525,6 +766,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
       return { ok: false, error };
     }
     this._currentModel = model;
+    this.notifyHeldStateChanged();
     this.emitEvent({ kind: 'model_changed', model });
     return { ok: true, model };
   }
@@ -563,6 +805,7 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
       return;
     }
     this._currentThinkingLevel = effort;
+    this.notifyHeldStateChanged();
     this.emitEvent({ kind: 'effort_changed', effort });
   }
 
@@ -840,39 +1083,63 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     }
   }
 
-  private handleLine(line: string): void {
+  private handleLine(line: string): boolean {
     const trimmed = line.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
     let message: unknown;
     try {
       message = JSON.parse(trimmed);
     } catch {
-      return; // Never let one malformed line take down the session.
+      return false; // Never let one malformed line take down the session.
     }
-    if (!isRecord(message)) return;
+    if (!isRecord(message)) return false;
     this._lastActivityAt = Date.now();
 
     if (message.type === 'response' && typeof message.id === 'string') {
+      const hadOutbound = this.outboundInFlight.delete(message.id);
       const resolve = this.pending.get(message.id);
       if (resolve) {
         this.pending.delete(message.id);
+        if (hadOutbound) this.notifyHeldStateChanged();
         resolve(message as unknown as CommandResponse);
+        return hadOutbound;
       }
-      return;
+      // PA-291: Match a late reply to an outbound request sent before PA restarted.
+      const recovered = this.recoveredOutboundInFlight.get(message.id);
+      if (recovered) {
+        this.recoveredOutboundInFlight.delete(message.id);
+        this.notifyHeldStateChanged();
+        const resp = message as unknown as CommandResponse;
+        if (recovered.method === 'prompt' && !resp.success) {
+          this.setBusy(false);
+          this.emitEvent({
+            kind: 'notice',
+            level: 'error',
+            text: `Failed to send the prompt: ${resp.error ?? 'unknown error'}`,
+          });
+        }
+        return true;
+      }
+      if (hadOutbound) this.notifyHeldStateChanged();
+      return false;
     }
 
     if (message.type === 'message_start') this.messageSeq++;
     if (message.type === 'message_end') this.captureAssistantUsage(message);
 
+    let immediateFlush = false;
     for (const event of normalizePiEventSafe(message, this.messageSeq)) {
       if (event.kind === 'turn_complete') {
+        immediateFlush = true;
         this.setBusy(false);
         this.emitEvent(this.lastAssistant ? { ...event, ...this.usageFields() } : event);
         this.lastAssistant = null;
+        this.notifyHeldStateChanged();
         continue;
       }
       this.emitEvent(event);
     }
+    return immediateFlush;
   }
 
   private captureAssistantUsage(message: Record<string, unknown>): void {
@@ -933,6 +1200,22 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   private sendCommand(type: string, params: Record<string, unknown> = {}): Promise<CommandResponse> {
     const id = `pa_${this.nextRequestId++}`;
     return new Promise((resolve) => {
+      if (this.holderProc) {
+        this.outboundInFlight.set(id, { id, method: type, sentAt: Date.now() });
+        if (!PI_READ_ONLY_COMMANDS.has(type)) {
+          this.notifyHeldStateChanged();
+        }
+        this.pending.set(id, resolve);
+        try {
+          this.holderProc.writeLine(JSON.stringify({ id, type, ...params }));
+        } catch {
+          this.pending.delete(id);
+          this.outboundInFlight.delete(id);
+          this.notifyHeldStateChanged();
+          resolve({ success: false, error: 'pi is not running.' });
+        }
+        return;
+      }
       if (!this.child) {
         resolve({ success: false, error: 'pi is not running.' });
         return;
@@ -1156,6 +1439,20 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
     this._endedAt = Date.now();
     this.setStatus('killed');
 
+    const holderProc = this.holderProc;
+    if (holderProc) {
+      holderProc.kill('SIGTERM');
+      if (graceMs && graceMs > 0) {
+        const killer = setTimeout(() => {
+          if (this.holderProc === holderProc && !holderProc.exited) {
+            holderProc.kill('SIGKILL');
+          }
+        }, graceMs);
+        killer.unref?.();
+      }
+      return;
+    }
+
     const child = this.child;
     if (!child) return;
     child.kill('SIGTERM');
@@ -1168,6 +1465,13 @@ export class PiSession extends EventEmitter<StructuredSessionEvents> {
   }
 
   detachProcess(): void {
+    if (this.holderProc) {
+      this.notifyHeldStateChanged();
+      const proc = this.holderProc;
+      this.holderProc = null;
+      proc.detach();
+      return;
+    }
     this.terminate();
   }
 

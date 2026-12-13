@@ -80,6 +80,7 @@ import {
   insertWorkspace,
   openDatabase,
   purgeExpiredAuthSessions,
+  readSessionMcpTokens,
   readSetting,
   readWorkspaces,
   writeSetting,
@@ -146,6 +147,7 @@ import { PromptHistoryStore } from './prompt-history/store.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
+import { HolderService, type HolderServiceOptions } from './holder/index.js';
 import { GeminiLiveService } from './planner/gemini-live.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
 import { TelegramLinksStore } from './telegram/links-store.js';
@@ -361,6 +363,22 @@ export interface BuildAppOptions {
   hostPlatform?: NodeJS.Platform;
   hostProfileLookupOpts?: ExecutableLookupOptions;
   findSystemdRunFn?: () => string | null;
+  /** PA-289 / PA-290 / PA-292: injectable overrides for the session holder service. */
+  holderOptions?: Partial<
+    Pick<
+      HolderServiceOptions,
+      | 'supportedEngines'
+      | 'probeTimeoutMs'
+      | 'orphanGraceMs'
+      | 'shippedBinPath'
+      | 'shippedVersionOverride'
+      | 'installedBinPath'
+      | 'idlePollIntervalMs'
+      | 'reconnectTimeoutMs'
+      | 'idleRestartHolder'
+      | 'serverVersion'
+    >
+  >;
   /**
    * Where log lines go, instead of the configured transport.
    *
@@ -596,12 +614,12 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const pageWatchTokens = new PageWatchTokenStore(db);
   // PA-169: the Hub's `/mcp` for sessions started with "attach Fleet MCP".
   const fleetMcp = new FleetMcpAttachStore({ db, encKey: config.settingsEncKey, logger: app.log });
-  // PA-192 (Notes 5): in-memory session-scoped read-only Notes MCP tokens for vault sessions.
-  const notesMcpAttach = new NotesMcpAttachRegistry();
-  // PA-277: in-memory session-scoped Browser MCP tokens (`pab_`) for opt-in coding sessions.
-  const browserMcpAttach = new BrowserMcpAttachRegistry();
-  // PA-278: in-memory session-scoped Desktop MCP tokens (`pad_`) for opt-in coding sessions.
-  const desktopMcpAttach = new DesktopMcpAttachRegistry();
+  // PA-192 (Notes 5) / PA-290: session-scoped read-only Notes MCP tokens (one-way sha256 persisted for held reattach).
+  const notesMcpAttach = new NotesMcpAttachRegistry(db);
+  // PA-277 / PA-290: session-scoped Browser MCP tokens (`pab_`, one-way sha256 persisted for held reattach).
+  const browserMcpAttach = new BrowserMcpAttachRegistry(db);
+  // PA-278 / PA-290: session-scoped Desktop MCP tokens (`pad_`, one-way sha256 persisted for held reattach).
+  const desktopMcpAttach = new DesktopMcpAttachRegistry(db);
   // PA-171: the Hub token this host's webhooks dispatch remote runs with.
   const webhookRouting = new WebhookRoutingStore({ db, encKey: config.settingsEncKey, logger: app.log });
   const remoteRuns = new RemoteRunExecutor({
@@ -676,9 +694,22 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...options.desktopOptions,
   });
-  // `plannerChats` itself is constructed further down, once `sessions`,
-  // `conversations`, and the transcript stores it needs for read-only tools
-  // (PA-6 phase 3) exist.
+  // PA-289 / PA-292: optional `pa-holder` session holder client/service. Unset
+  // or unreachable falls back cleanly to direct spawn without failing boot.
+  // Automatic in-place upgrade runs BEFORE `sessions.reattachHeldSessions()`
+  // so PA reattaches straight to the upgraded holder (keeping live children).
+  setAgentInstallPrefixSource(() => [config.agentInstallPrefix]);
+  const holder = new HolderService({
+    socketPath: config.holderSocket ?? null,
+    isEnabled: () => config.keepAgentsRunningAcrossRestarts,
+    isAutoUpgradeEnabled: () => config.upgradeHolderAutomatically,
+    db,
+    ...(config.holderShippedBin ? { shippedBinPath: config.holderShippedBin } : {}),
+    logger: app.log,
+    ...options.holderOptions,
+  });
+  await holder.probe();
+  await holder.maybeAutoUpgradeOnBoot();
 
   const agents = createDefaultRegistry({
     shell: config.shell,
@@ -687,8 +718,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     opencodeBin: config.opencodeBin,
     codexBin: config.codexBin,
     piBin: config.piBin,
+    resolveExecutable: (bin) =>
+      holder.isAvailable() ? holder.resolveExecutable(bin) : resolveExecutable(bin),
   });
   for (const adapter of options.extraAgents ?? []) agents.register(adapter);
+  if (holder.isAvailable()) {
+    await holder.refreshRunnerExecutables([...agents.allBins(), 'npm']);
+  }
 
   // PA-28: user-managed Claude Code provider variants, replacing the two that
   // used to be built here from `config.claudeProviders`. Constructing the store
@@ -791,6 +827,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     getNoteVaultPaths: () => notesVaults.getVaultPaths(),
     getHostProfile: () => getHostProfile(),
     getDesktopControl: () => desktop.cachedStatus(),
+    getHolderStatus: () => holder.getStatus(sessions.sessionModeCounts()),
     platform: hostPlatform,
   });
   const worktrees = new WorktreeService({ workspaces });
@@ -826,6 +863,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     codexTitleFor: (agentSessionId) => codexTranscripts.titleFor(agentSessionId),
     fleetMcp: () => fleetMcp.credential(),
     voiceSpokenSummaryEnabled: () => config.voiceSpokenSummaryEnabled,
+    holder,
+    holderTerminals: config.holderTerminals === true,
   });
   if (sessions.getGlobalSkipPermissions()) {
     app.log.warn(
@@ -1065,7 +1104,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // know the live one to demote it from wherever PATH put it — see
   // `installPrefixBinDirs`. A closure over the live config for the same
   // no-restart reason as `installPrefix` below.
-  setAgentInstallPrefixSource(() => [config.agentInstallPrefix]);
   const agentInstall = new AgentInstallService({
     db,
     agents,
@@ -1073,6 +1111,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.agentInstallRunner ? { runner: options.agentInstallRunner } : {}),
     ...(options.agentInstallFetchScript ? { fetchScript: options.agentInstallFetchScript } : {}),
     ...(options.agentInstallPlatform ? { platform: options.agentInstallPlatform } : {}),
+    holder,
     logger: app.log,
   });
 
@@ -1429,6 +1468,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     browserMcpAttach,
     browserController,
     desktop,
+    holder,
     desktopMcpAttach,
     webhookRouting,
     pageWatchTokens,
@@ -1526,6 +1566,26 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       desktop.releaseSession(sessionId);
     },
   );
+  // PA-290: re-hydrate persisted hashed per-session MCP tokens on boot when a
+  // held Claude session reattaches so Notes, Browser, and Desktop MCP servers
+  // keep working seamlessly across PocketAgent restarts.
+  sessions.setMcpTokenRestoreProvider((sessionId) => {
+    const rows = readSessionMcpTokens(db, sessionId);
+    let notesMcpAttached = false;
+    let browserMcpAttached = false;
+    let desktopMcpAttached = false;
+    for (const row of rows) {
+      if (row.kind === 'notes' && notesMcpAttach.restoreFromRow(row)) {
+        notesMcpAttached = true;
+      } else if (row.kind === 'browser' && browserMcpAttach.restoreFromRow(row)) {
+        browserMcpAttached = true;
+      } else if (row.kind === 'desktop' && desktopMcpAttach.restoreFromRow(row)) {
+        desktop.acquireSession(sessionId);
+        desktopMcpAttached = true;
+      }
+    }
+    return { notesMcpAttached, browserMcpAttached, desktopMcpAttached };
+  });
   app.decorate('pocket', context);
   internalApi.attach(app);
   // PA-134: an approval in a chat an MCP client started reaches a human by push.
@@ -2299,6 +2359,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     telegramBridge.stop();
     pageWatch.stop();
     ci.stop();
+    holder.stop();
 
     // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and
     // stop scheduling/accepting new triggers BEFORE closing shared browsers so

@@ -19,6 +19,8 @@ const sessions = new Map(); // id -> { directory, title, messages: Array<{id, ro
 const recordedRequests = []; // { method, path, query, body }
 const sseClients = new Set();
 const pendingAborts = new Map(); // sessionID -> AbortController-ish flag object
+const activeTurns = new Map(); // sessionID -> boolean
+const pendingPermissions = new Map(); // permissionID -> { sessionID, payload }
 const repliedWaiters = new Map(); // permissionID -> resolve()
 
 function ensureSessionRecord(sessionID) {
@@ -63,116 +65,132 @@ function readBody(req) {
 async function runTurn(sessionID, text) {
   const flag = { aborted: false };
   pendingAborts.set(sessionID, flag);
+  activeTurns.set(sessionID, true);
 
-  if (text === 'FAIL') {
-    await new Promise((r) => setTimeout(r, 20));
-    if (flag.aborted) return;
-    if (isV2) {
-      broadcast('session.execution.failed', { sessionID, error: { message: 'simulated failure' } });
-    } else {
-      broadcast('session.error', { sessionID, error: { name: 'UnknownError', data: { message: 'simulated failure' } } });
+  try {
+    if (text === 'FAIL') {
+      await new Promise((r) => setTimeout(r, 20));
+      if (flag.aborted) return;
+      if (isV2) {
+        broadcast('session.execution.failed', { sessionID, error: { message: 'simulated failure' } });
+      } else {
+        broadcast('session.error', { sessionID, error: { name: 'UnknownError', data: { message: 'simulated failure' } } });
+      }
+      return;
     }
-    return;
-  }
 
-  const toolPartId = `prt_tool_${crypto.randomUUID()}`;
-  if (isV2) {
-    broadcast('session.tool.called', {
-      id: toolPartId,
-      sessionID,
-      name: 'bash',
-      input: { command: 'echo hi' },
-    });
-  } else {
-    broadcast('message.part.updated', {
-      sessionID,
-      part: { id: toolPartId, sessionID, messageID: 'msg_a', type: 'tool', callID: toolPartId, tool: 'bash', state: { status: 'running', input: { command: 'echo hi' } } },
-    });
-  }
-  await new Promise((r) => setTimeout(r, 10));
-  if (flag.aborted) return;
-
-  if (text === 'NEEDS_PERMISSION') {
-    const permissionId = `per_${crypto.randomUUID()}`;
+    const toolPartId = `prt_tool_${crypto.randomUUID()}`;
     if (isV2) {
-      broadcast('permission.asked', {
-        id: permissionId,
+      broadcast('session.tool.called', {
+        id: toolPartId,
         sessionID,
-        action: 'bash',
-        title: 'Allow running echo hi?',
-        message: 'Allow running echo hi?',
-        metadata: { command: 'echo hi' },
+        name: 'bash',
+        input: { command: 'echo hi' },
       });
     } else {
-      broadcast('permission.updated', {
-        id: permissionId,
-        type: 'bash',
+      broadcast('message.part.updated', {
         sessionID,
-        messageID: 'msg_a',
-        callID: toolPartId,
-        title: 'Allow running echo hi?',
-        metadata: { command: 'echo hi' },
-        time: { created: Date.now() },
+        part: { id: toolPartId, sessionID, messageID: 'msg_a', type: 'tool', callID: toolPartId, tool: 'bash', state: { status: 'running', input: { command: 'echo hi' } } },
       });
     }
-    // Real gating: wait for an actual reply, not a timer.
-    await new Promise((resolve) => repliedWaiters.set(permissionId, resolve));
+    await new Promise((r) => setTimeout(r, 10));
     if (flag.aborted) return;
+
+    if (text === 'NEEDS_PERMISSION') {
+      const permissionId = `per_${crypto.randomUUID()}`;
+      const payload = isV2
+        ? {
+            id: permissionId,
+            sessionID,
+            action: 'bash',
+            title: 'Allow running echo hi?',
+            message: 'Allow running echo hi?',
+            metadata: { command: 'echo hi' },
+          }
+        : {
+            id: permissionId,
+            type: 'bash',
+            sessionID,
+            messageID: 'msg_a',
+            callID: toolPartId,
+            title: 'Allow running echo hi?',
+            metadata: { command: 'echo hi' },
+            time: { created: Date.now() },
+          };
+      pendingPermissions.set(permissionId, { sessionID, payload });
+      broadcast(isV2 ? 'permission.asked' : 'permission.updated', payload);
+      // Real gating: wait for an actual reply, not a timer.
+      await new Promise((resolve) => repliedWaiters.set(permissionId, resolve));
+      pendingPermissions.delete(permissionId);
+      if (flag.aborted) return;
+    }
+
+    if (text === 'DELAYED_TOOL') {
+      await new Promise((r) => setTimeout(r, 350));
+      if (flag.aborted) return;
+    }
+
+    if (text === 'SLOW') {
+      await new Promise((r) => setTimeout(r, 5000));
+      if (flag.aborted) return;
+    }
+
+    const rec = ensureSessionRecord(sessionID);
+    if (text === 'DELAYED_TOOL' || text === 'NEEDS_PERMISSION') {
+      rec.messages.push({ id: `msg_a_${nextMsgId++}`, role: 'assistant', text: `echo: ${text}` });
+    }
+
+    if (isV2) {
+      broadcast('session.tool.success', {
+        id: toolPartId,
+        sessionID,
+        content: 'hi\n',
+      });
+
+      const textPartId = `prt_text_${crypto.randomUUID()}`;
+      broadcast('session.text.ended', {
+        id: textPartId,
+        sessionID,
+        text: `echo: ${text}`,
+      });
+
+      broadcast('session.usage.updated', {
+        sessionID,
+        cost: 0.01,
+        tokens: { input: 10, output: 5 },
+      });
+
+      broadcast('session.execution.succeeded', {
+        sessionID,
+      });
+    } else {
+      broadcast('message.part.updated', {
+        sessionID,
+        part: { id: toolPartId, sessionID, messageID: 'msg_a', type: 'tool', callID: toolPartId, tool: 'bash', state: { status: 'completed', input: { command: 'echo hi' }, output: 'hi\n', title: 'echo hi', metadata: {}, time: { start: 0, end: 1 } } },
+      });
+
+      const textPartId = `prt_text_${crypto.randomUUID()}`;
+      broadcast('message.part.updated', {
+        sessionID,
+        part: { id: textPartId, sessionID, messageID: 'msg_a', type: 'text', text: `echo: ${text}`, time: { start: 0, end: 1 } },
+      });
+
+      broadcast('message.updated', {
+        sessionID,
+        info: {
+          id: 'msg_a', sessionID, role: 'assistant', parentID: 'msg_u', modelID: 'test', providerID: 'test', mode: 'build',
+          path: { cwd: sessions.get(sessionID)?.directory ?? '', root: '' },
+          cost: 0.01, tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: Date.now(), completed: Date.now() },
+        },
+      });
+
+      broadcast('session.idle', { sessionID });
+    }
+  } finally {
+    activeTurns.set(sessionID, false);
+    pendingAborts.delete(sessionID);
   }
-
-  if (text === 'SLOW') {
-    await new Promise((r) => setTimeout(r, 5000));
-    if (flag.aborted) return;
-  }
-
-  if (isV2) {
-    broadcast('session.tool.success', {
-      id: toolPartId,
-      sessionID,
-      content: 'hi\n',
-    });
-
-    const textPartId = `prt_text_${crypto.randomUUID()}`;
-    broadcast('session.text.ended', {
-      id: textPartId,
-      sessionID,
-      text: `echo: ${text}`,
-    });
-
-    broadcast('session.usage.updated', {
-      sessionID,
-      cost: 0.01,
-      tokens: { input: 10, output: 5 },
-    });
-
-    broadcast('session.execution.succeeded', {
-      sessionID,
-    });
-  } else {
-    broadcast('message.part.updated', {
-      sessionID,
-      part: { id: toolPartId, sessionID, messageID: 'msg_a', type: 'tool', callID: toolPartId, tool: 'bash', state: { status: 'completed', input: { command: 'echo hi' }, output: 'hi\n', title: 'echo hi', metadata: {}, time: { start: 0, end: 1 } } },
-    });
-
-    const textPartId = `prt_text_${crypto.randomUUID()}`;
-    broadcast('message.part.updated', {
-      sessionID,
-      part: { id: textPartId, sessionID, messageID: 'msg_a', type: 'text', text: `echo: ${text}`, time: { start: 0, end: 1 } },
-    });
-
-    broadcast('message.updated', {
-      sessionID,
-      info: {
-        id: 'msg_a', sessionID, role: 'assistant', parentID: 'msg_u', modelID: 'test', providerID: 'test', mode: 'build',
-        path: { cwd: sessions.get(sessionID)?.directory ?? '', root: '' },
-        cost: 0.01, tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
-        time: { created: Date.now(), completed: Date.now() },
-      },
-    });
-
-    broadcast('session.idle', { sessionID });
-  }
-  pendingAborts.delete(sessionID);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -251,6 +269,38 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { data: info });
   }
 
+  // Active sessions & pending permissions (PA-291 reattach state reconciliation, v1 & v2)
+  if (req.method === 'GET' && url.pathname === '/api/session/active') {
+    const data = {};
+    for (const [sid, active] of activeTurns) {
+      if (active) data[sid] = { running: true };
+    }
+    return send(res, 200, { data });
+  }
+  if (req.method === 'GET' && url.pathname === '/session/status') {
+    const data = {};
+    for (const [sid, active] of activeTurns) {
+      data[sid] = { type: active ? 'busy' : 'idle' };
+    }
+    return send(res, 200, data);
+  }
+  if (req.method === 'GET' && url.pathname === '/permission') {
+    return send(
+      res,
+      200,
+      [...pendingPermissions.values()].map((p) => p.payload),
+    );
+  }
+  const listPermsV2Match = /^\/api\/session\/([^/]+)\/permission$/.exec(url.pathname);
+  if (req.method === 'GET' && listPermsV2Match) {
+    const sessionID = listPermsV2Match[1];
+    return send(res, 200, {
+      data: [...pendingPermissions.values()]
+        .filter((p) => p.sessionID === sessionID)
+        .map((p) => p.payload),
+    });
+  }
+
   // Get session info (used by /undo and /redo to check staged revert state)
   const getSessionV1Match = /^\/session\/([^/]+)$/.exec(url.pathname);
   if (req.method === 'GET' && getSessionV1Match) {
@@ -289,7 +339,9 @@ const server = http.createServer(async (req, res) => {
     const text = body.parts?.find((p) => p.type === 'text')?.text ?? '';
     const rec = ensureSessionRecord(sessionID);
     rec.messages.push({ id: `msg_u_${nextMsgId++}`, role: 'user', text });
-    rec.messages.push({ id: `msg_a_${nextMsgId++}`, role: 'assistant', text: `echo: ${text}` });
+    if (text !== 'DELAYED_TOOL' && text !== 'NEEDS_PERMISSION') {
+      rec.messages.push({ id: `msg_a_${nextMsgId++}`, role: 'assistant', text: `echo: ${text}` });
+    }
     res.writeHead(204);
     res.end();
     void runTurn(sessionID, text);
@@ -303,7 +355,9 @@ const server = http.createServer(async (req, res) => {
     const text = body.text ?? '';
     const rec = ensureSessionRecord(sessionID);
     rec.messages.push({ id: `msg_u_${nextMsgId++}`, role: 'user', text });
-    rec.messages.push({ id: `msg_a_${nextMsgId++}`, role: 'assistant', text: `echo: ${text}` });
+    if (text !== 'DELAYED_TOOL' && text !== 'NEEDS_PERMISSION') {
+      rec.messages.push({ id: `msg_a_${nextMsgId++}`, role: 'assistant', text: `echo: ${text}` });
+    }
     res.writeHead(204);
     res.end();
     void runTurn(sessionID, text);

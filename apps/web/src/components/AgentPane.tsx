@@ -37,6 +37,7 @@ import {
   type TranscriptState,
 } from '../agent/transcript.js';
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
+import { describeSessionHolderMode } from '../agent/session-holder-mode.js';
 import { resolveResumeModelState } from '../agent/resume-model.js';
 import {
   buildEffectiveNotePromptContext,
@@ -2337,6 +2338,11 @@ export function AgentPane({
     autoApproveTooltip,
   ]);
 
+  const holderModeBadge = useMemo(
+    () => (session ? describeSessionHolderMode(session) : null),
+    [session],
+  );
+
   const backgroundTasks = useMemo<BackgroundTaskItem[]>(() => {
     if (!alive || !session?.backgroundCommands || session.backgroundCommands.length === 0) return [];
     return session.backgroundCommands.map((command, idx) => ({
@@ -2409,6 +2415,18 @@ export function AgentPane({
       />
 
       <div className="agent-strip">
+        {holderModeBadge && (
+          <span
+            className={`chip session-mode-chip session-mode-chip--${holderModeBadge.mode}`}
+            title={holderModeBadge.tooltip}
+            aria-label={`Session durability: ${holderModeBadge.label}. ${holderModeBadge.tooltip}`}
+            data-testid="session-holder-mode"
+            data-holder-mode={holderModeBadge.mode}
+          >
+            <span className="session-mode-dot" aria-hidden="true" />
+            <span>{holderModeBadge.label}</span>
+          </span>
+        )}
         {session?.desktopMcpAttached && (
           <span
             className="chip mode-header-chip mode-header-chip--warn"

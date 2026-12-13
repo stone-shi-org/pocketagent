@@ -26,6 +26,7 @@ import type {
   DrainStateResponse,
   RestartAcceptedResponse,
   ReturnToConsoleResponse,
+  StopAllHeldAgentsResponse,
   AgentInfo,
   AgentInstallEvent,
   InstallAgentTarget,
@@ -883,6 +884,16 @@ export function createApiClient(endpoint: HostEndpoint) {
      */
     returnToConsole: () =>
       request<ReturnToConsoleResponse>('/api/admin/return-to-console', {
+        method: 'POST',
+        body: '{}',
+      }),
+
+    /**
+     * PA-289: Stop all processes currently held by `pa-holder` on this host,
+     * leaving direct PocketAgent sessions untouched.
+     */
+    stopAllHeldAgents: () =>
+      request<StopAllHeldAgentsResponse>('/api/admin/holder/stop-all', {
         method: 'POST',
         body: '{}',
       }),

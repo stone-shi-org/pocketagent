@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { isCustomClaudeProviderId, type SessionInfo } from '@pocketagent/protocol';
 import { TerminalConnection } from '../api/ws-client.js';
 import { agentAccentClass, agentIconName } from '../agent/agent-icon.js';
+import { describeSessionHolderMode } from '../agent/session-holder-mode.js';
 import { lastPlainLines } from '../agent/strip-ansi.js';
 import {
   applyFleetEvent,
@@ -157,8 +158,10 @@ export function AgentCard({
           session.lastTurnEndedAt ?? session.lastActivityAt ?? session.startedAt ?? session.createdAt,
         );
 
+  const holderModeBadge = describeSessionHolderMode(session);
   const backgroundCommands = session.backgroundCommands ?? [];
   const hasFooter =
+    holderModeBadge !== null ||
     modelLabel !== null ||
     timingLabel !== null ||
     pendingApprovals > 0 ||
@@ -256,6 +259,16 @@ export function AgentCard({
         {hasFooter && (
           <div className="agent-card-footer">
             <div className="agent-card-badges">
+              {holderModeBadge && (
+                <span
+                  className={`agent-chip agent-chip--${holderModeBadge.mode}`}
+                  title={holderModeBadge.tooltip}
+                  data-testid="agent-card-holder-mode"
+                  data-holder-mode={holderModeBadge.mode}
+                >
+                  <span>{holderModeBadge.label}</span>
+                </span>
+              )}
               {modelLabel && (
                 <span className="agent-chip agent-chip--model" title={`Model: ${modelLabel}`}>
                   <span>{modelLabel}</span>

@@ -16,7 +16,10 @@ import { resolveExecutable } from './registry.js';
  * to the browser, so bypassing that has to be a choice made per session, not
  * something baked into how this adapter launches the CLI.
  */
-export function createClaudeAdapter(bin: string): AgentAdapter {
+export function createClaudeAdapter(
+  bin: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   return {
     id: 'claude',
     displayName: 'Claude Code',
@@ -83,7 +86,7 @@ export function createClaudeAdapter(bin: string): AgentAdapter {
     },
 
     isAvailable() {
-      return resolveExecutable(bin) !== null;
+      return resolveBin(bin) !== null;
     },
   };
 }

@@ -4,6 +4,7 @@ import { isCustomClaudeProviderId } from '@pocketagent/protocol';
 import { buildChildEnv } from '../sessions/env.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { recordAgentAuthProbe, type Db } from '../db/index.js';
+import type { HolderService } from '../holder/index.js';
 import type { AgentAdapter, AgentAuthResult } from './types.js';
 import { buildExecutableSpawnSpec, resolveExecutable } from './registry.js';
 import type { AgentRegistry } from './registry.js';
@@ -36,7 +37,10 @@ const CAPTURE_CAP = 16 * 1024;
  * same one `runArgvCommand` follows for model-supplied input — there is no
  * reason to introduce a shell and every reason not to.
  */
-export async function probeAgentAuth(adapter: AgentAdapter): Promise<AgentAuthResult> {
+export async function probeAgentAuth(
+  adapter: AgentAdapter,
+  holder?: HolderService,
+): Promise<AgentAuthResult> {
   const probe = adapter.authProbe;
   if (probe === undefined) {
     return {
@@ -45,13 +49,34 @@ export async function probeAgentAuth(adapter: AgentAdapter): Promise<AgentAuthRe
     };
   }
   if (adapter.bin === undefined) return { state: 'unknown', detail: null };
-  const executable = resolveExecutable(adapter.bin);
+  const useHolder = holder?.isAvailable() === true;
+  const executable = useHolder ? holder.resolveExecutable(adapter.bin) : resolveExecutable(adapter.bin);
   if (executable === null) return { state: 'unknown', detail: null };
 
   const cwd = usageProbeCwd();
   const built = adapter.buildCommand({ cwd, cols: 80, rows: 24, skipPermissions: false });
-  const env = buildChildEnv({ cwd, overrides: built.env });
-  const result = await new Promise<{
+  const runnerPath = useHolder ? holder.getRunnerEnv().path : null;
+  const env = buildChildEnv({
+    cwd,
+    overrides: { ...(runnerPath ? { PATH: runnerPath } : {}), ...built.env },
+  });
+  const result = useHolder
+    ? await holder
+        .runOneShot({
+          argv: [executable, ...probe.args],
+          cwd,
+          env,
+          timeoutMs: AUTH_PROBE_TIMEOUT_MS,
+          label: `pa:probe:auth:${adapter.id}`,
+          captureCap: CAPTURE_CAP,
+        })
+        .then((r) => ({
+          stdout: r.stdout,
+          stderr: r.startError ? `Could not start ${executable}: ${r.startError}` : r.stderr,
+          code: r.exitCode,
+          timedOut: r.timedOut,
+        }))
+    : await new Promise<{
     stdout: string;
     stderr: string;
     code: number | null;
@@ -133,14 +158,18 @@ export async function probeAgentAuth(adapter: AgentAdapter): Promise<AgentAuthRe
  * the CLI's login — asking the CLI would report the *stock* account's state and
  * attribute it to the variant).
  */
-export async function refreshAgentAuthStates(db: Db, agents: AgentRegistry): Promise<void> {
+export async function refreshAgentAuthStates(
+  db: Db,
+  agents: AgentRegistry,
+  holder?: HolderService,
+): Promise<void> {
   const adapters = agents
     .listAdapters()
     .filter((a) => a.authProbe !== undefined && !isCustomClaudeProviderId(a.id))
     .filter((a) => a.isAvailable?.() ?? true);
   await Promise.all(
     adapters.map(async (adapter) => {
-      const result = await probeAgentAuth(adapter);
+      const result = await probeAgentAuth(adapter, holder);
       recordAgentAuthProbe(db, adapter.id, result);
     }),
   );

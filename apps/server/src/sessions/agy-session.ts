@@ -17,6 +17,7 @@ import {
   type SessionStatus,
 } from '@pocketagent/protocol';
 import { EventBuffer } from '../terminal/event-buffer.js';
+import { JsonRpcHolderProcess } from '../holder/index.js';
 import { formatAgySettingsAutoApproveNotice, readAgySettingsAutoApprove } from '../agents/agy.js';
 import {
   extractAgyPath,
@@ -28,6 +29,82 @@ import {
 } from './normalize.js';
 import type { StructuredSessionEvents } from './structured-session.js';
 import { agyOwesReaction, defaultAgyBrainDir } from './agy-wake-state.js';
+
+export interface AgyOutboundRequest {
+  id: number;
+  method: string;
+  startedAt: number;
+  interrupted?: boolean;
+}
+
+export interface AgyPersistedPermission {
+  kind: 'permission';
+  rpcId: string | number;
+  params: unknown;
+  seq: number;
+}
+
+export interface AgyPersistedQuestion {
+  kind: 'question';
+  toolCallId: string;
+  input: Record<string, unknown>;
+  heldQuestionTurnComplete: AgentEvent | null;
+}
+
+export type AgyPersistedControlItem = AgyPersistedPermission | AgyPersistedQuestion;
+
+export interface AgyHeldState {
+  agentSessionId: string | null;
+  nextRpcId: number;
+  messageSeq: number;
+  thoughtSeq: number;
+  childSpawnedAt: number;
+  availableModels: ModelInfo[];
+  currentModel: string | null;
+  desiredModel: string | null;
+  availableModes: AgentModeInfo[];
+  currentMode: string | null;
+  desiredMode: string | null;
+  bypassedBySettings: boolean;
+  everBypassedBySettings: boolean;
+  everAutoApprovedByMode: boolean;
+  supportsSystemPromptAppend: boolean;
+  appliedSystemPromptAppend: string | null;
+  inFlightToolCalls: Array<{
+    callId: string;
+    kind: string | null;
+    name: string | null;
+    title: string | null;
+  }>;
+  reactivePhase: ReactivePhase;
+  pendingTurnComplete: PendingTurnComplete | null;
+  outboundInFlight: AgyOutboundRequest[];
+}
+
+export type AgyHolderOptions =
+  | {
+      mode: 'spawn';
+      socketPath: string;
+      label: string;
+      onSpawned?: (info: { holderProcessId: string; pid: number }) => void;
+      onStateChanged?: (state: AgyHeldState) => void;
+      onPendingControlItemsChanged?: (items: AgyPersistedControlItem[]) => void;
+      onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+    }
+  | {
+      mode: 'reattach';
+      socketPath: string;
+      holderProcessId: string;
+      fromSeq: number;
+      savedState: AgyHeldState;
+      persistedControlItems: AgyPersistedControlItem[];
+      initialStartedAt: number | null;
+      initialBusySince: number | null;
+      onSpawned?: (info: { holderProcessId: string; pid: number }) => void;
+      onStateChanged?: (state: AgyHeldState) => void;
+      onPendingControlItemsChanged?: (items: AgyPersistedControlItem[]) => void;
+      onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+    };
 
 export interface AgySessionSpec {
   id: string;
@@ -116,6 +193,8 @@ export interface AgySessionSpec {
    * next turn (including prompts delivered later via `PromptQueueService`).
    */
   shouldAppendSpokenSummary?: () => boolean;
+  /** PA-291: Optional `pa-holder` lifecycle options for held `agy acp` sessions. */
+  holder?: AgyHolderOptions;
 }
 
 interface AcpPermissionOption {
@@ -274,9 +353,20 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   readonly epoch: string;
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private holderProc: JsonRpcHolderProcess | null = null;
+  private _holderProcessId: string | null = null;
+  private _pid: number | null = null;
+  private detachedForShutdown = false;
   private nextRpcId = 1;
   private readonly pendingRpc = new Map<number, PendingRpc>();
+  private readonly outboundInFlight = new Map<number, AgyOutboundRequest>();
+  private readonly recoveredOutboundInFlight = new Map<number, AgyOutboundRequest>();
+  private reattachedPromptRpcId: number | null = null;
+  private reattachedPromptDone: Promise<void> | null = null;
+  private resolveReattachedPrompt: (() => void) | null = null;
   private readonly pending = new Map<string, PendingAcpPermission>();
+  private readonly persistedControlItems = new Map<string, AgyPersistedControlItem>();
+  private readonly deliveredPermissionRpcIds = new Set<string>();
   /**
    * The text agy streams for an `ask_question` (`renderAgyQuestionEcho`), still
    * being matched chunk by chunk so it can be hidden behind the question card.
@@ -410,7 +500,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     return this._status;
   }
   get pid(): number | null {
-    return null;
+    return this._pid ?? this.holderProc?.pid ?? this.child?.pid ?? null;
+  }
+  get holderProcessId(): string | null {
+    return this._holderProcessId ?? this.holderProc?.holderProcessId ?? null;
   }
   get cols(): number {
     return 0;
@@ -443,8 +536,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     return 'agy-cli';
   }
   get survivesServerRestart(): boolean {
-    // No process survives, but the conversation does via ACP `session/resume`.
-    return false;
+    return Boolean(this.spec.holder);
   }
   get agentSessionId(): string | null {
     return this._agentSessionId;
@@ -534,6 +626,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   // ---- Lifecycle -----------------------------------------------------------
 
   async start(): Promise<void> {
+    if (this.spec.holder?.mode === 'reattach') {
+      await this.startReattached(this.spec.holder);
+      return;
+    }
     this._startedAt = Date.now();
     this._lastActivityAt = this._startedAt;
     await this.spawnAndHandshake();
@@ -549,14 +645,222 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     }
   }
 
+  private hasLiveProcess(): boolean {
+    return this.holderProc !== null || this.child !== null;
+  }
+
+  private snapshotHeldState(): AgyHeldState {
+    return {
+      agentSessionId: this._agentSessionId,
+      nextRpcId: this.nextRpcId,
+      messageSeq: this.messageSeq,
+      thoughtSeq: this.thoughtSeq,
+      childSpawnedAt: this.childSpawnedAt,
+      availableModels: [...this._availableModels],
+      currentModel: this._currentModel,
+      desiredModel: this._desiredModel,
+      availableModes: [...this._availableModes],
+      currentMode: this._currentMode,
+      desiredMode: this._desiredMode,
+      bypassedBySettings: this._bypassedBySettings,
+      everBypassedBySettings: this._everBypassedBySettings,
+      everAutoApprovedByMode: this._everAutoApprovedByMode,
+      supportsSystemPromptAppend: this._supportsSystemPromptAppend,
+      appliedSystemPromptAppend: this.appliedSystemPromptAppend,
+      inFlightToolCalls: [...this.inFlightToolCalls.entries()].map(([callId, entry]) => ({
+        callId,
+        kind: entry.kind,
+        name: entry.name,
+        title: entry.title,
+      })),
+      reactivePhase: this.reactivePhase,
+      pendingTurnComplete: this.pendingTurnComplete,
+      outboundInFlight: [
+        ...this.recoveredOutboundInFlight.values(),
+        ...this.outboundInFlight.values(),
+      ],
+    };
+  }
+
+  private notifyHeldStateChanged(): void {
+    if (!this.spec.holder) return;
+    this.spec.holder.onStateChanged?.(this.snapshotHeldState());
+  }
+
+  private notifyPendingControlItemsChanged(): void {
+    if (!this.spec.holder) return;
+    this.spec.holder.onPendingControlItemsChanged?.([...this.persistedControlItems.values()]);
+  }
+
+  /**
+   * PA-291: Reattach to an already-initialized held `agy acp` process owned by
+   * `pa-holder`. Restores session id, model, mode, PA-183/PA-184 latches and
+   * background/wake state, PA-185 systemPrompt.append state, in-flight outbound
+   * RPC ids, and unanswered permissions/questions from SQLite — never sending
+   * a new `initialize` or `session/new` — then replays buffered stdout after
+   * `fromSeq` through the normal JSON-RPC parser.
+   */
+  private async startReattached(
+    holderOpts: Extract<AgyHolderOptions, { mode: 'reattach' }>,
+  ): Promise<void> {
+    const saved = holderOpts.savedState;
+    this._agentSessionId = saved.agentSessionId ?? this._agentSessionId;
+    this._availableModels = [...saved.availableModels];
+    this._currentModel = saved.currentModel ?? this.spec.model ?? null;
+    this._desiredModel = saved.desiredModel ?? this._currentModel;
+    this._availableModes = [...saved.availableModes];
+    this._currentMode = saved.currentMode ?? this.spec.mode ?? null;
+    this._desiredMode = saved.desiredMode ?? this._currentMode;
+    this._bypassedBySettings = saved.bypassedBySettings;
+    this._everBypassedBySettings = saved.everBypassedBySettings;
+    this._everAutoApprovedByMode = saved.everAutoApprovedByMode;
+    this._supportsSystemPromptAppend = saved.supportsSystemPromptAppend;
+    this.appliedSystemPromptAppend = saved.appliedSystemPromptAppend;
+    this.childSpawnedAt = saved.childSpawnedAt || Date.now();
+    this.messageSeq = (saved.messageSeq ?? 0) + 10;
+    this.thoughtSeq = (saved.thoughtSeq ?? 0) + 10;
+    this.reactivePhase = saved.reactivePhase ?? 'idle';
+    this.pendingTurnComplete = saved.pendingTurnComplete ?? null;
+
+    this.inFlightToolCalls.clear();
+    for (const entry of saved.inFlightToolCalls ?? []) {
+      this.inFlightToolCalls.set(entry.callId, {
+        kind: entry.kind,
+        name: entry.name,
+        title: entry.title,
+      });
+    }
+
+    let maxRpcId = saved.nextRpcId ?? 1;
+    let inFlightPrompt: AgyOutboundRequest | null = null;
+    for (const req of saved.outboundInFlight ?? []) {
+      this.recoveredOutboundInFlight.set(req.id, req);
+      maxRpcId = Math.max(maxRpcId, req.id + 1);
+      if (req.method === 'session/prompt') {
+        inFlightPrompt = req;
+      }
+    }
+    this.nextRpcId = maxRpcId + 100;
+
+    if (inFlightPrompt) {
+      this.reattachedPromptRpcId = inFlightPrompt.id;
+      this.activeTurn = {
+        prompt: { text: '' },
+        attempt: 0,
+        startedAt: inFlightPrompt.startedAt,
+        interrupted: Boolean(inFlightPrompt.interrupted),
+      };
+      this.reattachedPromptDone = new Promise<void>((resolve) => {
+        this.resolveReattachedPrompt = resolve;
+      });
+    }
+
+    const holderProc = await JsonRpcHolderProcess.attach(
+      holderOpts.socketPath,
+      holderOpts.holderProcessId,
+      holderOpts.fromSeq,
+      {
+        onStdoutLine: (line, seq) => this.handleLine(holderProc, line, seq),
+        onStderrText: (text) => {
+          this.stderrTail = (this.stderrTail + text).slice(-4000);
+        },
+        onProcessedSeqChanged: (seq, flushOpts) =>
+          holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
+        onExit: (code, signal) => {
+          this.onProcessClose(holderProc, code, signal, null);
+        },
+        onError: (err) => {
+          this.onProcessClose(holderProc, null, null, `agy holder connection failed: ${err.message}`);
+        },
+      },
+    );
+
+    this.holderProc = holderProc;
+    this._holderProcessId = holderProc.holderProcessId;
+    this._pid = holderProc.pid;
+    this._startedAt = holderOpts.initialStartedAt ?? Date.now();
+    this._lastActivityAt = Date.now();
+    this.setStatus('running');
+
+    if (this._availableModels.length > 0) {
+      this.emitEvent({ kind: 'models_available', models: this._availableModels });
+    }
+    if (this._availableModes.length > 0) {
+      this.emitEvent({ kind: 'modes_available', modes: this._availableModes });
+    }
+    if (this._currentModel) {
+      this.emitEvent({ kind: 'model_changed', model: this._currentModel });
+    }
+    if (this._currentMode) {
+      this.emitEvent({ kind: 'mode_changed', mode: this._currentMode });
+    }
+    this.emitEvent({
+      kind: 'session_started',
+      agentSessionId: this._agentSessionId,
+      model: this._currentModel,
+      cwd: this.spec.cwd,
+      tools: [],
+      permissionMode: this.spec.skipPermissions
+        ? 'always-proceed'
+        : (this._currentMode ?? 'default'),
+    });
+
+    if (!holderProc.exitedBeforeAttach) {
+      for (const item of holderOpts.persistedControlItems) {
+        if (item.kind === 'permission') {
+          this.handlePermissionRequest(item.rpcId, item.params, item.seq);
+        } else if (item.kind === 'question') {
+          this.heldQuestionTurnComplete = item.heldQuestionTurnComplete;
+          this.raiseQuestion(item.toolCallId, item.input, { suppressEcho: false });
+        }
+      }
+    } else if (holderOpts.persistedControlItems.length > 0) {
+      this.persistedControlItems.clear();
+      this.notifyPendingControlItemsChanged();
+    }
+
+    // Preserve pre-restart busySince if we are already busy before replay.
+    const initiallyBusy =
+      !holderProc.exitedBeforeAttach &&
+      (this.activeTurn !== null ||
+        this.inFlightToolCalls.size > 0 ||
+        this.pending.size > 0 ||
+        this.reactivePhase !== 'idle');
+    if (initiallyBusy) {
+      this._busy = true;
+      this._busySince = holderOpts.initialBusySince ?? Date.now();
+      this.emit('busy', true);
+    }
+
+    await holderProc.drainReplay();
+
+    if (this.isAlive() && !this.closed) {
+      this.emitBackgroundCommandsIfChanged();
+      if (
+        !this.activeTurn &&
+        this.inFlightToolCalls.size === 0 &&
+        this.pending.size === 0 &&
+        (this.reactivePhase !== 'idle' || this.pendingTurnComplete !== null)
+      ) {
+        this.trySettleReactiveTurn();
+      } else {
+        this.updateBusy();
+      }
+      this.notifyHeldStateChanged();
+    }
+  }
+
   /**
    * Spawn `agy acp`, perform the bounded ACP `initialize` handshake, and open
    * or resume the session. Kills the spawned child and throws if the process
    * cannot start, hangs past `handshakeTimeoutMs`, or fails handshake.
    */
   private async spawnAndHandshake(isRespawn = false): Promise<void> {
+    if (this.holderProc) {
+      this.killProcessNow(this.holderProc);
+    }
     if (this.child) {
-      this.killChildNow(this.child);
+      this.killProcessNow(this.child);
     }
 
     if (isRespawn && !this.spec.skipPermissions) {
@@ -584,18 +888,56 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     }
 
     const bin = this.spec.executablePath ?? 'agy';
-    const child = spawn(bin, args, { cwd: this.spec.cwd, env: this.spec.env });
-    this.child = child;
-    this.childSpawnedAt = Date.now();
     this.stderrTail = '';
+    let activeProcess: ChildProcessWithoutNullStreams | JsonRpcHolderProcess;
 
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on('line', (line) => this.handleLine(child, line));
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString()).slice(-4000);
-    });
-    child.on('error', (err) => this.onChildClose(child, null, null, `agy failed to start: ${err.message}`));
-    child.on('close', (code, signal) => this.onChildClose(child, code, signal, null));
+    if (this.spec.holder) {
+      const holderOpts = this.spec.holder;
+      const label = holderOpts.mode === 'spawn' ? holderOpts.label : `pa:session:${this.id}`;
+      const spawnedProc = await JsonRpcHolderProcess.spawn(
+        holderOpts.socketPath,
+        {
+          argv: [bin, ...args],
+          env: this.spec.env,
+          cwd: this.spec.cwd,
+          label,
+        },
+        {
+          onStdoutLine: (line, seq) => this.handleLine(spawnedProc, line, seq),
+          onStderrText: (text) => {
+            this.stderrTail = (this.stderrTail + text).slice(-4000);
+          },
+          onProcessedSeqChanged: (seq, flushOpts) =>
+            holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
+          onExit: (code, signal) => this.onProcessClose(spawnedProc, code, signal, null),
+          onError: (err) =>
+            this.onProcessClose(spawnedProc, null, null, `agy failed to start: ${err.message}`),
+        },
+      );
+      this.holderProc = spawnedProc;
+      this._holderProcessId = spawnedProc.holderProcessId;
+      this._pid = spawnedProc.pid;
+      this.childSpawnedAt = Date.now();
+      activeProcess = spawnedProc;
+      holderOpts.onSpawned?.({
+        holderProcessId: spawnedProc.holderProcessId,
+        pid: spawnedProc.pid,
+      });
+    } else {
+      const child = spawn(bin, args, { cwd: this.spec.cwd, env: this.spec.env });
+      this.child = child;
+      this._pid = child.pid ?? null;
+      this.childSpawnedAt = Date.now();
+      activeProcess = child;
+
+      const rl = readline.createInterface({ input: child.stdout });
+      rl.on('line', (line) => this.handleLine(child, line, 0));
+      child.stderr.on('data', (chunk: Buffer) => {
+        this.stderrTail = (this.stderrTail + chunk.toString()).slice(-4000);
+      });
+      child.on('error', (err) => this.onProcessClose(child, null, null, `agy failed to start: ${err.message}`));
+      child.on('close', (code, signal) => this.onProcessClose(child, code, signal, null));
+    }
 
     const handshakeTimeoutMs =
       this.spec.handshakeTimeoutMs ?? AgySession.DEFAULT_HANDSHAKE_TIMEOUT_MS;
@@ -632,7 +974,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         handshakeTimeoutMs,
       )) as Record<string, unknown> | null;
     } catch (err) {
-      this.killChildNow(child);
+      this.killProcessNow(activeProcess);
       throw err;
     }
     this.appliedSystemPromptAppend = desiredAppend;
@@ -715,6 +1057,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       this.applyModeState(currentModeId, false);
     }
 
+    this.notifyHeldStateChanged();
+
     this.emitEvent({
       kind: 'session_started',
       agentSessionId: this._agentSessionId,
@@ -751,7 +1095,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     append: string | null,
     closeFirst: boolean,
   ): Promise<void> {
-    if (!this.child || !this._agentSessionId) return;
+    if (!this.hasLiveProcess() || !this._agentSessionId) return;
     const handshakeTimeoutMs =
       this.spec.handshakeTimeoutMs ?? AgySession.DEFAULT_HANDSHAKE_TIMEOUT_MS;
 
@@ -778,6 +1122,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       handshakeTimeoutMs,
     )) as Record<string, unknown> | null;
     this.appliedSystemPromptAppend = append;
+    this.notifyHeldStateChanged();
 
     const currentModelId =
       isRecord(resumeRes) && isRecord(resumeRes.models) && typeof resumeRes.models.currentModelId === 'string'
@@ -838,6 +1183,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     if (this._currentMode === trimmed) return;
     this._currentMode = trimmed;
     this._desiredMode = trimmed;
+    this.notifyHeldStateChanged();
     this.emitEvent({ kind: 'mode_changed', mode: trimmed });
     if (notifyStatus && this._status === 'running') {
       this.emit('status', this._status);
@@ -864,7 +1210,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     ) {
       return { ok: false, error: `Unknown agy mode: ${trimmed}` };
     }
-    if (this.child && this._agentSessionId) {
+    if (this.hasLiveProcess() && this._agentSessionId) {
       try {
         await this.rpc('session/set_mode', {
           sessionId: this._agentSessionId,
@@ -906,7 +1252,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       return { ok: false, error: 'Model id is required.' };
     }
     this._desiredModel = trimmed;
-    if (this.child && this._agentSessionId) {
+    if (this.hasLiveProcess() && this._agentSessionId) {
       try {
         await this.rpc('session/set_model', {
           sessionId: this._agentSessionId,
@@ -917,6 +1263,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       }
     }
     this._currentModel = trimmed;
+    this.notifyHeldStateChanged();
     this.emitEvent({ kind: 'model_changed', model: trimmed });
     return { ok: true, model: trimmed };
   }
@@ -993,23 +1340,48 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.setBusy(busy);
   }
 
-  private killChildNow(child: ChildProcessWithoutNullStreams): void {
-    if (this.child === child) {
+  private killProcessNow(proc: ChildProcessWithoutNullStreams | JsonRpcHolderProcess): void {
+    if (proc instanceof JsonRpcHolderProcess) {
+      if (this.holderProc === proc) {
+        this.holderProc = null;
+      }
+      try {
+        proc.endStdin();
+      } catch {
+        /* already gone */
+      }
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        /* already gone */
+      }
+      const killer = setTimeout(() => {
+        try {
+          if (!proc.exited) proc.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }, 1000);
+      killer.unref?.();
+      return;
+    }
+
+    if (this.child === proc) {
       this.child = null;
     }
     try {
-      child.stdin.end();
+      proc.stdin.end();
     } catch {
       /* already gone */
     }
     try {
-      child.kill('SIGTERM');
+      proc.kill('SIGTERM');
     } catch {
       /* already gone */
     }
     const killer = setTimeout(() => {
       try {
-        child.kill('SIGKILL');
+        proc.kill('SIGKILL');
       } catch {
         /* already gone */
       }
@@ -1020,31 +1392,56 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private emitEvent(event: AgentEvent): void {
     if (event.kind === 'turn_complete' && this.hasPendingQuestion()) {
       this.heldQuestionTurnComplete = event;
+      this.syncPersistedQuestionTurnComplete();
       return;
     }
     const entry = this.buffer.append(event);
     this.emit('event', entry.seq, entry.event);
   }
 
+  private syncPersistedQuestionTurnComplete(): void {
+    if (!this.spec.holder) return;
+    let changed = false;
+    for (const [key, item] of this.persistedControlItems) {
+      if (item.kind === 'question') {
+        this.persistedControlItems.set(key, {
+          ...item,
+          heldQuestionTurnComplete: this.heldQuestionTurnComplete,
+        });
+        changed = true;
+      }
+    }
+    if (changed) this.notifyPendingControlItemsChanged();
+  }
+
   // ---- JSON-RPC transport ---------------------------------------------------
 
   private writeJson(payload: unknown): void {
+    if (this.holderProc) {
+      this.holderProc.writeLine(JSON.stringify(payload));
+      return;
+    }
     if (!this.child) throw new Error('agy ACP process is not running');
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
   private rpc(method: string, params: unknown): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!this.child) {
+      if (!this.hasLiveProcess()) {
         reject(new Error('agy ACP process is not running'));
         return;
       }
       const id = this.nextRpcId++;
       this.pendingRpc.set(id, { method, resolve, reject });
+      if (this.holderProc) {
+        this.outboundInFlight.set(id, { id, method, startedAt: Date.now() });
+        this.notifyHeldStateChanged();
+      }
       try {
         this.writeJson({ jsonrpc: '2.0', id, method, params });
       } catch (err) {
         this.pendingRpc.delete(id);
+        if (this.outboundInFlight.delete(id)) this.notifyHeldStateChanged();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -1052,13 +1449,14 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
 
   private rpcWithTimeout(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!this.child) {
+      if (!this.hasLiveProcess()) {
         reject(new Error('agy ACP process is not running'));
         return;
       }
       const id = this.nextRpcId++;
       const timer = setTimeout(() => {
         if (this.pendingRpc.delete(id)) {
+          if (this.outboundInFlight.delete(id)) this.notifyHeldStateChanged();
           reject(new Error(`Timed out waiting for agy ACP ${method} after ${timeoutMs}ms`));
         }
       }, timeoutMs);
@@ -1074,29 +1472,43 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           reject(err);
         },
       });
+      if (this.holderProc) {
+        this.outboundInFlight.set(id, { id, method, startedAt: Date.now() });
+        this.notifyHeldStateChanged();
+      }
       try {
         this.writeJson({ jsonrpc: '2.0', id, method, params });
       } catch (err) {
         clearTimeout(timer);
         this.pendingRpc.delete(id);
+        if (this.outboundInFlight.delete(id)) this.notifyHeldStateChanged();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  private handleLine(child: ChildProcessWithoutNullStreams, line: string): void {
-    if (this.closed || child !== this.child) return;
+  private handleLine(
+    proc: ChildProcessWithoutNullStreams | JsonRpcHolderProcess,
+    line: string,
+    seq: number,
+  ): boolean {
+    if (this.closed) return false;
+    if (proc instanceof JsonRpcHolderProcess) {
+      if (proc !== this.holderProc) return false;
+    } else if (proc !== this.child) {
+      return false;
+    }
     const trimmed = line.trim();
-    if (!trimmed) return;
+    if (!trimmed) return false;
     this._lastActivityAt = Date.now();
 
     let msg: unknown;
     try {
       msg = JSON.parse(trimmed);
     } catch {
-      return; // Never let one malformed line take down the session.
+      return false; // Never let one malformed line take down the session.
     }
-    if (!isRecord(msg)) return;
+    if (!isRecord(msg)) return false;
 
     const hasId = msg.id !== undefined && msg.id !== null;
     const method = typeof msg.method === 'string' ? msg.method : null;
@@ -1105,7 +1517,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     if (hasId && method !== null) {
       const rpcId = typeof msg.id === 'number' || typeof msg.id === 'string' ? msg.id : String(msg.id);
       if (method === 'session/request_permission') {
-        this.handlePermissionRequest(rpcId, msg.params);
+        this.handlePermissionRequest(rpcId, msg.params, seq);
       } else {
         try {
           this.writeJson({
@@ -1117,30 +1529,124 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           /* pipe already closed */
         }
       }
-      return;
+      return true;
     }
 
     // 2. Response to one of our JSON-RPC requests.
     if (hasId && typeof msg.id === 'number') {
+      const hadOutbound = this.outboundInFlight.delete(msg.id);
       const pending = this.pendingRpc.get(msg.id);
-      if (!pending) return;
-      this.pendingRpc.delete(msg.id);
-      if (isRecord(msg.error)) {
-        const errMsg =
-          typeof msg.error.message === 'string' && msg.error.message.trim()
-            ? msg.error.message.trim()
-            : `ACP ${pending.method} error`;
-        pending.reject(new Error(errMsg));
-      } else {
-        pending.resolve(msg.result);
+      if (pending) {
+        this.pendingRpc.delete(msg.id);
+        if (hadOutbound) this.notifyHeldStateChanged();
+        if (isRecord(msg.error)) {
+          const errMsg =
+            typeof msg.error.message === 'string' && msg.error.message.trim()
+              ? msg.error.message.trim()
+              : `ACP ${pending.method} error`;
+          pending.reject(new Error(errMsg));
+        } else {
+          pending.resolve(msg.result);
+        }
+        return true;
       }
-      return;
+
+      // PA-291: Match a late reply to an outbound request that was in flight
+      // across a PocketAgent restart (never re-sent).
+      const recovered = this.recoveredOutboundInFlight.get(msg.id);
+      if (recovered) {
+        this.recoveredOutboundInFlight.delete(msg.id);
+        this.notifyHeldStateChanged();
+        if (recovered.method === 'session/prompt' && this.reattachedPromptRpcId === msg.id) {
+          this.handleReattachedPromptReply(recovered, msg);
+        } else if (isRecord(msg.error)) {
+          const errMsg =
+            typeof msg.error.message === 'string' && msg.error.message.trim()
+              ? msg.error.message.trim()
+              : `ACP ${recovered.method} error`;
+          this.emitEvent({
+            kind: 'notice',
+            level: 'warn',
+            text: `Previous ${recovered.method} request failed: ${errMsg}`,
+          });
+        }
+        return true;
+      }
+      if (hadOutbound) this.notifyHeldStateChanged();
+      return false;
     }
 
     // 3. Server notification (e.g. `session/update`).
     if (method === 'session/update' && isRecord(msg.params)) {
-      this.handleSessionUpdate(msg.params.update);
+      const update = msg.params.update;
+      this.handleSessionUpdate(update);
+      const kind = isRecord(update) && typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+      return kind === 'tool_call' || kind === 'tool_call_update' || kind === 'current_mode_update';
     }
+    return false;
+  }
+
+  private handleReattachedPromptReply(
+    recovered: AgyOutboundRequest,
+    msg: Record<string, unknown>,
+  ): void {
+    const turn = this.activeTurn ?? {
+      prompt: { text: '' },
+      attempt: 0,
+      startedAt: recovered.startedAt,
+      interrupted: Boolean(recovered.interrupted),
+    };
+    this.reattachedPromptRpcId = null;
+    const resolveDone = this.resolveReattachedPrompt;
+    this.resolveReattachedPrompt = null;
+    this.reattachedPromptDone = null;
+
+    if (isRecord(msg.error)) {
+      const errMsg =
+        typeof msg.error.message === 'string' && msg.error.message.trim()
+          ? msg.error.message.trim()
+          : 'ACP session/prompt error';
+      if (this.activeTurn === turn) this.activeTurn = null;
+      this.inFlightToolCalls.clear();
+      this.clearReactiveTimer();
+      this.reactivePhase = 'idle';
+      this.pendingTurnComplete = null;
+      this.emitBackgroundCommandsIfChanged();
+      this.flushStreamedThought();
+      this.flushStreamedText();
+      if (isAgyQuotaError(errMsg)) {
+        this.emitEvent({
+          kind: 'rate_limit',
+          provider: 'agy',
+          resetsAt: null,
+          limitType: null,
+          resetsAtLabel: null,
+        });
+      }
+      if (!turn.interrupted) {
+        this.emitEvent({ kind: 'notice', level: 'error', text: errMsg });
+      }
+      this.emitEvent({
+        kind: 'turn_complete',
+        stopReason: turn.interrupted ? 'cancelled' : 'ERROR',
+        isError: !turn.interrupted,
+        numTurns: null,
+        durationMs: Date.now() - turn.startedAt,
+        costUsd: null,
+        inputTokens: null,
+        outputTokens: null,
+        completedAt: Date.now(),
+      });
+      this.updateBusy();
+      this.notifyHeldStateChanged();
+      resolveDone?.();
+      return;
+    }
+
+    this.completePromptTurn(turn, (msg.result ?? null) as Record<string, unknown> | null);
+    this.updateBusy();
+    this.notifyHeldStateChanged();
+    resolveDone?.();
   }
 
   private handleSessionUpdate(update: unknown): void {
@@ -1187,6 +1693,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       const callTitle = rawTitle ?? (toolName ? summarizeAgyTool(toolName, rawInput) : null);
       if (callId) {
         this.inFlightToolCalls.set(callId, { kind: callKind, name: toolName, title: callTitle });
+        this.notifyHeldStateChanged();
       }
       this.flushStreamedThought();
       this.flushStreamedText();
@@ -1205,6 +1712,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       if (callId) {
         if (status === 'completed' || status === 'failed' || status === 'cancelled') {
           this.inFlightToolCalls.delete(callId);
+          this.notifyHeldStateChanged();
           if (!this.activeTurn) {
             this.emitBackgroundCommandsIfChanged();
             if (this.inFlightToolCalls.size > 0 || this.pending.size > 0) {
@@ -1372,6 +1880,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.flushStreamedText();
     this.emitPendingTurnComplete();
     this.updateBusy();
+    this.notifyHeldStateChanged();
   }
 
   private emitPendingTurnComplete(override?: { stopReason: string; isError: boolean }): void {
@@ -1416,18 +1925,31 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.emitEvent({ kind: 'text', id, text });
   }
 
-  private onChildClose(
-    child: ChildProcessWithoutNullStreams,
+  private onProcessClose(
+    proc: ChildProcessWithoutNullStreams | JsonRpcHolderProcess,
     code: number | null,
     signal: NodeJS.Signals | null,
     startError: string | null,
   ): void {
-    if (child !== this.child) return;
-    this.child = null;
+    if (this.detachedForShutdown) return;
+    if (proc instanceof JsonRpcHolderProcess) {
+      if (proc !== this.holderProc) return;
+      this.holderProc = null;
+    } else {
+      if (proc !== this.child) return;
+      this.child = null;
+    }
     this.appliedSystemPromptAppend = null;
     this.clearReactiveTimer();
     this.reactivePhase = 'idle';
     this.inFlightToolCalls.clear();
+    this.outboundInFlight.clear();
+    this.recoveredOutboundInFlight.clear();
+    this.reattachedPromptRpcId = null;
+    const resolveReattached = this.resolveReattachedPrompt;
+    this.resolveReattachedPrompt = null;
+    this.reattachedPromptDone = null;
+    resolveReattached?.();
     this.emitBackgroundCommandsIfChanged();
 
     // Clear any parked permission sheets so the browser never keeps stale approvals.
@@ -1478,8 +2000,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       for (const [id, entry] of [...this.pending]) {
         if (!entry.question) continue;
         this.pending.delete(id);
+        this.persistedControlItems.delete(`q:${entry.question.toolCallId}`);
         this.emitEvent({ kind: 'permission_resolved', id, decision: 'allow', message: null });
       }
+      this.notifyPendingControlItemsChanged();
       this.questionEcho = null;
       this.heldQuestionTurnComplete = null;
       this.pendingTurnComplete = null;
@@ -1517,6 +2041,11 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     if (this.draining) return;
     this.draining = true;
     try {
+      // Wait for an in-flight pre-restart `session/prompt` to finish before
+      // sending a newly queued prompt so two `session/prompt` RPCs never overlap.
+      if (this.reattachedPromptDone) {
+        await this.reattachedPromptDone;
+      }
       while (!this.closed && this.queue.length > 0) {
         const next = this.queue.shift();
         if (!next) continue;
@@ -1547,8 +2076,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     };
 
     // Respawn and resume if the child died between turns (or has no session id).
-    if (!this.child || !this._agentSessionId) {
-      if (this.child) this.killChildNow(this.child);
+    if (!this.hasLiveProcess() || !this._agentSessionId) {
+      if (this.holderProc) this.killProcessNow(this.holderProc);
+      if (this.child) this.killProcessNow(this.child);
       try {
         await this.spawnAndHandshake(true);
       } catch (err) {
@@ -1562,7 +2092,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     // session handle was opened. Older `agy` binaries that do not advertise
     // the capability fall back to idempotent per-prompt injection.
     let fallbackPromptAppend = false;
-    if (this._supportsSystemPromptAppend && this.child && this._agentSessionId) {
+    if (this._supportsSystemPromptAppend && this.hasLiveProcess() && this._agentSessionId) {
       const desired = this.desiredSystemPromptAppend();
       if (desired !== this.appliedSystemPromptAppend) {
         if (desired !== null) {
@@ -1571,7 +2101,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           } catch {
             if (this.inFlightToolCalls.size === 0 && !this.closed) {
               try {
-                if (this.child) this.killChildNow(this.child);
+                if (this.holderProc) this.killProcessNow(this.holderProc);
+                if (this.child) this.killProcessNow(this.child);
                 await this.spawnAndHandshake(true);
               } catch (err) {
                 emitStartFailure(err);
@@ -1587,7 +2118,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           } catch {
             if (!this.closed) {
               try {
-                if (this.child) this.killChildNow(this.child);
+                if (this.holderProc) this.killProcessNow(this.holderProc);
+                if (this.child) this.killProcessNow(this.child);
                 await this.spawnAndHandshake(true);
               } catch (err) {
                 emitStartFailure(err);
@@ -1637,76 +2169,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         prompt: contentBlocks,
       })) as Record<string, unknown> | null;
 
-      if (this.activeTurn === turn) this.activeTurn = null;
-      // Only background-capable tool calls (`run_command`, `schedule`,
-      // `invoke_subagent`, `run_workflow`) can genuinely outlive `end_turn`;
-      // prune synchronous read/edit/search tools so a missing terminal update
-      // can never strand `busy`.
-      for (const [callId, entry] of [...this.inFlightToolCalls]) {
-        if (!isBackgroundCapableToolCall(entry.kind, entry.name)) {
-          this.inFlightToolCalls.delete(callId);
-        }
-      }
-      this.emitBackgroundCommandsIfChanged();
-      this.flushStreamedThought();
-      this.flushStreamedText();
-
-      const stopReason =
-        isRecord(res) && typeof res.stopReason === 'string' ? res.stopReason : 'end_turn';
-      const usage = isRecord(res) && isRecord(res.usage) ? res.usage : null;
-      const inputTokens = usage && typeof usage.inputTokens === 'number' ? usage.inputTokens : null;
-      const outputTokens = usage && typeof usage.outputTokens === 'number' ? usage.outputTokens : null;
-      const cacheReadTokens =
-        usage && typeof usage.cachedReadTokens === 'number' && usage.cachedReadTokens > 0
-          ? usage.cachedReadTokens
-          : null;
-      const cacheWriteTokens =
-        usage && typeof usage.cachedWriteTokens === 'number' && usage.cachedWriteTokens > 0
-          ? usage.cachedWriteTokens
-          : null;
-
-      // A background task that finished while this turn was still generating
-      // leaves an unread wake in agy's mailbox: agy will run a reactive step
-      // right after `end_turn`, in this tree, so the turn is not over either.
-      const wakeOwed =
-        stopReason !== 'cancelled' && this.inFlightToolCalls.size === 0 && this.agyOwesReaction(false);
-      if ((this.inFlightToolCalls.size > 0 || wakeOwed) && stopReason !== 'cancelled') {
-        // `agy acp` resolves `session/prompt` early while background work is
-        // still running, then wakes up reactively when it completes. Defer
-        // `turn_complete` until the background task + reactive wakeup actually
-        // finish so `RunExecutor` does not settle the run early and `RunQueue`
-        // keeps holding the working tree.
-        this.clearReactiveTimer();
-        this.reactivePhase = 'awaiting_background';
-        this.pendingTurnComplete = {
-          stopReason,
-          startedAt: turn.startedAt,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-        };
-        // Nothing in flight to complete: wait for the owed step under the
-        // silent-LLM watchdog, so a wake agy never acts on cannot strand `busy`.
-        if (this.inFlightToolCalls.size === 0) this.enterAwaitingLlm();
-      } else {
-        this.clearReactiveTimer();
-        this.reactivePhase = 'idle';
-        this.pendingTurnComplete = null;
-        this.emitEvent({
-          kind: 'turn_complete',
-          stopReason,
-          isError: false,
-          numTurns: 1,
-          durationMs: Date.now() - turn.startedAt,
-          costUsd: null,
-          inputTokens,
-          outputTokens,
-          ...(cacheReadTokens !== null ? { cacheReadTokens } : {}),
-          ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}),
-          completedAt: Date.now(),
-        });
-      }
+      this.completePromptTurn(turn, res);
+      this.notifyHeldStateChanged();
     } catch (err) {
       if (this.activeTurn === turn) this.activeTurn = null;
       // Clear any in-flight tool calls and reactive state on error/retry so
@@ -1771,6 +2235,72 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     }
   }
 
+  private completePromptTurn(turn: ActiveTurn, res: Record<string, unknown> | null): void {
+    if (this.activeTurn === turn) this.activeTurn = null;
+    // Only background-capable tool calls (`run_command`, `schedule`,
+    // `invoke_subagent`, `run_workflow`) can genuinely outlive `end_turn`;
+    // prune synchronous read/edit/search tools so a missing terminal update
+    // can never strand `busy`.
+    for (const [callId, entry] of [...this.inFlightToolCalls]) {
+      if (!isBackgroundCapableToolCall(entry.kind, entry.name)) {
+        this.inFlightToolCalls.delete(callId);
+      }
+    }
+    this.emitBackgroundCommandsIfChanged();
+    this.flushStreamedThought();
+    this.flushStreamedText();
+
+    const stopReason =
+      isRecord(res) && typeof res.stopReason === 'string' ? res.stopReason : 'end_turn';
+    const usage = isRecord(res) && isRecord(res.usage) ? res.usage : null;
+    const inputTokens = usage && typeof usage.inputTokens === 'number' ? usage.inputTokens : null;
+    const outputTokens = usage && typeof usage.outputTokens === 'number' ? usage.outputTokens : null;
+    const cacheReadTokens =
+      usage && typeof usage.cachedReadTokens === 'number' && usage.cachedReadTokens > 0
+        ? usage.cachedReadTokens
+        : null;
+    const cacheWriteTokens =
+      usage && typeof usage.cachedWriteTokens === 'number' && usage.cachedWriteTokens > 0
+        ? usage.cachedWriteTokens
+        : null;
+
+    // A background task that finished while this turn was still generating
+    // leaves an unread wake in agy's mailbox: agy will run a reactive step
+    // right after `end_turn`, in this tree, so the turn is not over either.
+    const wakeOwed =
+      stopReason !== 'cancelled' && this.inFlightToolCalls.size === 0 && this.agyOwesReaction(false);
+    if ((this.inFlightToolCalls.size > 0 || wakeOwed) && stopReason !== 'cancelled') {
+      this.clearReactiveTimer();
+      this.reactivePhase = 'awaiting_background';
+      this.pendingTurnComplete = {
+        stopReason,
+        startedAt: turn.startedAt,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+      };
+      if (this.inFlightToolCalls.size === 0) this.enterAwaitingLlm();
+    } else {
+      this.clearReactiveTimer();
+      this.reactivePhase = 'idle';
+      this.pendingTurnComplete = null;
+      this.emitEvent({
+        kind: 'turn_complete',
+        stopReason,
+        isError: false,
+        numTurns: 1,
+        durationMs: Date.now() - turn.startedAt,
+        costUsd: null,
+        inputTokens,
+        outputTokens,
+        ...(cacheReadTokens !== null ? { cacheReadTokens } : {}),
+        ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}),
+        completedAt: Date.now(),
+      });
+    }
+  }
+
   private waitRetryBackoff(backoffMs: number): Promise<boolean> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -1792,7 +2322,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       this.emitEvent({ kind: 'notice', level: 'info', text: 'Interrupted.' });
       return;
     }
-    if (!this.child || !this._agentSessionId || (!this.activeTurn && !this._busy)) return;
+    if (!this.hasLiveProcess() || !this._agentSessionId || (!this.activeTurn && !this._busy)) return;
     if (this.activeTurn) {
       this.activeTurn.interrupted = true;
     }
@@ -1801,6 +2331,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     for (const [id, entry] of [...this.pending]) {
       this.pending.delete(id);
       if (entry.rpcId !== null) {
+        this.persistedControlItems.delete(`p:${String(entry.rpcId)}`);
         try {
           this.writeJson({
             jsonrpc: '2.0',
@@ -1810,6 +2341,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         } catch {
           /* pipe already closed */
         }
+      } else if (entry.question) {
+        this.persistedControlItems.delete(`q:${entry.question.toolCallId}`);
       }
       this.emitEvent({
         kind: 'permission_resolved',
@@ -1818,6 +2351,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
         message: 'Interrupted.',
       });
     }
+    this.notifyPendingControlItemsChanged();
     this.emit('permission', this.pendingPermissions());
     this.questionEcho = null;
     this.releaseHeldQuestionTurnComplete();
@@ -1852,7 +2386,14 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
    * Parks indefinitely until a human answers via `resolvePermission` — there is
    * no timeout by design, preserving PocketAgent's core invariant.
    */
-  private handlePermissionRequest(rpcId: string | number, params: unknown): void {
+  private handlePermissionRequest(rpcId: string | number, params: unknown, seq = 0): void {
+    const rpcKey = String(rpcId);
+    if (this.deliveredPermissionRpcIds.has(rpcKey)) {
+      // Already re-injected on reattach; never double-raise the same approval.
+      return;
+    }
+    this.deliveredPermissionRpcIds.add(rpcKey);
+
     const p = isRecord(params) ? params : {};
     const toolCall = isRecord(p.toolCall) ? p.toolCall : {};
     const toolName = typeof toolCall.name === 'string' && toolCall.name ? toolCall.name : 'tool';
@@ -1900,6 +2441,13 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     };
 
     this.pending.set(id, { event, rpcId, options });
+    this.persistedControlItems.set(`p:${rpcKey}`, {
+      kind: 'permission',
+      rpcId,
+      params,
+      seq,
+    });
+    this.notifyPendingControlItemsChanged();
     if (!this.activeTurn) {
       // Never arm or expire a reactive timer while parked on a human approval.
       this.clearReactiveTimer();
@@ -1931,6 +2479,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       return this.prompt(formatAgyQuestionAnswer(entry.question.items, decision, message, answer));
     }
     this.pending.delete(id);
+    if (entry.rpcId !== null) {
+      this.persistedControlItems.delete(`p:${String(entry.rpcId)}`);
+      this.notifyPendingControlItemsChanged();
+    }
     this._lastActivityAt = Date.now();
     if (
       !this.activeTurn &&
@@ -1965,8 +2517,12 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   }
 
   private clearPendingPermissions(): void {
-    if (this.pending.size === 0) return;
+    if (this.pending.size === 0 && this.persistedControlItems.size === 0) return;
     this.pending.clear();
+    if (this.persistedControlItems.size > 0) {
+      this.persistedControlItems.clear();
+      this.notifyPendingControlItemsChanged();
+    }
     this.questionEcho = null;
     this.emit('permission', []);
     this.releaseHeldQuestionTurnComplete();
@@ -1995,7 +2551,11 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
    * status dot, the "needs you" push and `awaiting_approval` for MCP all follow
    * unchanged, and the session holds its tree while it waits, with no timeout.
    */
-  private raiseQuestion(toolCallId: string, input: Record<string, unknown>): void {
+  private raiseQuestion(
+    toolCallId: string,
+    input: Record<string, unknown>,
+    opts: { suppressEcho?: boolean } = {},
+  ): void {
     const items = parseAgyQuestions(input);
     if (!items) return;
     for (const entry of this.pending.values()) {
@@ -2018,7 +2578,16 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       questions: items,
     };
     this.pending.set(id, { event, rpcId: null, options: [], question: { toolCallId, items } });
-    this.questionEcho = { expected: renderAgyQuestionEcho(items), consumed: '' };
+    this.persistedControlItems.set(`q:${toolCallId}`, {
+      kind: 'question',
+      toolCallId,
+      input,
+      heldQuestionTurnComplete: this.heldQuestionTurnComplete,
+    });
+    this.notifyPendingControlItemsChanged();
+    if (opts.suppressEcho !== false) {
+      this.questionEcho = { expected: renderAgyQuestionEcho(items), consumed: '' };
+    }
     if (!this.activeTurn) this.clearReactiveTimer();
     this.updateBusy();
     this.emitEvent(event);
@@ -2049,6 +2618,49 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       pending.reject(new Error('Session terminated'));
     }
 
+    const effectiveGrace = graceMs && graceMs > 0 ? graceMs : 1500;
+    const holderProc = this.holderProc;
+    if (holderProc) {
+      if (this._agentSessionId) {
+        try {
+          holderProc.writeLine(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: this.nextRpcId++,
+              method: 'session/close',
+              params: { sessionId: this._agentSessionId },
+            }),
+          );
+        } catch {
+          /* already gone */
+        }
+      }
+      try {
+        holderProc.endStdin();
+      } catch {
+        /* already gone */
+      }
+      if (this.activeTurn) {
+        holderProc.kill('SIGTERM');
+        const killer = setTimeout(() => {
+          if (this.holderProc === holderProc && !holderProc.exited) holderProc.kill('SIGKILL');
+        }, effectiveGrace);
+        killer.unref?.();
+      } else {
+        const termTimer = setTimeout(() => {
+          if (this.holderProc === holderProc && !holderProc.exited) {
+            holderProc.kill('SIGTERM');
+            const killer = setTimeout(() => {
+              if (this.holderProc === holderProc && !holderProc.exited) holderProc.kill('SIGKILL');
+            }, effectiveGrace);
+            killer.unref?.();
+          }
+        }, effectiveGrace);
+        termTimer.unref?.();
+      }
+      return;
+    }
+
     const child = this.child;
     if (!child) return;
 
@@ -2074,7 +2686,6 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       /* already gone */
     }
 
-    const effectiveGrace = graceMs && graceMs > 0 ? graceMs : 1500;
     if (this.activeTurn) {
       child.kill('SIGTERM');
       const killer = setTimeout(() => {
@@ -2096,6 +2707,17 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   }
 
   detachProcess(): void {
+    if (this.holderProc) {
+      this.detachedForShutdown = true;
+      this.closed = true;
+      this.queue.length = 0;
+      this.clearReactiveTimer();
+      this.notifyHeldStateChanged();
+      const proc = this.holderProc;
+      this.holderProc = null;
+      proc.detach();
+      return;
+    }
     this.terminate();
   }
 
@@ -2105,7 +2727,16 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.clearReactiveTimer();
     this.reactivePhase = 'idle';
     this.pendingTurnComplete = null;
-    this.clearPendingPermissions();
+    if (this.detachedForShutdown) {
+      // PA-291: Detaching for server restart must preserve persisted pending
+      // control items (permissions & ask_question) in SQLite so the next
+      // PocketAgent process re-raises them on the same held agy process.
+      this.pending.clear();
+      this.questionEcho = null;
+      this.heldQuestionTurnComplete = null;
+    } else {
+      this.clearPendingPermissions();
+    }
     this.removeAllListeners();
   }
 

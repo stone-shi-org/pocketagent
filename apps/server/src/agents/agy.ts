@@ -134,7 +134,10 @@ export function resolveAgyApprovalDisclosure(opts: {
   return AGY_EDIT_APPROVAL_DISCLOSURE;
 }
 
-export function createAgyAdapter(bin: string): AgentAdapter {
+export function createAgyAdapter(
+  bin: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   return {
     id: 'agy',
     displayName: 'Antigravity CLI',
@@ -186,7 +189,7 @@ export function createAgyAdapter(bin: string): AgentAdapter {
     },
 
     isAvailable() {
-      return resolveExecutable(bin) !== null;
+      return resolveBin(bin) !== null;
     },
   };
 }

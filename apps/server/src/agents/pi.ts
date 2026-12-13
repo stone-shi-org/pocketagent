@@ -18,7 +18,10 @@ import { resolveExecutable } from './registry.js';
  * tools uses — it exists for third-party extensions to build their own
  * prompts, not as a built-in approval gate this adapter could hook into.
  */
-export function createPiAdapter(bin: string): AgentAdapter {
+export function createPiAdapter(
+  bin: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   return {
     id: 'pi',
     displayName: 'pi',
@@ -93,7 +96,7 @@ export function createPiAdapter(bin: string): AgentAdapter {
     },
 
     isAvailable() {
-      return resolveExecutable(bin) !== null;
+      return resolveBin(bin) !== null;
     },
   };
 }

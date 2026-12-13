@@ -34,6 +34,24 @@
 ARG NODE_IMAGE=node:22-bookworm-slim
 ARG SERVER_BASE_IMAGE=ubuntu:26.04
 ARG DOCKER_CLI_IMAGE=docker:cli
+ARG RUST_IMAGE=rust:alpine
+
+# ---------------------------------------------------------------------------
+# holder-build — static musl pa-holder daemon (PA-289 / PA-293)
+# ---------------------------------------------------------------------------
+# Built inside the same image so the two-container runner/server split needs no
+# second image and no extra CI target. BuildKit caches this layer until
+# `holder/` changes.
+FROM ${RUST_IMAGE} AS holder-build
+
+RUN apk add --no-cache musl-dev
+
+WORKDIR /build
+COPY holder/Cargo.toml holder/Cargo.lock ./
+COPY holder/src ./src
+
+RUN cargo rustc --release --bin pa-holder -- -C target-feature=+crt-static \
+    && /build/target/release/pa-holder --self-test
 
 # ---------------------------------------------------------------------------
 # deps — the full dependency tree, with the toolchain the native modules need
@@ -256,7 +274,10 @@ RUN printf '%s\n' \
 # volume* mounted here inherits that ownership from Docker. A bind mount does
 # not inherit anything — the host directory keeps its own owner, which is why
 # the entrypoint checks writability and says so instead of chowning.
-RUN install -d -o pocketagent -g pocketagent -m 0755 /data
+# PA-293: `/run/pocketagent` holds the holder Unix socket (0600) and any
+# volume-staged `pa-holder-<version>` binaries (0700) in two-container deploys.
+RUN install -d -o pocketagent -g pocketagent -m 0755 /data \
+    && install -d -o pocketagent -g pocketagent -m 0700 /run/pocketagent
 
 WORKDIR /app
 
@@ -274,8 +295,13 @@ COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./pa
 # `crypto/secret-box` at boot.
 COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
 
+# PA-289 / PA-293: the static pa-holder binary and the runner shim. Both change
+# only when `holder/` or the shim changes, so this stays cached across ordinary
+# application commits like the rest of runtime-base.
+COPY --from=holder-build --chown=root:root /build/target/release/pa-holder /usr/local/bin/pa-holder
+COPY --chown=root:root docker/pa-holder-runner.sh /usr/local/bin/pa-holder-runner
 COPY --chown=root:root docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/pa-holder /usr/local/bin/pa-holder-runner /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8787
 

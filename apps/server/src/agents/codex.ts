@@ -18,7 +18,10 @@ import { resolveExecutable } from './registry.js';
  * in-flight v1→v2 migration, which is the trade being made here for genuine
  * default-ask behaviour instead of `agy`'s forced bypass.
  */
-export function createCodexAdapter(bin: string): AgentAdapter {
+export function createCodexAdapter(
+  bin: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   return {
     id: 'codex',
     displayName: 'Codex',
@@ -68,7 +71,7 @@ export function createCodexAdapter(bin: string): AgentAdapter {
     },
 
     isAvailable() {
-      return resolveExecutable(bin) !== null;
+      return resolveBin(bin) !== null;
     },
   };
 }
