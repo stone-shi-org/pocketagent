@@ -490,6 +490,7 @@ async function startJiraTestMcpServer(): Promise<{
         await transport.close().catch(() => undefined);
       }
       sessions.clear();
+      httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };

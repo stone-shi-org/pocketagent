@@ -533,6 +533,7 @@ async function startJiraTestMcpServer(opts?: {
       for (const s of sessions.values()) {
         await s.transport.close().catch(() => undefined);
       }
+      httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };

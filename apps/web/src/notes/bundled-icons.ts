@@ -10,9 +10,30 @@ import {
  * Lazy-loaded bundled Iconify icon collections (`@iconify-json/*`) rendered
  * safely via CSS `mask-image: url("data:image/svg+xml;base64,...")`.
  *
- * Each collection is kept behind a dynamic `import()` so Vite puts its JSON in
- * its own on-demand chunk and never bloats initial app startup.
+ * In the browser, each collection is fetched on demand as a static JSON file
+ * from `/icon-packs/<kind>.json` (copied by `iconPacksPlugin()` in
+ * `vite.config.ts`) so ~11 MB of icon data never enters Rollup's JS bundle
+ * graph. In Node/Vitest (no DOM), it falls back to reading the installed
+ * package directly via `node:module`.
  */
+
+async function loadIconPackJson(kind: BundledIconKind, pkg: string): Promise<IconifyJson> {
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    const res = await fetch(`/icon-packs/${kind}.json`);
+    if (!res.ok) {
+      throw new Error(`Failed to load icon pack "${kind}" (${res.status})`);
+    }
+    return (await res.json()) as IconifyJson;
+  }
+  // Node / Vitest fallback: dynamic specifier keeps Rollup from bundling
+  // `node:module` or `@iconify-json/*` into browser JS chunks.
+  const nodeModuleId = 'node:module';
+  const mod = (await import(/* @vite-ignore */ nodeModuleId)) as {
+    createRequire: (url: string) => (id: string) => unknown;
+  };
+  const req = mod.createRequire(import.meta.url);
+  return req(`${pkg}/icons.json`) as IconifyJson;
+}
 
 export interface IconifyJson {
   width?: number;
@@ -111,7 +132,7 @@ export const BUNDLED_COLLECTIONS: readonly BundledCollectionMeta[] = [
       'paperclip',
       'link',
     ],
-    loadJson: () => import('@iconify-json/lucide/icons.json').then((m) => (m.default ?? m) as IconifyJson),
+    loadJson: () => loadIconPackJson('lucide', '@iconify-json/lucide'),
   },
   {
     kind: 'phosphor',
@@ -168,7 +189,7 @@ export const BUNDLED_COLLECTIONS: readonly BundledCollectionMeta[] = [
       'cloud-duotone',
       'archive-duotone',
     ],
-    loadJson: () => import('@iconify-json/ph/icons.json').then((m) => (m.default ?? m) as IconifyJson),
+    loadJson: () => loadIconPackJson('phosphor', '@iconify-json/ph'),
   },
   {
     kind: 'remix',
@@ -225,7 +246,7 @@ export const BUNDLED_COLLECTIONS: readonly BundledCollectionMeta[] = [
       'leaf-line',
       'focus-3-line',
     ],
-    loadJson: () => import('@iconify-json/ri/icons.json').then((m) => (m.default ?? m) as IconifyJson),
+    loadJson: () => loadIconPackJson('remix', '@iconify-json/ri'),
   },
   {
     kind: 'simple',
@@ -282,7 +303,7 @@ export const BUNDLED_COLLECTIONS: readonly BundledCollectionMeta[] = [
       'arxiv',
       'huggingface',
     ],
-    loadJson: () => import('@iconify-json/simple-icons/icons.json').then((m) => (m.default ?? m) as IconifyJson),
+    loadJson: () => loadIconPackJson('simple', '@iconify-json/simple-icons'),
   },
 ];
 
@@ -362,12 +383,18 @@ export function ensureBundledPackLoaded(kind: BundledIconKind): Promise<IconifyJ
   const state = getPackState(kind);
   if (state.dataset) return Promise.resolve(state.dataset);
   if (!state.loadPromise) {
-    state.loadPromise = state.meta.loadJson().then((data) => {
-      state.dataset = data;
-      buildLookups(state, data);
-      for (const listener of state.listeners) listener();
-      return data;
-    });
+    state.loadPromise = state.meta
+      .loadJson()
+      .then((data) => {
+        state.dataset = data;
+        buildLookups(state, data);
+        for (const listener of state.listeners) listener();
+        return data;
+      })
+      .catch((err) => {
+        state.loadPromise = null;
+        throw err;
+      });
   }
   return state.loadPromise;
 }

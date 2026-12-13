@@ -163,6 +163,38 @@ describe("docker/build.sh's target table", () => {
     }
   });
 
+  it('keeps COPY --from=build and POCKETAGENT_BUILD_VERSION out of runtime-base/claude-base/all-base so tool layers stay cached', () => {
+    const dockerfile = fs.readFileSync(new URL('../../../docker/Dockerfile', import.meta.url), 'utf8');
+    const stageRegex = /^FROM\s+\S+\s+AS\s+(\S+)\s*$/gm;
+    const stages = [...dockerfile.matchAll(stageRegex)].map((m) => ({
+      name: m[1]!,
+      start: m.index!,
+    }));
+    const bodyOf = (name: string): string => {
+      const idx = stages.findIndex((s) => s.name === name);
+      expect(idx, `stage ${name}`).toBeGreaterThanOrEqual(0);
+      const start = stages[idx]!.start;
+      const end = idx + 1 < stages.length ? stages[idx + 1]!.start : dockerfile.length;
+      return dockerfile
+        .slice(start, end)
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('#'))
+        .join('\n');
+    };
+
+    for (const base of ['runtime-base', 'claude-base', 'all-base']) {
+      const body = bodyOf(base);
+      expect(body, `${base} must not copy from build`).not.toContain('COPY --from=build');
+      expect(body, `${base} must not depend on POCKETAGENT_BUILD_VERSION`).not.toContain('POCKETAGENT_BUILD_VERSION');
+    }
+    for (const target of ['runtime', 'claude', 'all']) {
+      const body = bodyOf(target);
+      expect(body, `${target} must copy built server dist`).toContain('COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist');
+      expect(body, `${target} must copy built web dist`).toContain('COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist');
+      expect(body, `${target} must stamp POCKETAGENT_BUILD_VERSION`).toContain('ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}');
+    }
+  });
+
   it('uses a container builder when pushing to avoid host split-horizon DNS timeouts', () => {
     expect(script).toMatch(/docker-container/);
     expect(script).toMatch(/PA_BUILDER/);

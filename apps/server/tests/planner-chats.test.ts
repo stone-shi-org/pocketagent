@@ -21,7 +21,11 @@ function startFakeLiveStt(
       const { port } = server.address() as AddressInfo;
       resolve({
         url: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections();
+            server.close(() => r());
+          }),
       });
     });
   });
@@ -224,13 +228,23 @@ describe('PlannerLlmClient', () => {
 
   it('throws PlannerLlmError when the stream has no chunks at all', async () => {
     const fetchImpl = vi.fn().mockImplementation(() => sseResponse([]));
-    const client = new PlannerLlmClient({ baseUrl: 'https://api.example.com', apiKey: null, fetchImpl });
+    const client = new PlannerLlmClient({
+      baseUrl: 'https://api.example.com',
+      apiKey: null,
+      fetchImpl,
+      retry: { maxRetries: 0 },
+    });
     await expect(collect(client.streamComplete('m', []))).rejects.toThrow(/empty stream/);
   });
 
   it('throws PlannerLlmError when fetch itself rejects (network failure)', async () => {
     const fetchImpl = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
-    const client = new PlannerLlmClient({ baseUrl: 'https://api.example.com', apiKey: null, fetchImpl });
+    const client = new PlannerLlmClient({
+      baseUrl: 'https://api.example.com',
+      apiKey: null,
+      fetchImpl,
+      retry: { maxRetries: 0 },
+    });
     await expect(collect(client.streamComplete('m', []))).rejects.toThrow(/Could not reach/);
   });
 

@@ -432,7 +432,13 @@ describe('PA-195 (Notes 8): phone quick capture to daily note or inbox', () => {
       res.writeHead(404).end();
     });
     await new Promise<void>((resolve) => stubServer.listen(0, '127.0.0.1', () => resolve()));
-    cleanups.push(() => new Promise<void>((resolve) => stubServer.close(() => resolve())));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          stubServer.closeAllConnections();
+          stubServer.close(() => resolve());
+        }),
+    );
     const addr = stubServer.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
 

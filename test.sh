@@ -100,8 +100,9 @@ fi
 # The junit reporter writes its XML even when tests fail, which is the whole
 # point of running this first. `default` is kept alongside it so a human
 # reading the build log still sees the normal progress output.
+# Fork concurrency defaults to `min(cpus, 6)` in `vitest.config.ts` and can be
+# overridden via `VITEST_MAX_FORKS`.
 run 'pnpm test (vitest)' pnpm exec vitest run \
-    --poolOptions.forks.maxForks=4 \
     --reporter=default \
     --reporter=junit \
     --outputFile.junit="${reports_dir}/junit.xml"
@@ -110,8 +111,36 @@ run 'pnpm test (vitest)' pnpm exec vitest run \
 # installed, so this stays green on a runner without one.
 run 'helper:windows:check (dotnet)' bash scripts/helper-windows-check.sh
 
-run 'pnpm lint' pnpm lint
-run 'pnpm typecheck' pnpm typecheck
+# `pnpm protocol` already succeeded above, so run eslint and workspace
+# typechecks directly in parallel without rebuilding protocol twice more.
+echo '==> eslint + typecheck (parallel)'
+lint_log="$(mktemp)"
+typecheck_log="$(mktemp)"
+trap 'rm -f "$lint_log" "$typecheck_log"' EXIT
+
+pnpm exec eslint . >"$lint_log" 2>&1 &
+lint_pid=$!
+pnpm -r typecheck >"$typecheck_log" 2>&1 &
+typecheck_pid=$!
+
+lint_rc=0
+wait "$lint_pid" || lint_rc=$?
+typecheck_rc=0
+wait "$typecheck_pid" || typecheck_rc=$?
+
+echo '==> pnpm lint (eslint)'
+cat "$lint_log"
+if [[ "$lint_rc" -ne 0 ]]; then
+    echo '!!! pnpm lint FAILED'
+    failures+=('pnpm lint')
+fi
+
+echo '==> pnpm typecheck'
+cat "$typecheck_log"
+if [[ "$typecheck_rc" -ne 0 ]]; then
+    echo '!!! pnpm typecheck FAILED'
+    failures+=('pnpm typecheck')
+fi
 
 if [[ ${#failures[@]} -gt 0 ]]; then
     echo

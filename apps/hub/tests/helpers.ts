@@ -229,6 +229,7 @@ export async function startStubBackend(): Promise<StubBackend> {
     close: () =>
       new Promise<void>((resolve) => {
         wss.close();
+        server.closeAllConnections();
         server.close(() => resolve());
       }),
   };

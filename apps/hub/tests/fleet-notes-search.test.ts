@@ -788,9 +788,18 @@ describe('PA-196 probe-not-version unsupported hosts and per-host short timeout'
       for (const res of openSockets) res.destroy();
       await hub.cleanup();
       await Promise.all([
-        new Promise<void>((r) => old404Server.close(() => r())),
-        new Promise<void>((r) => oldMcpServer.close(() => r())),
-        new Promise<void>((r) => hungServer.close(() => r())),
+        new Promise<void>((r) => {
+          old404Server.closeAllConnections();
+          old404Server.close(() => r());
+        }),
+        new Promise<void>((r) => {
+          oldMcpServer.closeAllConnections();
+          oldMcpServer.close(() => r());
+        }),
+        new Promise<void>((r) => {
+          hungServer.closeAllConnections();
+          hungServer.close(() => r());
+        }),
       ]);
     }
   });
@@ -1017,6 +1026,7 @@ describe('PA-196 probe-not-version unsupported hosts and per-host short timeout'
     } finally {
       for (const res of openSockets) res.destroy();
       await hub.cleanup();
+      hungServer.closeAllConnections();
       await new Promise<void>((r) => hungServer.close(() => r()));
     }
   });
@@ -1162,6 +1172,7 @@ describe('PA-196 probe-not-version unsupported hosts and per-host short timeout'
       }
     } finally {
       await hub.cleanup();
+      staleServer.closeAllConnections();
       await new Promise<void>((r) => staleServer.close(() => r()));
     }
   });
@@ -1313,6 +1324,7 @@ describe('PA-196 probe-not-version unsupported hosts and per-host short timeout'
         ),
       ).toBe(true);
     } finally {
+      mockServer.closeAllConnections();
       await new Promise<void>((r) => mockServer.close(() => r()));
     }
   });

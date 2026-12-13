@@ -88,7 +88,7 @@ COPY . .
 ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
 ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
 
-RUN pnpm build
+RUN pnpm build:docker
 
 # ---------------------------------------------------------------------------
 # prod-deps — the same tree with devDependencies pruned away
@@ -101,13 +101,16 @@ FROM deps AS prod-deps
 RUN pnpm install --frozen-lockfile --prod
 
 # ---------------------------------------------------------------------------
-# runtime — the thin image
+# runtime-base — OS packages, user, Oh-My-Zsh, and production node_modules
 # ---------------------------------------------------------------------------
+# Kept strictly free of `COPY --from=build` and `POCKETAGENT_BUILD_VERSION` so
+# `claude-base` and `all-base` (apt tooling, agent CLIs, Playwright/Chromium,
+# LibreOffice) remain 100% cached across ordinary application code commits.
 # Ubuntu 26.04 LTS (PA-79), glibc-based for node-pty, better-sqlite3, and agent
 # binaries (agy, etc.). Node 22 and npm/corepack/pnpm are copied from the deps
 # stage so the runtime receives the exact official Node toolchain without
 # pulling compilers into the runtime image.
-FROM ${SERVER_BASE_IMAGE} AS runtime
+FROM ${SERVER_BASE_IMAGE} AS runtime-base
 
 COPY --from=deps /usr/local /usr/local
 
@@ -271,24 +274,8 @@ COPY --from=prod-deps --chown=root:root /app/packages/protocol/node_modules ./pa
 # `crypto/secret-box` at boot.
 COPY --from=prod-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
 
-COPY --from=build --chown=root:root /app/package.json ./package.json
-COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
-COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
-COPY --from=build --chown=root:root /app/packages/node-kit/package.json ./packages/node-kit/package.json
-COPY --from=build --chown=root:root /app/apps/web/package.json ./apps/web/package.json
-
-COPY --from=build --chown=root:root /app/packages/protocol/dist ./packages/protocol/dist
-COPY --from=build --chown=root:root /app/packages/node-kit/dist ./packages/node-kit/dist
-COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist
-COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist
-
 COPY --chown=root:root docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
-
-# PA-61 reads this for /health and HostInfo.version; the same value went into
-# the web bundle in the build stage.
-ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
-ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
 
 EXPOSE 8787
 
@@ -307,7 +294,7 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "apps/server/dist/server.js"]
 
 # ---------------------------------------------------------------------------
-# claude — the thin image plus one pinned CLI
+# claude-base — runtime-base plus operator tools, docker CLI, and pinned Claude
 # ---------------------------------------------------------------------------
 # Docker's own CLI image is the source of the static `docker` client and the
 # buildx plugin, rather than Docker's apt repo: that repo is keyed by Ubuntu
@@ -315,7 +302,7 @@ CMD ["node", "apps/server/dist/server.js"]
 # gpg key fetch at build time.
 FROM ${DOCKER_CLI_IMAGE} AS docker-cli
 
-FROM runtime AS claude
+FROM runtime-base AS claude-base
 
 # Operator/agent tooling for the `claude` and `all` images only — the thin
 # runtime stays lean (and the Hub image never sees any of it). `all` inherits
@@ -416,7 +403,7 @@ RUN test -n "${CLAUDE_CODE_VERSION}" \
          || { echo "root-owned files leaked into /home/pocketagent:" >&2; find /home/pocketagent ! -user pocketagent >&2; exit 1; }; }
 
 # ---------------------------------------------------------------------------
-# all — every agent CLI with an official installer
+# all-base — claude-base plus every agent CLI, Playwright/Chromium, LibreOffice
 # ---------------------------------------------------------------------------
 # Pinned where the official installer accepts a version (codex's `--release`,
 # opencode's `--version`); `agy` and `pi` are installed from their current
@@ -424,7 +411,7 @@ RUN test -n "${CLAUDE_CODE_VERSION}" \
 # docker/agent-versions.env). `agy` was absent from this target before PA-104
 # because it has no npm package; it has an official installer, which is now
 # the only channel this image uses.
-FROM claude AS all
+FROM claude-base AS all-base
 
 ARG CODEX_VERSION
 ARG OPENCODE_VERSION
@@ -536,6 +523,54 @@ RUN /usr/local/libexec/pa-apt-consistent sh -c ' \
          || { echo "root-owned files leaked into /home/pocketagent:" >&2; find /home/pocketagent ! -user pocketagent >&2; exit 1; }; }
 
 # ---------------------------------------------------------------------------
+# Final backend targets (runtime / claude / all)
+# ---------------------------------------------------------------------------
+# Built artifacts (`dist/`) and `POCKETAGENT_BUILD_VERSION` are layered last on
+# top of each pre-cached base stage so code-only commits only rebuild and push
+# these tiny application layers instead of reinstalling apt packages, CLIs,
+# Chromium, and LibreOffice.
+FROM runtime-base AS runtime
+COPY --from=build --chown=root:root /app/package.json ./package.json
+COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
+COPY --from=build --chown=root:root /app/packages/node-kit/package.json ./packages/node-kit/package.json
+COPY --from=build --chown=root:root /app/apps/web/package.json ./apps/web/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/dist ./packages/protocol/dist
+COPY --from=build --chown=root:root /app/packages/node-kit/dist ./packages/node-kit/dist
+COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist
+COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist
+# PA-61 reads this for /health and HostInfo.version; the same value went into
+# the web bundle in the build stage.
+ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
+ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
+
+FROM claude-base AS claude
+COPY --from=build --chown=root:root /app/package.json ./package.json
+COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
+COPY --from=build --chown=root:root /app/packages/node-kit/package.json ./packages/node-kit/package.json
+COPY --from=build --chown=root:root /app/apps/web/package.json ./apps/web/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/dist ./packages/protocol/dist
+COPY --from=build --chown=root:root /app/packages/node-kit/dist ./packages/node-kit/dist
+COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist
+COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist
+ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
+ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
+
+FROM all-base AS all
+COPY --from=build --chown=root:root /app/package.json ./package.json
+COPY --from=build --chown=root:root /app/apps/server/package.json ./apps/server/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
+COPY --from=build --chown=root:root /app/packages/node-kit/package.json ./packages/node-kit/package.json
+COPY --from=build --chown=root:root /app/apps/web/package.json ./apps/web/package.json
+COPY --from=build --chown=root:root /app/packages/protocol/dist ./packages/protocol/dist
+COPY --from=build --chown=root:root /app/packages/node-kit/dist ./packages/node-kit/dist
+COPY --from=build --chown=root:root /app/apps/server/dist ./apps/server/dist
+COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist
+ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
+ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}
+
+# ---------------------------------------------------------------------------
 # hub-deps — production dependencies for the Hub alone
 # ---------------------------------------------------------------------------
 # Not `prod-deps`, and — the part that is easy to get wrong — **not `FROM deps`
@@ -638,6 +673,13 @@ COPY --from=hub-deps --chown=root:root /app/apps/hub/node_modules ./apps/hub/nod
 COPY --from=hub-deps --chown=root:root /app/packages/protocol/node_modules ./packages/protocol/node_modules
 COPY --from=hub-deps --chown=root:root /app/packages/node-kit/node_modules ./packages/node-kit/node_modules
 
+# Part of the image, so it is chowned here rather than at run time — the
+# backend entrypoint's "never chown a mounted volume" rule applies to a
+# *bind* mount whose owner the operator chose. This is a named volume the Hub
+# owns outright, and it holds nothing but the registry.
+# Placed before `COPY --from=build` so it stays cached across code-only commits.
+RUN install -d -o pocketagent -g pocketagent /data
+
 COPY --from=build --chown=root:root /app/package.json ./package.json
 COPY --from=build --chown=root:root /app/apps/hub/package.json ./apps/hub/package.json
 COPY --from=build --chown=root:root /app/packages/protocol/package.json ./packages/protocol/package.json
@@ -648,12 +690,6 @@ COPY --from=build --chown=root:root /app/packages/protocol/dist ./packages/proto
 COPY --from=build --chown=root:root /app/packages/node-kit/dist ./packages/node-kit/dist
 COPY --from=build --chown=root:root /app/apps/hub/dist ./apps/hub/dist
 COPY --from=build --chown=root:root /app/apps/web/dist ./apps/web/dist
-
-# Part of the image, so it is chowned here rather than at run time — the
-# backend entrypoint's "never chown a mounted volume" rule applies to a
-# *bind* mount whose owner the operator chose. This is a named volume the Hub
-# owns outright, and it holds nothing but the registry.
-RUN install -d -o pocketagent -g pocketagent /data
 
 ARG POCKETAGENT_BUILD_VERSION=0.0.0-dev
 ENV POCKETAGENT_BUILD_VERSION=${POCKETAGENT_BUILD_VERSION}

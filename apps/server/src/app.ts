@@ -2225,7 +2225,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         request.url.startsWith('/api/') ||
         isCodeServerPath(request.url) ||
         request.url.startsWith('/assets/') ||
-        request.url.startsWith('/excalidraw-assets/')
+        request.url.startsWith('/excalidraw-assets/') ||
+        request.url.startsWith('/icon-packs/')
       ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }

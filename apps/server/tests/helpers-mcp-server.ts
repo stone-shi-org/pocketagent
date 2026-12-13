@@ -184,6 +184,7 @@ export async function startStreamableHttpTestServer(
     requestsSeen,
     close: async () => {
       for (const server of mcpServers.values()) await server.close();
+      httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };
@@ -233,6 +234,7 @@ export async function startSseTestServer(opts: TestMcpServerOptions = {}): Promi
     requestsSeen,
     close: async () => {
       for (const server of mcpServers.values()) await server.close();
+      httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };

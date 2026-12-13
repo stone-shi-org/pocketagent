@@ -69,6 +69,65 @@ function excalidrawAssetsPlugin(): Plugin {
   };
 }
 
+/**
+ * Self-hosts `@iconify-json/*` icon packs as raw static JSON files under
+ * `/icon-packs/<kind>.json` instead of importing them as JS modules.
+ *
+ * Importing the 4 JSON files (~11 MB total) via `import()` forces Rollup to
+ * wrap them in JS chunks (`JSON.parse('...')`) on every build and triggers
+ * Vite's >500 kB chunk warnings even though they are purely static data fetched
+ * on demand.
+ */
+function iconPacksPlugin(): Plugin {
+  const packs: ReadonlyArray<{ kind: string; pkg: string }> = [
+    { kind: 'lucide', pkg: '@iconify-json/lucide' },
+    { kind: 'phosphor', pkg: '@iconify-json/ph' },
+    { kind: 'remix', pkg: '@iconify-json/ri' },
+    { kind: 'simple', pkg: '@iconify-json/simple-icons' },
+  ];
+
+  const resolved = new Map<string, string>();
+  for (const { kind, pkg } of packs) {
+    try {
+      const jsonPath = require.resolve(`${pkg}/icons.json`);
+      if (fs.existsSync(jsonPath)) resolved.set(`${kind}.json`, jsonPath);
+    } catch {
+      // Optional in environments where the package is absent.
+    }
+  }
+
+  let rootDir = process.cwd();
+  let outDir = 'dist';
+  let isBuild = false;
+  return {
+    name: 'pocketagent-icon-packs',
+    configResolved(cfg) {
+      rootDir = cfg.root;
+      outDir = cfg.build.outDir;
+      isBuild = cfg.command === 'build' && cfg.mode !== 'test' && !process.env.VITEST;
+    },
+    configureServer(server) {
+      server.middlewares.use('/icon-packs', (req, res, next) => {
+        const reqPath = (req.url ?? '').split('?')[0] ?? '';
+        const name = decodeURIComponent(reqPath).replace(/^\/+/, '');
+        const abs = resolved.get(name);
+        if (!abs) return next();
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        fs.createReadStream(abs).pipe(res);
+      });
+    },
+    closeBundle() {
+      if (!isBuild || resolved.size === 0) return;
+      const destDir = path.resolve(rootDir, outDir, 'icon-packs');
+      fs.mkdirSync(destDir, { recursive: true });
+      for (const [filename, srcPath] of resolved) {
+        fs.copyFileSync(srcPath, path.join(destDir, filename));
+      }
+    },
+  };
+}
+
 const API_TARGET = process.env.POCKETAGENT_API ?? 'http://127.0.0.1:8787';
 
 /**
@@ -117,7 +176,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(appVersion()),
     __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },
-  plugins: [react(), excalidrawAssetsPlugin()],
+  plugins: [react(), excalidrawAssetsPlugin(), iconPacksPlugin()],
   server: {
     host: process.env.VITE_HOST ?? '127.0.0.1',
     port: 5173,
@@ -140,22 +199,44 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    // Excalidraw and Mermaid are lazy-loaded upstream bundles whose internal
+    // chunks exceed Rollup's default 500 kB threshold (~1.8 MB and ~690 kB).
+    // Startup entry-chunk size is guarded directly in `bundle-budget.test.ts`.
+    chunkSizeWarningLimit: 2000,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom'],
-          katex: ['katex'],
-          xterm: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links'],
-          codemirror: [
-            '@codemirror/state',
-            '@codemirror/view',
-            '@codemirror/language',
-            '@codemirror/commands',
-            '@codemirror/autocomplete',
-            '@codemirror/lang-markdown',
-            '@lezer/markdown',
-            '@lezer/highlight',
-          ],
+        manualChunks(id: string): string | undefined {
+          const norm = id.replace(/\\/g, '/');
+          // Keep CSS imports (e.g. `xterm.css`, `katex.min.css` in `main.tsx`)
+          // in the main stylesheet rather than pulling lazy JS vendor chunks
+          // into `<link rel="modulepreload">` on initial page load.
+          if (/\.css($|\?)/.test(norm)) return undefined;
+          if (norm.includes('/node_modules/')) {
+            if (
+              /\/node_modules\/(react|react-dom|scheduler)\//.test(norm)
+            ) {
+              return 'vendor';
+            }
+            if (/\/node_modules\/(marked|dompurify)\//.test(norm)) {
+              return 'markdown';
+            }
+            if (/\/node_modules\/katex\//.test(norm)) {
+              return 'katex';
+            }
+            if (/\/node_modules\/@xterm\//.test(norm)) {
+              return 'xterm';
+            }
+            if (/\/node_modules\/(@codemirror|@lezer)\//.test(norm)) {
+              return 'codemirror';
+            }
+            if (/\/node_modules\/zod\//.test(norm)) {
+              return 'protocol';
+            }
+          }
+          if (norm.includes('/packages/protocol/dist/')) {
+            return 'protocol';
+          }
+          return undefined;
         },
       },
     },

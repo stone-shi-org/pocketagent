@@ -94,9 +94,10 @@ import { emitVaultNoteOpenIntent } from '../notes/vault-sidebar-bus.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
 import { UsageBar } from '../components/UsageBar.js';
 import { OverflowMenu, menuHandlers } from './ProjectsPage.js';
-import { ComposerPage } from './ComposerPage.js';
 import {
   AgentsFleetPage,
+  ChatPreviewPage,
+  ComposerPage,
   CronJobEditorPage,
   CronJobsPage,
   HubAgentsDashboardPage,
@@ -108,6 +109,7 @@ import {
   PlannerChatPage,
   PlannerPage,
   ProvidersAndModelsPage,
+  SessionRoute,
   SettingsPage,
   WebhookEditorPage,
   WebhooksPage,
@@ -115,8 +117,6 @@ import {
   BrowsersPage,
   NotesVaultPage,
 } from '../lazy-pages.js';
-import { SessionRoute } from './SessionRoute.js';
-import { ChatPreviewPage } from './ChatPreviewPage.js';
 import {
   loadOpenTabRoutes,
   saveOpenTabRoutes,
@@ -1997,28 +1997,32 @@ export function DesktopShell({
                   backLabel="Close tab"
                 >
                 {tab.route.name === 'terminal' ? (
-                  <SessionRoute
-                    sessionId={tab.route.sessionId}
-                    active={tab.id === activeTabId}
-                    onBack={() => closeTab(tab.id)}
-                    onApiError={onApiError}
-                    onResumed={(sessionId) => {
-                      // PA-46: "promoting" a preview/dead session to a live session replaces
-                      // the superseded tab in place with the live one.
-                      replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                    }}
-                  />
+                  <Suspense fallback={<div className="spinner">Loading…</div>}>
+                    <SessionRoute
+                      sessionId={tab.route.sessionId}
+                      active={tab.id === activeTabId}
+                      onBack={() => closeTab(tab.id)}
+                      onApiError={onApiError}
+                      onResumed={(sessionId) => {
+                        // PA-46: "promoting" a preview/dead session to a live session replaces
+                        // the superseded tab in place with the live one.
+                        replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                      }}
+                    />
+                  </Suspense>
                 ) : tab.route.name === 'chat' ? (
-                  <ChatPreviewPage
-                    conversationId={tab.route.conversationId}
-                    onBack={() => closeTab(tab.id)}
-                    onApiError={onApiError}
-                    onStarted={(sessionId) => {
-                      // PA-36 / PA-46: "promoting" a preview to a live session replaces
-                      // the preview tab in place with the live one.
-                      replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                    }}
-                  />
+                  <Suspense fallback={<div className="spinner">Loading…</div>}>
+                    <ChatPreviewPage
+                      conversationId={tab.route.conversationId}
+                      onBack={() => closeTab(tab.id)}
+                      onApiError={onApiError}
+                      onStarted={(sessionId) => {
+                        // PA-36 / PA-46: "promoting" a preview to a live session replaces
+                        // the preview tab in place with the live one.
+                        replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                      }}
+                    />
+                  </Suspense>
                 ) : tab.route.name === 'planner-chat' ? (
                   // PA-36: same "onBack closes this tab" wiring as the other
                   // two kinds — `PlannerChatPage` auto-fires it once it
@@ -2259,6 +2263,7 @@ export function DesktopShell({
               onBack={() => onNavigate({ name: 'list' })}
               backLabel="Close"
             >
+            <Suspense fallback={<div className="spinner">Loading…</div>}>
             <ComposerPage
               // Keyed on cwd *and host* so picking a different project's "new
               // chat" — or the same directory on another machine — remounts
@@ -2273,6 +2278,7 @@ export function DesktopShell({
               }}
               onApiError={onApiError}
             />
+            </Suspense>
             </ErrorBoundary>
           </HostProvider>
         ) : isHubTemplateRoute(route) && directory.source === 'hub' ? (

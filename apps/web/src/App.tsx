@@ -5,15 +5,14 @@ import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { ProjectsPage } from './pages/ProjectsPage.js';
-import { ComposerPage } from './pages/ComposerPage.js';
-import { DesktopShell } from './pages/DesktopShell.js';
 import { useIsDesktop } from './hooks/useMediaQuery.js';
-import { SessionRoute } from './pages/SessionRoute.js';
-import { ChatPreviewPage } from './pages/ChatPreviewPage.js';
 import {
   AgentsFleetPage,
+  ChatPreviewPage,
+  ComposerPage,
   CronJobEditorPage,
   CronJobsPage,
+  DesktopShell,
   HubAgentsDashboardPage,
   HubNotesSearchPage,
   HubTemplateEditorPage,
@@ -22,6 +21,7 @@ import {
   PlannerChatPage,
   PlannerPage,
   ProvidersAndModelsPage,
+  SessionRoute,
   SettingsPage,
   WebhookEditorPage,
   WebhooksPage,
@@ -413,14 +413,16 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   if (desktop) {
     return (
       <ErrorBoundary boundary="desktop-shell" variant="page">
-        <DesktopShell
-          route={route}
-          nav={nav}
-          directory={directory}
-          onNavigate={navigate}
-          onApiError={handleApiError}
-          onLogout={logout}
-        />
+        <Suspense fallback={<PageFallback />}>
+          <DesktopShell
+            route={route}
+            nav={nav}
+            directory={directory}
+            onNavigate={navigate}
+            onApiError={handleApiError}
+            onLogout={logout}
+          />
+        </Suspense>
       </ErrorBoundary>
     );
   }
@@ -655,35 +657,41 @@ function PhoneRoute({
 
   if (route.name === 'terminal') {
     return (
-      <SessionRoute
-        sessionId={route.sessionId}
-        onBack={() => navigate({ name: 'list' })}
-        onApiError={onApiError}
-        onResumed={(sessionId) => navigate({ name: 'terminal', sessionId })}
-      />
+      <Suspense fallback={<PageFallback />}>
+        <SessionRoute
+          sessionId={route.sessionId}
+          onBack={() => navigate({ name: 'list' })}
+          onApiError={onApiError}
+          onResumed={(sessionId) => navigate({ name: 'terminal', sessionId })}
+        />
+      </Suspense>
     );
   }
 
   if (route.name === 'chat') {
     return (
-      <ChatPreviewPage
-        conversationId={route.conversationId}
-        onBack={() => navigate({ name: 'list' })}
-        onApiError={onApiError}
-        onStarted={(sessionId) => navigate({ name: 'terminal', sessionId })}
-      />
+      <Suspense fallback={<PageFallback />}>
+        <ChatPreviewPage
+          conversationId={route.conversationId}
+          onBack={() => navigate({ name: 'list' })}
+          onApiError={onApiError}
+          onStarted={(sessionId) => navigate({ name: 'terminal', sessionId })}
+        />
+      </Suspense>
     );
   }
 
   if (route.name === 'compose') {
     return (
-      <ComposerPage
-        key={route.cwd ?? ''}
-        {...(route.cwd !== undefined ? { initialCwd: route.cwd } : {})}
-        onBack={() => navigate({ name: 'list' })}
-        onCreated={(sessionId) => navigate({ name: 'terminal', sessionId })}
-        onApiError={onApiError}
-      />
+      <Suspense fallback={<PageFallback />}>
+        <ComposerPage
+          key={route.cwd ?? ''}
+          {...(route.cwd !== undefined ? { initialCwd: route.cwd } : {})}
+          onBack={() => navigate({ name: 'list' })}
+          onCreated={(sessionId) => navigate({ name: 'terminal', sessionId })}
+          onApiError={onApiError}
+        />
+      </Suspense>
     );
   }
 

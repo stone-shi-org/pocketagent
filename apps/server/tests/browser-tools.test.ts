@@ -1102,7 +1102,10 @@ describe.skipIf(realChromium === null)('Browser toolset against real Chromium on
 
   afterEach(async () => {
     await t?.cleanup();
-    if (site) await new Promise<void>((resolve) => site.close(() => resolve()));
+    if (site) {
+      site.closeAllConnections();
+      await new Promise<void>((resolve) => site.close(() => resolve()));
+    }
     if (realDataDir) fs.rmSync(realDataDir, { recursive: true, force: true });
     realDataDir = '';
   });

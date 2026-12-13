@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { AgentPage } from './AgentPage.js';
-import { TerminalPage } from './TerminalPage.js';
+import { TerminalPage } from '../lazy-pages.js';
 import { useHostApi } from '../hosts/HostContext.js';
 
 /**
@@ -90,12 +90,14 @@ export function SessionRoute({
     );
   }
   return (
-    <TerminalPage
-      sessionId={sessionId}
-      onBack={onBack}
-      onApiError={onApiError}
-      onResumed={onResumed}
-      active={active}
-    />
+    <Suspense fallback={<div className="spinner">Opening terminal…</div>}>
+      <TerminalPage
+        sessionId={sessionId}
+        onBack={onBack}
+        onApiError={onApiError}
+        onResumed={onResumed}
+        active={active}
+      />
+    </Suspense>
   );
 }

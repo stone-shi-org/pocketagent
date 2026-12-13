@@ -14,6 +14,31 @@ import { lazyWithRetry } from './lazy-with-retry.js';
  * history tables) — deferring them is what actually shrinks the bundle a
  * phone has to parse before it can show a chat.
  */
+export const DesktopShell = lazyWithRetry(
+  () => import('./pages/DesktopShell.js').then((m) => ({ default: m.DesktopShell })),
+  'DesktopShell',
+);
+
+export const SessionRoute = lazyWithRetry(
+  () => import('./pages/SessionRoute.js').then((m) => ({ default: m.SessionRoute })),
+  'SessionRoute',
+);
+
+export const ChatPreviewPage = lazyWithRetry(
+  () => import('./pages/ChatPreviewPage.js').then((m) => ({ default: m.ChatPreviewPage })),
+  'ChatPreviewPage',
+);
+
+export const ComposerPage = lazyWithRetry(
+  () => import('./pages/ComposerPage.js').then((m) => ({ default: m.ComposerPage })),
+  'ComposerPage',
+);
+
+export const TerminalPage = lazyWithRetry(
+  () => import('./pages/TerminalPage.js').then((m) => ({ default: m.TerminalPage })),
+  'TerminalPage',
+);
+
 export const SettingsPage = lazyWithRetry(
   () => import('./pages/SettingsPage.js').then((m) => ({ default: m.SettingsPage })),
   'SettingsPage',

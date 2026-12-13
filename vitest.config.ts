@@ -1,12 +1,17 @@
 import os from 'node:os';
 import { defineConfig } from 'vitest/config';
 
-const maxForks = Math.max(1, Math.min(os.availableParallelism?.() ?? os.cpus().length, 4));
+const envMaxForks = Number(process.env.VITEST_MAX_FORKS);
+const maxForks =
+  Number.isInteger(envMaxForks) && envMaxForks > 0
+    ? envMaxForks
+    : Math.max(1, Math.min(os.availableParallelism?.() ?? os.cpus().length, 6));
 
 export default defineConfig({
   test: {
     poolOptions: {
       forks: { maxForks },
+      threads: { maxThreads: maxForks },
     },
     projects: [
       {
@@ -42,6 +47,9 @@ export default defineConfig({
           name: 'web',
           root: './apps/web',
           environment: 'node',
+          // Pure Node tests (no node-pty, SQLite, or listening sockets), so
+          // worker threads avoid per-file fork overhead across 170+ suites.
+          pool: 'threads',
           // `.tsx` too, for the one component test (PA-84's spoken-summary
           // disclosure): it renders through `react-dom/server`, which needs
           // no jsdom, but a file holding JSX cannot be named `.test.ts`. A
@@ -54,6 +62,7 @@ export default defineConfig({
           name: 'extension',
           root: './apps/extension',
           environment: 'node',
+          pool: 'threads',
           include: ['src/**/*.test.ts'],
         },
       },

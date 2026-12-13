@@ -57,6 +57,8 @@ function flushEffects(): void {
 }
 
 vi.mock('react', () => ({
+  Suspense: ({ children }: { children?: unknown }) => children ?? null,
+  lazy: <T,>(factory: () => Promise<{ default: T }>) => factory,
   useState: <T,>(initial: T | (() => T)) => {
     const idx = hookState.cursor.state++;
     if (idx >= hookState.states.length) {
@@ -97,7 +99,7 @@ vi.mock('./AgentPage.js', () => ({
   AgentPage: AgentPageStub,
 }));
 
-vi.mock('./TerminalPage.js', () => ({
+vi.mock('../lazy-pages.js', () => ({
   TerminalPage: TerminalPageStub,
 }));
 
