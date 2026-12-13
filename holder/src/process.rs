@@ -8,12 +8,16 @@ use crate::log::{safe_exe_name, Logger};
 use crate::protocol::{
     parse_signal, signal_name, EventPayload, OutputStream, ProcessSummary, ServerFrame, SpawnMode,
 };
+use crate::pty::{
+    clamp_pty_dim, dup_fd, open_pty, resize_pty, setup_child_ctty, DEFAULT_PTY_COLS,
+    DEFAULT_PTY_ROWS,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
-use std::os::unix::io::{IntoRawFd, RawFd};
+use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,6 +58,8 @@ struct ActiveSubscriber {
 struct ProcessState {
     buffer: RingBuffer,
     subscriber: Option<ActiveSubscriber>,
+    cols: Option<u16>,
+    rows: Option<u16>,
     /// Set once `waitpid` reaps the process while waiting briefly for stdout/stderr EOF.
     pending_exit: Option<(Option<i32>, Option<String>, Instant)>,
     exited: bool,
@@ -67,7 +73,9 @@ struct ManagedProcess {
     id: String,
     label: Option<String>,
     pid: u32,
+    mode: SpawnMode,
     started_at_ms: u64,
+    pty_fd: Mutex<Option<RawFd>>,
     stdin_fd: Mutex<Option<RawFd>>,
     stdout_fd: Mutex<Option<RawFd>>,
     stderr_fd: Mutex<Option<RawFd>>,
@@ -78,6 +86,11 @@ struct ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
+        if let Ok(mut g) = self.pty_fd.lock() {
+            if let Some(fd) = g.take() {
+                unsafe { libc::close(fd) };
+            }
+        }
         if let Ok(mut g) = self.stdin_fd.lock() {
             if let Some(fd) = g.take() {
                 unsafe { libc::close(fd) };
@@ -207,12 +220,14 @@ impl ProcessManager {
         let mut live_kept = 0usize;
 
         for hp in state.processes {
+            let mut pty_fd = hp.pty_fd;
             let mut stdin_fd = hp.stdin_fd;
             let mut stdout_fd = hp.stdout_fd;
             let mut stderr_fd = hp.stderr_fd;
 
             let exited_at = if hp.exited {
                 // Ensure no stray fds remain attached to already-exited records.
+                pty_fd = None;
                 stdin_fd = None;
                 stdout_fd = None;
                 stderr_fd = None;
@@ -229,8 +244,12 @@ impl ProcessManager {
                         .unwrap_or(now_mono),
                 )
             } else {
-                // Re-arm FD_CLOEXEC on every inherited child pipe so future spawns
-                // cannot leak sibling pipes, and ensure O_NONBLOCK on read pipes.
+                // Re-arm FD_CLOEXEC on every inherited child fd so future spawns
+                // cannot leak sibling descriptors, and ensure O_NONBLOCK on read fds.
+                if let Some(fd) = pty_fd {
+                    set_cloexec(fd, true)?;
+                    set_nonblocking(fd, true)?;
+                }
                 if let Some(fd) = stdin_fd {
                     set_cloexec(fd, true)?;
                 }
@@ -247,19 +266,31 @@ impl ProcessManager {
             };
 
             let buffer = hp.buffer.into_ring_buffer()?;
+            let stdout_is_eof = match hp.mode {
+                SpawnMode::Pty => pty_fd.is_none(),
+                SpawnMode::Pipe => stdout_fd.is_none(),
+            };
+            let stderr_is_eof = match hp.mode {
+                SpawnMode::Pty => true,
+                SpawnMode::Pipe => stderr_fd.is_none(),
+            };
             let managed = Arc::new(ManagedProcess {
                 id: hp.id.clone(),
                 label: hp.label,
                 pid: hp.pid,
+                mode: hp.mode,
                 started_at_ms: hp.started_at_ms,
+                pty_fd: Mutex::new(pty_fd),
                 stdin_fd: Mutex::new(stdin_fd),
                 stdout_fd: Mutex::new(stdout_fd),
                 stderr_fd: Mutex::new(stderr_fd),
-                stdout_eof: AtomicBool::new(stdout_fd.is_none()),
-                stderr_eof: AtomicBool::new(stderr_fd.is_none()),
+                stdout_eof: AtomicBool::new(stdout_is_eof),
+                stderr_eof: AtomicBool::new(stderr_is_eof),
                 state: Mutex::new(ProcessState {
                     buffer,
                     subscriber: None,
+                    cols: hp.cols,
+                    rows: hp.rows,
                     pending_exit: None,
                     exited: hp.exited,
                     exit_code: hp.exit_code,
@@ -356,11 +387,17 @@ impl ProcessManager {
                 let map = self.processes.lock().unwrap();
                 let mut entries = Vec::new();
                 for proc in map.values() {
-                    if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
-                        entries.push((Arc::clone(proc), OutputStream::Stdout, fd));
-                    }
-                    if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
-                        entries.push((Arc::clone(proc), OutputStream::Stderr, fd));
+                    if proc.mode == SpawnMode::Pty {
+                        if let Some(fd) = *proc.pty_fd.lock().unwrap() {
+                            entries.push((Arc::clone(proc), OutputStream::Stdout, fd));
+                        }
+                    } else {
+                        if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
+                            entries.push((Arc::clone(proc), OutputStream::Stdout, fd));
+                        }
+                        if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
+                            entries.push((Arc::clone(proc), OutputStream::Stderr, fd));
+                        }
                     }
                 }
                 entries
@@ -453,6 +490,22 @@ impl ProcessManager {
     }
 
     fn close_read_pipe(&self, proc: &ManagedProcess, stream: OutputStream, expected_fd: RawFd) {
+        if proc.mode == SpawnMode::Pty {
+            let closed = {
+                let mut guard = proc.pty_fd.lock().unwrap();
+                if *guard == Some(expected_fd) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if closed {
+                unsafe { libc::close(expected_fd) };
+            }
+            proc.stdout_eof.store(true, Ordering::Release);
+            return;
+        }
         let slot = match stream {
             OutputStream::Stdout => &proc.stdout_fd,
             OutputStream::Stderr => &proc.stderr_fd,
@@ -529,8 +582,13 @@ impl ProcessManager {
             };
 
             if should_finalize {
-                // Close stdin once the process has exited.
+                // Close stdin / PTY master once the process has exited.
                 if let Ok(mut guard) = proc.stdin_fd.lock() {
+                    if let Some(fd) = guard.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+                if let Ok(mut guard) = proc.pty_fd.lock() {
                     if let Some(fd) = guard.take() {
                         unsafe { libc::close(fd) };
                     }
@@ -595,11 +653,17 @@ impl ProcessManager {
             map.values().cloned().collect()
         };
         for proc in &procs {
-            if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
-                self.drain_pipe_nonblocking(proc, OutputStream::Stdout, fd);
-            }
-            if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
-                self.drain_pipe_nonblocking(proc, OutputStream::Stderr, fd);
+            if proc.mode == SpawnMode::Pty {
+                if let Some(fd) = *proc.pty_fd.lock().unwrap() {
+                    self.drain_pipe_nonblocking(proc, OutputStream::Stdout, fd);
+                }
+            } else {
+                if let Some(fd) = *proc.stdout_fd.lock().unwrap() {
+                    self.drain_pipe_nonblocking(proc, OutputStream::Stdout, fd);
+                }
+                if let Some(fd) = *proc.stderr_fd.lock().unwrap() {
+                    self.drain_pipe_nonblocking(proc, OutputStream::Stderr, fd);
+                }
             }
         }
         self.reap_once();
@@ -614,6 +678,11 @@ impl ProcessManager {
             };
             if needs_finalize {
                 if let Ok(mut g) = proc.stdin_fd.lock() {
+                    if let Some(fd) = g.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+                if let Ok(mut g) = proc.pty_fd.lock() {
                     if let Some(fd) = g.take() {
                         unsafe { libc::close(fd) };
                     }
@@ -641,12 +710,16 @@ impl ProcessManager {
 
         for proc in map.values() {
             let state = proc.state.lock().unwrap();
-            let (stdin_fd, stdout_fd, stderr_fd) = if state.exited {
-                (None, None, None)
+            let (pty_fd, stdin_fd, stdout_fd, stderr_fd) = if state.exited {
+                (None, None, None, None)
             } else {
+                let p = *proc.pty_fd.lock().unwrap();
                 let i = *proc.stdin_fd.lock().unwrap();
                 let o = *proc.stdout_fd.lock().unwrap();
                 let e = *proc.stderr_fd.lock().unwrap();
+                if let Some(fd) = p {
+                    keep_fds.push(fd);
+                }
                 if let Some(fd) = i {
                     keep_fds.push(fd);
                 }
@@ -656,7 +729,7 @@ impl ProcessManager {
                 if let Some(fd) = e {
                     keep_fds.push(fd);
                 }
-                (i, o, e)
+                (p, i, o, e)
             };
 
             exported.push(HandoffProcess {
@@ -664,6 +737,10 @@ impl ProcessManager {
                 label: proc.label.clone(),
                 pid: proc.pid,
                 started_at_ms: proc.started_at_ms,
+                mode: proc.mode,
+                pty_fd,
+                cols: state.cols,
+                rows: state.rows,
                 stdin_fd,
                 stdout_fd,
                 stderr_fd,
@@ -738,14 +815,10 @@ impl ProcessManager {
         env: Option<HashMap<String, String>>,
         cwd: String,
         mode: SpawnMode,
+        cols: Option<u16>,
+        rows: Option<u16>,
         label: Option<String>,
     ) -> Result<SpawnOutcome, ManagerError> {
-        if mode != SpawnMode::Pipe {
-            return Err(ManagerError::new(
-                "unsupported_mode",
-                "pty mode is reserved for phase 5; only pipe mode is supported",
-            ));
-        }
         if argv.is_empty() || argv[0].trim().is_empty() {
             return Err(ManagerError::new(
                 "invalid_request",
@@ -772,52 +845,137 @@ impl ProcessManager {
             }
         }
 
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (pid, pty_fd, stdin_fd, stdout_fd, stderr_fd, eff_cols, eff_rows) = match mode {
+            SpawnMode::Pipe => {
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..])
+                    .current_dir(&cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-        if let Some(env_map) = env {
-            cmd.env_clear();
-            cmd.envs(env_map);
-        }
-
-        // Put every child in its own process group so `signal` can signal
-        // the entire process tree via `kill(-pgid, sig)` without affecting
-        // the holder itself.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
+                if let Some(env_map) = env {
+                    cmd.env_clear();
+                    cmd.envs(env_map);
                 }
-                Ok(())
-            });
-        }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            ManagerError::new("spawn_failed", format!("failed to spawn process: {err}"))
-        })?;
+                // Put every child in its own process group so `signal` can signal
+                // the entire process tree via `kill(-pgid, sig)` without affecting
+                // the holder itself.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
 
-        let pid = child.id();
-        let stdin_fd = child.stdin.take().map(|s| s.into_raw_fd());
-        let stdout_fd = child.stdout.take().map(|s| s.into_raw_fd());
-        let stderr_fd = child.stderr.take().map(|s| s.into_raw_fd());
+                let mut child = cmd.spawn().map_err(|err| {
+                    ManagerError::new("spawn_failed", format!("failed to spawn process: {err}"))
+                })?;
 
-        // Ensure FD_CLOEXEC on all child pipes and O_NONBLOCK on stdout/stderr
-        // so the unified poll loop never blocks.
-        if let Some(fd) = stdin_fd {
-            let _ = set_cloexec(fd, true);
-        }
-        if let Some(fd) = stdout_fd {
-            let _ = set_cloexec(fd, true);
-            let _ = set_nonblocking(fd, true);
-        }
-        if let Some(fd) = stderr_fd {
-            let _ = set_cloexec(fd, true);
-            let _ = set_nonblocking(fd, true);
-        }
+                let pid = child.id();
+                let stdin_fd = child.stdin.take().map(|s| s.into_raw_fd());
+                let stdout_fd = child.stdout.take().map(|s| s.into_raw_fd());
+                let stderr_fd = child.stderr.take().map(|s| s.into_raw_fd());
+
+                // Ensure FD_CLOEXEC on all child pipes and O_NONBLOCK on stdout/stderr
+                // so the unified poll loop never blocks.
+                if let Some(fd) = stdin_fd {
+                    let _ = set_cloexec(fd, true);
+                }
+                if let Some(fd) = stdout_fd {
+                    let _ = set_cloexec(fd, true);
+                    let _ = set_nonblocking(fd, true);
+                }
+                if let Some(fd) = stderr_fd {
+                    let _ = set_cloexec(fd, true);
+                    let _ = set_nonblocking(fd, true);
+                }
+                (pid, None, stdin_fd, stdout_fd, stderr_fd, None, None)
+            }
+            SpawnMode::Pty => {
+                let c = clamp_pty_dim(cols.unwrap_or(DEFAULT_PTY_COLS), DEFAULT_PTY_COLS);
+                let r = clamp_pty_dim(rows.unwrap_or(DEFAULT_PTY_ROWS), DEFAULT_PTY_ROWS);
+                let (master_fd, slave_fd) = open_pty(c, r).map_err(|err| {
+                    ManagerError::new("spawn_failed", format!("failed to open PTY: {err}"))
+                })?;
+
+                let dup_res = (|| -> io::Result<(RawFd, RawFd, RawFd)> {
+                    let s_in = dup_fd(slave_fd)?;
+                    let s_out = match dup_fd(slave_fd) {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            unsafe { libc::close(s_in) };
+                            return Err(e);
+                        }
+                    };
+                    let s_err = match dup_fd(slave_fd) {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            unsafe {
+                                libc::close(s_in);
+                                libc::close(s_out);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    Ok((s_in, s_out, s_err))
+                })();
+
+                let (s_in, s_out, s_err) = match dup_res {
+                    Ok(fds) => fds,
+                    Err(err) => {
+                        unsafe {
+                            libc::close(master_fd);
+                            libc::close(slave_fd);
+                        }
+                        return Err(ManagerError::new(
+                            "spawn_failed",
+                            format!("failed to dup PTY slave fds: {err}"),
+                        ));
+                    }
+                };
+
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]).current_dir(&cwd);
+                unsafe {
+                    cmd.stdin(Stdio::from_raw_fd(s_in))
+                        .stdout(Stdio::from_raw_fd(s_out))
+                        .stderr(Stdio::from_raw_fd(s_err));
+                }
+
+                if let Some(env_map) = env {
+                    cmd.env_clear();
+                    cmd.envs(env_map);
+                }
+
+                // `setsid()` makes pgid == pid and detaches from parent ctty;
+                // `TIOCSCTTY` assigns fd 0 (slave PTY) as controlling terminal.
+                unsafe {
+                    cmd.pre_exec(|| setup_child_ctty());
+                }
+
+                let child_res = cmd.spawn();
+                // Parent no longer needs the original slave fd; closing it here
+                // ensures EOF / EIO arrives on master_fd when the child exits.
+                unsafe { libc::close(slave_fd) };
+
+                let child = match child_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        unsafe { libc::close(master_fd) };
+                        return Err(ManagerError::new(
+                            "spawn_failed",
+                            format!("failed to spawn PTY process: {err}"),
+                        ));
+                    }
+                };
+
+                (child.id(), Some(master_fd), None, None, None, Some(c), Some(r))
+            }
+        };
 
         let seq_num = self.next_proc_seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("hproc-{:x}-{seq_num}", self.run_nonce);
@@ -827,15 +985,25 @@ impl ProcessManager {
             id: id.clone(),
             label: label.clone(),
             pid,
+            mode,
             started_at_ms,
+            pty_fd: Mutex::new(pty_fd),
             stdin_fd: Mutex::new(stdin_fd),
             stdout_fd: Mutex::new(stdout_fd),
             stderr_fd: Mutex::new(stderr_fd),
-            stdout_eof: AtomicBool::new(stdout_fd.is_none()),
-            stderr_eof: AtomicBool::new(stderr_fd.is_none()),
+            stdout_eof: AtomicBool::new(match mode {
+                SpawnMode::Pty => pty_fd.is_none(),
+                SpawnMode::Pipe => stdout_fd.is_none(),
+            }),
+            stderr_eof: AtomicBool::new(match mode {
+                SpawnMode::Pty => true,
+                SpawnMode::Pipe => stderr_fd.is_none(),
+            }),
             state: Mutex::new(ProcessState {
                 buffer: RingBuffer::new(self.buffer_bytes),
                 subscriber: None,
+                cols: eff_cols,
+                rows: eff_rows,
                 pending_exit: None,
                 exited: false,
                 exit_code: None,
@@ -1052,11 +1220,17 @@ impl ProcessManager {
             ));
         }
 
-        let guard = proc.stdin_fd.lock().unwrap();
+        let slot = if proc.mode == SpawnMode::Pty {
+            &proc.pty_fd
+        } else {
+            &proc.stdin_fd
+        };
+        let guard = slot.lock().unwrap();
         let fd = guard.ok_or_else(|| {
             ManagerError::new("stdin_closed", format!("stdin for {id} is already closed"))
         })?;
         let mut written = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
         while written < data.len() {
             let rc = unsafe {
                 libc::write(
@@ -1068,6 +1242,15 @@ impl ProcessManager {
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    unsafe { libc::poll(&mut pfd, 1, 50) };
                     continue;
                 }
                 return Err(ManagerError::new(
@@ -1087,11 +1270,54 @@ impl ProcessManager {
         }
         .ok_or_else(|| ManagerError::new("not_found", format!("unknown process id: {id}")))?;
 
+        if proc.mode == SpawnMode::Pty {
+            // Do not close the bidirectional PTY master fd on eof.
+            return Ok(());
+        }
         let mut guard = proc.stdin_fd.lock().unwrap();
         if let Some(fd) = guard.take() {
             unsafe { libc::close(fd) };
         }
         Ok(())
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(u16, u16), ManagerError> {
+        let proc = {
+            let map = self.processes.lock().unwrap();
+            map.get(id).cloned()
+        }
+        .ok_or_else(|| ManagerError::new("not_found", format!("unknown process id: {id}")))?;
+
+        if proc.mode != SpawnMode::Pty {
+            return Err(ManagerError::new(
+                "unsupported_mode",
+                format!("process {id} is not a PTY process"),
+            ));
+        }
+
+        if proc.state.lock().unwrap().exited {
+            return Err(ManagerError::new(
+                "process_exited",
+                format!("process {id} has already exited"),
+            ));
+        }
+
+        let c = clamp_pty_dim(cols, DEFAULT_PTY_COLS);
+        let r = clamp_pty_dim(rows, DEFAULT_PTY_ROWS);
+
+        let guard = proc.pty_fd.lock().unwrap();
+        let fd = guard.ok_or_else(|| {
+            ManagerError::new("process_exited", format!("PTY for {id} is already closed"))
+        })?;
+        resize_pty(fd, c, r).map_err(|err| {
+            ManagerError::new("resize_failed", format!("failed resizing PTY: {err}"))
+        })?;
+        drop(guard);
+
+        let mut state = proc.state.lock().unwrap();
+        state.cols = Some(c);
+        state.rows = Some(r);
+        Ok((c, r))
     }
 
     pub fn signal(&self, id: &str, sig_name: &str) -> Result<bool, ManagerError> {
@@ -1154,6 +1380,7 @@ impl ProcessManager {
                     id: p.id.clone(),
                     label: p.label.clone(),
                     pid: p.pid,
+                    mode: p.mode,
                     seq: state.buffer.last_seq(),
                     first_retained_seq: state.buffer.first_retained_seq(),
                     buffered_bytes: state.buffer.byte_len(),

@@ -21,12 +21,15 @@ pub struct HolderConfig {
     pub compat_protocol_max: Option<u32>,
     /// Optional advertised version override for upgrade/compat testing (never propagated across execve).
     pub compat_version: Option<String>,
+    /// Optional container runner image version (PA-293, `--image-version`), preserved across execve
+    /// so Settings can report how many releases behind the runner container image is.
+    pub image_version: Option<String>,
 }
 
 impl HolderConfig {
     /// Builds CLI args for `execve` handoff preserving all daemon configuration flags.
     pub fn to_exec_args(&self, handoff_fd: i32, listener_fd: i32) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "--socket".to_string(),
             self.socket_path.to_string_lossy().into_owned(),
             "--buffer-bytes".to_string(),
@@ -41,7 +44,12 @@ impl HolderConfig {
             handoff_fd.to_string(),
             "--listener-fd".to_string(),
             listener_fd.to_string(),
-        ]
+        ];
+        if let Some(ref iv) = self.image_version {
+            args.push("--image-version".to_string());
+            args.push(iv.clone());
+        }
+        args
     }
 }
 
@@ -64,6 +72,7 @@ impl PartialEq for HolderConfig {
             && self.listener_fd == other.listener_fd
             && self.compat_protocol_max == other.compat_protocol_max
             && self.compat_version == other.compat_version
+            && self.image_version == other.image_version
     }
 }
 impl Eq for HolderConfig {}
@@ -107,6 +116,7 @@ OPTIONS:
   --exit-retention-secs <SECS>   How long exited process status/buffer is retained (default: {DEFAULT_EXIT_RETENTION_SECS})
   --max-processes <COUNT>        Safety cap on concurrent live processes (default: {DEFAULT_MAX_PROCESSES})
   --log-level <LEVEL>            error | warn | info | debug (default: info)
+  --image-version <VERSION>      Container runner image semver (reported in hello; preserved across execve)
   --self-test                    Verify binary & memory handoff support and exit
   -V, --version                  Print version and protocol range
   -h, --help                     Print help
@@ -134,6 +144,7 @@ where
     let mut listener_fd: Option<i32> = None;
     let mut compat_protocol_max: Option<u32> = None;
     let mut compat_version: Option<String> = None;
+    let mut image_version: Option<String> = None;
 
     let mut iter = args.into_iter();
     // Skip argv[0]
@@ -249,6 +260,16 @@ where
                 }
                 compat_version = Some(trimmed.to_string());
             }
+            "--image-version" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "--image-version requires a version string".to_string())?;
+                let trimmed = v.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--image-version cannot be empty".to_string());
+                }
+                image_version = Some(trimmed.to_string());
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -265,6 +286,7 @@ where
         listener_fd,
         compat_protocol_max,
         compat_version,
+        image_version,
     }))
 }
 
@@ -301,6 +323,7 @@ mod tests {
                 listener_fd: None,
                 compat_protocol_max: None,
                 compat_version: None,
+                image_version: None,
             })
         );
     }

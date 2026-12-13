@@ -9,7 +9,7 @@ use crate::peercred::{current_euid, is_peer_uid_allowed, peer_uid};
 use crate::process::ProcessManager;
 use crate::protocol::{
     ClientOp, EventPayload, LastUpgradeRecord, ProtocolRange, RequestEnvelope, ServerFrame,
-    HOLDER_VERSION, PROTOCOL_MAX, PROTOCOL_MIN,
+    SpawnMode, HOLDER_VERSION, PROTOCOL_MAX, PROTOCOL_MIN,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -295,6 +295,7 @@ impl HolderServer {
                     let last_upgrade = Arc::clone(&last_upgrade);
                     let protocol_max = self.effective_protocol_max;
                     let advertised_version = self.effective_version.clone();
+                    let runner_image_version = self.config.image_version.clone();
                     thread::spawn(move || {
                         handle_connection(
                             stream,
@@ -308,6 +309,7 @@ impl HolderServer {
                             protocol_max,
                             advertised_version,
                             in_place_supported,
+                            runner_image_version,
                         );
                     });
                 }
@@ -543,6 +545,7 @@ fn handle_connection(
     protocol_max: u32,
     advertised_version: String,
     in_place_supported: bool,
+    runner_image_version: Option<String>,
 ) {
     let _ = stream.set_nonblocking(false);
 
@@ -646,6 +649,16 @@ fn handle_connection(
                                 );
                             }
                         }
+                        if protocol_max >= 3 {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("supportsPty".to_string(), json!(true));
+                                obj.insert(
+                                    "runnerImageVersion".to_string(),
+                                    serde_json::to_value(&runner_image_version)
+                                        .unwrap_or(serde_json::Value::Null),
+                                );
+                            }
+                        }
                         send_frame(ServerFrame::ok(req_id, body));
                     }
                     ClientOp::Spawn {
@@ -653,23 +666,56 @@ fn handle_connection(
                         env,
                         cwd,
                         mode,
+                        cols,
+                        rows,
                         label,
-                    } => match manager.spawn(argv, env, cwd, mode, label) {
-                        Ok(outcome) => {
-                            send_frame(ServerFrame::ok(
+                    } => {
+                        if mode == SpawnMode::Pty && protocol_max < 3 {
+                            send_frame(ServerFrame::err(
                                 req_id,
-                                json!({
-                                    "id": outcome.id,
-                                    "pid": outcome.pid,
-                                    "label": outcome.label,
-                                    "seq": outcome.seq,
-                                }),
+                                "unsupported_mode",
+                                "pty mode requires holder protocol v3",
                             ));
+                            continue;
                         }
-                        Err(err) => {
-                            send_frame(ServerFrame::err(req_id, err.code, err.message));
+                        match manager.spawn(argv, env, cwd, mode, cols, rows, label) {
+                            Ok(outcome) => {
+                                send_frame(ServerFrame::ok(
+                                    req_id,
+                                    json!({
+                                        "id": outcome.id,
+                                        "pid": outcome.pid,
+                                        "label": outcome.label,
+                                        "seq": outcome.seq,
+                                    }),
+                                ));
+                            }
+                            Err(err) => {
+                                send_frame(ServerFrame::err(req_id, err.code, err.message));
+                            }
                         }
-                    },
+                    }
+                    ClientOp::Resize { id, cols, rows } => {
+                        if protocol_max < 3 {
+                            send_frame(ServerFrame::err(
+                                req_id,
+                                "unsupported_op",
+                                "resize requires holder protocol v3",
+                            ));
+                            continue;
+                        }
+                        match manager.resize(&id, cols, rows) {
+                            Ok((c, r)) => {
+                                send_frame(ServerFrame::ok(
+                                    req_id,
+                                    json!({ "id": id, "cols": c, "rows": r }),
+                                ));
+                            }
+                            Err(err) => {
+                                send_frame(ServerFrame::err(req_id, err.code, err.message));
+                            }
+                        }
+                    }
                     ClientOp::Attach { id, from_seq } => {
                         match manager.attach(&id, from_seq, req_id.clone(), tx.clone()) {
                             Ok(attach_id) => {
@@ -943,6 +989,7 @@ mod tests {
                 listener_fd: None,
                 compat_protocol_max,
                 compat_version: None,
+                image_version: None,
             };
             let server = HolderServer::bind_with_expected_uid(&cfg, logger, expected_uid)
                 .expect("bind test holder");
@@ -1042,9 +1089,10 @@ mod tests {
         client.send(json!({ "reqId": "h1", "op": "hello" }));
         let hello = client.recv().unwrap();
         assert_eq!(hello["ok"], true);
-        assert_eq!(hello["protocol"]["min"], 1);
-        assert_eq!(hello["protocol"]["max"], 2);
+        assert_eq!(hello["protocol"]["min"], PROTOCOL_MIN);
+        assert_eq!(hello["protocol"]["max"], PROTOCOL_MAX);
         assert_eq!(hello["supportsInPlaceUpgrade"], true);
+        assert_eq!(hello["supportsPty"], true);
 
         let secret_stdout = "SECRET_STDIO_TOKEN_98765";
         let secret_env = "SECRET_ENV_VALUE_54321";
@@ -1435,5 +1483,86 @@ mod tests {
         assert_eq!(sres2["ok"], true);
         assert_eq!(sres2["shuttingDown"], true);
         assert_eq!(sres2["exitCode"], 75);
+    }
+
+    #[test]
+    fn pty_mode_spawns_resizes_writes_and_exits() {
+        let holder = TestHolder::start(64 * 1024, 60, current_euid());
+        let mut c = TestClient::connect(&holder.socket_path);
+
+        c.send(json!({ "reqId": "h1", "op": "hello" }));
+        let hello = c.recv().unwrap();
+        assert_eq!(hello["supportsPty"], true);
+
+        c.send(json!({
+            "reqId": "s1",
+            "op": "spawn",
+            "argv": [
+                "/bin/sh",
+                "-c",
+                "stty -echo; echo TTY:$(tty); echo SIZE1:$(stty size); read line; echo SIZE2:$(stty size); echo GOT:$line; exit 0"
+            ],
+            "cwd": "/tmp",
+            "mode": "pty",
+            "cols": 95,
+            "rows": 31,
+            "label": "pa:session:pty-test"
+        }));
+        let spawned = c.recv().unwrap();
+        assert_eq!(spawned["ok"], true);
+        let id = spawned["id"].as_str().unwrap().to_string();
+
+        c.send(json!({ "reqId": "a1", "op": "attach", "id": id, "fromSeq": 0 }));
+        assert_eq!(c.recv().unwrap()["ok"], true);
+
+        let mut out = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !out.contains("SIZE1:31 95") && Instant::now() < deadline {
+            if let Some(f) = c.recv() {
+                if f["type"] == "event" && f["event"] == "output" {
+                    let bytes = BASE64.decode(f["data"].as_str().unwrap()).unwrap();
+                    out.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+        }
+        assert!(out.contains("TTY:/dev/"), "expected real tty device, got: {out}");
+        assert!(out.contains("SIZE1:31 95"), "expected initial 31x95 size, got: {out}");
+
+        // Resize the PTY and send input so the shell prints the new size.
+        c.send(json!({ "reqId": "r1", "op": "resize", "id": id, "cols": 132, "rows": 44 }));
+        let mut resize_ok = false;
+        while !resize_ok {
+            let f = c.recv().unwrap();
+            if f["type"] == "res" && f["reqId"] == "r1" {
+                assert_eq!(f["ok"], true);
+                assert_eq!(f["cols"], 132);
+                assert_eq!(f["rows"], 44);
+                resize_ok = true;
+            }
+        }
+
+        c.send(json!({
+            "reqId": "w1",
+            "op": "write",
+            "id": id,
+            "data": BASE64.encode("HELLO_PTY\n"),
+        }));
+
+        let mut saw_exit = false;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !saw_exit && Instant::now() < deadline2 {
+            if let Some(f) = c.recv() {
+                if f["type"] == "event" && f["event"] == "output" {
+                    let bytes = BASE64.decode(f["data"].as_str().unwrap()).unwrap();
+                    out.push_str(&String::from_utf8_lossy(&bytes));
+                } else if f["type"] == "event" && f["event"] == "exit" {
+                    assert_eq!(f["exitCode"], 0);
+                    saw_exit = true;
+                }
+            }
+        }
+        assert!(saw_exit, "PTY process should have exited cleanly");
+        assert!(out.contains("SIZE2:44 132"), "expected resized 44x132 size, got: {out}");
+        assert!(out.contains("GOT:HELLO_PTY"), "expected input echo, got: {out}");
     }
 }

@@ -3,11 +3,13 @@ use std::collections::HashMap;
 
 /// Current wire protocol range supported by this holder binary.
 /// Protocol changes from here on must be strictly additive:
-/// - v1: hello, spawn, attach, write, eof, signal, list, forget
+/// - v1: hello, spawn (pipe), attach, write, eof, signal, list, forget
 /// - v2: upgrade (in-place execve handoff), shutdown (idle-restart fallback),
 ///       additive hello fields (supportsInPlaceUpgrade, lastUpgrade)
+/// - v3: spawn (pty with cols/rows), resize, additive hello fields
+///       (supportsPty, runnerImageVersion), mode on ProcessSummary
 pub const PROTOCOL_MIN: u32 = 1;
-pub const PROTOCOL_MAX: u32 = 2;
+pub const PROTOCOL_MAX: u32 = 3;
 
 /// Compile-time version string. Normal builds use Cargo.toml's package version;
 /// test builds may stamp `PA_HOLDER_VERSION_OVERRIDE` at compile time.
@@ -38,7 +40,7 @@ pub enum OutputStream {
 #[serde(rename_all = "lowercase")]
 pub enum SpawnMode {
     Pipe,
-    /// Reserved for phase 5 (Docker terminal sessions).
+    /// Protocol v3 (PA-293): pseudoterminal mode for container terminal sessions.
     Pty,
 }
 
@@ -80,7 +82,18 @@ pub enum ClientOp {
         #[serde(default)]
         mode: SpawnMode,
         #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+        #[serde(default)]
         label: Option<String>,
+    },
+    /// Protocol v3: resize a PTY-mode child via `TIOCSWINSZ`.
+    #[serde(rename_all = "camelCase")]
+    Resize {
+        id: String,
+        cols: u16,
+        rows: u16,
     },
     #[serde(rename_all = "camelCase")]
     Attach {
@@ -140,6 +153,7 @@ pub struct ProcessSummary {
     pub id: String,
     pub label: Option<String>,
     pub pid: u32,
+    pub mode: SpawnMode,
     pub seq: u64,
     pub first_retained_seq: u64,
     pub buffered_bytes: usize,

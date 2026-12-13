@@ -1,6 +1,7 @@
 use crate::buffer::{Chunk, RingBuffer};
+use crate::peercred::current_euid;
 use crate::protocol::{
-    OutputStream, ProtocolRange, HOLDER_PROTOCOL_RANGE, HOLDER_VERSION,
+    OutputStream, ProtocolRange, SpawnMode, HOLDER_PROTOCOL_RANGE, HOLDER_VERSION,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -9,7 +10,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -104,6 +105,14 @@ pub struct HandoffProcess {
     pub label: Option<String>,
     pub pid: u32,
     pub started_at_ms: u64,
+    #[serde(default)]
+    pub mode: SpawnMode,
+    #[serde(default)]
+    pub pty_fd: Option<i32>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
     pub stdin_fd: Option<i32>,
     pub stdout_fd: Option<i32>,
     pub stderr_fd: Option<i32>,
@@ -394,6 +403,10 @@ pub fn run_local_self_test() -> Result<SelfTestReport, String> {
             label: Some("pa:selftest".to_string()),
             pid: std::process::id(),
             started_at_ms: 1_700_000_000_000,
+            mode: SpawnMode::Pipe,
+            pty_fd: None,
+            cols: None,
+            rows: None,
             stdin_fd: None,
             stdout_fd: None,
             stderr_fd: None,
@@ -467,7 +480,10 @@ pub fn verify_new_binary_self_test(
             ),
         ));
     }
-    let meta = fs::metadata(binary_path).map_err(|err| {
+    // PA-293: Strictly verify upgrade binary ownership and permissions without
+    // following symlinks: must be a regular file owned by this holder's uid,
+    // not group/world-writable, and executable.
+    let meta = fs::symlink_metadata(binary_path).map_err(|err| {
         (
             "invalid_binary",
             format!(
@@ -476,13 +492,39 @@ pub fn verify_new_binary_self_test(
             ),
         )
     })?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err((
             "invalid_binary",
-            format!("upgrade binary is not a regular file: {}", binary_path.display()),
+            format!(
+                "upgrade binary must be a regular file (not a symlink): {}",
+                binary_path.display()
+            ),
         ));
     }
-    if (meta.permissions().mode() & 0o111) == 0 {
+    let expected_uid = current_euid();
+    if meta.uid() != expected_uid {
+        return Err((
+            "invalid_binary",
+            format!(
+                "upgrade binary {} is owned by uid {}, expected {}",
+                binary_path.display(),
+                meta.uid(),
+                expected_uid
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o022) != 0 {
+        return Err((
+            "invalid_binary",
+            format!(
+                "upgrade binary must not be group- or world-writable (mode {:04o}): {}",
+                mode & 0o7777,
+                binary_path.display()
+            ),
+        ));
+    }
+    if (mode & 0o111) == 0 {
         return Err((
             "invalid_binary",
             format!("upgrade binary is not executable: {}", binary_path.display()),
@@ -689,5 +731,45 @@ mod tests {
         let flags_set = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_ne!(flags_set & libc::FD_CLOEXEC, 0);
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn rejects_symlink_and_group_or_world_writable_upgrade_binaries() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("pa-holder-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real_file = dir.join("real-holder");
+        fs::write(&real_file, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlink must be refused.
+        let link_file = dir.join("link-holder");
+        symlink(&real_file, &link_file).unwrap();
+        let (code, msg) = verify_new_binary_self_test(&link_file, Duration::from_secs(1))
+            .expect_err("symlink should fail");
+        assert_eq!(code, "invalid_binary");
+        assert!(msg.contains("regular file"), "msg: {msg}");
+
+        // Group-writable must be refused.
+        let gw_file = dir.join("gw-holder");
+        fs::write(&gw_file, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&gw_file, fs::Permissions::from_mode(0o775)).unwrap();
+        let (code, msg) = verify_new_binary_self_test(&gw_file, Duration::from_secs(1))
+            .expect_err("group-writable should fail");
+        assert_eq!(code, "invalid_binary");
+        assert!(msg.contains("group- or world-writable"), "msg: {msg}");
+
+        // World-writable must be refused.
+        let ww_file = dir.join("ww-holder");
+        fs::write(&ww_file, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&ww_file, fs::Permissions::from_mode(0o757)).unwrap();
+        let (code, msg) = verify_new_binary_self_test(&ww_file, Duration::from_secs(1))
+            .expect_err("world-writable should fail");
+        assert_eq!(code, "invalid_binary");
+        assert!(msg.contains("group- or world-writable"), "msg: {msg}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

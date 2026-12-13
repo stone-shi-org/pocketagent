@@ -1,6 +1,6 @@
 [package]
 name = "pa-holder"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Protocol-agnostic session holder daemon for PocketAgent"
 license = "MIT"

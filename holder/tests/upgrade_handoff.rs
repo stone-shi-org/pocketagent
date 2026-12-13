@@ -383,3 +383,141 @@ fn handoff_import_failure_starts_cleanly_with_empty_process_table() {
     let _ = child.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn in_place_execve_upgrade_preserves_live_pty_child_and_resize_and_image_version() {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "pa-holder-pty-upgrade-it-{}-{}",
+        std::process::id(),
+        n
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("holder.sock");
+
+    let mut child = Command::new(holder_bin())
+        .args([
+            "--socket",
+            socket_path.to_str().unwrap(),
+            "--image-version",
+            "1.2.0",
+            "--log-level",
+            "debug",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pa-holder");
+
+    let hello_before = wait_for_hello(&socket_path, Duration::from_secs(5));
+    let holder_pid = hello_before["pid"].as_u64().unwrap();
+    assert_eq!(hello_before["supportsPty"], true);
+    assert_eq!(hello_before["runnerImageVersion"], "1.2.0");
+
+    let mut c = Client::connect(&socket_path);
+    c.send(json!({
+        "reqId": "s1",
+        "op": "spawn",
+        "argv": [
+            "/bin/sh",
+            "-c",
+            "stty -echo; echo PTY_BEFORE:$(stty size); read line; echo PTY_AFTER:$(stty size):$line; exit 0"
+        ],
+        "cwd": "/tmp",
+        "mode": "pty",
+        "cols": 88,
+        "rows": 26,
+        "label": "pa:session:pty-upgrade-1"
+    }));
+    let s1 = c.recv().unwrap();
+    assert_eq!(s1["ok"], true);
+    let pty_id = s1["id"].as_str().unwrap().to_string();
+    let pty_pid = s1["pid"].as_u64().unwrap();
+
+    // Wait for pre-upgrade output to be buffered.
+    let mut ready = false;
+    for _ in 0..80 {
+        c.send(json!({ "reqId": "l", "op": "list" }));
+        let list = c.recv().unwrap();
+        let procs = list["processes"].as_array().unwrap();
+        if procs
+            .iter()
+            .any(|p| p["id"] == pty_id && p["mode"] == "pty" && p["seq"].as_u64().unwrap() >= 1 && p["exited"] == false)
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready, "PTY child did not emit initial output before upgrade");
+
+    let new_bin = dir.join("pa-holder-new");
+    fs::copy(holder_bin(), &new_bin).unwrap();
+    fs::set_permissions(&new_bin, Permissions::from_mode(0o700)).unwrap();
+
+    c.send(json!({
+        "reqId": "u1",
+        "op": "upgrade",
+        "binaryPath": new_bin.to_str().unwrap(),
+    }));
+    let starting = c.recv().unwrap();
+    assert_eq!(starting["event"], "upgrade_starting");
+    assert_eq!(starting["processCount"], 1);
+    assert!(c.recv().is_none(), "client socket closes on execve");
+
+    let hello_after = wait_for_hello(&socket_path, Duration::from_secs(5));
+    assert_eq!(hello_after["pid"].as_u64().unwrap(), holder_pid);
+    assert_eq!(hello_after["processCount"].as_u64().unwrap(), 1);
+    assert_eq!(hello_after["runnerImageVersion"], "1.2.0");
+
+    // Reattach, verify pre-upgrade PTY output, resize PTY after execve, write input, verify exit!
+    let mut c2 = Client::connect(&socket_path);
+    c2.send(json!({ "reqId": "a1", "op": "attach", "id": pty_id, "fromSeq": 0 }));
+    let ares = c2.recv().unwrap();
+    assert_eq!(ares["ok"], true);
+    assert_eq!(ares["pid"].as_u64().unwrap(), pty_pid);
+
+    let mut replayed = String::new();
+    loop {
+        let f = c2.recv().unwrap();
+        if f["type"] == "event" && f["event"] == "output" {
+            let bytes = BASE64.decode(f["data"].as_str().unwrap()).unwrap();
+            replayed.push_str(&String::from_utf8_lossy(&bytes));
+        } else if f["type"] == "event" && f["event"] == "replay_end" {
+            break;
+        }
+    }
+    assert!(replayed.contains("PTY_BEFORE:26 88"), "replayed: {replayed}");
+
+    // Resize after handoff -> verifies PTY master fd survived execve!
+    c2.send(json!({ "reqId": "r1", "op": "resize", "id": pty_id, "cols": 110, "rows": 35 }));
+    let rres = c2.recv().unwrap();
+    assert_eq!(rres["ok"], true);
+
+    c2.send(json!({
+        "reqId": "w1",
+        "op": "write",
+        "id": pty_id,
+        "data": BASE64.encode("SURVIVED\n"),
+    }));
+
+    let mut live_out = String::new();
+    let mut saw_exit = false;
+    while !saw_exit {
+        let f = c2.recv().unwrap();
+        if f["type"] == "event" && f["event"] == "output" {
+            let bytes = BASE64.decode(f["data"].as_str().unwrap()).unwrap();
+            live_out.push_str(&String::from_utf8_lossy(&bytes));
+        } else if f["type"] == "event" && f["event"] == "exit" {
+            assert_eq!(f["exitCode"], 0);
+            saw_exit = true;
+        }
+    }
+    assert!(live_out.contains("PTY_AFTER:35 110:SURVIVED"), "live_out: {live_out}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
