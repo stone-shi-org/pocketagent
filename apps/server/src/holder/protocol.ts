@@ -4,7 +4,7 @@ import type {
 } from '@pocketagent/protocol';
 
 /** Latest wire protocol version spoken by this PocketAgent holder client. */
-export const HOLDER_PROTOCOL_VERSION = 2;
+export const HOLDER_PROTOCOL_VERSION = 3;
 
 /**
  * Compatibility window (PA-292): holder protocol changes are strictly additive,
@@ -54,6 +54,10 @@ export interface HolderHelloResponse {
   supportsInPlaceUpgrade: boolean;
   /** Protocol v2+: most recent in-place upgrade performed by this holder process, if any. */
   lastUpgrade: HolderWireLastUpgrade | null;
+  /** Protocol v3+: true when the holder supports `mode: 'pty'` and `resize`. */
+  supportsPty: boolean;
+  /** Protocol v3+: container image semver reported by Docker `runner` (`--image-version`), or null. */
+  runnerImageVersion: string | null;
 }
 
 export interface HolderSpawnParams {
@@ -61,7 +65,15 @@ export interface HolderSpawnParams {
   env?: Record<string, string>;
   cwd: string;
   mode?: 'pipe' | 'pty';
+  cols?: number;
+  rows?: number;
   label?: string;
+}
+
+export interface HolderResizeResponse {
+  id: string;
+  cols: number;
+  rows: number;
 }
 
 export interface HolderSpawnResponse {
@@ -90,6 +102,7 @@ export interface HolderProcessSummary {
   id: string;
   label: string | null;
   pid: number;
+  mode?: 'pipe' | 'pty';
   seq: number;
   firstRetainedSeq: number;
   bufferedBytes: number;

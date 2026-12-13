@@ -163,10 +163,14 @@ describe('Session holder config, settings, and protocol checks (PA-289)', () => 
     });
     expect(checkHolderProtocol({ min: 1, max: 3 })).toMatchObject({
       compatible: true,
-      negotiatedVersion: 2,
+      negotiatedVersion: 3,
+    });
+    expect(checkHolderProtocol({ min: 1, max: 4 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 3,
     });
 
-    const below = checkHolderProtocol({ min: 3, max: 4 });
+    const below = checkHolderProtocol({ min: 4, max: 5 });
     expect(below.compatible).toBe(false);
     if (!below.compatible) expect(below.reason).toBe('below_min');
 
@@ -518,8 +522,8 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder integration tests (PA-289)', (
         configured: true,
         reachable: true,
         compatible: true,
-        version: '0.2.0',
-        protocol: { min: 1, max: 2 },
+        version: '0.3.0',
+        protocol: { min: 1, max: 3 },
         processCount: 0,
       });
 

@@ -52,7 +52,7 @@ export interface ProcessHandle {
 }
 
 export interface ProcessBackend {
-  readonly id: BackendId;
+  readonly id: ProcessBackendId;
   readonly displayName: string;
 
   /**
@@ -82,3 +82,5 @@ export interface ProcessBackend {
 
 export const BACKEND_IDS = ['direct', 'tmux'] as const;
 export type BackendId = (typeof BACKEND_IDS)[number];
+/** Runtime backend identifier recorded on sessions (includes holder PTY mode for containers, PA-293). */
+export type ProcessBackendId = BackendId | 'holder';

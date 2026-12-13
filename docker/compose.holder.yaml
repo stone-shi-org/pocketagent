@@ -1,0 +1,109 @@
+# PocketAgent two-container deployment: runner + server from one image (PA-293).
+#
+# Updating the server image no longer stops running coding agents or terminal
+# sessions. Both services run the SAME `pocketagent-server` image:
+#
+#   - `runner`: executes `pa-holder-runner` (`pa-holder`) and owns all coding
+#     agent processes + PTY terminal sessions. Recreated rarely.
+#   - `server`: runs the Node PocketAgent app and shares `runner`'s network
+#     namespace (`network_mode: "service:runner"`) so agents inside `runner`
+#     reach `/mcp`, `/mcp/browser`, and `/mcp/desktop` on loopback 127.0.0.1.
+#     Recreated on every release without interrupting agents:
+#
+#       docker compose -f docker/compose.holder.yaml up -d --no-deps server
+#
+# Usage:
+#   cp docker/.env.example docker/.env     # then edit it
+#   docker compose -f docker/compose.holder.yaml up -d
+#
+# Single-container deployments without a holder continue to use
+# `docker/compose.yaml` unchanged. PocketAgent NEVER mounts the Docker socket.
+
+services:
+  runner:
+    image: ${PA_RUNNER_IMAGE:-registry.shifamily.com/homestack/pocketagent-server:latest}
+
+    # Small shim that runs the newest valid `pa-holder-*` staged in the shared
+    # socket volume (`/run/pocketagent/bin/`), else the image's `/usr/local/bin/pa-holder`.
+    command: ['/usr/local/bin/pa-holder-runner', '--socket', '/run/pocketagent/holder.sock']
+
+    # `runner` owns the shared network namespace and published loopback port.
+    # Put Tailscale Serve or a TLS reverse proxy in front rather than changing
+    # this to 0.0.0.0:8787.
+    ports:
+      - '127.0.0.1:8787:8787'
+
+    environment:
+      # Same host uid/gid as `server` so both containers pass the holder's
+      # SO_PEERCRED peer-uid check and write workspace files as the host user.
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      POCKETAGENT_HOLDER_SOCKET: /run/pocketagent/holder.sock
+
+    volumes:
+      # Shared $HOME: agent CLI credentials, transcripts, and self-updated CLIs.
+      - pocketagent-home:/home/pocketagent
+
+      # Repositories at a path BYTE-IDENTICAL to the host and `server`.
+      - ${PA_WORKSPACE_ROOT:?set PA_WORKSPACE_ROOT in docker/.env}:${PA_WORKSPACE_ROOT}
+
+      # Shared holder Unix socket (0600) and volume-staged `pa-holder-<version>`
+      # binaries (0700) for zero-downtime in-place holder upgrades.
+      - pocketagent-holder-run:/run/pocketagent
+
+    healthcheck:
+      test: ['CMD', 'test', '-S', '/run/pocketagent/holder.sock']
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 12
+
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  server:
+    image: ${PA_SERVER_IMAGE:-registry.shifamily.com/homestack/pocketagent-server:latest}
+
+    # One shared loopback namespace with `runner`, so coding agents inside
+    # `runner` reach `/mcp`, `/mcp/browser`, and `/mcp/desktop` on 127.0.0.1
+    # while PocketAgent's loopback-only checks stay exact.
+    network_mode: 'service:runner'
+
+    depends_on:
+      runner:
+        condition: service_healthy
+
+    environment:
+      POCKETAGENT_AUTH_TOKEN: ${POCKETAGENT_AUTH_TOKEN:?set POCKETAGENT_AUTH_TOKEN in docker/.env}
+      POCKETAGENT_WORKSPACE_ROOTS: ${PA_WORKSPACE_ROOT:?set PA_WORKSPACE_ROOT in docker/.env}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      POCKETAGENT_COOKIE_SECURE: 'false'
+
+      # Structured agents and terminal sessions run in `runner` via `pa-holder`
+      # (`mode: pipe` and `mode: pty`); tmux across containers is not used.
+      POCKETAGENT_BACKEND: direct
+      POCKETAGENT_HOLDER_SOCKET: /run/pocketagent/holder.sock
+      POCKETAGENT_HOLDER_TERMINALS: 'true'
+
+      # Uncomment when a reverse proxy terminates TLS in front of this:
+      # POCKETAGENT_TRUST_PROXY: 'true'
+      # POCKETAGENT_ALLOWED_ORIGINS: https://pocketagent.your-tailnet.ts.net
+      # POCKETAGENT_SETTINGS_ENC_KEY: ${POCKETAGENT_SETTINGS_ENC_KEY:-}
+
+    volumes:
+      # App-owned database, planner workspaces, and planner skills (server only).
+      - pocketagent-data:/data
+
+      # Shared $HOME, byte-identical workspace roots, and holder socket volume.
+      - pocketagent-home:/home/pocketagent
+      - ${PA_WORKSPACE_ROOT}:${PA_WORKSPACE_ROOT}
+      - pocketagent-holder-run:/run/pocketagent
+
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  pocketagent-data:
+  pocketagent-home:
+  pocketagent-holder-run:

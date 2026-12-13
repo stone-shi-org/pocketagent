@@ -98,6 +98,10 @@ export function resolveDefaultShippedHolderBinary(
     candidates.push(path.join(repoRoot, 'holder-artifacts', `pa-holder-${tag}`));
   }
   candidates.push(path.join(repoRoot, 'holder', 'target', 'release', 'pa-holder'));
+  // PA-293: Inside the Docker image (`pocketagent-server`), `pa-holder` is baked into /usr/local/bin.
+  if (platform === 'linux') {
+    candidates.push('/usr/local/bin/pa-holder');
+  }
 
   for (const candidate of candidates) {
     try {
@@ -234,17 +238,29 @@ export async function runBinarySelfTest(
  * Atomically installs `srcPath` onto `destPath` via temp-file + chmod + rename.
  * Safe while the old binary at `destPath` is still executing on Linux and macOS.
  */
-export function atomicCopyExecutable(srcPath: string, destPath: string): void {
+export function atomicCopyExecutable(
+  srcPath: string,
+  destPath: string,
+  mode = 0o755,
+  dirMode?: number,
+): void {
   const resolvedSrc = path.resolve(srcPath);
   const resolvedDest = path.resolve(destPath);
   if (resolvedSrc === resolvedDest) return;
 
   const dir = path.dirname(resolvedDest);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, ...(dirMode !== undefined ? { mode: dirMode } : {}) });
+  if (dirMode !== undefined) {
+    try {
+      fs.chmodSync(dir, dirMode);
+    } catch {
+      // Best-effort tightening on existing directories.
+    }
+  }
   const tmpPath = path.join(dir, `.${path.basename(resolvedDest)}.tmp.${process.pid}.${Date.now()}`);
   try {
     fs.copyFileSync(resolvedSrc, tmpPath);
-    fs.chmodSync(tmpPath, 0o755);
+    fs.chmodSync(tmpPath, mode);
     fs.renameSync(tmpPath, resolvedDest);
   } catch (err) {
     try {
@@ -254,6 +270,59 @@ export function atomicCopyExecutable(srcPath: string, destPath: string): void {
     }
     throw err;
   }
+}
+
+/**
+ * PA-293: Stages the server's shipped `pa-holder` binary into the shared holder
+ * socket volume (`<socketDir>/bin/pa-holder-<version>`) as a regular file owned
+ * by the current uid with mode `0700` (not group- or world-writable).
+ *
+ * In Docker two-container deployments, `runner` has its own container rootfs and
+ * cannot read `server`'s `/usr/local/bin/pa-holder`; staging into the shared
+ * socket volume lets `runner` both `execve` it in place and boot it on future
+ * container restarts via `pa-holder-runner`.
+ */
+export function stageHolderBinaryInSocketVolume(
+  srcPath: string,
+  socketPath: string,
+  version: string,
+): string {
+  const safeVersion = version.trim().replace(/[^0-9A-Za-z._+-]/g, '');
+  if (!safeVersion) {
+    throw new Error(`Invalid holder version for volume staging: ${JSON.stringify(version)}`);
+  }
+  const binDir = path.join(path.dirname(socketPath), 'bin');
+  const destPath = path.join(binDir, `pa-holder-${safeVersion}`);
+  atomicCopyExecutable(srcPath, destPath, 0o700, 0o700);
+  return destPath;
+}
+
+/**
+ * PA-293: Computes how many releases the Docker `runner` container image is
+ * behind the `server` container image (informational only; PA never touches
+ * the Docker socket).
+ *
+ * Returns `null` when `runnerImageVersion` is absent or unparseable, `0` when
+ * the runner image is current or newer, or a positive integer release count
+ * when behind.
+ */
+export function computeRunnerImageReleasesBehind(
+  serverVersion: string,
+  runnerImageVersion: string | null | undefined,
+): number | null {
+  if (!runnerImageVersion) return null;
+  const s = parseSemver(serverVersion);
+  const r = parseSemver(runnerImageVersion);
+  if (!s || !r) return null;
+  const cmp = compareSemver(serverVersion, runnerImageVersion);
+  if (cmp === null || cmp <= 0) return 0;
+  if (s.major === r.major && s.minor === r.minor) {
+    return Math.max(1, s.patch - r.patch);
+  }
+  if (s.major === r.major) {
+    return Math.max(1, s.minor - r.minor);
+  }
+  return Math.max(1, s.major - r.major);
 }
 
 /**

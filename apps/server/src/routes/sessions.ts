@@ -50,7 +50,7 @@ import { tmuxAdoptionUnavailableMessage } from '../capabilities/host-profile.js'
 import { auditConfigChange, resolveWorkspaceCwdOrReply } from './shared.js';
 
 export const sessionRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, localCommands, durableTurns } =
+  const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, localCommands, durableTurns, holder } =
     app.pocket;
   /** PA-199 (Round 9 R9-2): single-flight guard per kept prompt id so double-clicks cannot spawn two continuation sessions. */
   const continuingPrompts = new Set<string>();
@@ -127,7 +127,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
           // every other copy on the host. Filesystem reads only — no
           // subprocess — so it stays inside the budget `available` already
           // spends on this route.
-          ...agentBinaryReport(agent.id, agents.get(agent.id)?.bin),
+          ...agentBinaryReport(agent.id, agents.get(agent.id)?.bin, undefined, holder),
         };
       }),
     };
@@ -222,18 +222,15 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
    * on each row is where that surfaces.
    */
   app.post('/api/agents/refresh', async () => {
-    // PA-68 folds the authentication probe into the same explicit action
-    // rather than adding a second button or a background poller. The two are
-    // independent (a model catalog says nothing about credentials — see
-    // `probeClaudeModels`, which deliberately never sends a turn), they answer
-    // the same question an operator is asking when they press Refresh, and
-    // running them together keeps `GET /api/agents` free of subprocesses.
-    // PA-90 also refreshes installed agent CLI versions and update availability.
-    // All are best-effort per agent and none can fail this route.
+    // PA-293: Refresh runner executable resolution snapshot before probing so
+    // availability, versions, auth states, and binary paths match the runner.
+    if (holder.isAvailable()) {
+      await holder.refreshRunnerExecutables([...agents.allBins(), 'npm']);
+    }
     await Promise.all([
       sessions.refreshAgentCatalogs(),
-      refreshAgentAuthStates(db, agents),
-      refreshAgentVersions(db, agents),
+      refreshAgentAuthStates(db, agents, holder),
+      refreshAgentVersions(db, agents, undefined, holder),
       refreshHardwareProbe(),
     ]);
     return listAgentsWithCache();

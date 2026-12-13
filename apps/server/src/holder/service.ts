@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import {
   isCustomClaudeProviderId,
   type HolderLastUpgradeInfo,
@@ -8,8 +9,20 @@ import {
   type SessionHolderDirectReason,
   type SessionTransport,
 } from '@pocketagent/protocol';
+import {
+  findExecutableCandidates,
+  installPrefixBinDirs,
+  type ExecutableCandidate,
+} from '../agents/registry.js';
 import { readSetting, writeSetting, type Db } from '../db/index.js';
+import { VERSION } from '../version.js';
 import { HolderClient } from './client.js';
+import {
+  RunnerExecutableResolver,
+  type HolderCommandResult,
+  type RunnerEnvSnapshot,
+} from './exec-resolver.js';
+import { sanitizeHolderEnv } from './jsonrpc-process.js';
 import {
   HolderError,
   HolderProtocolError,
@@ -24,12 +37,14 @@ import {
 } from './spawned-process.js';
 import {
   atomicCopyExecutable,
+  computeRunnerImageReleasesBehind,
   isNewerHolderVersion,
   probeBinaryVersion,
   resolveDefaultInstalledHolderBinary,
   resolveDefaultShippedHolderBinary,
   restartHolderViaSupervisor,
   runBinarySelfTest,
+  stageHolderBinaryInSocketVolume,
   verifyShippedBinaryChecksum,
 } from './upgrade.js';
 
@@ -101,6 +116,8 @@ export interface HolderServiceOptions {
   reconnectTimeoutMs?: number;
   /** PA-292: Injectable idle-restart hook (test seam / custom supervisor). */
   idleRestartHolder?: () => Promise<{ restarted: boolean; reason?: string }>;
+  /** PA-293: Server image/app semver override for runner image lag calculation (defaults to `VERSION`). */
+  serverVersion?: string;
   logger?: HolderServiceLogger;
 }
 
@@ -111,9 +128,27 @@ interface CachedProbe {
   protocol: ProtocolRange | null;
   negotiatedProtocol: number | null;
   supportsInPlaceUpgrade: boolean;
+  supportsPty: boolean;
+  runnerImageVersion: string | null;
   pid: number | null;
   processCount: number;
   error: string | null;
+}
+
+export interface HolderRunOneShotOptions {
+  argv: string[];
+  cwd: string;
+  /**
+   * Optional explicit environment map (sanitized to strip `POCKETAGENT_*`).
+   * Omit to inherit the runner's own environment (`PATH`, `HOME`, `AGENT_IMAGE_HOME`).
+   */
+  env?: Record<string, string>;
+  timeoutMs: number;
+  label: string;
+  /** Maximum stdout/stderr bytes captured in memory (default 64 KiB). */
+  captureCap?: number;
+  /** Optional live output callback (receives interleaved stdout + stderr chunks). */
+  onOutput?: (chunk: string) => void;
 }
 
 export interface StopAllHeldResult {
@@ -200,7 +235,11 @@ export class HolderService {
   private readonly idlePollIntervalMs: number;
   private readonly reconnectTimeoutMs: number;
   private readonly idleRestartHolderFn?: () => Promise<{ restarted: boolean; reason?: string }>;
+  private readonly serverVersion: string;
   private readonly logger?: HolderServiceLogger;
+
+  /** PA-293: Cached executable resolution snapshot queried from inside the runner. */
+  readonly executables = new RunnerExecutableResolver();
 
   private loggedUnreachable = false;
   private loggedReady = false;
@@ -212,6 +251,8 @@ export class HolderService {
     protocol: null,
     negotiatedProtocol: null,
     supportsInPlaceUpgrade: false,
+    supportsPty: false,
+    runnerImageVersion: null,
     pid: null,
     processCount: 0,
     error: null,
@@ -243,6 +284,7 @@ export class HolderService {
     this.idlePollIntervalMs = opts.idlePollIntervalMs ?? 10_000;
     this.reconnectTimeoutMs = opts.reconnectTimeoutMs ?? 5_000;
     this.idleRestartHolderFn = opts.idleRestartHolder;
+    this.serverVersion = opts.serverVersion ?? VERSION;
     this.logger = opts.logger;
     this.lastUpgrade = readPersistedLastUpgrade(opts.db);
   }
@@ -271,6 +313,25 @@ export class HolderService {
     return this.configured && this.cached.reachable && this.cached.compatible;
   }
 
+  /** PA-293: true when the connected holder advertises protocol v3 PTY support. */
+  get supportsPty(): boolean {
+    return this.isAvailable() && this.cached.supportsPty;
+  }
+
+  /** PA-293: container image version reported by Docker `runner` (`--image-version`), or null. */
+  get runnerImageVersion(): string | null {
+    return this.cached.runnerImageVersion;
+  }
+
+  /** PA-293: true when connected to a Docker `runner` container (`--image-version` set). */
+  get isContainerRunner(): boolean {
+    return this.isAvailable() && this.cached.runnerImageVersion !== null;
+  }
+
+  getRunnerEnv(): RunnerEnvSnapshot {
+    return this.executables.getEnv();
+  }
+
   getUpgradeStatus(): HolderUpgradeStatus {
     return {
       shippedVersion: this.resolvedShippedVersion,
@@ -291,6 +352,10 @@ export class HolderService {
       upgradeStatus.lastUpgrade !== null ||
       upgradeStatus.shippedVersion !== null ||
       upgradeStatus.pending;
+    const runnerImageReleasesBehind = computeRunnerImageReleasesBehind(
+      this.serverVersion,
+      this.cached.runnerImageVersion,
+    );
 
     return {
       configured: this.configured,
@@ -304,6 +369,13 @@ export class HolderService {
       ...(this.orphanProcessIds.size > 0 ? { orphanCount: this.orphanProcessIds.size } : {}),
       ...(this.cached.error !== null ? { error: this.cached.error } : {}),
       ...(includeUpgrade ? { upgrade: upgradeStatus } : {}),
+      ...(this.cached.supportsPty ? { supportsPty: true } : {}),
+      ...(this.cached.runnerImageVersion !== null
+        ? {
+            runnerImageVersion: this.cached.runnerImageVersion,
+            runnerImageReleasesBehind,
+          }
+        : {}),
     };
   }
 
@@ -321,6 +393,8 @@ export class HolderService {
         protocol: null,
         negotiatedProtocol: null,
         supportsInPlaceUpgrade: false,
+        supportsPty: false,
+        runnerImageVersion: null,
         pid: null,
         processCount: 0,
         error: null,
@@ -356,6 +430,8 @@ export class HolderService {
           protocol: err.compatibility.hostRange,
           negotiatedProtocol: null,
           supportsInPlaceUpgrade: false,
+          supportsPty: false,
+          runnerImageVersion: null,
           pid: null,
           processCount: 0,
           error: err.message,
@@ -368,6 +444,8 @@ export class HolderService {
           protocol: null,
           negotiatedProtocol: null,
           supportsInPlaceUpgrade: false,
+          supportsPty: false,
+          runnerImageVersion: null,
           pid: null,
           processCount: 0,
           error: err instanceof Error ? err.message : String(err),
@@ -399,6 +477,8 @@ export class HolderService {
       protocol: hello.protocol,
       negotiatedProtocol: hello.negotiatedProtocol,
       supportsInPlaceUpgrade: hello.supportsInPlaceUpgrade,
+      supportsPty: hello.supportsPty,
+      runnerImageVersion: hello.runnerImageVersion,
       pid: hello.pid,
       processCount: hello.processCount,
       error: null,
@@ -547,12 +627,31 @@ export class HolderService {
       (this.cached.negotiatedProtocol ?? 1) >= 2 && this.cached.supportsInPlaceUpgrade;
 
     if (canInPlace) {
+      // PA-293: Stage the shipped binary into the shared socket volume
+      // (`<socketDir>/bin/pa-holder-<version>`, mode 0700, owned by current uid)
+      // so both native and Docker two-container (`runner` + `server`) deployments
+      // share the exact path and satisfy the holder's ownership/permission checks.
+      let upgradePath = binPath;
+      let stagedInVolume = false;
+      try {
+        upgradePath = stageHolderBinaryInSocketVolume(binPath, this.socketPath, shippedVersion);
+        stagedInVolume = true;
+      } catch (stageErr) {
+        this.logger?.warn(
+          {
+            socketPath: this.socketPath,
+            error: stageErr instanceof Error ? stageErr.message : String(stageErr),
+          },
+          'could not stage pa-holder into socket volume; attempting direct upgrade path',
+        );
+      }
+
       let client: HolderClient | null = null;
       try {
         client = await HolderClient.connect(this.socketPath, { timeoutMs: this.probeTimeoutMs });
         const helloBefore = await client.hello();
         const prevPid = helloBefore.pid;
-        const result = await client.upgrade(binPath);
+        const result = await client.upgrade(upgradePath);
         client.close();
         client = null;
 
@@ -632,6 +731,13 @@ export class HolderService {
 
         // Self-test failure or invalid binary: NEVER restart into a broken binary!
         if (code === 'self_test_failed' || code === 'invalid_binary') {
+          if (stagedInVolume) {
+            try {
+              fs.unlinkSync(upgradePath);
+            } catch {
+              // Best-effort cleanup so a refused binary is never left in the socket volume.
+            }
+          }
           this.pendingUpgrade = true;
           this.pendingState = 'refused';
           this.pendingReason = message;
@@ -735,6 +841,20 @@ export class HolderService {
       this.pendingReason = `Holder upgrade pending until idle (${runningVersion} → ${shippedVersion}; ${liveCount} live ${liveCount === 1 ? 'process' : 'processes'}). ${fallbackReason}`;
       this.startIdleUpgradeWatcher();
       return { upgraded: false, pendingState: 'pending_until_idle', reason: this.pendingReason };
+    }
+
+    // PA-293: Stage into the socket volume (`<socketDir>/bin/pa-holder-<version>`)
+    // so a Docker `runner` restarting via `pa-holder-runner` boots the new binary.
+    try {
+      stageHolderBinaryInSocketVolume(shippedBinPath, this.socketPath, shippedVersion);
+    } catch (stageErr) {
+      this.logger?.warn(
+        {
+          socketPath: this.socketPath,
+          error: stageErr instanceof Error ? stageErr.message : String(stageErr),
+        },
+        'could not stage pa-holder into socket volume for idle restart',
+      );
     }
 
     // Stage the verified binary at the supervisor's ExecStart path before restarting.
@@ -971,6 +1091,24 @@ export class HolderService {
   }
 
   /**
+   * PA-293: Whether a new non-adopted terminal session should run through
+   * `pa-holder` PTY mode (`HolderPtyBackend`) rather than `DirectPtyBackend`
+   * or `TmuxBackend`.
+   *
+   * - Native `tmux` deployments always keep `tmux`.
+   * - Docker two-container deployments (`isContainerRunner === true`, or
+   *   explicit `POCKETAGENT_HOLDER_TERMINALS=true`) route terminal sessions
+   *   through `pa-holder` PTY mode when the holder advertises protocol v3
+   *   `supportsPty` and `keepAgentsRunningAcrossRestarts` is enabled.
+   */
+  shouldUseForTerminals(backendId: string, explicitFlag = false): boolean {
+    if (backendId === 'tmux') return false;
+    if (!this.supportsPty) return false;
+    if (!this.isEnabledFn()) return false;
+    return explicitFlag || this.isContainerRunner;
+  }
+
+  /**
    * Decides whether a brand-new session for `(engineId, transport)` should
    * spawn through `pa-holder` (held) or directly under PocketAgent (direct).
    *
@@ -1065,6 +1203,182 @@ export class HolderService {
     } finally {
       client?.close();
     }
+  }
+
+  /**
+   * PA-293: Execute a short-lived non-interactive command inside `pa-holder`
+   * (`mode: 'pipe'`) and wait for exit, cleaning up the holder record via `forget`.
+   *
+   * Used for agent version probes, auth probes, executable resolution,
+   * installers, and `claude update` so Settings reports and mutates what the
+   * runner container will actually execute.
+   */
+  async runOneShot(opts: HolderRunOneShotOptions): Promise<HolderCommandResult> {
+    if (!this.socketPath) {
+      return {
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        startError: 'Session holder is not configured on this host.',
+      };
+    }
+
+    const captureCap = opts.captureCap ?? 64 * 1024;
+    let client: HolderClient | null = null;
+    let holderProcId: string | null = null;
+    try {
+      client = await HolderClient.connect(this.socketPath, {
+        timeoutMs: Math.min(this.probeTimeoutMs, Math.max(1_000, opts.timeoutMs)),
+      });
+      await client.hello();
+
+      const spawnRes = await client.spawn({
+        argv: opts.argv,
+        ...(opts.env !== undefined ? { env: sanitizeHolderEnv(opts.env) } : {}),
+        cwd: opts.cwd,
+        mode: 'pipe',
+        label: opts.label,
+      });
+      holderProcId = spawnRes.id;
+
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+
+      const exitResult = await new Promise<{ exitCode: number | null; signal: string | null }>(
+        (resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            unsubEvent();
+            unsubClose();
+            fn();
+          };
+
+          const timer = setTimeout(() => {
+            timedOut = true;
+            if (client && holderProcId) {
+              void client.signal(holderProcId, 'SIGKILL').catch(() => undefined);
+            }
+            finish(() => resolve({ exitCode: null, signal: 'SIGKILL' }));
+          }, opts.timeoutMs);
+          timer.unref?.();
+
+          const unsubEvent = client!.onEvent((ev) => {
+            if (ev.event === 'upgrade_starting' || ev.id !== holderProcId) return;
+            if (ev.event === 'output') {
+              const text = ev.data.toString('utf8');
+              if (ev.stream === 'stderr') {
+                if (stderr.length < captureCap) stderr += text.slice(0, captureCap - stderr.length);
+              } else {
+                if (stdout.length < captureCap) stdout += text.slice(0, captureCap - stdout.length);
+              }
+              opts.onOutput?.(text);
+            } else if (ev.event === 'exit') {
+              finish(() => resolve({ exitCode: ev.exitCode, signal: ev.signal }));
+            }
+          });
+
+          const unsubClose = client!.onClose((err) => {
+            finish(() =>
+              reject(err ?? new HolderError('socket_closed', 'Holder socket closed during command')),
+            );
+          });
+
+          void client!
+            .attach(holderProcId!, 0)
+            .then((attachInfo) => {
+              if (attachInfo.exited) {
+                // `exit` event is delivered right after `replay_end` by pa-holder.
+                return;
+              }
+              return client!.eof(holderProcId!).catch(() => undefined);
+            })
+            .catch((err) => {
+              finish(() => reject(err instanceof Error ? err : new Error(String(err))));
+            });
+        },
+      );
+
+      if (holderProcId && !timedOut) {
+        await client.forget(holderProcId).catch(() => undefined);
+      } else if (holderProcId) {
+        // Give SIGKILL a moment, then best-effort forget.
+        void this.forgetProcess(holderProcId);
+      }
+
+      return {
+        stdout,
+        stderr,
+        exitCode: exitResult.exitCode,
+        signal: exitResult.signal,
+        timedOut,
+        startError: null,
+      };
+    } catch (err) {
+      return {
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        startError: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      client?.close();
+    }
+  }
+
+  /**
+   * PA-293: Refreshes the cached runner executable resolution snapshot by
+   * probing inside `pa-holder` (`runner`). No-op when the holder is unavailable.
+   */
+  async refreshRunnerExecutables(bins: readonly string[]): Promise<boolean> {
+    if (!this.isAvailable()) {
+      this.executables.clear();
+      return false;
+    }
+    const ok = await this.executables.refresh(
+      (opts) => this.runOneShot(opts),
+      bins,
+      installPrefixBinDirs(),
+    );
+    if (!ok) {
+      this.logger?.warn({}, 'could not refresh runner executable snapshot from pa-holder');
+    }
+    return ok;
+  }
+
+  /**
+   * PA-293: Resolves executable candidates for `bin` using the runner snapshot
+   * when available, falling back to local filesystem lookup otherwise.
+   *
+   * In a Docker two-container split (`isContainerRunner === true`), once the
+   * runner has been probed, a missing binary in the runner snapshot is treated
+   * as genuinely absent (`[]`) rather than falling back to the server container's
+   * `/usr/local/bin` or `/opt/pocketagent-agents`!
+   */
+  resolveExecutableCandidates(bin: string): ExecutableCandidate[] {
+    if (this.isAvailable() && this.executables.isProbed) {
+      const cached = this.executables.findCandidates(bin);
+      if (cached !== null) return cached;
+      // For a container runner, only fall back locally for non-catalog explicit paths
+      // that weren't in the probed list? No — if a bare name wasn't probed yet, fall back locally
+      // on native; in a container runner, unprobed explicit paths may still be tested locally.
+    }
+    return findExecutableCandidates(bin);
+  }
+
+  /**
+   * PA-293: Resolves the winning executable path for `bin` (runner-first when
+   * connected to `pa-holder`, local fallback otherwise).
+   */
+  resolveExecutable(bin: string): string | null {
+    return this.resolveExecutableCandidates(bin)[0]?.path ?? null;
   }
 
   /**

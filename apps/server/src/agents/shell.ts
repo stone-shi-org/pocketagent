@@ -114,7 +114,10 @@ export function resolveDefaultShell(
  * An interactive shell session. Uses shell-family-aware flags so POSIX shells
  * get `-i`, PowerShell gets `-NoLogo`, and `cmd.exe` gets no flags.
  */
-export function createShellAdapter(shellPath: string): AgentAdapter {
+export function createShellAdapter(
+  shellPath: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   const label = path.win32.basename(shellPath) || shellPath;
   return {
     id: 'shell',
@@ -131,7 +134,7 @@ export function createShellAdapter(shellPath: string): AgentAdapter {
     bin: shellPath,
 
     isAvailable() {
-      return resolveExecutable(shellPath) !== null;
+      return resolveBin(shellPath) !== null;
     },
   };
 }

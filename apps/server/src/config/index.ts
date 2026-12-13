@@ -232,6 +232,13 @@ const RawEnv = z.object({
    * `SETTINGS_FIELDS`, never writable over HTTP/MCP).
    */
   POCKETAGENT_HOLDER_SHIPPED_BIN: z.string().optional(),
+  /**
+   * PA-293: Route terminal sessions through `pa-holder` PTY mode when
+   * `POCKETAGENT_BACKEND=direct`. Automatically enabled when connected to a
+   * Docker `runner` container (`--image-version` present); native `tmux`
+   * deployments always keep tmux. Strictly boot-time only.
+   */
+  POCKETAGENT_HOLDER_TERMINALS: z.enum(['true', 'false']).optional(),
 
   POCKETAGENT_TMUX_SESSION_SCOPE_SLICE: z.string().default(''),
 });
@@ -482,6 +489,11 @@ export interface Config {
    * `settings` (`upgrade_holder_automatically`); human-only.
    */
   upgradeHolderAutomatically: boolean;
+  /**
+   * PA-293: Route terminal sessions through `pa-holder` PTY mode when backend
+   * is `direct` (auto-enabled for Docker `runner` containers; native keeps tmux).
+   */
+  holderTerminals?: boolean;
 }
 
 const MIN_TOKEN_LENGTH = 24;
@@ -1050,5 +1062,6 @@ export function loadConfig(
     keepAgentsRunningAcrossRestarts: true,
     holderShippedBin: e.POCKETAGENT_HOLDER_SHIPPED_BIN?.trim() || null,
     upgradeHolderAutomatically: true,
+    holderTerminals: e.POCKETAGENT_HOLDER_TERMINALS === 'true',
   };
 }

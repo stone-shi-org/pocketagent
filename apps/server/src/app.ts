@@ -376,6 +376,7 @@ export interface BuildAppOptions {
       | 'idlePollIntervalMs'
       | 'reconnectTimeoutMs'
       | 'idleRestartHolder'
+      | 'serverVersion'
     >
   >;
   /**
@@ -697,6 +698,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // or unreachable falls back cleanly to direct spawn without failing boot.
   // Automatic in-place upgrade runs BEFORE `sessions.reattachHeldSessions()`
   // so PA reattaches straight to the upgraded holder (keeping live children).
+  setAgentInstallPrefixSource(() => [config.agentInstallPrefix]);
   const holder = new HolderService({
     socketPath: config.holderSocket ?? null,
     isEnabled: () => config.keepAgentsRunningAcrossRestarts,
@@ -708,9 +710,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   await holder.probe();
   await holder.maybeAutoUpgradeOnBoot();
-  // `plannerChats` itself is constructed further down, once `sessions`,
-  // `conversations`, and the transcript stores it needs for read-only tools
-  // (PA-6 phase 3) exist.
 
   const agents = createDefaultRegistry({
     shell: config.shell,
@@ -719,8 +718,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     opencodeBin: config.opencodeBin,
     codexBin: config.codexBin,
     piBin: config.piBin,
+    resolveExecutable: (bin) =>
+      holder.isAvailable() ? holder.resolveExecutable(bin) : resolveExecutable(bin),
   });
   for (const adapter of options.extraAgents ?? []) agents.register(adapter);
+  if (holder.isAvailable()) {
+    await holder.refreshRunnerExecutables([...agents.allBins(), 'npm']);
+  }
 
   // PA-28: user-managed Claude Code provider variants, replacing the two that
   // used to be built here from `config.claudeProviders`. Constructing the store
@@ -860,6 +864,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     fleetMcp: () => fleetMcp.credential(),
     voiceSpokenSummaryEnabled: () => config.voiceSpokenSummaryEnabled,
     holder,
+    holderTerminals: config.holderTerminals === true,
   });
   if (sessions.getGlobalSkipPermissions()) {
     app.log.warn(
@@ -1099,7 +1104,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // know the live one to demote it from wherever PATH put it — see
   // `installPrefixBinDirs`. A closure over the live config for the same
   // no-restart reason as `installPrefix` below.
-  setAgentInstallPrefixSource(() => [config.agentInstallPrefix]);
   const agentInstall = new AgentInstallService({
     db,
     agents,
@@ -1107,6 +1111,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.agentInstallRunner ? { runner: options.agentInstallRunner } : {}),
     ...(options.agentInstallFetchScript ? { fetchScript: options.agentInstallFetchScript } : {}),
     ...(options.agentInstallPlatform ? { platform: options.agentInstallPlatform } : {}),
+    holder,
     logger: app.log,
   });
 

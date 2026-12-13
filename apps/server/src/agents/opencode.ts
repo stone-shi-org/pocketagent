@@ -19,7 +19,10 @@ import { resolveExecutable } from './registry.js';
  * adapter's structured transport through `OpencodeSession`/
  * `OpencodeServerManager` instead of the Claude Agent SDK.
  */
-export function createOpencodeAdapter(bin: string): AgentAdapter {
+export function createOpencodeAdapter(
+  bin: string,
+  resolveBin: (name: string) => string | null = resolveExecutable,
+): AgentAdapter {
   return {
     id: 'opencode',
     displayName: 'opencode',
@@ -153,7 +156,7 @@ export function createOpencodeAdapter(bin: string): AgentAdapter {
     },
 
     isAvailable() {
-      return resolveExecutable(bin) !== null;
+      return resolveBin(bin) !== null;
     },
   };
 }

@@ -31,6 +31,7 @@
     "//docker": "PA-64. `docker/build.sh` is the entry point rather than a bare `docker build` because it is what reads docker/agent-versions.env (the single source of truth for the pinned agent CLI versions, shared with CI) and what stamps POCKETAGENT_BUILD_VERSION into both the server and the web bundle.",
     "docker:build": "docker/build.sh",
     "demo:docker": "pnpm -F @pocketagent/server exec node scripts/docker-smoke.mjs",
+    "demo:docker-holder": "pnpm -F @pocketagent/server exec node scripts/docker-holder-demo.mjs",
     "demo:protocol": "pnpm -F @pocketagent/server exec node scripts/e2e-demo.mjs",
     "demo:browser": "pnpm -F @pocketagent/server exec node scripts/browser-demo.mjs",
     "demo:agent": "pnpm -F @pocketagent/server exec node scripts/agent-demo.mjs",

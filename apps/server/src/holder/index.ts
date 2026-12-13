@@ -16,6 +16,7 @@ export {
   type HolderProcessSummary,
   type HolderProtocolCompatibility,
   type HolderReplayEndEvent,
+  type HolderResizeResponse,
   type HolderShutdownResponse,
   type HolderSignalName,
   type HolderSignalResponse,
@@ -34,6 +35,7 @@ export {
 export {
   HolderService,
   SUPPORTED_HOLDER_ENGINES,
+  type HolderRunOneShotOptions,
   type HolderServiceLogger,
   type HolderServiceOptions,
   type HolderUpgradeOutcome,
@@ -41,8 +43,15 @@ export {
   type StopAllHeldResult,
 } from './service.js';
 export {
+  RunnerExecutableResolver,
+  type HolderCommandResult,
+  type HolderOneShotFn,
+  type RunnerEnvSnapshot,
+} from './exec-resolver.js';
+export {
   atomicCopyExecutable,
   compareSemver,
+  computeRunnerImageReleasesBehind,
   detectHolderPlatformTag,
   isNewerHolderVersion,
   parseChecksumSidecar,
@@ -53,6 +62,7 @@ export {
   resolveDefaultShippedHolderBinary,
   restartHolderViaSupervisor,
   runBinarySelfTest,
+  stageHolderBinaryInSocketVolume,
   verifyShippedBinaryChecksum,
   type BinarySelfTestResult,
   type ParsedSemver,

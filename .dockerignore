@@ -53,3 +53,8 @@ coverage/
 # digest list or test report inside a layer is just misleading.
 test-reports/
 release-digests.txt
+
+# Rust holder build artifacts — Docker builds its own static musl binary for
+# the target platform inside the `holder-build` stage (PA-293).
+holder/target/
+holder-artifacts/

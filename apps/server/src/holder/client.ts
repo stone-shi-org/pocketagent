@@ -7,6 +7,7 @@ import {
   type HolderAttachResponse,
   type HolderHelloResponse,
   type HolderProcessSummary,
+  type HolderResizeResponse,
   type HolderShutdownResponse,
   type HolderSignalName,
   type HolderSignalResponse,
@@ -154,6 +155,11 @@ export class HolderClient {
       supportsInPlaceUpgrade:
         compat.negotiatedVersion >= 2 && Boolean(res.supportsInPlaceUpgrade),
       lastUpgrade,
+      supportsPty: compat.negotiatedVersion >= 3 && Boolean(res.supportsPty),
+      runnerImageVersion:
+        compat.negotiatedVersion >= 3 && typeof res.runnerImageVersion === 'string' && res.runnerImageVersion.trim() !== ''
+          ? res.runnerImageVersion.trim()
+          : null,
     };
   }
 
@@ -164,6 +170,8 @@ export class HolderClient {
       ...(params.env !== undefined ? { env: params.env } : {}),
       cwd: params.cwd,
       mode: params.mode ?? 'pipe',
+      ...(params.cols !== undefined ? { cols: params.cols } : {}),
+      ...(params.rows !== undefined ? { rows: params.rows } : {}),
       ...(params.label !== undefined ? { label: params.label } : {}),
     });
     return {
@@ -171,6 +179,16 @@ export class HolderClient {
       pid: Number(res.pid),
       label: typeof res.label === 'string' ? res.label : null,
       seq: Number(res.seq ?? 0),
+    };
+  }
+
+  /** Protocol v3: resize a PTY-mode process via `TIOCSWINSZ`. */
+  async resize(id: string, cols: number, rows: number): Promise<HolderResizeResponse> {
+    const res = await this.rpc({ op: 'resize', id, cols, rows });
+    return {
+      id: String(res.id),
+      cols: Number(res.cols ?? cols),
+      rows: Number(res.rows ?? rows),
     };
   }
 

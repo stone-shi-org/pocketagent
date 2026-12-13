@@ -40,6 +40,7 @@ import {
 import type { AgentRegistry } from './registry.js';
 import { deriveSetupState, probeAgentAuth } from './auth-probe.js';
 import { probeAndRecordAgentVersion } from './version-probe.js';
+import type { HolderService } from '../holder/index.js';
 import { killProcessTree, type ProcessTreeLogger } from '../process-tree.js';
 
 /**
@@ -197,9 +198,26 @@ export class AgentInstallService {
       lookupOptions?: ExecutableLookupOptions;
       /** Override home writability preflight options (injectable for tests). */
       homeWritabilityOptions?: HomeWritabilityOptions;
+      /** PA-293: Optional session holder so installs, updates (`claude update`), and probes run inside the runner. */
+      holder?: HolderService;
       logger?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
     },
   ) {}
+
+  private get useHolderRunner(): boolean {
+    return this.deps.runner === undefined && this.deps.holder?.isAvailable() === true;
+  }
+
+  private findCandidates(bin: string) {
+    if (this.deps.lookupOptions === undefined && this.deps.holder?.isAvailable()) {
+      return this.deps.holder.resolveExecutableCandidates(bin);
+    }
+    return findExecutableCandidates(bin, this.lookupOpts);
+  }
+
+  private resolveBin(bin: string): string | null {
+    return this.findCandidates(bin)[0]?.path ?? null;
+  }
 
   private get platform(): NodeJS.Platform {
     return this.deps.platform ?? process.platform;
@@ -320,10 +338,10 @@ export class AgentInstallService {
   private planFor(id: InstallableAgentId, entry: CatalogEntry, action: InstallAgentAction): InstallPlan {
     const opts = this.lookupOpts;
     const p = this.pathMod;
-    const npmCommand = this.deps.npmBin ?? resolveExecutable('npm', opts) ?? 'npm';
+    const npmCommand = this.deps.npmBin ?? this.resolveBin('npm') ?? 'npm';
 
     if (action === 'remove-prefix-copy') {
-      const copy = prefixCopyOf(entry.binName, opts);
+      const copy = prefixCopyOf(entry.binName, opts, this.deps.lookupOptions === undefined ? this.deps.holder : undefined);
       if (copy === null || entry.legacyNpmPackage === null) {
         throw new AgentInstallError(
           `There is no ${entry.displayName} copy in an install prefix (${installPrefixBinDirs(opts).join(', ')}) to remove.`,
@@ -360,13 +378,23 @@ export class AgentInstallService {
       };
     }
 
-    const officialEnv = { ...entry.env, PATH: officialInstallerPath(this.platform, opts) };
+    const runnerEnvPath =
+      this.deps.lookupOptions === undefined && this.deps.holder?.isAvailable()
+        ? (this.deps.holder.getRunnerEnv().path ?? undefined)
+        : undefined;
+    const officialEnv = {
+      ...entry.env,
+      PATH: officialInstallerPath(
+        this.platform,
+        runnerEnvPath !== undefined ? { ...opts, envPath: runnerEnvPath } : opts,
+      ),
+    };
     if (action === 'update' && entry.update.kind === 'binary') {
       // The copy that runs, and only if it is the official one: updating a
       // stray copy in place would "succeed" and leave the official install —
       // the one a human's shell runs — exactly as stale as before. With no
       // official copy yet, an update is a fresh official install.
-      const running = findExecutableCandidates(entry.binName, opts)[0];
+      const running = this.findCandidates(entry.binName)[0];
       if (running !== undefined && isOfficialInstallPath(id, running.realPath, this.platform)) {
         return {
           kind: 'exec',
@@ -404,7 +432,12 @@ export class AgentInstallService {
       });
     };
 
-    const runner = this.deps.runner ?? createDefaultRunner(this.deps.logger);
+    const useHolder = this.useHolderRunner;
+    const runner =
+      this.deps.runner ??
+      (useHolder && this.deps.holder
+        ? createHolderInstallRunner(this.deps.holder, job.id)
+        : createDefaultRunner(this.deps.logger));
     let scriptDir: string | null = null;
     try {
       let command: string;
@@ -417,7 +450,16 @@ export class AgentInstallService {
         if ('error' in fetched) {
           job.error = fetched.error;
         } else {
-          scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketagent-installer-'));
+          // PA-293: When running the installer through `pa-holder` (Docker two-container
+          // split), `/tmp` is NOT shared between `server` and `runner`; stage the
+          // downloaded script inside the shared holder socket directory instead.
+          let stagingBase = os.tmpdir();
+          if (useHolder && this.deps.holder?.socketPath) {
+            const sharedTmp = path.join(path.dirname(this.deps.holder.socketPath), 'tmp');
+            fs.mkdirSync(sharedTmp, { recursive: true, mode: 0o700 });
+            stagingBase = sharedTmp;
+          }
+          scriptDir = fs.mkdtempSync(path.join(stagingBase, 'pocketagent-installer-'));
           const file = path.join(scriptDir, scriptFileName);
           fs.writeFileSync(file, fetched.body, { mode: 0o600 });
           const sha256 = createHash('sha256').update(fetched.body).digest('hex');
@@ -474,7 +516,16 @@ export class AgentInstallService {
           const tail = outputTail(job.log.replayAfter(0).data);
           if (tail !== '') job.error = `${job.error} Last output: ${tail}`;
         }
-        if (job.error === null) job.error = this.verify(job, entry, emitLog);
+        if (job.error === null) {
+          if (this.deps.holder?.isAvailable()) {
+            await this.deps.holder.refreshRunnerExecutables([
+              entry.binName,
+              'npm',
+              ...this.deps.agents.allBins(),
+            ]);
+          }
+          job.error = this.verify(job, entry, emitLog);
+        }
       }
     } finally {
       if (scriptDir !== null) fs.rmSync(scriptDir, { recursive: true, force: true });
@@ -491,9 +542,9 @@ export class AgentInstallService {
     if (job.state === 'succeeded' && job.action !== 'remove-prefix-copy') {
       const adapter = this.deps.agents.get(job.id);
       if (adapter !== undefined) {
-        const result = await probeAgentAuth(adapter);
+        const result = await probeAgentAuth(adapter, this.deps.holder);
         recordAgentAuthProbe(this.deps.db, job.id, result);
-        await probeAndRecordAgentVersion(this.deps.db, adapter);
+        await probeAndRecordAgentVersion(this.deps.db, adapter, undefined, this.deps.holder);
       }
     }
 
@@ -521,14 +572,14 @@ export class AgentInstallService {
     if (job.action === 'remove-prefix-copy') {
       const prefix = job.plan.kind === 'exec' ? job.plan.removePrefix : undefined;
       const prefixBin = prefix !== undefined ? normalizeDir(p.join(prefix, 'bin'), this.platform, p) : null;
-      const left = findExecutableCandidates(entry.binName, opts).find(
+      const left = this.findCandidates(entry.binName).find(
         (c) => prefixBin !== null && normalizeDir(p.dirname(c.path), this.platform, p) === prefixBin,
       );
       return left === undefined
         ? null
         : `npm uninstall finished, but ${left.path} is still there. Remove it by hand.`;
     }
-    const candidates = findExecutableCandidates(entry.binName, opts);
+    const candidates = this.findCandidates(entry.binName);
     const running = candidates[0];
     if (running === undefined) {
       return `${describeCommand(job)} finished, but "${entry.binName}" is not in any directory this server searches (${executableSearchDirs(opts).join(p.delimiter)}).`;
@@ -760,11 +811,16 @@ export function officialInstallerPath(
 function prefixCopyOf(
   binName: string,
   opts?: ExecutableLookupOptions,
+  holder?: HolderService,
 ): { path: string; realPath: string } | null {
   const platform = opts?.platform ?? process.platform;
   const p = opts?.pathModule ?? path;
   const prefixBins = new Set(installPrefixBinDirs(opts).map((d) => normalizeDir(d, platform, p)));
-  return findExecutableCandidates(binName, opts).find((c) => prefixBins.has(normalizeDir(p.dirname(c.path), platform, p))) ?? null;
+  const candidates =
+    opts === undefined && holder?.isAvailable()
+      ? holder.resolveExecutableCandidates(binName)
+      : findExecutableCandidates(binName, opts);
+  return candidates.find((c) => prefixBins.has(normalizeDir(p.dirname(c.path), platform, p))) ?? null;
 }
 
 /**
@@ -782,17 +838,23 @@ export function agentBinaryReport(
   agentId: string,
   bin: string | undefined,
   opts?: ExecutableLookupOptions,
+  holder?: HolderService,
 ): { resolvedPath: string | null; officialInstall: boolean | null; otherCopies: AgentBinaryCopy[] } {
   const none = { resolvedPath: null, officialInstall: null, otherCopies: [] };
   if (bin === undefined || !(INSTALLABLE_AGENT_IDS as readonly string[]).includes(agentId)) return none;
   const installable = agentId as InstallableAgentId;
   const platform = opts?.platform ?? process.platform;
   const p = opts?.pathModule ?? path;
-  const candidates = findExecutableCandidates(bin, opts);
+  const useHolder = opts === undefined && holder?.isAvailable() === true;
+  const candidates = useHolder
+    ? holder.resolveExecutableCandidates(bin)
+    : findExecutableCandidates(bin, opts);
   const running = candidates[0];
   if (running === undefined) return none;
   const prefixBins = new Set(installPrefixBinDirs(opts).map((d) => normalizeDir(d, platform, p)));
-  const imageHome = agentImageHome(p);
+  const imageHome = useHolder
+    ? (holder.getRunnerEnv().agentImageHome ? p.resolve(holder.getRunnerEnv().agentImageHome!) : agentImageHome(p))
+    : agentImageHome(p);
   const keyFor = (filePath: string) => (platform === 'win32' ? p.resolve(filePath).toLowerCase() : filePath);
   const seen = new Set([keyFor(running.realPath)]);
   const otherCopies: AgentBinaryCopy[] = [];
@@ -1026,6 +1088,31 @@ export function installFailure(outcome: RunOutcome, what: string): string | null
  * stdout and stderr are merged on purpose — progress goes to one and results to
  * the other, and an operator wants them interleaved in the order they happened.
  */
+/**
+ * PA-293: Runs agent installers and `claude update` inside `pa-holder` (`runner`)
+ * so newly installed/updated binaries target the runner's environment and PATH.
+ */
+function createHolderInstallRunner(holder: HolderService, agentId: InstallableAgentId): InstallRunner {
+  return async ({ command, args, env, unsetEnv, cwd, onOutput }) => {
+    const childEnv = buildChildEnv({ cwd, overrides: env });
+    for (const key of unsetEnv) delete childEnv[key];
+    const res = await holder.runOneShot({
+      argv: [command, ...args],
+      cwd,
+      env: childEnv,
+      timeoutMs: INSTALL_TIMEOUT_MS,
+      label: `pa:install:${agentId}`,
+      captureCap: 1024,
+      onOutput,
+    });
+    return {
+      code: res.exitCode,
+      timedOut: res.timedOut,
+      startError: res.startError,
+    };
+  };
+}
+
 function createDefaultRunner(logger?: ProcessTreeLogger): InstallRunner {
   return ({ command, args, env, unsetEnv, cwd, onOutput }) =>
     new Promise((resolve) => {

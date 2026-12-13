@@ -427,4 +427,38 @@ describe('SessionHolderSection (PA-289)', () => {
     expect(refusedHtml).toContain('Holder upgrade pending');
     expect(refusedHtml).toContain('--self-test failed');
   });
+
+  it('shows runner image releases behind as informational text only (PA-293)', () => {
+    const html = renderToStaticMarkup(
+      <SessionHolderSection
+        enabled={true}
+        autoUpgradeEnabled={true}
+        hostInfo={{
+          holder: {
+            configured: true,
+            reachable: true,
+            compatible: true,
+            version: '0.3.0',
+            protocol: { min: 1, max: 3 },
+            processCount: 2,
+            heldSessions: 2,
+            directSessions: 0,
+            supportsPty: true,
+            runnerImageVersion: '1.2.0',
+            runnerImageReleasesBehind: 3,
+          },
+        }}
+        busy={false}
+        autoUpgradeBusy={false}
+        onToggle={vi.fn()}
+        onToggleAutoUpgrade={vi.fn()}
+        onStopAllHeld={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain('Runner image 3 releases behind');
+    expect(html).toContain('1.2.0');
+    expect(html).toContain('informational only');
+  });
 });

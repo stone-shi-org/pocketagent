@@ -723,6 +723,12 @@ export const HostHolderStatus = z.object({
   error: z.string().nullable().optional(),
   /** PA-292: Automatic holder upgrade status (last upgrade or pending reason). */
   upgrade: HolderUpgradeStatus.optional(),
+  /** PA-293: True when the connected holder supports protocol v3 PTY mode. */
+  supportsPty: z.boolean().optional(),
+  /** PA-293: Container image version reported by the runner container (`--image-version`), or null outside Docker split. */
+  runnerImageVersion: z.string().nullable().optional(),
+  /** PA-293: Informational count of releases the runner container image is behind the server image (null when up to date or non-Docker). */
+  runnerImageReleasesBehind: z.number().int().nonnegative().nullable().optional(),
 });
 export type HostHolderStatus = z.infer<typeof HostHolderStatus>;
 

@@ -66,7 +66,7 @@ import { resolveApprovalDisclosure, resolveExecutable } from '../agents/registry
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { treeRootOf } from '../git/worktree-paths.js';
 import type { AdoptionService } from '../adopt/index.js';
-import type { ProcessBackend } from '../backends/index.js';
+import { HolderPtyBackend, type ProcessBackend } from '../backends/index.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { PtySession } from './pty-session.js';
 import { StructuredSession } from './structured-session.js';
@@ -334,6 +334,11 @@ export interface ManagerOptions {
    * unreachable falls back to direct spawning with zero behavioural change.
    */
   holder?: HolderService;
+  /**
+   * PA-293: Route terminal sessions through `pa-holder` PTY mode when backend
+   * is `direct` (auto-enabled for Docker `runner` containers; native keeps tmux).
+   */
+  holderTerminals?: boolean;
 }
 
 const SWEEP_INTERVAL_MS = 15_000;
@@ -610,8 +615,11 @@ export class SessionManager {
    */
   private codexServerHeld: CodexServerManager | null = null;
   private codexServerDirect: CodexServerManager | null = null;
+  /** PA-293: Holder PTY backend for container terminal sessions (native keeps tmux). */
+  private readonly holderPtyBackend: HolderPtyBackend | null;
 
   constructor(private readonly opts: ManagerOptions) {
+    this.holderPtyBackend = opts.holder?.configured ? new HolderPtyBackend(opts.holder) : null;
     const stored = readSetting(opts.db, GLOBAL_SKIP_PERMISSIONS_KEY);
     if (stored === null) {
       // First boot: seed from configuration, same as `workspaces` does, so a
@@ -626,6 +634,20 @@ export class SessionManager {
     } else {
       this.globalSkipPermissions = stored === '1';
     }
+  }
+
+  private resolveAgentExecutable(command: string): string | null {
+    return this.opts.holder?.isAvailable()
+      ? this.opts.holder.resolveExecutable(command)
+      : resolveExecutable(command);
+  }
+
+  private shouldUseHolderForTerminals(): boolean {
+    if (!this.opts.holder || !this.holderPtyBackend) return false;
+    return this.opts.holder.shouldUseForTerminals(
+      this.opts.backend.id,
+      this.opts.holderTerminals === true,
+    );
   }
 
   getGlobalSkipPermissions(): boolean {
@@ -890,7 +912,7 @@ export class SessionManager {
       if (ocProc && !ocProc.exited && ocState && ocAdapter) {
         const rootCwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
         const built = ocAdapter.buildCommand({ cwd: rootCwd, cols: 80, rows: 24, skipPermissions: false });
-        const executable = resolveExecutable(built.command);
+        const executable = this.resolveAgentExecutable(built.command);
         if (executable) {
           const env = buildChildEnv({ cwd: rootCwd, overrides: built.env });
           try {
@@ -947,7 +969,7 @@ export class SessionManager {
       if (cxProc && !cxProc.exited && cxState && cxAdapter) {
         const rootCwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
         const built = cxAdapter.buildCommand({ cwd: rootCwd, cols: 80, rows: 24, skipPermissions: false });
-        const executable = resolveExecutable(built.command);
+        const executable = this.resolveAgentExecutable(built.command);
         if (executable) {
           const env = buildChildEnv({ cwd: rootCwd, overrides: built.env });
           try {
@@ -1040,7 +1062,7 @@ export class SessionManager {
         rows: row.rows || 40,
         skipPermissions,
       });
-      const executable = resolveExecutable(built.command);
+      const executable = this.resolveAgentExecutable(built.command);
       if (!executable) {
         this.heldReattachFallbackNotices.set(
           row.id,
@@ -1662,6 +1684,82 @@ export class SessionManager {
     }
 
     // PA-290 / PA-291: Detect orphan holder processes (live processes with no matching session or shared server row).
+    // PA-293: Reattach held terminal PTY sessions (Docker two-container split)
+    // before orphan reaping so live PTY children are never mistaken for orphans.
+    if (this.holderPtyBackend) {
+      const heldPtyRows = this.opts.db
+        .prepare(
+          `SELECT * FROM sessions
+            WHERE status IN ('starting', 'running')
+              AND transport = 'terminal'
+              AND holder_process_id IS NOT NULL`,
+        )
+        .all() as SessionRow[];
+
+      for (const row of heldPtyRows) {
+        const proc =
+          (row.holder_process_id ? byId.get(row.holder_process_id) : undefined) ??
+          byLabel.get(holderLabelForSession(row.id));
+        if (!proc || proc.exited) {
+          if (proc?.exited) void holder.forgetProcess(proc.id);
+          continue;
+        }
+        let handle;
+        try {
+          handle = await this.holderPtyBackend.recover(proc.id, {
+            sessionId: row.id,
+            command: row.command,
+            args: safeParseArgs(row.args_json),
+            cwd: row.cwd,
+            env: {},
+            cols: row.cols,
+            rows: row.rows,
+          });
+        } catch (err) {
+          this.opts.logger?.warn(
+            { sessionId: row.id, holderProcessId: proc.id, err },
+            'failed to recover held PTY terminal session',
+          );
+          continue;
+        }
+        if (!handle) continue;
+
+        const session = new PtySession(
+          {
+            id: row.id,
+            title: row.title,
+            agent: row.agent,
+            agentDisplayName: this.opts.agents.get(row.agent)?.displayName ?? row.agent,
+            command: row.command,
+            args: safeParseArgs(row.args_json),
+            cwd: row.cwd,
+            env: {},
+            envOverrideKeys: [],
+            cols: row.cols,
+            rows: row.rows,
+            workspaceLabel: this.opts.workspaces.labelFor(row.cwd),
+            outputBufferBytes: this.opts.outputBufferBytes,
+            createdAt: row.created_at,
+            skipPermissions: row.skip_permissions === 1,
+          },
+          this.holderPtyBackend,
+        );
+        this.holderProcessIds.set(row.id, proc.id);
+        this.holderDirectReasons.set(row.id, null);
+        session.adopt(handle, row.started_at ?? row.created_at);
+        this.wire(session);
+        this.live.set(row.id, session);
+        this.persist(session);
+        matchedHolderIds.add(proc.id);
+        this.reattachedHeldSessionIds.add(row.id);
+        recovered += 1;
+        this.opts.logger?.info(
+          { sessionId: row.id, holderProcessId: proc.id, pid: session.pid },
+          'reattached held PTY terminal session',
+        );
+      }
+    }
+
     const orphans = processes.filter(
       (p) =>
         !p.exited &&
@@ -2999,7 +3097,9 @@ export class SessionManager {
     const built = input.adopt
       ? { command: input.adopt.command, args: input.adopt.args, env: undefined }
       : adapter.buildCommand({ cwd: input.cwd, cols: input.cols, rows: input.rows, skipPermissions });
-    const executable = resolveExecutable(built.command);
+    const executable = input.adopt
+      ? resolveExecutable(built.command)
+      : this.resolveAgentExecutable(built.command);
 
     if (executable === null) {
       throw new SessionError(
@@ -3242,6 +3342,21 @@ export class SessionManager {
       }
     }
 
+    const useHolderPty = !input.adopt && this.shouldUseHolderForTerminals() && this.holderPtyBackend !== null;
+    const terminalBackend = input.adopt
+      ? this.opts.directBackend
+      : useHolderPty
+        ? this.holderPtyBackend!
+        : this.opts.backend;
+    const runnerPath = useHolderPty ? this.opts.holder?.getRunnerEnv().path : null;
+    const terminalEnv = buildChildEnv({
+      cwd: input.cwd,
+      overrides: {
+        ...(runnerPath ? { PATH: runnerPath } : {}),
+        ...this.sessionEnvFor(input.cwd),
+        ...built.env,
+      },
+    });
     const session = new PtySession(
       {
         createdAt,
@@ -3249,10 +3364,10 @@ export class SessionManager {
         title,
         agent: adapter.id,
         agentDisplayName: adapter.displayName,
-        command: built.command,
+        command: useHolderPty ? executable : built.command,
         args: built.args,
         cwd: input.cwd,
-        env: buildChildEnv({ cwd: input.cwd, overrides: { ...this.sessionEnvFor(input.cwd), ...built.env } }),
+        env: terminalEnv,
         envOverrideKeys: Object.keys(built.env ?? {}),
         // An adopted pane keeps the size it already has; resizing it here
         // would shrink whatever terminal is also looking at it.
@@ -3268,8 +3383,13 @@ export class SessionManager {
       },
       // Adoption always runs the attach client as our own child: the thing we
       // spawn is a tmux *client*, and killing it must only detach.
-      input.adopt ? this.opts.directBackend : this.opts.backend,
+      terminalBackend,
     );
+
+    if (!useHolderPty) {
+      this.holderProcessIds.set(id, null);
+      this.holderDirectReasons.set(id, 'terminal_transport');
+    }
 
     this.insertRow(session, createdAt);
     this.live.set(id, session);
@@ -3287,9 +3407,20 @@ export class SessionManager {
       );
     }
 
+    if (useHolderPty && session.externalId) {
+      this.holderProcessIds.set(id, session.externalId);
+      this.holderDirectReasons.set(id, null);
+    }
+
     this.persist(session);
     this.opts.logger?.info(
-      { sessionId: id, agent: adapter.id, pid: session.pid, backend: this.opts.backend.id },
+      {
+        sessionId: id,
+        agent: adapter.id,
+        pid: session.pid,
+        backend: terminalBackend.id,
+        ...(useHolderPty && session.externalId ? { holderProcessId: session.externalId } : {}),
+      },
       'session started',
     );
     return session;
@@ -3396,7 +3527,7 @@ export class SessionManager {
       rows: row.rows || 40,
       skipPermissions,
     });
-    const executable = resolveExecutable(built.command);
+    const executable = this.resolveAgentExecutable(built.command);
     if (executable === null) {
       throw new SessionError(
         `The "${adapter.displayName}" executable (${built.command}) was not found on PATH.`,
@@ -4401,7 +4532,7 @@ export class SessionManager {
 
     const cwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
     const built = adapter.buildCommand({ cwd, cols: 80, rows: 24, skipPermissions: false });
-    const executable = resolveExecutable(built.command);
+    const executable = this.resolveAgentExecutable(built.command);
     if (!executable) return null;
 
     const env = buildChildEnv({ cwd, overrides: built.env });
@@ -4422,7 +4553,7 @@ export class SessionManager {
 
     const cwd = this.opts.workspaces.getRoots()[0] ?? process.cwd();
     const built = adapter.buildCommand({ cwd, cols: 80, rows: 24, skipPermissions: false });
-    const executable = resolveExecutable(built.command);
+    const executable = this.resolveAgentExecutable(built.command);
     if (!executable) return null;
 
     const env = buildChildEnv({ cwd, overrides: built.env });
@@ -5795,17 +5926,21 @@ export class SessionManager {
 
     const cwd = usageProbeCwd();
     const built = adapter.buildCommand({ cwd, cols: 80, rows: 24, skipPermissions: false });
-    const executable = resolveExecutable(built.command);
+    const executable = this.resolveAgentExecutable(built.command);
     if (!executable) {
       throw new Error(`${adapter.displayName} (${built.command}) was not found on PATH.`);
     }
-    const env = buildChildEnv({ cwd, overrides: built.env });
+    const runnerPath = this.opts.holder?.isAvailable() ? this.opts.holder.getRunnerEnv().path : null;
+    const env = buildChildEnv({
+      cwd,
+      overrides: { ...(runnerPath ? { PATH: runnerPath } : {}), ...built.env },
+    });
 
     switch (adapter.structuredKind) {
       case 'agy-cli':
-        return probeAgyModels(executable, cwd, env);
+        return probeAgyModels(executable, cwd, env, this.opts.holder);
       case 'pi-rpc':
-        return probePiModels(executable, cwd, env);
+        return probePiModels(executable, cwd, env, this.opts.holder);
       case 'codex-app-server': {
         const { useHeld } = this.resolveEngineHolderMode('codex');
         const server =
@@ -5827,7 +5962,7 @@ export class SessionManager {
         return normalizeOpencodeModels(data);
       }
       default:
-        return probeClaudeModels(executable, cwd, env);
+        return probeClaudeModels(executable, cwd, env, this.opts.holder);
     }
   }
 }

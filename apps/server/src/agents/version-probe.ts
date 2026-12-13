@@ -3,6 +3,7 @@ import { compareSemver, INSTALLABLE_AGENT_IDS, isCustomClaudeProviderId, type In
 import { buildChildEnv } from '../sessions/env.js';
 import { usageProbeCwd } from '../usage/probe-cwd.js';
 import { recordAgentVersion, type Db } from '../db/index.js';
+import type { HolderService } from '../holder/index.js';
 import type { AgentAdapter } from './types.js';
 import { buildExecutableSpawnSpec, resolveExecutable, type AgentRegistry } from './registry.js';
 import { catalogEntry } from './catalog.js';
@@ -40,12 +41,34 @@ function isInstallableId(id: string): id is InstallableAgentId {
  * Runs outside any workspace (in `usageProbeCwd()`) with a 5s timeout.
  * Returns null if the binary is missing, hangs, errors, or prints unparseable output.
  */
-export async function probeAgentVersion(adapter: AgentAdapter): Promise<string | null> {
+export async function probeAgentVersion(
+  adapter: AgentAdapter,
+  holder?: HolderService,
+): Promise<string | null> {
   if (adapter.bin === undefined) return null;
-  const executable = resolveExecutable(adapter.bin);
+  const useHolder = holder?.isAvailable() === true;
+  const executable = useHolder ? holder.resolveExecutable(adapter.bin) : resolveExecutable(adapter.bin);
   if (executable === null) return null;
 
   const cwd = usageProbeCwd();
+  if (useHolder) {
+    const runnerPath = holder.getRunnerEnv().path;
+    const env = buildChildEnv({
+      cwd,
+      ...(runnerPath ? { overrides: { PATH: runnerPath } } : {}),
+    });
+    const res = await holder.runOneShot({
+      argv: [executable, '--version'],
+      cwd,
+      env,
+      timeoutMs: VERSION_PROBE_TIMEOUT_MS,
+      label: `pa:probe:version:${adapter.id}`,
+      captureCap: CAPTURE_CAP,
+    });
+    if (res.startError !== null || res.timedOut) return null;
+    return parseCliVersion(res.stdout) ?? parseCliVersion(res.stderr);
+  }
+
   return new Promise<string | null>((resolve) => {
     let child;
     try {
@@ -166,6 +189,7 @@ export async function refreshAgentVersions(
   db: Db,
   agents: AgentRegistry,
   npmFetcher: (pkg: string) => Promise<string | null> = fetchLatestNpmVersion,
+  holder?: HolderService,
 ): Promise<void> {
   const adapters = agents
     .listAdapters()
@@ -173,7 +197,7 @@ export async function refreshAgentVersions(
 
   await Promise.allSettled(
     adapters.map(async (adapter) => {
-      const version = await probeAgentVersion(adapter);
+      const version = await probeAgentVersion(adapter, holder);
       const { latestVersion, hasUpdate } = await checkAgentLatestVersion(adapter.id, version, npmFetcher);
       recordAgentVersion(db, adapter.id, { version, latestVersion, hasUpdate });
     }),
@@ -187,9 +211,10 @@ export async function probeAndRecordAgentVersion(
   db: Db,
   adapter: AgentAdapter | undefined,
   npmFetcher: (pkg: string) => Promise<string | null> = fetchLatestNpmVersion,
+  holder?: HolderService,
 ): Promise<void> {
   if (!adapter) return;
-  const version = await probeAgentVersion(adapter);
+  const version = await probeAgentVersion(adapter, holder);
   const { latestVersion, hasUpdate } = await checkAgentLatestVersion(adapter.id, version, npmFetcher);
   recordAgentVersion(db, adapter.id, { version, latestVersion, hasUpdate });
 }

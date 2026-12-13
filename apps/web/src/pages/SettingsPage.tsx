@@ -1203,6 +1203,8 @@ export function SessionHolderSection({
         lastUpgrade.processesKept === 1 ? 'process' : 'processes'
       } kept`
     : null;
+  const runnerImageVersion = holder?.runnerImageVersion ?? null;
+  const runnerImageBehind = holder?.runnerImageReleasesBehind ?? null;
 
   async function confirmStopAll(): Promise<void> {
     setStoppingAll(true);
@@ -1245,6 +1247,22 @@ export function SessionHolderSection({
             {lastUpgradeSummary && (
               <p className="transport-hint">
                 Last upgrade: <strong>{lastUpgradeSummary}</strong>
+              </p>
+            )}
+            {runnerImageVersion && runnerImageBehind !== null && runnerImageBehind > 0 && (
+              <p className="transport-hint">
+                <strong>
+                  Runner image {runnerImageBehind}{' '}
+                  {runnerImageBehind === 1 ? 'release' : 'releases'} behind
+                </strong>{' '}
+                (<code>{runnerImageVersion}</code>) — informational only; recreate the runner
+                container manually when convenient to refresh image-baked tools.
+              </p>
+            )}
+            {runnerImageVersion && (runnerImageBehind === null || runnerImageBehind === 0) && (
+              <p className="transport-hint">
+                Runner image: <code>{runnerImageVersion}</code>
+                {runnerImageBehind === 0 ? ' (up to date)' : ''}
               </p>
             )}
             {upgrade?.pending && (

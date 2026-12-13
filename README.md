@@ -155,7 +155,9 @@ running keeps running.
 | `POCKETAGENT_BROWSER_IDLE_MINUTES` | `15` | Minutes before an unused shared browser (the live browser view, PA-178) is closed. `0` never closes one. Its profile — the logins — stays in `<data root>/browser-profiles/`. |
 | `OUTPUT_BUFFER_BYTES` | `16777216` | Per-session replay buffer (16 MB default). |
 | `SESSION_IDLE_TIMEOUT` | `0` | Seconds idle **and** unattached before auto-kill. `0` disables. |
-| `POCKETAGENT_BACKEND` | `direct` | `direct` or `tmux`. In containers, use `direct`. See [Process backends](#process-backends). |
+| `POCKETAGENT_BACKEND` | `direct` | `direct` or `tmux`. In containers, use `direct` (or the two-container holder split for surviving terminal & agent sessions). See [Process backends](#process-backends) and [Two-container split (survive container updates)](#two-container-split-survive-container-updates-pa-293). |
+| `POCKETAGENT_HOLDER_SOCKET` | unset | Boot-time only Unix domain socket path for `pa-holder` (e.g. `/run/user/<uid>/pocketagent/holder.sock` natively, `/run/pocketagent/holder.sock` in Docker). |
+| `POCKETAGENT_HOLDER_TERMINALS` | auto | Route terminal (`shell`) sessions through `pa-holder` PTY mode (`true`/`false`). Defaults to on in the Docker two-container split (`pa-holder-runner`), off natively (where `tmux` keeps owning terminals). |
 | `POCKETAGENT_TMUX_BIN` | `tmux` | tmux executable. |
 | `POCKETAGENT_TMUX_SOCKET` | `pocketagent` | Private tmux socket name. |
 | `POCKETAGENT_ADOPT_TMUX_SOCKET` | unset | Foreign tmux socket to adopt existing user panes from. |
@@ -507,11 +509,57 @@ by the mapped user it refuses to start with exit 78 and prints the exact `chown`
   Over plain HTTP on a tailnet or LAN, set `POCKETAGENT_COOKIE_SECURE=false` (the compose file
   does).
 
+### Two-container split: survive container updates (PA-293)
+
+The single-container deployment (`docker/compose.yaml`) remains unchanged and is still the simplest setup. If you want coding agents **and** terminal sessions to keep running across `pocketagent-server` image upgrades and recreates, use the **two-container split** (`docker/compose.holder.yaml`), which runs two services from the **same** `pocketagent-server` image:
+
+```
+   ┌──────────────────────────────────────────┐
+   │  runner  (pocketagent-server:<tag>)      │  owns published port 127.0.0.1:8787:8787
+   │    CMD: /usr/local/bin/pa-holder-runner  │  hosts held coding agents + PTY terminals
+   │    volumes: $HOME, workspaces, holder_sock
+   └───────────────▲──────────────────────────┘
+                   │ Unix socket (/run/pocketagent/holder.sock, 0600 in 0700 dir)
+                   │ shared network namespace (network_mode: "service:runner")
+   ┌───────────────┴──────────────────────────┐
+   │  server  (pocketagent-server:<tag>)      │  Fastify API, web UI, Pocket Agent loops,
+   │    CMD: node apps/server/dist/server.js  │  git/worktrees/notes sync, shared Chromium
+   │    volumes: /data, $HOME, workspaces, holder_sock
+   └──────────────────────────────────────────┘
+```
+
+Start both services with the same `docker/.env`:
+
+```bash
+cp docker/.env.example docker/.env      # token, workspace root, your uid/gid
+docker compose -f docker/compose.holder.yaml up -d
+```
+
+To upgrade PocketAgent **without interrupting any running coding agent or terminal session**, pull the new tag and recreate **only** `server`:
+
+```bash
+docker compose -f docker/compose.holder.yaml pull server
+docker compose -f docker/compose.holder.yaml up -d --no-deps server
+```
+
+How it works:
+
+- **Same image, same `PUID`/`PGID`, same volumes:** `runner` and `server` use the exact same `pocketagent-server` image (no new image or CI target), mount the same `$HOME` and workspace roots at the exact same host paths, and share a private `holder_sock` volume (`/run/pocketagent`). The entrypoint's **no-chown** rule still applies to every mount (including `/run/pocketagent`). PocketAgent **never** receives the Docker socket.
+- **Port ownership via `network_mode: "service:runner"`:** `runner` owns the published port (`127.0.0.1:8787:8787`), and `server` shares `runner`'s network namespace. Recreating `server` never drops the published port mapping or requires touching `runner`, and any agent child bound to `localhost` in `runner` is reachable on `127.0.0.1` by `server` too.
+- **Automatic holder upgrade through the socket volume:** when `server` boots on a newer image whose bundled `pa-holder` is newer than the running holder, `server` copies its image's binary into `/run/pocketagent/bin/pa-holder-<version>` (regular file, `0700`, owned by `PUID`) and triggers `pa-holder`'s in-place `execve` upgrade (PA-292). Live coding agents and PTY terminals stay on the exact same PIDs. `runner`'s start shim (`/usr/local/bin/pa-holder-runner`) picks the newest valid `pa-holder-*` binary in `/run/pocketagent/bin/` (rejecting symlinks, wrong owner, group/world-writable files, or failed `--self-test`) and falls back to `/usr/local/bin/pa-holder` from the image.
+- **Runner image lag (info only):** `runner` passes its image build version (`--image-version`). When `server` is upgraded ahead of `runner`, **Settings → Session Holder** displays *"Runner image N releases behind"* as informational status only — it never blocks operation or requires restarting `runner` immediately. Recreate `runner` at your convenience (e.g. `docker compose -f docker/compose.holder.yaml up -d runner`, which will stop held processes) when you want a newer OS/tool base inside `runner`.
+- **Terminal sessions via holder PTY mode:** in the two-container split, terminal (`shell`) sessions automatically run through `pa-holder` in `pty` mode (surviving `server` recreates and `execve` holder upgrades with scrollback replay and live resize), while native Linux/macOS installs keep using `tmux` and single-container Docker keeps `direct`.
+- **Probes and installers through the holder:** agent executable resolution, version/auth/model probes, Settings **Set up agents…** installers, and `claude update` run through `pa-holder` inside `runner`, so Settings always reports and installs what `runner` will actually execute (even when `server` and `runner` are on different image tags). Pocket Agent LLM loops, git/worktree/notes sync, and the shared browser stay in `server`.
+- **Stopping everything:** stopping only `server` leaves held agents and terminals running in `runner`. Use `docker compose -f docker/compose.holder.yaml down` (or **Settings → Session Holder → Stop all held agents**) to stop them.
+- **Known container-split difference:** `/proc`-based external agent discovery (`listRunningAgentCwds`) inspects `server`'s own PID namespace, so unmanaged agents launched directly inside `runner` outside PocketAgent are not enumerated; all PocketAgent-managed sessions are tracked through the holder.
+
+`pnpm demo:docker-holder` verifies the full two-container split end to end against real Docker containers: a Claude session mid-turn and a terminal session surviving a `server` recreate onto a newer tag on the exact same PIDs, in-place holder upgrade via the socket volume keeping live children, and runner lag reporting.
+
 ### The tmux backend does not belong in a container
 
-Use `direct`, which is the default. The tmux backend exists to outlive a *server* restart, and
+In a **single-container** deployment (`docker/compose.yaml`), use `direct`, which is the default. The tmux backend exists to outlive a *server* restart, and
 it still does that inside the container — but the tmux server dies with the container, so it
-buys nothing across the restart people actually mean. Two related notes:
+buys nothing across the restart people actually mean. (To keep agents and terminals alive across container updates, use the [two-container split](#two-container-split-survive-container-updates-pa-293) above.) Two related notes:
 
 - `POCKETAGENT_ADOPT_TMUX_SOCKET` (attaching to *your own* tmux) needs the host socket
   bind-mounted (`/tmp/tmux-<uid>/<socket>`) and a matching uid. Possible; not recommended.

@@ -17,6 +17,7 @@ pnpm helper:windows:check  # Windows desktop helper (C#): dotnet build + unit te
 
 docker/build.sh         # images: thin | claude | all (PA-64) | hub (PA-66)
 pnpm demo:docker        # the backend image's whole contract, against a real container
+pnpm demo:docker-holder # PA-293: two-container split (runner + server), mid-turn Claude + PTY terminal surviving server recreate + volume holder upgrade
 pnpm demo:hub           # PA-66's acceptance criteria: two real backends, a real Hub
 pnpm demo:hub-ui        # PA-110: the Hub's own UI and mDNS discovery, in real Chrome
 pnpm demo:mcp           # PA-118: /mcp as an external agent sees it, against a scratch server
@@ -101,6 +102,20 @@ load-bearing and easy to undo by accident:
   the shell's PDF text extractor (outside a document workspace `read_file` refuses a PDF as binary,
   and `libreoffice-calc` has no PDF import filter); a Pocket Agent's base prompt names it only when
   it resolves on `PATH`, like `playwright-cli`.
+- **Every image tag ships `pa-holder` and `pa-holder-runner`, in the `runtime` stage (PA-293).**
+  A dedicated `holder-build` stage (`rust:alpine`) compiles the static musl `pa-holder` binary
+  into `/usr/local/bin/pa-holder`, alongside `/usr/local/bin/pa-holder-runner` (`docker/pa-holder-runner.sh`)
+  and an empty `0700` `/run/pocketagent` socket directory. Both single-container (`docker/compose.yaml`)
+  and two-container (`docker/compose.holder.yaml`) deployments use the exact same `pocketagent-server`
+  image — no new image or CI target. In `compose.holder.yaml`, `runner` runs `pa-holder-runner`
+  (picking the newest valid `pa-holder-*` in `/run/pocketagent/bin/` with regular-file, owner-UID,
+  non-group/world-writable, and `--self-test` checks, else `/usr/local/bin/pa-holder`, passing
+  `--image-version "$POCKETAGENT_BUILD_VERSION"`) and owns the published port; `server` uses
+  `network_mode: "service:runner"`, shares `$HOME`, workspace roots, and `/run/pocketagent`, and
+  sets `POCKETAGENT_HOLDER_SOCKET=/run/pocketagent/holder.sock`. `docker-entrypoint.sh` checks
+  writability of the holder socket directory with the same no-chown / exit-78 rule when
+  `POCKETAGENT_HOLDER_SOCKET` is set. `docker-smoke.mjs` verifies the runner shim and socket
+  permissions; `pnpm demo:docker-holder` verifies the full two-container upgrade flow.
 - **Every image tag ships `ripgrep` and `fd-find`, in the `runtime` stage.** `grep_files` and
   `find_files` prefer them and fall back to grep/find, and before this every container ran the
   fallback: the less exercised engine, where the PA-188 review rounds kept finding false zeros
@@ -4873,7 +4888,7 @@ on both the standalone backend and the Hub, sharing the calculation and cookie h
   machine credentials (`pah_` hub credentials, `pam_`/`pan_`/`phm_` MCP tokens, `pax_` Page Watch
   tokens) are untouched.
 
-### Session holder (`pa-holder`, PA-289, PA-290, PA-291 & PA-292)
+### Session holder (`pa-holder`, PA-289, PA-290, PA-291, PA-292 & PA-293)
 
 A small, protocol-agnostic Rust daemon (`holder/`, static musl binary on Linux `x86_64`/`aarch64`
 plus macOS `arm64`/`x86_64`) owns held coding-agent child processes outside the Node server so they
@@ -4882,7 +4897,8 @@ daemon, installers, server client, and Settings controls; Phase 2 / PA-290 moved
 and `custom-claude:*` sessions onto it; Phase 3 / PA-291 extends held mode and boot reattach to the
 remaining four structured engines — `opencode`, `codex`, `pi`, and `agy`; Phase 4 / PA-292 adds
 automatic in-place `execve` holder upgrades with idle-restart fallback and 3-version additive
-protocol compatibility):
+protocol compatibility; Phase 5 / PA-293 adds the Docker two-container split, holder `pty` mode for
+terminal sessions in Docker, volume-staged holder upgrades, and runner-side probes/installers):
 
 - **Holder daemon (`holder/`):** NDJSON over a Unix domain socket only (`0600` inside a `0700`
   directory, checked per connection with `SO_PEERCRED` on Linux / `getpeereid` on macOS — refusing
@@ -5036,6 +5052,39 @@ protocol compatibility):
     live processes — surfacing `"Holder upgrade pending until idle"` in Settings until then. Pinned
     by Rust integration tests (`holder/tests/upgrade_handoff.rs`), server tests
     (`apps/server/tests/holder-upgrade.test.ts`), and `SettingsPage.test.tsx`.
+
+  - **Docker two-container split, PTY mode & runner-side probes (`holder/src/pty.rs`, `apps/server/src/backends/holder-pty.ts`, `apps/server/src/holder/exec-resolver.ts`, `docker/compose.holder.yaml`, PA-293):**
+    - **Protocol v3 (`pa-holder` `0.3.0`, `protocol 1..=3`, strictly additive):** adds `mode: "pty"`
+      with optional `cols`/`rows` on `spawn`, `{ op: "resize", id, cols, rows }`, `mode` on
+      `ProcessSummary`, and additive `hello` fields (`supportsPty`, `runnerImageVersion` via
+      `--image-version` preserved across `execve`). PTY master fds and geometry survive PA-292
+      in-place `execve` handoffs (same `memfd`/unlinked-shm state mechanism, never touching disk;
+      Linux + `#[cfg]`-gated macOS `openpty`/`TIOCSCTTY`). Both `pa-holder` (`verify_new_binary_self_test`)
+      and `docker/pa-holder-runner.sh` reject upgrade/shim binaries that are not regular files
+      (symlinks refused), not owned by the holder's UID, or group/world-writable (`mode & 0o022 != 0`).
+    - **Docker volume holder upgrade & runner image lag:** when the holder runs in a container
+      (`--image-version` advertised) or its install path is not shared, `HolderService` stages
+      `server`'s shipped binary into `<socketDir>/bin/pa-holder-<version>` (mode `0700`, atomic
+      rename, removed if `--self-test` rejects it) and triggers `upgrade` / `idle_restart`.
+      `HostHolderStatus` exposes `runnerImageVersion` and `runnerImageReleasesBehind` (shown as
+      informational `"Runner image N releases behind"` in Settings; never blocks or auto-restarts
+      `runner`). PA never gets the Docker socket.
+    - **Holder PTY terminal backend (`HolderPtyBackend`):** used for terminal (`shell`) sessions
+      when `HolderService.shouldUseForTerminals()` is true — automatically on in the Docker
+      two-container split (`runnerImageVersion !== null`, or opt-in `POCKETAGENT_HOLDER_TERMINALS=true`,
+      never overriding `POCKETAGENT_BACKEND=tmux` on native installs). Terminal sessions recover
+      across server recreates in `reattachHeldSessions()` (and are protected from orphan reaping)
+      with scrollback replay and live `resize`.
+    - **Probes, installers & executable resolution through the holder:** when the holder is
+      reachable, `RunnerExecutableResolver` resolves agent binaries inside `runner` (PA-104 search
+      order + `runner`'s own `PATH`), `probeAgentVersions` / `probeAgentAuth` / `probeAgentModels`
+      and `AgentInstallService` (official installers + `claude update`, staging downloaded scripts
+      in `<socketDir>/tmp/` since `/tmp` is not shared between containers) execute through
+      `pa-holder`, so Settings reports and updates what `runner` actually runs. Pocket Agent loops,
+      git/worktree/notes sync, and shared Chromium stay in `server`. Pinned by Rust PTY + handoff
+      tests (`holder/tests/upgrade_handoff.rs`), server tests
+      (`apps/server/tests/holder-docker-split.test.ts`), `docker-smoke.mjs`, and
+      `pnpm demo:docker-holder`.
 
 ## Invariants
 
@@ -6649,17 +6698,21 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubCiBuilds.test.tsx`, and `pnpm demo:build-watch`.
 - **`POCKETAGENT_*` is stripped from every child environment** (`sessions/env.ts`) so the
   master token cannot leak into an agent.
-- **Session holder boundaries (`pa-holder`, PA-289, PA-290, PA-291 & PA-292):** the holder listens **exclusively on
+- **Session holder boundaries (`pa-holder`, PA-289, PA-290, PA-291, PA-292 & PA-293):** the holder listens **exclusively on
   a Unix domain socket** (`0600` inside a `0700` directory, never TCP, never proxied through a Hub)
-  and enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; its per-process
+  and enforces peer UID matching (`SO_PEERCRED` / `getpeereid`) on every connection; PA never gets
+  the Docker socket; its per-process
   output ring buffer and in-place upgrade handoff state (`memfd_create` on Linux, unlinked
   `shm_open`+`mmap` on macOS) are **memory-only** (never written to disk) and neither the holder
   nor PA logs stdio bytes, `argv[1..]`, child `env`, or `opencode` v2 server passwords;
-  `POCKETAGENT_HOLDER_SOCKET` and `POCKETAGENT_HOLDER_SHIPPED_BIN` are boot-time only (never in
+  `POCKETAGENT_HOLDER_SOCKET`, `POCKETAGENT_HOLDER_SHIPPED_BIN`, and `POCKETAGENT_HOLDER_TERMINALS`
+  are boot-time only (never in
   `SETTINGS_FIELDS`); holder status and upgrade history are never exposed on unauthenticated
   `/health`; `keepAgentsRunningAcrossRestarts`, `upgradeHolderAutomatically`, and
   `POST /api/admin/holder/stop-all` are human/Hub-operator only (refused from MCP principals and
-  planner `update_settings`); in-place upgrades always run `new-binary --self-test` first and
+  planner `update_settings`); in-place upgrades and `pa-holder-runner` always require a regular
+  non-symlink file owned by the holder's UID with no group/world write bits (`0o022`), run
+  `new-binary --self-test` first, and
   verify optional `.sha256` sidecars (a failed self-test never restarts or replaces the running
   holder); each session's `sessions.holder_process_id` (`null` = direct) is the single source of
   truth for its mode (drain blockers skip held sessions while `RunQueue` still enforces one agent

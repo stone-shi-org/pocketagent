@@ -143,9 +143,9 @@ describe('Session holder upgrade helpers, protocol window, and settings (PA-292)
   });
 
   it('supports current protocol version and two previous additive protocol versions', () => {
-    expect(HOLDER_PROTOCOL_VERSION).toBe(2);
+    expect(HOLDER_PROTOCOL_VERSION).toBe(3);
     expect(HOLDER_PROTOCOL_MIN_SUPPORTED).toBe(1);
-    expect(HOLDER_PROTOCOL_SUPPORTED_RANGE).toEqual({ min: 1, max: 2 });
+    expect(HOLDER_PROTOCOL_SUPPORTED_RANGE).toEqual({ min: 1, max: 3 });
 
     expect(checkHolderProtocol({ min: 1, max: 1 })).toMatchObject({
       compatible: true,
@@ -154,6 +154,10 @@ describe('Session holder upgrade helpers, protocol window, and settings (PA-292)
     expect(checkHolderProtocol({ min: 1, max: 2 })).toMatchObject({
       compatible: true,
       negotiatedVersion: 2,
+    });
+    expect(checkHolderProtocol({ min: 1, max: 3 })).toMatchObject({
+      compatible: true,
+      negotiatedVersion: 3,
     });
 
     // Hypothetical v4 server supports v2..=v4 (current + two previous).
@@ -421,10 +425,10 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder automatic in-place upgrade and
       // Verify holder upgraded in place on the EXACT SAME holder PID!
       const helloAfter = await waitForHello(holder.socketPath);
       expect(helloAfter.pid).toBe(holderPidBefore);
-      expect(helloAfter.holderVersion).toBe('0.2.0');
+      expect(helloAfter.holderVersion).toBe('0.3.0');
       expect(helloAfter.lastUpgrade).not.toBeNull();
       expect(helloAfter.lastUpgrade?.fromVersion).toBe('0.1.9');
-      expect(helloAfter.lastUpgrade?.toVersion).toBe('0.2.0');
+      expect(helloAfter.lastUpgrade?.toVersion).toBe('0.3.0');
       expect(helloAfter.lastUpgrade?.processesKept).toBe(2);
 
       // Verify GET /api/hosts surfaces the last upgrade record.
@@ -435,14 +439,14 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder automatic in-place upgrade and
       });
       expect(hostsRes.statusCode).toBe(200);
       const holderStatus = hostsRes.json().hosts[0].holder;
-      expect(holderStatus.version).toBe('0.2.0');
+      expect(holderStatus.version).toBe('0.3.0');
       expect(holderStatus.upgrade).toMatchObject({
-        shippedVersion: '0.2.0',
+        shippedVersion: '0.3.0',
         pending: false,
         pendingState: null,
         lastUpgrade: {
           fromVersion: '0.1.9',
-          toVersion: '0.2.0',
+          toVersion: '0.3.0',
           processesKept: 2,
           method: 'in_place',
         },
@@ -668,7 +672,7 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder automatic in-place upgrade and
       await waitUntil(() => {
         const status = t!.context.holder.getStatus();
         return (
-          status.version === '0.2.0' &&
+          status.version === '0.3.0' &&
           status.upgrade?.pending === false &&
           status.upgrade?.lastUpgrade?.method === 'idle_restart'
         );
@@ -681,14 +685,14 @@ describe.skipIf(!REAL_HOLDER_BIN)('Real pa-holder automatic in-place upgrade and
         headers: authHeaders(t.cookie),
       });
       const finalHolder = hostsAfter.json().hosts[0].holder;
-      expect(finalHolder.version).toBe('0.2.0');
+      expect(finalHolder.version).toBe('0.3.0');
       expect(finalHolder.upgrade).toMatchObject({
-        shippedVersion: '0.2.0',
+        shippedVersion: '0.3.0',
         pending: false,
         pendingState: null,
         lastUpgrade: {
           fromVersion: '0.1.0',
-          toVersion: '0.2.0',
+          toVersion: '0.3.0',
           processesKept: 0,
           method: 'idle_restart',
         },
