@@ -4534,30 +4534,39 @@ describe('PA-200 epic orchestration end-to-end', () => {
     let workerStarted = false;
     let releaseReviewer: (() => void) | null = null;
     let reviewerStarted = false;
-    sdkDecisionForPrompt = ({ prompt }) => {
+    sdkDecisionForPrompt = ({ prompt, record }) => {
       if (prompt.includes('Implement PA-996')) {
+        workerStarted = true;
+        releaseWorker = () => record.release({ isError: false, text: 'Implemented PA-996.' });
         return {
-          mode: 'complete',
-          text: 'Implemented PA-996.',
-          gate: new Promise<void>((resolve) => {
-            workerStarted = true;
-            releaseWorker = resolve;
-          }),
+          mode: 'hang',
+          text: 'Working on PA-996...',
           onPrompt: (cwd) =>
             commitFile(cwd, 'pa996.ts', 'export const ok = true;\n', '[PA-996] implement'),
         };
       }
+      reviewerStarted = true;
+      releaseReviewer = () =>
+        record.release({ isError: false, text: 'Round 1 review: PA-996 Needs changes.' });
       return {
-        mode: 'complete',
-        text: 'Round 1 review: PA-996 Needs changes.',
-        gate: new Promise<void>((resolve) => {
-          reviewerStarted = true;
-          releaseReviewer = resolve;
-        }),
+        mode: 'hang',
+        text: 'Reviewing PA-996...',
       };
     };
 
-    let step = 0;
+    type Phase =
+      | 'init_ledger'
+      | 'init_plan'
+      | 'init_worker'
+      | 'init_wait'
+      | 'after_worker_ledger'
+      | 'after_worker_reviewer'
+      | 'after_worker_wait'
+      | 'after_reviewer_try_round2'
+      | 'after_reviewer_finalize'
+      | 'done';
+    let phase: Phase = 'init_ledger';
+    const seenUserMessages: string[] = [];
     let worktreeCwd = '';
     let ledgerAfterAdd: { reviewEnabled: boolean } | null = null;
     let reviewerStartReply = '';
@@ -4565,19 +4574,33 @@ describe('PA-200 epic orchestration end-to-end', () => {
 
     const h = await setupHarness({
       llmHandler: (req) => {
+        const lastMsg = req.messages[req.messages.length - 1];
+        if (lastMsg?.role === 'user') {
+          const userText = String(lastMsg.content ?? '');
+          seenUserMessages.push(userText);
+          // Mid-run human Jira events wake the idle orchestrator via planner_mailbox while
+          // the active worker/reviewer is still running; acknowledge and keep waiting so
+          // subagent dispatch happens only after the active subagent finishes.
+          if (userText.startsWith('[Jira Update Notification')) {
+            return textReply('Noted Jira update; waiting on active subagent.');
+          }
+        }
         const lastTool = lastToolContent(req);
-        switch (step++) {
-          case 0:
+        switch (phase) {
+          case 'init_ledger':
+            phase = 'init_plan';
             return toolCallReply('get_epic_ledger', {});
-          case 1: {
+          case 'init_plan': {
             const ledger = JSON.parse(lastTool!) as { worktreeCwd: string; reviewEnabled: boolean };
             expect(ledger.reviewEnabled).toBe(false);
             worktreeCwd = ledger.worktreeCwd;
+            phase = 'init_worker';
             return toolCallReply('update_epic_ledger', {
               setPlan: [{ childKey: 'PA-996', summary: 'Child 996', dependsOn: [], labels: [] }],
             });
           }
-          case 2:
+          case 'init_worker':
+            phase = 'init_wait';
             return toolCallReply('start_subagent_session', {
               kind: 'coding_agent',
               role: 'worker',
@@ -4586,13 +4609,16 @@ describe('PA-200 epic orchestration end-to-end', () => {
               agent: 'claude',
               prompt: 'Implement PA-996.',
             });
-          case 3:
+          case 'init_wait':
+            phase = 'after_worker_ledger';
             return textReply('Waiting on PA-996 worker.');
-          case 4:
-            // Woken after worker completes (with mid-run ai-review mailbox event): check ledger!
+          case 'after_worker_ledger':
+            // Woken after worker completes (with mid-run ai-review already synced): check ledger!
+            phase = 'after_worker_reviewer';
             return toolCallReply('get_epic_ledger', {});
-          case 5:
+          case 'after_worker_reviewer':
             ledgerAfterAdd = JSON.parse(lastTool!) as { reviewEnabled: boolean };
+            phase = 'after_worker_wait';
             return toolCallReply('start_subagent_session', {
               kind: 'coding_agent',
               role: 'reviewer',
@@ -4600,11 +4626,13 @@ describe('PA-200 epic orchestration end-to-end', () => {
               agent: 'codex',
               prompt: 'Review PA-996 changes.',
             });
-          case 6:
+          case 'after_worker_wait':
             reviewerStartReply = lastTool ?? '';
+            phase = 'after_reviewer_try_round2';
             return textReply('Waiting on Round 1 reviewer.');
-          case 7:
+          case 'after_reviewer_try_round2':
             // Woken after reviewer finishes (and after human removed ai-review): attempt a 2nd reviewer -> MUST be refused!
+            phase = 'after_reviewer_finalize';
             return toolCallReply('start_subagent_session', {
               kind: 'coding_agent',
               role: 'reviewer',
@@ -4612,8 +4640,9 @@ describe('PA-200 epic orchestration end-to-end', () => {
               agent: 'codex',
               prompt: 'Start round 2 review.',
             });
-          case 8:
+          case 'after_reviewer_finalize':
             secondReviewerStartReply = lastTool ?? '';
+            phase = 'done';
             return textReply('Finalized PA-995 without further review rounds.');
           default:
             return textReply('Done.');
@@ -4666,7 +4695,7 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(0);
 
     // Live human webhook ADDING `ai-review` mid-run MUST flip `review_enabled` to 1
-    // and enqueue a server-authoritative notice + reference review prompt!
+    // and deliver a server-authoritative notice + reference review prompt via mailbox!
     const addReviewRes = await deliver(
       h.app,
       h.slug,
@@ -4683,15 +4712,20 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(String(addReviewRes.json().reason)).toContain('forwarded human update');
     expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(1);
 
-    const mailboxAfterAdd = h.app.db
-      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ? ORDER BY created_at ASC')
-      .all(initialEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
-    const enableNotice = mailboxAfterAdd.find((m) =>
-      m.summary.includes('Server ledger update (authoritative): "ai-review" was added to PA-995'),
+    await waitFor(
+      () =>
+        seenUserMessages.some((m) =>
+          m.includes('Server ledger update (authoritative): "ai-review" was added to PA-995'),
+        ),
+      10_000,
+    );
+    const enableNotice = seenUserMessages.find((m) =>
+      m.includes('Server ledger update (authoritative): "ai-review" was added to PA-995'),
     );
     expect(enableNotice).toBeTruthy();
-    expect(enableNotice!.summary).toContain('`reviewEnabled` is now `true`');
-    expect(enableNotice!.summary).toContain('### Reference Epic Review Prompt (for reviewer rounds)');
+    expect(enableNotice!).toContain('`reviewEnabled` is now `true`');
+    expect(enableNotice!).toContain('### Reference Epic Review Prompt (for reviewer rounds)');
+    expect(readPlannerQueuedPrompts(h.app.db, initialEpic.orchestrator_chat_id)).toHaveLength(0);
 
     // Retrying the earlier delivery (without `ai-review`) MUST NOT flip `review_enabled` back to 0!
     const retryRes = await post(
@@ -4703,9 +4737,10 @@ describe('PA-200 epic orchestration end-to-end', () => {
 
     // Release worker -> orchestrator sees `reviewEnabled: true` and starts Round 1 reviewer!
     releaseWorker?.();
-    await waitFor(() => reviewerStarted, 10_000);
+    await waitFor(() => reviewerStarted && reviewerStartReply.length > 0, 10_000);
     expect(ledgerAfterAdd?.reviewEnabled).toBe(true);
     expect(reviewerStartReply).not.toContain('Refusing');
+    expect(reviewerStartReply).toContain('"role":"reviewer"');
 
     // While Round 1 reviewer is running, human REMOVES `ai-review` -> flips `review_enabled` back to 0!
     const removeReviewRes = await deliver(
@@ -4723,14 +4758,18 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(removeReviewRes.json().status).toBe('skipped');
     expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-995')!.review_enabled).toBe(0);
 
-    const mailboxAfterRemove = h.app.db
-      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ? ORDER BY created_at ASC')
-      .all(initialEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
-    const disableNotice = mailboxAfterRemove.find((m) =>
-      m.summary.includes('Server ledger update (authoritative): "ai-review" was removed from PA-995'),
+    await waitFor(
+      () =>
+        seenUserMessages.some((m) =>
+          m.includes('Server ledger update (authoritative): "ai-review" was removed from PA-995'),
+        ),
+      10_000,
+    );
+    const disableNotice = seenUserMessages.find((m) =>
+      m.includes('Server ledger update (authoritative): "ai-review" was removed from PA-995'),
     );
     expect(disableNotice).toBeTruthy();
-    expect(disableNotice!.summary).toContain('`reviewEnabled` is now `false`');
+    expect(disableNotice!).toContain('`reviewEnabled` is now `false`');
 
     // Release Round 1 reviewer -> finishes cleanly, then starting Round 2 reviewer MUST be refused!
     releaseReviewer?.();
@@ -4747,20 +4786,25 @@ describe('PA-200 epic orchestration end-to-end', () => {
   it('keeps reviewEnabled false when ai-review is added mid-run with no configured reviewers, and honors claim-window ai-review edits', async () => {
     let releaseWorker: (() => void) | null = null;
     let workerStarted = false;
-    sdkDecisionForPrompt = () => ({
-      mode: 'complete',
-      text: 'Done.',
-      gate: new Promise<void>((resolve) => {
-        workerStarted = true;
-        releaseWorker = resolve;
-      }),
-    });
+    sdkDecisionForPrompt = ({ record }) => {
+      workerStarted = true;
+      releaseWorker = () => record.release({ isError: false, text: 'Done.' });
+      return {
+        mode: 'hang',
+        text: 'Working on PA-998...',
+      };
+    };
 
     let step = 0;
     let worktreeCwd = '';
+    const seenUserMessages: string[] = [];
     const h = await setupHarness({
       reviewers: [],
       llmHandler: (req) => {
+        const lastMsg = req.messages[req.messages.length - 1];
+        if (lastMsg?.role === 'user') {
+          seenUserMessages.push(String(lastMsg.content ?? ''));
+        }
         const lastTool = lastToolContent(req);
         switch (step++) {
           case 0:
@@ -4819,14 +4863,14 @@ describe('PA-200 epic orchestration end-to-end', () => {
     const afterAdd = readEpicOrchestration(h.app.db, h.hookId, 'PA-997')!;
     expect(afterAdd.review_enabled).toBe(0);
     expect(JSON.parse(afterAdd.current_labels_json ?? '[]')).toContain('ai-review');
-    const notices = h.app.db
-      .prepare('SELECT summary FROM planner_mailbox WHERE chat_id = ? AND kind = ?')
-      .all(liveEpic.orchestrator_chat_id, 'jira_event') as Array<{ summary: string }>;
-    expect(
-      notices.some((n) =>
-        n.summary.includes('has no configured reviewer coding agents, so `reviewEnabled` remains `false`'),
-      ),
-    ).toBe(true);
+    await waitFor(
+      () =>
+        seenUserMessages.some((m) =>
+          m.includes('has no configured reviewer coding agents, so `reviewEnabled` remains `false`'),
+        ),
+      10_000,
+    );
+    expect(readPlannerQueuedPrompts(h.app.db, liveEpic.orchestrator_chat_id)).toHaveLength(0);
 
     releaseWorker?.();
     await waitFor(
