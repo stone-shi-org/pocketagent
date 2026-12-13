@@ -272,6 +272,20 @@ import type {
   InkNotebookPagesListResponse,
   SaveInkNotebookPageRequest,
   SaveInkNotebookPageResponse,
+  DetectNotebookDatesRequest,
+  DetectNotebookDatesResponse,
+  InkNotebookPageDate,
+  UpdateNotebookDatesRequest,
+  NotebookLayoutResponse,
+  NotebookDailyCrossLinksResponse,
+  ClipartListQuery,
+  ClipartListResponse,
+  ClipartSticker,
+  UpdateClipartStickerRequest,
+  ClipartPrefsUpdateRequest,
+  ClipartImportResponse,
+  StageStickerInVaultResponse,
+  ListHolidaysResponse,
   NoteTranslateRequest,
   NoteTranslateSseEvent,
   UpdateNoteAnnotationRequest,
@@ -2010,10 +2024,11 @@ export function createApiClient(endpoint: HostEndpoint) {
       approvalId: string,
       decision: PlannerToolApprovalChoice,
       onEvent: (event: AgentEvent) => void,
+      selectedPlacementIndices?: number[],
     ) =>
       streamPlannerEvents(
         `/api/planner/chats/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`,
-        { decision },
+        selectedPlacementIndices ? { decision, selectedPlacementIndices } : { decision },
         onEvent,
       ),
 
@@ -2701,6 +2716,182 @@ export function createApiClient(endpoint: HostEndpoint) {
           ...(opts?.keepalive ? { keepalive: true } : {}),
         },
       ),
+
+    /** PA-297 (Ink Notebooks 2): Detect planner dates (page labels / text / link graph / manual rule). */
+    detectInkNotebookDates: (id: string, body: DetectNotebookDatesRequest) =>
+      request<DetectNotebookDatesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/detect-dates`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+
+    /** PA-297 (Ink Notebooks 2): Update/confirm notebook page date mapping or region overrides. */
+    updateInkNotebookDates: (id: string, body: UpdateNotebookDatesRequest) =>
+      request<{
+        ok: true;
+        notebookPath: string;
+        version: string;
+        pageDates: Record<string, InkNotebookPageDate>;
+        datesConfirmed: boolean;
+      }>(`/api/notes/vaults/${encodeURIComponent(id)}/notebooks/dates`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-297 (Ink Notebooks 2): Fetch derived layout regions for a notebook page or date. */
+    getInkNotebookLayout: (
+      id: string,
+      notebookPath: string,
+      opts?: { page?: number; date?: string; view?: string; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams({ path: notebookPath });
+      if (opts?.page !== undefined) qs.set('page', String(opts.page));
+      if (opts?.date) qs.set('date', opts.date);
+      if (opts?.view) qs.set('view', opts.view);
+      return request<NotebookLayoutResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/layout?${qs.toString()}`,
+        opts?.signal ? { signal: opts.signal } : undefined,
+      );
+    },
+
+    /** PA-297 (Ink Notebooks 2): Resolve cross-links between daily note and planner pages for a date. */
+    getInkNotebookDailyLinks: (id: string, date?: string, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (date) qs.set('date', date);
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) qs.set('timeZone', tz);
+      qs.set('timezoneOffsetMinutes', String(-new Date().getTimezoneOffset()));
+      return request<NotebookDailyCrossLinksResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/daily-links?${qs.toString()}`,
+        signal ? { signal: signal } : undefined,
+      );
+    },
+
+    /** PA-297 (Ink Notebooks 2): Host-wide sticker / clipart library list & URL helper. */
+    listClipart: (query?: Partial<ClipartListQuery>, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (query?.q) qs.set('q', query.q);
+      if (query?.occasion) qs.set('occasion', query.occasion);
+      if (query?.category) qs.set('category', query.category);
+      if (query?.pack) qs.set('pack', query.pack);
+      if (query?.limit !== undefined) qs.set('limit', String(query.limit));
+      const suffix = qs.toString();
+      return request<ClipartListResponse>(
+        suffix ? `/api/clipart?${suffix}` : '/api/clipart',
+        signal ? { signal } : undefined,
+      );
+    },
+
+    clipartFileUrl: (stickerId: string): string =>
+      hostUrl(endpoint, `/api/clipart/${encodeURIComponent(stickerId)}/file`),
+
+    getClipartNotice: () => request<{ content: string }>('/api/clipart/notice'),
+
+    updateClipartSticker: (stickerId: string, patch: UpdateClipartStickerRequest) =>
+      request<{ sticker: ClipartSticker }>(`/api/clipart/${encodeURIComponent(stickerId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }),
+
+    deleteClipartSticker: (stickerId: string) =>
+      request<{ ok: true }>(`/api/clipart/${encodeURIComponent(stickerId)}`, {
+        method: 'DELETE',
+      }),
+
+    updateClipartPrefs: (body: ClipartPrefsUpdateRequest) =>
+      request<{ recentIds: string[]; favoriteIds: string[] }>('/api/clipart/prefs', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    autoTagClipartSticker: (stickerId: string) =>
+      request<{ sticker: ClipartSticker; modelUsed: string }>(
+        `/api/clipart/${encodeURIComponent(stickerId)}/auto-tag`,
+        { method: 'POST', body: JSON.stringify({}) },
+      ),
+
+    importClipartRaw: (
+      file: File | Blob,
+      opts: { fileName: string; pack?: string; license?: string; attribution?: string; autoTag?: boolean },
+    ) => {
+      const qs = new URLSearchParams({ fileName: opts.fileName });
+      if (opts.pack) qs.set('pack', opts.pack);
+      if (opts.license) qs.set('license', opts.license);
+      if (opts.attribution) qs.set('attribution', opts.attribution);
+      if (opts.autoTag) qs.set('autoTag', 'true');
+      return request<ClipartImportResponse>(`/api/clipart/import-raw?${qs.toString()}`, {
+        method: 'POST',
+        body: file,
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+    },
+
+    importClipartZip: (
+      file: File | Blob,
+      opts?: { pack?: string; license?: string; attribution?: string; autoTag?: boolean },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.pack) qs.set('pack', opts.pack);
+      if (opts?.license) qs.set('license', opts.license);
+      if (opts?.attribution) qs.set('attribution', opts.attribution);
+      if (opts?.autoTag) qs.set('autoTag', 'true');
+      const suffix = qs.toString();
+      return request<ClipartImportResponse>(
+        suffix ? `/api/clipart/import-zip?${suffix}` : '/api/clipart/import-zip',
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/zip' },
+        },
+      );
+    },
+
+    importClipartPdf: (
+      file: File | Blob,
+      opts?: { pack?: string; license?: string; attribution?: string; autoTag?: boolean; maxPages?: number; maxImages?: number },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.pack) qs.set('pack', opts.pack);
+      if (opts?.license) qs.set('license', opts.license);
+      if (opts?.attribution) qs.set('attribution', opts.attribution);
+      if (opts?.autoTag) qs.set('autoTag', 'true');
+      if (opts?.maxPages) qs.set('maxPages', String(opts.maxPages));
+      if (opts?.maxImages) qs.set('maxImages', String(opts.maxImages));
+      const suffix = qs.toString();
+      return request<ClipartImportResponse>(
+        suffix ? `/api/clipart/import-pdf?${suffix}` : '/api/clipart/import-pdf',
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/pdf' },
+        },
+      );
+    },
+
+    stageClipartInVault: (vaultId: string, stickerId: string, embedWidth?: number) =>
+      request<StageStickerInVaultResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/clipart/stage`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ stickerId, ...(embedWidth ? { embedWidth } : {}) }),
+        },
+      ),
+
+    getVaultHolidays: (
+      vaultId: string,
+      opts?: { year?: number; regions?: string[]; includeObservances?: boolean; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.year !== undefined) qs.set('year', String(opts.year));
+      if (opts?.regions?.length) qs.set('regions', opts.regions.join(','));
+      if (opts?.includeObservances !== undefined) {
+        qs.set('includeObservances', String(opts.includeObservances));
+      }
+      const suffix = qs.toString();
+      return request<ListHolidaysResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/holidays${suffix ? `?${suffix}` : ''}`,
+        opts?.signal ? { signal: opts.signal } : undefined,
+      );
+    },
 
     /** PA-286 (Notes Annotations 6/6): Stream context-aware Fast AI translation for a note selection. */
     translateNoteSelection: (

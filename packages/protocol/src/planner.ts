@@ -1424,6 +1424,8 @@ export type PlannerToolApprovalChoice = z.infer<typeof PlannerToolApprovalChoice
 
 export const ResolvePlannerApprovalRequest = z.object({
   decision: PlannerToolApprovalChoice,
+  /** PA-297: Optional 0-based indices kept when approving a batched `place_stickers` call. */
+  selectedPlacementIndices: z.array(z.number().int().nonnegative()).max(200).optional(),
 });
 export type ResolvePlannerApprovalRequest = z.infer<typeof ResolvePlannerApprovalRequest>;
 

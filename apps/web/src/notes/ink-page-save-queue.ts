@@ -282,8 +282,10 @@ export class InkPageSaveQueue {
       }
 
       this.setKnownVersion(entry.page, result.version, { localWrite: true });
+      entry.inFlight = false;
       this.callbacks.onSaveSuccess?.(entry.page, result, mergedOnConflict);
     } catch (err) {
+      entry.inFlight = false;
       this.callbacks.onSaveError?.(entry.page, err);
     } finally {
       entry.inFlight = false;

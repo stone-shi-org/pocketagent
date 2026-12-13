@@ -258,10 +258,91 @@ export const InkNotebookPdfBackground = z.object({
 });
 export type InkNotebookPdfBackground = z.infer<typeof InkNotebookPdfBackground>;
 
+export const InkNotebookPageKind = z.enum(['day', 'week', 'month', 'year', 'other']);
+export type InkNotebookPageKind = z.infer<typeof InkNotebookPageKind>;
+
+export const InkNotebookPageDateSource = z.enum(['label', 'text', 'link', 'vision', 'rule', 'manual']);
+export type InkNotebookPageDateSource = z.infer<typeof InkNotebookPageDateSource>;
+
+export const InkNotebookPageDate = z.object({
+  kind: InkNotebookPageKind,
+  /** ISO date (`YYYY-MM-DD`), ISO week (`YYYY-Www`), month (`YYYY-MM`), or year (`YYYY`). */
+  date: z.string().max(32).optional(),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  label: z.string().max(120).optional(),
+  source: InkNotebookPageDateSource.optional(),
+});
+export type InkNotebookPageDate = z.infer<typeof InkNotebookPageDate>;
+
+export const InkNotebookDateDetectionSummary = z.object({
+  totalPages: z.number().int().nonnegative(),
+  dayPages: z.number().int().nonnegative(),
+  weekPages: z.number().int().nonnegative(),
+  monthPages: z.number().int().nonnegative(),
+  yearPages: z.number().int().nonnegative(),
+  otherPages: z.number().int().nonnegative(),
+  detectedCount: z.number().int().nonnegative(),
+  profileId: z.string().nullable(),
+  message: z.string(),
+  confirmed: z.boolean().optional(),
+});
+export type InkNotebookDateDetectionSummary = z.infer<typeof InkNotebookDateDetectionSummary>;
+
+export const InkNotebookDateManualRule = z.object({
+  kind: z.literal('sequence'),
+  startPage: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  unit: z.enum(['day', 'week', 'month']).default('day'),
+  count: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES).optional(),
+});
+export type InkNotebookDateManualRule = z.infer<typeof InkNotebookDateManualRule>;
+
+export const InkNotebookRectPt = z.object({
+  xPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+  yPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+  widthPt: z.number().finite().positive().max(MAX_INK_PAGE_DIM_PT),
+  heightPt: z.number().finite().positive().max(MAX_INK_PAGE_DIM_PT),
+});
+export type InkNotebookRectPt = z.infer<typeof InkNotebookRectPt>;
+
+export const InkNotebookRegionKind = z.enum([
+  'day-cell',
+  'week-row',
+  'month-block',
+  'time-slot',
+  'section',
+]);
+export type InkNotebookRegionKind = z.infer<typeof InkNotebookRegionKind>;
+
+export const InkNotebookLayoutRegion = z.object({
+  id: z.string().min(1).max(160),
+  kind: InkNotebookRegionKind,
+  date: z.string().max(32).optional(),
+  time: z.string().max(32).optional(),
+  label: z.string().max(160).optional(),
+  rect: InkNotebookRectPt,
+  labelRect: InkNotebookRectPt.optional(),
+  source: z.enum(['link', 'text', 'manual']).optional(),
+});
+export type InkNotebookLayoutRegion = z.infer<typeof InkNotebookLayoutRegion>;
+
+export const InkNotebookLayoutPage = z.object({
+  page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  widthPt: z.number().finite().positive(),
+  heightPt: z.number().finite().positive(),
+  pageDate: InkNotebookPageDate.nullable(),
+  regions: z.array(InkNotebookLayoutRegion),
+});
+export type InkNotebookLayoutPage = z.infer<typeof InkNotebookLayoutPage>;
+
 export interface InkNotebookMetadata {
   formatVersion: string;
   minReaderVersion: string;
   background: InkNotebookPdfBackground;
+  datesConfirmed?: boolean;
+  pageDates?: Record<string, InkNotebookPageDate>;
+  regionOverrides?: Record<string, InkNotebookLayoutRegion[]>;
 }
 
 /** Returns `[widthPt, heightPt]` for 1-based `page` from a notebook's PDF background metadata. */
@@ -322,8 +403,10 @@ export function summarizeNotebookPageSizes(
 export function createInkNotebookMarkdown(opts: {
   title: string;
   background: InkNotebookPdfBackground;
+  pageDates?: Record<string, InkNotebookPageDate>;
+  datesConfirmed?: boolean;
 }): string {
-  const { title, background } = opts;
+  const { title, background, pageDates, datesConfirmed } = opts;
   const lines: string[] = [
     '---',
     `${INK_NOTEBOOK_FRONTMATTER_KEY}: ${JSON.stringify(INK_NOTEBOOK_SUPPORTED_VERSION)}`,
@@ -343,6 +426,16 @@ export function createInkNotebookMarkdown(opts: {
     for (const k of overrideKeys) {
       const sz = background.pageSizes[k]!;
       lines.push(`    "${k}": [${roundTo(sz[0], 2)}, ${roundTo(sz[1], 2)}]`);
+    }
+  }
+
+  if (datesConfirmed !== undefined) {
+    lines.push(`datesConfirmed: ${datesConfirmed ? 'true' : 'false'}`);
+  }
+  if (pageDates && Object.keys(pageDates).length > 0) {
+    lines.push('pageDates:');
+    for (const k of Object.keys(pageDates).sort((a, b) => Number(a) - Number(b))) {
+      lines.push(`  "${k}": ${JSON.stringify(pageDates[k])}`);
     }
   }
 
@@ -382,14 +475,44 @@ function parseYamlSizeTuple(raw: string): [number, number] | null {
   return [w, h];
 }
 
+function parseInlineYamlValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null' || trimmed === '~') return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      // Fall through to simple flow map parser (`{ kind: day, date: 2026-12-13 }`)
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        const inner = trimmed.slice(1, -1).trim();
+        const out: Record<string, unknown> = {};
+        if (!inner) return out;
+        for (const part of inner.split(',')) {
+          const colon = part.indexOf(':');
+          if (colon <= 0) continue;
+          const k = parseYamlStringScalar(part.slice(0, colon).trim());
+          const v = parseYamlStringScalar(part.slice(colon + 1).trim());
+          if (k) out[k] = v;
+        }
+        return out;
+      }
+      return undefined;
+    }
+  }
+  return parseYamlStringScalar(trimmed);
+}
+
 export type ParseInkNotebookManifestResult =
   | { ok: true; metadata: InkNotebookMetadata; backgroundPath: string | null }
   | { ok: false; error: string };
 
 /**
  * Parses `.ink.md` YAML frontmatter into strongly validated `InkNotebookMetadata`.
- * Never throws; tolerates additional user/future frontmatter keys (tags, icon,
- * pageDates in PA-297) without stripping or failing.
+ * Never throws; tolerates additional user/future frontmatter keys (tags, icon)
+ * while reading PA-297 `pageDates`, `datesConfirmed`, and `regionOverrides`.
  */
 export function parseInkNotebookFrontmatter(
   markdown: string,
@@ -411,9 +534,19 @@ export function parseInkNotebookFrontmatter(
   const bgPageSizes: Record<string, [number, number]> = {};
   let hasPageSizeOverrides = false;
 
-  let section: 'root' | 'background' | 'pageSizes' = 'root';
+  let datesConfirmed: boolean | undefined;
+  const pageDates: Record<string, InkNotebookPageDate> = {};
+  let hasPageDates = false;
+  const regionOverrides: Record<string, InkNotebookLayoutRegion[]> = {};
+  let hasRegionOverrides = false;
+
+  let section: 'root' | 'background' | 'pageSizes' | 'pageDates' | 'pageDateItem' | 'regionOverrides' | 'other' = 'root';
   let bgIndent = 0;
   let psIndent = 0;
+  let pdIndent = 0;
+  let pdItemKey: string | null = null;
+  let pdItemIndent = 0;
+  let roIndent = 0;
 
   for (const rawLine of yamlLines) {
     if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue;
@@ -422,6 +555,7 @@ export function parseInkNotebookFrontmatter(
 
     if (indent === 0) {
       section = 'root';
+      pdItemKey = null;
       const colon = line.indexOf(':');
       if (colon <= 0) continue;
       const key = line.slice(0, colon).trim();
@@ -430,9 +564,20 @@ export function parseInkNotebookFrontmatter(
         formatVersion = parseYamlStringScalar(val);
       } else if (key === `${INK_NOTEBOOK_FRONTMATTER_KEY}-min` && val) {
         minReaderVersion = parseYamlStringScalar(val);
+      } else if (key === 'datesConfirmed' && val) {
+        if (val === 'true') datesConfirmed = true;
+        else if (val === 'false') datesConfirmed = false;
       } else if (key === 'background') {
         section = 'background';
         bgIndent = 0;
+      } else if (key === 'pageDates') {
+        section = 'pageDates';
+        pdIndent = 0;
+      } else if (key === 'regionOverrides') {
+        section = 'regionOverrides';
+        roIndent = 0;
+      } else {
+        section = 'other';
       }
       continue;
     }
@@ -449,6 +594,76 @@ export function parseInkNotebookFrontmatter(
           if (/^[1-9]\d{0,5}$/.test(rawKey) && sz) {
             bgPageSizes[rawKey] = sz;
             hasPageSizeOverrides = true;
+          }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'pageDateItem' && pdItemKey) {
+      if (indent <= pdItemIndent) {
+        section = 'pageDates';
+        pdItemKey = null;
+      } else {
+        const colon = line.indexOf(':');
+        if (colon > 0) {
+          const k = parseYamlStringScalar(line.slice(0, colon).trim());
+          const v = parseYamlStringScalar(line.slice(colon + 1).trim());
+          const existing = (pageDates[pdItemKey] ?? { kind: 'other' }) as Record<string, unknown>;
+          existing[k] = v;
+          const validatedItem = InkNotebookPageDate.safeParse(existing);
+          if (validatedItem.success) {
+            pageDates[pdItemKey] = validatedItem.data;
+            hasPageDates = true;
+          }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'pageDates') {
+      if (indent <= pdIndent) {
+        section = 'root';
+      } else {
+        const colon = line.indexOf(':');
+        if (colon > 0) {
+          const rawKey = parseYamlStringScalar(line.slice(0, colon).trim());
+          const rawVal = line.slice(colon + 1).trim();
+          if (/^[1-9]\d{0,5}$/.test(rawKey)) {
+            if (!rawVal) {
+              section = 'pageDateItem';
+              pdItemKey = rawKey;
+              pdItemIndent = indent;
+              pageDates[rawKey] = { kind: 'other' };
+            } else {
+              const parsedObj = parseInlineYamlValue(rawVal);
+              const validatedItem = InkNotebookPageDate.safeParse(parsedObj);
+              if (validatedItem.success) {
+                pageDates[rawKey] = validatedItem.data;
+                hasPageDates = true;
+              }
+            }
+          }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'regionOverrides') {
+      if (indent <= roIndent) {
+        section = 'root';
+      } else {
+        const colon = line.indexOf(':');
+        if (colon > 0) {
+          const rawKey = parseYamlStringScalar(line.slice(0, colon).trim());
+          const rawVal = line.slice(colon + 1).trim();
+          if (/^[1-9]\d{0,5}$/.test(rawKey) && rawVal) {
+            const parsedArr = parseInlineYamlValue(rawVal);
+            const validatedArr = z.array(InkNotebookLayoutRegion).safeParse(parsedArr);
+            if (validatedArr.success) {
+              regionOverrides[rawKey] = validatedArr.data;
+              hasRegionOverrides = true;
+            }
           }
         }
         continue;
@@ -510,9 +725,182 @@ export function parseInkNotebookFrontmatter(
       formatVersion,
       minReaderVersion,
       background: validated.data,
+      ...(datesConfirmed !== undefined ? { datesConfirmed } : {}),
+      ...(hasPageDates ? { pageDates } : {}),
+      ...(hasRegionOverrides ? { regionOverrides } : {}),
     },
     backgroundPath,
   };
+}
+
+const MANAGED_INK_FM_KEYS = new Set(['datesConfirmed', 'pageDates', 'regionOverrides']);
+
+/**
+ * Updates `datesConfirmed`, `pageDates`, and/or `regionOverrides` in an existing
+ * `.ink.md` YAML frontmatter block while preserving all other frontmatter keys
+ * (such as `tags`, `icon`, `background`) and the Markdown body untouched.
+ */
+export function spliceInkNotebookFrontmatter(
+  markdown: string,
+  updates: {
+    datesConfirmed?: boolean | null;
+    pageDates?: Record<string, InkNotebookPageDate> | null;
+    regionOverrides?: Record<string, InkNotebookLayoutRegion[]> | null;
+  },
+): string {
+  const hasBom = markdown.startsWith('\uFEFF');
+  const normalized = hasBom ? markdown.slice(1) : markdown;
+  const eol = normalized.includes('\r\n') ? '\r\n' : '\n';
+  const fmMatch = /^(---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(normalized);
+  if (!fmMatch) return markdown;
+
+  const openFence = fmMatch[1]!;
+  const inner = fmMatch[2]!;
+  const closeFence = fmMatch[3]!;
+  const body = normalized.slice(fmMatch[0].length);
+
+  // Strip any existing managed top-level blocks so we rewrite them deterministically.
+  const keptLines: string[] = [];
+  const rawLines = inner.split(/\r?\n/);
+  let skippingManaged = false;
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0 && trimmed && !trimmed.startsWith('#')) {
+      const colon = trimmed.indexOf(':');
+      const key = colon > 0 ? trimmed.slice(0, colon).trim() : '';
+      if (MANAGED_INK_FM_KEYS.has(key)) {
+        skippingManaged = true;
+        continue;
+      }
+      skippingManaged = false;
+    } else if (skippingManaged && (indent > 0 || !trimmed)) {
+      continue;
+    } else {
+      skippingManaged = false;
+    }
+    keptLines.push(line);
+  }
+
+  // Re-append updated values (or preserved values when update field is undefined).
+  const parsedExisting = parseInkNotebookFrontmatter(markdown);
+  const existingMeta = parsedExisting.ok ? parsedExisting.metadata : null;
+
+  const nextDatesConfirmed =
+    updates.datesConfirmed === null
+      ? undefined
+      : updates.datesConfirmed !== undefined
+        ? updates.datesConfirmed
+        : existingMeta?.datesConfirmed;
+
+  const nextPageDates =
+    updates.pageDates === null
+      ? undefined
+      : updates.pageDates !== undefined
+        ? updates.pageDates
+        : existingMeta?.pageDates;
+
+  const nextRegionOverrides =
+    updates.regionOverrides === null
+      ? undefined
+      : updates.regionOverrides !== undefined
+        ? updates.regionOverrides
+        : existingMeta?.regionOverrides;
+
+  if (nextDatesConfirmed !== undefined) {
+    keptLines.push(`datesConfirmed: ${nextDatesConfirmed ? 'true' : 'false'}`);
+  }
+  if (nextPageDates && Object.keys(nextPageDates).length > 0) {
+    keptLines.push('pageDates:');
+    for (const k of Object.keys(nextPageDates).sort((a, b) => Number(a) - Number(b))) {
+      keptLines.push(`  "${k}": ${JSON.stringify(nextPageDates[k])}`);
+    }
+  }
+  if (nextRegionOverrides && Object.keys(nextRegionOverrides).length > 0) {
+    keptLines.push('regionOverrides:');
+    for (const k of Object.keys(nextRegionOverrides).sort((a, b) => Number(a) - Number(b))) {
+      const list = nextRegionOverrides[k];
+      if (list && list.length > 0) {
+        keptLines.push(`  "${k}": ${JSON.stringify(list)}`);
+      }
+    }
+  }
+
+  return `${hasBom ? '\uFEFF' : ''}${openFence}${keptLines.join(eol)}${closeFence}${body}`;
+}
+
+const INK_PAGES_SECTION_START = '<!-- pa-ink-pages:start -->';
+const INK_PAGES_SECTION_END = '<!-- pa-ink-pages:end -->';
+
+export interface InkNotebookPageMarkdownSummary {
+  page: number;
+  pageDate?: InkNotebookPageDate | null;
+  strokeCount: number;
+  stickerNames: string[];
+  textBoxes: string[];
+  recognizedText?: string;
+}
+
+/**
+ * Updates the date-headed index section inside `<notebook>.ink.md` so
+ * `search_notes`, `fleet_search_notes`, and `read_note` show dates, text boxes,
+ * stickers, and recognized handwriting alongside user notes outside the markers.
+ */
+export function syncInkNotebookDateSectionsInMarkdown(
+  markdown: string,
+  pages: readonly InkNotebookPageMarkdownSummary[],
+): string {
+  const eol = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const sorted = [...pages]
+    .filter((p) => p.strokeCount > 0 || p.stickerNames.length > 0 || p.textBoxes.length > 0 || Boolean(p.recognizedText?.trim()))
+    .sort((a, b) => a.page - b.page);
+
+  let sectionBlock = '';
+  if (sorted.length > 0) {
+    const out: string[] = [INK_PAGES_SECTION_START];
+    for (const entry of sorted) {
+      const dateStr = entry.pageDate?.date ?? null;
+      const kindStr = entry.pageDate?.kind && entry.pageDate.kind !== 'other' ? entry.pageDate.kind : null;
+      const heading = dateStr
+        ? `## ${dateStr}${kindStr && kindStr !== 'day' ? ` (${kindStr})` : ''} — Page ${entry.page}`
+        : `## Page ${entry.page}`;
+      out.push('', heading);
+      if (entry.textBoxes.length > 0) {
+        for (const tb of entry.textBoxes) {
+          const clean = tb.trim().replace(/\r?\n+/g, ' ');
+          if (clean) out.push(`- ${clean}`);
+        }
+      }
+      if (entry.recognizedText?.trim()) {
+        out.push('', entry.recognizedText.trim());
+      }
+      if (entry.stickerNames.length > 0) {
+        out.push(`- Stickers: ${entry.stickerNames.join(', ')}`);
+      }
+      if (entry.strokeCount > 0 && entry.textBoxes.length === 0 && !entry.recognizedText?.trim()) {
+        out.push(`- ${entry.strokeCount} ink ${entry.strokeCount === 1 ? 'stroke' : 'strokes'}`);
+      }
+    }
+    out.push('', INK_PAGES_SECTION_END);
+    sectionBlock = out.join(eol);
+  }
+
+  const startIdx = markdown.indexOf(INK_PAGES_SECTION_START);
+  const endIdx = markdown.indexOf(INK_PAGES_SECTION_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = markdown.slice(0, startIdx).replace(/[ \t\r\n]+$/, '');
+    const after = markdown.slice(endIdx + INK_PAGES_SECTION_END.length).replace(/^[ \t\r\n]+/, '');
+    if (!sectionBlock) {
+      return after ? `${before}${eol}${eol}${after}` : `${before}${eol}`;
+    }
+    return after
+      ? `${before}${eol}${eol}${sectionBlock}${eol}${eol}${after}`
+      : `${before}${eol}${eol}${sectionBlock}${eol}`;
+  }
+
+  if (!sectionBlock) return markdown;
+  const trimmed = markdown.replace(/[ \t\r\n]+$/, '');
+  return `${trimmed}${eol}${eol}${sectionBlock}${eol}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +942,9 @@ export const InkNotebookStroke = z
   .strict();
 export type InkNotebookStroke = z.infer<typeof InkNotebookStroke>;
 
+export const MAX_INK_PAGE_STICKERS = 500;
+export const MAX_INK_PAGE_TEXT_BOXES = 200;
+
 export const InkNotebookStrokeTombstone = z
   .object({
     id: z.string().regex(INK_STROKE_ID_RE, 'Tombstone stroke id must be 1..80 safe characters'),
@@ -561,6 +952,44 @@ export const InkNotebookStrokeTombstone = z
   })
   .strict();
 export type InkNotebookStrokeTombstone = z.infer<typeof InkNotebookStrokeTombstone>;
+
+export const InkNotebookSticker = z
+  .object({
+    id: z.string().regex(INK_STROKE_ID_RE, 'Sticker instance id must be 1..80 safe characters'),
+    stickerId: z.string().min(1).max(160),
+    /** Vault-relative path to the copied asset under `Assets/clipart/...` (for cross-device git sync). */
+    assetPath: z.string().min(1).max(512),
+    name: z.string().max(160).optional(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    xPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+    yPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+    widthPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
+    heightPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
+    rotationDeg: z.number().finite().min(-360).max(360).default(0),
+    opacity: z.number().finite().gt(0).max(1).default(1),
+    source: z.enum(['user', 'agent']).optional(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .strict();
+export type InkNotebookSticker = z.infer<typeof InkNotebookSticker>;
+
+export const InkNotebookTextBox = z
+  .object({
+    id: z.string().regex(INK_STROKE_ID_RE, 'Text box id must be 1..80 safe characters'),
+    text: z.string().min(1).max(8_000),
+    xPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+    yPt: z.number().finite().min(INK_PAGE_COORD_MIN_PT).max(INK_PAGE_COORD_MAX_PT),
+    widthPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
+    heightPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
+    fontSizePt: z.number().finite().min(6).max(144).default(14),
+    color: z.string().regex(INK_HEX_COLOR_RE, 'Text box color must be a hex color').default('#1f2937'),
+    source: z.enum(['user', 'agent']).optional(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .strict();
+export type InkNotebookTextBox = z.infer<typeof InkNotebookTextBox>;
 
 export const InkNotebookPageData = z
   .object({
@@ -570,10 +999,26 @@ export const InkNotebookPageData = z
     heightPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
     strokes: z.array(InkNotebookStroke).max(MAX_INK_PAGE_STROKES),
     tombstones: z.array(InkNotebookStrokeTombstone).max(MAX_INK_PAGE_TOMBSTONES).optional(),
+    stickers: z.array(InkNotebookSticker).max(MAX_INK_PAGE_STICKERS).optional(),
+    stickerTombstones: z.array(InkNotebookStrokeTombstone).max(MAX_INK_PAGE_TOMBSTONES).optional(),
+    textBoxes: z.array(InkNotebookTextBox).max(MAX_INK_PAGE_TEXT_BOXES).optional(),
+    textBoxTombstones: z.array(InkNotebookStrokeTombstone).max(MAX_INK_PAGE_TOMBSTONES).optional(),
     updatedAt: z.string().datetime(),
   })
   .strict();
 export type InkNotebookPageData = z.infer<typeof InkNotebookPageData>;
+
+/** True when a page carries zero strokes, stickers, text boxes, and tombstones. */
+export function isInkNotebookPageEmpty(page: InkNotebookPageData): boolean {
+  return (
+    page.strokes.length === 0 &&
+    (page.tombstones?.length ?? 0) === 0 &&
+    (page.stickers?.length ?? 0) === 0 &&
+    (page.stickerTombstones?.length ?? 0) === 0 &&
+    (page.textBoxes?.length ?? 0) === 0 &&
+    (page.textBoxTombstones?.length ?? 0) === 0
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Canonicalization, validation, serialization & tombstone compaction
@@ -636,78 +1081,244 @@ function compareIsoTimestamps(a: string, b: string): number {
   return compareAscii(a, b);
 }
 
-type StrokeOrTombstone =
-  | { kind: 'stroke'; stroke: InkNotebookStroke; ts: string }
-  | { kind: 'tombstone'; tombstone: InkNotebookStrokeTombstone; ts: string };
+export function canonicalizeInkNotebookSticker(s: InkNotebookSticker): InkNotebookSticker {
+  return {
+    id: s.id,
+    stickerId: s.stickerId,
+    assetPath: s.assetPath,
+    ...(s.name !== undefined ? { name: s.name } : {}),
+    sha256: s.sha256.toLowerCase(),
+    xPt: roundTo(s.xPt, 2),
+    yPt: roundTo(s.yPt, 2),
+    widthPt: roundTo(s.widthPt, 2),
+    heightPt: roundTo(s.heightPt, 2),
+    rotationDeg: roundTo(s.rotationDeg ?? 0, 2),
+    opacity: roundTo(s.opacity ?? 1, 3),
+    ...(s.source !== undefined ? { source: s.source } : {}),
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
 
-function pickNewerStrokeState(a: StrokeOrTombstone, b: StrokeOrTombstone): StrokeOrTombstone {
+export function canonicalizeInkNotebookTextBox(t: InkNotebookTextBox): InkNotebookTextBox {
+  return {
+    id: t.id,
+    text: t.text,
+    xPt: roundTo(t.xPt, 2),
+    yPt: roundTo(t.yPt, 2),
+    widthPt: roundTo(t.widthPt, 2),
+    heightPt: roundTo(t.heightPt, 2),
+    fontSizePt: roundTo(t.fontSizePt ?? 14, 1),
+    color: (t.color ?? '#1f2937').toLowerCase(),
+    ...(t.source !== undefined ? { source: t.source } : {}),
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+  };
+}
+
+type ItemOrTombstone<T> =
+  | { kind: 'item'; item: T; ts: string; createdAt: string; id: string }
+  | { kind: 'tombstone'; tombstone: InkNotebookStrokeTombstone; ts: string; id: string };
+
+function pickNewerItemState<T>(
+  a: ItemOrTombstone<T>,
+  b: ItemOrTombstone<T>,
+  serializeItem: (item: T) => string,
+): ItemOrTombstone<T> {
   const cmp = compareIsoTimestamps(a.ts, b.ts);
   if (cmp !== 0) return cmp > 0 ? a : b;
-
-  // Deterministic, commutative tie-break at identical millisecond timestamp:
-  // - Tombstone vs live stroke -> tombstone wins (erase takes precedence cleanly).
-  // - Live stroke vs live stroke -> lexicographically larger canonical JSON wins.
   if (a.kind === 'tombstone' && b.kind === 'tombstone') return a;
   if (a.kind === 'tombstone') return a;
   if (b.kind === 'tombstone') return b;
+  return serializeItem(a.item) >= serializeItem(b.item) ? a : b;
+}
 
-  const serA = serializeInkNotebookStroke(a.stroke);
-  const serB = serializeInkNotebookStroke(b.stroke);
-  return serA >= serB ? a : b;
+function canonicalizeItemCollection<
+  T extends { id: string; createdAt: string; updatedAt: string },
+>(
+  items: readonly T[],
+  tombstonesIn: readonly InkNotebookStrokeTombstone[],
+  canonicalizeItem: (item: T) => T,
+  serializeItem: (item: T) => string,
+): { items: T[]; tombstones: InkNotebookStrokeTombstone[] } {
+  const stateById = new Map<string, ItemOrTombstone<T>>();
+  for (const raw of items) {
+    const canon = canonicalizeItem(raw);
+    const entry: ItemOrTombstone<T> = {
+      kind: 'item',
+      item: canon,
+      ts: canon.updatedAt,
+      createdAt: canon.createdAt,
+      id: canon.id,
+    };
+    const prev = stateById.get(canon.id);
+    stateById.set(canon.id, prev ? pickNewerItemState(prev, entry, serializeItem) : entry);
+  }
+  for (const rawT of tombstonesIn) {
+    const canon = canonicalizeInkNotebookTombstone(rawT);
+    const entry: ItemOrTombstone<T> = {
+      kind: 'tombstone',
+      tombstone: canon,
+      ts: canon.deletedAt,
+      id: canon.id,
+    };
+    const prev = stateById.get(canon.id);
+    stateById.set(canon.id, prev ? pickNewerItemState(prev, entry, serializeItem) : entry);
+  }
+
+  const outItems: T[] = [];
+  const outTombstones: InkNotebookStrokeTombstone[] = [];
+  for (const entry of stateById.values()) {
+    if (entry.kind === 'item') outItems.push(entry.item);
+    else outTombstones.push(entry.tombstone);
+  }
+  outItems.sort((a, b) => {
+    const tCmp = compareIsoTimestamps(a.createdAt, b.createdAt);
+    return tCmp !== 0 ? tCmp : compareAscii(a.id, b.id);
+  });
+  outTombstones.sort((a, b) => compareAscii(a.id, b.id));
+  return { items: outItems, tombstones: outTombstones };
+}
+
+function mergeItemCollections<
+  T extends { id: string; createdAt: string; updatedAt: string },
+>(opts: {
+  oursItems: readonly T[];
+  oursTombstones: readonly InkNotebookStrokeTombstone[];
+  theirsItems: readonly T[];
+  theirsTombstones: readonly InkNotebookStrokeTombstone[];
+  baseTombstones: readonly InkNotebookStrokeTombstone[];
+  serializeItem: (item: T) => string;
+  nowMs?: number;
+}): { items: T[]; tombstones: InkNotebookStrokeTombstone[] } {
+  const baseTombstoneById = new Map<string, InkNotebookStrokeTombstone>();
+  for (const t of opts.baseTombstones) {
+    baseTombstoneById.set(t.id, t);
+  }
+
+  const collect = (
+    items: readonly T[],
+    tombstones: readonly InkNotebookStrokeTombstone[],
+  ): Map<string, ItemOrTombstone<T>> => {
+    const map = new Map<string, ItemOrTombstone<T>>();
+    for (const item of items) {
+      map.set(item.id, {
+        kind: 'item',
+        item,
+        ts: item.updatedAt,
+        createdAt: item.createdAt,
+        id: item.id,
+      });
+    }
+    for (const t of tombstones) {
+      const entry: ItemOrTombstone<T> = {
+        kind: 'tombstone',
+        tombstone: t,
+        ts: t.deletedAt,
+        id: t.id,
+      };
+      const prev = map.get(t.id);
+      map.set(t.id, prev ? pickNewerItemState(prev, entry, opts.serializeItem) : entry);
+    }
+    return map;
+  };
+
+  const oursMap = collect(opts.oursItems, opts.oursTombstones);
+  const theirsMap = collect(opts.theirsItems, opts.theirsTombstones);
+  const allIds = new Set<string>([...oursMap.keys(), ...theirsMap.keys()]);
+
+  const mergedItems: T[] = [];
+  let mergedTombstones: InkNotebookStrokeTombstone[] = [];
+
+  for (const id of allIds) {
+    const o = oursMap.get(id);
+    const t = theirsMap.get(id);
+    if (o && t) {
+      const winner = pickNewerItemState(o, t, opts.serializeItem);
+      if (winner.kind === 'item') mergedItems.push(winner.item);
+      else mergedTombstones.push(winner.tombstone);
+    } else if (o) {
+      if (o.kind === 'tombstone') {
+        const b = baseTombstoneById.get(id);
+        if (b && b.deletedAt === o.tombstone.deletedAt) continue;
+        mergedTombstones.push(o.tombstone);
+      } else {
+        mergedItems.push(o.item);
+      }
+    } else if (t) {
+      if (t.kind === 'tombstone') {
+        const b = baseTombstoneById.get(id);
+        if (b && b.deletedAt === t.tombstone.deletedAt) continue;
+        mergedTombstones.push(t.tombstone);
+      } else {
+        mergedItems.push(t.item);
+      }
+    }
+  }
+
+  if (opts.nowMs !== undefined) {
+    mergedTombstones = compactExpiredInkPageTombstones(mergedTombstones, opts.nowMs);
+  }
+  return { items: mergedItems, tombstones: mergedTombstones };
 }
 
 /**
  * Produces a deterministic canonical page object:
- * - Resolves duplicate stroke/tombstone IDs by newer timestamp
- * - Sorts strokes by `(createdAt, id)` ascending (preserves visual layering + deterministic)
- * - Sorts tombstones by `id` ascending and omits `tombstones` when empty
+ * - Resolves duplicate stroke/sticker/textBox/tombstone IDs by newer timestamp
+ * - Sorts items by `(createdAt, id)` ascending and tombstones by `id` ascending
+ * - Omits empty optional arrays for byte-identical PA-296 compatibility
  */
 export function canonicalizeInkNotebookPage(page: InkNotebookPageData): InkNotebookPageData {
-  const stateById = new Map<string, StrokeOrTombstone>();
-
-  for (const s of page.strokes) {
-    const canon = canonicalizeInkNotebookStroke(s);
-    const entry: StrokeOrTombstone = { kind: 'stroke', stroke: canon, ts: canon.updatedAt };
-    const prev = stateById.get(canon.id);
-    stateById.set(canon.id, prev ? pickNewerStrokeState(prev, entry) : entry);
-  }
-
-  for (const t of page.tombstones ?? []) {
-    const canon = canonicalizeInkNotebookTombstone(t);
-    const entry: StrokeOrTombstone = { kind: 'tombstone', tombstone: canon, ts: canon.deletedAt };
-    const prev = stateById.get(canon.id);
-    stateById.set(canon.id, prev ? pickNewerStrokeState(prev, entry) : entry);
-  }
-
-  const strokes: InkNotebookStroke[] = [];
-  const tombstones: InkNotebookStrokeTombstone[] = [];
-  for (const entry of stateById.values()) {
-    if (entry.kind === 'stroke') strokes.push(entry.stroke);
-    else tombstones.push(entry.tombstone);
-  }
-
-  strokes.sort((a, b) => {
-    const tCmp = compareIsoTimestamps(a.createdAt, b.createdAt);
-    return tCmp !== 0 ? tCmp : compareAscii(a.id, b.id);
-  });
-  tombstones.sort((a, b) => compareAscii(a.id, b.id));
+  const strokeResult = canonicalizeItemCollection(
+    page.strokes,
+    page.tombstones ?? [],
+    canonicalizeInkNotebookStroke,
+    serializeInkNotebookStroke,
+  );
+  const stickerResult = canonicalizeItemCollection(
+    page.stickers ?? [],
+    page.stickerTombstones ?? [],
+    canonicalizeInkNotebookSticker,
+    (s) => JSON.stringify(canonicalizeInkNotebookSticker(s)),
+  );
+  const textBoxResult = canonicalizeItemCollection(
+    page.textBoxes ?? [],
+    page.textBoxTombstones ?? [],
+    canonicalizeInkNotebookTextBox,
+    (tb) => JSON.stringify(canonicalizeInkNotebookTextBox(tb)),
+  );
 
   return {
     version: INK_PAGE_SCHEMA_VERSION,
     page: page.page,
     widthPt: roundTo(page.widthPt, 2),
     heightPt: roundTo(page.heightPt, 2),
-    strokes,
-    ...(tombstones.length > 0 ? { tombstones } : {}),
+    strokes: strokeResult.items,
+    ...(strokeResult.tombstones.length > 0 ? { tombstones: strokeResult.tombstones } : {}),
+    ...(stickerResult.items.length > 0 ? { stickers: stickerResult.items } : {}),
+    ...(stickerResult.tombstones.length > 0 ? { stickerTombstones: stickerResult.tombstones } : {}),
+    ...(textBoxResult.items.length > 0 ? { textBoxes: textBoxResult.items } : {}),
+    ...(textBoxResult.tombstones.length > 0 ? { textBoxTombstones: textBoxResult.tombstones } : {}),
     updatedAt: page.updatedAt,
   };
 }
 
+function appendJsonLineArray(lines: string[], key: string, arr: readonly unknown[]): void {
+  if (arr.length === 0) {
+    lines.push(`  ${JSON.stringify(key)}: [],`);
+    return;
+  }
+  lines.push(`  ${JSON.stringify(key)}: [`);
+  for (let i = 0; i < arr.length; i++) {
+    const comma = i + 1 < arr.length ? ',' : '';
+    lines.push(`    ${JSON.stringify(arr[i])}${comma}`);
+  }
+  lines.push('  ],');
+}
+
 /**
  * Canonical serialization for `<notebook>.ink/page-NNNN.json`:
- * one compact JSON line per stroke and per tombstone with trailing newline.
- * Keeps coordinate tuples compact while keeping `git diff` strictly line-local
- * per stroke and guaranteeing byte-identical round trips.
+ * one compact JSON line per stroke, sticker, textBox, and tombstone with trailing newline.
  */
 export function serializeInkNotebookPage(page: InkNotebookPageData): string {
   const canon = canonicalizeInkNotebookPage(page);
@@ -719,24 +1330,21 @@ export function serializeInkNotebookPage(page: InkNotebookPageData): string {
     `  "heightPt": ${canon.heightPt},`,
   ];
 
-  if (canon.strokes.length === 0) {
-    lines.push('  "strokes": [],');
-  } else {
-    lines.push('  "strokes": [');
-    for (let i = 0; i < canon.strokes.length; i++) {
-      const comma = i + 1 < canon.strokes.length ? ',' : '';
-      lines.push(`    ${JSON.stringify(canon.strokes[i])}${comma}`);
-    }
-    lines.push('  ],');
-  }
-
+  appendJsonLineArray(lines, 'strokes', canon.strokes);
   if (canon.tombstones && canon.tombstones.length > 0) {
-    lines.push('  "tombstones": [');
-    for (let i = 0; i < canon.tombstones.length; i++) {
-      const comma = i + 1 < canon.tombstones.length ? ',' : '';
-      lines.push(`    ${JSON.stringify(canon.tombstones[i])}${comma}`);
-    }
-    lines.push('  ],');
+    appendJsonLineArray(lines, 'tombstones', canon.tombstones);
+  }
+  if (canon.stickers && canon.stickers.length > 0) {
+    appendJsonLineArray(lines, 'stickers', canon.stickers);
+  }
+  if (canon.stickerTombstones && canon.stickerTombstones.length > 0) {
+    appendJsonLineArray(lines, 'stickerTombstones', canon.stickerTombstones);
+  }
+  if (canon.textBoxes && canon.textBoxes.length > 0) {
+    appendJsonLineArray(lines, 'textBoxes', canon.textBoxes);
+  }
+  if (canon.textBoxTombstones && canon.textBoxTombstones.length > 0) {
+    appendJsonLineArray(lines, 'textBoxTombstones', canon.textBoxTombstones);
   }
 
   lines.push(`  "updatedAt": ${JSON.stringify(canon.updatedAt)}`, '}');
@@ -788,6 +1396,20 @@ export function validateInkNotebookPageData(
       message: `Ink page exceeds maximum tombstone count (${MAX_INK_PAGE_TOMBSTONES}).`,
     };
   }
+  if ((canonical.stickers?.length ?? 0) > MAX_INK_PAGE_STICKERS) {
+    return {
+      ok: false,
+      code: 'too_large',
+      message: `Ink page exceeds maximum sticker count (${MAX_INK_PAGE_STICKERS}).`,
+    };
+  }
+  if ((canonical.textBoxes?.length ?? 0) > MAX_INK_PAGE_TEXT_BOXES) {
+    return {
+      ok: false,
+      code: 'too_large',
+      message: `Ink page exceeds maximum text box count (${MAX_INK_PAGE_TEXT_BOXES}).`,
+    };
+  }
   const serialized = serializeInkNotebookPage(canonical);
   if (UTF8_ENCODER.encode(serialized).byteLength > MAX_INK_PAGE_BYTES) {
     return {
@@ -832,19 +1454,9 @@ export type InkNotebookPageMergeResult =
   | { ok: false; reason: string };
 
 /**
- * PA-296: Deterministic 3-way merge of an ink notebook page (`page-NNNN.json`),
- * extending PA-281's sidecar auto-merge rules:
- *
- * - Delete/modify whole-file conflicts fail safe to PA-190's conflict pause.
- * - Invalid JSON, invalid schema, newer `version > 2`, or mismatched `page`
- *   numbers fail safe to conflict pause.
- * - Unions all stroke IDs and tombstones across `ours` and `theirs`.
- * - Same stroke `id` on both sides: newer timestamp (`updatedAt` vs `deletedAt`)
- *   wins; exact timestamp tie breaks deterministically (tombstone beats live,
- *   or lexicographically larger canonical stroke JSON).
- * - Preserves tombstone compaction when `base` had an identical tombstone that
- *   one side already compacted out.
- * - Enforces `MAX_INK_PAGE_STROKES`, `MAX_INK_PAGE_TOMBSTONES`, and `MAX_INK_PAGE_BYTES`.
+ * PA-296 / PA-297: Deterministic 3-way merge of an ink notebook page (`page-NNNN.json`),
+ * extending PA-281's sidecar auto-merge rules uniformly across strokes, stickers,
+ * and text boxes.
  */
 export function mergeInkNotebookPages(opts: {
   oursRaw: string | null;
@@ -870,78 +1482,68 @@ export function mergeInkNotebookPages(opts: {
     };
   }
 
-  const baseTombstoneById = new Map<string, InkNotebookStrokeTombstone>();
+  let basePage: InkNotebookPageData | null = null;
   if (baseRaw !== null) {
     const baseParsed = parseInkNotebookPageJson(baseRaw);
     if (!baseParsed.ok) return { ok: false, reason: `base: ${baseParsed.error}` };
     if (baseParsed.page.page !== oursParsed.page.page) {
       return { ok: false, reason: 'mismatched_base_page_number' };
     }
-    for (const t of baseParsed.page.tombstones ?? []) {
-      baseTombstoneById.set(t.id, t);
-    }
+    basePage = baseParsed.page;
   }
 
-  const collectStates = (page: InkNotebookPageData): Map<string, StrokeOrTombstone> => {
-    const map = new Map<string, StrokeOrTombstone>();
-    for (const s of page.strokes) {
-      map.set(s.id, { kind: 'stroke', stroke: s, ts: s.updatedAt });
-    }
-    for (const t of page.tombstones ?? []) {
-      const entry: StrokeOrTombstone = { kind: 'tombstone', tombstone: t, ts: t.deletedAt };
-      const prev = map.get(t.id);
-      map.set(t.id, prev ? pickNewerStrokeState(prev, entry) : entry);
-    }
-    return map;
-  };
+  const strokesMerged = mergeItemCollections({
+    oursItems: oursParsed.page.strokes,
+    oursTombstones: oursParsed.page.tombstones ?? [],
+    theirsItems: theirsParsed.page.strokes,
+    theirsTombstones: theirsParsed.page.tombstones ?? [],
+    baseTombstones: basePage?.tombstones ?? [],
+    serializeItem: serializeInkNotebookStroke,
+    nowMs,
+  });
 
-  const oursMap = collectStates(oursParsed.page);
-  const theirsMap = collectStates(theirsParsed.page);
-  const allIds = new Set<string>([...oursMap.keys(), ...theirsMap.keys()]);
+  const stickersMerged = mergeItemCollections({
+    oursItems: oursParsed.page.stickers ?? [],
+    oursTombstones: oursParsed.page.stickerTombstones ?? [],
+    theirsItems: theirsParsed.page.stickers ?? [],
+    theirsTombstones: theirsParsed.page.stickerTombstones ?? [],
+    baseTombstones: basePage?.stickerTombstones ?? [],
+    serializeItem: (s) => JSON.stringify(canonicalizeInkNotebookSticker(s)),
+    nowMs,
+  });
 
-  const mergedStrokes: InkNotebookStroke[] = [];
-  let mergedTombstones: InkNotebookStrokeTombstone[] = [];
+  const textBoxesMerged = mergeItemCollections({
+    oursItems: oursParsed.page.textBoxes ?? [],
+    oursTombstones: oursParsed.page.textBoxTombstones ?? [],
+    theirsItems: theirsParsed.page.textBoxes ?? [],
+    theirsTombstones: theirsParsed.page.textBoxTombstones ?? [],
+    baseTombstones: basePage?.textBoxTombstones ?? [],
+    serializeItem: (tb) => JSON.stringify(canonicalizeInkNotebookTextBox(tb)),
+    nowMs,
+  });
 
-  for (const id of allIds) {
-    const o = oursMap.get(id);
-    const t = theirsMap.get(id);
-    if (o && t) {
-      const winner = pickNewerStrokeState(o, t);
-      if (winner.kind === 'stroke') mergedStrokes.push(winner.stroke);
-      else mergedTombstones.push(winner.tombstone);
-    } else if (o) {
-      if (o.kind === 'tombstone') {
-        const b = baseTombstoneById.get(id);
-        if (b && b.deletedAt === o.tombstone.deletedAt) continue;
-        mergedTombstones.push(o.tombstone);
-      } else {
-        mergedStrokes.push(o.stroke);
-      }
-    } else if (t) {
-      if (t.kind === 'tombstone') {
-        const b = baseTombstoneById.get(id);
-        if (b && b.deletedAt === t.tombstone.deletedAt) continue;
-        mergedTombstones.push(t.tombstone);
-      } else {
-        mergedStrokes.push(t.stroke);
-      }
-    }
-  }
-
-  if (nowMs !== undefined) {
-    mergedTombstones = compactExpiredInkPageTombstones(mergedTombstones, nowMs);
-  }
-
-  if (mergedStrokes.length > MAX_INK_PAGE_STROKES) {
+  if (strokesMerged.items.length > MAX_INK_PAGE_STROKES) {
     return {
       ok: false,
-      reason: `Merged page exceeds ${MAX_INK_PAGE_STROKES} strokes (${mergedStrokes.length}).`,
+      reason: `Merged page exceeds ${MAX_INK_PAGE_STROKES} strokes (${strokesMerged.items.length}).`,
     };
   }
-  if (mergedTombstones.length > MAX_INK_PAGE_TOMBSTONES) {
+  if (strokesMerged.tombstones.length > MAX_INK_PAGE_TOMBSTONES) {
     return {
       ok: false,
-      reason: `Merged page exceeds ${MAX_INK_PAGE_TOMBSTONES} tombstones (${mergedTombstones.length}).`,
+      reason: `Merged page exceeds ${MAX_INK_PAGE_TOMBSTONES} tombstones (${strokesMerged.tombstones.length}).`,
+    };
+  }
+  if (stickersMerged.items.length > MAX_INK_PAGE_STICKERS) {
+    return {
+      ok: false,
+      reason: `Merged page exceeds ${MAX_INK_PAGE_STICKERS} stickers (${stickersMerged.items.length}).`,
+    };
+  }
+  if (textBoxesMerged.items.length > MAX_INK_PAGE_TEXT_BOXES) {
+    return {
+      ok: false,
+      reason: `Merged page exceeds ${MAX_INK_PAGE_TEXT_BOXES} text boxes (${textBoxesMerged.items.length}).`,
     };
   }
 
@@ -955,8 +1557,12 @@ export function mergeInkNotebookPages(opts: {
     page: oursParsed.page.page,
     widthPt: newerPage.widthPt,
     heightPt: newerPage.heightPt,
-    strokes: mergedStrokes,
-    ...(mergedTombstones.length > 0 ? { tombstones: mergedTombstones } : {}),
+    strokes: strokesMerged.items,
+    ...(strokesMerged.tombstones.length > 0 ? { tombstones: strokesMerged.tombstones } : {}),
+    ...(stickersMerged.items.length > 0 ? { stickers: stickersMerged.items } : {}),
+    ...(stickersMerged.tombstones.length > 0 ? { stickerTombstones: stickersMerged.tombstones } : {}),
+    ...(textBoxesMerged.items.length > 0 ? { textBoxes: textBoxesMerged.items } : {}),
+    ...(textBoxesMerged.tombstones.length > 0 ? { textBoxTombstones: textBoxesMerged.tombstones } : {}),
     updatedAt: newerPage.updatedAt,
   });
 
@@ -969,6 +1575,245 @@ export function mergeInkNotebookPages(opts: {
   }
 
   return { ok: true, serialized, page: candidate };
+}
+
+// ---------------------------------------------------------------------------
+// PA-297: Free-space sticker & text box placement geometry
+
+export type StickerPlacementAnchor = 'auto' | 'corner' | 'beside-number';
+export type StickerPlacementSize = 'auto' | 'small' | 'medium';
+
+export function rectOverlapArea(a: InkNotebookRectPt, b: InkNotebookRectPt): number {
+  const ox = Math.max(0, Math.min(a.xPt + a.widthPt, b.xPt + b.widthPt) - Math.max(a.xPt, b.xPt));
+  const oy = Math.max(0, Math.min(a.yPt + a.heightPt, b.yPt + b.heightPt) - Math.max(a.yPt, b.yPt));
+  return ox * oy;
+}
+
+export function strokeBoundingBoxPt(stroke: InkNotebookStroke): InkNotebookRectPt | null {
+  if (!stroke.points.length) return null;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  const pad = Math.max(1, stroke.widthPt / 2);
+  for (const p of stroke.points) {
+    if (p[0] < minX) minX = p[0];
+    if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1];
+    if (p[1] > maxY) maxY = p[1];
+  }
+  return {
+    xPt: minX - pad,
+    yPt: minY - pad,
+    widthPt: Math.max(2, maxX - minX + pad * 2),
+    heightPt: Math.max(2, maxY - minY + pad * 2),
+  };
+}
+
+export function collectPageObstacleRects(page: InkNotebookPageData | null | undefined): InkNotebookRectPt[] {
+  if (!page) return [];
+  const out: InkNotebookRectPt[] = [];
+  for (const s of page.stickers ?? []) {
+    out.push({ xPt: s.xPt, yPt: s.yPt, widthPt: s.widthPt, heightPt: s.heightPt });
+  }
+  for (const tb of page.textBoxes ?? []) {
+    out.push({ xPt: tb.xPt, yPt: tb.yPt, widthPt: tb.widthPt, heightPt: tb.heightPt });
+  }
+  for (const st of page.strokes) {
+    const box = strokeBoundingBoxPt(st);
+    if (box) out.push(box);
+  }
+  return out;
+}
+
+/**
+ * Computes an aspect-preserving sticker rectangle inside `cellRect` that avoids
+ * `labelRect` (printed day number / heading) and existing `obstacles` (ink,
+ * stickers, text boxes). Never places outside `cellRect` bounds.
+ */
+export function computeStickerPlacementRect(opts: {
+  cellRect: InkNotebookRectPt;
+  labelRect?: InkNotebookRectPt | null;
+  obstacles?: readonly InkNotebookRectPt[];
+  stickerAspect?: number;
+  anchor?: StickerPlacementAnchor;
+  size?: StickerPlacementSize;
+}): InkNotebookRectPt {
+  const { cellRect, labelRect = null, obstacles = [] } = opts;
+  const aspect = Number.isFinite(opts.stickerAspect) && (opts.stickerAspect ?? 0) > 0 ? opts.stickerAspect! : 1;
+  const anchor = opts.anchor ?? 'auto';
+  const size = opts.size ?? 'auto';
+
+  const padX = Math.min(6, cellRect.widthPt * 0.08);
+  const padY = Math.min(6, cellRect.heightPt * 0.08);
+  const innerW = Math.max(6, cellRect.widthPt - padX * 2);
+  const innerH = Math.max(6, cellRect.heightPt - padY * 2);
+
+  const sizeFactor = size === 'small' ? 0.34 : size === 'medium' ? 0.56 : 0.44;
+  const targetMaxDim = Math.max(8, Math.min(innerW, innerH) * sizeFactor);
+
+  let w = aspect >= 1 ? targetMaxDim : targetMaxDim * aspect;
+  let h = aspect >= 1 ? targetMaxDim / aspect : targetMaxDim;
+  if (w > innerW * 0.85) {
+    const k = (innerW * 0.85) / w;
+    w *= k;
+    h *= k;
+  }
+  if (h > innerH * 0.85) {
+    const k = (innerH * 0.85) / h;
+    w *= k;
+    h *= k;
+  }
+  w = Math.max(4, roundTo(w, 2));
+  h = Math.max(4, roundTo(h, 2));
+
+  const minX = cellRect.xPt + padX;
+  const maxX = Math.max(minX, cellRect.xPt + cellRect.widthPt - padX - w);
+  const minY = cellRect.yPt + padY;
+  const maxY = Math.max(minY, cellRect.yPt + cellRect.heightPt - padY - h);
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+
+  const candidates: Array<{ xPt: number; yPt: number; priority: number }> = [];
+  if (anchor === 'beside-number' && labelRect) {
+    const rightOfLabelX = Math.min(maxX, labelRect.xPt + labelRect.widthPt + 3);
+    const belowLabelY = Math.min(maxY, labelRect.yPt + labelRect.heightPt + 3);
+    candidates.push(
+      { xPt: rightOfLabelX, yPt: Math.max(minY, Math.min(maxY, labelRect.yPt)), priority: 0 },
+      { xPt: Math.max(minX, Math.min(maxX, labelRect.xPt)), yPt: belowLabelY, priority: 1 },
+    );
+  }
+  if (anchor === 'corner') {
+    candidates.push(
+      { xPt: maxX, yPt: maxY, priority: 0 },
+      { xPt: maxX, yPt: minY, priority: 1 },
+      { xPt: minX, yPt: maxY, priority: 2 },
+      { xPt: minX, yPt: minY, priority: 3 },
+    );
+  } else {
+    // 'auto' and fallback positions: bottom-right, top-right, bottom-left, center-right, bottom-center, center, top-left
+    candidates.push(
+      { xPt: maxX, yPt: maxY, priority: 10 },
+      { xPt: maxX, yPt: minY, priority: 11 },
+      { xPt: minX, yPt: maxY, priority: 12 },
+      { xPt: maxX, yPt: midY, priority: 13 },
+      { xPt: midX, yPt: maxY, priority: 14 },
+      { xPt: midX, yPt: midY, priority: 15 },
+      { xPt: minX, yPt: minY, priority: 16 },
+    );
+    // Add a 3x3 fine grid inside the cell so busy cells still find open pockets
+    for (let gy = 0; gy <= 2; gy++) {
+      for (let gx = 0; gx <= 2; gx++) {
+        candidates.push({
+          xPt: minX + ((maxX - minX) * gx) / 2,
+          yPt: minY + ((maxY - minY) * gy) / 2,
+          priority: 20 + gy * 3 + gx,
+        });
+      }
+    }
+  }
+
+  const allBlocking: Array<{ rect: InkNotebookRectPt; weight: number }> = [];
+  if (labelRect) {
+    // Expand labelRect slightly by 2pt so stickers never graze printed day digits
+    allBlocking.push({
+      rect: {
+        xPt: labelRect.xPt - 2,
+        yPt: labelRect.yPt - 2,
+        widthPt: labelRect.widthPt + 4,
+        heightPt: labelRect.heightPt + 4,
+      },
+      weight: 10,
+    });
+  }
+  for (const ob of obstacles) {
+    allBlocking.push({ rect: ob, weight: 5 });
+  }
+
+  let bestRect: InkNotebookRectPt = { xPt: roundTo(maxX, 2), yPt: roundTo(maxY, 2), widthPt: w, heightPt: h };
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const c of candidates) {
+    const rect: InkNotebookRectPt = {
+      xPt: roundTo(c.xPt, 2),
+      yPt: roundTo(c.yPt, 2),
+      widthPt: w,
+      heightPt: h,
+    };
+    let overlapScore = 0;
+    for (const blk of allBlocking) {
+      overlapScore += rectOverlapArea(rect, blk.rect) * blk.weight;
+    }
+    const score = overlapScore + c.priority * 0.001;
+    if (score < bestScore) {
+      bestScore = score;
+      bestRect = rect;
+    }
+  }
+
+  // If even the best position still heavily overlaps labelRect inside a tight cell,
+  // shrink slightly to fit the non-overlapping corner.
+  if (labelRect && rectOverlapArea(bestRect, labelRect) > 0 && size === 'auto') {
+    const shrunkenW = Math.max(4, roundTo(w * 0.72, 2));
+    const shrunkenH = Math.max(4, roundTo(h * 0.72, 2));
+    const sMaxX = Math.max(minX, cellRect.xPt + cellRect.widthPt - padX - shrunkenW);
+    const sMaxY = Math.max(minY, cellRect.yPt + cellRect.heightPt - padY - shrunkenH);
+    for (const [cx, cy] of [
+      [sMaxX, sMaxY],
+      [sMaxX, minY],
+      [minX, sMaxY],
+      [minX, minY],
+    ] as const) {
+      const cand: InkNotebookRectPt = { xPt: roundTo(cx, 2), yPt: roundTo(cy, 2), widthPt: shrunkenW, heightPt: shrunkenH };
+      let ov = rectOverlapArea(cand, labelRect) * 10;
+      for (const ob of obstacles) ov += rectOverlapArea(cand, ob) * 5;
+      if (ov < bestScore) {
+        bestScore = ov;
+        bestRect = cand;
+      }
+    }
+  }
+
+  return bestRect;
+}
+
+export function computeTextBoxPlacementRect(opts: {
+  cellRect: InkNotebookRectPt;
+  labelRect?: InkNotebookRectPt | null;
+  obstacles?: readonly InkNotebookRectPt[];
+  preferredWidthPt?: number;
+  preferredHeightPt?: number;
+}): InkNotebookRectPt {
+  const { cellRect, labelRect = null, obstacles = [] } = opts;
+  const pad = Math.min(8, cellRect.widthPt * 0.06, cellRect.heightPt * 0.06);
+  const availW = Math.max(24, cellRect.widthPt - pad * 2);
+  const availH = Math.max(18, cellRect.heightPt - pad * 2);
+  const w = roundTo(Math.min(availW, opts.preferredWidthPt ?? Math.max(80, availW * 0.8)), 2);
+  const h = roundTo(Math.min(availH, opts.preferredHeightPt ?? Math.max(28, Math.min(80, availH * 0.5))), 2);
+  const minX = cellRect.xPt + pad;
+  const maxX = Math.max(minX, cellRect.xPt + cellRect.widthPt - pad - w);
+  const minY = labelRect
+    ? Math.min(cellRect.yPt + cellRect.heightPt - pad - h, Math.max(cellRect.yPt + pad, labelRect.yPt + labelRect.heightPt + 4))
+    : cellRect.yPt + pad;
+  const maxY = Math.max(minY, cellRect.yPt + cellRect.heightPt - pad - h);
+
+  let best: InkNotebookRectPt = { xPt: roundTo(minX, 2), yPt: roundTo(minY, 2), widthPt: w, heightPt: h };
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let row = 0; row <= 3; row++) {
+    const cy = minY + ((maxY - minY) * row) / 3;
+    for (let col = 0; col <= 1; col++) {
+      const cx = minX + (maxX - minX) * col;
+      const cand: InkNotebookRectPt = { xPt: roundTo(cx, 2), yPt: roundTo(cy, 2), widthPt: w, heightPt: h };
+      let score = labelRect ? rectOverlapArea(cand, labelRect) * 10 : 0;
+      for (const ob of obstacles) score += rectOverlapArea(cand, ob) * 5;
+      score += row * 0.01 + col * 0.005;
+      if (score < bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+  }
+  return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1833,7 @@ export const InkNotebookCreateResponse = z.object({
   pdfPath: z.string(),
   inkDirPath: z.string(),
   background: InkNotebookPdfBackground,
+  detectionSummary: InkNotebookDateDetectionSummary.optional(),
 });
 export type InkNotebookCreateResponse = z.infer<typeof InkNotebookCreateResponse>;
 
@@ -1043,3 +1889,62 @@ export const SaveInkNotebookPageResponse = z.object({
   data: InkNotebookPageData,
 });
 export type SaveInkNotebookPageResponse = z.infer<typeof SaveInkNotebookPageResponse>;
+
+export const DetectNotebookDatesRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  /** Optional manual sequence fallback rule ("daily pages start at page 40, one per day"). */
+  manualRule: InkNotebookDateManualRule.optional(),
+  /** Optional explicit opt-in to ask the configured vision model on sample pages when labels/text fail. */
+  useVisionFallback: z.boolean().optional(),
+  /** Preserve existing manual edits (`source === 'manual'`) unless `overwriteManual: true`. */
+  overwriteManual: z.boolean().optional(),
+});
+export type DetectNotebookDatesRequest = z.infer<typeof DetectNotebookDatesRequest>;
+
+export const DetectNotebookDatesResponse = z.object({
+  ok: z.literal(true),
+  notebookPath: z.string(),
+  version: z.string(),
+  pageDates: z.record(z.string(), InkNotebookPageDate),
+  summary: InkNotebookDateDetectionSummary,
+  visionModelUsed: z.string().nullable().optional(),
+});
+export type DetectNotebookDatesResponse = z.infer<typeof DetectNotebookDatesResponse>;
+
+export const UpdateNotebookDatesRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  datesConfirmed: z.boolean().optional(),
+  /** Per-page manual date mapping overrides (`null` deletes an entry). */
+  pageDateUpdates: z.record(z.string(), InkNotebookPageDate.nullable()).optional(),
+  /** Per-page manual layout region overrides (`null` deletes overrides for that page). */
+  regionOverrideUpdates: z.record(z.string(), z.array(InkNotebookLayoutRegion).nullable()).optional(),
+});
+export type UpdateNotebookDatesRequest = z.infer<typeof UpdateNotebookDatesRequest>;
+
+export const NotebookLayoutResponse = z.object({
+  notebookPath: z.string(),
+  page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  widthPt: z.number().finite().positive(),
+  heightPt: z.number().finite().positive(),
+  pageDate: InkNotebookPageDate.nullable(),
+  regions: z.array(InkNotebookLayoutRegion),
+  fromCache: z.boolean(),
+});
+export type NotebookLayoutResponse = z.infer<typeof NotebookLayoutResponse>;
+
+export const NotebookDailyCrossLinksResponse = z.object({
+  /** When `date` is provided, returns notebooks containing that date + daily note path if any. */
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  dailyNotePath: z.string().nullable(),
+  dailyNoteExists: z.boolean(),
+  plannerMatches: z.array(
+    z.object({
+      notebookPath: z.string(),
+      notebookTitle: z.string(),
+      page: z.number().int().positive(),
+      kind: InkNotebookPageKind,
+      date: z.string(),
+    }),
+  ),
+});
+export type NotebookDailyCrossLinksResponse = z.infer<typeof NotebookDailyCrossLinksResponse>;

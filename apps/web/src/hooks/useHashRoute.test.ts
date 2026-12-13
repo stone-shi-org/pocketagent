@@ -207,4 +207,25 @@ describe('hashForCurrentHost', () => {
     expect(hashForCurrentHost({ name: 'planner-chat', chatId: 'chat-1' })).toBe('#/planner/chat-1');
     vi.unstubAllGlobals();
   });
+
+  it('parses and formats ?date= and ?page= query params on notes-vault and notes-breakout (PA-297)', () => {
+    expect(parseLocation('#/notes/v-1/2026%20Planner.ink.md?date=today')).toEqual({
+      hostId: null,
+      route: { name: 'notes-vault', vaultId: 'v-1', notePath: '2026 Planner.ink.md', date: 'today' },
+    });
+    expect(parseLocation('#/h/dev01/notes/v-1?date=2026-12-20&page=42')).toEqual({
+      hostId: 'dev01',
+      route: { name: 'notes-vault', vaultId: 'v-1', date: '2026-12-20', page: 42 },
+    });
+    expect(parseLocation('#/breakout/notes/v-1/Planner.ink.md?page=3')).toEqual({
+      hostId: null,
+      route: { name: 'notes-breakout', vaultId: 'v-1', notePath: 'Planner.ink.md', page: 3 },
+    });
+    expect(
+      locationToHash(
+        { name: 'notes-vault', vaultId: 'v-1', notePath: 'Planner.ink.md', date: '2026-12-20', page: 5 },
+        null,
+      ),
+    ).toBe('#/notes/v-1/Planner.ink.md?date=2026-12-20&page=5');
+  });
 });

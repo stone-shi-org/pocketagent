@@ -177,6 +177,8 @@ import { NotesCalendarService } from './notes/calendar.js';
 import { NoteAnnotationsService } from './notes/annotations.js';
 import { NotesInkNotebookService } from './notes/ink-notebooks.js';
 import { notesRoutes } from './routes/notes.js';
+import { ClipartService } from './clipart/index.js';
+import { clipartRoutes } from './routes/clipart.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
 import { SkillRegistryService, resolvePlannerSkillsRoot, seedDefaultSkills } from './planner/skills.js';
@@ -1006,6 +1008,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
   });
 
+  // PA-297 (Epic PA-295, Ink Notebooks 2): Host-wide sticker & clipart library.
+  const clipart = new ClipartService({
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    docWorkspaces,
+    logger: app.log,
+  });
+
   const plannerChats = new PlannerChatService({
     db,
     browsers,
@@ -1026,6 +1035,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks,
     notesTasks,
     noteAnnotations,
+    notesInkNotebooks,
+    notesVaultConfig,
+    clipart,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -1280,6 +1292,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesCalendar.attachSyncService(notesSync);
   noteAnnotations.attachSyncService(notesSync);
   notesInkNotebooks.attachSyncService(notesSync);
+  clipart.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1447,6 +1460,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesCalendar,
     noteAnnotations,
     notesInkNotebooks,
+    clipart,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -2079,6 +2093,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(plannerRoutes);
   await app.register(docWorkspaceRoutes);
   await app.register(notesRoutes);
+  await app.register(clipartRoutes);
   await app.register(mcpRegistryRoutes);
   await app.register(telegramRoutes);
   await app.register(settingsRoutes);

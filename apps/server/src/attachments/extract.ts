@@ -16,6 +16,11 @@ import type {
   ExtractTruncatedReason,
   ExtractWorkerMessage,
 } from './extract-worker.js';
+import type {
+  ExtractedPdfImageItem,
+  ExtractPdfImagesJob,
+  ExtractPdfImagesWorkerMessage,
+} from './extract-pdf-images-worker.js';
 
 /**
  * PA-137 / PA-139: what happens to an attached file right after it lands.
@@ -158,10 +163,10 @@ export function readHead(absPath: string, bytes = TEXT_SNIFF_BYTES): Buffer {
 /** `.js` beside this file once built; `.ts` in dev and tests, run by Node's own
     type stripping (the child imports nothing from this repo, so no loader is
     needed). */
-function childScript(): { path: string; typescript: boolean } {
-  const js = fileURLToPath(new URL('./extract-worker.js', import.meta.url));
+function childScript(workerBaseName = 'extract-worker'): { path: string; typescript: boolean } {
+  const js = fileURLToPath(new URL(`./${workerBaseName}.js`, import.meta.url));
   if (fs.existsSync(js)) return { path: js, typescript: false };
-  return { path: fileURLToPath(new URL('./extract-worker.ts', import.meta.url)), typescript: true };
+  return { path: fileURLToPath(new URL(`./${workerBaseName}.ts`, import.meta.url)), typescript: true };
 }
 
 let running = 0;
@@ -381,6 +386,125 @@ export function extractDocumentText(absPath: string, kind: ExtractKind, limits: 
           finish({
             ok: false,
             error: `The text extractor stopped unexpectedly (${signal ?? `exit ${code}`}).`,
+          });
+        });
+        child.send(job);
+      }),
+  );
+}
+
+export type ExtractPdfImagesReply =
+  | {
+      ok: true;
+      images: ExtractedPdfImageItem[];
+      totalImages: number;
+      withAlphaCount: number;
+      deduplicatedCount: number;
+      pagesScanned: number;
+      totalPages: number;
+    }
+  | { ok: false; error: string };
+
+/**
+ * PA-297: Extracts embedded images/stickers from a PDF in an isolated child
+ * process under the same PA-137 memory/time/no-network sandbox as `extractDocumentText`.
+ */
+export function extractPdfImages(
+  absPath: string,
+  opts?: {
+    maxImages?: number;
+    maxDimPx?: number;
+    maxPages?: number;
+    timeoutMs?: number;
+    maxHeapMb?: number;
+    maxRssMb?: number;
+  },
+): Promise<ExtractPdfImagesReply> {
+  const timeoutMs = opts?.timeoutMs ?? EXTRACT_TIMEOUT_MS;
+  const maxRssBytes = (opts?.maxRssMb ?? EXTRACT_MAX_RSS_MB) * 1024 * 1024;
+  const job: ExtractPdfImagesJob = {
+    path: absPath,
+    maxImages: opts?.maxImages ?? 250,
+    maxDimPx: opts?.maxDimPx ?? 512,
+    maxPages: opts?.maxPages ?? 50,
+  };
+  return withSlot(
+    () =>
+      new Promise<ExtractPdfImagesReply>((resolve) => {
+        const script = childScript('extract-pdf-images-worker');
+        const execArgv = [`--max-old-space-size=${opts?.maxHeapMb ?? EXTRACT_MAX_HEAP_MB}`, '--stack-size=4000'];
+        if (script.typescript && !(process.features as { typescript?: unknown }).typescript) {
+          execArgv.push('--experimental-strip-types', '--no-warnings');
+        }
+        let child: ChildProcess;
+        try {
+          child = fork(script.path, [], { execArgv, env: {}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+        } catch (err) {
+          resolve({ ok: false, error: `The PDF image extractor could not start: ${(err as Error).message}` });
+          return;
+        }
+        let settled = false;
+        let sampling = false;
+        const images: ExtractedPdfImageItem[] = [];
+
+        const finish = (reply: ExtractPdfImagesReply): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(watch);
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+          resolve(reply);
+        };
+
+        const timer = setTimeout(() => {
+          if (images.length > 0) {
+            finish({
+              ok: true,
+              images,
+              totalImages: images.length,
+              withAlphaCount: images.filter((i) => i.hasAlpha).length,
+              deduplicatedCount: 0,
+              pagesScanned: 0,
+              totalPages: 0,
+            });
+          } else {
+            finish({ ok: false, error: `Extracting PDF images took longer than ${Math.round(timeoutMs / 1000)} s.` });
+          }
+        }, timeoutMs);
+
+        const watch = setInterval(() => {
+          if (sampling || child.pid === undefined) return;
+          sampling = true;
+          void residentBytes(child.pid).then((rss) => {
+            sampling = false;
+            if (rss !== null && rss > maxRssBytes) {
+              finish({ ok: false, error: 'Extracting PDF images exceeded allowed memory.' });
+            }
+          });
+        }, RSS_POLL_MS);
+
+        child.on('message', (msg: ExtractPdfImagesWorkerMessage) => {
+          if (msg.type === 'image') {
+            images.push(msg.item);
+          } else if (msg.type === 'done') {
+            finish({
+              ok: true,
+              images,
+              totalImages: msg.totalImages,
+              withAlphaCount: msg.withAlphaCount,
+              deduplicatedCount: msg.deduplicatedCount,
+              pagesScanned: msg.pagesScanned,
+              totalPages: msg.totalPages,
+            });
+          } else if (msg.type === 'error') {
+            finish({ ok: false, error: msg.error });
+          }
+        });
+        child.on('error', (err) => finish({ ok: false, error: `PDF image extractor failed: ${err.message.slice(0, 200)}` }));
+        child.on('exit', (code, signal) => {
+          finish({
+            ok: false,
+            error: `PDF image extractor stopped unexpectedly (${signal ?? `exit ${code}`}).`,
           });
         });
         child.send(job);

@@ -8,9 +8,12 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  InkNotebookPageDate,
   InkNotebookPoint,
+  InkNotebookSticker,
   InkNotebookStroke,
   InkNotebookStrokeTombstone,
+  InkNotebookTextBox,
   InkNotebookTool,
 } from '@pocketagent/protocol';
 import {
@@ -27,6 +30,7 @@ import {
   drawNotebookStrokeOnCanvas,
   extractNotebookPointerSamples,
   findStrokesInLasso,
+  mergeTombstoneLists,
   recolorSelectedStrokes,
   renderNotebookStrokesToCanvas,
   scaleSelectedStrokes,
@@ -73,7 +77,10 @@ export interface InkNotebookPageSurfaceProps {
   pdfCache: PdfCanvasLruCache;
   linkCache: PdfLinkResolutionCache;
   strokes: readonly InkNotebookStroke[];
+  stickers?: readonly InkNotebookSticker[];
+  textBoxes?: readonly InkNotebookTextBox[];
   tombstones: readonly InkNotebookStrokeTombstone[];
+  pageDate?: InkNotebookPageDate | null;
   pageInvalidError?: string | null;
   tool: NotebookTool;
   lastInkTool: Exclude<NotebookTool, 'hand'>;
@@ -82,12 +89,22 @@ export interface InkNotebookPageSurfaceProps {
   highlighterColor: string;
   highlighterWidthPt: number;
   touchDraw: boolean;
+  resolveStickerUrl?: (sticker: InkNotebookSticker) => string;
   onPenDetected: () => void;
   onCommitPageMutation: (
     pageNumber: number,
     nextStrokes: InkNotebookStroke[],
     nextTombstones: InkNotebookStrokeTombstone[],
   ) => void;
+  onCommitElementsMutation?: (
+    pageNumber: number,
+    patch: {
+      stickers?: InkNotebookSticker[];
+      textBoxes?: InkNotebookTextBox[];
+      tombstones?: InkNotebookStrokeTombstone[];
+    },
+  ) => void;
+  onAskAiWithImage?: (file: File, promptHint: string) => void;
   onFollowInternalLink: (targetPage: number, fromPage: number) => void;
   onRequestExternalLink: (url: string) => void;
 }
@@ -116,7 +133,10 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   pdfCache,
   linkCache,
   strokes,
+  stickers = [],
+  textBoxes = [],
   tombstones,
+  pageDate = null,
   pageInvalidError,
   tool,
   lastInkTool,
@@ -125,8 +145,11 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   highlighterColor,
   highlighterWidthPt,
   touchDraw,
+  resolveStickerUrl,
   onPenDetected,
   onCommitPageMutation,
+  onCommitElementsMutation,
+  onAskAiWithImage,
   onFollowInternalLink,
   onRequestExternalLink,
 }: InkNotebookPageSurfaceProps): JSX.Element {
@@ -141,12 +164,39 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
   // Lasso selection state local to this page
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [lassoAreaBounds, setLassoAreaBounds] = useState<StrokeBoundsPt | null>(null);
   const selectedIdsRef = useRef<Set<string>>(selectedIds);
   selectedIdsRef.current = selectedIds;
+  const lassoAreaBoundsRef = useRef<StrokeBoundsPt | null>(lassoAreaBounds);
+  lassoAreaBoundsRef.current = lassoAreaBounds;
+
+  // Placed sticker / textBox selection + drag preview state
+  const [selectedElement, setSelectedElement] = useState<{ kind: 'sticker' | 'textBox'; id: string } | null>(null);
+  const [dragPreviewRect, setDragPreviewRect] = useState<{
+    id: string;
+    xPt: number;
+    yPt: number;
+    widthPt: number;
+    heightPt: number;
+  } | null>(null);
+  const elementDragRef = useRef<{
+    pointerId: number;
+    kind: 'sticker' | 'textBox';
+    id: string;
+    op: 'move' | 'resize';
+    startXClient: number;
+    startYClient: number;
+    orig: { xPt: number; yPt: number; widthPt: number; heightPt: number };
+    cur: { xPt: number; yPt: number; widthPt: number; heightPt: number };
+  } | null>(null);
 
   // Refs for low-latency 120Hz pointer handling without per-sample React re-renders
   const strokesRef = useRef(strokes);
   strokesRef.current = strokes;
+  const stickersRef = useRef(stickers);
+  stickersRef.current = stickers;
+  const textBoxesRef = useRef(textBoxes);
+  textBoxesRef.current = textBoxes;
   const tombstonesRef = useRef(tombstones);
   tombstonesRef.current = tombstones;
   const linksRef = useRef(links);
@@ -188,8 +238,9 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
   // Clear lasso selection when switching away from lasso tool or when selected strokes disappear
   useEffect(() => {
-    if (tool !== 'lasso' && selectedIdsRef.current.size > 0) {
+    if (tool !== 'lasso' && (selectedIdsRef.current.size > 0 || lassoAreaBoundsRef.current)) {
       setSelectedIds(new Set());
+      setLassoAreaBounds(null);
     }
   }, [tool]);
 
@@ -438,6 +489,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     if (selectedIdsRef.current.size > 0) {
       const b = computeStrokesBounds(strokesRef.current, selectedIdsRef.current);
       if (b) drawSelectionBox(ctx, b, ptToBackingScale, canvasDpr);
+    } else if (lassoAreaBoundsRef.current) {
+      drawSelectionBox(ctx, lassoAreaBoundsRef.current, ptToBackingScale, canvasDpr);
     }
   }, [backingW, backingH, ptToBackingScale, canvasDpr]);
 
@@ -451,7 +504,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
   useEffect(() => {
     drawLiveCanvasNow();
-  }, [selectedIds, strokes, drawLiveCanvasNow]);
+  }, [selectedIds, lassoAreaBounds, strokes, drawLiveCanvasNow]);
 
   useEffect(() => {
     return () => {
@@ -627,6 +680,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     }
 
     if (effectiveTool === 'lasso') {
+      setSelectedElement(null);
       if (selectedIdsRef.current.size > 0) {
         const curBounds = computeStrokesBounds(strokesRef.current, selectedIdsRef.current);
         if (curBounds) {
@@ -661,13 +715,16 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         }
         setSelectedIds(new Set());
       }
+      setLassoAreaBounds(null);
       activeModeRef.current = { kind: 'lasso_draw', polygon: [[xPt, yPt]] };
       scheduleLiveDraw();
       return;
     }
 
     // Pen or Highlighter drawing
+    if (selectedElement) setSelectedElement(null);
     if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
+    if (lassoAreaBoundsRef.current) setLassoAreaBounds(null);
     const inkTool: InkNotebookTool = effectiveTool === 'highlighter' ? 'highlighter' : 'pen';
     const startEpochMs = Date.now();
     const startPerfMs = e.nativeEvent.timeStamp || performance.now();
@@ -887,6 +944,28 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     if (mode.kind === 'lasso_draw') {
       const ids = findStrokesInLasso(strokesRef.current, mode.polygon);
       setSelectedIds(new Set(ids));
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of mode.polygon) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      if (maxX - minX >= 6 && maxY - minY >= 6) {
+        setLassoAreaBounds({
+          minX,
+          minY,
+          maxX,
+          maxY,
+          width: maxX - minX,
+          height: maxY - minY,
+        });
+      } else {
+        setLassoAreaBounds(null);
+      }
       drawLiveCanvasNow();
       return;
     }
@@ -932,8 +1011,206 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     if (selectedIds.size === 0) return;
     const res = deleteSelectedStrokes(strokes, tombstones, selectedIds);
     setSelectedIds(new Set());
+    setLassoAreaBounds(null);
     if (res.changed) {
       onCommitPageMutation(pageNumber, res.strokes, res.tombstones);
+    }
+  };
+
+  const handleLassoAskAi = () => {
+    const activeBounds = selectionBounds ?? lassoAreaBounds;
+    if (!activeBounds || !onAskAiWithImage) return;
+    const padPt = 16;
+    const cropMinX = Math.max(0, activeBounds.minX - padPt);
+    const cropMinY = Math.max(0, activeBounds.minY - padPt);
+    const cropMaxX = Math.min(widthPt, activeBounds.maxX + padPt);
+    const cropMaxY = Math.min(heightPt, activeBounds.maxY + padPt);
+    const cropW = Math.max(24, cropMaxX - cropMinX);
+    const cropH = Math.max(24, cropMaxY - cropMinY);
+
+    const outScale = Math.min(3, Math.max(1.5, ptToBackingScale));
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = Math.max(32, Math.round(cropW * outScale));
+    outCanvas.height = Math.max(32, Math.round(cropH * outScale));
+    const ctx = outCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+
+    const pdfC = pdfCanvasRef.current;
+    if (pdfC && pdfC.width > 0 && pdfC.height > 0) {
+      const sx = (cropMinX / widthPt) * pdfC.width;
+      const sy = (cropMinY / heightPt) * pdfC.height;
+      const sw = (cropW / widthPt) * pdfC.width;
+      const sh = (cropH / heightPt) * pdfC.height;
+      ctx.drawImage(pdfC, sx, sy, sw, sh, 0, 0, outCanvas.width, outCanvas.height);
+    }
+    const comC = committedCanvasRef.current;
+    if (comC && comC.width > 0 && comC.height > 0) {
+      const sx = (cropMinX / widthPt) * comC.width;
+      const sy = (cropMinY / heightPt) * comC.height;
+      const sw = (cropW / widthPt) * comC.width;
+      const sh = (cropH / heightPt) * comC.height;
+      ctx.drawImage(comC, sx, sy, sw, sh, 0, 0, outCanvas.width, outCanvas.height);
+    }
+    // Render stickers overlapping the cropped area cleanly into the PNG
+    const imgEls = surfaceRef.current?.querySelectorAll<HTMLImageElement>('.ink-nb-sticker-img') ?? [];
+    for (const imgEl of Array.from(imgEls)) {
+      const sid = imgEl.getAttribute('data-sticker-item-id');
+      const st = stickersRef.current.find((item) => item.id === sid);
+      if (!st || !imgEl.complete || imgEl.naturalWidth <= 0) continue;
+      if (st.xPt + st.widthPt < cropMinX || st.xPt > cropMaxX || st.yPt + st.heightPt < cropMinY || st.yPt > cropMaxY) {
+        continue;
+      }
+      ctx.save();
+      const dx = (st.xPt - cropMinX) * outScale;
+      const dy = (st.yPt - cropMinY) * outScale;
+      const dw = st.widthPt * outScale;
+      const dh = st.heightPt * outScale;
+      ctx.translate(dx + dw / 2, dy + dh / 2);
+      if (st.rotationDeg) ctx.rotate((st.rotationDeg * Math.PI) / 180);
+      ctx.drawImage(imgEl, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    }
+
+    outCanvas.toBlob((blob) => {
+      if (!blob) return;
+      const file = new File([blob], `page-${pageNumber}-lasso.png`, { type: 'image/png' });
+      const dateSuffix = pageDate?.date ? ` (${pageDate.date})` : '';
+      onAskAiWithImage(file, `Looking at page ${pageNumber}${dateSuffix} of this planner (attached lasso crop): `);
+    }, 'image/png');
+  };
+
+  // Sticker & text box interactive handlers
+  const beginElementDrag = (
+    e: ReactPointerEvent<HTMLElement>,
+    kind: 'sticker' | 'textBox',
+    id: string,
+    op: 'move' | 'resize',
+    orig: { xPt: number; yPt: number; widthPt: number; heightPt: number },
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setSelectedElement({ kind, id });
+    elementDragRef.current = {
+      pointerId: e.pointerId,
+      kind,
+      id,
+      op,
+      startXClient: e.clientX,
+      startYClient: e.clientY,
+      orig: { ...orig },
+      cur: { ...orig },
+    };
+    setDragPreviewRect({ id, ...orig });
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const moveElementDrag = (e: ReactPointerEvent<HTMLElement>) => {
+    const drag = elementDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const dxPt = (e.clientX - drag.startXClient) / Math.max(0.05, cssToPtScale);
+    const dyPt = (e.clientY - drag.startYClient) / Math.max(0.05, cssToPtScale);
+    if (drag.op === 'move') {
+      drag.cur = {
+        ...drag.orig,
+        xPt: Math.max(0, Math.min(widthPt - drag.orig.widthPt, drag.orig.xPt + dxPt)),
+        yPt: Math.max(0, Math.min(heightPt - drag.orig.heightPt, drag.orig.yPt + dyPt)),
+      };
+    } else {
+      const nextW = Math.max(16, Math.min(widthPt - drag.orig.xPt, drag.orig.widthPt + dxPt));
+      const aspect = drag.orig.widthPt / Math.max(1, drag.orig.heightPt);
+      const nextH =
+        drag.kind === 'sticker'
+          ? Math.max(16, nextW / Math.max(0.1, aspect))
+          : Math.max(18, Math.min(heightPt - drag.orig.yPt, drag.orig.heightPt + dyPt));
+      drag.cur = { ...drag.orig, widthPt: nextW, heightPt: nextH };
+    }
+    setDragPreviewRect({ id: drag.id, ...drag.cur });
+  };
+
+  const endElementDrag = (e: ReactPointerEvent<HTMLElement>) => {
+    const drag = elementDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    elementDragRef.current = null;
+    setDragPreviewRect(null);
+    const movedEnough =
+      Math.abs(drag.cur.xPt - drag.orig.xPt) > 0.5 ||
+      Math.abs(drag.cur.yPt - drag.orig.yPt) > 0.5 ||
+      Math.abs(drag.cur.widthPt - drag.orig.widthPt) > 0.5 ||
+      Math.abs(drag.cur.heightPt - drag.orig.heightPt) > 0.5;
+    if (!movedEnough || !onCommitElementsMutation) return;
+    const nowIso = new Date().toISOString();
+    if (drag.kind === 'sticker') {
+      onCommitElementsMutation(pageNumber, {
+        stickers: stickersRef.current.map((s) =>
+          s.id === drag.id
+            ? {
+                ...s,
+                xPt: Number(drag.cur.xPt.toFixed(2)),
+                yPt: Number(drag.cur.yPt.toFixed(2)),
+                widthPt: Number(drag.cur.widthPt.toFixed(2)),
+                heightPt: Number(drag.cur.heightPt.toFixed(2)),
+                updatedAt: nowIso,
+              }
+            : s,
+        ),
+      });
+    } else {
+      onCommitElementsMutation(pageNumber, {
+        textBoxes: textBoxesRef.current.map((tb) =>
+          tb.id === drag.id
+            ? {
+                ...tb,
+                xPt: Number(drag.cur.xPt.toFixed(2)),
+                yPt: Number(drag.cur.yPt.toFixed(2)),
+                widthPt: Number(drag.cur.widthPt.toFixed(2)),
+                heightPt: Number(drag.cur.heightPt.toFixed(2)),
+                updatedAt: nowIso,
+              }
+            : tb,
+        ),
+      });
+    }
+  };
+
+  const rotateStickerBy = (stickerId: string, deltaDeg: number) => {
+    if (!onCommitElementsMutation) return;
+    const nowIso = new Date().toISOString();
+    onCommitElementsMutation(pageNumber, {
+      stickers: stickersRef.current.map((s) =>
+        s.id === stickerId
+          ? {
+              ...s,
+              rotationDeg: ((s.rotationDeg ?? 0) + deltaDeg) % 360,
+              updatedAt: nowIso,
+            }
+          : s,
+      ),
+    });
+  };
+
+  const deleteElement = (kind: 'sticker' | 'textBox', id: string) => {
+    if (!onCommitElementsMutation) return;
+    const nowIso = new Date().toISOString();
+    setSelectedElement(null);
+    const nextTombstones = mergeTombstoneLists(tombstonesRef.current, [{ id, deletedAt: nowIso }]);
+    if (kind === 'sticker') {
+      onCommitElementsMutation(pageNumber, {
+        stickers: stickersRef.current.filter((s) => s.id !== id),
+        tombstones: nextTombstones,
+      });
+    } else {
+      onCommitElementsMutation(pageNumber, {
+        textBoxes: textBoxesRef.current.filter((tb) => tb.id !== id),
+        tombstones: nextTombstones,
+      });
     }
   };
 
@@ -1003,6 +1280,130 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         aria-hidden="true"
       />
 
+      {/* Layer 3: Placed stickers & text boxes */}
+      {(stickers.length > 0 || textBoxes.length > 0) && (
+        <div className="ink-nb-elements-layer" data-sticker-count={stickers.length} data-textbox-count={textBoxes.length}>
+          {textBoxes.map((tb) => {
+            const boxRect = dragPreviewRect?.id === tb.id ? dragPreviewRect : tb;
+            const isSel = selectedElement?.kind === 'textBox' && selectedElement.id === tb.id;
+            return (
+              <div
+                key={tb.id}
+                className={`ink-nb-textbox-item${isSel ? ' selected' : ''}`}
+                data-textbox-id={tb.id}
+                style={{
+                  left: `${boxRect.xPt * cssToPtScale}px`,
+                  top: `${boxRect.yPt * cssToPtScale}px`,
+                  width: `${boxRect.widthPt * cssToPtScale}px`,
+                  height: `${boxRect.heightPt * cssToPtScale}px`,
+                  color: tb.color || '#1f2937',
+                  backgroundColor: 'rgba(255,255,255,0.88)',
+                  fontSize: `${Math.max(9, (tb.fontSizePt ?? 12) * cssToPtScale)}px`,
+                }}
+                onPointerDown={(e) => beginElementDrag(e, 'textBox', tb.id, 'move', tb)}
+                onPointerMove={moveElementDrag}
+                onPointerUp={endElementDrag}
+                onPointerCancel={endElementDrag}
+              >
+                <span className="ink-nb-textbox-content">{tb.text}</span>
+                {isSel && (
+                  <>
+                    <div
+                      className="ink-nb-element-actions"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="notes-btn small danger"
+                        title="Delete text box"
+                        aria-label="Delete text box"
+                        onClick={() => deleteElement('textBox', tb.id)}
+                      >
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </div>
+                    <div
+                      className="ink-nb-element-resize-handle"
+                      onPointerDown={(e) => beginElementDrag(e, 'textBox', tb.id, 'resize', tb)}
+                      onPointerMove={moveElementDrag}
+                      onPointerUp={endElementDrag}
+                      onPointerCancel={endElementDrag}
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })}
+
+          {stickers.map((st) => {
+            const boxRect = dragPreviewRect?.id === st.id ? dragPreviewRect : st;
+            const isSel = selectedElement?.kind === 'sticker' && selectedElement.id === st.id;
+            const src = resolveStickerUrl ? resolveStickerUrl(st) : `/api/clipart/${encodeURIComponent(st.stickerId)}/file`;
+            return (
+              <div
+                key={st.id}
+                className={`ink-nb-sticker-item${isSel ? ' selected' : ''}`}
+                data-sticker-item={st.id}
+                style={{
+                  left: `${boxRect.xPt * cssToPtScale}px`,
+                  top: `${boxRect.yPt * cssToPtScale}px`,
+                  width: `${boxRect.widthPt * cssToPtScale}px`,
+                  height: `${boxRect.heightPt * cssToPtScale}px`,
+                  transform: st.rotationDeg ? `rotate(${st.rotationDeg}deg)` : undefined,
+                }}
+                onPointerDown={(e) => beginElementDrag(e, 'sticker', st.id, 'move', st)}
+                onPointerMove={moveElementDrag}
+                onPointerUp={endElementDrag}
+                onPointerCancel={endElementDrag}
+              >
+                <img
+                  className="ink-nb-sticker-img"
+                  data-sticker-item-id={st.id}
+                  src={src}
+                  alt={st.name ?? st.stickerId}
+                  draggable={false}
+                />
+                {isSel && (
+                  <>
+                    <div
+                      className="ink-nb-element-actions"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        title="Rotate sticker +15°"
+                        aria-label="Rotate sticker"
+                        onClick={() => rotateStickerBy(st.id, 15)}
+                      >
+                        ↻
+                      </button>
+                      <button
+                        type="button"
+                        className="notes-btn small danger"
+                        title="Delete sticker"
+                        aria-label="Delete sticker"
+                        onClick={() => deleteElement('sticker', st.id)}
+                      >
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </div>
+                    <div
+                      className="ink-nb-element-resize-handle"
+                      title="Drag to resize"
+                      onPointerDown={(e) => beginElementDrag(e, 'sticker', st.id, 'resize', st)}
+                      onPointerMove={moveElementDrag}
+                      onPointerUp={endElementDrag}
+                      onPointerCancel={endElementDrag}
+                    />
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Subtle hover highlight for PDF link annotations */}
       {hoveredLink && (
         <div
@@ -1030,51 +1431,71 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         </div>
       )}
 
-      {/* Floating Lasso Selection action bar (Recolor + Delete + Done) */}
-      {selectionBounds && selectedIds.size > 0 && (
+      {/* Floating Lasso Selection action bar (Recolor + Delete + Ask AI + Done) */}
+      {(selectionBounds && selectedIds.size > 0) || lassoAreaBounds ? (
         <div
           className="ink-nb-lasso-bar"
           data-ink-lasso-bar="true"
           style={{
-            left: `${Math.max(8, Math.min(displayWidthPx - 240, selectionBounds.minX * cssToPtScale))}px`,
-            top: `${Math.max(8, selectionBounds.minY * cssToPtScale - 44)}px`,
+            left: `${Math.max(8, Math.min(displayWidthPx - 280, (selectionBounds ?? lassoAreaBounds)!.minX * cssToPtScale))}px`,
+            top: `${Math.max(8, (selectionBounds ?? lassoAreaBounds)!.minY * cssToPtScale - 44)}px`,
           }}
         >
-          <span className="ink-nb-lasso-count">{selectedIds.size} selected</span>
-          <div className="ink-nb-lasso-colors" role="group" aria-label="Recolor selected strokes">
-            {[...NOTEBOOK_PEN_COLORS.slice(0, 5), NOTEBOOK_HIGHLIGHTER_COLORS[0]].map((c) => (
+          {selectionBounds && selectedIds.size > 0 && (
+            <>
+              <span className="ink-nb-lasso-count">{selectedIds.size} selected</span>
+              <div className="ink-nb-lasso-colors" role="group" aria-label="Recolor selected strokes">
+                {[...NOTEBOOK_PEN_COLORS.slice(0, 5), NOTEBOOK_HIGHLIGHTER_COLORS[0]].map((c) => (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    className="ink-nb-swatch tiny"
+                    style={{ backgroundColor: c.hex }}
+                    title={`Recolor to ${c.label}`}
+                    aria-label={`Recolor selection to ${c.label}`}
+                    onClick={() => handleLassoRecolor(c.hex)}
+                  />
+                ))}
+              </div>
               <button
-                key={c.hex}
                 type="button"
-                className="ink-nb-swatch tiny"
-                style={{ backgroundColor: c.hex }}
-                title={`Recolor to ${c.label}`}
-                aria-label={`Recolor selection to ${c.label}`}
-                onClick={() => handleLassoRecolor(c.hex)}
-              />
-            ))}
-          </div>
-          <button
-            type="button"
-            className="notes-btn small danger"
-            title="Delete selected strokes"
-            aria-label="Delete selected strokes"
-            data-testid="ink-nb-lasso-delete"
-            onClick={handleLassoDelete}
-          >
-            <Icon name="trash" size={13} />
-          </button>
+                className="notes-btn small danger"
+                title="Delete selected strokes"
+                aria-label="Delete selected strokes"
+                data-testid="ink-nb-lasso-delete"
+                onClick={handleLassoDelete}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </>
+          )}
+          {onAskAiWithImage && (
+            <button
+              type="button"
+              className="notes-btn small primary"
+              title="Ask Vault AI about selected region"
+              aria-label="Ask AI about selection"
+              data-testid="ink-nb-lasso-ask-ai"
+              onClick={handleLassoAskAi}
+            >
+              <Icon name="sparkles" size={13} />
+              <span>Ask AI</span>
+            </button>
+          )}
           <button
             type="button"
             className="notes-btn small"
             title="Clear selection"
             aria-label="Clear selection"
-            onClick={() => setSelectedIds(new Set())}
+            onClick={() => {
+              setSelectedIds(new Set());
+              setLassoAreaBounds(null);
+            }}
           >
             <Icon name="close" size={13} />
           </button>
         </div>
-      )}
+      ) : null}
 
       <span className="ink-nb-page-badge" aria-hidden="true">
         {pageNumber}

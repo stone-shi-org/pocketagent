@@ -11,6 +11,7 @@ import {
   CreateVaultRequest,
   CreateVaultWorktreeRequest,
   DeleteNoteAnnotationRequest,
+  DetectNotebookDatesRequest,
   DiscardVaultWorktreeRequest,
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
@@ -33,6 +34,7 @@ import {
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
   UpdateNoteAnnotationRequest,
+  UpdateNotebookDatesRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
@@ -1473,6 +1475,141 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       }
     },
   );
+
+  // ---- PA-297 (Ink Notebooks 2): Planner dates, layout regions & daily cross-links ----
+
+  app.post('/api/notes/vaults/:id/notebooks/detect-dates', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = DetectNotebookDatesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid detect-dates body.' },
+      });
+    }
+    try {
+      const visionFallback = parsed.data.useVisionFallback
+        ? async (samples: Array<{ page: number; textSnippet: string }>) => {
+            const target = app.pocket.plannerChats.resolveFastPromptTarget({
+              requireChatCapability: true,
+              retry: false,
+            });
+            if (!target) return { entries: {}, modelUsed: null };
+            const snippetLines = samples
+              .map((s) => `Page ${s.page}: ${s.textSnippet.replace(/\s+/g, ' ').slice(0, 300)}`)
+              .join('\n');
+            let content = '';
+            for await (const evt of app.pocket.plannerChats.streamFastPrompt({
+              target,
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    'Identify planner page dates from text snippets. Reply with ONLY JSON mapping page number string to {"kind":"day"|"week"|"month"|"year","date":"YYYY-MM-DD"|"YYYY-Www"|"YYYY-MM"|"YYYY"}.',
+                },
+                { role: 'user', content: `Detect page dates:\n${snippetLines}` },
+              ],
+              signal: AbortSignal.timeout(20_000),
+            })) {
+              if (evt.type === 'done') content = evt.content;
+            }
+            const clean = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+            const entries: Record<string, { kind: 'day' | 'week' | 'month' | 'year'; date?: string }> = {};
+            try {
+              const obj = JSON.parse(clean) as Record<string, { kind?: string; date?: string }>;
+              for (const [k, v] of Object.entries(obj)) {
+                if (
+                  /^[1-9]\d*$/.test(k) &&
+                  v &&
+                  (v.kind === 'day' || v.kind === 'week' || v.kind === 'month' || v.kind === 'year')
+                ) {
+                  entries[k] = { kind: v.kind, ...(typeof v.date === 'string' ? { date: v.date } : {}) };
+                }
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+            return { entries, modelUsed: target.label || target.modelId };
+          }
+        : undefined;
+
+      const result = await app.pocket.notesInkNotebooks.detectNotebookDates(id, parsed.data, visionFallback);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/notebooks/dates', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = UpdateNotebookDatesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid update-dates body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.updateNotebookDates(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/layout', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const q = request.query as { path?: unknown; page?: unknown; date?: unknown; view?: unknown };
+    const rawPath = typeof q.path === 'string' ? q.path.trim() : '';
+    if (!rawPath) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    const pageNum = q.page !== undefined ? Number(q.page) : undefined;
+    if (pageNum !== undefined && (!Number.isInteger(pageNum) || pageNum < 1)) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
+      });
+    }
+    const dateStr = typeof q.date === 'string' && q.date.trim() ? q.date.trim() : undefined;
+    const viewStr =
+      q.view === 'day' || q.view === 'week' || q.view === 'month' || q.view === 'year' || q.view === 'other'
+        ? q.view
+        : undefined;
+    try {
+      const result = await app.pocket.notesInkNotebooks.getNotebookLayout(id, rawPath, {
+        ...(pageNum !== undefined ? { page: pageNum } : {}),
+        ...(dateStr ? { date: dateStr } : {}),
+        ...(viewStr ? { view: viewStr } : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/daily-links', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const q = request.query as { date?: unknown; timeZone?: unknown; timezoneOffsetMinutes?: unknown };
+    const dateStr = typeof q.date === 'string' && q.date.trim() ? q.date.trim() : undefined;
+    const tz = typeof q.timeZone === 'string' && q.timeZone.trim() ? q.timeZone.trim() : undefined;
+    const offset =
+      q.timezoneOffsetMinutes !== undefined && Number.isFinite(Number(q.timezoneOffsetMinutes))
+        ? Number(q.timezoneOffsetMinutes)
+        : undefined;
+    try {
+      const result = await app.pocket.notesInkNotebooks.getDailyCrossLinks(id, dateStr, {
+        timeZone: tz,
+        timezoneOffsetMinutes: offset,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
 
   // ---- PA-194 (Notes 7): Image paste/drop via attachment landing rules ----
   // ---- PA-296 (Ink Notebooks 1): Raw PDF upload for notebook import ----

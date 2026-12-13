@@ -10,8 +10,10 @@ import {
   measureInkNotebookPageBytes,
   type InkNotebookPageData,
   type InkNotebookPoint,
+  type InkNotebookSticker,
   type InkNotebookStroke,
   type InkNotebookStrokeTombstone,
+  type InkNotebookTextBox,
   type InkNotebookTool,
 } from '@pocketagent/protocol';
 import { INK_COLOR_PALETTE } from './ink-engine.js';
@@ -1155,6 +1157,8 @@ export function deleteSelectedStrokes(
 
 export interface NotebookPageSnapshot {
   strokes: InkNotebookStroke[];
+  stickers?: InkNotebookSticker[];
+  textBoxes?: InkNotebookTextBox[];
   tombstones: InkNotebookStrokeTombstone[];
 }
 
@@ -1173,6 +1177,8 @@ export interface NotebookUndoHistory {
 function cloneSnapshot(snap: NotebookPageSnapshot): NotebookPageSnapshot {
   return {
     strokes: snap.strokes.map((s) => ({ ...s, points: s.points.map((p) => [...p] as InkNotebookPoint) })),
+    ...(snap.stickers ? { stickers: snap.stickers.map((st) => ({ ...st })) } : {}),
+    ...(snap.textBoxes ? { textBoxes: snap.textBoxes.map((tb) => ({ ...tb })) } : {}),
     tombstones: snap.tombstones.map((t) => ({ ...t })),
   };
 }
@@ -1220,20 +1226,49 @@ function buildSyncSafeRestoredSnapshot(
     return canonicalizeInkNotebookStroke({ ...s, updatedAt: nowIso });
   });
 
+  const curStickerById = new Map((current.stickers ?? []).map((st) => [st.id, st]));
+  const targetStickers = target.stickers ?? [];
+  const targetStickerIds = new Set(targetStickers.map((st) => st.id));
+  const nextStickers = targetStickers.map((st) => {
+    const existing = curStickerById.get(st.id);
+    if (existing && JSON.stringify(existing) === JSON.stringify(st)) return existing;
+    return { ...st, updatedAt: nowIso };
+  });
+
+  const curTbById = new Map((current.textBoxes ?? []).map((tb) => [tb.id, tb]));
+  const targetTbs = target.textBoxes ?? [];
+  const targetTbIds = new Set(targetTbs.map((tb) => tb.id));
+  const nextTextBoxes = targetTbs.map((tb) => {
+    const existing = curTbById.get(tb.id);
+    if (existing && JSON.stringify(existing) === JSON.stringify(tb)) return existing;
+    return { ...tb, updatedAt: nowIso };
+  });
+
   const extraTombstones: InkNotebookStrokeTombstone[] = [];
   for (const s of current.strokes) {
-    if (!targetStrokeIds.has(s.id)) {
-      extraTombstones.push({ id: s.id, deletedAt: nowIso });
-    }
+    if (!targetStrokeIds.has(s.id)) extraTombstones.push({ id: s.id, deletedAt: nowIso });
+  }
+  for (const st of current.stickers ?? []) {
+    if (!targetStickerIds.has(st.id)) extraTombstones.push({ id: st.id, deletedAt: nowIso });
+  }
+  for (const tb of current.textBoxes ?? []) {
+    if (!targetTbIds.has(tb.id)) extraTombstones.push({ id: tb.id, deletedAt: nowIso });
   }
 
-  // Keep existing tombstones only for IDs NOT resurrected in `targetStrokeIds`.
+  const resurrectedIds = new Set<string>([...targetStrokeIds, ...targetStickerIds, ...targetTbIds]);
+
+  // Keep existing tombstones only for IDs NOT resurrected in target.
   const survivingTombstones = mergeTombstoneLists(
     [...current.tombstones, ...target.tombstones],
     extraTombstones,
-  ).filter((t) => !targetStrokeIds.has(t.id));
+  ).filter((t) => !resurrectedIds.has(t.id));
 
-  return { strokes: nextStrokes, tombstones: survivingTombstones };
+  return {
+    strokes: nextStrokes,
+    ...(current.stickers !== undefined || target.stickers !== undefined ? { stickers: nextStickers } : {}),
+    ...(current.textBoxes !== undefined || target.textBoxes !== undefined ? { textBoxes: nextTextBoxes } : {}),
+    tombstones: survivingTombstones,
+  };
 }
 
 export function applyNotebookUndo(

@@ -23,6 +23,7 @@ import {
   type VaultConfigResponse,
   type VaultDashboardsConfig,
   type VaultFolderIconValue,
+  type VaultHolidaysConfig,
   type VaultPinnedDashboard,
 } from '@pocketagent/protocol';
 import {
@@ -138,6 +139,24 @@ function sanitizeDashboards(raw: unknown): VaultDashboardsConfig {
     out[k] = v;
   }
   return out;
+}
+
+function sanitizeHolidays(raw: unknown): VaultHolidaysConfig | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: VaultHolidaysConfig = {};
+  if (Array.isArray(raw.regions)) {
+    const cleanRegions = raw.regions
+      .filter((r): r is string => typeof r === 'string' && r.trim().length > 0 && r.length <= 24)
+      .map((r) => r.trim())
+      .slice(0, 12);
+    if (cleanRegions.length > 0) {
+      out.regions = Array.from(new Set(cleanRegions));
+    }
+  }
+  if (typeof raw.includeObservances === 'boolean') {
+    out.includeObservances = raw.includeObservances;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
@@ -338,6 +357,29 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
           ) {
             throw new VaultConfigError(
               `calendar.${entryKey}.template must be a string (<= 512 chars).`,
+              'bad_request',
+              400,
+            );
+          }
+        }
+      }
+      if (section === 'holidays' && entryVal !== null) {
+        if (entryKey === 'regions') {
+          if (
+            !Array.isArray(entryVal) ||
+            entryVal.length > 12 ||
+            entryVal.some((r) => typeof r !== 'string' || r.trim().length === 0 || r.length > 24)
+          ) {
+            throw new VaultConfigError(
+              'holidays.regions must be an array of up to 12 non-empty region strings (<= 24 chars) or null.',
+              'bad_request',
+              400,
+            );
+          }
+        } else if (entryKey === 'includeObservances') {
+          if (typeof entryVal !== 'boolean') {
+            throw new VaultConfigError(
+              'holidays.includeObservances must be a boolean or null.',
               'bad_request',
               400,
             );
@@ -741,6 +783,7 @@ export class NotesVaultConfigService {
     readOnlySections.sort();
 
     // Preserve all unknown top-level keys alongside normalized initial sections.
+    const cleanHolidays = sanitizeHolidays(parsed.holidays);
     const config: VaultConfigData = {
       ...parsed,
       formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,
@@ -748,6 +791,11 @@ export class NotesVaultConfigService {
       folderIcons: sanitizeFolderIcons(parsed.folderIcons),
       dashboards: sanitizeDashboards(parsed.dashboards),
     };
+    if (cleanHolidays) {
+      config.holidays = cleanHolidays;
+    } else {
+      delete config.holidays;
+    }
 
     const readOnly = tier === 'refuse';
     const requiredFormatVersion = readOnly ? (minStr ?? vStr ?? 'unknown') : null;

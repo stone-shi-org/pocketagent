@@ -55,7 +55,17 @@ export function enhanceCodeBlocks(container: HTMLElement | null): void {
  */
 export function handleCodeBlockClick(e: React.MouseEvent<HTMLElement> | MouseEvent): void {
   const target = e.target as HTMLElement | null;
-  const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
+  const noteLink = target?.closest?.<HTMLAnchorElement>('a[href^="#/notes/"], a[href^="#/breakout/notes/"]');
+  if (noteLink && typeof window !== 'undefined') {
+    const rawHref = noteLink.getAttribute('href') ?? '';
+    const hostMatch = /^#\/h\/([^/]+)(?:\/|$)/.exec(window.location.hash);
+    if (hostMatch?.[1] && rawHref.startsWith('#/') && !rawHref.startsWith('#/h/')) {
+      e.preventDefault();
+      window.location.hash = `#/h/${hostMatch[1]}${rawHref.slice(1)}`;
+      return;
+    }
+  }
+  const btn = target?.closest?.<HTMLButtonElement>('.code-copy-btn');
   if (!btn) return;
 
   const wrapper = btn.closest('.code-block-container');

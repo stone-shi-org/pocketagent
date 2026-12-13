@@ -379,6 +379,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
               key={`breakout:${breakoutHostId}:${route.vaultId}`}
               vaultId={route.vaultId}
               {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
+              {...(route.date !== undefined ? { initialDate: route.date } : {})}
+              {...(route.page !== undefined ? { initialPage: route.page } : {})}
               breakout
               onSelectNote={(nextPath) =>
                 navigate(
@@ -870,6 +872,8 @@ function PhoneRoute({
           key={route.vaultId}
           vaultId={route.vaultId}
           {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
+          {...(route.date !== undefined ? { initialDate: route.date } : {})}
+          {...(route.page !== undefined ? { initialPage: route.page } : {})}
           onSelectNote={(nextPath) =>
             navigate(
               nextPath

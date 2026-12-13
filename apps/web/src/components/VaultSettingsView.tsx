@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
+  DEFAULT_HOLIDAY_REGIONS,
   resolveVaultPeriodicNoteRules,
   type CalendarTaskDragDateField,
   type DocWorkspaceIndexMode,
@@ -270,6 +271,41 @@ export function VaultSettingsView({
 
   const periodicRules = resolveVaultPeriodicNoteRules(vaultConfig?.config.calendar);
   const taskDragField: CalendarTaskDragDateField = periodicRules.taskDragDateField;
+
+  const holidayRegions = vaultConfig?.config.holidays?.regions ?? [...DEFAULT_HOLIDAY_REGIONS];
+  const includeObservances = vaultConfig?.config.holidays?.includeObservances ?? true;
+  const [holidaysDraft, setHolidaysDraft] = useState(holidayRegions.join(', '));
+  useEffect(() => {
+    setHolidaysDraft((vaultConfig?.config.holidays?.regions ?? [...DEFAULT_HOLIDAY_REGIONS]).join(', '));
+  }, [vaultConfig?.config.holidays?.regions]);
+
+  const handleSaveHolidaySettings = async (
+    nextRegions: string[],
+    nextObservances: boolean,
+  ): Promise<void> => {
+    if (!activeVault || vaultConfig?.readOnly || nextRegions.length === 0) return;
+    setBusyKey('holidays');
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.patchVaultConfig(activeVault.id, {
+        baseVersion: vaultConfig?.version ?? null,
+        patch: {
+          holidays: {
+            regions: nextRegions,
+            includeObservances: nextObservances,
+          },
+        },
+      });
+      onVaultConfigUpdated?.(updated);
+      setNotice('Holiday regions updated.');
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update holiday settings.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleTaskDragFieldChange = async (next: CalendarTaskDragDateField): Promise<void> => {
     if (!activeVault || vaultConfig?.readOnly) return;
@@ -772,6 +808,62 @@ export function VaultSettingsView({
                   <option value="due">Due date (📅)</option>
                   <option value="scheduled">Scheduled date (⏳)</option>
                 </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-holiday-regions">
+                  Holiday regions (list_holidays)
+                </label>
+                <p className="transport-hint">
+                  Comma-separated ISO country codes plus CN-TRAD for traditional Chinese holidays (default: US, CN-TRAD).
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <input
+                  id="vault-settings-holiday-regions"
+                  className="settings-input"
+                  value={holidaysDraft}
+                  disabled={busyKey === 'holidays' || Boolean(vaultConfig?.readOnly)}
+                  onChange={(e) => setHolidaysDraft(e.target.value)}
+                  placeholder="US, CN-TRAD"
+                />
+                <button
+                  type="button"
+                  className="notes-btn small primary"
+                  disabled={busyKey === 'holidays' || Boolean(vaultConfig?.readOnly)}
+                  onClick={() => {
+                    const parsed = holidaysDraft
+                      .split(',')
+                      .map((r) => r.trim())
+                      .filter(Boolean);
+                    if (parsed.length > 0) void handleSaveHolidaySettings(parsed, includeObservances);
+                  }}
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-holiday-observances">
+                  Include observances (Mother’s Day, Halloween, Qixi, etc.)
+                </label>
+              </div>
+              <div className="settings-row-control">
+                <input
+                  id="vault-settings-holiday-observances"
+                  type="checkbox"
+                  checked={includeObservances}
+                  disabled={busyKey === 'holidays' || Boolean(vaultConfig?.readOnly)}
+                  onChange={(e) => void handleSaveHolidaySettings(holidayRegions, e.target.checked)}
+                />
               </div>
             </div>
           </div>

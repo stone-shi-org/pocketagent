@@ -4595,6 +4595,8 @@ export class DocWorkspaceService {
       skipExtraction?: boolean;
       /** Optional page count hint recorded in `doc_files.total_pages` when `skipExtraction` is true. */
       totalPagesHint?: number;
+      /** PA-297: Optional mutation actor (so agent-staged binary assets participate in turn undo). */
+      actor?: DocMutationActor;
     },
   ): Promise<DocFileEntry> {
     this.assertVersionStoreAvailable(workspaceId);
@@ -4720,8 +4722,11 @@ export class DocWorkspaceService {
             this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);
           }
 
-          if (prevSha256 !== null) {
-            const summary = await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind);
+          if (prevSha256 !== null || opts?.actor !== undefined) {
+            const summary =
+              prevSha256 !== null
+                ? await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind)
+                : `Created ${lockedTarget.relPath}`;
             this.insertVersionRow({
               workspaceId,
               relPath: lockedTarget.relPath,
@@ -4729,7 +4734,7 @@ export class DocWorkspaceService {
               prevSha256,
               fromRelPath: null,
               size: stat.size,
-              actor: { kind: 'user' },
+              actor: opts?.actor ?? { kind: 'user' },
               summary,
               tombstone: false,
             });

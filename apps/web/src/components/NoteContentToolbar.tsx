@@ -46,6 +46,9 @@ export interface NoteContentToolbarProps {
   onFindClear: () => void;
   /** Optional ref to the search input so Ctrl/Cmd+F can focus it. */
   findInputRef?: RefObject<HTMLInputElement> | MutableRefObject<HTMLInputElement | null>;
+  /** PA-297: Optional Sticker tray toggle for inline `![[x.svg|48]]` inserts in text notes. */
+  stickerTrayOpen?: boolean;
+  onToggleStickerTray?: () => void;
 }
 
 /**
@@ -67,6 +70,8 @@ export function NoteContentToolbar({
   onFindPrev,
   onFindClear,
   findInputRef,
+  stickerTrayOpen = false,
+  onToggleStickerTray,
 }: NoteContentToolbarProps): JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const [internalDepth, setInternalDepth] = useState<ToolbarHeadingDepth>(2);
@@ -391,6 +396,19 @@ export function NoteContentToolbar({
             <Icon name="chevron-down" size={13} />
           </button>
         </div>
+        {onToggleStickerTray && (
+          <button
+            type="button"
+            className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
+            aria-pressed={stickerTrayOpen}
+            title="Insert sticker inline"
+            data-testid="notes-toolbar-stickers-btn"
+            onClick={onToggleStickerTray}
+          >
+            <Icon name="sparkles" size={13} />
+            <span>Stickers</span>
+          </button>
+        )}
       </div>
     </div>
   );

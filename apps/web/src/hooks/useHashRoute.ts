@@ -39,14 +39,14 @@ export type Route =
   | { name: 'browser'; browserId: string }
   /** PA-178: every shared browser on the host — see `BrowsersPage`. */
   | { name: 'browsers' }
-  /** PA-188: an Obsidian-style Notes vault, optionally deep-linked to a specific note path. */
-  | { name: 'notes-vault'; vaultId: string; notePath?: string }
+  /** PA-188 / PA-297: an Obsidian-style Notes vault, optionally deep-linked to a note/notebook page or date. */
+  | { name: 'notes-vault'; vaultId: string; notePath?: string; date?: string; page?: number }
   /**
    * PA-255: distraction-free Notes breakout window (tree + note tabs + note only).
    * Served on the normal app shell (`/`), never `/embed/`, so `X-Frame-Options: DENY`
    * and `frame-ancestors 'none'` remain unchanged.
    */
-  | { name: 'notes-breakout'; vaultId: string; notePath?: string }
+  | { name: 'notes-breakout'; vaultId: string; notePath?: string; date?: string; page?: number }
   /**
    * The Hub's config templates (PA-70) — see `HubTemplatesPage`.
    *
@@ -214,21 +214,39 @@ function parse(hash: string): Route {
   const browser = /^#\/browser\/([^/?]+)/.exec(hash);
   if (browser?.[1]) return { name: 'browser', browserId: decodeURIComponent(browser[1]) };
 
-  // PA-255: Detail breakout route parsed before the generic `notes-vault` route.
-  const notesBreakout = /^#\/breakout\/notes\/([^/?]+)(?:\/(.*))?$/.exec(hash);
+  // PA-255 / PA-297: Detail breakout route parsed before the generic `notes-vault` route.
+  const notesBreakout = /^#\/breakout\/notes\/([^/?]+)(?:\/([^?]*))?(?:\?(.*))?$/.exec(hash);
   if (notesBreakout?.[1]) {
     const vaultId = decodeURIComponent(notesBreakout[1]);
     const rawNote = notesBreakout[2] ? decodeURIComponent(notesBreakout[2]) : '';
-    return rawNote
-      ? { name: 'notes-breakout', vaultId, notePath: rawNote }
-      : { name: 'notes-breakout', vaultId };
+    const qs = notesBreakout[3] ? new URLSearchParams(notesBreakout[3]) : null;
+    const dateParam = qs?.get('date')?.trim() || undefined;
+    const rawPage = qs?.get('page');
+    const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
+    return {
+      name: 'notes-breakout',
+      vaultId,
+      ...(rawNote ? { notePath: rawNote } : {}),
+      ...(dateParam ? { date: dateParam } : {}),
+      ...(pageNum !== undefined ? { page: pageNum } : {}),
+    };
   }
 
-  const notesVault = /^#\/notes\/([^/?]+)(?:\/(.*))?$/.exec(hash);
+  const notesVault = /^#\/notes\/([^/?]+)(?:\/([^?]*))?(?:\?(.*))?$/.exec(hash);
   if (notesVault?.[1]) {
     const vaultId = decodeURIComponent(notesVault[1]);
     const rawNote = notesVault[2] ? decodeURIComponent(notesVault[2]) : '';
-    return rawNote ? { name: 'notes-vault', vaultId, notePath: rawNote } : { name: 'notes-vault', vaultId };
+    const qs = notesVault[3] ? new URLSearchParams(notesVault[3]) : null;
+    const dateParam = qs?.get('date')?.trim() || undefined;
+    const rawPage = qs?.get('page');
+    const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
+    return {
+      name: 'notes-vault',
+      vaultId,
+      ...(rawNote ? { notePath: rawNote } : {}),
+      ...(dateParam ? { date: dateParam } : {}),
+      ...(pageNum !== undefined ? { page: pageNum } : {}),
+    };
   }
 
   if (/^#\/agents$/.exec(hash)) return { name: 'agents' };
@@ -272,14 +290,26 @@ function toHash(route: Route): string {
       return `#/browser/${encodeURIComponent(route.browserId)}`;
     case 'browsers':
       return '#/browsers';
-    case 'notes-vault':
-      return route.notePath
+    case 'notes-vault': {
+      const base = route.notePath
         ? `#/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
         : `#/notes/${encodeURIComponent(route.vaultId)}`;
-    case 'notes-breakout':
-      return route.notePath
+      const qs = new URLSearchParams();
+      if (route.date) qs.set('date', route.date);
+      if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
+      const suffix = qs.toString();
+      return suffix ? `${base}?${suffix}` : base;
+    }
+    case 'notes-breakout': {
+      const base = route.notePath
         ? `#/breakout/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
         : `#/breakout/notes/${encodeURIComponent(route.vaultId)}`;
+      const qs = new URLSearchParams();
+      if (route.date) qs.set('date', route.date);
+      if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
+      const suffix = qs.toString();
+      return suffix ? `${base}?${suffix}` : base;
+    }
     case 'hub':
       return '#/hub';
     case 'hub-agents':

@@ -3,6 +3,7 @@ import { lazyWithRetry } from '../lazy-with-retry.js';
 import type {
   DocFileEntry,
   FormatReleaseEntry,
+  NotebookPagePromptContext,
   NoteVaultInfo,
   VaultConfigResponse,
 } from '@pocketagent/protocol';
@@ -40,6 +41,13 @@ export interface NoteViewComponentProps {
   onNavigateNote?: (targetPath: string, heading?: string) => void;
   onShowMarkdown?: () => void;
   onShowSource?: () => void;
+  /** PA-297: Optional initial page or date deep link (e.g. `?date=today` or `?page=3`). */
+  initialPage?: number;
+  initialDate?: string;
+  /** PA-297: Reports active ink page metadata/date/view to the Vault AI composer chip. */
+  onNotebookPageContextChange?: (ctx: NotebookPagePromptContext | null) => void;
+  /** PA-297: Opens Vault Ask AI panel with a cropped lasso image staged cleanly. */
+  onAskAiWithImage?: (file: File, promptHint: string) => void;
 }
 
 export interface BlockViewComponentProps {

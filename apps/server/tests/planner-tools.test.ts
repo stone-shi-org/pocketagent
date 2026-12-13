@@ -181,6 +181,10 @@ describe('PLANNER_TOOLS catalog', () => {
         'read_file',
         'read_session_output',
         'read_settings',
+        // PA-297: read-only sticker, holiday, and planner layout tools.
+        'get_planner_layout',
+        'list_holidays',
+        'search_stickers',
         'search_documents',
         'sheet_check',
         'sheet_find',
@@ -193,6 +197,9 @@ describe('PLANNER_TOOLS catalog', () => {
     );
     expect(mutatingNames).toEqual(
       [
+        // PA-297: mutating ink notebook sticker/text-box placement tools.
+        'add_notebook_text_box',
+        'place_stickers',
         'bash',
         'browser_click',
         'browser_navigate',

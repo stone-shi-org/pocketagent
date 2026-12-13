@@ -104,6 +104,10 @@ import {
   NoteAnnotationApprovalPreview,
 } from './annotations/NoteAnnotationApprovalPreview.js';
 import {
+  notebookPlacementPreviewFromToolInput,
+  NotebookPlacementApprovalPreview,
+} from './NotebookPlacementApprovalPreview.js';
+import {
   resolveAnnotatedJumpAction,
   type ResolvedTurnSelectionAnchor,
 } from './annotations/ask-ai-helpers.js';
@@ -489,6 +493,10 @@ export function PlannerChatPane({
   const [cancellingTimer, setCancellingTimer] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deselectedPlacements, setDeselectedPlacements] = useState<{
+    approvalId: string;
+    indices: Set<number>;
+  } | null>(null);
   // PA-284: Ask AI → Annotate popover & per-reply annotated tracking.
   const [annotatePopover, setAnnotatePopover] = useState<{
     itemKey: string;
@@ -2105,7 +2113,24 @@ export function PlannerChatPane({
         // PA-96: see `GeminiLiveController.flushSpeech` — keeps what Gemini
         // said while waiting ahead of the result in the transcript.
         if (geminiRef.current?.hasParkedCalls()) await geminiRef.current.flushSpeech();
-        await api.resolvePlannerApproval(chatId, pending.id, decision, onActiveStreamEvent);
+        const nbPreview = notebookPlacementPreviewFromToolInput(pending.toolName, pending.input);
+        let selectedIndices: number[] | undefined;
+        if (nbPreview && nbPreview.kind === 'place_stickers' && decision !== 'deny') {
+          const deselectedSet =
+            deselectedPlacements && deselectedPlacements.approvalId === pending.id
+              ? deselectedPlacements.indices
+              : null;
+          selectedIndices = nbPreview.placements
+            .map((p) => p.index)
+            .filter((idx) => !deselectedSet?.has(idx));
+        }
+        await api.resolvePlannerApproval(
+          chatId,
+          pending.id,
+          decision,
+          onActiveStreamEvent,
+          selectedIndices,
+        );
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not record that decision.');
@@ -2617,9 +2642,27 @@ export function PlannerChatPane({
         const approvalAnnotation = approvalRedline
           ? null
           : annotationPreviewFromToolInput(pending.toolName, pending.input);
-        const approvalDiff = approvalRedline || approvalAnnotation ? null : diffFromToolInput(pending.toolName, pending.input);
+        const approvalNotebook =
+          approvalRedline || approvalAnnotation
+            ? null
+            : notebookPlacementPreviewFromToolInput(pending.toolName, pending.input);
+        const approvalDiff =
+          approvalRedline || approvalAnnotation || approvalNotebook
+            ? null
+            : diffFromToolInput(pending.toolName, pending.input);
         const diffLinesList = approvalDiff ? diffLines(approvalDiff.before, approvalDiff.after) : null;
         const approvalWarning = pending.reason ?? lockWarningFromToolInput(pending.input);
+        const activeDeselectedSet =
+          deselectedPlacements && deselectedPlacements.approvalId === pending.id
+            ? deselectedPlacements.indices
+            : null;
+        const selectedNotebookIndices = approvalNotebook
+          ? new Set(
+              approvalNotebook.placements
+                .map((p) => p.index)
+                .filter((idx) => !activeDeselectedSet?.has(idx)),
+            )
+          : undefined;
         const cleanInput =
           pending.input && typeof pending.input === 'object' && !Array.isArray(pending.input)
             ? Object.fromEntries(
@@ -2645,6 +2688,21 @@ export function PlannerChatPane({
               <DocRedlineView blocks={approvalRedline} />
             ) : approvalAnnotation ? (
               <NoteAnnotationApprovalPreview preview={approvalAnnotation} />
+            ) : approvalNotebook ? (
+              <NotebookPlacementApprovalPreview
+                preview={approvalNotebook}
+                selectedIndices={selectedNotebookIndices}
+                onToggleIndex={(idx) => {
+                  setDeselectedPlacements((prev) => {
+                    const nextSet = new Set(
+                      prev && prev.approvalId === pending.id ? prev.indices : [],
+                    );
+                    if (nextSet.has(idx)) nextSet.delete(idx);
+                    else nextSet.add(idx);
+                    return { approvalId: pending.id, indices: nextSet };
+                  });
+                }}
+              />
             ) : diffLinesList && diffLinesList.length > 0 ? (
               <div className="approval-diff diff">
                 {diffLinesList.map((l, idx) => (
@@ -2655,7 +2713,7 @@ export function PlannerChatPane({
                 ))}
               </div>
             ) : null}
-            {!approvalAnnotation && (
+            {!approvalAnnotation && !approvalNotebook && (
               <pre className="planner-approval-args">{JSON.stringify(cleanInput, null, 2)}</pre>
             )}
             <div className="planner-approval-actions">

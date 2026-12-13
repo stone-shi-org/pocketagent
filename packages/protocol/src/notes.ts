@@ -620,6 +620,9 @@ export const NOTES_MCP_TOOL_NAMES = [
   'read_note',
   'query_tasks',
   'list_note_annotations',
+  'search_stickers',
+  'list_holidays',
+  'get_planner_layout',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 

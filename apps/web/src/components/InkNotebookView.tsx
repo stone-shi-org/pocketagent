@@ -8,15 +8,23 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  collectPageObstacleRects,
+  computeStickerPlacementRect,
+  generateUlid,
   INK_PAGE_SCHEMA_VERSION,
   inkNotebookDirRelPath,
   pageSizeForNotebookPage,
   parseInkNotebookFrontmatter,
   parseInkNotebookPageRelPath,
   stripInkNotebookExtension,
+  type ClipartSticker,
   type InkNotebookPageData,
+  type InkNotebookPageDate,
+  type InkNotebookSticker,
   type InkNotebookStroke,
   type InkNotebookStrokeTombstone,
+  type InkNotebookTextBox,
+  type NotebookDailyCrossLinksResponse,
 } from '@pocketagent/protocol';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -61,8 +69,10 @@ import { subscribeVaultInkEvents } from '../notes/vault-ink-bus.js';
 import type { NoteViewComponentProps } from '../notes/view-registry.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
+import { InkNotebookCalendarDrawer } from './InkNotebookCalendarDrawer.js';
 import { InkNotebookPageSurface } from './InkNotebookPageSurface.js';
 import { InkNotebookThumbnailStrip } from './InkNotebookThumbnailStrip.js';
+import { StickerTray } from './StickerTray.js';
 
 /**
  * PA-296 (Epic PA-295, Ink Notebooks 1): Registered `.ink.md` PDF-backed
@@ -77,15 +87,28 @@ const WIDTH_PRESET_KEYS: readonly NotebookInkWidthPresetId[] = ['XS', 'S', 'M', 
 
 interface PageStateEntry {
   strokes: InkNotebookStroke[];
+  stickers: InkNotebookSticker[];
+  textBoxes: InkNotebookTextBox[];
   tombstones: InkNotebookStrokeTombstone[];
   loaded: boolean;
   invalidError: string | null;
+}
+
+function localTodayIso(): string {
+  const now = new Date();
+  return `${String(now.getFullYear()).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
 export default function InkNotebookView({
   vaultId,
   path,
   content,
+  initialPage,
+  initialDate,
+  onReloadNote,
+  onNavigateNote,
+  onNotebookPageContextChange,
+  onAskAiWithImage,
   onShowSource,
 }: NoteViewComponentProps): JSX.Element {
   const api = useHostApi();
@@ -97,6 +120,11 @@ export default function InkNotebookView({
   );
   const background = parsedManifest.ok ? parsedManifest.metadata.background : null;
   const backgroundPath = parsedManifest.ok ? parsedManifest.backgroundPath : null;
+  const pageDates: Readonly<Record<string, InkNotebookPageDate>> = useMemo(
+    () => (parsedManifest.ok && parsedManifest.metadata.pageDates ? parsedManifest.metadata.pageDates : {}),
+    [parsedManifest],
+  );
+  const datesConfirmed = parsedManifest.ok ? parsedManifest.metadata.datesConfirmed !== false : true;
   const inkDirRelPath = useMemo(() => inkNotebookDirRelPath(path), [path]);
   const notebookTitle = useMemo(
     () => stripInkNotebookExtension(path.split('/').pop() ?? 'Notebook'),
@@ -163,6 +191,11 @@ export default function InkNotebookView({
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
   const [thumbsOpen, setThumbsOpen] = useState(isDesktop);
+  const [inkedOnly, setInkedOnly] = useState(false);
+  const [stickerTrayOpen, setStickerTrayOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [dailyCrossLinks, setDailyCrossLinks] = useState<NotebookDailyCrossLinksResponse | null>(null);
+  const deepLinkAppliedRef = useRef<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState('1');
   const [navHistory, setNavHistory] = useState<InkNavHistoryState>(() => createInkNavHistory(1));
@@ -217,6 +250,8 @@ export default function InkNotebookView({
               const next = new Map(prev);
               next.set(pageNum, {
                 strokes: res.data.strokes,
+                stickers: res.data.stickers ?? [],
+                textBoxes: res.data.textBoxes ?? [],
                 tombstones: res.data.tombstones ?? [],
                 loaded: true,
                 invalidError: null,
@@ -348,6 +383,8 @@ export default function InkNotebookView({
           if (res.state === 'invalid') {
             next.set(pageNumber, {
               strokes: prev.get(pageNumber)?.strokes ?? [],
+              stickers: prev.get(pageNumber)?.stickers ?? [],
+              textBoxes: prev.get(pageNumber)?.textBoxes ?? [],
               tombstones: prev.get(pageNumber)?.tombstones ?? [],
               loaded: true,
               invalidError: res.error ?? 'Invalid JSON',
@@ -355,6 +392,8 @@ export default function InkNotebookView({
           } else if (res.exists && res.data) {
             next.set(pageNumber, {
               strokes: res.data.strokes,
+              stickers: res.data.stickers ?? [],
+              textBoxes: res.data.textBoxes ?? [],
               tombstones: res.data.tombstones ?? [],
               loaded: true,
               invalidError: null,
@@ -362,6 +401,8 @@ export default function InkNotebookView({
           } else {
             next.set(pageNumber, {
               strokes: [],
+              stickers: [],
+              textBoxes: [],
               tombstones: [],
               loaded: true,
               invalidError: null,
@@ -407,7 +448,14 @@ export default function InkNotebookView({
         if (!saveQueueRef.current?.hasPendingWork(parsed.page)) {
           setPagesState((prev) => {
             const next = new Map(prev);
-            next.set(parsed.page, { strokes: [], tombstones: [], loaded: true, invalidError: null });
+            next.set(parsed.page, {
+              strokes: [],
+              stickers: [],
+              textBoxes: [],
+              tombstones: [],
+              loaded: true,
+              invalidError: null,
+            });
             return next;
           });
         }
@@ -455,6 +503,7 @@ export default function InkNotebookView({
     let maxW = 0;
 
     for (let p = 1; p <= effectivePageCount; p++) {
+      if (inkedOnly && !writtenPages.has(p)) continue;
       const [wPt, hPt] = pageSizeForNotebookPage(background, p);
       // At zoom=1.0, each page fits comfortably inside the viewport width (capped at 1100px on wide monitors).
       const fitWidth = Math.min(availableW, 1100);
@@ -467,7 +516,7 @@ export default function InkNotebookView({
     }
 
     return { items, totalHeight: y, maxWidthPx: maxW };
-  }, [background, effectivePageCount, viewportSize.width, zoom]);
+  }, [background, effectivePageCount, viewportSize.width, zoom, inkedOnly, writtenPages]);
 
   const visiblePages = useMemo(() => {
     const arr = layout.items;
@@ -617,7 +666,10 @@ export default function InkNotebookView({
   const scrollToPage = useCallback(
     (targetPage: number, opts?: { recordHistory?: boolean; fromPage?: number }) => {
       const clamped = Math.max(1, Math.min(Math.max(1, effectivePageCount), Math.trunc(targetPage)));
-      const item = layout.items[clamped - 1];
+      if (inkedOnly && !writtenPages.has(clamped)) {
+        setInkedOnly(false);
+      }
+      const item = layout.items.find((it) => it.page === clamped);
       if (item && scrollRef.current) {
         scrollRef.current.scrollTop = Math.max(0, item.topPx - PAGE_GAP_PX / 2);
         setScrollTop(scrollRef.current.scrollTop);
@@ -631,8 +683,91 @@ export default function InkNotebookView({
         });
       }
     },
-    [effectivePageCount, layout.items],
+    [effectivePageCount, layout.items, inkedOnly, writtenPages],
   );
+
+  // PA-297: Resolve date mapping -> page number helper (prefers day pages)
+  const findPageForDate = useCallback(
+    (isoDate: string): number | null => {
+      const order: Record<string, number> = { day: 0, week: 1, month: 2, year: 3, other: 4 };
+      let bestPage: number | null = null;
+      let bestRank = 99;
+      for (const [pKey, pd] of Object.entries(pageDates)) {
+        const pNum = Number(pKey);
+        if (!Number.isInteger(pNum) || pNum < 1) continue;
+        const matches =
+          pd.date === isoDate ||
+          Boolean(pd.startDate && pd.endDate && isoDate >= pd.startDate && isoDate <= pd.endDate);
+        if (!matches) continue;
+        const rank = order[pd.kind] ?? 4;
+        if (bestPage === null || rank < bestRank || (rank === bestRank && pNum < bestPage)) {
+          bestPage = pNum;
+          bestRank = rank;
+        }
+      }
+      return bestPage;
+    },
+    [pageDates],
+  );
+
+  const todayPage = useMemo(() => findPageForDate(localTodayIso()), [findPageForDate]);
+
+  // Apply deep links (`?date=today|YYYY-MM-DD` or `?page=N`) once PDF canvas & layout are ready
+  useEffect(() => {
+    if (!pdfDoc || layout.items.length === 0) return;
+    const key = `${path}|${initialDate ?? ''}|${initialPage ?? ''}`;
+    if (deepLinkAppliedRef.current === key) return;
+    if (initialPage && initialPage >= 1 && initialPage <= effectivePageCount) {
+      deepLinkAppliedRef.current = key;
+      scrollToPage(initialPage, { recordHistory: false });
+      return;
+    }
+    if (initialDate) {
+      const targetIso = initialDate === 'today' ? localTodayIso() : initialDate;
+      const hit = findPageForDate(targetIso);
+      if (hit) {
+        deepLinkAppliedRef.current = key;
+        scrollToPage(hit, { recordHistory: false });
+      }
+    }
+  }, [pdfDoc, path, initialDate, initialPage, effectivePageCount, layout.items.length, findPageForDate, scrollToPage]);
+
+  // Report active page context for the AI composer chip & clear on unmount
+  const currentPageDate = pageDates[String(currentPage)] ?? null;
+  useEffect(() => {
+    onNotebookPageContextChange?.({
+      page: currentPage,
+      ...(currentPageDate?.date ? { date: currentPageDate.date } : {}),
+      ...(currentPageDate?.kind ? { view: currentPageDate.kind } : {}),
+      ...(currentPageDate?.label ? { label: currentPageDate.label } : {}),
+    });
+  }, [path, currentPage, currentPageDate, onNotebookPageContextChange]);
+
+  useEffect(() => {
+    return () => {
+      onNotebookPageContextChange?.(null);
+    };
+  }, [onNotebookPageContextChange]);
+
+  // Fetch daily-note cross-links whenever current page has a YYYY-MM-DD date
+  const currentDayIso =
+    currentPageDate?.date && /^\d{4}-\d{2}-\d{2}$/.test(currentPageDate.date)
+      ? currentPageDate.date
+      : null;
+  useEffect(() => {
+    if (!currentDayIso) {
+      setDailyCrossLinks(null);
+      return;
+    }
+    const ac = new AbortController();
+    void api
+      .getInkNotebookDailyLinks(vaultId, currentDayIso, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setDailyCrossLinks(res);
+      })
+      .catch(() => {});
+    return () => ac.abort();
+  }, [api, vaultId, currentDayIso]);
 
   const handleNavBack = useCallback(() => {
     setNavHistory((prev) => {
@@ -666,7 +801,13 @@ export default function InkNotebookView({
   // Ink mutations, Undo / Redo, and Keyboard Shortcuts
 
   const persistPage = useCallback(
-    (pageNumber: number, strokes: InkNotebookStroke[], tombstones: InkNotebookStrokeTombstone[]) => {
+    (
+      pageNumber: number,
+      strokes: InkNotebookStroke[],
+      tombstones: InkNotebookStrokeTombstone[],
+      stickers: InkNotebookSticker[] = [],
+      textBoxes: InkNotebookTextBox[] = [],
+    ) => {
       if (!background) return;
       const [widthPt, heightPt] = pageSizeForNotebookPage(background, pageNumber);
       const pageData: InkNotebookPageData = {
@@ -675,6 +816,8 @@ export default function InkNotebookView({
         widthPt,
         heightPt,
         strokes,
+        ...(stickers.length > 0 ? { stickers } : {}),
+        ...(textBoxes.length > 0 ? { textBoxes } : {}),
         ...(tombstones.length > 0 ? { tombstones } : {}),
         updatedAt: new Date().toISOString(),
       };
@@ -690,11 +833,20 @@ export default function InkNotebookView({
       nextTombstones: InkNotebookStrokeTombstone[],
     ) => {
       const prevEntry = pagesStateRef.current.get(pageNumber);
+      const curStickers = prevEntry?.stickers ?? [];
+      const curTextBoxes = prevEntry?.textBoxes ?? [];
       const before = {
         strokes: prevEntry?.strokes ?? [],
+        stickers: curStickers,
+        textBoxes: curTextBoxes,
         tombstones: prevEntry?.tombstones ?? [],
       };
-      const after = { strokes: nextStrokes, tombstones: nextTombstones };
+      const after = {
+        strokes: nextStrokes,
+        stickers: curStickers,
+        textBoxes: curTextBoxes,
+        tombstones: nextTombstones,
+      };
 
       const hState = pushNotebookUndoEntry(undoHistoryRef.current, {
         page: pageNumber,
@@ -707,55 +859,204 @@ export default function InkNotebookView({
         const next = new Map(prev);
         next.set(pageNumber, {
           strokes: nextStrokes,
+          stickers: curStickers,
+          textBoxes: curTextBoxes,
           tombstones: nextTombstones,
           loaded: true,
           invalidError: null,
         });
         return next;
       });
-      persistPage(pageNumber, nextStrokes, nextTombstones);
+      persistPage(pageNumber, nextStrokes, nextTombstones, curStickers, curTextBoxes);
     },
     [persistPage],
+  );
+
+  const handleCommitElementsMutation = useCallback(
+    (
+      pageNumber: number,
+      patch: {
+        stickers?: InkNotebookSticker[];
+        textBoxes?: InkNotebookTextBox[];
+        tombstones?: InkNotebookStrokeTombstone[];
+      },
+    ) => {
+      const prevEntry = pagesStateRef.current.get(pageNumber);
+      const curStrokes = prevEntry?.strokes ?? [];
+      const curStickers = prevEntry?.stickers ?? [];
+      const curTextBoxes = prevEntry?.textBoxes ?? [];
+      const curTombstones = prevEntry?.tombstones ?? [];
+      const nextStickers = patch.stickers ?? curStickers;
+      const nextTextBoxes = patch.textBoxes ?? curTextBoxes;
+      const nextTombstones = patch.tombstones ?? curTombstones;
+
+      const hState = pushNotebookUndoEntry(undoHistoryRef.current, {
+        page: pageNumber,
+        before: {
+          strokes: curStrokes,
+          stickers: curStickers,
+          textBoxes: curTextBoxes,
+          tombstones: curTombstones,
+        },
+        after: {
+          strokes: curStrokes,
+          stickers: nextStickers,
+          textBoxes: nextTextBoxes,
+          tombstones: nextTombstones,
+        },
+      });
+      setUndoRedoState(hState);
+
+      setPagesState((prev) => {
+        const next = new Map(prev);
+        next.set(pageNumber, {
+          strokes: curStrokes,
+          stickers: nextStickers,
+          textBoxes: nextTextBoxes,
+          tombstones: nextTombstones,
+          loaded: true,
+          invalidError: null,
+        });
+        return next;
+      });
+      persistPage(pageNumber, curStrokes, nextTombstones, nextStickers, nextTextBoxes);
+    },
+    [persistPage],
+  );
+
+  const handleOneTapStickerPlace = useCallback(
+    async (sticker: ClipartSticker) => {
+      if (!background) return;
+      const targetPage = currentPage;
+      // Ensure page is loaded first if it has existing elements
+      if (writtenPages.has(targetPage) && !pagesStateRef.current.get(targetPage)?.loaded) {
+        await loadPageFromServer(targetPage, true);
+      }
+      const [widthPt, heightPt] = pageSizeForNotebookPage(background, targetPage);
+      const curEntry = pagesStateRef.current.get(targetPage);
+      const existingData: InkNotebookPageData | null = curEntry
+        ? {
+            version: INK_PAGE_SCHEMA_VERSION,
+            page: targetPage,
+            widthPt,
+            heightPt,
+            strokes: curEntry.strokes,
+            stickers: curEntry.stickers,
+            textBoxes: curEntry.textBoxes,
+            tombstones: curEntry.tombstones,
+            updatedAt: new Date().toISOString(),
+          }
+        : null;
+
+      // Stage file into <vault>/Assets/clipart/ and fetch page layout in parallel
+      const [stagedRes, layoutRes] = await Promise.all([
+        api.stageClipartInVault(vaultId, sticker.id),
+        api.getInkNotebookLayout(vaultId, path, { page: targetPage }).catch(() => null),
+      ]);
+
+      const curDateIso = pageDates[String(targetPage)]?.date;
+      const region =
+        (curDateIso
+          ? layoutRes?.regions.find((r) => r.kind === 'day-cell' && r.date === curDateIso) ??
+            layoutRes?.regions.find((r) => r.date === curDateIso)
+          : undefined) ??
+        layoutRes?.regions[0] ??
+        null;
+
+      const cellRect = region?.rect ?? {
+        xPt: Math.max(24, widthPt * 0.15),
+        yPt: Math.max(24, heightPt * 0.15),
+        widthPt: Math.max(80, widthPt * 0.7),
+        heightPt: Math.max(80, heightPt * 0.7),
+      };
+
+      const rect = computeStickerPlacementRect({
+        cellRect,
+        labelRect: region?.labelRect ?? null,
+        obstacles: collectPageObstacleRects(existingData),
+        stickerAspect: sticker.aspect,
+        anchor: 'auto',
+        size: sticker.defaultSize === 'large' ? 'medium' : 'small',
+      });
+
+      const nowIso = new Date().toISOString();
+      const placed: InkNotebookSticker = {
+        id: `stk_${generateUlid()}`,
+        stickerId: sticker.id,
+        assetPath: stagedRes.assetPath,
+        sha256: stagedRes.sha256,
+        name: sticker.name,
+        xPt: rect.xPt,
+        yPt: rect.yPt,
+        widthPt: rect.widthPt,
+        heightPt: rect.heightPt,
+        rotationDeg: 0,
+        opacity: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const prevStickers = pagesStateRef.current.get(targetPage)?.stickers ?? [];
+      handleCommitElementsMutation(targetPage, { stickers: [...prevStickers, placed] });
+    },
+    [api, background, currentPage, handleCommitElementsMutation, loadPageFromServer, pageDates, path, vaultId, writtenPages],
   );
 
   const handleUndo = useCallback(() => {
     const res = applyNotebookUndo(undoHistoryRef.current, (p) => {
       const e = pagesStateRef.current.get(p);
-      return { strokes: e?.strokes ?? [], tombstones: e?.tombstones ?? [] };
+      return {
+        strokes: e?.strokes ?? [],
+        stickers: e?.stickers ?? [],
+        textBoxes: e?.textBoxes ?? [],
+        tombstones: e?.tombstones ?? [],
+      };
     });
     if (!res) return;
     setUndoRedoState({ canUndo: res.canUndo, canRedo: res.canRedo });
+    const nextStickers = res.snapshot.stickers ?? [];
+    const nextTextBoxes = res.snapshot.textBoxes ?? [];
     setPagesState((prev) => {
       const next = new Map(prev);
       next.set(res.page, {
         strokes: res.snapshot.strokes,
+        stickers: nextStickers,
+        textBoxes: nextTextBoxes,
         tombstones: res.snapshot.tombstones,
         loaded: true,
         invalidError: null,
       });
       return next;
     });
-    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones);
+    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones, nextStickers, nextTextBoxes);
   }, [persistPage]);
 
   const handleRedo = useCallback(() => {
     const res = applyNotebookRedo(undoHistoryRef.current, (p) => {
       const e = pagesStateRef.current.get(p);
-      return { strokes: e?.strokes ?? [], tombstones: e?.tombstones ?? [] };
+      return {
+        strokes: e?.strokes ?? [],
+        stickers: e?.stickers ?? [],
+        textBoxes: e?.textBoxes ?? [],
+        tombstones: e?.tombstones ?? [],
+      };
     });
     if (!res) return;
     setUndoRedoState({ canUndo: res.canUndo, canRedo: res.canRedo });
+    const nextStickers = res.snapshot.stickers ?? [];
+    const nextTextBoxes = res.snapshot.textBoxes ?? [];
     setPagesState((prev) => {
       const next = new Map(prev);
       next.set(res.page, {
         strokes: res.snapshot.strokes,
+        stickers: nextStickers,
+        textBoxes: nextTextBoxes,
         tombstones: res.snapshot.tombstones,
         loaded: true,
         invalidError: null,
       });
       return next;
     });
-    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones);
+    persistPage(res.page, res.snapshot.strokes, res.snapshot.tombstones, nextStickers, nextTextBoxes);
   }, [persistPage]);
 
   useEffect(() => {
@@ -1182,8 +1483,59 @@ export default function InkNotebookView({
           </div>
         )}
 
-        {/* Right side: Export + Save Status */}
+        {/* Right side: Stickers + Calendar + Today + Export + Save Status */}
         <div className="ink-nb-tool-group ink-nb-tool-group--right">
+          {todayPage !== null && (
+            <button
+              type="button"
+              className="notes-btn small"
+              title={`Jump to today (Page ${todayPage})`}
+              data-testid="ink-nb-today-btn"
+              onClick={() => scrollToPage(todayPage, { fromPage: currentPage })}
+            >
+              Today
+            </button>
+          )}
+          {dailyCrossLinks?.dailyNotePath && dailyCrossLinks.dailyNoteExists && onNavigateNote && (
+            <button
+              type="button"
+              className="notes-btn small"
+              title={`Open daily note: ${dailyCrossLinks.dailyNotePath}`}
+              data-testid="ink-nb-daily-link-btn"
+              onClick={() => onNavigateNote(dailyCrossLinks.dailyNotePath!)}
+            >
+              <Icon name="book" size={13} />
+              {isDesktop && <span>Daily note</span>}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
+            title="Stickers tray (tap once to place)"
+            aria-pressed={stickerTrayOpen}
+            data-testid="ink-nb-stickers-btn"
+            onClick={() => {
+              setStickerTrayOpen((v) => !v);
+              setCalendarOpen(false);
+            }}
+          >
+            <Icon name="sparkles" size={13} />
+            {isDesktop && <span>Stickers</span>}
+          </button>
+          <button
+            type="button"
+            className={`notes-btn small${calendarOpen ? ' active' : ''}`}
+            title="Planner calendar & page dates"
+            aria-pressed={calendarOpen}
+            data-testid="ink-nb-calendar-btn"
+            onClick={() => {
+              setCalendarOpen((v) => !v);
+              setStickerTrayOpen(false);
+            }}
+          >
+            <Icon name="calendar" size={13} />
+            {isDesktop && <span>Calendar</span>}
+          </button>
           <button
             type="button"
             className="notes-btn small"
@@ -1210,6 +1562,61 @@ export default function InkNotebookView({
         </div>
       </div>
 
+      {/* Unconfirmed planner dates banner */}
+      {!datesConfirmed && Object.keys(pageDates).length > 0 && !calendarOpen && (
+        <div className="ink-nb-status-banner" data-testid="ink-nb-dates-banner">
+          <span>
+            Detected {Object.values(pageDates).filter((d) => d.kind === 'day').length} day pages,{' '}
+            {Object.values(pageDates).filter((d) => d.kind === 'week').length} week pages,{' '}
+            {Object.values(pageDates).filter((d) => d.kind === 'month').length} month pages — looks right?
+          </span>
+          <div className="ink-nb-tool-group">
+            <button
+              type="button"
+              className="notes-btn small primary"
+              onClick={() => {
+                void api
+                  .updateInkNotebookDates(vaultId, { path, datesConfirmed: true })
+                  .then(() => onReloadNote?.());
+              }}
+            >
+              Confirm
+            </button>
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => setCalendarOpen(true)}
+            >
+              Adjust
+            </button>
+          </div>
+        </div>
+      )}
+
+      <StickerTray
+        api={api}
+        vaultId={vaultId}
+        mode="notebook"
+        open={stickerTrayOpen}
+        onClose={() => setStickerTrayOpen(false)}
+        onSelectForNotebook={(st) => void handleOneTapStickerPlace(st)}
+      />
+
+      <InkNotebookCalendarDrawer
+        api={api}
+        vaultId={vaultId}
+        notebookPath={path}
+        open={calendarOpen}
+        pageCount={effectivePageCount}
+        currentPage={currentPage}
+        writtenPages={writtenPages}
+        pageDates={pageDates}
+        datesConfirmed={datesConfirmed}
+        onClose={() => setCalendarOpen(false)}
+        onSelectPage={(p) => scrollToPage(p, { fromPage: currentPage })}
+        onDatesUpdated={() => onReloadNote?.()}
+      />
+
       {saveError && (
         <div className="ink-nb-status-banner error" role="alert">
           <span>{saveError}</span>
@@ -1227,6 +1634,9 @@ export default function InkNotebookView({
             pdfDoc={pdfDoc}
             currentPage={currentPage}
             writtenPages={writtenPages}
+            inkedOnly={inkedOnly}
+            pageDates={pageDates}
+            onToggleInkedOnly={() => setInkedOnly((v) => !v)}
             onSelectPage={(p) => {
               scrollToPage(p, { fromPage: currentPage });
               if (!isDesktop) setThumbsOpen(false);
@@ -1240,7 +1650,14 @@ export default function InkNotebookView({
           data-testid="ink-nb-viewport"
           onScroll={handleViewportScroll}
         >
-          {pdfError ? (
+          {inkedOnly && layout.items.length === 0 ? (
+            <div className="ink-nb-empty-filter">
+              <span>No inked pages yet.</span>
+              <button type="button" className="notes-btn small" onClick={() => setInkedOnly(false)}>
+                Show all pages
+              </button>
+            </div>
+          ) : pdfError ? (
             <div className="ink-nb-error-state" role="alert">
               <Icon name="alert-triangle" size={20} />
               <strong>Could not load background PDF</strong>
@@ -1274,7 +1691,10 @@ export default function InkNotebookView({
                     pdfCache={pdfCacheRef.current!}
                     linkCache={linkCacheRef.current}
                     strokes={st?.strokes ?? []}
+                    stickers={st?.stickers ?? []}
+                    textBoxes={st?.textBoxes ?? []}
                     tombstones={st?.tombstones ?? []}
+                    pageDate={pageDates[String(item.page)] ?? null}
                     pageInvalidError={st?.invalidError ?? null}
                     tool={tool}
                     lastInkTool={lastInkTool}
@@ -1283,8 +1703,15 @@ export default function InkNotebookView({
                     highlighterColor={highlighterColor}
                     highlighterWidthPt={highlighterWidthPt}
                     touchDraw={touchDraw}
+                    resolveStickerUrl={(stk) =>
+                      stk.assetPath
+                        ? api.docWorkspaceFileDownloadUrl(vaultId, stk.assetPath, true)
+                        : api.clipartFileUrl(stk.stickerId)
+                    }
                     onPenDetected={handlePenDetected}
                     onCommitPageMutation={handleCommitPageMutation}
+                    onCommitElementsMutation={handleCommitElementsMutation}
+                    onAskAiWithImage={onAskAiWithImage}
                     onFollowInternalLink={(target, from) =>
                       scrollToPage(target, { fromPage: from })
                     }

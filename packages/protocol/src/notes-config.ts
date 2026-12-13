@@ -171,6 +171,14 @@ export const VaultCalendarConfig = z
   .passthrough();
 export type VaultCalendarConfig = z.infer<typeof VaultCalendarConfig>;
 
+export const VaultHolidaysConfig = z
+  .object({
+    regions: z.array(z.string().trim().min(1).max(32)).max(20).optional(),
+    includeObservances: z.boolean().optional(),
+  })
+  .passthrough();
+export type VaultHolidaysConfig = z.infer<typeof VaultHolidaysConfig>;
+
 export const VaultConfigData = z
   .object({
     formatVersion: z.string(),
@@ -179,6 +187,7 @@ export const VaultConfigData = z
     dashboards: VaultDashboardsConfig,
     quickTask: VaultQuickTaskConfig.optional(),
     calendar: VaultCalendarConfig.optional(),
+    holidays: VaultHolidaysConfig.optional(),
   })
   .passthrough();
 export type VaultConfigData = z.infer<typeof VaultConfigData>;

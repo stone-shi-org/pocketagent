@@ -1,6 +1,7 @@
 import {
   clampSelectionText,
   MAX_NOTE_CONTEXT_SELECTION_CHARS,
+  type NotebookPagePromptContext,
   type NotePromptContext,
   type NoteSelectionAnchor,
   type NoteSelectionContext,
@@ -21,6 +22,8 @@ export interface ActiveNoteContext {
   includeSelection: boolean;
   /** PA-284: Anchored Read-mode selection metadata for Ask AI → Annotate. */
   selectionAnchor?: NoteSelectionAnchor | null;
+  /** PA-297: Active ink notebook page metadata (page number, detected date, view). */
+  notebookPage?: NotebookPagePromptContext | null;
 }
 
 /**
@@ -36,8 +39,9 @@ export function buildEffectiveNotePromptContext(
     active.includeSelection && active.selection && active.selection.text.length > 0
       ? active.selection
       : null;
-  if (!notePath && !selection) return null;
-  return { notePath, selection };
+  const notebookPage = active.includeNotePath && active.notebookPage ? active.notebookPage : null;
+  if (!notePath && !selection && !notebookPage) return null;
+  return { notePath, selection, ...(notebookPage ? { notebookPage } : {}) };
 }
 
 /**

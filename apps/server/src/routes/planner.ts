@@ -2584,7 +2584,11 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
-    const generator = app.pocket.plannerChats.resolveApproval(id, approvalId, parsed.data.decision);
+    const generator = app.pocket.plannerChats.resolveApproval(id, approvalId, parsed.data.decision, {
+      ...(parsed.data.selectedPlacementIndices !== undefined
+        ? { selectedPlacementIndices: parsed.data.selectedPlacementIndices }
+        : {}),
+    });
     await streamPlannerEvents(request, reply, generator);
   });
 

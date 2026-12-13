@@ -9,6 +9,7 @@ import {
   MAX_MCP_ATTACHMENT_BYTES,
   MCP_SERVER_PATH,
   NoteAnnotationKind,
+  StickerOccasion,
   type AgentInfo,
   type HostCapabilities,
   type McpDispatchOrigin,
@@ -24,6 +25,11 @@ import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
 import { execSafeGit } from '../git/safe-git.js';
 import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
+import {
+  executeGetPlannerLayoutTool,
+  executeListHolidaysTool,
+  executeSearchStickersTool,
+} from '../planner/ink-notebook-tools.js';
 import type { InternalApiClient } from './internal-api.js';
 import {
   DEFAULT_WAIT_SECONDS,
@@ -1086,6 +1092,79 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           };
         }),
       };
+    },
+  },
+  {
+    name: 'search_stickers',
+    scope: 'read',
+    title: 'Search the shared clipart/sticker library',
+    description:
+      'Search the host-wide shared sticker library by keyword query, controlled occasion slug, or category. ' +
+      'Read-only: MCP never modifies stickers or notebooks.',
+    input: {
+      query: z.string().trim().max(200).optional().describe('Optional search query.'),
+      occasion: StickerOccasion.optional().describe('Optional controlled holiday/event occasion slug.'),
+      category: z.string().trim().max(60).optional().describe('Optional category filter.'),
+      limit: limit(50, 20),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const res = await executeSearchStickersTool({ clipart: deps.pocket.clipart }, args);
+      if (res.isError) throw new Error(res.content);
+      return JSON.parse(res.content) as Record<string, unknown>;
+    },
+  },
+  {
+    name: 'list_holidays',
+    scope: 'read',
+    title: 'List deterministic holidays for a year and regions',
+    description:
+      'Return deterministic holiday dates from the offline holiday dataset (defaults to US + Chinese traditional). ' +
+      'Read-only.',
+    input: {
+      year: z.number().int().min(1900).max(2100).describe('4-digit Gregorian year.'),
+      regions: z.array(z.string().trim().min(1).max(32)).max(20).optional().describe('Optional region codes (e.g. ["US", "CN-TRAD"]).'),
+      includeObservances: z.boolean().optional().describe('Include observances (default true).'),
+      vault: z.string().trim().min(1).max(200).optional().describe('Optional vault id or name for default holiday regions.'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const res = await executeListHolidaysTool(
+        {
+          docWorkspaces: deps.pocket.docWorkspaces,
+          notesVaultConfig: deps.pocket.notesVaultConfig,
+        },
+        args,
+      );
+      if (res.isError) throw new Error(res.content);
+      return JSON.parse(res.content) as Record<string, unknown>;
+    },
+  },
+  {
+    name: 'get_planner_layout',
+    scope: 'read',
+    title: 'Get planner page dates and layout regions for a notebook',
+    description:
+      'Inspect a PDF-backed ink notebook page or date/view and return its page number, size, detected date, and ' +
+      'layout regions (day-cell, week-row, month-block, time-slot, section). Read-only.',
+    input: {
+      vault: z.string().trim().min(1).max(200).optional().describe('Vault id or name from list_vaults.'),
+      notebook: z.string().trim().min(1).max(1024).describe('Vault-relative path to the .ink.md notebook.'),
+      page: z.number().int().min(1).optional().describe('Optional 1-based page number.'),
+      date: z.string().trim().max(32).optional().describe('Optional ISO date (YYYY-MM-DD, YYYY-MM, YYYY-Www, or YYYY).'),
+      view: z.enum(['day', 'week', 'month', 'year', 'other']).optional().describe('Optional planner view kind.'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const res = await executeGetPlannerLayoutTool(
+        {
+          docWorkspaces: deps.pocket.docWorkspaces,
+          notesInkNotebooks: deps.pocket.notesInkNotebooks,
+        },
+        args,
+      );
+      if (res.isError) throw new Error(res.content);
+      return JSON.parse(res.content) as Record<string, unknown>;
     },
   },
 
