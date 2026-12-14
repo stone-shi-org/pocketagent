@@ -91,4 +91,35 @@ describe('sidebar width preference', () => {
     setSidebarCollapsedPref(false);
     expect(getSidebarCollapsedPref()).toBe(false);
   });
+
+  it('isolates sidebar width and collapsed state per browser window via sessionStorage', () => {
+    const sharedLocal = fakeStorage();
+    const winASession = fakeStorage();
+    const winBSession = fakeStorage();
+    vi.stubGlobal('localStorage', sharedLocal);
+
+    // Window A sets wide docked sidebar
+    vi.stubGlobal('sessionStorage', winASession);
+    setSidebarWidthPref(440);
+    setSidebarCollapsedPref(false);
+
+    // Brand-new Window B seeds from Window A's localStorage snapshot
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(getSidebarWidthPref()).toBe(440);
+    expect(getSidebarCollapsedPref()).toBe(false);
+
+    // Window B narrows and collapses its sidebar
+    setSidebarWidthPref(210);
+    setSidebarCollapsedPref(true);
+
+    // Window A reloads and keeps its own docked 440px sidebar
+    vi.stubGlobal('sessionStorage', winASession);
+    expect(getSidebarWidthPref()).toBe(440);
+    expect(getSidebarCollapsedPref()).toBe(false);
+
+    // Window B reloads and keeps its own collapsed 210px sidebar
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(getSidebarWidthPref()).toBe(210);
+    expect(getSidebarCollapsedPref()).toBe(true);
+  });
 });

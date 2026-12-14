@@ -3,6 +3,8 @@ import {
   clearHostTreeState,
   loadCollapsedVaults,
   loadHostTreeState,
+  loadLiveOnly,
+  loadPinnedOnly,
   loadPocketAgentsCollapsed,
   loadPocketAgentsTreeState,
   loadProjectsCollapsed,
@@ -16,6 +18,8 @@ import {
   saveCollapsedVaults,
   saveExpandedChats,
   saveExpandedDeleted,
+  saveLiveOnly,
+  savePinnedOnly,
   savePocketAgentsCollapsed,
   saveProjectsCollapsed,
   saveShellCollapsed,
@@ -167,5 +171,39 @@ describe('tree preferences (PA-117)', () => {
     saveProjectsCollapsed('host-a', false);
     expect(loadPocketAgentsCollapsed('host-a')).toBe(false);
     expect(loadProjectsCollapsed('host-a')).toBe(false);
+  });
+
+  it('isolates sidebar tree state and filters per browser window via sessionStorage', () => {
+    const sharedLocal = fakeStorage();
+    const winASession = fakeStorage();
+    const winBSession = fakeStorage();
+    vi.stubGlobal('localStorage', sharedLocal);
+
+    // Window A expands everything and turns filters off
+    vi.stubGlobal('sessionStorage', winASession);
+    expect(loadProjectsCollapsed('host-a')).toBe(false);
+    expect(loadLiveOnly()).toBe(false);
+    expect(loadPinnedOnly()).toBe(false);
+
+    // Window B collapses Projects and enables filters
+    vi.stubGlobal('sessionStorage', winBSession);
+    saveProjectsCollapsed('host-a', true);
+    saveCollapsedVaults('host-a', ['vault-1']);
+    saveLiveOnly(true);
+    savePinnedOnly(true);
+
+    // Window A reloads and still has Projects expanded, vault-1 expanded, and filters off
+    vi.stubGlobal('sessionStorage', winASession);
+    expect(loadProjectsCollapsed('host-a')).toBe(false);
+    expect(loadCollapsedVaults('host-a').size).toBe(0);
+    expect(loadLiveOnly()).toBe(false);
+    expect(loadPinnedOnly()).toBe(false);
+
+    // Window B retains its own state
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(loadProjectsCollapsed('host-a')).toBe(true);
+    expect(Array.from(loadCollapsedVaults('host-a'))).toEqual(['vault-1']);
+    expect(loadLiveOnly()).toBe(true);
+    expect(loadPinnedOnly()).toBe(true);
   });
 });

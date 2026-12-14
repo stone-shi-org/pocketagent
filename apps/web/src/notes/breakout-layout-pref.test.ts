@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   breakoutLayoutStorageKey,
   clampBreakoutChatWidth,
@@ -266,5 +266,41 @@ describe('breakout-layout-pref (PA-255 / PA-263)', () => {
       saveBreakoutLayoutPref('local', 'v1', DEFAULT_BREAKOUT_LAYOUT_PREF, throwing),
     ).not.toThrow();
     expect(loadBreakoutLayoutPref('local', 'v1', throwing)).toEqual(DEFAULT_BREAKOUT_LAYOUT_PREF);
+  });
+
+  describe('per-window sessionStorage isolation', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('keeps each breakout window left tree layout isolated via sessionStorage', () => {
+      const sharedLocal = createMemoryStorage();
+      const winASession = createMemoryStorage();
+      const winBSession = createMemoryStorage();
+      vi.stubGlobal('localStorage', sharedLocal);
+
+      const layoutA: BreakoutLayoutPref = {
+        ...DEFAULT_BREAKOUT_LAYOUT_PREF,
+        treeWidth: 340,
+        treeCollapsed: false,
+      };
+      const layoutB: BreakoutLayoutPref = {
+        ...DEFAULT_BREAKOUT_LAYOUT_PREF,
+        treeWidth: 200,
+        treeCollapsed: true,
+      };
+
+      vi.stubGlobal('sessionStorage', winASession);
+      saveBreakoutLayoutPref('local', 'v1', layoutA);
+
+      // Brand-new breakout window B seeds from localStorage, then collapses its own tree
+      vi.stubGlobal('sessionStorage', winBSession);
+      expect(loadBreakoutLayoutPref('local', 'v1')).toEqual(layoutA);
+      saveBreakoutLayoutPref('local', 'v1', layoutB);
+
+      // Window A reloads and preserves its own uncollapsed 340px tree
+      vi.stubGlobal('sessionStorage', winASession);
+      expect(loadBreakoutLayoutPref('local', 'v1')).toEqual(layoutA);
+    });
   });
 });

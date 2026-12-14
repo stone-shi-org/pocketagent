@@ -69,4 +69,28 @@ describe('floating-sidebar-pref (PA-219)', () => {
     setFloatingSidebarMinimizedPref(false);
     expect(getFloatingSidebarMinimizedPref()).toBe(false);
   });
+
+  it('isolates floating sidebar position and minimized state per browser window', () => {
+    const sharedLocal = fakeStorage();
+    const winASession = fakeStorage();
+    const winBSession = fakeStorage();
+    const bounds = { width: 1200, height: 800, topInset: 36, margin: 12 };
+    const size = { width: 248, height: 280 };
+    vi.stubGlobal('localStorage', sharedLocal);
+
+    vi.stubGlobal('sessionStorage', winASession);
+    saveFloatingSidebarPos({ x: 300, y: 120 });
+    setFloatingSidebarMinimizedPref(false);
+
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(loadFloatingSidebarPos(bounds, size)).toEqual({ x: 300, y: 120 });
+    expect(getFloatingSidebarMinimizedPref()).toBe(false);
+    saveFloatingSidebarPos({ x: 640, y: 260 });
+    setFloatingSidebarMinimizedPref(true);
+
+    // Window A keeps its own position & visible state
+    vi.stubGlobal('sessionStorage', winASession);
+    expect(loadFloatingSidebarPos(bounds, size)).toEqual({ x: 300, y: 120 });
+    expect(getFloatingSidebarMinimizedPref()).toBe(false);
+  });
 });

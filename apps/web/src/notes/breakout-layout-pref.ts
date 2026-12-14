@@ -8,6 +8,7 @@
  * main app's sidebar, layout, or `chat-panel-pref` state.
  */
 
+import { readWindowPref, writeWindowPref } from '../agent/window-storage.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 import {
   clampVaultChatPanelWidth,
@@ -50,14 +51,6 @@ const KEY_PREFIX = 'pocketagent:breakout:';
 export function breakoutLayoutStorageKey(hostId: string, vaultId: string): string {
   const effectiveHost = hostId || DEFAULT_HOST_ID;
   return `${KEY_PREFIX}${encodeURIComponent(effectiveHost)}:${encodeURIComponent(vaultId)}`;
-}
-
-function defaultLocalStorage(): StorageLike | null {
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
-  } catch {
-    return null;
-  }
 }
 
 export function clampBreakoutTreeWidth(width: number): number {
@@ -108,11 +101,18 @@ export function serializeBreakoutLayoutPref(pref: BreakoutLayoutPref): string {
 export function loadBreakoutLayoutPref(
   hostId: string,
   vaultId: string,
-  storage: StorageLike | null = defaultLocalStorage(),
+  storage?: StorageLike | null,
 ): BreakoutLayoutPref {
-  if (!storage || !vaultId) return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
+  if (!vaultId) return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
+  const key = breakoutLayoutStorageKey(hostId, vaultId);
   try {
-    return parseBreakoutLayoutPref(storage.getItem(breakoutLayoutStorageKey(hostId, vaultId)));
+    if (storage !== undefined) {
+      if (!storage) return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
+      return parseBreakoutLayoutPref(storage.getItem(key));
+    }
+    return parseBreakoutLayoutPref(
+      readWindowPref(key, serializeBreakoutLayoutPref(DEFAULT_BREAKOUT_LAYOUT_PREF)),
+    );
   } catch {
     return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
   }
@@ -122,14 +122,21 @@ export function saveBreakoutLayoutPref(
   hostId: string,
   vaultId: string,
   pref: BreakoutLayoutPref,
-  storage: StorageLike | null = defaultLocalStorage(),
+  storage?: StorageLike | null,
 ): void {
-  if (!storage || !vaultId) return;
-  try {
-    storage.setItem(breakoutLayoutStorageKey(hostId, vaultId), serializeBreakoutLayoutPref(pref));
-  } catch {
-    /* private browsing or quota full — best effort only */
+  if (!vaultId) return;
+  const key = breakoutLayoutStorageKey(hostId, vaultId);
+  const serialized = serializeBreakoutLayoutPref(pref);
+  if (storage !== undefined) {
+    if (!storage) return;
+    try {
+      storage.setItem(key, serialized);
+    } catch {
+      /* private browsing or quota full — best effort only */
+    }
+    return;
   }
+  writeWindowPref(key, serialized);
 }
 
 /**

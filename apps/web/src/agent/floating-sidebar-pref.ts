@@ -1,9 +1,11 @@
 import { clampPosition, type ViewportBounds } from '../notes/floating-panel.js';
+import { readWindowPref, writeWindowPref } from './window-storage.js';
 
 /**
  * PA-219: Persistence and viewport-clamping helpers for the collapsed desktop
  * sidebar floating panel. Reuses `clampPosition` from `notes/floating-panel.ts`
- * so boundary math stays in one place.
+ * so boundary math stays in one place. Stored per browser window in
+ * `sessionStorage` with `localStorage` as the initial seed for new windows.
  */
 
 export interface FloatingSidebarPos {
@@ -52,7 +54,10 @@ export function loadFloatingSidebarPos(
     bounds,
   );
   try {
-    const raw = localStorage.getItem(FLOATING_SIDEBAR_STORAGE_KEY);
+    const raw = readWindowPref(
+      FLOATING_SIDEBAR_STORAGE_KEY,
+      JSON.stringify({ x: Math.round(fallback.x), y: Math.round(fallback.y) }),
+    );
     if (!raw) return fallback;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
@@ -72,29 +77,18 @@ export function loadFloatingSidebarPos(
 }
 
 export function saveFloatingSidebarPos(pos: FloatingSidebarPos): void {
-  try {
-    localStorage.setItem(
-      FLOATING_SIDEBAR_STORAGE_KEY,
-      JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }),
-    );
-  } catch {
-    /* ignore unavailable storage */
-  }
+  writeWindowPref(
+    FLOATING_SIDEBAR_STORAGE_KEY,
+    JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }),
+  );
 }
 
 export function getFloatingSidebarMinimizedPref(): boolean {
-  try {
-    return localStorage.getItem(FLOATING_SIDEBAR_MINIMIZED_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readWindowPref(FLOATING_SIDEBAR_MINIMIZED_KEY, '0') === '1';
 }
 
 export function setFloatingSidebarMinimizedPref(minimized: boolean): void {
-  try {
-    if (minimized) localStorage.setItem(FLOATING_SIDEBAR_MINIMIZED_KEY, '1');
-    else localStorage.removeItem(FLOATING_SIDEBAR_MINIMIZED_KEY);
-  } catch {
-    /* ignore unavailable storage */
-  }
+  writeWindowPref(FLOATING_SIDEBAR_MINIMIZED_KEY, minimized ? '1' : '0', {
+    removeLocal: !minimized,
+  });
 }

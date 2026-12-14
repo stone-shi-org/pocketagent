@@ -1,25 +1,25 @@
+import { readWindowPref, writeWindowPref } from '../agent/window-storage.js';
+
 /**
  * Which host groups the user has collapsed on the home screen (PA-67).
  *
- * Remembered like every other small UI preference here (`sidebar-width-pref`,
- * `open-tabs-pref`, `terminal-font-pref`) rather than held in memory, because
- * collapsing a host is a statement about how you work — a machine you keep
- * registered but rarely look at — and re-collapsing it on every load would make
- * the choice feel like it did not stick.
+ * Stored per browser window in `sessionStorage` with `localStorage` as the
+ * initial seed for new windows so multiple Chrome windows keep independent
+ * sidebar host-collapse state while still remembering the choice across reloads.
  *
  * It is also load-bearing for cost, not just tidiness: a collapsed group is not
  * polled at all (`poll-policy.ts`), so this is what a user reaches for when a
  * host they keep registered is one they do not want fetched every 15 seconds.
  *
- * Reads are validated and every access is wrapped — `localStorage` may be
- * unavailable (private browsing) or absent entirely (a unit test with no DOM),
- * and the worst outcome of a corrupt value must be "nothing collapsed".
+ * Reads are validated and every access is wrapped — storage may be unavailable
+ * (private browsing) or absent entirely (a unit test with no DOM), and the
+ * worst outcome of a corrupt value must be "nothing collapsed".
  */
 const KEY = 'pocketagent:collapsed-hosts';
 
 export function loadCollapsedHosts(): string[] {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = readWindowPref(KEY, '[]');
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -30,11 +30,7 @@ export function loadCollapsedHosts(): string[] {
 }
 
 export function saveCollapsedHosts(hostIds: readonly string[]): void {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(hostIds));
-  } catch {
-    /* best effort only */
-  }
+  writeWindowPref(KEY, JSON.stringify(hostIds));
 }
 
 /** Collapsed-set toggle that also persists, returning the new set. */

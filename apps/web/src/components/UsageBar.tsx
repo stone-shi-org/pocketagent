@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { AgentUsageInfo, UsageWindowInfo } from '@pocketagent/protocol';
+import { readWindowPref, writeWindowPref } from '../agent/window-storage.js';
 import { Icon } from './Icon.js';
 import { useHostApi } from '../hosts/HostContext.js';
 
@@ -134,19 +135,11 @@ function windowsOf(usage: AgentUsageInfo): UsageWindowInfo[] {
 const EXPANDED_KEY = 'pocketagent:usage-expanded';
 
 function loadExpanded(): boolean {
-  try {
-    return globalThis.localStorage?.getItem(EXPANDED_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readWindowPref(EXPANDED_KEY, '0') === '1';
 }
 
 function saveExpanded(value: boolean): void {
-  try {
-    globalThis.localStorage?.setItem(EXPANDED_KEY, value ? '1' : '0');
-  } catch {
-    // Private browsing or a blocked store — the toggle still works for this page.
-  }
+  writeWindowPref(EXPANDED_KEY, value ? '1' : '0');
 }
 
 /**

@@ -1,16 +1,18 @@
+import { readWindowPref, writeWindowPref } from '../agent/window-storage.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 
 /**
  * Remembers which folders in a Notes vault's file tree are collapsed, scoped
- * per `(hostId, vaultId)` in `localStorage`.
+ * per `(hostId, vaultId)` and isolated per browser window in `sessionStorage`
+ * (with `localStorage` as the initial seed for new windows).
  *
  * Without persistence, `VaultFileTree` resets to all folders expanded on page
  * reload, switching hosts, switching Files/Tags tabs, collapsing/re-expanding
  * the vault in the sidebar, or navigating into a note and back on mobile.
  *
- * Every access is defensive — `localStorage` may be unavailable (private
- * browsing, iframe restrictions) or absent (SSR/test environments without DOM),
- * and corrupted values safely fall back to the default (all expanded).
+ * Every access is defensive — storage may be unavailable (private browsing,
+ * iframe restrictions) or absent (SSR/test environments without DOM), and
+ * corrupted values safely fall back to the default (all expanded).
  */
 
 export type VaultTreeStorageScope = 'main' | 'breakout';
@@ -33,8 +35,7 @@ export function loadVaultCollapsedDirs(
 ): Set<string> {
   if (!vaultId) return new Set();
   try {
-    if (typeof localStorage === 'undefined') return new Set();
-    const raw = localStorage.getItem(storageKey(hostId, vaultId, scope));
+    const raw = readWindowPref(storageKey(hostId, vaultId, scope), '[]');
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -52,20 +53,11 @@ export function saveVaultCollapsedDirs(
   scope: VaultTreeStorageScope = 'main',
 ): void {
   if (!vaultId) return;
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const key = storageKey(hostId, vaultId, scope);
-    const cleaned = Array.from(new Set(dirs)).filter(
-      (item) => typeof item === 'string' && item.length > 0,
-    );
-    if (cleaned.length === 0) {
-      localStorage.removeItem(key);
-    } else {
-      localStorage.setItem(key, JSON.stringify(cleaned));
-    }
-  } catch {
-    /* private browsing, quota exceeded, or DOM-less test environment */
-  }
+  const key = storageKey(hostId, vaultId, scope);
+  const cleaned = Array.from(new Set(dirs)).filter(
+    (item) => typeof item === 'string' && item.length > 0,
+  );
+  writeWindowPref(key, JSON.stringify(cleaned), { removeLocal: cleaned.length === 0 });
 }
 
 /**

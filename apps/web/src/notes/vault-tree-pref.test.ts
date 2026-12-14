@@ -101,4 +101,35 @@ describe('vault-tree-pref', () => {
     const pruned = removeCollapsedDirsUnder(initial, 'Interview');
     expect(Array.from(pruned).sort()).toEqual(['Interview2', 'Notes']);
   });
+
+  it('isolates collapsed vault folders per browser window via sessionStorage', () => {
+    const sharedLocal = fakeStorage();
+    const winASession = fakeStorage();
+    const winBSession = fakeStorage();
+    vi.stubGlobal('localStorage', sharedLocal);
+
+    // Window A collapses Projects
+    vi.stubGlobal('sessionStorage', winASession);
+    saveVaultCollapsedDirs('host-a', 'vault-1', ['Projects']);
+
+    // Brand-new Window B seeds Projects, then expands all folders
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(Array.from(loadVaultCollapsedDirs('host-a', 'vault-1'))).toEqual(['Projects']);
+    saveVaultCollapsedDirs('host-a', 'vault-1', []);
+
+    // Window A collapses another folder
+    vi.stubGlobal('sessionStorage', winASession);
+    saveVaultCollapsedDirs('host-a', 'vault-1', ['Projects', 'Archive']);
+
+    // Window B reloads and stays all-expanded instead of taking Window A's folders
+    vi.stubGlobal('sessionStorage', winBSession);
+    expect(loadVaultCollapsedDirs('host-a', 'vault-1').size).toBe(0);
+
+    // Window A still has its own collapsed folders
+    vi.stubGlobal('sessionStorage', winASession);
+    expect(Array.from(loadVaultCollapsedDirs('host-a', 'vault-1'))).toEqual([
+      'Projects',
+      'Archive',
+    ]);
+  });
 });

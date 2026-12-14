@@ -1,20 +1,23 @@
+import { readWindowPref, removeWindowPref, writeWindowPref } from '../agent/window-storage.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 
 /**
  * Which project folders, shell sections, and pocket agent workspaces are
  * collapsed or expanded per host (PA-117).
  *
- * ## Why per-host
+ * ## Why per-host and per-window
  *
  * In Hub model, users frequently switch between hosts via the HostRail or switcher.
  * Visible hosts change, unmounting the previous host's tree sections. Without
  * persistence, remounting a host defaults to all folders and sections expanded,
  * losing the operator's carefully organized view.
  *
- * Persisting in `localStorage` under `pocketagent:tree-state:<hostId>` ensures
- * that each host's layout status sticks across host switching and page reloads.
+ * Persisting per browser window in `sessionStorage` under
+ * `pocketagent:tree-state:<hostId>` (with `localStorage` as the initial seed
+ * for new windows) ensures that each host's layout sticks across host switching
+ * and reloads without leaking sidebar state across separate Chrome windows.
  *
- * Every access is defensive — `localStorage` may be unavailable (private browsing,
+ * Every access is defensive — storage may be unavailable (private browsing,
  * iframe restrictions) or absent (SSR/test environments without DOM), and corrupted
  * values safely fall back to the default (all expanded).
  */
@@ -43,9 +46,8 @@ function cleanStringArray(val: unknown): string[] | undefined {
 
 export function loadHostTreeState(hostId: string): HostTreeState {
   try {
-    if (typeof localStorage === 'undefined') return {};
     const key = KEY_PREFIX + (hostId || DEFAULT_HOST_ID);
-    const raw = localStorage.getItem(key);
+    const raw = readWindowPref(key, '{}');
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -73,24 +75,18 @@ export function loadHostTreeState(hostId: string): HostTreeState {
 
 export function updateHostTreeState(hostId: string, patch: Partial<HostTreeState>): void {
   try {
-    if (typeof localStorage === 'undefined') return;
     const current = loadHostTreeState(hostId);
     const updated: HostTreeState = { ...current, ...patch };
     const key = KEY_PREFIX + (hostId || DEFAULT_HOST_ID);
-    localStorage.setItem(key, JSON.stringify(updated));
+    writeWindowPref(key, JSON.stringify(updated));
   } catch {
     /* private browsing, quota exceeded, or DOM-less test environment */
   }
 }
 
 export function clearHostTreeState(hostId: string): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const key = KEY_PREFIX + (hostId || DEFAULT_HOST_ID);
-    localStorage.removeItem(key);
-  } catch {
-    /* best effort only */
-  }
+  const key = KEY_PREFIX + (hostId || DEFAULT_HOST_ID);
+  removeWindowPref(key);
 }
 
 // Helpers for ProjectList
@@ -203,39 +199,19 @@ export function savePocketAgentsCollapsed(hostId: string, collapsed: boolean): v
 const LIVE_ONLY_KEY = 'pocketagent:home-live-only';
 
 export function loadLiveOnly(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(LIVE_ONLY_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readWindowPref(LIVE_ONLY_KEY, '0') === '1';
 }
 
 export function saveLiveOnly(on: boolean): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (on) localStorage.setItem(LIVE_ONLY_KEY, '1');
-    else localStorage.removeItem(LIVE_ONLY_KEY);
-  } catch {
-    /* unavailable storage: the filter simply does not persist */
-  }
+  writeWindowPref(LIVE_ONLY_KEY, on ? '1' : '0', { removeLocal: !on });
 }
 
 const PINNED_ONLY_KEY = 'pocketagent:home-pinned-only';
 
 export function loadPinnedOnly(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(PINNED_ONLY_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readWindowPref(PINNED_ONLY_KEY, '0') === '1';
 }
 
 export function savePinnedOnly(on: boolean): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (on) localStorage.setItem(PINNED_ONLY_KEY, '1');
-    else localStorage.removeItem(PINNED_ONLY_KEY);
-  } catch {
-    /* unavailable storage: the filter simply does not persist */
-  }
+  writeWindowPref(PINNED_ONLY_KEY, on ? '1' : '0', { removeLocal: !on });
 }

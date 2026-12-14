@@ -1,9 +1,13 @@
+import { readWindowPref, writeWindowPref } from './window-storage.js';
+
 /**
- * Remembers the user's preferred sidebar width in desktop environment.
+ * Remembers the user's preferred sidebar width and collapsed state in the
+ * desktop environment.
  *
- * Persisted in `localStorage` so the custom width survives tab closures and
- * reloads. Clamped to sensible min/max bounds so the sidebar cannot become
- * invisible or overwhelm the screen.
+ * Stored per browser window in `sessionStorage` so multiple Chrome windows
+ * open to the same PocketAgent keep independent left-panel widths and
+ * docked/collapsed states across reloads, while `localStorage` serves as the
+ * initial seed for brand-new windows.
  */
 
 export const DEFAULT_SIDEBAR_WIDTH = 312;
@@ -31,38 +35,21 @@ export function isCompactSidebarWidth(width: number): boolean {
 }
 
 export function getSidebarWidthPref(): number {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return DEFAULT_SIDEBAR_WIDTH;
-    const parsed = Number.parseInt(raw, 10);
-    return clampSidebarWidth(parsed);
-  } catch {
-    return DEFAULT_SIDEBAR_WIDTH;
-  }
+  const raw = readWindowPref(KEY, String(DEFAULT_SIDEBAR_WIDTH));
+  if (!raw) return DEFAULT_SIDEBAR_WIDTH;
+  const parsed = Number.parseInt(raw, 10);
+  return clampSidebarWidth(parsed);
 }
 
 export function setSidebarWidthPref(width: number): void {
-  try {
-    const clamped = clampSidebarWidth(width);
-    localStorage.setItem(KEY, clamped.toString());
-  } catch {
-    /* private browsing, or no storage at all — best effort only */
-  }
+  const clamped = clampSidebarWidth(width);
+  writeWindowPref(KEY, clamped.toString());
 }
 
 export function getSidebarCollapsedPref(): boolean {
-  try {
-    return localStorage.getItem(COLLAPSED_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readWindowPref(COLLAPSED_KEY, '0') === '1';
 }
 
 export function setSidebarCollapsedPref(collapsed: boolean): void {
-  try {
-    if (collapsed) localStorage.setItem(COLLAPSED_KEY, '1');
-    else localStorage.removeItem(COLLAPSED_KEY);
-  } catch {
-    /* private browsing, or no storage at all — best effort only */
-  }
+  writeWindowPref(COLLAPSED_KEY, collapsed ? '1' : '0', { removeLocal: !collapsed });
 }
