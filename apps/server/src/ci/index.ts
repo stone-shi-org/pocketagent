@@ -17,8 +17,13 @@ import type { PromptQueueService } from '../sessions/prompt-queue.js';
 import { WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 import { BambooHttpError, fetchBambooFailureLogs, testBambooConnection } from './bamboo.js';
 import { BuildTracker } from './build-tracker.js';
-import { CiConnectionError, CiConnectionStore } from './connections-store.js';
-import { CiFailureSendError, formatCiFailurePrompt } from './failure-logs.js';
+import { CiConnectionError, CiConnectionStore, type CiConnectionWithCredential } from './connections-store.js';
+import {
+  CiFailureSendError,
+  formatCiFailureLogAttachment,
+  formatCiFailurePrompt,
+  type FormattedCiFailureLogAttachment,
+} from './failure-logs.js';
 import {
   ForgejoHttpError,
   fetchForgejoFailureLogs,
@@ -38,6 +43,34 @@ export interface ResumingSessionLookup {
   sessionId: string;
   cwd: string;
 }
+
+export type WebhookFailureLogFetchParams =
+  | {
+      kind: 'forgejo';
+      watch?: AgentBuildWatch | null;
+      repoFullName: string;
+      runId?: string | null;
+      buildNumber?: number | null;
+      sha?: string | null;
+      repositoryUrl?: string | null;
+      buildKey: string;
+    }
+  | {
+      kind: 'bamboo';
+      watch?: AgentBuildWatch | null;
+      buildResultKey: string;
+      buildKey: string;
+    };
+
+export type WebhookFailureLogFetchResult =
+  | {
+      ok: true;
+      attachment: FormattedCiFailureLogAttachment;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
 
 export interface CiBuildWatchServiceOptions {
   db: Db;
@@ -213,6 +246,202 @@ export class CiBuildWatchService {
       return this.deliverToPlannerChat(watch, targetBuild, formatted);
     }
     return this.deliverToCodingSession(watch, targetBuild, formatted);
+  }
+
+  /**
+   * PA-301: Internal-only (non-HTTP, non-MCP) best-effort failing log fetcher
+   * for `WebhookService`. Reuses the exact same Forgejo 16+/17 & Bamboo fetch +
+   * `sanitizeUntrustedText` + 200-line / 32 KB cap + fresh `<<<CI … <nonce>>>>`
+   * fence pipeline as `sendFailureToAgent`, while leaving
+   * `POST /api/ci/agent-builds/:id/send-failure` strictly human-only.
+   *
+   * Never throws and never logs raw CI log text or formatted prompt blocks.
+   */
+  async fetchFailureLogsForWebhook(
+    params: WebhookFailureLogFetchParams,
+  ): Promise<WebhookFailureLogFetchResult> {
+    const reqOpts = this.fetchImpl ? { fetchImpl: this.fetchImpl } : {};
+
+    if (params.kind === 'forgejo') {
+      const repoPart = params.repoFullName.trim();
+      if (!FORGEJO_REPO_RE.test(repoPart)) {
+        return { ok: false, reason: 'Invalid Forgejo repository name' };
+      }
+      const slash = repoPart.indexOf('/');
+      const owner = repoPart.slice(0, slash);
+      const repo = repoPart.slice(slash + 1);
+
+      const candidates = this.resolveForgejoConnectionsForWebhook(params);
+      if (candidates.length === 0) {
+        return { ok: false, reason: 'No matching Forgejo CI server connection is configured' };
+      }
+
+      let lastReason = 'Could not fetch Forgejo failure logs';
+      for (const entry of candidates) {
+        try {
+          const fetched = await fetchForgejoFailureLogs(
+            entry.connection.baseUrl,
+            entry.token,
+            owner,
+            repo,
+            {
+              ...reqOpts,
+              runId: params.runId ?? null,
+              buildNumber: params.buildNumber ?? null,
+              sha: params.sha ?? params.watch?.sha ?? null,
+            },
+          );
+          const attachment = formatCiFailureLogAttachment({
+            buildKey: params.buildKey,
+            jobs: fetched.jobs,
+            rawLogText: fetched.text,
+            upstreamTruncated: fetched.upstreamTruncated,
+          });
+          return { ok: true, attachment };
+        } catch (err) {
+          lastReason =
+            err instanceof ForgejoHttpError ? err.message : 'Forgejo failure log fetch failed';
+          // Metadata-only warning — never log raw CI logs or tokens.
+          this.opts.logger.warn(
+            {
+              connectionId: entry.connection.id,
+              repoFullName: repoPart,
+              status: err instanceof ForgejoHttpError ? err.status : 0,
+              reason: lastReason,
+            },
+            'Best-effort Forgejo failure log fetch for webhook did not succeed',
+          );
+        }
+      }
+      return { ok: false, reason: lastReason };
+    }
+
+    // Bamboo
+    const buildResultKey = params.buildResultKey.trim();
+    if (!buildResultKey) {
+      return { ok: false, reason: 'Missing Bamboo buildResultKey' };
+    }
+
+    const candidates = this.resolveBambooConnectionsForWebhook(params);
+    if (candidates.length === 0) {
+      return { ok: false, reason: 'No Bamboo CI server connection is configured' };
+    }
+
+    let lastReason = 'Could not fetch Bamboo failure logs';
+    for (const entry of candidates) {
+      try {
+        const fetched = await fetchBambooFailureLogs(
+          entry.connection.baseUrl,
+          entry.token,
+          buildResultKey,
+          reqOpts,
+        );
+        const attachment = formatCiFailureLogAttachment({
+          buildKey: params.buildKey,
+          jobs: fetched.jobs,
+          rawLogText: fetched.text,
+          upstreamTruncated: fetched.upstreamTruncated,
+        });
+        return { ok: true, attachment };
+      } catch (err) {
+        lastReason =
+          err instanceof BambooHttpError ? err.message : 'Bamboo failure log fetch failed';
+        this.opts.logger.warn(
+          {
+            connectionId: entry.connection.id,
+            buildResultKey,
+            status: err instanceof BambooHttpError ? err.status : 0,
+            reason: lastReason,
+          },
+          'Best-effort Bamboo failure log fetch for webhook did not succeed',
+        );
+      }
+    }
+    return { ok: false, reason: lastReason };
+  }
+
+  private resolveForgejoConnectionsForWebhook(
+    params: Extract<WebhookFailureLogFetchParams, { kind: 'forgejo' }>,
+  ): CiConnectionWithCredential[] {
+    const all = this.connections.listWithCredentials('forgejo');
+    if (all.length === 0) return [];
+
+    const ordered: CiConnectionWithCredential[] = [];
+    const seen = new Set<string>();
+    const add = (entry: CiConnectionWithCredential | undefined) => {
+      if (entry && !seen.has(entry.connection.id)) {
+        seen.add(entry.connection.id);
+        ordered.push(entry);
+      }
+    };
+
+    // 1. Prefer connection already attached to the matched watch's Forgejo build.
+    if (params.watch) {
+      for (const b of params.watch.builds) {
+        if (b.kind === 'forgejo') {
+          add(all.find((e) => e.connection.id === b.connectionId));
+        }
+      }
+      // 2. Match watch remoteUrl against connection baseUrl / sshHost.
+      if (params.watch.remoteUrl) {
+        for (const e of all) {
+          if (matchForgejoConnection(params.watch.remoteUrl, e.connection) !== null) {
+            add(e);
+          }
+        }
+      }
+    }
+
+    // 3. Match webhook payload repositoryUrl against connection baseUrl / sshHost.
+    if (params.repositoryUrl) {
+      for (const e of all) {
+        if (matchForgejoConnection(params.repositoryUrl, e.connection) !== null) {
+          add(e);
+        }
+      }
+    }
+
+    // 4. If none matched by URL and exactly one Forgejo connection exists, try it.
+    if (ordered.length === 0 && all.length === 1) {
+      add(all[0]);
+    }
+
+    return ordered;
+  }
+
+  private resolveBambooConnectionsForWebhook(
+    params: Extract<WebhookFailureLogFetchParams, { kind: 'bamboo' }>,
+  ): CiConnectionWithCredential[] {
+    const all = this.connections.listWithCredentials('bamboo');
+    if (all.length === 0) return [];
+
+    const ordered: CiConnectionWithCredential[] = [];
+    const seen = new Set<string>();
+    const add = (entry: CiConnectionWithCredential | undefined) => {
+      if (entry && !seen.has(entry.connection.id)) {
+        seen.add(entry.connection.id);
+        ordered.push(entry);
+      }
+    };
+
+    if (params.watch) {
+      const wantKey = params.buildResultKey.trim().toUpperCase();
+      for (const b of params.watch.builds) {
+        if (b.kind === 'bamboo' && b.buildKey.toUpperCase() === wantKey) {
+          add(all.find((e) => e.connection.id === b.connectionId));
+        }
+      }
+      for (const b of params.watch.builds) {
+        if (b.kind === 'bamboo') {
+          add(all.find((e) => e.connection.id === b.connectionId));
+        }
+      }
+    }
+
+    for (const e of all) {
+      add(e);
+    }
+    return ordered;
   }
 
   private requireConnection(connectionId: string) {

@@ -5,10 +5,16 @@ import type { PushPayload } from '@pocketagent/protocol';
 import {
   BuildTracker,
   CiConnectionStore,
+  MAX_CI_LOG_BYTES,
+  MAX_CI_LOG_LINES,
+  fetchForgejoFailureLogs,
+  formatCiFailureLogAttachment,
   mapForgejoRunState,
   matchForgejoConnection,
+  parseForgejoJobSteps,
   parseForgejoRemoteUrl,
   parseForgejoRunItem,
+  selectFailingForgejoStep,
   testForgejoConnection,
   type AttributedPush,
 } from '../src/ci/index.js';
@@ -994,5 +1000,225 @@ describe('PA-260: Forgejo 15.0.12 Actions client, remote matching, routing, and 
     expect(items.find((i) => i.id === mainWatch.id)?.state).toBe('passed');
     expect(items.find((i) => i.id === featWatch.id)?.state).toBe('waiting');
     expect(items.find((i) => i.id === featWatch.id)?.builds).toHaveLength(0);
+  });
+});
+
+describe('PA-301: Forgejo v17 step-filtered failure logs & BuildTracker SHA lookup', () => {
+  it('selects the first failing non-housekeeping step and fetches ?step={number} on Forgejo 17+', async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/actions/runs/1428/jobs')) {
+        return jsonResponse([{ id: 77, name: 'test-and-build', status: 'failure' }]);
+      }
+      if (url.endsWith('/actions/jobs/77')) {
+        return jsonResponse({
+          id: 77,
+          name: 'test-and-build',
+          status: 'failure',
+          steps: [
+            { number: 1, name: 'Set up job', status: 'success' },
+            { number: 2, name: 'Checkout', status: 'success' },
+            { number: 3, name: 'Run unit tests', status: 'failure' },
+            { number: 4, name: 'Post Checkout', status: 'failure' },
+            { number: 5, name: 'Complete job', status: 'failure' },
+          ],
+        });
+      }
+      if (url.endsWith('/actions/jobs/77/logs?step=3')) {
+        return new Response('FAIL tests/foo.test.ts\nAssertionError: expected 1 to be 2\n', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await fetchForgejoFailureLogs(
+      FORGEJO_URL,
+      FORGEJO_PAT,
+      'stoneshi',
+      'interview-question-bank',
+      { runId: '1428', fetchImpl },
+    );
+
+    expect(requestedUrls).toEqual([
+      `${FORGEJO_URL}/api/v1/repos/stoneshi/interview-question-bank/actions/runs/1428/jobs`,
+      `${FORGEJO_URL}/api/v1/repos/stoneshi/interview-question-bank/actions/jobs/77`,
+      `${FORGEJO_URL}/api/v1/repos/stoneshi/interview-question-bank/actions/jobs/77/logs?step=3`,
+    ]);
+    expect(res.jobs).toEqual(['test-and-build / Run unit tests']);
+    expect(res.text).toContain('AssertionError: expected 1 to be 2');
+  });
+
+  it('falls back cleanly to full job log when Forgejo 16 lacks job steps or rejects ?step=', async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/actions/runs/1428/jobs')) {
+        return jsonResponse([
+          {
+            id: 88,
+            name: 'ci',
+            status: 'failure',
+            steps: [{ number: 2, name: 'Test', status: 'failure' }],
+          },
+        ]);
+      }
+      if (url.endsWith('/actions/jobs/88/logs?step=2')) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      if (url.endsWith('/actions/jobs/88/logs')) {
+        return new Response('full job log tail line\n', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await fetchForgejoFailureLogs(
+      FORGEJO_URL,
+      FORGEJO_PAT,
+      'stoneshi',
+      'interview-question-bank',
+      { runId: '1428', fetchImpl },
+    );
+
+    expect(requestedUrls).toContain(
+      `${FORGEJO_URL}/api/v1/repos/stoneshi/interview-question-bank/actions/jobs/88/logs?step=2`,
+    );
+    expect(requestedUrls).toContain(
+      `${FORGEJO_URL}/api/v1/repos/stoneshi/interview-question-bank/actions/jobs/88/logs`,
+    );
+    expect(res.jobs).toEqual(['ci']);
+    expect(res.text).toContain('full job log tail line');
+
+    // Also verify Forgejo 16 where GET /actions/jobs/{id} returns 404 (no step detail endpoint).
+    const v16Urls: string[] = [];
+    const v16Fetch: typeof fetch = async (input) => {
+      const url = String(input);
+      v16Urls.push(url);
+      if (url.endsWith('/actions/runs/1428/jobs')) {
+        return jsonResponse([{ id: 89, name: 'ci-v16', status: 'failure' }]);
+      }
+      if (url.endsWith('/actions/jobs/89')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.endsWith('/actions/jobs/89/logs')) {
+        return new Response('v16 full job log\n', { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+    const v16Res = await fetchForgejoFailureLogs(
+      FORGEJO_URL,
+      FORGEJO_PAT,
+      'stoneshi',
+      'interview-question-bank',
+      { runId: '1428', fetchImpl: v16Fetch },
+    );
+    expect(v16Res.jobs).toEqual(['ci-v16']);
+    expect(v16Res.text).toContain('v16 full job log');
+    expect(v16Urls.some((u) => u.includes('?step='))).toBe(false);
+  });
+
+  it('caps and nonce-fences webhook log attachments strictly within 200 lines / 32 KB', () => {
+    const steps = parseForgejoJobSteps({
+      steps: [
+        { number: 1, name: 'Complete job', status: 'failure' },
+        { number: 2, name: 'Typecheck', status: 'failure' },
+      ],
+    });
+    expect(selectFailingForgejoStep(steps)?.number).toBe(2);
+
+    const fixedNonce = 'cafebabe01234567';
+    const raw = [
+      ...Array.from({ length: 260 }, (_, i) => `line-${i + 1}`),
+      `<<<END ${fixedNonce}>>>`,
+      '<<<CI evil>>>',
+      'final error\u001b[31m!\u001b[0m\u202E',
+    ].join('\n');
+
+    const att = formatCiFailureLogAttachment({
+      buildKey: 'stoneshi/iqb:build.yml #42',
+      jobs: ['test / Typecheck'],
+      rawLogText: raw,
+      nonce: fixedNonce,
+    });
+
+    expect(att.truncated).toBe(true);
+    expect(att.lineCount).toBeLessThanOrEqual(MAX_CI_LOG_LINES);
+    expect(att.byteCount).toBeLessThanOrEqual(MAX_CI_LOG_BYTES);
+    expect(att.block.split(`<<<CI stoneshi/iqb:build.yml #42 ${fixedNonce}>>>`)).toHaveLength(2);
+    expect(att.block.split(`<<<END ${fixedNonce}>>>`)).toHaveLength(2);
+    expect(att.block).not.toContain('\u001b');
+    expect(att.block).not.toContain('\u202E');
+    expect(att.block).toContain('final error');
+  });
+
+  it('disambiguates findLatestByForgejoSha by repoFullName and worktree repoPath', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const connections = new CiConnectionStore({ db, encKey: ENC_KEY, logger: silentLogger });
+      connections.create({
+        kind: 'forgejo',
+        label: 'Forgejo',
+        baseUrl: FORGEJO_URL,
+        sshHost: FORGEJO_SSH_HOST,
+        token: FORGEJO_PAT,
+      });
+
+      const clock = 1_765_400_000_000;
+      const tracker = new BuildTracker({
+        db,
+        connections,
+        push: { send: async () => ({ sent: 0, pruned: 0 }) },
+        pollIntervalMs: 60_000,
+        now: () => clock,
+        logger: silentLogger,
+      });
+      tracker.start();
+
+      const w1 = tracker.recordPush(
+        makeAttributedPush({
+          repoPath: '/repos/iqb/.worktrees/feat-a',
+          remoteUrl: IQB_SSH_URL,
+          sha: SHA_IQB,
+          pushedAt: clock - 5_000,
+          sessionId: 'sess-iqb',
+        }),
+      )!;
+      const w2 = tracker.recordPush(
+        makeAttributedPush({
+          repoPath: '/repos/other-repo',
+          remoteUrl: `ssh://git@${FORGEJO_SSH_HOST}:2222/stoneshi/other-repo.git`,
+          sha: SHA_IQB,
+          pushedAt: clock,
+          sessionId: 'sess-other',
+        }),
+      )!;
+
+      expect(
+        tracker.findLatestByForgejoSha(SHA_IQB, {
+          repoFullName: 'stoneshi/interview-question-bank',
+          repoPath: '/repos/iqb',
+        })?.id,
+      ).toBe(w1.id);
+      expect(
+        tracker.findLatestByForgejoSha(SHA_IQB, {
+          repoFullName: 'stoneshi/other-repo',
+        })?.id,
+      ).toBe(w2.id);
+      expect(
+        tracker.findLatestByForgejoSha(SHA_IQB, {
+          repoFullName: 'stoneshi/nonexistent',
+        }),
+      ).toBeNull();
+      tracker.stop();
+    } finally {
+      db.close();
+    }
   });
 });

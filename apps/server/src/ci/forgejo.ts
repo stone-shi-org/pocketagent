@@ -523,10 +523,70 @@ const MAX_FORGEJO_FAILED_JOBS = 5;
 const FORGEJO_LOGS_404_MESSAGE =
   'Forgejo did not expose Actions job logs (HTTP 404). The REST job logs API requires Forgejo 16+; open the build link in Forgejo to inspect the logs.';
 
+export interface ForgejoJobStepDescriptor {
+  number: number;
+  name: string;
+  status: string;
+}
+
 interface ForgejoJobDescriptor {
   id: number;
   label: string;
   status: string;
+  steps: ForgejoJobStepDescriptor[];
+}
+
+const HOUSEKEEPING_STEP_NAMES = new Set(['complete job', 'set up job']);
+
+function isHousekeepingStep(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return HOUSEKEEPING_STEP_NAMES.has(lower) || lower.startsWith('post ');
+}
+
+/**
+ * PA-301: Parse `steps[]` from a Forgejo 17+ job object (`GET .../actions/jobs/{job_id}`
+ * or embedded inside `/runs/{run_id}/jobs`).
+ */
+export function parseForgejoJobSteps(raw: unknown): ForgejoJobStepDescriptor[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'object' &&
+        raw !== null &&
+        Array.isArray((raw as Record<string, unknown>).steps)
+      ? ((raw as Record<string, unknown>).steps as unknown[])
+      : [];
+
+  const out: ForgejoJobStepDescriptor[] = [];
+  for (const item of arr) {
+    if (typeof item !== 'object' || item === null) continue;
+    const obj = item as Record<string, unknown>;
+    const num = parsePositiveInt(obj.number) ?? parsePositiveInt(obj.index);
+    if (num === null) continue;
+    const rawStatus =
+      typeof obj.status === 'string' && obj.status.trim()
+        ? obj.status
+        : typeof obj.conclusion === 'string'
+          ? obj.conclusion
+          : '';
+    const status = rawStatus.trim().toLowerCase();
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `step-${num}`;
+    out.push({ number: num, name, status });
+  }
+  return out;
+}
+
+/**
+ * PA-301: Select the first failing non-housekeeping step in a Forgejo job
+ * (ignoring `Complete job` / `Set up job` / `Post ...` when a real failing step
+ * exists). Returns `null` when no failing step is present.
+ */
+export function selectFailingForgejoStep(
+  steps: readonly ForgejoJobStepDescriptor[],
+): ForgejoJobStepDescriptor | null {
+  const failed = steps.filter((s) => s.status === 'failure' || s.status === 'failed');
+  if (failed.length === 0) return null;
+  const realFailure = failed.find((s) => !isHousekeepingStep(s.name));
+  return realFailure ?? failed[0] ?? null;
 }
 
 function parseForgejoJobList(raw: unknown): ForgejoJobDescriptor[] {
@@ -546,7 +606,8 @@ function parseForgejoJobList(raw: unknown): ForgejoJobDescriptor[] {
     if (id === null) continue;
     const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
     const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `job-${id}`;
-    out.push({ id, label: name, status });
+    const steps = parseForgejoJobSteps(obj);
+    out.push({ id, label: name, status, steps });
   }
   return out;
 }
@@ -718,14 +779,59 @@ export async function fetchForgejoFailureLogs(
   let upstreamTruncated = false;
 
   for (const job of targets) {
-    const logUrl = `${base}/api/v1/repos/${encOwner}/${encRepo}/actions/jobs/${encodeURIComponent(String(job.id))}/logs`;
-    const downloaded = await fetchForgejoPlainTextTail(logUrl, token, opts);
+    const jobBaseUrl = `${base}/api/v1/repos/${encOwner}/${encRepo}/actions/jobs/${encodeURIComponent(String(job.id))}`;
+    const logUrl = `${jobBaseUrl}/logs`;
+
+    // PA-301: On Forgejo 17+, inspect the job's `steps[]` to locate the first
+    // failing step and fetch `.../logs?step={number}` so the 200-line tail is
+    // not dominated by post-checkout / artifact-upload steps. Fall back cleanly
+    // to the full job log on Forgejo 16 or when `?step=` returns 400/404/empty.
+    let steps = job.steps;
+    if (steps.length === 0) {
+      try {
+        const jobDetail = await fetchForgejoJson(jobBaseUrl, token, opts);
+        steps = parseForgejoJobSteps(jobDetail);
+      } catch (err) {
+        if (err instanceof ForgejoHttpError && (err.status === 401 || err.status === 403)) {
+          throw err;
+        }
+        steps = [];
+      }
+    }
+
+    const failingStep = selectFailingForgejoStep(steps);
+    let downloaded: { text: string; truncated: boolean } | null = null;
+    let label = job.label;
+
+    if (failingStep !== null) {
+      try {
+        const stepLog = await fetchForgejoPlainTextTail(
+          `${logUrl}?step=${encodeURIComponent(String(failingStep.number))}`,
+          token,
+          opts,
+        );
+        if (stepLog.text.trim().length > 0) {
+          downloaded = stepLog;
+          label = `${job.label} / ${failingStep.name}`;
+        }
+      } catch (err) {
+        if (err instanceof ForgejoHttpError && (err.status === 401 || err.status === 403)) {
+          throw err;
+        }
+        // Forgejo 16 or unsupported `?step=` parameter (400/404): fall back to full job log below.
+      }
+    }
+
+    if (downloaded === null) {
+      downloaded = await fetchForgejoPlainTextTail(logUrl, token, opts);
+    }
+
     if (downloaded.truncated) upstreamTruncated = true;
-    jobLabels.push(job.label);
+    jobLabels.push(label);
     if (targets.length === 1) {
       sections.push(downloaded.text);
     } else {
-      sections.push(`=== Job: ${job.label} ===\n${downloaded.text || '(no log output returned)'}`);
+      sections.push(`=== Job: ${label} ===\n${downloaded.text || '(no log output returned)'}`);
     }
   }
 

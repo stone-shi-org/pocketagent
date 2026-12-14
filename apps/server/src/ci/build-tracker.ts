@@ -30,6 +30,7 @@ import {
   ForgejoHttpError,
   fetchForgejoRunsForCommit,
   matchForgejoConnection,
+  parseForgejoRemoteUrl,
   type ForgejoParsedRemote,
   type ForgejoParsedRun,
 } from './forgejo.js';
@@ -293,6 +294,183 @@ export class BuildTracker {
     this.opts.db
       .prepare('UPDATE ci_watches SET session_id = ?, updated_at = ? WHERE id = ?')
       .run(sessionId, now, watchId);
+  }
+
+  /**
+   * PA-301: Find the most recent attributed push watch matching a Forgejo
+   * Actions commit SHA (and optionally repository `owner/repo` or local path).
+   */
+  findLatestByForgejoSha(
+    sha: string,
+    opts: { repoFullName?: string | null; repoPath?: string | null } = {},
+  ): AgentBuildWatch | null {
+    this.prune();
+    const wantSha = sha.trim().toLowerCase();
+    if (!HEX_40_RE.test(wantSha)) return null;
+
+    const rows = this.opts.db
+      .prepare('SELECT * FROM ci_watches WHERE sha = ? ORDER BY pushed_at DESC, created_at DESC')
+      .all(wantSha) as CiWatchRow[];
+    if (rows.length === 0) return null;
+
+    const wantRepo = opts.repoFullName?.trim().toLowerCase() || null;
+    const wantPath = opts.repoPath?.trim() || null;
+
+    if (!wantRepo && !wantPath) {
+      return this.rowToDto(rows[0]!);
+    }
+
+    if (wantRepo) {
+      const repoMatches = rows.filter((row) => rowMatchesForgejoRepo(row, wantRepo));
+      if (repoMatches.length > 0) {
+        if (wantPath) {
+          const both = repoMatches.find((row) => pathsShareTree(row.repo_path, wantPath));
+          if (both) return this.rowToDto(both);
+        }
+        return this.rowToDto(repoMatches[0]!);
+      }
+
+      // If no watch matched `owner/repo` directly, allow a `repoPath` fallback
+      // ONLY for rows whose remote URL did not parse to a *different* repo.
+      if (wantPath) {
+        const pathMatch = rows.find((row) => {
+          const parsed = parseForgejoRemoteUrl(row.remote_url);
+          if (parsed && parsed.fullName.toLowerCase() !== wantRepo) return false;
+          return pathsShareTree(row.repo_path, wantPath);
+        });
+        if (pathMatch) return this.rowToDto(pathMatch);
+      }
+      return null;
+    }
+
+    if (wantPath) {
+      const pathMatch = rows.find((row) => pathsShareTree(row.repo_path, wantPath));
+      if (pathMatch) return this.rowToDto(pathMatch);
+    }
+    return null;
+  }
+
+  /**
+   * PA-301: Find the most recent attributed push watch matching a Bamboo
+   * `buildResultKey` in `builds_json`, falling back to a 40-char commit SHA
+   * match when provided.
+   */
+  findLatestByBambooBuildKey(
+    buildKey: string,
+    opts: { sha?: string | null; repoPath?: string | null } = {},
+  ): AgentBuildWatch | null {
+    this.prune();
+    const wantKey = buildKey.trim().toUpperCase();
+    if (wantKey) {
+      const rows = this.readAllRows();
+      for (const row of rows) {
+        const builds = parseBuildsJson(row.builds_json);
+        if (builds.some((b) => b.kind === 'bamboo' && b.buildKey.toUpperCase() === wantKey)) {
+          return this.rowToDto(row);
+        }
+      }
+    }
+
+    const wantSha = opts.sha?.trim().toLowerCase() ?? '';
+    if (HEX_40_RE.test(wantSha)) {
+      const shaRows = this.opts.db
+        .prepare('SELECT * FROM ci_watches WHERE sha = ? ORDER BY pushed_at DESC, created_at DESC')
+        .all(wantSha) as CiWatchRow[];
+      if (shaRows.length === 0) return null;
+      if (opts.repoPath) {
+        const pathMatch = shaRows.find((row) => pathsShareTree(row.repo_path, opts.repoPath!));
+        if (pathMatch) return this.rowToDto(pathMatch);
+      }
+      return this.rowToDto(shaRows[0]!);
+    }
+
+    return null;
+  }
+
+  /**
+   * PA-301: One-shot Bamboo build-result lookup when an inbound Bamboo webhook
+   * arrives ahead of the 10 s background poll. Resolves `vcsRevisionKey` from
+   * Bamboo REST (`fetchBambooBuildResult`), attaches the build to the matching
+   * `ci_watches` row if found, and returns `{ watch, vcsRevisionKey }`.
+   */
+  async nudgeBambooBuild(
+    buildResultKey: string,
+    opts: { repoPath?: string | null } = {},
+  ): Promise<{ watch: AgentBuildWatch | null; vcsRevisionKey: string | null }> {
+    if (this.stopped) return { watch: null, vcsRevisionKey: null };
+    const trimmedKey = buildResultKey.trim();
+    if (!trimmedKey) return { watch: null, vcsRevisionKey: null };
+
+    const existing = this.findLatestByBambooBuildKey(trimmedKey, opts);
+    if (existing) {
+      return { watch: existing, vcsRevisionKey: existing.sha };
+    }
+
+    const bambooConns = this.opts.connections.listWithCredentials('bamboo');
+    if (bambooConns.length === 0) {
+      return { watch: null, vcsRevisionKey: null };
+    }
+
+    const reqOpts = {
+      ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
+      timeoutMs: this.fetchTimeoutMs,
+      ...(this.abortController ? { signal: this.abortController.signal } : {}),
+    };
+
+    const now = this.now();
+    for (const entry of bambooConns) {
+      if (this.stopped) break;
+      const state = this.getConnState(entry.connection.id);
+      if (now < state.nextAllowedAt) continue;
+
+      let single: BambooParsedBuild | null = null;
+      try {
+        single = await fetchBambooBuildResult(
+          entry.connection.baseUrl,
+          entry.token,
+          entry.connection.id,
+          trimmedKey,
+          reqOpts,
+        );
+      } catch (err) {
+        this.opts.logger.warn(
+          {
+            connectionId: entry.connection.id,
+            buildResultKey: trimmedKey,
+            reason: err instanceof BambooHttpError ? err.message : 'lookup failed',
+          },
+          'Bamboo one-shot build lookup for webhook push-routing failed',
+        );
+        continue;
+      }
+
+      if (!single?.vcsRevisionKey || !HEX_40_RE.test(single.vcsRevisionKey.trim())) {
+        continue;
+      }
+
+      const shaLower = single.vcsRevisionKey.trim().toLowerCase();
+      const shaRows = this.opts.db
+        .prepare('SELECT * FROM ci_watches WHERE sha = ? ORDER BY pushed_at DESC, created_at DESC')
+        .all(shaLower) as CiWatchRow[];
+
+      const targetRow =
+        (opts.repoPath
+          ? shaRows.find((row) => pathsShareTree(row.repo_path, opts.repoPath!))
+          : undefined) ?? shaRows[0];
+
+      if (!targetRow) {
+        return { watch: null, vcsRevisionKey: shaLower };
+      }
+
+      await this.applyBuildUpdates(targetRow.id, new Map([[single.run.buildKey, single.run]]));
+      this.syncTimer();
+      return {
+        watch: this.get(targetRow.id),
+        vcsRevisionKey: shaLower,
+      };
+    }
+
+    return { watch: null, vcsRevisionKey: null };
   }
 
   /**
@@ -1308,4 +1486,31 @@ function isRowInFlight(row: CiWatchRow): boolean {
   // `failed`, yet must keep polling until every plan finishes.
   const builds = parseBuildsJson(row.builds_json);
   return builds.some((b) => !isCiBuildTerminalState(b.state));
+}
+
+function rowMatchesForgejoRepo(row: CiWatchRow, wantRepoLower: string): boolean {
+  const parsed = parseForgejoRemoteUrl(row.remote_url);
+  if (parsed && parsed.fullName.toLowerCase() === wantRepoLower) {
+    return true;
+  }
+  const builds = parseBuildsJson(row.builds_json);
+  return builds.some(
+    (b) => b.kind === 'forgejo' && b.planKey.split(':')[0]?.trim().toLowerCase() === wantRepoLower,
+  );
+}
+
+/**
+ * Safe path relationship check (using `path.relative`, never string prefix) so
+ * a push from `<repo>/.worktrees/feature` matches a webhook mapped to `<repo>`
+ * (and vice versa).
+ */
+function pathsShareTree(a: string, b: string): boolean {
+  const normA = path.resolve(a);
+  const normB = path.resolve(b);
+  if (normA === normB) return true;
+  const relAB = path.relative(normA, normB);
+  if (relAB === '' || (!relAB.startsWith('..') && !path.isAbsolute(relAB))) return true;
+  const relBA = path.relative(normB, normA);
+  if (relBA === '' || (!relBA.startsWith('..') && !path.isAbsolute(relBA))) return true;
+  return false;
 }

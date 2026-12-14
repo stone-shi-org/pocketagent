@@ -9219,6 +9219,23 @@ button.chat-rate-limit-badge {
   color: var(--accent);
 }
 
+/* PA-301: the CI delivery was routed directly to the attributed pushing coding session. */
+.history-push-routed-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  color: var(--accent);
+}
+
+.delivery-fallback-reason {
+  color: var(--warn);
+}
+
 .history-row-secondary {
   display: flex;
   align-items: center;

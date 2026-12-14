@@ -30,6 +30,7 @@ import {
   readHiddenChats,
   readHolderSharedServer,
   readMcpOwnedWork,
+  readSessionLastHumanPromptAt,
   readSetting,
   recordAgentRefresh,
   unhideChat,
@@ -37,6 +38,7 @@ import {
   updateActiveTurnParkedKind,
   updateHolderSharedServer,
   updateSessionHolderState,
+  updateSessionLastHumanPromptAt,
   upsertActiveTurn,
   upsertHolderSharedServer,
   writeAgentCommandsCache,
@@ -443,6 +445,8 @@ export class SessionManager {
     | null = null;
   private readonly pendingTurnContext = new Map<string, SessionTurnContext>();
   private readonly lastTurnContext = new Map<string, SessionTurnContext>();
+  /** PA-301: in-memory cache of the latest human/MCP prompt timestamp per session. */
+  private readonly lastHumanPromptAtMap = new Map<string, number>();
   private readonly currentEffort = new Map<string, { set: boolean; value: string | null }>();
   private readonly sessionExitListeners = new Set<(sessionId: string) => void>();
   private readonly sessionReactivatedListeners = new Set<(sessionId: string) => void>();
@@ -2173,6 +2177,30 @@ export class SessionManager {
     this.pendingTurnContext.set(sessionId, context);
   }
 
+  /**
+   * PA-301: record the timestamp of a human/MCP prompt sent to `sessionId` in
+   * memory and SQLite (`sessions.last_human_prompt_at`) so Guardrail #4
+   * ("session moved on") stays accurate across restarts and resumes.
+   */
+  recordHumanPromptAt(sessionId: string, timestamp = Date.now()): void {
+    const prev = this.lastHumanPromptAtMap.get(sessionId);
+    if (prev === undefined || timestamp > prev) {
+      this.lastHumanPromptAtMap.set(sessionId, timestamp);
+    }
+    updateSessionLastHumanPromptAt(this.opts.db, sessionId, timestamp);
+  }
+
+  /**
+   * PA-301: return the latest human/MCP prompt timestamp for `sessionId` (or
+   * across resumed session rows sharing `agentSessionId`), or `null` if none.
+   */
+  getLastHumanPromptAt(sessionId: string, agentSessionId?: string | null): number | null {
+    const inMem = this.lastHumanPromptAtMap.get(sessionId) ?? null;
+    const persisted = readSessionLastHumanPromptAt(this.opts.db, sessionId, agentSessionId);
+    if (inMem !== null && persisted !== null) return Math.max(inMem, persisted);
+    return inMem ?? persisted;
+  }
+
   /** PA-199: subscribe to any live session exiting (for admission-queued re-activations). */
   onSessionExit(listener: (sessionId: string) => void): () => void {
     this.sessionExitListeners.add(listener);
@@ -2295,6 +2323,9 @@ export class SessionManager {
       });
       const bg = this.backgroundCommandsFor(session);
       const startedAt = ctx.preserveStartedAt ?? session.busySince ?? Date.now();
+      if (isHumanTurnOrigin(ctx.origin) || ctx.origin === 'mcp') {
+        this.recordHumanPromptAt(session.id, startedAt);
+      }
       this.recordStructuredTurnStart(session, startedAt);
       upsertActiveTurn(this.opts.db, {
         kind: 'session',
@@ -2341,6 +2372,9 @@ export class SessionManager {
     });
     const bg = this.backgroundCommandsFor(session);
     const startedAt = ctx.preserveStartedAt ?? Date.now();
+    if (isHumanTurnOrigin(ctx.origin) || ctx.origin === 'mcp') {
+      this.recordHumanPromptAt(session.id, startedAt);
+    }
     this.recordStructuredTurnStart(session, startedAt);
     upsertActiveTurn(this.opts.db, {
       kind: 'session',
@@ -3712,6 +3746,7 @@ export class SessionManager {
     this.attachCounts.delete(id);
     this.pendingTurnContext.delete(id);
     this.lastTurnContext.delete(id);
+    this.lastHumanPromptAtMap.delete(id);
     this.currentModel.delete(id);
     this.currentEffort.delete(id);
     this.sessionModels.delete(id);
@@ -4819,6 +4854,7 @@ export class SessionManager {
     this.currentEffort.delete(id);
     this.pendingTurnContext.delete(id);
     this.lastTurnContext.delete(id);
+    this.lastHumanPromptAtMap.delete(id);
     this.explicitSkipPermissionsBySession.delete(id);
     this.holderProcessIds.delete(id);
     this.holderDirectReasons.delete(id);
@@ -5687,6 +5723,7 @@ export class SessionManager {
         this.currentEffort.delete(id);
         this.pendingTurnContext.delete(id);
         this.lastTurnContext.delete(id);
+        this.lastHumanPromptAtMap.delete(id);
         this.explicitSkipPermissionsBySession.delete(id);
         this.holderProcessIds.delete(id);
         this.holderDirectReasons.delete(id);

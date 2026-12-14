@@ -42,6 +42,10 @@ export interface BambooEventFacts {
    * match the plan against workspace git remotes.
    */
   repositoryUrl?: string | null;
+  /** PA-301: optional 40-char commit SHA carried by the Bamboo payload (e.g. `vcsRevisionKey`). */
+  sha?: string | null;
+  /** PA-301: optional branch name carried by the Bamboo payload (e.g. `branch` / `planBranchName`). */
+  branch?: string | null;
   startedAt: number | null;
   finishedAt: number | null;
   /** Epoch ms from the payload's own `timestamp`, for the freshness check. Null when unparseable. */
@@ -53,6 +57,7 @@ export type BambooParseResult =
   | { ok: false; reason: string };
 
 const VALID_BUILD_STATES = ['Successful', 'Failed', 'Unknown'] as const;
+const HEX_40_RE = /^[0-9a-f]{40}$/i;
 
 /**
  * Try to split a Bamboo buildResultKey (e.g. "EM-EM-123") into planKey ("EM-EM") and buildNumber (123).
@@ -147,6 +152,35 @@ export function parseBambooEvent(payload: unknown): BambooParseResult {
     str(repoObj['repositoryUrl']) ||
     null;
 
+  const rawSha = (
+    str(root['vcsRevisionKey']) ||
+    str(root['revision']) ||
+    str(root['commitSha']) ||
+    str(root['sha']) ||
+    str(build['vcsRevisionKey']) ||
+    str(build['revision']) ||
+    str(build['commitSha']) ||
+    str(build['sha']) ||
+    str(repoObj['revision']) ||
+    str(repoObj['sha'])
+  ).trim();
+  const sha = HEX_40_RE.test(rawSha) ? rawSha.toLowerCase() : null;
+
+  const rawBranch = (
+    str(root['branch']) ||
+    str(root['branchName']) ||
+    str(root['planBranchName']) ||
+    str(build['branch']) ||
+    str(build['branchName']) ||
+    str(build['planBranchName']) ||
+    str(plan['branch']) ||
+    str(plan['branchName']) ||
+    str(repoObj['branch'])
+  )
+    .trim()
+    .replace(/^refs\/heads\//, '');
+  const branch = rawBranch || null;
+
   const startedAt = parseTimestamp(str(root['startedAt']) || str(build['startedAt']));
   const finishedAt = parseTimestamp(str(root['finishedAt']) || str(build['finishedAt']));
   const timestamp = parseTimestamp(str(root['timestamp']) || str(build['timestamp']));
@@ -166,6 +200,8 @@ export function parseBambooEvent(payload: unknown): BambooParseResult {
       triggerSentence,
       buildResultUrl,
       repositoryUrl,
+      sha,
+      branch,
       startedAt,
       finishedAt,
       timestamp,

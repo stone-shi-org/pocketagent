@@ -12,6 +12,7 @@ import {
   type AttributedPush,
 } from '../src/ci/index.js';
 import { openDatabase, type Db } from '../src/db/index.js';
+import { parseBambooEvent } from '../src/webhooks/bamboo.js';
 
 const silentLogger = {
   info: () => {},
@@ -821,5 +822,83 @@ describe('PA-259: Bamboo response mapping & BuildTracker', () => {
     expect(finalFeature.primaryBuildKey).toBe('PA-PD0-1');
     expect(finalFeature.builds.map((b) => b.buildKey)).toEqual(['PA-PD0-1']);
     expect(finalMaster.builds.map((b) => b.buildKey)).toEqual(['PA-PD-246']);
+  });
+
+  it('PA-301: resolves watches by Bamboo buildKey, SHA fallback, and one-shot nudgeBambooBuild ahead of the 10 s poll', async () => {
+    const db = makeDb();
+    const connections = new CiConnectionStore({ db, encKey: ENC_KEY, logger: silentLogger });
+    connections.create({
+      kind: 'bamboo',
+      label: 'Local Bamboo',
+      baseUrl: BAMBOO_URL,
+      token: 'bamboo-pat-pa301-test-token',
+    });
+
+    const clock = 1_765_400_000_000;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/rest/api/latest/result/PA-PD-900')) {
+        return jsonResponse({
+          buildResultKey: 'PA-PD-900',
+          plan: { key: 'PA-PD' },
+          buildNumber: 900,
+          lifeCycleState: 'Finished',
+          buildState: 'Failed',
+          vcsRevisionKey: SHA_FAIL,
+          buildStartedTime: '2026-12-10T20:00:05.000Z',
+          buildCompletedTime: '2026-12-10T20:01:05.000Z',
+          buildDuration: 60_000,
+        });
+      }
+      return jsonResponse({ results: { result: [] } });
+    };
+
+    const tracker = new BuildTracker({
+      db,
+      connections,
+      push: { send: async () => ({ sent: 0, pruned: 0 }) },
+      fetchImpl: fakeFetch,
+      pollIntervalMs: 60_000,
+      now: () => clock,
+      logger: silentLogger,
+    });
+    trackers.push(tracker);
+    tracker.start();
+
+    const watch = tracker.recordPush(
+      makeAttributedPush({
+        repoPath: '/repos/pocketagent',
+        sha: SHA_FAIL,
+        branch: 'feat/pa-301',
+        pushedAt: clock - 5_000,
+      }),
+    )!;
+
+    // Before poll: not in builds_json yet, but SHA fallback finds it.
+    expect(tracker.findLatestByBambooBuildKey('PA-PD-900')).toBeNull();
+    expect(tracker.findLatestByBambooBuildKey('PA-PD-900', { sha: SHA_FAIL })?.id).toBe(watch.id);
+
+    // One-shot nudge resolves vcsRevisionKey from Bamboo REST and attaches build to watch.
+    const nudged = await tracker.nudgeBambooBuild('PA-PD-900', { repoPath: '/repos/pocketagent' });
+    expect(nudged.vcsRevisionKey).toBe(SHA_FAIL);
+    expect(nudged.watch?.id).toBe(watch.id);
+    expect(nudged.watch?.builds.some((b) => b.buildKey === 'PA-PD-900')).toBe(true);
+
+    // Subsequent lookup by buildKey succeeds directly from SQLite without HTTP.
+    expect(tracker.findLatestByBambooBuildKey('PA-PD-900')?.id).toBe(watch.id);
+
+    // Bamboo payload parser extracts optional sha & branch cleanly.
+    const parsed = parseBambooEvent({
+      planKey: 'PA-PD',
+      buildResultKey: 'PA-PD-900',
+      buildState: 'Failed',
+      vcsRevisionKey: SHA_FAIL.toUpperCase(),
+      planBranchName: 'refs/heads/feat/pa-301',
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.facts.sha).toBe(SHA_FAIL);
+      expect(parsed.facts.branch).toBe('feat/pa-301');
+    }
   });
 });

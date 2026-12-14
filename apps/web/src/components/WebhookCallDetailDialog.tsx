@@ -114,6 +114,18 @@ export function WebhookCallDetailDialog({
               label="Directory queue"
               value={entry.queueSkippedByLabel ? 'Skipped — carried the skip-queue label' : null}
             />
+            <Fact
+              label="Push-session routing"
+              value={
+                entry.routedToPushingSession
+                  ? 'Routed to pushing coding session'
+                  : entry.pushRoutingFallbackReason !== null
+                    ? 'Fell back to normal webhook session'
+                    : null
+              }
+            />
+            <Fact label="Push watch" value={entry.pushWatchId} />
+            <Fact label="Push-routing fallback" value={entry.pushRoutingFallbackReason} />
             <Fact label="Received" value={formatRelative(entry.receivedAt)} />
             <Fact label="Error" value={entry.error} />
             <Fact label="Retry of" value={entry.retryOf} />

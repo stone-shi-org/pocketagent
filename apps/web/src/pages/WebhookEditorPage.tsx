@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentInfo,
   BambooWebhookFilter,
+  CiPushSessionRoutingConfig,
+  CiPushSessionRoutingWhenBusy,
   CronWorktreeMode,
   ForgejoActionsBuildState,
   ForgejoActionsWebhookFilter,
@@ -35,6 +37,8 @@ import {
   DEFAULT_FORGEJO_ACTIONS_PROMPT_TEMPLATE,
   DEFAULT_FORGEJO_ISSUE_PROMPT_TEMPLATE,
   DEFAULT_JIRA_PROMPT_TEMPLATE,
+  DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES,
+  DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS,
   DEFAULT_REVIEW_LOOP_MAX_ROUNDS,
   DEFAULT_REVIEW_LOOP_TRIGGER_LABEL,
   FORGEJO_ACTIONS_PROMPT_TEMPLATES,
@@ -48,7 +52,11 @@ import {
   JIRA_PROMPT_TEMPLATES,
   JIRA_TEMPLATE_VARS,
   MAX_ECHO_GRACE_SECONDS,
+  MAX_PUSH_ROUTING_MAX_AGE_MINUTES,
+  MAX_PUSH_ROUTING_MAX_ATTEMPTS,
   MAX_REVIEW_LOOP_MAX_ROUNDS,
+  MIN_PUSH_ROUTING_MAX_AGE_MINUTES,
+  MIN_PUSH_ROUTING_MAX_ATTEMPTS,
   WEBHOOK_SLUG_RE,
   epicOrchestrationActionBudget,
   forgejoIssuePresetForLabel,
@@ -372,6 +380,19 @@ export function WebhookEditorPage({
   const [mcpRegistries, setMcpRegistries] = useState<McpRegistrySummary[]>([]);
   const [reviewLoopOrchestratorPrompt, setReviewLoopOrchestratorPrompt] = useState('');
   const [reviewLoopReviewPrompt, setReviewLoopReviewPrompt] = useState('');
+
+  // PA-301: Opt-in CI push-session routing settings (forgejo-actions & bamboo).
+  const [hadSavedPushRouting, setHadSavedPushRouting] = useState(false);
+  const [pushRoutingEnabled, setPushRoutingEnabled] = useState(false);
+  const [pushRoutingMaxAttempts, setPushRoutingMaxAttempts] = useState(
+    DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS,
+  );
+  const [pushRoutingMaxAgeMinutes, setPushRoutingMaxAgeMinutes] = useState(
+    DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES,
+  );
+  const [pushRoutingAttachLogs, setPushRoutingAttachLogs] = useState(true);
+  const [pushRoutingWhenBusy, setPushRoutingWhenBusy] =
+    useState<CiPushSessionRoutingWhenBusy>('fallback');
   const [hadSavedReviewLoop, setHadSavedReviewLoop] = useState(false);
 
   // ---- PA-200: Epic orchestration mode (Jira-only, applied to Epic type) ------
@@ -510,6 +531,22 @@ export function WebhookEditorPage({
         setPromptTemplateMode(
           (hook.config.promptTemplateMap ?? []).length > 0 ? 'by-issue-type' : 'single',
         );
+        const pr = hook.config.pushSessionRouting;
+        if (pr) {
+          setHadSavedPushRouting(true);
+          setPushRoutingEnabled(pr.enabled);
+          setPushRoutingMaxAttempts(pr.maxAutoFixAttempts ?? DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+          setPushRoutingMaxAgeMinutes(pr.maxPushAgeMinutes ?? DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+          setPushRoutingAttachLogs(pr.attachFailureLogs ?? true);
+          setPushRoutingWhenBusy(pr.whenBusy ?? 'fallback');
+        } else {
+          setHadSavedPushRouting(false);
+          setPushRoutingEnabled(false);
+          setPushRoutingMaxAttempts(DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+          setPushRoutingMaxAgeMinutes(DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+          setPushRoutingAttachLogs(true);
+          setPushRoutingWhenBusy('fallback');
+        }
         return;
       }
 
@@ -539,6 +576,22 @@ export function WebhookEditorPage({
         setPromptTemplateMode(
           (hook.config.promptTemplateMap ?? []).length > 0 ? 'by-issue-type' : 'single',
         );
+        const pr = hook.config.pushSessionRouting;
+        if (pr) {
+          setHadSavedPushRouting(true);
+          setPushRoutingEnabled(pr.enabled);
+          setPushRoutingMaxAttempts(pr.maxAutoFixAttempts ?? DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+          setPushRoutingMaxAgeMinutes(pr.maxPushAgeMinutes ?? DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+          setPushRoutingAttachLogs(pr.attachFailureLogs ?? true);
+          setPushRoutingWhenBusy(pr.whenBusy ?? 'fallback');
+        } else {
+          setHadSavedPushRouting(false);
+          setPushRoutingEnabled(false);
+          setPushRoutingMaxAttempts(DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+          setPushRoutingMaxAgeMinutes(DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+          setPushRoutingAttachLogs(true);
+          setPushRoutingWhenBusy('fallback');
+        }
         return;
       }
 
@@ -1106,6 +1159,20 @@ export function WebhookEditorPage({
     reviewPromptTemplate: epicOrchReviewPrompt.trim() || null,
   });
 
+  const buildPushSessionRoutingPayload = (): CiPushSessionRoutingConfig => ({
+    enabled: pushRoutingEnabled,
+    maxAutoFixAttempts: Math.max(
+      MIN_PUSH_ROUTING_MAX_ATTEMPTS,
+      Math.min(MAX_PUSH_ROUTING_MAX_ATTEMPTS, Math.round(pushRoutingMaxAttempts)),
+    ),
+    maxPushAgeMinutes: Math.max(
+      MIN_PUSH_ROUTING_MAX_AGE_MINUTES,
+      Math.min(MAX_PUSH_ROUTING_MAX_AGE_MINUTES, Math.round(pushRoutingMaxAgeMinutes)),
+    ),
+    attachFailureLogs: pushRoutingAttachLogs,
+    whenBusy: pushRoutingWhenBusy,
+  });
+
   const modelsForCodingAgent = (agentId: string) => {
     const info = agents.find((a) => a.id === agentId) ?? null;
     return (info?.staticModels ?? []).length > 0
@@ -1458,6 +1525,9 @@ export function WebhookEditorPage({
               filter: bambooFilter,
               planMap: effectivePlanMap,
               promptTemplateMap: effectiveBambooPromptTemplateMap,
+              ...(pushRoutingEnabled || hadSavedPushRouting
+                ? { pushSessionRouting: buildPushSessionRoutingPayload() }
+                : {}),
             }
           : type === 'forgejo-actions'
             ? {
@@ -1465,6 +1535,9 @@ export function WebhookEditorPage({
                 filter: forgejoActionsFilter,
                 repoMap: effectiveRepoMap,
                 promptTemplateMap: effectiveForgejoActionsPromptTemplateMap,
+                ...(pushRoutingEnabled || hadSavedPushRouting
+                  ? { pushSessionRouting: buildPushSessionRoutingPayload() }
+                  : {}),
               }
             : type === 'forgejo-issue'
               ? {
@@ -1764,7 +1837,15 @@ export function WebhookEditorPage({
               icon: 'code' as IconName,
             },
           ]
-        : []),
+        : type === 'forgejo-actions' || type === 'bamboo'
+          ? [
+              {
+                id: 'section-push-routing',
+                title: 'Push-session routing',
+                icon: 'terminal' as IconName,
+              },
+            ]
+          : []),
       { id: 'section-approvals', title: 'Approvals', icon: 'shield' },
     );
     if (!isNew) {
@@ -1825,6 +1906,9 @@ export function WebhookEditorPage({
                 filter: bambooFilter,
                 planMap: effectivePlanMap,
                 promptTemplateMap: effectiveBambooPromptTemplateMap,
+                ...(pushRoutingEnabled || hadSavedPushRouting
+                  ? { pushSessionRouting: buildPushSessionRoutingPayload() }
+                  : {}),
               }
             : type === 'forgejo-actions'
               ? {
@@ -1832,6 +1916,9 @@ export function WebhookEditorPage({
                   filter: forgejoActionsFilter,
                   repoMap: effectiveRepoMap,
                   promptTemplateMap: effectiveForgejoActionsPromptTemplateMap,
+                  ...(pushRoutingEnabled || hadSavedPushRouting
+                    ? { pushSessionRouting: buildPushSessionRoutingPayload() }
+                    : {}),
                 }
               : type === 'forgejo-issue'
                 ? {
@@ -1901,6 +1988,18 @@ export function WebhookEditorPage({
           } else {
             setPromptTemplateMode('single');
           }
+          if (imported.config.pushSessionRouting) {
+            const pr = imported.config.pushSessionRouting;
+            setHadSavedPushRouting(true);
+            setPushRoutingEnabled(pr.enabled);
+            setPushRoutingMaxAttempts(pr.maxAutoFixAttempts ?? DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+            setPushRoutingMaxAgeMinutes(pr.maxPushAgeMinutes ?? DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+            setPushRoutingAttachLogs(pr.attachFailureLogs ?? true);
+            setPushRoutingWhenBusy(pr.whenBusy ?? 'fallback');
+          } else {
+            setHadSavedPushRouting(false);
+            setPushRoutingEnabled(false);
+          }
         } else if (imported.config.type === 'forgejo-actions') {
           setType('forgejo-actions');
           if (imported.config.filter?.repositories) setForgejoRepositories(imported.config.filter.repositories.join(', '));
@@ -1921,6 +2020,18 @@ export function WebhookEditorPage({
             );
           } else {
             setPromptTemplateMode('single');
+          }
+          if (imported.config.pushSessionRouting) {
+            const pr = imported.config.pushSessionRouting;
+            setHadSavedPushRouting(true);
+            setPushRoutingEnabled(pr.enabled);
+            setPushRoutingMaxAttempts(pr.maxAutoFixAttempts ?? DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS);
+            setPushRoutingMaxAgeMinutes(pr.maxPushAgeMinutes ?? DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES);
+            setPushRoutingAttachLogs(pr.attachFailureLogs ?? true);
+            setPushRoutingWhenBusy(pr.whenBusy ?? 'fallback');
+          } else {
+            setHadSavedPushRouting(false);
+            setPushRoutingEnabled(false);
           }
         } else if (imported.config.type === 'forgejo-issue') {
           setType('forgejo-issue');
@@ -4067,6 +4178,112 @@ export function WebhookEditorPage({
         </SectionCard>
       </div>
 
+      {(type === 'forgejo-actions' || type === 'bamboo') && (
+        <div id="section-push-routing">
+          <SectionCard
+            title="Route failures to pushing session"
+            icon="terminal"
+            desc="Opt-in hybrid routing: send failed CI builds back to the structured coding session that pushed the commit, with automatic fallback whenever safety or freshness checks fail."
+          >
+            <div className="settings-row">
+              <div className="settings-row-main">
+                <div className="settings-row-info">
+                  <label className="settings-row-label">Enable push-session routing</label>
+                  <p className="transport-hint">
+                    Matches failed builds against attributed agent pushes in Build Watch. External
+                    human pushes, moved-on sessions, switched branches, deleted worktrees, and
+                    remote targets automatically fall back to the normal webhook session.
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={pushRoutingEnabled}
+                      disabled={busy}
+                      onChange={(e) => setPushRoutingEnabled(e.target.checked)}
+                      aria-label="Enable push-session routing"
+                    />
+                    <span className="switch-track" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {pushRoutingEnabled && (
+              <>
+                <NumberRow
+                  label="Max auto-fix attempts"
+                  value={pushRoutingMaxAttempts}
+                  min={MIN_PUSH_ROUTING_MAX_ATTEMPTS}
+                  max={MAX_PUSH_ROUTING_MAX_ATTEMPTS}
+                  busy={busy}
+                  help={`Maximum consecutive auto-routed CI failure dispatches to the same pushing session before falling back to a fresh webhook session (${MIN_PUSH_ROUTING_MAX_ATTEMPTS}–${MAX_PUSH_ROUTING_MAX_ATTEMPTS}, default ${DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS}).`}
+                  onChange={setPushRoutingMaxAttempts}
+                />
+
+                <NumberRow
+                  label="Max push age (minutes)"
+                  value={pushRoutingMaxAgeMinutes}
+                  min={MIN_PUSH_ROUTING_MAX_AGE_MINUTES}
+                  max={MAX_PUSH_ROUTING_MAX_AGE_MINUTES}
+                  busy={busy}
+                  help={`Ignore push attributions older than this window (${MIN_PUSH_ROUTING_MAX_AGE_MINUTES}–${MAX_PUSH_ROUTING_MAX_AGE_MINUTES} minutes, default ${DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES}).`}
+                  onChange={setPushRoutingMaxAgeMinutes}
+                />
+
+                <div className="settings-row">
+                  <div className="settings-row-main">
+                    <div className="settings-row-info">
+                      <label className="settings-row-label">Attach failing step/job logs</label>
+                      <p className="transport-hint">
+                        Best-effort: fetches the failing step log tail (Forgejo 17+ step logs with
+                        Forgejo 16 full-job fallback, or Bamboo job logs) via the matching CI server
+                        connection in Settings → CI servers, sanitizes and caps it to 200 lines /
+                        32 KB inside a fresh nonce fence.
+                      </p>
+                    </div>
+                    <div className="settings-row-control">
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={pushRoutingAttachLogs}
+                          disabled={busy}
+                          onChange={(e) => setPushRoutingAttachLogs(e.target.checked)}
+                          aria-label="Attach failing step/job logs"
+                        />
+                        <span className="switch-track" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <SelectRowNative
+                  label="When pushing session is busy"
+                  value={pushRoutingWhenBusy}
+                  busy={busy}
+                  options={[
+                    { value: 'fallback', label: 'Fallback to normal webhook session' },
+                    { value: 'queue', label: 'Queue behind current turn' },
+                  ]}
+                  help="Fallback starts the normal webhook path when the pushing session is mid-turn. Queue parks the delivery on the working tree until the current turn ends and re-verifies branch and freshness before delivering."
+                  onChange={(v) => setPushRoutingWhenBusy(v as CiPushSessionRoutingWhenBusy)}
+                />
+
+                {skipPermissions && (
+                  <p className="transport-hint">
+                    <strong>Permission guardrail:</strong> Because this webhook skips tool
+                    approvals, interactive pushing sessions (with approvals enabled) are never
+                    silently elevated — they automatically fall back to a fresh unattended webhook
+                    session.
+                  </p>
+                )}
+              </>
+            )}
+          </SectionCard>
+        </div>
+      )}
+
       {type === 'jira' && (
         <div id="section-review-loop">
           <SectionCard
@@ -5044,6 +5261,19 @@ export function WebhookEditorPage({
                             <span className="history-test-tag">{d.trigger}</span>
                           )}
 
+                          {d.routedToPushingSession && (
+                            <span
+                              className="history-push-routed-tag"
+                              title={
+                                d.pushWatchId
+                                  ? `Routed directly to the pushing coding session (watch ${d.pushWatchId})`
+                                  : 'Routed directly to the pushing coding session'
+                              }
+                            >
+                              pushing session
+                            </span>
+                          )}
+
                           {d.skipPermissionsEnabled && (
                             <Icon
                               name="shield"
@@ -5062,6 +5292,18 @@ export function WebhookEditorPage({
                             </span>
                           )}
                           {d.reason !== null && <span className="delivery-reason">{d.reason}</span>}
+                          {d.pushRoutingFallbackReason !== null && (
+                            <span
+                              className="delivery-fallback-reason"
+                              title={
+                                d.pushWatchId
+                                  ? `Push-session routing fallback (watch ${d.pushWatchId})`
+                                  : 'Push-session routing fallback'
+                              }
+                            >
+                              Push routing fallback: {d.pushRoutingFallbackReason}
+                            </span>
+                          )}
                           {d.error !== null && <span className="history-row-error">{d.error}</span>}
                         </div>
                       </button>

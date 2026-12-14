@@ -84,6 +84,8 @@ export interface SessionRow {
   holder_direct_reason?: string | null;
   /** PA-290: JSON array of `additionalDirectories` passed at spawn so reattach restores `SessionInfo`. */
   additional_directories_json?: string | null;
+  /** PA-301: epoch ms of the most recent human/MCP prompt sent to this session (for CI push-routing Guardrail #4). */
+  last_human_prompt_at?: number | null;
 }
 
 export type SessionMcpTokenKind = 'notes' | 'browser' | 'desktop';
@@ -2797,6 +2799,17 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // PA-291: Shared-daemon holder state (`opencode serve`, `codex app-server`).
   HOLDER_SHARED_SERVERS_DDL,
+  // PA-301: Opt-in CI webhook push-session routing config, delivery audit columns, and human-prompt timestamp.
+  `
+  ALTER TABLE webhooks ADD COLUMN push_session_routing_json TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN routed_to_pushing_session INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE webhook_deliveries ADD COLUMN push_watch_id TEXT;
+  ALTER TABLE webhook_deliveries ADD COLUMN push_routing_fallback_reason TEXT;
+  ALTER TABLE sessions ADD COLUMN last_human_prompt_at INTEGER;
+  CREATE INDEX IF NOT EXISTS idx_ci_watches_sha ON ci_watches (sha, pushed_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_push_routing
+    ON webhook_deliveries (webhook_id, session_id, routed_to_pushing_session, received_at DESC);
+  `,
 ];
 
 /**
@@ -3732,6 +3745,38 @@ export function openDatabase(databasePath: string): Db {
   // PA-259, same positional-migration hazard: ensure CI build watch tables exist.
   db.exec(CI_CONNECTIONS_DDL);
   db.exec(CI_WATCHES_DDL);
+  // PA-301, same positional-migration hazard: ensure push-session routing columns & indexes exist.
+  const webhookColsPa301 = new Set(
+    (db.prepare('PRAGMA table_info(webhooks)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (webhookColsPa301.size > 0 && !webhookColsPa301.has('push_session_routing_json')) {
+    db.exec('ALTER TABLE webhooks ADD COLUMN push_session_routing_json TEXT');
+  }
+  const deliveryColsPa301 = new Set(
+    (db.prepare('PRAGMA table_info(webhook_deliveries)').all() as { name: string }[]).map(
+      (c) => c.name,
+    ),
+  );
+  if (deliveryColsPa301.size > 0) {
+    if (!deliveryColsPa301.has('routed_to_pushing_session')) {
+      db.exec(
+        'ALTER TABLE webhook_deliveries ADD COLUMN routed_to_pushing_session INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!deliveryColsPa301.has('push_watch_id')) {
+      db.exec('ALTER TABLE webhook_deliveries ADD COLUMN push_watch_id TEXT');
+    }
+    if (!deliveryColsPa301.has('push_routing_fallback_reason')) {
+      db.exec('ALTER TABLE webhook_deliveries ADD COLUMN push_routing_fallback_reason TEXT');
+    }
+  }
+  if (pa199SessionColumns.size > 0 && !pa199SessionColumns.has('last_human_prompt_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_human_prompt_at INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_ci_watches_sha ON ci_watches (sha, pushed_at DESC)');
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_push_routing ON webhook_deliveries (webhook_id, session_id, routed_to_pushing_session, received_at DESC)',
+  );
   // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
   db.exec(CLIENT_ERRORS_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
@@ -4630,6 +4675,8 @@ export interface WebhookRow {
   review_loop_json?: string | null;
   /** PA-200: raw JSON of `JiraEpicOrchestrationConfig`, or NULL when unconfigured. */
   epic_orchestration_json?: string | null;
+  /** PA-301: raw JSON of `CiPushSessionRoutingConfig`, or NULL when unconfigured. */
+  push_session_routing_json?: string | null;
   max_concurrent: number;
   store_payloads: number;
   created_at: number;
@@ -4707,6 +4754,12 @@ export interface WebhookDeliveryRow {
   remote_ref?: string | null;
   /** PA-171: `queued` | `running` | `awaiting_approval`, while open. */
   remote_state?: string | null;
+  /** PA-301: 1 when routed directly to the attributed pushing coding session. */
+  routed_to_pushing_session?: number;
+  /** PA-301: `ci_watches.id` linked to this delivery, if matched. */
+  push_watch_id?: string | null;
+  /** PA-301: human-readable fallback reason when push-session routing was enabled and ineligible. */
+  push_routing_fallback_reason?: string | null;
 }
 
 export interface WebhookIssueSessionRow {
@@ -4824,13 +4877,13 @@ export function insertWebhook(db: Db, row: WebhookRow): void {
   db.prepare(
     `INSERT INTO webhooks (
        id, name, slug, enabled, type, auth_mode, secret, auth_token_hash,
-       secret_set_at, filter_json, project_map_json, prompt_template_map_json, review_loop_json, epic_orchestration_json, cwd, agent, worktree_mode, model, effort,
+       secret_set_at, filter_json, project_map_json, prompt_template_map_json, review_loop_json, epic_orchestration_json, push_session_routing_json, cwd, agent, worktree_mode, model, effort,
        effort_set, skip_permissions, auto_select_agent_model, prompt_template, conversation_mode,
        overlap_policy, directory_policy, skip_queue_label_enabled, agent_identity, auto_route, host_id, max_concurrent, store_payloads,
        created_at, updated_at, last_delivery_at, last_delivery_status, last_error
      ) VALUES (
        @id, @name, @slug, @enabled, @type, @auth_mode, @secret, @auth_token_hash,
-       @secret_set_at, @filter_json, @project_map_json, @prompt_template_map_json, @review_loop_json, @epic_orchestration_json, @cwd, @agent, @worktree_mode, @model, @effort,
+       @secret_set_at, @filter_json, @project_map_json, @prompt_template_map_json, @review_loop_json, @epic_orchestration_json, @push_session_routing_json, @cwd, @agent, @worktree_mode, @model, @effort,
        @effort_set, @skip_permissions, @auto_select_agent_model, @prompt_template, @conversation_mode,
        @overlap_policy, @directory_policy, @skip_queue_label_enabled, @agent_identity, @auto_route, @host_id, @max_concurrent, @store_payloads,
        @created_at, @updated_at, @last_delivery_at, @last_delivery_status, @last_error
@@ -4841,6 +4894,7 @@ export function insertWebhook(db: Db, row: WebhookRow): void {
     host_id: row.host_id ?? null,
     review_loop_json: row.review_loop_json ?? null,
     epic_orchestration_json: row.epic_orchestration_json ?? null,
+    push_session_routing_json: row.push_session_routing_json ?? null,
   });
 }
 
@@ -4884,7 +4938,8 @@ export function insertWebhookDelivery(db: Db, row: WebhookDeliveryRow): void {
        payload_truncated, rendered_prompt, reason, received_at, started_at,
        finished_at, session_id, agent_session_id, planner_chat_id, cwd, error,
        queue_key, queued_at, queued_spec_json, retry_of,
-       remote_host_id, remote_ref, remote_state
+       remote_host_id, remote_ref, remote_state,
+       routed_to_pushing_session, push_watch_id, push_routing_fallback_reason
      ) VALUES (
        @id, @webhook_id, @webhook_name, @agent, @status, @trigger, @body_hash,
        @delivery_header, @event, @event_type, @issue_key, @project_key, @actor,
@@ -4892,7 +4947,8 @@ export function insertWebhookDelivery(db: Db, row: WebhookDeliveryRow): void {
        @payload_truncated, @rendered_prompt, @reason, @received_at, @started_at,
        @finished_at, @session_id, @agent_session_id, @planner_chat_id, @cwd, @error,
        @queue_key, @queued_at, @queued_spec_json, @retry_of,
-       @remote_host_id, @remote_ref, @remote_state
+       @remote_host_id, @remote_ref, @remote_state,
+       @routed_to_pushing_session, @push_watch_id, @push_routing_fallback_reason
      )`,
   ).run({
     ...row,
@@ -4900,6 +4956,9 @@ export function insertWebhookDelivery(db: Db, row: WebhookDeliveryRow): void {
     remote_host_id: row.remote_host_id ?? null,
     remote_ref: row.remote_ref ?? null,
     remote_state: row.remote_state ?? null,
+    routed_to_pushing_session: row.routed_to_pushing_session ?? 0,
+    push_watch_id: row.push_watch_id ?? null,
+    push_routing_fallback_reason: row.push_routing_fallback_reason ?? null,
   });
 }
 
@@ -5099,6 +5158,192 @@ export function readLastRunAgentForIssue(
     )
     .get(webhookId, issueKey) as { agent: string } | undefined;
   return row?.agent ?? null;
+}
+
+/** PA-301: Record the latest human/MCP prompt timestamp on a coding session row. */
+export function updateSessionLastHumanPromptAt(
+  db: Db,
+  sessionId: string,
+  timestamp: number,
+): void {
+  db.prepare(
+    `UPDATE sessions
+        SET last_human_prompt_at = CASE
+              WHEN last_human_prompt_at IS NULL OR last_human_prompt_at < ? THEN ?
+              ELSE last_human_prompt_at
+            END
+      WHERE id = ?`,
+  ).run(timestamp, timestamp, sessionId);
+}
+
+/** PA-301: Read persisted `last_human_prompt_at` for a session (or by conversation ID across resumes). */
+export function readSessionLastHumanPromptAt(
+  db: Db,
+  sessionId: string,
+  agentSessionId?: string | null,
+): number | null {
+  if (agentSessionId) {
+    const row = db
+      .prepare(
+        `SELECT MAX(last_human_prompt_at) AS ts
+           FROM sessions
+          WHERE id = ? OR agent_session_id = ?`,
+      )
+      .get(sessionId, agentSessionId) as { ts: number | null } | undefined;
+    return row?.ts ?? null;
+  }
+  const row = db
+    .prepare('SELECT last_human_prompt_at AS ts FROM sessions WHERE id = ?')
+    .get(sessionId) as { ts: number | null } | undefined;
+  return row?.ts ?? null;
+}
+
+/**
+ * PA-301: Count recent auto-routed CI failure deliveries to a pushing session
+ * (tracking across resumed sessions via `agent_session_id` so resuming a
+ * finished session never resets `maxAutoFixAttempts`).
+ */
+export function countRecentPushRoutedFailures(
+  db: Db,
+  opts: {
+    webhookId: string;
+    sessionId: string;
+    agentSessionId?: string | null;
+    sinceMs: number;
+    excludeDeliveryId?: string | null;
+  },
+): number {
+  const sessionClause = opts.agentSessionId
+    ? '(session_id = ? OR agent_session_id = ?)'
+    : 'session_id = ?';
+  const excludeClause = opts.excludeDeliveryId ? 'AND id != ?' : '';
+  const params: unknown[] = [opts.webhookId, opts.sinceMs, opts.sessionId];
+  if (opts.agentSessionId) params.push(opts.agentSessionId);
+  if (opts.excludeDeliveryId) params.push(opts.excludeDeliveryId);
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n
+         FROM webhook_deliveries
+        WHERE webhook_id = ?
+          AND routed_to_pushing_session = 1
+          AND event_type = 'Failed'
+          AND received_at >= ?
+          AND NOT ${NOISE_DELIVERY}
+          AND ${sessionClause}
+          ${excludeClause}`,
+    )
+    .get(...params) as { n: number };
+  return row.n;
+}
+
+/**
+ * PA-301: Belt-and-suspenders global chain cap counting recent auto-routed CI
+ * failures for one webhook + subject key (repo:workflow or planKey) in a rolling window.
+ */
+export function countRecentChainPushRoutedFailures(
+  db: Db,
+  opts: {
+    webhookId: string;
+    issueKey: string;
+    sinceMs: number;
+    excludeDeliveryId?: string | null;
+  },
+): number {
+  const excludeClause = opts.excludeDeliveryId ? 'AND id != ?' : '';
+  const params: unknown[] = [opts.webhookId, opts.issueKey, opts.sinceMs];
+  if (opts.excludeDeliveryId) params.push(opts.excludeDeliveryId);
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n
+         FROM webhook_deliveries
+        WHERE webhook_id = ?
+          AND issue_key = ?
+          AND routed_to_pushing_session = 1
+          AND event_type = 'Failed'
+          AND received_at >= ?
+          AND NOT ${NOISE_DELIVERY}
+          ${excludeClause}`,
+    )
+    .get(...params) as { n: number };
+  return row.n;
+}
+
+/**
+ * PA-301: Timestamp of the most recent non-noise `Recovered` / `Successful`
+ * delivery for this webhook + session/subject, used to reset consecutive
+ * auto-fix failure counts once CI recovers.
+ */
+export function readLastPushRoutedRecoveryAt(
+  db: Db,
+  opts: {
+    webhookId: string;
+    sessionId: string;
+    agentSessionId?: string | null;
+    issueKey?: string | null;
+    excludeDeliveryId?: string | null;
+  },
+): number | null {
+  const matchClauses: string[] = ['session_id = ?'];
+  const params: unknown[] = [opts.webhookId, opts.sessionId];
+  if (opts.agentSessionId) {
+    matchClauses.push('agent_session_id = ?');
+    params.push(opts.agentSessionId);
+  }
+  if (opts.issueKey) {
+    matchClauses.push('issue_key = ?');
+    params.push(opts.issueKey);
+  }
+  const excludeClause = opts.excludeDeliveryId ? 'AND id != ?' : '';
+  if (opts.excludeDeliveryId) params.push(opts.excludeDeliveryId);
+  const row = db
+    .prepare(
+      `SELECT MAX(received_at) AS ts
+         FROM webhook_deliveries
+        WHERE webhook_id = ?
+          AND event_type IN ('Recovered', 'Successful')
+          AND NOT ${NOISE_DELIVERY}
+          AND (${matchClauses.join(' OR ')})
+          ${excludeClause}`,
+    )
+    .get(...params) as { ts: number | null } | undefined;
+  return row?.ts ?? null;
+}
+
+/**
+ * PA-301: Look up whether the most recent non-noise CI state delivery for
+ * `(webhookId, issueKey)` was a push-routed `Failed` delivery. Returns that
+ * delivery row so a follow-up `Recovered`/`Successful` confirmation can be
+ * routed back to the same pushing session, or `null` if no open push-routed
+ * failure exists.
+ */
+export function readLastPushRoutedFailureForSubject(
+  db: Db,
+  webhookId: string,
+  issueKey: string,
+  excludeDeliveryId?: string | null,
+): WebhookDeliveryRow | null {
+  const excludeClause = excludeDeliveryId ? 'AND id != ?' : '';
+  const params: unknown[] = excludeDeliveryId
+    ? [webhookId, issueKey, excludeDeliveryId]
+    : [webhookId, issueKey];
+  const row = db
+    .prepare(
+      `SELECT *
+         FROM webhook_deliveries
+        WHERE webhook_id = ?
+          AND issue_key = ?
+          AND event_type IN ('Failed', 'Recovered', 'Successful')
+          AND NOT ${NOISE_DELIVERY}
+          ${excludeClause}
+        ORDER BY received_at DESC
+        LIMIT 1`,
+    )
+    .get(...params) as WebhookDeliveryRow | undefined;
+  if (!row) return null;
+  if (row.event_type !== 'Failed' || row.routed_to_pushing_session !== 1) {
+    return null;
+  }
+  return row;
 }
 
 /**
