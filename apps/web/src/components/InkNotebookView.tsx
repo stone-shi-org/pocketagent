@@ -401,12 +401,14 @@ export default function InkNotebookView({
     Map<number, InkRecognizedGroupDto[]>
   >(() => new Map());
 
-  // PA-298: Inline search within this notebook
+  // PA-298: Inline search within this notebook (expanded in-place inside the floating Start ribbon)
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchLastQuery, setSearchLastQuery] = useState('');
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchHits, setSearchHits] = useState<NoteSearchHit[]>([]);
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
   const [searchExecuted, setSearchExecuted] = useState(false);
 
   // PA-298: Lasso -> Convert to text dialog + opt-in confirmation
@@ -1431,39 +1433,11 @@ export default function InkNotebookView({
     [highlightedTarget, pageRecognitionByPage, pagesState, resolveStorageKey],
   );
 
-  const handleRunNotebookSearch = useCallback(
-    async (e?: FormEvent) => {
-      if (e) e.preventDefault();
-      const q = searchQuery.trim();
-      if (!q) {
-        setSearchHits([]);
-        setSearchError(null);
-        setSearchExecuted(false);
-        return;
-      }
-      setSearchLoading(true);
-      setSearchError(null);
-      try {
-        const res = await api.searchNotes({
-          query: q,
-          vaults: [vaultId],
-          path,
-          limit: 20,
-        });
-        setSearchHits(res.results);
-        setSearchExecuted(true);
-      } catch (err) {
-        setSearchError(err instanceof Error ? err.message : 'Search failed.');
-        setSearchHits([]);
-      } finally {
-        setSearchLoading(false);
-      }
-    },
-    [api, vaultId, path, searchQuery],
-  );
-
   const handleSelectNotebookSearchHit = useCallback(
-    (hit: NoteSearchHit) => {
+    (hit: NoteSearchHit, index?: number) => {
+      if (typeof index === 'number') {
+        setSearchActiveIndex(index);
+      }
       const targetPage = hit.inkMatch?.page;
       if (targetPage && targetPage >= 1 && targetPage <= effectivePageCount) {
         scrollToPage(targetPage, { fromPage: currentPage });
@@ -1479,6 +1453,84 @@ export default function InkNotebookView({
       }
     },
     [effectivePageCount, scrollToPage, currentPage],
+  );
+
+  const handleStepSearchHit = useCallback(
+    (delta: -1 | 1) => {
+      if (searchHits.length === 0) return;
+      const nextIndex = (searchActiveIndex + delta + searchHits.length) % searchHits.length;
+      const hit = searchHits[nextIndex];
+      if (hit) {
+        handleSelectNotebookSearchHit(hit, nextIndex);
+      }
+    },
+    [searchHits, searchActiveIndex, handleSelectNotebookSearchHit],
+  );
+
+  const handleChangeSearchQuery = useCallback((next: string) => {
+    setSearchQuery(next);
+    setSearchError(null);
+    if (!next.trim()) {
+      setSearchHits([]);
+      setSearchActiveIndex(0);
+      setSearchExecuted(false);
+      setSearchLastQuery('');
+    }
+  }, []);
+
+  const handleRunNotebookSearch = useCallback(
+    async (e?: FormEvent) => {
+      if (e) e.preventDefault();
+      const q = searchQuery.trim();
+      if (!q) {
+        setSearchHits([]);
+        setSearchActiveIndex(0);
+        setSearchError(null);
+        setSearchExecuted(false);
+        setSearchLastQuery('');
+        return;
+      }
+      // Pressing Enter/Find again on the same executed query steps to the next match.
+      if (q === searchLastQuery && searchExecuted && searchHits.length > 0 && !searchLoading) {
+        handleStepSearchHit(1);
+        return;
+      }
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const res = await api.searchNotes({
+          query: q,
+          vaults: [vaultId],
+          path,
+          limit: 20,
+        });
+        setSearchLastQuery(q);
+        setSearchHits(res.results);
+        setSearchActiveIndex(0);
+        setSearchExecuted(true);
+        if (res.results.length > 0) {
+          handleSelectNotebookSearchHit(res.results[0]!, 0);
+        }
+      } catch (err) {
+        setSearchError(err instanceof Error ? err.message : 'Search failed.');
+        setSearchHits([]);
+        setSearchActiveIndex(0);
+      } finally {
+        setSearchLoading(false);
+      }
+    },
+    [
+      api,
+      vaultId,
+      path,
+      searchQuery,
+      searchLastQuery,
+      searchExecuted,
+      searchHits.length,
+      searchLoading,
+      handleStepSearchHit,
+      handleSelectNotebookSearchHit,
+    ],
   );
 
   // Report active page context for the AI composer chip & clear on unmount
@@ -3093,69 +3145,6 @@ export default function InkNotebookView({
         </div>
       )}
 
-      {/* PA-298: Inline notebook handwriting search popover */}
-      {searchOpen && (
-        <div className="ink-nb-search-popover" data-testid="ink-nb-search-popover">
-          <form className="ink-nb-search-bar" onSubmit={(e) => void handleRunNotebookSearch(e)}>
-            <input
-              type="search"
-              className="ink-nb-search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search recognized handwriting in this notebook…"
-              aria-label="Search notebook handwriting"
-              data-testid="ink-nb-search-input"
-              autoFocus
-            />
-            <button
-              type="submit"
-              className="notes-btn small primary"
-              disabled={searchLoading || !searchQuery.trim()}
-              data-testid="ink-nb-search-submit"
-            >
-              {searchLoading ? 'Searching…' : 'Find'}
-            </button>
-            <button
-              type="button"
-              className="notes-btn small"
-              onClick={() => setSearchOpen(false)}
-              aria-label="Close notebook search"
-            >
-              Close
-            </button>
-          </form>
-          {searchError && (
-            <div className="ink-nb-search-status error" role="alert">
-              {searchError}
-            </div>
-          )}
-          {searchExecuted && !searchLoading && searchHits.length === 0 && !searchError && (
-            <div className="ink-nb-search-status" data-testid="ink-nb-search-empty">
-              No matching recognized handwriting found in this notebook.
-            </div>
-          )}
-          {searchHits.length > 0 && (
-            <ul className="ink-nb-search-results" role="list" data-testid="ink-nb-search-results">
-              {searchHits.map((hit, idx) => (
-                <li key={`${hit.path}:${hit.ordinal}:${idx}`}>
-                  <button
-                    type="button"
-                    className="ink-nb-search-hit"
-                    data-testid="ink-nb-search-hit"
-                    onClick={() => handleSelectNotebookSearchHit(hit)}
-                  >
-                    <span>{hit.inkMatch?.summary ?? hit.snippet}</span>
-                    {hit.inkMatch?.page && (
-                      <span className="ink-nb-search-hit-page">p.{hit.inkMatch.page}</span>
-                    )}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-
       {/* Main body: optional Thumbnail Strip + Virtualized Scroll Viewport */}
       <div className="ink-nb-body">
         {thumbsOpen && (
@@ -3317,15 +3306,21 @@ export default function InkNotebookView({
           )}
         </div>
 
-        {/* PA-302: Floating round Start-Menu launcher + horizontal slide-out action bar */}
+        {/* PA-302: Floating round Start-Menu launcher + horizontal slide-out action bar (expands to 2 rows in-place for Search) */}
         <InkFloatingActionBar
           open={fabOpen}
           onToggleOpen={() => {
-            setFabOpen((v) => !v);
+            setFabOpen((v) => {
+              if (v) setSearchOpen(false);
+              return !v;
+            });
             setActiveSlotPopover(null);
             setStickerTrayOpen(false);
           }}
-          onClose={() => setFabOpen(false)}
+          onClose={() => {
+            setFabOpen(false);
+            setSearchOpen(false);
+          }}
           launcherRef={fabLauncherRef}
           calendarBtnRef={calendarBtnRef}
           showToday={isPlanner || todayPage !== null}
@@ -3354,10 +3349,25 @@ export default function InkNotebookView({
           }}
           searchOpen={searchOpen}
           onToggleSearch={() => {
+            setFabOpen(true);
             setSearchOpen((v) => !v);
             setStickerTrayOpen(false);
             setCalendarOpen(false);
             setActiveSlotPopover(null);
+          }}
+          search={{
+            query: searchQuery,
+            onChangeQuery: handleChangeSearchQuery,
+            loading: searchLoading,
+            executed: searchExecuted,
+            error: searchError,
+            hits: searchHits,
+            activeIndex: searchActiveIndex,
+            onSubmit: (e) => void handleRunNotebookSearch(e),
+            onPrev: () => handleStepSearchHit(-1),
+            onNext: () => handleStepSearchHit(1),
+            onSelectHit: (hit, idx) => handleSelectNotebookSearchHit(hit, idx),
+            onCloseSearch: () => setSearchOpen(false),
           }}
           calendarOpen={calendarOpen}
           onToggleCalendar={() => {

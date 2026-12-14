@@ -374,5 +374,78 @@ describe('PA-302: Goodnotes single-row toolbar, customizable slots, status bar n
       expect(openHtml).toContain('Snap shapes');
       expect(openHtml).toContain('data-testid="ink-nb-fab-extra-template"');
     });
+
+    it('expands InkFloatingActionBar in-place into 2 rows with search input, match count, and prev/next controls when Search is active', () => {
+      const twoRowHtml = renderToStaticMarkup(
+        <InkFloatingActionBar
+          open={true}
+          onToggleOpen={vi.fn()}
+          onClose={vi.fn()}
+          searchOpen={true}
+          onToggleSearch={vi.fn()}
+          search={{
+            query: 'roadmap',
+            onChangeQuery: vi.fn(),
+            loading: false,
+            executed: true,
+            error: null,
+            hits: [
+              {
+                vaultId: 'v1',
+                vault: 'Notes',
+                path: 'Planner.ink.md',
+                kind: 'text',
+                version: '1',
+                ordinal: 0,
+                location: 'page 4',
+                score: 1,
+                matchType: 'keyword',
+                snippet: 'Q1 roadmap',
+                inkMatch: { page: 4, groupId: 'g1', summary: 'Q1 roadmap', matchedText: 'roadmap' },
+              },
+              {
+                vaultId: 'v1',
+                vault: 'Notes',
+                path: 'Planner.ink.md',
+                kind: 'text',
+                version: '1',
+                ordinal: 1,
+                location: 'page 9',
+                score: 0.9,
+                matchType: 'keyword',
+                snippet: 'Q2 roadmap',
+                inkMatch: { page: 9, groupId: 'g2', summary: 'Q2 roadmap', matchedText: 'roadmap' },
+              },
+            ],
+            activeIndex: 0,
+            onSubmit: vi.fn(),
+            onPrev: vi.fn(),
+            onNext: vi.fn(),
+            onSelectHit: vi.fn(),
+            onCloseSearch: vi.fn(),
+          }}
+          calendarOpen={false}
+          onToggleCalendar={vi.fn()}
+          onOpenExport={vi.fn()}
+          touchDraw={false}
+          onToggleTouchDraw={vi.fn()}
+          shapeSnapEnabled={true}
+          onToggleShapeSnap={vi.fn()}
+        />,
+      );
+
+      expect(twoRowHtml).toContain('ink-nb-fab-pill is-open is-two-row');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-popover"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-input"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-submit"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-prev"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-next"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-list-toggle"');
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-close"');
+      expect(twoRowHtml).toContain('1/2 · p.4');
+      // Bottom action row remains visible with Search marked active
+      expect(twoRowHtml).toContain('data-testid="ink-nb-search-btn"');
+      expect(twoRowHtml).toContain('ink-nb-fab-actions-row');
+    });
   });
 });
