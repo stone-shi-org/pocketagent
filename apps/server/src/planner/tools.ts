@@ -130,6 +130,25 @@ import {
 import type { NotesLinkIndexService } from '../notes/link-index.js';
 import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
+import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
+import type { NotesVaultConfigService } from '../notes/vault-config.js';
+import type { ClipartGenerateService } from '../clipart/generate.js';
+import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
+import {
+  executeAddNotebookTextBoxTool,
+  executeGenerateStickerTool,
+  executeGetPlannerLayoutTool,
+  executeListHolidaysTool,
+  executePlaceStickersTool,
+  executeRenderInkPageTool,
+  executeSearchStickersTool,
+  prepareAddNotebookTextBoxApproval,
+  prepareGenerateStickerApproval,
+  preparePlaceStickersApproval,
+  type NotebookPlacementApprovalPreview,
+  type StickerGenerateApprovalPreview,
+} from './ink-notebook-tools.js';
+import { STICKER_OCCASIONS, STICKER_STYLE_PRESETS } from '@pocketagent/protocol';
 import {
   formatDocReadText,
   previewAndApplyDocxEdits,
@@ -406,6 +425,15 @@ export interface PlannerToolDeps {
   notesTasks?: NotesTaskIndexService;
   /** PA-284 (Notes Annotations 4/5): personal non-destructive note annotations store. */
   noteAnnotations?: NoteAnnotationsService;
+  /** PA-297 (Ink Notebooks 2): PDF-backed ink notebooks, page dates, and layout regions. */
+  notesInkNotebooks?: NotesInkNotebookService;
+  /** PA-297 (Ink Notebooks 2): Per-vault config (e.g. default holiday regions). */
+  notesVaultConfig?: NotesVaultConfigService;
+  /** PA-297 (Ink Notebooks 2): Host-wide shared sticker/clipart library. */
+  clipart?: ClipartService;
+  /** PA-299 (Ink Notebooks 4): AI sticker generation using configured `image`-capable model. */
+  clipartGenerate?: ClipartGenerateService;
+  stickerAutoTagger?: StickerAutoTagger | null;
   /** PA-198: review-loop orchestration ledger and server-side guards. */
   reviewLoop?: ReviewLoopService | null;
   /** PA-200: epic orchestration ledger and server-side guards. */
@@ -1697,6 +1725,14 @@ function resolveNotesVaultForTool(
       'Pass `vault` to specify which vault to use.',
   };
 }
+
+export {
+  prepareAddNotebookTextBoxApproval,
+  prepareGenerateStickerApproval,
+  preparePlaceStickersApproval,
+  type NotebookPlacementApprovalPreview,
+  type StickerGenerateApprovalPreview,
+};
 
 export interface NoteAnnotationApprovalPreview {
   vaultId: string;
@@ -7313,6 +7349,241 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
     },
   },
+  {
+    name: 'search_stickers',
+    description:
+      'Search the host-wide shared sticker/clipart library by keyword query, controlled occasion slug ' +
+      `(e.g. ${STICKER_OCCASIONS.slice(0, 12).join(', ')}, ...), or category. Read-only; returns sticker metadata ` +
+      'and thumbnails.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional keyword search matching name, description, or tags.' },
+        occasion: {
+          type: 'string',
+          enum: [...STICKER_OCCASIONS],
+          description: 'Optional controlled holiday/event occasion slug.',
+        },
+        category: {
+          type: 'string',
+          description: 'Optional category (e.g. holiday, travel, weather, food, activity, mood, icon, planning).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max stickers to return (1..50, default 20).',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    execute(deps, args) {
+      return executeSearchStickersTool(deps, args);
+    },
+  },
+  {
+    name: 'list_holidays',
+    description:
+      'Return deterministic holiday dates for a given year and regions (defaulting to US + Chinese traditional ' +
+      'lunisolar holidays: ["US", "CN-TRAD"]). Each holiday maps to its controlled `occasion` slug so you never ' +
+      'have to guess movable dates like Easter, Thanksgiving, Lunar New Year, or Mid-Autumn Festival.',
+    parameters: {
+      type: 'object',
+      properties: {
+        year: { type: 'number', description: '4-digit Gregorian year (e.g. 2027).' },
+        regions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional region codes (e.g. ["US", "CN-TRAD"], "GB", "CA", "JP"). Defaults to vault/host setting.',
+        },
+        includeObservances: {
+          type: 'boolean',
+          description: 'Include observances such as Valentines, Easter, Halloween, Lantern Festival (default true).',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID to read default holiday regions from.' },
+      },
+      required: ['year'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    execute(deps, args) {
+      return executeListHolidaysTool(deps, args);
+    },
+  },
+  {
+    name: 'get_planner_layout',
+    description:
+      'Inspect a PDF-backed ink notebook page or date/view and return its page number, size in pt, detected date, ' +
+      'and layout regions (day-cell, week-row, month-block, time-slot, section) with bounding rects and label rects.',
+    parameters: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Vault-relative path to the .ink.md notebook.' },
+        page: { type: 'number', description: 'Optional 1-based page number.' },
+        date: { type: 'string', description: 'Optional ISO date (YYYY-MM-DD, YYYY-MM, YYYY-Www, or YYYY).' },
+        view: {
+          type: 'string',
+          enum: ['day', 'week', 'month', 'year', 'other'],
+          description: 'Optional planner view kind when resolving a date (e.g. "year" to find the year-view day cell).',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID.' },
+      },
+      required: ['notebook'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    execute(deps, args) {
+      return executeGetPlannerLayoutTool(deps, args);
+    },
+  },
+  {
+    name: 'render_ink_page',
+    description:
+      'Render one page of a PDF-backed ink notebook as a size-capped PNG (PDF background + ink strokes + placed stickers + text boxes). ' +
+      'Read-only. The image is kept in memory for the current turn only and is never logged or persisted to transcripts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Vault-relative path to the .ink.md notebook.' },
+        page: { type: 'number', description: 'Optional 1-based page number.' },
+        date: { type: 'string', description: 'Optional ISO date (YYYY-MM-DD, YYYY-MM, YYYY-Www, or YYYY).' },
+        view: {
+          type: 'string',
+          enum: ['day', 'week', 'month', 'year', 'other'],
+          description: 'Optional planner view kind when resolving a date.',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID.' },
+        maxDimPx: {
+          type: 'integer',
+          description: 'Optional max width/height in pixels (256..1600, default 1200).',
+        },
+      },
+      required: ['notebook'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    execute(deps, args) {
+      return executeRenderInkPageTool(deps, args);
+    },
+  },
+  {
+    name: 'place_stickers',
+    description:
+      'Propose placing one or more stickers onto a PDF-backed ink notebook by date or page. ' +
+      'Batched into a single user approval card with a page preview; never draws strokes. ' +
+      'Automatically avoids printed day numbers and existing ink/stickers when anchor="auto".',
+    parameters: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Vault-relative path to the .ink.md notebook.' },
+        placements: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 100,
+          items: {
+            type: 'object',
+            properties: {
+              date: { type: 'string', description: 'Target ISO date YYYY-MM-DD (or omit when page is set).' },
+              page: { type: 'number', description: 'Optional explicit 1-based page number.' },
+              view: {
+                type: 'string',
+                enum: ['year', 'month', 'week', 'day'],
+                description: 'Target planner view (e.g. "year", "month", "week", "day").',
+              },
+              stickerId: { type: 'string', description: 'Sticker ID from search_stickers.' },
+              anchor: {
+                type: 'string',
+                enum: ['auto', 'corner', 'beside-number'],
+                description: 'Placement strategy inside the cell (default "auto").',
+              },
+              size: {
+                type: 'string',
+                enum: ['auto', 'small', 'medium'],
+                description: 'Size scaling relative to the cell (default "auto").',
+              },
+            },
+            required: ['stickerId'],
+            additionalProperties: false,
+          },
+          description: 'Array of sticker placements for this batched approval.',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID.' },
+      },
+      required: ['notebook', 'placements'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executePlaceStickersTool(deps, args);
+    },
+  },
+  {
+    name: 'add_notebook_text_box',
+    description:
+      'Propose adding a plain text box onto a PDF-backed ink notebook page by date, page, or region label ' +
+      '(e.g. "TO DO", "12:00"). Requires user approval with a page preview and is undoable in one turn.',
+    parameters: {
+      type: 'object',
+      properties: {
+        notebook: { type: 'string', description: 'Vault-relative path to the .ink.md notebook.' },
+        text: { type: 'string', description: 'Plain text content to place inside the text box.' },
+        date: { type: 'string', description: 'Target ISO date YYYY-MM-DD (or omit when page is set).' },
+        page: { type: 'number', description: 'Optional explicit 1-based page number.' },
+        view: {
+          type: 'string',
+          enum: ['year', 'month', 'week', 'day'],
+          description: 'Optional planner view kind.',
+        },
+        region: {
+          type: 'string',
+          description: 'Optional section heading or time slot label (e.g. "TO DO", "12:00").',
+        },
+        vault: { type: 'string', description: 'Optional Notes vault name or ID.' },
+      },
+      required: ['notebook', 'text'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executeAddNotebookTextBoxTool(deps, args);
+    },
+  },
+  {
+    name: 'generate_sticker',
+    description:
+      'Generate a new sticker with the configured Sticker image model and add it to the host-wide shared library ' +
+      'with full metadata (occasions, category, tags, ai-generated). Always requires user approval because it incurs ' +
+      'image generation cost and adds to the shared library. The returned sticker ID can be used immediately in ' +
+      'search_stickers or place_stickers in the same turn.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Description of the single sticker subject to generate (e.g. "festive red Lunar New Year lantern").',
+        },
+        style: {
+          type: 'string',
+          enum: [...STICKER_STYLE_PRESETS],
+          description: 'Visual style preset: flat-sticker (default), line-icon, watercolor, or emoji.',
+        },
+        occasions: {
+          type: 'array',
+          items: { type: 'string', enum: [...STICKER_OCCASIONS] },
+          description: 'Optional controlled occasion slugs to tag the generated sticker with.',
+        },
+        removeBackground: {
+          type: 'boolean',
+          description: 'Optional background removal for raster output (default true).',
+        },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executeGenerateStickerTool(deps, args);
+    },
+  },
 ];
 
 /**
@@ -8898,6 +9169,10 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'get_backlinks',
   'query_tasks',
   'list_note_annotations',
+  'search_stickers',
+  'list_holidays',
+  'get_planner_layout',
+  'render_ink_page',
   'grep_files',
   'find_files',
   'get_current_time',

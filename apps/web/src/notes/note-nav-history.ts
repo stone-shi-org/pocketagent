@@ -237,6 +237,9 @@ export function removeHistoryPaths(
 
 function stripMarkdownSuffix(name: string): string {
   const lower = name.toLowerCase();
+  if (lower.endsWith('.ink.md') && name.length > 7) {
+    return name.slice(0, -7);
+  }
   if (lower.endsWith('.markdown') && name.length > 9) {
     return name.slice(0, -9);
   }

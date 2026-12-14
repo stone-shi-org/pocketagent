@@ -106,7 +106,12 @@ export type IconName =
   | 'settings'
   | 'columns'
   | 'arrow-left-right'
-  | 'arrow-up-down';
+  | 'arrow-up-down'
+  | 'notebook'
+  | 'hand'
+  | 'lasso'
+  | 'scissors'
+  | 'panel-left';
 
 interface Props {
   name: IconName;
@@ -909,6 +914,50 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M17 20V4" />
       <path d="m3 8 4-4 4 4" />
       <path d="M7 4v16" />
+    </>
+  ),
+  // PA-296: Bound ink notebook icon (distinct from plain Markdown file icon).
+  notebook: (
+    <>
+      <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" />
+      <path d="M8 7h6" />
+      <path d="M8 11c1.2-.8 2.4.8 3.6 0s2.4-.8 3.4 0" />
+    </>
+  ),
+  // PA-296: Hand / Navigate & follow-links tool.
+  hand: (
+    <>
+      <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2" />
+      <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2" />
+      <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" />
+      <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+    </>
+  ),
+  // PA-296: Freehand lasso selection tool.
+  lasso: (
+    <>
+      <path d="M7 22a5 5 0 0 1-2-4" />
+      <path d="M7 16.93c.96.43 1.96.74 2.99.91" />
+      <path d="M3.34 14A6.8 6.8 0 0 1 2 10c0-4.42 4.48-8 10-8s10 3.58 10 8a7.19 7.19 0 0 1-.33 2" />
+      <path d="M5 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
+      <path d="M14.33 22h-.09a.35.35 0 0 1-.24-.32v-10a.34.34 0 0 1 .33-.34c.08 0 .15.03.21.08l7.34 6a.33.33 0 0 1-.21.59h-4.49l-2.57 3.85a.35.35 0 0 1-.28.14z" />
+    </>
+  ),
+  // PA-296: Partial stroke-splitting eraser icon.
+  scissors: (
+    <>
+      <circle cx="6" cy="6" r="3" />
+      <path d="M8.12 8.12 12 12" />
+      <path d="M20 4 8.12 15.88" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M14.8 14.8 20 20" />
+    </>
+  ),
+  // PA-296: Page thumbnail strip toggle.
+  'panel-left': (
+    <>
+      <rect width="18" height="18" x="3" y="3" rx="2" />
+      <path d="M9 3v18" />
     </>
   ),
 };

@@ -717,7 +717,8 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         request.url.startsWith('/h/') ||
         request.url.startsWith('/assets/') ||
         request.url.startsWith('/excalidraw-assets/') ||
-        request.url.startsWith('/icon-packs/')
+        request.url.startsWith('/icon-packs/') ||
+        request.url.startsWith('/pdfjs-assets/')
       ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }

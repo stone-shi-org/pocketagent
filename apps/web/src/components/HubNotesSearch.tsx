@@ -6,6 +6,7 @@ import type {
 import { ApiError } from '../api/client.js';
 import { searchHubNotes } from '../api/hub.js';
 import { findHostByManageId, hostDotClass, type HostRecord } from '../hosts/host-status.js';
+import { emitVaultNoteOpenIntent } from '../notes/vault-sidebar-bus.js';
 import { getCachedVaultIcons } from '../notes/vault-icons-store.js';
 import { Icon } from './Icon.js';
 import { VaultIcon } from './VaultIcon.js';
@@ -176,6 +177,17 @@ export function HubNotesSearch({
     e.preventDefault();
     const record = findHostByManageId(hosts, hit.host);
     const routingHostId = record?.endpoint.id ?? hit.host;
+    if (hit.inkMatch?.page) {
+      emitVaultNoteOpenIntent({
+        hostId: routingHostId,
+        vaultId: hit.vaultId,
+        path: hit.path,
+        mode: 'permanent',
+        page: hit.inkMatch.page,
+        ...(hit.inkMatch.date ? { date: hit.inkMatch.date } : {}),
+        ...(hit.inkMatch.groupId ? { highlightGroupId: hit.inkMatch.groupId } : {}),
+      });
+    }
     onOpenNote(routingHostId, hit.vaultId, hit.path);
   };
 
@@ -390,9 +402,13 @@ export function HubNotesSearch({
                                     {Math.round(hit.score * 100)}%
                                   </span>
                                 </div>
-                                {hit.snippet && (
+                                {hit.inkMatch?.summary ? (
+                                  <p className="hub-notes-hit-snippet hub-notes-hit-ink-context">
+                                    {hit.inkMatch.summary}
+                                  </p>
+                                ) : hit.snippet ? (
                                   <p className="hub-notes-hit-snippet">{hit.snippet}</p>
-                                )}
+                                ) : null}
                               </a>
                             );
                           })}

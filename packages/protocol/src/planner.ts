@@ -1008,6 +1008,18 @@ export const PlannerSettingsDto = z.object({
    */
   titleModelId: z.string().nullable().optional(),
   /**
+   * PA-298: the image-capable model (`PlannerModel.id`) used for ink notebook
+   * handwriting recognition when explicitly enabled on a Notes vault.
+   * Null disables recognition host-wide.
+   */
+  handwritingModelId: z.string().nullable().optional(),
+  /**
+   * PA-299: the image-generation model (`PlannerModel.id`, capability `image`)
+   * used to generate AI stickers for the shared clipart library.
+   * Null disables AI sticker generation.
+   */
+  stickerImageModelId: z.string().nullable().optional(),
+  /**
    * PA-244: the model (`PlannerModel.id`) used for model-backed inline prompt
    * continuation (`POST /api/complete`) when phases 1-2 (history, frecency,
    * n-gram, vocabulary) have nothing to show. Must belong to a non-subscription
@@ -1116,6 +1128,10 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-165: see `PlannerSettingsDto.titleModelId`. `null` (or `''`) means
       "same as the chat". */
   titleModelId: z.string().max(200).nullable().optional(),
+  /** PA-298: see `PlannerSettingsDto.handwritingModelId`. Must be an image-capable chat model. */
+  handwritingModelId: z.string().max(200).nullable().optional(),
+  /** PA-299: see `PlannerSettingsDto.stickerImageModelId`. Must be a model with the `image` capability. */
+  stickerImageModelId: z.string().max(200).nullable().optional(),
   /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. `null` (or `''`)
       disables model-backed inline completion. Subscription providers are
       refused with 400. */
@@ -1424,6 +1440,8 @@ export type PlannerToolApprovalChoice = z.infer<typeof PlannerToolApprovalChoice
 
 export const ResolvePlannerApprovalRequest = z.object({
   decision: PlannerToolApprovalChoice,
+  /** PA-297: Optional 0-based indices kept when approving a batched `place_stickers` call. */
+  selectedPlacementIndices: z.array(z.number().int().nonnegative()).max(200).optional(),
 });
 export type ResolvePlannerApprovalRequest = z.infer<typeof ResolvePlannerApprovalRequest>;
 
@@ -1929,6 +1947,8 @@ export const DocWorkspace = z.object({
   indexStatus: DocWorkspaceIndexStatus.optional(),
   watcherStatus: VaultWatcherStatus.optional(),
   autoApproveEdits: z.boolean(),
+  /** PA-298: Per-vault opt-in for ink handwriting recognition (OFF by default). */
+  handwritingRecognitionEnabled: z.boolean().optional(),
   inboxDir: z.string(),
   hasBrief: z.boolean().optional(),
   versionStoreAvailable: z.boolean().optional(),
@@ -1948,6 +1968,7 @@ export const CreateDocWorkspaceRequest = z.object({
   indexEnabled: z.boolean().optional(),
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
+  handwritingRecognitionEnabled: z.boolean().optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type CreateDocWorkspaceRequest = z.infer<typeof CreateDocWorkspaceRequest>;
@@ -1959,6 +1980,7 @@ export const UpdateDocWorkspaceRequest = z.object({
   indexEnabled: z.boolean().optional(),
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
+  handwritingRecognitionEnabled: z.boolean().optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type UpdateDocWorkspaceRequest = z.infer<typeof UpdateDocWorkspaceRequest>;

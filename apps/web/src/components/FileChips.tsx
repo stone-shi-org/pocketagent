@@ -141,8 +141,9 @@ export function PendingNoteContextChips({
   const showNoteChip = Boolean(context.notePath && context.includeNotePath);
   const showRestore = Boolean(context.notePath && !context.includeNotePath && onRestoreNote);
   const showSelectionChip = Boolean(context.includeSelection && context.selection && context.selection.text.length > 0);
+  const nbPage = context.includeNotePath ? context.notebookPage ?? null : null;
 
-  if (!showNoteChip && !showRestore && !showSelectionChip) return null;
+  if (!showNoteChip && !showRestore && !showSelectionChip && !nbPage) return null;
 
   const sel = showSelectionChip ? context.selection! : null;
   const selLabel = sel ? formatSelectionChipLabel(sel) : '';
@@ -208,6 +209,23 @@ export function PendingNoteContextChips({
             )}
           </span>
         )}
+        {nbPage && (
+          <span
+            className="file-chip ready note-context-chip note-page-chip"
+            data-testid="pending-notebook-page-chip"
+            title={`Current planner page attached: page ${nbPage.page}${nbPage.date ? ` (${nbPage.date})` : ''}`}
+          >
+            <span className="file-chip-link">
+              <Icon name="calendar" size={14} />
+              <span className="file-chip-name">Page {nbPage.page}</span>
+              {(nbPage.date || nbPage.view) && (
+                <span className="file-chip-detail">
+                  {[nbPage.date, nbPage.view].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </span>
+          </span>
+        )}
         {showRestore && context.notePath && onRestoreNote && (
           <button
             type="button"
@@ -257,10 +275,11 @@ export function SentNoteContextChips({
 }): JSX.Element | null {
   const [selectionOpen, setSelectionOpen] = useState(false);
 
-  if (!context.notePath && !context.selection) return null;
+  if (!context.notePath && !context.selection && !context.notebookPage) return null;
   const sel = context.selection;
   const selLabel = sel ? formatSelectionChipLabel(sel) : '';
   const noteDir = context.notePath ? noteDirname(context.notePath) : null;
+  const nbPage = context.notebookPage ?? null;
 
   return (
     <div className="note-context-sent-wrap">
@@ -285,6 +304,19 @@ export function SentNoteContextChips({
                 {noteDir && <span className="file-chip-detail">{noteDir}</span>}
               </span>
             )}
+          </span>
+        )}
+        {nbPage && (
+          <span className="file-chip note-context-chip note-page-chip" title={`Planner page ${nbPage.page}`}>
+            <span className="file-chip-link">
+              <Icon name="calendar" size={14} />
+              <span className="file-chip-name">Page {nbPage.page}</span>
+              {(nbPage.date || nbPage.view) && (
+                <span className="file-chip-detail">
+                  {[nbPage.date, nbPage.view].filter(Boolean).join(' · ')}
+                </span>
+              )}
+            </span>
           </span>
         )}
         {sel && (

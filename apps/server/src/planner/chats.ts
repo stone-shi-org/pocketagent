@@ -78,6 +78,11 @@ import type { CronService } from '../cron/index.js';
 import type { NotesLinkIndexService } from '../notes/link-index.js';
 import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
+import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
+import type { NotesVaultConfigService } from '../notes/vault-config.js';
+import { createPlannerStickerAutoTagger } from '../clipart/auto-tag.js';
+import type { ClipartGenerateService } from '../clipart/generate.js';
+import type { ClipartService } from '../clipart/index.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
@@ -186,9 +191,12 @@ import {
   PLANNER_TOOLS,
   findPlannerTool,
   lastMessageSummary,
+  prepareAddNotebookTextBoxApproval,
   prepareArtifactCreateApproval,
   prepareDocEditApproval,
+  prepareGenerateStickerApproval,
   prepareNoteAnnotationCreateApproval,
+  preparePlaceStickersApproval,
   prepareSheetEditApproval,
   toOpenAiToolSpecs,
   type PlannerToolDefinition,
@@ -348,7 +356,14 @@ export function basePlannerSystemPrompt(
                   'to inspect linked and unlinked mentions pointing to a note, query_tasks(query?, vault?, limit?) ' +
                   'to search indexed Markdown tasks across the vault, list_note_annotations(vault?, path?, kind?, limit?) ' +
                   'to read personal annotations on a note or vault, and create_note_annotation(path, quote, kind, ...) ' +
-                  'to propose a non-destructive personal annotation anchored to an exact quote from the note.',
+                  'to propose a non-destructive personal annotation anchored to an exact quote from the note. ' +
+                  'For PDF-backed ink notebooks (.ink.md), use list_holidays(year, regions?) for deterministic holiday dates, ' +
+                  'search_stickers(query?, occasion?, category?) to find stickers, get_planner_layout(notebook, page|date, view?) ' +
+                  'to inspect planner regions, render_ink_page(notebook, page|date, view?) to visually inspect a rendered page PNG ' +
+                  '(ephemeral for the turn only), generate_sticker(prompt, style, occasions?) to propose generating a new AI sticker ' +
+                  'into the shared library when search_stickers has no match (approval-gated; result is immediately usable by ' +
+                  'place_stickers in the same turn), and place_stickers / add_notebook_text_box to propose approval-gated sticker or ' +
+                  'text box placements by date (never draw strokes).',
                 `- ${DASHBOARD_AGENT_FORMAT_GUIDE}`,
               ]
             : []),
@@ -573,6 +588,14 @@ export interface PlannerChatServiceOptions {
   notesTasks?: NotesTaskIndexService;
   /** PA-284 (Notes Annotations 4/5): Personal non-destructive note annotations store. */
   noteAnnotations?: NoteAnnotationsService;
+  /** PA-297 (Ink Notebooks 2): PDF-backed ink notebooks, dates, and layout regions. */
+  notesInkNotebooks?: NotesInkNotebookService;
+  /** PA-297 (Ink Notebooks 2): Per-vault config (e.g. default holiday regions). */
+  notesVaultConfig?: NotesVaultConfigService;
+  /** PA-297 (Ink Notebooks 2): Host-wide shared clipart/sticker library. */
+  clipart?: ClipartService;
+  /** PA-299 (Ink Notebooks 4): AI sticker generation using configured `image`-capable model. */
+  clipartGenerate?: ClipartGenerateService;
   sessions: SessionManager;
   worktrees: WorktreeService;
   historyDeps: SessionHistoryDeps;
@@ -4260,6 +4283,7 @@ export class PlannerChatService {
     chatId: string,
     approvalId: string,
     choice: PlannerToolApprovalChoice,
+    opts?: { selectedPlacementIndices?: number[] },
   ): AsyncGenerator<AgentEvent> {
     const pending = this.pendingTurns.get(approvalId);
     // PA-178: a browser handoff is answered with Done/Cancel, never with an
@@ -4272,7 +4296,14 @@ export class PlannerChatService {
     // a crafted request cannot remember a target-scoped dispatch fleet-wide.
     const pendingCall = pending.kind === 'live' ? pending.call : pending.toolCalls[pending.index];
     if (pendingCall && (choice === 'allow_workspace' || choice === 'allow_global')) {
-      const allowed = this.effectiveMcpToolIdentity(pending.workspaceId, pendingCall)?.rememberScopes;
+      const mcpAllowed = this.effectiveMcpToolIdentity(pending.workspaceId, pendingCall)?.rememberScopes;
+      const builtInDisallowed =
+        pendingCall.function.name === 'place_stickers' ||
+        pendingCall.function.name === 'add_notebook_text_box' ||
+        pendingCall.function.name === 'generate_sticker'
+          ? ([] as const)
+          : undefined;
+      const allowed = mcpAllowed ?? builtInDisallowed;
       const wanted = choice === 'allow_workspace' ? 'workspace' : 'global';
       if (allowed !== undefined && !allowed.includes(wanted)) {
         throw new PlannerChatError(
@@ -4309,6 +4340,7 @@ export class PlannerChatService {
         call,
         choice,
         abortController.signal,
+        opts,
       );
 
       // PA-96: a live call has no continuation to resume — Gemini drives its
@@ -4536,6 +4568,7 @@ export class PlannerChatService {
     call: PlannerLlmToolCall,
     choice: PlannerToolApprovalChoice,
     signal?: AbortSignal,
+    opts?: { selectedPlacementIndices?: number[] },
   ): AsyncGenerator<AgentEvent> {
     // Re-resolved rather than remembered: a tool disabled while the approval
     // sat waiting is refused now, whatever the human says.
@@ -4589,7 +4622,16 @@ export class PlannerChatService {
       decision: 'allow',
       message: scopeMessage(choice),
     });
-    const result = await this.executeTool(tool, call.function.arguments, chat, signal, call.id);
+    const result = await this.executeTool(
+      tool,
+      call.function.arguments,
+      chat,
+      signal,
+      call.id,
+      call.function.name === 'place_stickers' && opts?.selectedPlacementIndices
+        ? { approvedPlacementIndices: opts.selectedPlacementIndices }
+        : undefined,
+    );
     yield* this.emit(workspacePath, chat.id, toolResultEvent(call.id, result));
   }
 
@@ -5623,6 +5665,14 @@ export class PlannerChatService {
     if (this.isArtifactsOperation(chat, tool.name, prepared.args)) {
       return { kind: 'run', tool };
     }
+    if (
+      !mcpIdentity &&
+      (tool.name === 'place_stickers' ||
+        tool.name === 'add_notebook_text_box' ||
+        tool.name === 'generate_sticker')
+    ) {
+      return { kind: 'needs_approval', tool, mcpIdentity: null };
+    }
     // PA-134: a chat pre-approved by its unattended trigger
     // (`skipToolApprovalsEnabled`, a webhook or a Telegram pairing) is *not*
     // pre-approved to reach other machines. That trigger's decision was about
@@ -6099,7 +6149,10 @@ export class PlannerChatService {
       name !== 'create_sheet' &&
       name !== 'create_doc' &&
       name !== 'export_pdf' &&
-      name !== 'create_note_annotation'
+      name !== 'create_note_annotation' &&
+      name !== 'place_stickers' &&
+      name !== 'add_notebook_text_box' &&
+      name !== 'generate_sticker'
     ) {
       return args;
     }
@@ -6109,6 +6162,45 @@ export class PlannerChatService {
     if (!prepared.ok) return args;
     try {
       const deps = this.buildToolDeps(chat, signal, call.id);
+      if (name === 'place_stickers') {
+        const prep = await preparePlaceStickersApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _notebookPlacementPreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
+      if (name === 'add_notebook_text_box') {
+        const prep = await prepareAddNotebookTextBoxApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _notebookPlacementPreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
+      if (name === 'generate_sticker') {
+        const prep = prepareGenerateStickerApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _stickerGeneratePreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
       if (name === 'create_note_annotation') {
         const prep = prepareNoteAnnotationCreateApproval(deps, prepared.args);
         if (prep.ok) {
@@ -6182,6 +6274,15 @@ export class PlannerChatService {
       ...(this.opts.notesLinks ? { notesLinks: this.opts.notesLinks } : {}),
       ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
       ...(this.opts.noteAnnotations ? { noteAnnotations: this.opts.noteAnnotations } : {}),
+      ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
+      ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
+      ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),
+      ...(this.opts.clipartGenerate
+        ? {
+            clipartGenerate: this.opts.clipartGenerate,
+            stickerAutoTagger: createPlannerStickerAutoTagger(this),
+          }
+        : {}),
       docWorkspaceId: docWs?.id ?? null,
       docWorkspacePath: docWs?.path ?? null,
       sessions: this.opts.sessions,
@@ -6354,10 +6455,15 @@ export class PlannerChatService {
     chat: PlannerChat,
     signal?: AbortSignal,
     toolUseId?: string,
+    internalOverrides?: { approvedPlacementIndices?: number[] },
   ): Promise<{ content: string; isError: boolean; truncated: boolean; image?: PromptImage }> {
     const prepared = prepareToolArguments(tool.name, tool.parameters, rawArguments, tool.prepareArguments);
     if (!prepared.ok) return { content: prepared.message, isError: true, truncated: false };
-    const outcome = await this.runTool(tool, prepared.args, chat, signal, toolUseId);
+    const effectiveArgs =
+      internalOverrides?.approvedPlacementIndices
+        ? { ...prepared.args, _approvedPlacementIndices: internalOverrides.approvedPlacementIndices }
+        : prepared.args;
+    const outcome = await this.runTool(tool, effectiveArgs, chat, signal, toolUseId);
     if (
       tool.name === CALL_MCP_TOOL_NAME &&
       (this.reviewLoops?.isOrchestratorChat(chat.id) ||
@@ -7434,6 +7540,14 @@ function permissionRequestEvent(
 ): AgentEvent {
   const args = toolUseInput(call.function.arguments);
   const lockWarning = typeof args._lockWarning === 'string' && args._lockWarning ? args._lockWarning : null;
+  const rememberScopes =
+    mcpIdentity?.rememberScopes !== undefined
+      ? [...mcpIdentity.rememberScopes]
+      : tool.name === 'place_stickers' ||
+          tool.name === 'add_notebook_text_box' ||
+          tool.name === 'generate_sticker'
+        ? []
+        : undefined;
   return {
     kind: 'permission_request',
     id: approvalId,
@@ -7445,7 +7559,7 @@ function permissionRequestEvent(
     reason: lockWarning,
     canAllowForSession: false,
     questions: null,
-    ...(mcpIdentity?.rememberScopes !== undefined ? { rememberScopes: [...mcpIdentity.rememberScopes] } : {}),
+    ...(rememberScopes !== undefined ? { rememberScopes } : {}),
   };
 }
 

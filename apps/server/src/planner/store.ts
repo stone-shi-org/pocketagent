@@ -1079,9 +1079,31 @@ export function deletePlannerProvider(db: Db, id: string): boolean {
       clearAutocomplete = true;
     }
   }
+  const currentHandwritingId = readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) || null;
+  let clearHandwriting = false;
+  if (currentHandwritingId) {
+    const model = readPlannerModelById(db, currentHandwritingId);
+    if (!model || model.providerId === id) {
+      clearHandwriting = true;
+    }
+  }
+  const currentStickerImageId = readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null;
+  let clearStickerImage = false;
+  if (currentStickerImageId) {
+    const model = readPlannerModelById(db, currentStickerImageId);
+    if (!model || model.providerId === id) {
+      clearStickerImage = true;
+    }
+  }
   const removed = db.prepare('DELETE FROM planner_providers WHERE id = ?').run(id).changes > 0;
   if (removed && clearAutocomplete) {
     writePlannerAutocompleteModelId(db, null);
+  }
+  if (removed && clearHandwriting) {
+    writePlannerHandwritingModelId(db, null);
+  }
+  if (removed && clearStickerImage) {
+    writePlannerStickerImageModelId(db, null);
   }
   return removed;
 }
@@ -1560,6 +1582,12 @@ export function deletePlannerModel(db: Db, id: string): boolean {
   if (removed && readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) === id) {
     writePlannerAutocompleteModelId(db, null);
   }
+  if (removed && readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) === id) {
+    writePlannerHandwritingModelId(db, null);
+  }
+  if (removed && readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) === id) {
+    writePlannerStickerImageModelId(db, null);
+  }
   return removed;
 }
 
@@ -1580,12 +1608,42 @@ export function deleteAllPlannerModels(db: Db, providerId?: string): number {
       }
     }
   }
+  const currentHandwritingId = readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) || null;
+  let clearHandwriting = false;
+  if (currentHandwritingId) {
+    if (providerId === undefined) {
+      clearHandwriting = true;
+    } else {
+      const model = readPlannerModelById(db, currentHandwritingId);
+      if (!model || model.providerId === providerId) {
+        clearHandwriting = true;
+      }
+    }
+  }
+  const currentStickerImageId = readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null;
+  let clearStickerImage = false;
+  if (currentStickerImageId) {
+    if (providerId === undefined) {
+      clearStickerImage = true;
+    } else {
+      const model = readPlannerModelById(db, currentStickerImageId);
+      if (!model || model.providerId === providerId) {
+        clearStickerImage = true;
+      }
+    }
+  }
   const changes =
     providerId !== undefined
       ? db.prepare('DELETE FROM planner_models WHERE provider_id = ?').run(providerId).changes
       : db.prepare('DELETE FROM planner_models').run().changes;
   if (changes > 0 && clearAutocomplete) {
     writePlannerAutocompleteModelId(db, null);
+  }
+  if (changes > 0 && clearHandwriting) {
+    writePlannerHandwritingModelId(db, null);
+  }
+  if (changes > 0 && clearStickerImage) {
+    writePlannerStickerImageModelId(db, null);
   }
   return changes;
 }
@@ -1731,6 +1789,14 @@ export const PLANNER_ME_INSTRUCTION_KEY = 'planner_me_instruction';
     chat's own model". */
 export const PLANNER_TITLE_MODEL_ID_KEY = 'planner_title_model_id';
 
+/** PA-298: see `PlannerSettingsDto.handwritingModelId`. Empty/absent disables
+    handwriting recognition host-wide. Must be an image-capable chat model. */
+export const PLANNER_HANDWRITING_MODEL_ID_KEY = 'planner_handwriting_model_id';
+
+/** PA-299: see `PlannerSettingsDto.stickerImageModelId`. Empty/absent disables
+    AI sticker generation. Must be a model with the `image` capability. */
+export const PLANNER_STICKER_IMAGE_MODEL_ID_KEY = 'planner_sticker_image_model_id';
+
 /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. Empty/absent disables
     model-backed inline completion (phases 1-2 still run locally). */
 export const PLANNER_AUTOCOMPLETE_MODEL_ID_KEY = 'planner_autocomplete_model_id';
@@ -1862,6 +1928,8 @@ export interface PlannerSettingsSnapshot {
   attachmentInlineTextMaxBytes: number;
   attachmentInlineExtractMaxTokens: number;
   titleModelId: string | null;
+  handwritingModelId: string | null;
+  stickerImageModelId: string | null;
   autocompleteModelId: string | null;
   autocompleteModelLatencyMs: number | null;
   autocompleteRequestType: AutocompleteRequestType;
@@ -1929,6 +1997,8 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
       MAX_INLINE_EXTRACT_MAX_TOKENS,
     ),
     titleModelId: readSetting(db, PLANNER_TITLE_MODEL_ID_KEY) || null,
+    handwritingModelId: readSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY) || null,
+    stickerImageModelId: readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null,
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
     autocompleteModelLatencyMs: readPlannerAutocompleteModelLatencyMs(db),
     autocompleteRequestType: readPlannerAutocompleteRequestType(db),
@@ -2017,6 +2087,18 @@ export function writePlannerMeInstruction(db: Db, text: string | null): void {
 /** PA-165: see `PLANNER_TITLE_MODEL_ID_KEY`. */
 export function writePlannerTitleModelId(db: Db, modelId: string | null): void {
   writeSetting(db, PLANNER_TITLE_MODEL_ID_KEY, modelId ?? '');
+}
+
+/** PA-298: see `PLANNER_HANDWRITING_MODEL_ID_KEY`. */
+export function writePlannerHandwritingModelId(db: Db, modelId: string | null): void {
+  const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
+  writeSetting(db, PLANNER_HANDWRITING_MODEL_ID_KEY, next ?? '');
+}
+
+/** PA-299: see `PLANNER_STICKER_IMAGE_MODEL_ID_KEY`. */
+export function writePlannerStickerImageModelId(db: Db, modelId: string | null): void {
+  const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
+  writeSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY, next ?? '');
 }
 
 /** PA-244 / PA-245: see `PLANNER_AUTOCOMPLETE_MODEL_ID_KEY`. Changing or
@@ -2748,7 +2830,9 @@ export function searchPlannerMemoriesFts(
 export function buildFtsMatchQuery(text: string): string | null {
   const tokens = text
     .split(/\s+/)
-    .map((token) => token.replace(/[^a-zA-Z0-9]/g, ''))
+    // Keep Unicode letters/digits (including CJK for mixed English+Chinese notes/ink)
+    // while still stripping all punctuation and FTS5 operators.
+    .map((token) => token.replace(/[^\p{L}\p{N}]/gu, ''))
     .filter((token) => token.length > 0)
     // Capped so one very long message cannot build an unbounded MATCH query.
     .slice(0, 32);

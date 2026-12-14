@@ -465,6 +465,12 @@ export function createNoteMarked(
         const width = parseEmbedWidth(parsed.alias);
         const alt = width !== null ? baseNameOf(resolved.path) : (parsed.alias ?? baseNameOf(resolved.path));
         const widthAttr = width !== null ? ` width="${width}"` : '';
+        const isInlineSticker =
+          resolved.path.startsWith('Assets/clipart/') ||
+          (width !== null && width <= 96 && resolved.path.toLowerCase().endsWith('.svg'));
+        if (isInlineSticker) {
+          return `<span class="note-embed note-embed-inline-sticker"><img src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" loading="lazy"${widthAttr} /></span>`;
+        }
         return `<figure class="note-embed note-embed-image"><img src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" loading="lazy"${widthAttr} /></figure>`;
       }
 

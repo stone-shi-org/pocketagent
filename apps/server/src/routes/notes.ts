@@ -4,15 +4,20 @@ import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BatchUpdateNoteAnnotationsRequest,
+  ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
+  CreateInkNotebookRequest,
   CreateNoteAnnotationRequest,
   CreateNoteRequest,
   CreateVaultRequest,
   CreateVaultWorktreeRequest,
   DeleteNoteAnnotationRequest,
+  DetectNotebookDatesRequest,
   DiscardVaultWorktreeRequest,
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
+  MAX_INK_NOTEBOOK_PDF_BYTES,
+  ManagePaperNotebookPagesRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteRenamePreviewRequest,
@@ -22,6 +27,7 @@ import {
   OpenPeriodicNoteRequest,
   PatchVaultConfigRequest,
   ResolveVaultSyncConflictsRequest,
+  SaveInkNotebookPageRequest,
   SaveNoteRequest,
   SetNoteFileIconRequest,
   SetNotePinRequest,
@@ -30,6 +36,7 @@ import {
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
   UpdateNoteAnnotationRequest,
+  UpdateNotebookDatesRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
@@ -51,6 +58,8 @@ import {
 import { NoteRenamePartialRollbackError } from '../notes/link-index.js';
 import { NotesIconError } from '../notes/icons.js';
 import { NoteAnnotationsError } from '../notes/annotations.js';
+import { InkNotebookError } from '../notes/ink-notebooks.js';
+import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
@@ -132,6 +141,24 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof NoteAnnotationsError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof InkNotebookError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof InkRecognitionError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -1378,11 +1405,440 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
+  // ---- PA-296 / PA-300 (Epic PA-295): Ink notebooks (PDF, generated planner, blank/paper) ----
+  app.post('/api/notes/vaults/:id/notebooks', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = CreateInkNotebookRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const body = parsed.data;
+      const result =
+        body.kind === 'planner'
+          ? await app.pocket.notesInkNotebooks.createPlannerNotebook(id, body)
+          : body.kind === 'paper'
+            ? await app.pocket.notesInkNotebooks.createPaperNotebook(id, body)
+            : await app.pocket.notesInkNotebooks.createNotebookFromExistingPdf(id, body);
+      return noStore(reply).code(201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-300: Paper notebook page management (add, duplicate, delete, reorder, set_template) ----
+  app.post('/api/notes/vaults/:id/notebooks/manage-pages', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ManagePaperNotebookPagesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid manage-pages body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.managePaperNotebookPages(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/pages', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: unknown };
+    const rawPath = typeof query.path === 'string' ? query.path.trim() : '';
+    if (!rawPath) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesInkNotebooks.listWrittenPages(id, rawPath);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/page', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const query = request.query as { path?: unknown; page?: unknown; pageKey?: unknown };
+    const rawPath = typeof query.path === 'string' ? query.path.trim() : '';
+    const pageKey = typeof query.pageKey === 'string' && query.pageKey.trim() ? query.pageKey.trim() : undefined;
+    const pageNum = query.page !== undefined ? Number(query.page) : pageKey ? 1 : Number.NaN;
+    if (!rawPath) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    if (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1)) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer (or pass "pageKey").' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.readPage(
+        id,
+        rawPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // Ink page JSON is capped at 2 MiB (`MAX_INK_PAGE_BYTES`); allow 3 MiB JSON body headroom.
+  const INK_PAGE_WRITE_BODY_LIMIT = 3 * 1024 * 1024;
+  app.put(
+    '/api/notes/vaults/:id/notebooks/page',
+    { bodyLimit: INK_PAGE_WRITE_BODY_LIMIT },
+    async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = SaveInkNotebookPageRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid ink page body.' },
+        });
+      }
+      try {
+        const result = await app.pocket.notesInkNotebooks.savePage(id, parsed.data, 'user');
+        return noStore(reply).send(result);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  // ---- PA-297 (Ink Notebooks 2): Planner dates, layout regions & daily cross-links ----
+
+  app.post('/api/notes/vaults/:id/notebooks/detect-dates', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = DetectNotebookDatesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid detect-dates body.' },
+      });
+    }
+    try {
+      const visionFallback = parsed.data.useVisionFallback
+        ? async (samples: Array<{ page: number; textSnippet: string }>) => {
+            const target = app.pocket.plannerChats.resolveFastPromptTarget({
+              requireChatCapability: true,
+              retry: false,
+            });
+            if (!target) return { entries: {}, modelUsed: null };
+            const snippetLines = samples
+              .map((s) => `Page ${s.page}: ${s.textSnippet.replace(/\s+/g, ' ').slice(0, 300)}`)
+              .join('\n');
+            let content = '';
+            for await (const evt of app.pocket.plannerChats.streamFastPrompt({
+              target,
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    'Identify planner page dates from text snippets. Reply with ONLY JSON mapping page number string to {"kind":"day"|"week"|"month"|"year","date":"YYYY-MM-DD"|"YYYY-Www"|"YYYY-MM"|"YYYY"}.',
+                },
+                { role: 'user', content: `Detect page dates:\n${snippetLines}` },
+              ],
+              signal: AbortSignal.timeout(20_000),
+            })) {
+              if (evt.type === 'done') content = evt.content;
+            }
+            const clean = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+            const entries: Record<string, { kind: 'day' | 'week' | 'month' | 'year'; date?: string }> = {};
+            try {
+              const obj = JSON.parse(clean) as Record<string, { kind?: string; date?: string }>;
+              for (const [k, v] of Object.entries(obj)) {
+                if (
+                  /^[1-9]\d*$/.test(k) &&
+                  v &&
+                  (v.kind === 'day' || v.kind === 'week' || v.kind === 'month' || v.kind === 'year')
+                ) {
+                  entries[k] = { kind: v.kind, ...(typeof v.date === 'string' ? { date: v.date } : {}) };
+                }
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+            return { entries, modelUsed: target.label || target.modelId };
+          }
+        : undefined;
+
+      const result = await app.pocket.notesInkNotebooks.detectNotebookDates(id, parsed.data, visionFallback);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/notebooks/dates', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = UpdateNotebookDatesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid update-dates body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.updateNotebookDates(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/layout', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const q = request.query as { path?: unknown; page?: unknown; pageKey?: unknown; date?: unknown; view?: unknown };
+    const rawPath = typeof q.path === 'string' ? q.path.trim() : '';
+    if (!rawPath) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    const pageNum = q.page !== undefined ? Number(q.page) : undefined;
+    if (pageNum !== undefined && (!Number.isInteger(pageNum) || pageNum < 1)) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
+      });
+    }
+    const pageKey = typeof q.pageKey === 'string' && q.pageKey.trim() ? q.pageKey.trim() : undefined;
+    const dateStr = typeof q.date === 'string' && q.date.trim() ? q.date.trim() : undefined;
+    const viewStr =
+      q.view === 'day' || q.view === 'week' || q.view === 'month' || q.view === 'year' || q.view === 'other'
+        ? q.view
+        : undefined;
+    try {
+      const result = await app.pocket.notesInkNotebooks.getNotebookLayout(id, rawPath, {
+        ...(pageNum !== undefined ? { page: pageNum } : {}),
+        ...(pageKey ? { pageKey } : {}),
+        ...(dateStr ? { date: dateStr } : {}),
+        ...(viewStr ? { view: viewStr } : {}),
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/daily-links', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const q = request.query as { date?: unknown; timeZone?: unknown; timezoneOffsetMinutes?: unknown };
+    const dateStr = typeof q.date === 'string' && q.date.trim() ? q.date.trim() : undefined;
+    const tz = typeof q.timeZone === 'string' && q.timeZone.trim() ? q.timeZone.trim() : undefined;
+    const offset =
+      q.timezoneOffsetMinutes !== undefined && Number.isFinite(Number(q.timezoneOffsetMinutes))
+        ? Number(q.timezoneOffsetMinutes)
+        : undefined;
+    try {
+      const result = await app.pocket.notesInkNotebooks.getDailyCrossLinks(id, dateStr, {
+        timeZone: tz,
+        timezoneOffsetMinutes: offset,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-298 (Ink Notebooks 3): Handwriting recognition & Convert to text ----
+
+  app.get('/api/notes/vaults/:id/notebooks/recognition-status', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    try {
+      const ws = app.pocket.docWorkspaces.get(id);
+      if (!ws || ws.kind !== 'notes') {
+        throw new DocWorkspaceNotFoundError(`Notes vault not found: ${id}`);
+      }
+      const status = app.pocket.notesInkRecognition.getVaultStatus(id);
+      return noStore(reply).send(status);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/notebooks/recognition', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const q = request.query as { path?: unknown; page?: unknown; pageKey?: unknown };
+    const rawPath = typeof q.path === 'string' ? q.path.trim() : '';
+    const pageKey = typeof q.pageKey === 'string' && q.pageKey.trim() ? q.pageKey.trim() : undefined;
+    const pageNum = q.page !== undefined ? Number(q.page) : pageKey ? 1 : Number.NaN;
+    if (!rawPath) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Missing required path query parameter.' },
+      });
+    }
+    if (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1)) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
+      });
+    }
+    try {
+      const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, rawPath);
+      const res = app.pocket.notesInkRecognition.getPageRecognition(
+        id,
+        resolved.relPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
+      return noStore(reply).send(res);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/notebooks/recognize', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { path?: unknown; page?: unknown; pageKey?: unknown; backfill?: unknown };
+    try {
+      const ws = app.pocket.docWorkspaces.get(id);
+      if (!ws || ws.kind !== 'notes') {
+        throw new DocWorkspaceNotFoundError(`Notes vault not found: ${id}`);
+      }
+      if (!app.pocket.notesInkRecognition.isVaultEnabled(id)) {
+        const model = app.pocket.notesInkRecognition.describeConfiguredModel();
+        throw new InkRecognitionError(
+          'Handwriting recognition is off for this vault.',
+          'recognition_disabled',
+          403,
+          {
+            configured: model.configured,
+            modelLabel: model.modelLabel,
+            providerLabel: model.providerLabel,
+            providerBaseUrl: model.providerBaseUrl,
+          },
+        );
+      }
+      if (body.backfill === true) {
+        const queued = app.pocket.notesInkRecognition.scheduleVaultBackfill(id);
+        return noStore(reply).send({ ok: true, queued });
+      }
+      const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+      const pageKey = typeof body.pageKey === 'string' && body.pageKey.trim() ? body.pageKey.trim() : undefined;
+      const pageNum = body.page !== undefined ? Number(body.page) : pageKey ? 1 : Number.NaN;
+      if (!rawPath || (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1))) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Provide { path, page } or { path, pageKey } or { backfill: true }.' },
+        });
+      }
+      const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, rawPath);
+      const res = await app.pocket.notesInkRecognition.recognizePageNow(
+        id,
+        resolved.relPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
+      return noStore(reply).send(res);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.post('/api/notes/vaults/:id/notebooks/convert-to-text', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ConvertInkToTextRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid convert-to-text body.' },
+      });
+    }
+    try {
+      const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, parsed.data.path);
+      const result = await app.pocket.notesInkRecognition.convertStrokesToText(
+        id,
+        resolved.relPath,
+        parsed.data.page,
+        parsed.data.strokeIds,
+        parsed.data.pageKey,
+      );
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
   // ---- PA-194 (Notes 7): Image paste/drop via attachment landing rules ----
+  // ---- PA-296 (Ink Notebooks 1): Raw PDF upload for notebook import ----
   await app.register(async (scope) => {
     scope.removeAllContentTypeParsers();
     scope.addContentTypeParser('*', (_request, payload, done) => {
       done(null, payload);
+    });
+
+    scope.post('/api/notes/vaults/:id/notebooks/import-pdf', async (request, reply) => {
+      if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+      const { id } = request.params as { id: string };
+      const query = request.query as { name?: unknown; dir?: unknown; pdfName?: unknown };
+      const rawName = typeof query.name === 'string' ? query.name.trim() : '';
+      if (!rawName) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Missing required name query parameter.' },
+        });
+      }
+      if (rawName.length > MAX_ATTACHMENT_NAME_CHARS) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: `Notebook name exceeds maximum length (${MAX_ATTACHMENT_NAME_CHARS} chars).`,
+          },
+        });
+      }
+      const dir = typeof query.dir === 'string' ? query.dir.trim() : '';
+      const pdfName =
+        typeof query.pdfName === 'string' && query.pdfName.trim() ? query.pdfName.trim() : undefined;
+      const declared = Number(request.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_INK_NOTEBOOK_PDF_BYTES) {
+        reply.header('connection', 'close');
+        return reply.code(413).send({
+          error: {
+            code: 'too_large',
+            message: `PDF exceeds maximum allowed size (${Math.round(MAX_INK_NOTEBOOK_PDF_BYTES / (1024 * 1024))} MiB).`,
+          },
+        });
+      }
+      const body = request.body as Readable | Buffer | string | undefined;
+      if (!body) {
+        return reply.code(400).send({
+          error: { code: 'invalid_pdf', message: 'The request has no PDF body.' },
+        });
+      }
+      const source: AsyncIterable<Buffer | Uint8Array> | Iterable<Buffer | Uint8Array> =
+        Buffer.isBuffer(body)
+          ? [body]
+          : typeof body === 'string'
+            ? [Buffer.from(body)]
+            : body;
+
+      try {
+        const result = await app.pocket.notesInkNotebooks.importPdfNotebook(id, {
+          name: rawName,
+          dir,
+          pdfName,
+          source,
+          maxBytes: MAX_INK_NOTEBOOK_PDF_BYTES,
+        });
+        return noStore(reply).code(201).send(result);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
     });
 
     scope.post('/api/notes/vaults/:id/attachments', async (request, reply) => {

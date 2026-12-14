@@ -272,6 +272,9 @@ export class NotesVaultService {
   private readonly pendingBackgroundRollbacks = new Set<Promise<void>>();
   private notesIcons: NotesIconService | null = null;
   private vaultConfig: NotesVaultConfigService | null = null;
+  private onHandwritingRecognitionChanged:
+    | ((vaultId: string, enabled: boolean, prevEnabled: boolean) => void)
+    | null = null;
 
   constructor(opts: NotesVaultServiceOptions) {
     this.db = opts.db;
@@ -330,6 +333,13 @@ export class NotesVaultService {
   /** PA-206: Attach vault config service so Quick Task capture can read `quickTask.dailyHeading`. */
   attachVaultConfigService(vaultConfig: NotesVaultConfigService): void {
     this.vaultConfig = vaultConfig;
+  }
+
+  /** PA-298: Attach listener invoked when a vault's per-vault handwriting recognition toggle changes. */
+  attachHandwritingRecognitionListener(
+    fn: (vaultId: string, enabled: boolean, prevEnabled: boolean) => void,
+  ): void {
+    this.onHandwritingRecognitionChanged = fn;
   }
 
   /**
@@ -472,6 +482,7 @@ export class NotesVaultService {
       ...(syncStatus ? { syncStatus } : {}),
       ...(worktreeCount !== undefined ? { worktreeCount } : {}),
       autoApproveEdits: ws.autoApproveEdits,
+      handwritingRecognitionEnabled: Boolean(ws.handwritingRecognitionEnabled),
       inboxDir: ws.inboxDir,
       versionStoreAvailable: ws.versionStoreAvailable ?? true,
       defaultWorktreeMode: 'none',
@@ -736,7 +747,7 @@ export class NotesVaultService {
     patch: UpdateVaultRequest,
     log?: { warn: (obj: object, msg?: string) => void },
   ): Promise<NoteVaultInfo> {
-    this.requireVaultDocWorkspace(id);
+    const prev = this.requireVaultDocWorkspace(id);
     if (patch.inboxDir !== undefined) {
       const inboxCheck = validateInboxCaptureFolder(patch.inboxDir);
       if (!inboxCheck.ok) {
@@ -749,10 +760,23 @@ export class NotesVaultService {
         ...(patch.name !== undefined ? { name: patch.name } : {}),
         ...(patch.indexMode !== undefined ? { indexMode: patch.indexMode } : {}),
         ...(patch.autoApproveEdits !== undefined ? { autoApproveEdits: patch.autoApproveEdits } : {}),
+        ...(patch.handwritingRecognitionEnabled !== undefined
+          ? { handwritingRecognitionEnabled: patch.handwritingRecognitionEnabled }
+          : {}),
         ...(patch.inboxDir !== undefined ? { inboxDir: patch.inboxDir } : {}),
       },
       log,
     );
+    if (
+      patch.handwritingRecognitionEnabled !== undefined &&
+      this.onHandwritingRecognitionChanged
+    ) {
+      this.onHandwritingRecognitionChanged(
+        updated.id,
+        Boolean(updated.handwritingRecognitionEnabled),
+        Boolean(prev.handwritingRecognitionEnabled),
+      );
+    }
     if (
       this.sync &&
       (patch.syncPaused !== undefined || patch.syncIntervalSeconds !== undefined)

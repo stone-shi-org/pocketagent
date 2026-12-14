@@ -1,6 +1,7 @@
 import {
   DocFileKind,
   DocSearchMatchType,
+  NoteSearchInkMatch,
   NoteSearchVaultSummary,
   ResolvedVaultIcon,
   sanitizeUntrustedText,
@@ -149,6 +150,7 @@ export interface RawBackendNoteHit {
   score?: unknown;
   matchType?: unknown;
   icon?: unknown;
+  inkMatch?: unknown;
 }
 
 export interface RawHostNotesSearchPayload {
@@ -202,13 +204,25 @@ export function clampScore(raw: unknown): number {
   return Number(Math.min(1, Math.max(0, raw)).toFixed(4));
 }
 
-export function deepLinkNote(hostId: string, vaultId: string, notePath: string): string {
+export function deepLinkNote(
+  hostId: string,
+  vaultId: string,
+  notePath: string,
+  inkMatch?: { page?: number; groupId?: string } | null,
+): string {
   const trimmedPath = notePath.replace(/^\/+/, '');
   const encodedPath = trimmedPath
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
-  return `/#/h/${encodeURIComponent(hostId)}/notes/${encodeURIComponent(vaultId)}/${encodedPath}`;
+  const base = `/#/h/${encodeURIComponent(hostId)}/notes/${encodeURIComponent(vaultId)}/${encodedPath}`;
+  if (inkMatch?.page && Number.isInteger(inkMatch.page) && inkMatch.page >= 1) {
+    const qs = new URLSearchParams();
+    qs.set('page', String(inkMatch.page));
+    if (inkMatch.groupId) qs.set('highlight', inkMatch.groupId);
+    return `${base}?${qs.toString()}`;
+  }
+  return base;
 }
 
 export function isUnknownVaultMessage(message: string): boolean {
@@ -460,6 +474,24 @@ function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearch
     const unwrappedSnippet = unwrapBackendFileFence(rawSnippet);
 
     const parsedIcon = item.icon ? ResolvedVaultIcon.safeParse(item.icon) : null;
+    const parsedInkMatch = item.inkMatch ? NoteSearchInkMatch.safeParse(item.inkMatch) : null;
+    const sanitizedInkMatch = parsedInkMatch?.success
+      ? {
+          page: parsedInkMatch.data.page,
+          ...(parsedInkMatch.data.groupId ? { groupId: sanitizeUntrustedText(parsedInkMatch.data.groupId).trim() } : {}),
+          ...(parsedInkMatch.data.date ? { date: sanitizeUntrustedText(parsedInkMatch.data.date).trim() } : {}),
+          ...(parsedInkMatch.data.displayDate ? { displayDate: sanitizeUntrustedText(parsedInkMatch.data.displayDate).trim() } : {}),
+          ...(parsedInkMatch.data.context
+            ? { context: sanitizeUntrustedText(unwrapBackendFileFence(parsedInkMatch.data.context)).trim() }
+            : {}),
+          ...(parsedInkMatch.data.matchedText
+            ? { matchedText: sanitizeUntrustedText(unwrapBackendFileFence(parsedInkMatch.data.matchedText)).trim() }
+            : {}),
+          ...(parsedInkMatch.data.summary
+            ? { summary: sanitizeUntrustedText(unwrapBackendFileFence(parsedInkMatch.data.summary)).trim() }
+            : {}),
+        }
+      : undefined;
     hits.push({
       host: row.id,
       hostLabel: row.label,
@@ -473,8 +505,9 @@ function normalizeHostHits(row: HubHostRow, rawResults: unknown): HubNotesSearch
       snippet: sanitizeUntrustedText(unwrappedSnippet),
       score: clampScore(item.score),
       matchType,
-      deepLink: deepLinkNote(row.id, rawVaultId, rawPath),
+      deepLink: deepLinkNote(row.id, rawVaultId, rawPath, sanitizedInkMatch),
       ...(parsedIcon?.success ? { icon: parsedIcon.data } : {}),
+      ...(sanitizedInkMatch ? { inkMatch: sanitizedInkMatch } : {}),
     });
   }
   return hits;
@@ -493,6 +526,19 @@ function fenceHitForMcp(hit: HubNotesSearchHit): HubNotesSearchHit {
     location: hit.location.length > 0 ? fenceHostText(hit.host, hit.location) : '',
     snippet: fenceHostText(hit.host, hit.snippet),
     deepLink: fenceHostText(hit.host, hit.deepLink),
+    ...(hit.inkMatch
+      ? {
+          inkMatch: {
+            page: hit.inkMatch.page,
+            ...(hit.inkMatch.groupId ? { groupId: fenceHostText(hit.host, hit.inkMatch.groupId) } : {}),
+            ...(hit.inkMatch.date ? { date: fenceHostText(hit.host, hit.inkMatch.date) } : {}),
+            ...(hit.inkMatch.displayDate ? { displayDate: fenceHostText(hit.host, hit.inkMatch.displayDate) } : {}),
+            ...(hit.inkMatch.context ? { context: fenceHostText(hit.host, hit.inkMatch.context) } : {}),
+            ...(hit.inkMatch.matchedText ? { matchedText: fenceHostText(hit.host, hit.inkMatch.matchedText) } : {}),
+            ...(hit.inkMatch.summary ? { summary: fenceHostText(hit.host, hit.inkMatch.summary) } : {}),
+          },
+        }
+      : {}),
   };
 }
 

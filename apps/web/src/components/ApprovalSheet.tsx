@@ -20,6 +20,10 @@ import {
   annotationPreviewFromToolInput,
   NoteAnnotationApprovalPreview,
 } from './annotations/NoteAnnotationApprovalPreview.js';
+import {
+  notebookPlacementPreviewFromToolInput,
+  NotebookPlacementApprovalPreview,
+} from './NotebookPlacementApprovalPreview.js';
 
 interface Props {
   request: PermissionRequestEvent;
@@ -101,7 +105,14 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
   const redline = isQuestion || plan ? null : redlineFromToolInput(request.toolName, request.input);
   const annotationPreview =
     isQuestion || plan || redline ? null : annotationPreviewFromToolInput(request.toolName, request.input);
-  const diff = isQuestion || plan || annotationPreview ? null : diffFromToolInput(request.toolName, request.input);
+  const notebookPreview =
+    isQuestion || plan || redline || annotationPreview
+      ? null
+      : notebookPlacementPreviewFromToolInput(request.toolName, request.input);
+  const diff =
+    isQuestion || plan || annotationPreview || notebookPreview
+      ? null
+      : diffFromToolInput(request.toolName, request.input);
   const lines = diff ? collapseContext(diffLines(diff.before, diff.after), 2) : null;
   const effectiveReason = request.reason ?? lockWarningFromToolInput(request.input);
 
@@ -167,7 +178,11 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
           <NoteAnnotationApprovalPreview preview={annotationPreview} />
         )}
 
-        {!isQuestion && !plan && !redline && !annotationPreview && lines && (
+        {!isQuestion && !plan && !redline && !annotationPreview && notebookPreview && (
+          <NotebookPlacementApprovalPreview preview={notebookPreview} />
+        )}
+
+        {!isQuestion && !plan && !redline && !annotationPreview && !notebookPreview && lines && (
           <div className="approval-diff diff">
             {lines.map((line, index) =>
               line === null ? (
@@ -186,7 +201,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
           </div>
         )}
 
-        {!isQuestion && !plan && !redline && !annotationPreview && !lines && (
+        {!isQuestion && !plan && !redline && !annotationPreview && !notebookPreview && !lines && (
           <pre className="approval-input">{JSON.stringify(request.input, null, 2).slice(0, 1200)}</pre>
         )}
 

@@ -14,6 +14,9 @@ import {
   buildNewExcalidrawFilename,
   buildNewExcalidrawPath,
   DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
+  isCompanionInkNotebookDir,
+  isInkNotebookPath,
+  stripInkNotebookExtension,
   type DocFileEntry,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
@@ -41,6 +44,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
 import { MenuItem, MenuSeparator } from './MenuItem.js';
+import { NewNotebookDialog, type CreateNotebookRequestPayload } from './NewNotebookDialog.js';
 import { VaultIcon } from './VaultIcon.js';
 import {
   computeContextMenuPosition,
@@ -95,9 +99,34 @@ interface TreeNode {
   children: TreeNode[];
 }
 
+function isInsideCompanionInkDir(
+  relPath: string,
+  filePathsLower: ReadonlySet<string>,
+): boolean {
+  const parts = relPath.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    const prefix = parts.slice(0, i + 1).join('/');
+    if (isCompanionInkNotebookDir(prefix, filePathsLower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function displayFileLabel(entry: DocFileEntry): string {
+  if (entry.isDir) return entry.name;
+  if (isInkNotebookPath(entry.path)) return stripInkNotebookExtension(entry.name);
+  if (isMarkdownPath(entry.path)) return stripMarkdownExtension(entry.name);
+  return entry.name;
+}
+
 function buildTree(entries: readonly DocFileEntry[]): TreeNode[] {
   const byPath = new Map<string, TreeNode>();
   const roots: TreeNode[] = [];
+  const filePathsLower = new Set<string>();
+  for (const e of entries) {
+    if (!e.isDir) filePathsLower.add(e.path.toLowerCase());
+  }
 
   // Ensure every entry has a node (folders first, then files).
   const sorted = [...entries].sort((a, b) => {
@@ -111,6 +140,8 @@ function buildTree(entries: readonly DocFileEntry[]): TreeNode[] {
   for (const entry of sorted) {
     // Belt-and-suspenders: server never returns `.obsidian`, but never show it here either.
     if (entry.path.split('/').some((seg) => seg.toLowerCase() === '.obsidian')) continue;
+    // PA-296: Hide companion `<name>.ink/` page folders when `<name>.ink.md` exists.
+    if (isInsideCompanionInkDir(entry.path, filePathsLower)) continue;
     const node: TreeNode = {
       path: entry.path,
       name: entry.name,
@@ -171,6 +202,7 @@ type ModalAction =
 
 export interface VaultFileTreeHandle {
   openNewNote: (folder?: string) => void;
+  openNewNotebook: (folder?: string) => void;
   openNewBoard: (folder?: string) => void;
   openNewDrawing: (folder?: string | null) => void;
   openNewCanvas: (folder?: string) => void;
@@ -216,6 +248,8 @@ interface Props {
   /** PA-248: Double-click or Ctrl/Cmd/middle-click on a file row opens/promotes a permanent note tab. */
   onOpenFilePermanent?: (path: string) => void;
   onCreateNote: (relPath: string) => Promise<void>;
+  /** PA-296: Creates a new PDF-backed Ink Notebook (`<name>.ink.md` + `<name>.ink/`). */
+  onCreateNotebook?: (payload: CreateNotebookRequestPayload) => Promise<void>;
   /** PA-206: Creates a new Obsidian Kanban board in the plugin's template shape. */
   onCreateBoard?: (relPath: string) => Promise<void>;
   /** PA-209: Creates a new Excalidraw drawing in the plugin's folder/naming pattern. */
@@ -269,6 +303,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     onSelectFile,
     onOpenFilePermanent,
     onCreateNote,
+    onCreateNotebook,
     onCreateBoard,
     onCreateDrawing,
     excalidrawConfig = DEFAULT_OBSIDIAN_EXCALIDRAW_CONFIG,
@@ -305,6 +340,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   );
   const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
   const [modal, setModal] = useState<ModalAction | null>(null);
+  const [newNotebookFolder, setNewNotebookFolder] = useState<string | null>(null);
   const [inputVal, setInputVal] = useState('');
   const [moveDestDir, setMoveDestDir] = useState('');
   const [renamePreview, setRenamePreview] = useState<NoteRenamePreviewResponse | null>(null);
@@ -390,6 +426,14 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     }
   }, [embedded, showFilter, filter]);
 
+  const filePathsLower = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of entries) {
+      if (!e.isDir) set.add(e.path.toLowerCase());
+    }
+    return set;
+  }, [entries]);
+
   const tree = useMemo(() => buildTree(entries), [entries]);
   const hasAnyPinned = useMemo(
     () => entries.some((e) => !e.isDir && Boolean(e.pinned)),
@@ -401,18 +445,18 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   );
   const starredEntries = useMemo(() => {
     return entries
-      .filter((e) => !e.isDir && Boolean(e.starred))
+      .filter((e) => !e.isDir && Boolean(e.starred) && !isInsideCompanionInkDir(e.path, filePathsLower))
       .sort((a, b) => {
-        const aLabel = isMarkdownPath(a.path) ? stripMarkdownExtension(a.name) : a.name;
-        const bLabel = isMarkdownPath(b.path) ? stripMarkdownExtension(b.name) : b.name;
+        const aLabel = displayFileLabel(a);
+        const bLabel = displayFileLabel(b);
         const cmp = aLabel.localeCompare(bLabel);
         return cmp !== 0 ? cmp : a.path.localeCompare(b.path);
       });
-  }, [entries]);
+  }, [entries, filePathsLower]);
   const duplicateStarredLabels = useMemo(() => {
     const counts = new Map<string, number>();
     for (const entry of starredEntries) {
-      const label = (isMarkdownPath(entry.path) ? stripMarkdownExtension(entry.name) : entry.name).toLowerCase();
+      const label = displayFileLabel(entry).toLowerCase();
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
     const dups = new Set<string>();
@@ -422,8 +466,12 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     return dups;
   }, [starredEntries]);
   const allFolders = useMemo(
-    () => entries.filter((e) => e.isDir).map((e) => e.path).sort((a, b) => a.localeCompare(b)),
-    [entries],
+    () =>
+      entries
+        .filter((e) => e.isDir && !isInsideCompanionInkDir(e.path, filePathsLower))
+        .map((e) => e.path)
+        .sort((a, b) => a.localeCompare(b)),
+    [entries, filePathsLower],
   );
 
   const needle = filter.trim().toLowerCase();
@@ -431,11 +479,12 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     if (!needle && !activeTag) return null;
     return entries.filter((e) => {
       if (e.isDir) return false;
+      if (isInsideCompanionInkDir(e.path, filePathsLower)) return false;
       if (activeTag && tagMatchingPaths && !tagMatchingPaths.has(e.path)) return false;
       if (needle && !e.path.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [entries, needle, activeTag, tagMatchingPaths]);
+  }, [entries, filePathsLower, needle, activeTag, tagMatchingPaths]);
 
   const toggleDir = (dirPath: string): void => {
     updateCollapsedDirs((prev) => {
@@ -493,6 +542,10 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
     ref,
     () => ({
       openNewNote: (folder = '') => openModal({ kind: 'new-note', folder }),
+      openNewNotebook: (folder = '') => {
+        setOpenMenu(null);
+        setNewNotebookFolder(folder);
+      },
       openNewBoard: (folder = '') => openModal({ kind: 'new-board', folder }),
       openNewDrawing: (folder = null) => openModal({ kind: 'new-drawing', folder }),
       openNewCanvas: (folder = '') => openModal({ kind: 'new-canvas', folder }),
@@ -861,9 +914,10 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
   const renderNode = (node: TreeNode, depth: number): JSX.Element => {
     const isCollapsed = !(pinnedOnly && hasAnyPinned) && collapsedDirs.has(node.path);
     const isSelected = selectedPath === node.path;
+    const isInkNb = !node.isDir && isInkNotebookPath(node.path);
     const isMd = !node.isDir && isMarkdownPath(node.path);
     const isImg = !node.isDir && isImagePath(node.path);
-    const label = isMd ? stripMarkdownExtension(node.name) : node.name;
+    const label = displayFileLabel(node.entry);
     const isDragging = dragSource?.path === node.path;
     const isDropTarget = node.isDir && dropTargetDir === node.path;
 
@@ -883,6 +937,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           style={depthStyle}
           data-tree-path={node.path}
           data-tree-kind={node.isDir ? 'dir' : 'file'}
+          data-tree-note-kind={isInkNb ? 'ink-notebook' : undefined}
           draggable={!busy}
           onDragStart={(e) => handleDragStart(e, node)}
           onDragOver={(e) => handleRowDragOver(e, node)}
@@ -940,14 +995,16 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             <VaultIcon
               icon={iconsData?.icons[node.path]}
               svgs={iconsData?.svgs}
-              fallback={node.isDir ? 'folder' : isMd ? 'file' : isImg ? 'attach' : 'file'}
+              fallback={node.isDir ? 'folder' : isInkNb ? 'notebook' : isMd ? 'file' : isImg ? 'attach' : 'file'}
               size={15}
               className="vault-tree-icon"
             />
             <span className="vault-tree-label">{label}</span>
-            {!node.isDir && !isMd && (
+            {isInkNb ? (
+              <span className="vault-tree-ext-badge">ink</span>
+            ) : !node.isDir && !isMd ? (
               <span className="vault-tree-ext-badge">{node.name.split('.').pop()?.toLowerCase()}</span>
-            )}
+            ) : null}
           </div>
 
           {renderFileMarkButtons(node.entry, label)}
@@ -1017,9 +1074,10 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           <div className="vault-tree-children" role="group" style={rootDepthStyle}>
             {starredEntries.map((entry) => {
               const isSelected = selectedPath === entry.path;
+              const isInkNb = isInkNotebookPath(entry.path);
               const isMd = isMarkdownPath(entry.path);
               const isImg = isImagePath(entry.path);
-              const label = isMd ? stripMarkdownExtension(entry.name) : entry.name;
+              const label = displayFileLabel(entry);
               const parentDir = parentDirOf(entry.path);
               const showParentHint = parentDir && duplicateStarredLabels.has(label.toLowerCase());
               const syntheticNode: TreeNode = {
@@ -1069,7 +1127,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     <VaultIcon
                       icon={iconsData?.icons[entry.path]}
                       svgs={iconsData?.svgs}
-                      fallback={isMd ? 'file' : isImg ? 'attach' : 'file'}
+                      fallback={isInkNb ? 'notebook' : isMd ? 'file' : isImg ? 'attach' : 'file'}
                       size={15}
                       className="vault-tree-icon"
                     />
@@ -1079,11 +1137,13 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                         {parentDir}
                       </span>
                     )}
-                    {!isMd && (
+                    {isInkNb ? (
+                      <span className="vault-tree-ext-badge">ink</span>
+                    ) : !isMd ? (
                       <span className="vault-tree-ext-badge">
                         {entry.name.split('.').pop()?.toLowerCase()}
                       </span>
-                    )}
+                    ) : null}
                   </div>
 
                   {renderFileMarkButtons(entry, label)}
@@ -1145,6 +1205,16 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             label="New note here"
             onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
           />
+          {onCreateNotebook && (
+            <MenuItem
+              label="New notebook"
+              onClick={() => {
+                const folder = openMenu.node.path;
+                setOpenMenu(null);
+                setNewNotebookFolder(folder);
+              }}
+            />
+          )}
           {onCreateBoard && (
             <MenuItem
               label="New board"
@@ -1175,8 +1245,18 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
           />
           <MenuSeparator />
         </>
-      ) : onCreateBoard || onCreateDrawing || onCreateCanvas || onCreateDashboard ? (
+      ) : onCreateNotebook || onCreateBoard || onCreateDrawing || onCreateCanvas || onCreateDashboard ? (
         <>
+          {onCreateNotebook && (
+            <MenuItem
+              label="New notebook"
+              onClick={() => {
+                const folder = parentDirOf(openMenu.node.path);
+                setOpenMenu(null);
+                setNewNotebookFolder(folder);
+              }}
+            />
+          )}
           {onCreateBoard && (
             <MenuItem
               label="New board"
@@ -1268,6 +1348,17 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             <Icon name="plus" size={14} />
             <span>Note</span>
           </button>
+          {onCreateNotebook && (
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => setNewNotebookFolder('')}
+              title="New PDF ink notebook"
+            >
+              <Icon name="notebook" size={14} />
+              <span>Notebook</span>
+            </button>
+          )}
           {onCreateBoard && (
             <button
               type="button"
@@ -1484,6 +1575,7 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
               <div className="project-empty">No matching files.</div>
             ) : (
               filteredEntries.map((entry) => {
+                const isInkNb = isInkNotebookPath(entry.path);
                 const isMd = isMarkdownPath(entry.path);
                 const syntheticNode: TreeNode = {
                   path: entry.path,
@@ -1497,6 +1589,9 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                     key={entry.path}
                     className={`vault-tree-row${selectedPath === entry.path ? ' active' : ''}`}
                     style={{ paddingLeft: '10px' }}
+                    data-tree-path={entry.path}
+                    data-tree-kind="file"
+                    data-tree-note-kind={isInkNb ? 'ink-notebook' : undefined}
                     onContextMenu={(e) => openNodeContextMenu(syntheticNode, e)}
                   >
                     <button
@@ -1521,13 +1616,15 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
                       <VaultIcon
                         icon={iconsData?.icons[entry.path]}
                         svgs={iconsData?.svgs}
-                        fallback={isMd ? 'file' : 'attach'}
+                        fallback={isInkNb ? 'notebook' : isMd ? 'file' : 'attach'}
                         size={15}
                         className="vault-tree-icon"
                       />
-                      <span className="vault-tree-label">{entry.path}</span>
+                      <span className="vault-tree-label">
+                        {isInkNb ? stripInkNotebookExtension(entry.path) : entry.path}
+                      </span>
                     </button>
-                    {renderFileMarkButtons(entry, isMd ? stripMarkdownExtension(entry.name) : entry.name)}
+                    {renderFileMarkButtons(entry, displayFileLabel(entry))}
                     <button
                       type="button"
                       className={`vault-tree-more${openMenu?.node.path === entry.path ? ' open' : ''}`}
@@ -1553,6 +1650,23 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
       )}
 
       {menuPortal}
+
+      {newNotebookFolder !== null &&
+        onCreateNotebook &&
+        (portalTarget
+          ? createPortal(
+              <NewNotebookDialog
+                initialFolder={newNotebookFolder}
+                entries={entries}
+                onClose={() => setNewNotebookFolder(null)}
+                onSubmit={async (payload) => {
+                  await onCreateNotebook(payload);
+                  if (payload.dir) expandDir(payload.dir);
+                }}
+              />,
+              portalTarget,
+            )
+          : null)}
 
       {modal &&
         (portalTarget

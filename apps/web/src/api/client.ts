@@ -90,6 +90,10 @@ import type {
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
   ClearAutocompleteMetricsResponse,
+  ConvertInkToTextRequest,
+  ConvertInkToTextResponse,
+  InkNotebookPageRecognitionResponse,
+  InkRecognitionStatusResponse,
   PushStatusResponse,
   ContinueQueuedPromptRequest,
   ContinueQueuedPromptResponse,
@@ -266,6 +270,36 @@ import type {
   NoteAnnotationsAllResponse,
   NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
+  CreateInkNotebookFromPdfRequest,
+  CreateInkNotebookRequest,
+  InkNotebookCreateResponse,
+  InkNotebookPageReadResponse,
+  InkNotebookPagesListResponse,
+  ManagePaperNotebookPagesRequest,
+  ManagePaperNotebookPagesResponse,
+  SaveInkNotebookPageRequest,
+  SaveInkNotebookPageResponse,
+  DetectNotebookDatesRequest,
+  DetectNotebookDatesResponse,
+  InkNotebookPageDate,
+  UpdateNotebookDatesRequest,
+  NotebookLayoutResponse,
+  NotebookDailyCrossLinksResponse,
+  ClipartListQuery,
+  ClipartListResponse,
+  ClipartSticker,
+  UpdateClipartStickerRequest,
+  ClipartPrefsUpdateRequest,
+  ClipartImportResponse,
+  DownloadRemoteStickerRequest,
+  DownloadRemoteStickerResponse,
+  GenerateStickerRequest,
+  GenerateStickerResponse,
+  RemoteStickerSearchResponse,
+  RemoteStickerSource,
+  StickerGenerateStatusResponse,
+  StageStickerInVaultResponse,
+  ListHolidaysResponse,
   NoteTranslateRequest,
   NoteTranslateSseEvent,
   UpdateNoteAnnotationRequest,
@@ -2004,10 +2038,11 @@ export function createApiClient(endpoint: HostEndpoint) {
       approvalId: string,
       decision: PlannerToolApprovalChoice,
       onEvent: (event: AgentEvent) => void,
+      selectedPlacementIndices?: number[],
     ) =>
       streamPlannerEvents(
         `/api/planner/chats/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`,
-        { decision },
+        selectedPlacementIndices ? { decision, selectedPlacementIndices } : { decision },
         onEvent,
       ),
 
@@ -2635,6 +2670,374 @@ export function createApiClient(endpoint: HostEndpoint) {
           body: JSON.stringify(body),
         },
       ),
+
+    /** PA-296 (Ink Notebooks 1): Import a local PDF into a vault as a new `<name>.ink.md` notebook. */
+    importInkNotebookPdf: (
+      id: string,
+      file: File | Blob,
+      opts: { name: string; dir?: string; pdfName?: string; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams({ name: opts.name });
+      if (opts.dir) qs.set('dir', opts.dir);
+      const pdfName = opts.pdfName ?? (file instanceof File ? file.name : undefined);
+      if (pdfName) qs.set('pdfName', pdfName);
+      return request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/import-pdf?${qs.toString()}`,
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/pdf' },
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        },
+      );
+    },
+
+    /** PA-296 (Ink Notebooks 1): Create a new `<name>.ink.md` notebook backed by an existing vault PDF. */
+    createInkNotebookFromPdf: (id: string, body: CreateInkNotebookFromPdfRequest) =>
+      request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-300 (Ink Notebooks 5): Create a PDF, generated planner, or blank/paper ink notebook. */
+    createInkNotebook: (id: string, body: CreateInkNotebookRequest) =>
+      request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-300 (Ink Notebooks 5): Add, duplicate, delete, reorder, or change template on paper notebook pages. */
+    managePaperNotebookPages: (id: string, body: ManagePaperNotebookPagesRequest) =>
+      request<ManagePaperNotebookPagesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/manage-pages`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-296 / PA-300: List written-on sparse page files (`page-NNNN.json`, `<dateKey>.json`, `p_<id>.json`) for a notebook. */
+    listInkNotebookPages: (id: string, notebookPath: string, signal?: AbortSignal) =>
+      request<InkNotebookPagesListResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/pages?path=${encodeURIComponent(notebookPath)}`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-296 / PA-300: Read a single notebook page (by 1-based page number or `pageKey`) or sparse empty state. */
+    readInkNotebookPage: (
+      id: string,
+      notebookPath: string,
+      page: number,
+      signalOrOpts?: AbortSignal | { pageKey?: string; signal?: AbortSignal },
+    ) => {
+      const pageKey =
+        signalOrOpts && !(signalOrOpts instanceof AbortSignal) ? signalOrOpts.pageKey : undefined;
+      const signal =
+        signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal;
+      const qs = new URLSearchParams({ path: notebookPath, page: String(page) });
+      if (pageKey) qs.set('pageKey', pageKey);
+      return request<InkNotebookPageReadResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page?${qs.toString()}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /** PA-296 (Ink Notebooks 1): Save a single notebook page (`page-NNNN.json`) with optimistic `baseVersion`. */
+    saveInkNotebookPage: (
+      id: string,
+      body: SaveInkNotebookPageRequest,
+      opts?: { keepalive?: boolean },
+    ) =>
+      request<SaveInkNotebookPageResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(body),
+          ...(opts?.keepalive ? { keepalive: true } : {}),
+        },
+      ),
+
+    /** PA-297 (Ink Notebooks 2): Detect planner dates (page labels / text / link graph / manual rule). */
+    detectInkNotebookDates: (id: string, body: DetectNotebookDatesRequest) =>
+      request<DetectNotebookDatesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/detect-dates`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+
+    /** PA-297 (Ink Notebooks 2): Update/confirm notebook page date mapping or region overrides. */
+    updateInkNotebookDates: (id: string, body: UpdateNotebookDatesRequest) =>
+      request<{
+        ok: true;
+        notebookPath: string;
+        version: string;
+        pageDates: Record<string, InkNotebookPageDate>;
+        datesConfirmed: boolean;
+      }>(`/api/notes/vaults/${encodeURIComponent(id)}/notebooks/dates`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-297 / PA-300: Fetch derived or native layout regions for a notebook page or date. */
+    getInkNotebookLayout: (
+      id: string,
+      notebookPath: string,
+      opts?: { page?: number; pageKey?: string; date?: string; view?: string; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams({ path: notebookPath });
+      if (opts?.page !== undefined) qs.set('page', String(opts.page));
+      if (opts?.pageKey) qs.set('pageKey', opts.pageKey);
+      if (opts?.date) qs.set('date', opts.date);
+      if (opts?.view) qs.set('view', opts.view);
+      return request<NotebookLayoutResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/layout?${qs.toString()}`,
+        opts?.signal ? { signal: opts.signal } : undefined,
+      );
+    },
+
+    /** PA-297 (Ink Notebooks 2): Resolve cross-links between daily note and planner pages for a date. */
+    getInkNotebookDailyLinks: (id: string, date?: string, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (date) qs.set('date', date);
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) qs.set('timeZone', tz);
+      qs.set('timezoneOffsetMinutes', String(-new Date().getTimezoneOffset()));
+      return request<NotebookDailyCrossLinksResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/daily-links?${qs.toString()}`,
+        signal ? { signal: signal } : undefined,
+      );
+    },
+
+    /** PA-298 (Ink Notebooks 3): Per-vault handwriting recognition status & model/provider disclosure. */
+    getInkRecognitionStatus: (id: string, signal?: AbortSignal) =>
+      request<InkRecognitionStatusResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognition-status`,
+        signal ? { signal } : undefined,
+      ),
+
+    /** PA-298 / PA-300: Read cached recognized ink groups for one notebook page. */
+    getInkNotebookPageRecognition: (
+      id: string,
+      notebookPath: string,
+      page: number,
+      signalOrOpts?: AbortSignal | { pageKey?: string; signal?: AbortSignal },
+    ) => {
+      const pageKey =
+        signalOrOpts && !(signalOrOpts instanceof AbortSignal) ? signalOrOpts.pageKey : undefined;
+      const signal =
+        signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal;
+      const qs = new URLSearchParams({ path: notebookPath, page: String(page) });
+      if (pageKey) qs.set('pageKey', pageKey);
+      return request<InkNotebookPageRecognitionResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognition?${qs.toString()}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /** PA-298 / PA-300: Trigger recognition for one page or backfill all notebooks in a vault. */
+    recognizeInkNotebook: (
+      id: string,
+      body: { path: string; page: number; pageKey?: string } | { backfill: true },
+    ) =>
+      request<{
+        ok: boolean;
+        queued?: number;
+        totalGroups?: number;
+        recognizedFromModel?: number;
+        fromCacheCount?: number;
+      }>(`/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognize`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /** PA-298 (Ink Notebooks 3): Lasso → Convert to text (uses cache or vision model if enabled on vault). */
+    convertInkToText: (id: string, body: ConvertInkToTextRequest) =>
+      request<ConvertInkToTextResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/convert-to-text`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-297 (Ink Notebooks 2): Host-wide sticker / clipart library list & URL helper. */
+    listClipart: (query?: Partial<ClipartListQuery>, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (query?.q) qs.set('q', query.q);
+      if (query?.occasion) qs.set('occasion', query.occasion);
+      if (query?.category) qs.set('category', query.category);
+      if (query?.pack) qs.set('pack', query.pack);
+      if (query?.limit !== undefined) qs.set('limit', String(query.limit));
+      const suffix = qs.toString();
+      return request<ClipartListResponse>(
+        suffix ? `/api/clipart?${suffix}` : '/api/clipart',
+        signal ? { signal } : undefined,
+      );
+    },
+
+    clipartFileUrl: (stickerId: string): string =>
+      hostUrl(endpoint, `/api/clipart/${encodeURIComponent(stickerId)}/file`),
+
+    /** PA-299: Closed-allowlist remote sticker search (Iconify / Openclipart, free licenses only). */
+    searchRemoteClipart: (
+      params: { source: RemoteStickerSource; q: string; limit?: number; prefix?: string },
+      signal?: AbortSignal,
+    ) => {
+      const qs = new URLSearchParams({ source: params.source, q: params.q });
+      if (params.limit) qs.set('limit', String(params.limit));
+      if (params.prefix) qs.set('prefix', params.prefix);
+      return request<RemoteStickerSearchResponse>(
+        `/api/clipart/remote/search?${qs.toString()}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    clipartRemotePreviewUrl: (
+      params:
+        | { source: 'iconify'; prefix: string; name: string }
+        | { source: 'openclipart'; id: string },
+    ): string => {
+      const qs = new URLSearchParams({ source: params.source });
+      if (params.source === 'iconify') {
+        qs.set('prefix', params.prefix);
+        qs.set('name', params.name);
+      } else {
+        qs.set('id', params.id);
+      }
+      return hostUrl(endpoint, `/api/clipart/remote/preview?${qs.toString()}`);
+    },
+
+    downloadRemoteClipart: (body: DownloadRemoteStickerRequest) =>
+      request<DownloadRemoteStickerResponse>('/api/clipart/remote/download', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    getStickerGenerateStatus: (signal?: AbortSignal) =>
+      request<StickerGenerateStatusResponse>(
+        '/api/clipart/generate/status',
+        signal ? { signal } : undefined,
+      ),
+
+    generateClipartSticker: (body: GenerateStickerRequest) =>
+      request<GenerateStickerResponse>('/api/clipart/generate', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    getClipartNotice: () => request<{ content: string }>('/api/clipart/notice'),
+
+    updateClipartSticker: (stickerId: string, patch: UpdateClipartStickerRequest) =>
+      request<{ sticker: ClipartSticker }>(`/api/clipart/${encodeURIComponent(stickerId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }),
+
+    deleteClipartSticker: (stickerId: string) =>
+      request<{ ok: true }>(`/api/clipart/${encodeURIComponent(stickerId)}`, {
+        method: 'DELETE',
+      }),
+
+    updateClipartPrefs: (body: ClipartPrefsUpdateRequest) =>
+      request<{ recentIds: string[]; favoriteIds: string[] }>('/api/clipart/prefs', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    autoTagClipartSticker: (stickerId: string) =>
+      request<{ sticker: ClipartSticker; modelUsed: string }>(
+        `/api/clipart/${encodeURIComponent(stickerId)}/auto-tag`,
+        { method: 'POST', body: JSON.stringify({}) },
+      ),
+
+    importClipartRaw: (
+      file: File | Blob,
+      opts: { fileName: string; pack?: string; license?: string; attribution?: string; autoTag?: boolean },
+    ) => {
+      const qs = new URLSearchParams({ fileName: opts.fileName });
+      if (opts.pack) qs.set('pack', opts.pack);
+      if (opts.license) qs.set('license', opts.license);
+      if (opts.attribution) qs.set('attribution', opts.attribution);
+      if (opts.autoTag) qs.set('autoTag', 'true');
+      return request<ClipartImportResponse>(`/api/clipart/import-raw?${qs.toString()}`, {
+        method: 'POST',
+        body: file,
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+    },
+
+    importClipartZip: (
+      file: File | Blob,
+      opts?: { pack?: string; license?: string; attribution?: string; autoTag?: boolean },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.pack) qs.set('pack', opts.pack);
+      if (opts?.license) qs.set('license', opts.license);
+      if (opts?.attribution) qs.set('attribution', opts.attribution);
+      if (opts?.autoTag) qs.set('autoTag', 'true');
+      const suffix = qs.toString();
+      return request<ClipartImportResponse>(
+        suffix ? `/api/clipart/import-zip?${suffix}` : '/api/clipart/import-zip',
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/zip' },
+        },
+      );
+    },
+
+    importClipartPdf: (
+      file: File | Blob,
+      opts?: { pack?: string; license?: string; attribution?: string; autoTag?: boolean; maxPages?: number; maxImages?: number },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.pack) qs.set('pack', opts.pack);
+      if (opts?.license) qs.set('license', opts.license);
+      if (opts?.attribution) qs.set('attribution', opts.attribution);
+      if (opts?.autoTag) qs.set('autoTag', 'true');
+      if (opts?.maxPages) qs.set('maxPages', String(opts.maxPages));
+      if (opts?.maxImages) qs.set('maxImages', String(opts.maxImages));
+      const suffix = qs.toString();
+      return request<ClipartImportResponse>(
+        suffix ? `/api/clipart/import-pdf?${suffix}` : '/api/clipart/import-pdf',
+        {
+          method: 'POST',
+          body: file,
+          headers: { 'content-type': 'application/pdf' },
+        },
+      );
+    },
+
+    stageClipartInVault: (vaultId: string, stickerId: string, embedWidth?: number) =>
+      request<StageStickerInVaultResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/clipart/stage`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ stickerId, ...(embedWidth ? { embedWidth } : {}) }),
+        },
+      ),
+
+    getVaultHolidays: (
+      vaultId: string,
+      opts?: { year?: number; regions?: string[]; includeObservances?: boolean; signal?: AbortSignal },
+    ) => {
+      const qs = new URLSearchParams();
+      if (opts?.year !== undefined) qs.set('year', String(opts.year));
+      if (opts?.regions?.length) qs.set('regions', opts.regions.join(','));
+      if (opts?.includeObservances !== undefined) {
+        qs.set('includeObservances', String(opts.includeObservances));
+      }
+      const suffix = qs.toString();
+      return request<ListHolidaysResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/holidays${suffix ? `?${suffix}` : ''}`,
+        opts?.signal ? { signal: opts.signal } : undefined,
+      );
+    },
 
     /** PA-286 (Notes Annotations 6/6): Stream context-aware Fast AI translation for a note selection. */
     translateNoteSelection: (

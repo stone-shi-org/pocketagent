@@ -6,11 +6,16 @@ import { openNoFollow } from '../fs-safe.js';
 import type Database from 'better-sqlite3';
 import { zipSync } from 'fflate';
 import {
+  extractInkSearchMatchFromChunk,
   formatTruncationDetail,
+  inkNotebookDirRelPath,
   isAnnotationSidecarOrInkPath,
   isAnnotationsDirPath,
+  isInkNotebookPath,
   NOTE_ANNOTATIONS_DIR,
+  parseInkNotebookPageRelPath,
   sanitizeUntrustedText,
+  stripInkGroupMarkers,
   VAULT_CONFIG_REL_PATH,
   type CreateDocWorkspaceRequest,
   type DocFileEntry,
@@ -172,6 +177,7 @@ interface DocWorkspaceRow {
   kind?: string;
   index_enabled: number;
   auto_approve_edits: number;
+  handwriting_recognition_enabled?: number;
   inbox_dir: string;
 }
 
@@ -303,6 +309,7 @@ function rowToWorkspace(
     ...(indexStatus ? { indexStatus } : {}),
     ...(watcherStatus ? { watcherStatus } : {}),
     autoApproveEdits: row.auto_approve_edits === 1,
+    handwritingRecognitionEnabled: row.handwriting_recognition_enabled === 1,
     inboxDir: row.inbox_dir || 'inbox',
     versionStoreAvailable,
   };
@@ -1656,12 +1663,12 @@ export class DocWorkspaceService {
       kind
         ? this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
             )
             .all(kind)
         : this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
             )
             .all()
     ) as DocWorkspaceRow[];
@@ -1677,7 +1684,7 @@ export class DocWorkspaceService {
 
   private getWorkspaceRow(id: string): DocWorkspaceRow | null {
     const row = this.db
-      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir FROM doc_workspaces WHERE id = ?')
+      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
     return row ?? null;
   }
@@ -1829,6 +1836,8 @@ export class DocWorkspaceService {
     const indexEnabledInt = indexModeToInt(indexMode);
     const indexEnabled = indexMode !== 'off';
     const autoApproveEdits = input.autoApproveEdits ?? false;
+    // PA-298: handwriting recognition is ALWAYS off by default on newly registered vaults.
+    const handwritingRecognitionEnabled = false;
     const kind: DocWorkspaceKind = input.kind === 'notes' ? 'notes' : 'documents';
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1837,10 +1846,10 @@ export class DocWorkspaceService {
 
     this.db
       .prepare(
-        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, inbox_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, inboxDir);
+      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, 0, inboxDir);
 
     this.seedBaselineFiles(id, realPath);
 
@@ -1862,6 +1871,7 @@ export class DocWorkspaceService {
       indexStatus: this.getIndexStatus(id, indexMode),
       watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
+      handwritingRecognitionEnabled,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
@@ -1910,6 +1920,10 @@ export class DocWorkspaceService {
 
     const autoApproveEdits =
       patch.autoApproveEdits !== undefined ? patch.autoApproveEdits : existing.autoApproveEdits;
+    const handwritingRecognitionEnabled =
+      patch.handwritingRecognitionEnabled !== undefined
+        ? patch.handwritingRecognitionEnabled
+        : Boolean(existing.handwritingRecognitionEnabled);
     const inboxDir = patch.inboxDir !== undefined ? normalizeInboxDir(patch.inboxDir) : existing.inboxDir;
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1919,10 +1933,10 @@ export class DocWorkspaceService {
     this.db
       .prepare(
         `UPDATE doc_workspaces
-         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, inbox_dir = ?
+         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, handwriting_recognition_enabled = ?, inbox_dir = ?
          WHERE id = ?`,
       )
-      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, inboxDir, id);
+      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, handwritingRecognitionEnabled ? 1 : 0, inboxDir, id);
 
     if (nextMode === 'off') {
       this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ?').run(id);
@@ -1958,6 +1972,7 @@ export class DocWorkspaceService {
       indexStatus: this.getIndexStatus(id, nextMode),
       watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
+      handwritingRecognitionEnabled,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
@@ -4221,6 +4236,33 @@ export class DocWorkspaceService {
               { actor, turnId: normActor.turnId, chatId: normActor.chatId, toolUseId: normActor.toolUseId },
             )
           : [];
+      // PA-296: Keep companion `<name>.ink/` page directory paired when renaming a `.ink.md` notebook.
+      if (
+        from.workspace.kind === 'notes' &&
+        isInkNotebookPath(from.relPath) &&
+        isInkNotebookPath(to.relPath)
+      ) {
+        const fromInkRel = inkNotebookDirRelPath(from.relPath);
+        const toInkRel = inkNotebookDirRelPath(to.relPath);
+        if (fromInkRel !== toInkRel) {
+          try {
+            const fromInk = this.resolveExistingPath(workspaceId, fromInkRel);
+            if (fs.lstatSync(fromInk.absPath).isDirectory()) {
+              const toInk = this.resolveCreatablePath(workspaceId, toInkRel, { isDir: true });
+              if (!fs.existsSync(toInk.absPath)) {
+                this.rename(workspaceId, fromInkRel, toInkRel, {
+                  actor,
+                  chatId: normActor.chatId,
+                  turnId: normActor.turnId,
+                  toolUseId: normActor.toolUseId,
+                });
+              }
+            }
+          } catch {
+            // Companion folder absent or already moved; notebook manifest rename still succeeded.
+          }
+        }
+      }
       return {
         fromPath: from.relPath,
         toPath: to.relPath,
@@ -4621,6 +4663,20 @@ export class DocWorkspaceService {
        * captures, renames, or syncs in the vault.
        */
       withCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+      /**
+       * PA-296: Refuse to overwrite an existing file at the destination path.
+       */
+      noOverwrite?: boolean;
+      /**
+       * PA-296: Defer synchronous PDF/document text extraction so importing a
+       * 500-page planner PDF completes immediately without blocking the commit
+       * lock or rasterizing pages.
+       */
+      skipExtraction?: boolean;
+      /** Optional page count hint recorded in `doc_files.total_pages` when `skipExtraction` is true. */
+      totalPagesHint?: number;
+      /** PA-297: Optional mutation actor (so agent-staged binary assets participate in turn undo). */
+      actor?: DocMutationActor;
     },
   ): Promise<DocFileEntry> {
     this.assertVersionStoreAvailable(workspaceId);
@@ -4673,10 +4729,15 @@ export class DocWorkspaceService {
           const lockedTarget = this.resolveCreatablePath(workspaceId, targetRel);
           const lockedAbs = lockedTarget.absPath;
           let prevSha256: string | null = null;
-          if (fs.existsSync(lockedAbs) && fs.lstatSync(lockedAbs).isFile()) {
-            await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
-            const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
-            prevSha256 = prevBlob.sha256;
+          if (fs.existsSync(lockedAbs)) {
+            if (opts?.noOverwrite) {
+              throw new DocWorkspaceAlreadyExistsError(`File already exists: ${lockedTarget.relPath}`);
+            }
+            if (fs.lstatSync(lockedAbs).isFile()) {
+              await this.ensureFileFresh(workspaceId, lockedTarget.relPath);
+              const prevBlob = this.storeBlobFromFile(workspaceId, lockedAbs);
+              prevSha256 = prevBlob.sha256;
+            }
           }
 
           fs.mkdirSync(path.dirname(lockedAbs), { recursive: true });
@@ -4703,17 +4764,49 @@ export class DocWorkspaceService {
             }
           }
 
-          const row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
           const stat = fs.statSync(lockedAbs);
-          const kind = row?.kind ?? classifyFileKind(lockedAbs);
-          const newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+          let row: DocFileRow | null;
+          let kind: DocFileKind;
+          let newSha256: string;
+          if (opts?.skipExtraction) {
+            kind = classifyFileKind(lockedAbs);
+            newSha256 = computeFileSha256(lockedAbs);
+            const reused = kind !== 'text' && kind !== 'other' ? this.findExistingDerivedByHash(workspaceId, newSha256) : null;
+            const fastRow: DocFileRow = {
+              workspace_id: workspaceId,
+              rel_path: lockedTarget.relPath,
+              size: stat.size,
+              mtime_ms: Math.floor(stat.mtimeMs),
+              sha256: newSha256,
+              kind,
+              extract_status: reused ? reused.extractStatus : 'none',
+              extract_error: reused?.extractError ?? null,
+              extracted_chars: reused?.extractedChars ?? 0,
+              pages: reused?.pages ?? null,
+              total_pages: reused?.totalPages ?? opts.totalPagesHint ?? null,
+              truncated: reused?.truncated ? 1 : 0,
+              truncated_reason: reused?.truncatedReason ?? null,
+              stopped_at: reused?.stoppedAt ?? null,
+              derived_paths_json: JSON.stringify(reused?.derivedFiles ?? []),
+              updated_at: Date.now(),
+            };
+            this.upsertDocFileRow(fastRow);
+            row = fastRow;
+          } else {
+            row = await this.ensureFileFresh(workspaceId, lockedTarget.relPath, { suppressExternalVersion: true });
+            kind = row?.kind ?? classifyFileKind(lockedAbs);
+            newSha256 = row?.sha256 ?? computeFileSha256(lockedAbs);
+          }
 
           if (stat.size <= MAX_VERSION_BLOB_BYTES) {
             this.storeBlobFromFile(workspaceId, lockedAbs, newSha256);
           }
 
-          if (prevSha256 !== null) {
-            const summary = await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind);
+          if (prevSha256 !== null || opts?.actor !== undefined) {
+            const summary =
+              prevSha256 !== null
+                ? await this.computeVersionSummary(workspaceId, lockedTarget.relPath, prevSha256, newSha256, kind)
+                : `Created ${lockedTarget.relPath}`;
             this.insertVersionRow({
               workspaceId,
               relPath: lockedTarget.relPath,
@@ -4721,7 +4814,7 @@ export class DocWorkspaceService {
               prevSha256,
               fromRelPath: null,
               size: stat.size,
-              actor: { kind: 'user' },
+              actor: opts?.actor ?? { kind: 'user' },
               summary,
               tombstone: false,
             });
@@ -8741,6 +8834,7 @@ export class DocWorkspaceService {
       const isDisallowedNotePath = (relPath: string): boolean =>
         isHiddenWorkspacePath(relPath) ||
         isProtectedWorkspacePath(relPath) ||
+        parseInkNotebookPageRelPath(relPath) !== null ||
         relPath.split('/').some((p) => isIgnoredEntryName(p)) ||
         isGitIgnored(relPath, false);
 
@@ -8811,6 +8905,57 @@ export class DocWorkspaceService {
           }
         } catch {
           // Ignore FTS syntax edge cases and fall through to semantic or empty results.
+        }
+      }
+
+      // PA-298: SQLite FTS5 unicode61 indexes contiguous CJK runs as single tokens,
+      // so searching a substring like "牛奶" inside "买牛奶" misses FTS5 MATCH.
+      // When the query contains Han characters and FTS5 returned no hits, do a
+      // bounded escaped LIKE scan for each CJK term so mixed EN+ZH notes match.
+      if (ftsById.size === 0 && /\p{Script=Han}/u.test(query)) {
+        const cjkTerms = query
+          .split(/\s+/)
+          .map((t) => t.replace(/[^\p{L}\p{N}]/gu, ''))
+          .filter((t) => /\p{Script=Han}/u.test(t))
+          .slice(0, 6);
+        if (cjkTerms.length > 0) {
+          const likeClauses = ['c.workspace_id = ?'];
+          const likeParams: Array<string | number> = [ws.id];
+          const termParts = cjkTerms.map(() => "c.content LIKE ? ESCAPE '\\'");
+          likeClauses.push(`(${termParts.join(' OR ')})`);
+          for (const term of cjkTerms) {
+            likeParams.push(`%${escapeSqlLikePrefix(term)}%`);
+          }
+          if (pathFilter) {
+            likeClauses.push("(c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')");
+            likeParams.push(pathFilter, escapedPathLike);
+          }
+          if (kindFilter) {
+            likeClauses.push('c.kind = ?');
+            likeParams.push(kindFilter);
+          }
+          likeParams.push(Math.max(limit * 5, 50));
+          const likeRows = this.db
+            .prepare(
+              `SELECT
+                 c.id,
+                 c.rel_path,
+                 c.kind,
+                 c.sha256,
+                 c.ordinal,
+                 c.location,
+                 c.content,
+                 -1.0 AS rank
+               FROM doc_chunks c
+               WHERE ${likeClauses.join(' AND ')}
+               LIMIT ?`,
+            )
+            .all(...likeParams) as FtsRow[];
+          for (const r of likeRows) {
+            if (isDisallowedNotePath(r.rel_path)) continue;
+            if (tagPaths !== null && !tagPaths.has(r.rel_path)) continue;
+            ftsById.set(r.id, { row: r, bm25Score: 0.7 });
+          }
         }
       }
 
@@ -8949,6 +9094,13 @@ export class DocWorkspaceService {
       const safeVault = sanitizeLocationLabel(c.vaultName, c.vaultId);
       const safeLocation = sanitizeLocationLabel(c.location, `chunk ${c.ordinal + 1}`);
       const snippet = buildSearchSnippet(c.content ?? '', query);
+      const inkMatch = isInkNotebookPath(c.rel_path)
+        ? extractInkSearchMatchFromChunk({
+            location: safeLocation,
+            content: c.content ?? '',
+            query,
+          })
+        : null;
       if (opts.chatId) {
         this.recordChatFileRead(opts.chatId, c.vaultId, c.rel_path, c.sha256);
       }
@@ -8963,6 +9115,7 @@ export class DocWorkspaceService {
         matchType: c.matchType,
         version: c.sha256,
         ordinal: c.ordinal,
+        ...(inkMatch ? { inkMatch } : {}),
       };
     });
 
@@ -9093,7 +9246,7 @@ export function combineCrossVaultScore(bm25Score: number, cosine: number): numbe
 }
 
 function buildSearchSnippet(rawContent: string, query: string, maxChars = 220): string {
-  const cleaned = rawContent
+  const cleaned = stripInkGroupMarkers(rawContent)
     .replace(/^---\s+(?:Page|Slide)\s+\d+\s+---$/gm, ' ')
     .replace(/\s+/g, ' ')
     .trim();

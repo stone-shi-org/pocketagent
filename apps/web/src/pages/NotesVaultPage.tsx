@@ -7,6 +7,8 @@ import {
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  isInkNotebookPageJsonPath,
+  isInkNotebookPath,
   normalizeVaultDashboardsConfig,
   plannerChatDotState,
   spliceFrontmatterIcon,
@@ -15,6 +17,8 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
+  type NotebookDailyCrossLinksResponse,
+  type NotebookPagePromptContext,
   type NoteAnnotation,
   type NoteAnnotationColor,
   type NoteAnnotationInkData,
@@ -45,6 +49,7 @@ import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDial
 import { Icon } from '../components/Icon.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteContentToolbar } from '../components/NoteContentToolbar.js';
+import { StickerTray } from '../components/StickerTray.js';
 import { NoteDiffDialog } from '../components/NoteDiffDialog.js';
 import { NoteOutlinePanel } from '../components/NoteOutlinePanel.js';
 import { NoteSplitView } from '../components/NoteSplitView.js';
@@ -63,6 +68,10 @@ import type { PendingInlineImageAttachment } from '../components/PromptBox.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
+import {
+  submitCreateNotebookPayload,
+  type CreateNotebookRequestPayload,
+} from '../components/NewNotebookDialog.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import {
   VaultIconPickerDialog,
@@ -70,6 +79,7 @@ import {
 } from '../components/VaultIconPickerDialog.js';
 import { VaultPinnedDashboards } from '../components/VaultPinnedDashboards.js';
 import { VaultQuickSwitcher } from '../components/VaultQuickSwitcher.js';
+import { VaultSearchPanel } from '../components/VaultSearchPanel.js';
 import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
@@ -280,6 +290,7 @@ import {
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import { setLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
+import { emitVaultInkEvent } from '../notes/vault-ink-bus.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
 import '../notes/register-views.js';
 import {
@@ -340,6 +351,10 @@ type NoteViewMode = 'read' | 'live' | 'source';
 interface Props {
   vaultId: string;
   notePath?: string;
+  /** PA-297 / PA-298: Optional deep-link date (`today` or `YYYY-MM-DD`), 1-based notebook page, or highlighted ink group id. */
+  initialDate?: string;
+  initialPage?: number;
+  initialHighlightGroupId?: string;
   /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
   active?: boolean;
   /** PA-255 / PA-263: focused breakout window (tree + note tabs + note + collapsible vault AI chat, no app shell). */
@@ -465,6 +480,9 @@ function measureTextareaScrollMetrics(ta: HTMLTextAreaElement): TextareaScrollMe
 export function NotesVaultPage({
   vaultId,
   notePath,
+  initialDate,
+  initialPage,
+  initialHighlightGroupId,
   active = true,
   breakout = false,
   onSelectNote,
@@ -538,6 +556,18 @@ export function NotesVaultPage({
   const [vaultChatDot, setVaultChatDot] = useState<ChatDotState | null>(null);
   const [noteSelection, setNoteSelection] = useState<NoteSelectionContext | null>(null);
   const [noteSelectionAnchor, setNoteSelectionAnchor] = useState<NoteSelectionAnchor | null>(null);
+  const [notebookPageContext, setNotebookPageContext] = useState<NotebookPagePromptContext | null>(null);
+  const [textStickerTrayOpen, setTextStickerTrayOpen] = useState(false);
+  const [dailyPlannerLinks, setDailyPlannerLinks] = useState<NotebookDailyCrossLinksResponse | null>(null);
+  const [pendingNotebookJump, setPendingNotebookJump] = useState<{
+    notebookPath: string;
+    page?: number;
+    date?: string;
+    highlightGroupId?: string;
+    seq: number;
+  } | null>(null);
+  const notebookJumpSeqRef = useRef(0);
+  const deepLinkResolvedRef = useRef<string | null>(null);
   const [noteChipDismissed, setNoteChipDismissed] = useState(false);
   const [selectionChipDismissed, setSelectionChipDismissed] = useState(false);
   const [diffTarget, setDiffTarget] = useState<ChangedFileDiffTarget | null>(null);
@@ -669,7 +699,7 @@ export function NotesVaultPage({
   const { iconsData, refresh: refreshIcons } = useVaultIcons(api, endpoint.id, vaultId);
 
   // PA-193 (Notes 6): Link index — Backlinks panel, Tags view, Quick Switcher, and link-updating rename Undo
-  const [sidebarTab, setSidebarTab] = useState<'files' | 'tags'>('files');
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'search' | 'tags'>('files');
   const [vaultTags, setVaultTags] = useState<VaultTagItem[]>([]);
   const [loadingTags, setLoadingTags] = useState(false);
   const [activeTag, setActiveTag] = useState<string | null>(null);
@@ -1927,6 +1957,14 @@ export function NotesVaultPage({
         }
         return;
       }
+      if (
+        (event.type === 'file_changed' || event.type === 'file_deleted') &&
+        event.path &&
+        isInkNotebookPageJsonPath(event.path)
+      ) {
+        emitVaultInkEvent(vaultId, event);
+        return;
+      }
       const actions = classifyVaultEvent(event, {
         activePath: activePathRef.current,
         currentVersion: versionRef.current,
@@ -2114,6 +2152,17 @@ export function NotesVaultPage({
           if (isDesktopRef.current) {
             if (intent) {
               if (intent.heading) setPendingHeading(intent.heading);
+              if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
+                setPendingNotebookJump({
+                  notebookPath: path,
+                  ...(intent.page !== undefined ? { page: intent.page } : {}),
+                  ...(intent.date !== undefined ? { date: intent.date } : {}),
+                  ...(intent.highlightGroupId !== undefined
+                    ? { highlightGroupId: intent.highlightGroupId }
+                    : {}),
+                  seq: ++notebookJumpSeqRef.current,
+                });
+              }
               applyNoteTabsAction({
                 type: intent.mode === 'permanent' ? 'openPermanent' : 'openPreview',
                 path,
@@ -2123,6 +2172,20 @@ export function NotesVaultPage({
             }
           } else {
             if (intent?.heading) setPendingHeading(intent.heading);
+            if (
+              intent &&
+              (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined)
+            ) {
+              setPendingNotebookJump({
+                notebookPath: path,
+                ...(intent.page !== undefined ? { page: intent.page } : {}),
+                ...(intent.date !== undefined ? { date: intent.date } : {}),
+                ...(intent.highlightGroupId !== undefined
+                  ? { highlightGroupId: intent.highlightGroupId }
+                  : {}),
+                seq: ++notebookJumpSeqRef.current,
+              });
+            }
             if (intent) {
               updatePhoneNavHistory(() => singleEntryNoteHistory(path));
             } else {
@@ -2191,6 +2254,17 @@ export function NotesVaultPage({
       }
       consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, intent.path);
       if (intent.heading) setPendingHeading(intent.heading);
+      if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
+        setPendingNotebookJump({
+          notebookPath: intent.path,
+          ...(intent.page !== undefined ? { page: intent.page } : {}),
+          ...(intent.date !== undefined ? { date: intent.date } : {}),
+          ...(intent.highlightGroupId !== undefined
+            ? { highlightGroupId: intent.highlightGroupId }
+            : {}),
+          seq: ++notebookJumpSeqRef.current,
+        });
+      }
       if (!samePath) {
         setMode('read');
         internalTargetPathRef.current = intent.path;
@@ -3682,6 +3756,18 @@ export function NotesVaultPage({
     });
   };
 
+  /** PA-296 / PA-300: Creates a PDF, generated planner, or blank/paper Ink Notebook and opens it in Notebook view. */
+  const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
+    await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
+      const created = await submitCreateNotebookPayload(api, vaultId, payload);
+      await loadTree();
+      emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
+      setCustomViewBypass(false);
+      setMode('read');
+      openCreatedNoteInTab(created.notebook.path);
+    });
+  };
+
   /** PA-209: Creates a new Excalidraw drawing in the plugin's configured encoding and opens it in Drawing view. */
   const handleCreateDrawing = async (relPath: string): Promise<void> => {
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
@@ -4515,8 +4601,105 @@ export function NotesVaultPage({
       selection: noteSelection,
       includeSelection: Boolean(noteSelection) && !selectionChipDismissed,
       selectionAnchor: noteSelectionAnchor,
+      notebookPage: notebookPageContext,
     }),
-    [notePath, noteChipDismissed, noteSelection, selectionChipDismissed, noteSelectionAnchor],
+    [
+      notePath,
+      noteChipDismissed,
+      noteSelection,
+      selectionChipDismissed,
+      noteSelectionAnchor,
+      notebookPageContext,
+    ],
+  );
+
+  // PA-297: Resolve `#/notes/<vaultId>?date=today` when no explicit note path is given
+  useEffect(() => {
+    if (!initialDate || notePath) return;
+    const key = `${vaultId}|${initialDate}`;
+    if (deepLinkResolvedRef.current === key) return;
+    deepLinkResolvedRef.current = key;
+    const dateArg = initialDate === 'today' ? undefined : initialDate;
+    void api
+      .getInkNotebookDailyLinks(vaultId, dateArg)
+      .then((res) => {
+        const firstPlanner = res.plannerMatches[0];
+        if (firstPlanner) {
+          setPendingNotebookJump({
+            notebookPath: firstPlanner.notebookPath,
+            page: firstPlanner.page,
+            date: firstPlanner.date,
+            seq: ++notebookJumpSeqRef.current,
+          });
+          onSelectNote(firstPlanner.notebookPath);
+        } else if (res.dailyNoteExists && res.dailyNotePath) {
+          onSelectNote(res.dailyNotePath);
+        }
+      })
+      .catch(() => {});
+  }, [api, vaultId, initialDate, notePath, onSelectNote]);
+
+  // PA-297: When viewing a dated markdown note (`YYYY-MM-DD`), resolve matching planner pages
+  const activeNoteDayIso = useMemo(() => {
+    if (!notePath || isInkNotebookPath(notePath)) return null;
+    const m = /\b(\d{4}-\d{2}-\d{2})\b/.exec(notePath);
+    return m?.[1] ?? null;
+  }, [notePath]);
+
+  useEffect(() => {
+    if (!activeNoteDayIso) {
+      setDailyPlannerLinks(null);
+      return;
+    }
+    const ac = new AbortController();
+    void api
+      .getInkNotebookDailyLinks(vaultId, activeNoteDayIso, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setDailyPlannerLinks(res);
+      })
+      .catch(() => {});
+    return () => ac.abort();
+  }, [api, vaultId, activeNoteDayIso]);
+
+  // Reset text sticker tray and page context on switching away from current note
+  useEffect(() => {
+    setTextStickerTrayOpen(false);
+    if (!notePath || !isInkNotebookPath(notePath)) {
+      setNotebookPageContext(null);
+    }
+  }, [notePath]);
+
+  const handleInsertStickerInTextNote = useCallback(
+    (embedText: string) => {
+      if (cmEditorRef.current) {
+        const cur = draftRef.current ?? '';
+        const sel = cmEditorRef.current.getSelection();
+        const insertAt = Math.max(0, Math.min(cur.length, sel.end));
+        const nextContent = cur.slice(0, sel.start) + embedText + cur.slice(insertAt);
+        const caret = sel.start + embedText.length;
+        cmEditorRef.current.applyExternalContent(
+          nextContent,
+          { start: caret, end: caret },
+          cmEditorRef.current.getScrollTop(),
+          true,
+        );
+        handleDraftChange(nextContent);
+        return;
+      }
+      if (editorTextareaRef.current) {
+        const ta = editorTextareaRef.current;
+        const cur = ta.value;
+        const s = ta.selectionStart ?? cur.length;
+        const end = ta.selectionEnd ?? s;
+        const nextContent = cur.slice(0, s) + embedText + cur.slice(end);
+        handleDraftChange(nextContent);
+        return;
+      }
+      const cur = draftRef.current ?? savedContentRef.current ?? '';
+      const sep = cur && !cur.endsWith('\n') ? '\n' : '';
+      handleDraftChange(`${cur}${sep}${embedText}\n`);
+    },
+    [],
   );
 
   const handleNewPocketChatHere = async (): Promise<void> => {
@@ -5991,7 +6174,7 @@ export function NotesVaultPage({
           <VaultIcon
             icon={iconsData?.icons[tab.path]}
             svgs={iconsData?.svgs}
-            fallback={isImagePath(tab.path) ? 'attach' : 'file'}
+            fallback={isInkNotebookPath(tab.path) ? 'notebook' : isImagePath(tab.path) ? 'attach' : 'file'}
             size={14}
             className="tab-note-icon"
           />
@@ -6277,6 +6460,17 @@ export function NotesVaultPage({
           <button
             type="button"
             role="tab"
+            aria-selected={sidebarTab === 'search'}
+            data-testid="vault-sidebar-tab-search"
+            className={`vault-sidebar-tab${sidebarTab === 'search' ? ' active' : ''}`}
+            onClick={() => setSidebarTab('search')}
+          >
+            <Icon name="search" size={14} />
+            <span>Search</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={sidebarTab === 'tags'}
             className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
             onClick={() => {
@@ -6301,6 +6495,15 @@ export function NotesVaultPage({
             >
               <Icon name="plus" size={14} />
               <span>New note</span>
+            </button>
+            <button
+              type="button"
+              className="notes-nav-btn"
+              onClick={() => breakoutTreeRef.current?.openNewNotebook()}
+              title="New notebook"
+              aria-label="New notebook"
+            >
+              <Icon name="notebook" size={14} />
             </button>
             <button
               type="button"
@@ -6362,7 +6565,27 @@ export function NotesVaultPage({
           <span>Calendar</span>
         </button>
 
-        {sidebarTab === 'tags' ? (
+        {sidebarTab === 'search' ? (
+          <VaultSearchPanel
+            vaultId={vaultId}
+            vaultName={vault.name}
+            iconsData={iconsData}
+            onSelectHit={(hit) => {
+              closeSheet();
+              if (hit.inkMatch?.page) {
+                setPendingNotebookJump({
+                  notebookPath: hit.path,
+                  page: hit.inkMatch.page,
+                  ...(hit.inkMatch.date ? { date: hit.inkMatch.date } : {}),
+                  ...(hit.inkMatch.groupId ? { highlightGroupId: hit.inkMatch.groupId } : {}),
+                  seq: ++notebookJumpSeqRef.current,
+                });
+              }
+              void openNoteDirect(hit.path, { mode: 'permanent' });
+            }}
+            onApiError={onApiError}
+          />
+        ) : sidebarTab === 'tags' ? (
           <VaultTagsView
             tags={vaultTags}
             loading={loadingTags}
@@ -6401,6 +6624,10 @@ export function NotesVaultPage({
             onCreateNote={async (p) => {
               closeSheet();
               await handleCreateNote(p, `# ${stripMarkdownExtension(p.split('/').pop() ?? 'Untitled')}\n\n`);
+            }}
+            onCreateNotebook={async (payload) => {
+              closeSheet();
+              await handleCreateNotebook(payload);
             }}
             onCreateBoard={async (p) => {
               closeSheet();
@@ -7131,7 +7358,47 @@ export function NotesVaultPage({
                 onFindPrev={handleNoteFindPrev}
                 onFindClear={handleNoteFindClear}
                 findInputRef={noteFindInputRef}
+                stickerTrayOpen={textStickerTrayOpen}
+                onToggleStickerTray={
+                  doc && !isInkNotebookPath(doc.path)
+                    ? () => setTextStickerTrayOpen((v) => !v)
+                    : undefined
+                }
               />
+            )}
+            {doc && !isInkNotebookPath(doc.path) && (
+              <StickerTray
+                api={api}
+                vaultId={vaultId}
+                mode="text-note"
+                open={textStickerTrayOpen}
+                onClose={() => setTextStickerTrayOpen(false)}
+                onInsertInTextNote={(embedText) => handleInsertStickerInTextNote(embedText)}
+              />
+            )}
+            {doc && !isInkNotebookPath(doc.path) && dailyPlannerLinks && dailyPlannerLinks.plannerMatches.length > 0 && (
+              <div className="notes-daily-planner-links" data-testid="daily-note-planner-links">
+                <Icon name="calendar" size={13} />
+                <span>Planner:</span>
+                {dailyPlannerLinks.plannerMatches.map((m) => (
+                  <button
+                    key={`${m.notebookPath}:${m.page}`}
+                    type="button"
+                    className="notes-btn small"
+                    onClick={() => {
+                      setPendingNotebookJump({
+                        notebookPath: m.notebookPath,
+                        page: m.page,
+                        date: m.date,
+                        seq: ++notebookJumpSeqRef.current,
+                      });
+                      onSelectNote(m.notebookPath);
+                    }}
+                  >
+                    {m.notebookTitle} p.{m.page}
+                  </button>
+                ))}
+              </div>
             )}
             <VaultConfigStatusBanner vaultConfig={vaultConfig} />
             {conflict && conflict.kind === 'modified' && (
@@ -7413,6 +7680,24 @@ export function NotesVaultPage({
                           await reloadActiveNoteInPlace(doc.path, true);
                         },
                         onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
+                        initialDate:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.date
+                            : initialDate,
+                        initialPage:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.page
+                            : initialPage,
+                        initialHighlightGroupId:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.highlightGroupId
+                            : initialHighlightGroupId,
+                        notebookJumpSeq:
+                          pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
+                            ? pendingNotebookJump.seq
+                            : undefined,
+                        onNotebookPageContextChange: setNotebookPageContext,
+                        onAskAiWithImage: handleAskAiWithImage,
                       }}
                       fallbackMarkdownHtml={renderedHtml}
                       onShowMarkdown={() => setCustomViewBypass(true)}

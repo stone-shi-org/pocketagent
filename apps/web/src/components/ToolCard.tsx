@@ -24,6 +24,10 @@ import {
   annotationPreviewFromToolInput,
   NoteAnnotationApprovalPreview,
 } from './annotations/NoteAnnotationApprovalPreview.js';
+import {
+  notebookPlacementPreviewFromToolInput,
+  NotebookPlacementApprovalPreview,
+} from './NotebookPlacementApprovalPreview.js';
 
 /**
  * Past this, a running tool call gets flagged as long-running rather than just
@@ -47,7 +51,14 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
   const redline = plan || todos ? null : redlineFromToolInput(item.name, item.input);
   const annotationPreview =
     plan || todos || redline ? null : annotationPreviewFromToolInput(item.name, item.input);
-  const diff = plan || todos || annotationPreview ? null : diffFromToolInput(item.name, item.input);
+  const notebookPreview =
+    plan || todos || redline || annotationPreview
+      ? null
+      : notebookPlacementPreviewFromToolInput(item.name, item.input);
+  const diff =
+    plan || todos || annotationPreview || notebookPreview
+      ? null
+      : diffFromToolInput(item.name, item.input);
   const lines = diff ? diffLines(diff.before, diff.after) : null;
   const stat = lines ? diffStat(lines) : null;
   const lockWarning = lockWarningFromToolInput(item.input);
@@ -135,6 +146,8 @@ export function ToolCard({ item }: { item: ToolItem }): JSX.Element {
             <DocRedlineView blocks={redline} />
           ) : annotationPreview ? (
             <NoteAnnotationApprovalPreview preview={annotationPreview} />
+          ) : notebookPreview ? (
+            <NotebookPlacementApprovalPreview preview={notebookPreview} />
           ) : lines ? (
             <DiffView lines={lines} />
           ) : (

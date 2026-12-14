@@ -1087,7 +1087,8 @@ export function PromptBox({
     Boolean(
       noteContext &&
         ((noteContext.notePath && (noteContext.includeNotePath || Boolean(onRestoreNoteChip))) ||
-          (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0)),
+          (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0) ||
+          Boolean(noteContext.notebookPage && noteContext.includeNotePath)),
     );
 
   // An upload still running when the composer goes away has nobody to hand

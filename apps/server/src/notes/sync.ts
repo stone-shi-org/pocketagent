@@ -4,15 +4,26 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   appendTimestampedCapture,
+  buildInkNotebookPageMarkdownSummary,
+  inkNotebookDirRelPath,
   isAnnotationInkJsonPath,
   isAnnotationSidecarJsonPath,
   isAnnotationSidecarOrInkPath,
+  isInkNotebookPageJsonPath,
+  isInkNotebookPath,
   mergeAnnotationInkFiles,
   mergeAnnotationSidecars,
+  mergeInkNotebookManifests,
+  mergeInkNotebookPages,
   noteRelPathFromSidecarPath,
+  parseInkNotebookPageJson,
+  parseInkNotebookPageRelPath,
+  syncInkNotebookDateSectionsInMarkdown,
   VAULT_CONFIG_REL_PATH,
   VAULT_CUSTOM_ICONS_DIR,
   type DocWorkspace,
+  type InkNotebookMetadata,
+  type InkNotebookPageMarkdownSummary,
   type ResolveVaultSyncConflictsRequest,
   type TimestampedCaptureBlock,
   type VaultSyncConflictFileDetail,
@@ -2946,20 +2957,39 @@ export class NotesSyncService {
   }
 
   /**
-   * PA-281 (Notes Annotations 1/5): Second documented exception to "sync never
-   * auto-resolves conflicts" (after PA-195's `tryAutoMergeDailyCaptureConflict`).
+   * PA-281 / PA-296 / PA-300: Documented exception to "sync never auto-resolves
+   * conflicts" (alongside PA-195's `tryAutoMergeDailyCaptureConflict`).
    *
-   * Auto-merges ONLY when EVERY conflicted path is a valid annotation sidecar
-   * (`.annotations/<note>.json`) or ink stroke file (`.annotations/<note>.ink/<id>.json`).
-   * Any conflict touching even a single non-sidecar path (e.g. a `.md` note)
-   * returns `false` immediately so PA-190's conflict-pause runs unchanged (no
-   * partial auto-merge).
+   * Auto-merges ONLY when EVERY conflicted path is:
+   * - a valid annotation sidecar (`.annotations/<note>.json`),
+   * - an annotation ink file (`.annotations/<note>.ink/<id>.json`),
+   * - an ink notebook page file (`<notebook>.ink/page-NNNN.json`, `<dateKey>.json`,
+   *   or `p_<id>.json`, PA-296 / PA-300), OR
+   * - an ink notebook manifest (`<notebook>.ink.md`, PA-300).
    *
-   * For each conflicted sidecar: parses ours/theirs/base, unions records by ULID
-   * `id`, resolves same-`id` conflicts by newer `updatedAt` (exact tie:
-   * lexicographically larger canonical serialized record), and resolves tombstone
-   * vs edit by newer `updatedAt`. Invalid JSON, newer schema version, or cap
-   * overflow on ANY side falls back immediately to PA-190's conflict pause.
+   * Any conflict touching even a single other path (e.g. a regular `.md` note or
+   * non-page `.json`) returns `false` immediately so PA-190's conflict-pause runs
+   * unchanged (no partial auto-merge).
+   *
+   * For each conflicted ink notebook page: parses ours/theirs/base, unions
+   * strokes/stickers/text boxes and tombstones by `id`, resolves same-`id`
+   * conflicts by newer `updatedAt` / `deletedAt` (with deterministic tie-break),
+   * respects tombstone compaction, and enforces stroke/byte caps. Invalid JSON,
+   * newer schema version, or cap overflow on ANY side falls back immediately to
+   * PA-190's conflict pause.
+   *
+   * For each conflicted `.ink.md` manifest: runs a strict field-wise 3-way merge
+   * across every frontmatter field (`pa-ink-notebook`, `pa-ink-notebook-min`,
+   * `datesConfirmed`, `pageDates` per page key, `regionOverrides` per page key,
+   * `background`, comments, and unrecognised custom keys) and user Markdown prose
+   * outside `<!-- pa-ink-pages:start/end -->`. Declines immediately (falling back
+   * to PA-190's conflict pause) on any same-field conflict, non-paper background
+   * divergence, conflicting paper page reorder or delete-vs-modify, user prose
+   * conflict, or recognized-text index block that cannot be rebuilt purely from
+   * `.ink/*.json`. When the auto-generated index block differs (or page order /
+   * `pageDates` / companion pages changed), deterministically rebuilds the index
+   * block from the post-merge `.ink/*.json` page blobs BEFORE aborting the
+   * in-progress rebase/merge.
    */
   private async tryAutoMergeAnnotationSidecarConflicts(
     vaultId: string,
@@ -2972,14 +3002,27 @@ export class NotesSyncService {
     baseSha: string | null,
   ): Promise<boolean> {
     if (allPaths.length === 0) return false;
-    if (!allPaths.every((p) => isAnnotationSidecarOrInkPath(p))) {
+    if (
+      !allPaths.every(
+        (p) => isAnnotationSidecarOrInkPath(p) || isInkNotebookPageJsonPath(p) || isInkNotebookPath(p),
+      )
+    ) {
       return false;
     }
 
     const mergedPayloads = new Map<string, string>();
     const absPaths: string[] = [];
+    const mergedNotebookPagePaths: string[] = [];
+    let mergedAnnotationCount = 0;
 
-    for (const relPath of allPaths) {
+    // Process non-manifest files (especially `.ink/*.json` pages) BEFORE `.ink.md`
+    // manifests so index-block rebuilds can read freshly merged page JSONs.
+    const orderedPaths = [
+      ...allPaths.filter((p) => !isInkNotebookPath(p)),
+      ...allPaths.filter((p) => isInkNotebookPath(p)),
+    ];
+
+    for (const relPath of orderedPaths) {
       let abs: string;
       try {
         abs = this.assertContainedRelPath(vaultRealPath, relPath);
@@ -3026,6 +3069,7 @@ export class NotesSyncService {
         }
         mergedPayloads.set(relPath, merged.serialized);
         absPaths.push(abs);
+        mergedAnnotationCount += 1;
       } else if (isAnnotationInkJsonPath(relPath)) {
         const merged = mergeAnnotationInkFiles({ oursRaw, theirsRaw });
         if (!merged.ok) {
@@ -3037,13 +3081,83 @@ export class NotesSyncService {
         }
         mergedPayloads.set(relPath, merged.serialized);
         absPaths.push(abs);
+        mergedAnnotationCount += 1;
+      } else if (isInkNotebookPageJsonPath(relPath)) {
+        const parsedPath = parseInkNotebookPageRelPath(relPath);
+        if (!parsedPath) return false;
+        const merged = mergeInkNotebookPages({
+          oursRaw,
+          theirsRaw,
+          baseRaw,
+          nowMs: Date.now(),
+        });
+        const keyMatches = parsedPath.pageKey
+          ? merged.ok && merged.page.pageKey === parsedPath.pageKey
+          : merged.ok && merged.page.page === parsedPath.page;
+        if (!merged.ok || !keyMatches) {
+          this.logger?.debug?.(
+            {
+              vaultId,
+              relPath,
+              reason: merged.ok ? 'page_number_path_mismatch' : merged.reason,
+            },
+            'ink notebook page auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        mergedPayloads.set(relPath, merged.serialized);
+        absPaths.push(abs);
+        mergedNotebookPagePaths.push(relPath);
+      } else if (isInkNotebookPath(relPath)) {
+        const inkDirPrefix = `${inkNotebookDirRelPath(relPath).toLowerCase()}/`;
+        const hasMergedCompanionPage = [...mergedPayloads.keys()].some((k) =>
+          k.toLowerCase().startsWith(inkDirPrefix),
+        );
+        const merged = mergeInkNotebookManifests({
+          oursRaw,
+          theirsRaw,
+          baseRaw,
+          allowRebuildManagedIndex: true,
+          forceRebuildManagedIndex: hasMergedCompanionPage,
+        });
+        if (!merged.ok) {
+          this.logger?.debug?.(
+            { vaultId, relPath, reason: merged.reason },
+            'ink notebook manifest auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        let finalSerialized = merged.serialized;
+        if (merged.needsIndexRebuild) {
+          const rebuilt = await this.rebuildMergedNotebookIndexBlock(
+            vaultRealPath,
+            relPath,
+            merged.serialized,
+            merged.metadata,
+            localHeadSha,
+            remoteSha,
+            baseSha,
+            mergedPayloads,
+          );
+          if (rebuilt === null) {
+            this.logger?.debug?.(
+              { vaultId, relPath, reason: 'managed_index_rebuild_failed' },
+              'ink notebook manifest index rebuild declined; falling back to conflict pause',
+            );
+            return false;
+          }
+          finalSerialized = rebuilt;
+        }
+        mergedPayloads.set(relPath, finalSerialized);
+        absPaths.push(abs);
+        mergedNotebookPagePaths.push(relPath);
       } else {
         return false;
       }
     }
 
     // Abort the failed rebase/merge back to clean `localHeadSha`, then record a
-    // clean 2-parent merge commit with `remoteSha` applying the merged sidecars.
+    // clean 2-parent merge commit with `remoteSha` applying the merged files.
     await this.runGit(vaultRealPath, [inProgressOp, '--abort']).catch(() => undefined);
 
     const identityArgs = await this.humanGitIdentityArgs(vaultRealPath);
@@ -3088,14 +3202,30 @@ export class NotesSyncService {
         return false;
       }
 
+      const mergeLabel =
+        mergedNotebookPagePaths.length > 0 && mergedAnnotationCount === 0
+          ? `ink notebook ${mergedNotebookPagePaths.length === 1 ? 'page' : 'pages'}`
+          : mergedAnnotationCount > 0 && mergedNotebookPagePaths.length === 0
+            ? `annotation ${mergedAnnotationCount === 1 ? 'sidecar' : 'sidecars'}`
+            : 'annotation sidecars and ink pages';
       await this.commitChanges(
         vaultRealPath,
-        `Vault sync: merge annotation sidecars (${mergedPayloads.size} ${mergedPayloads.size === 1 ? 'file' : 'files'})`,
+        `Vault sync: merge ${mergeLabel} (${mergedPayloads.size} ${mergedPayloads.size === 1 ? 'file' : 'files'})`,
       );
-      this.onAnnotationsSynced?.(vaultId);
+      if (mergedAnnotationCount > 0) {
+        this.onAnnotationsSynced?.(vaultId);
+      }
+      if (mergedNotebookPagePaths.length > 0) {
+        void this.docWorkspaces.scheduleScan(vaultId, new Set(mergedNotebookPagePaths));
+      }
       this.logger?.info?.(
-        { vaultId, mergedCount: mergedPayloads.size },
-        'auto-merged annotation sidecar conflict with remote',
+        {
+          vaultId,
+          mergedCount: mergedPayloads.size,
+          annotationCount: mergedAnnotationCount,
+          notebookPageCount: mergedNotebookPagePaths.length,
+        },
+        'auto-merged sidecar/ink page conflict with remote',
       );
       return true;
     } catch (err) {
@@ -3149,6 +3279,149 @@ export class NotesSyncService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Lists direct blob entries inside `dirRelPath` at git `ref`, returning a map
+   * of `relPath -> blobOid`. Returns `null` if git fails or a symlink is found.
+   */
+  private async listGitTreeBlobs(
+    vaultRealPath: string,
+    ref: string,
+    dirRelPath: string,
+  ): Promise<Map<string, string> | null> {
+    try {
+      const buf = await this.runGitBuffer(vaultRealPath, [
+        '-c',
+        'core.quotepath=false',
+        'ls-tree',
+        '-z',
+        ref,
+        '--',
+        `${dirRelPath}/`,
+      ]);
+      const out = new Map<string, string>();
+      if (buf.length === 0) return out;
+      const records = buf.toString('utf8').split('\0');
+      for (const rec of records) {
+        if (!rec) continue;
+        const tab = rec.indexOf('\t');
+        if (tab <= 0) return null;
+        const meta = rec.slice(0, tab).split(' ');
+        const filePath = rec.slice(tab + 1);
+        const mode = meta[0];
+        const type = meta[1];
+        const oid = meta[2];
+        if (!mode || !type || !oid || !filePath) return null;
+        if (mode === '120000') return null; // Never follow symlinks inside `.ink/`
+        if (type === 'blob') {
+          out.set(filePath, oid);
+        }
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Deterministically rebuilds the `<!-- pa-ink-pages:start/end -->` index block
+   * of a merged `.ink.md` manifest from the post-merge companion `.ink/*.json`
+   * page blobs (combining `mergedPayloads` for conflicted pages and git blobs
+   * for non-conflicted pages) BEFORE aborting the in-progress rebase/merge.
+   * Returns `null` on any unreadable/corrupt page file or modify/delete conflict
+   * so PA-190's conflict pause runs cleanly.
+   */
+  private async rebuildMergedNotebookIndexBlock(
+    vaultRealPath: string,
+    notebookRelPath: string,
+    mergedManifest: string,
+    mergedMetadata: InkNotebookMetadata,
+    localHeadSha: string,
+    remoteSha: string,
+    baseSha: string | null,
+    mergedPayloads: ReadonlyMap<string, string>,
+  ): Promise<string | null> {
+    const inkDirRel = inkNotebookDirRelPath(notebookRelPath);
+    const [oursTree, theirsTree, baseTree] = await Promise.all([
+      this.listGitTreeBlobs(vaultRealPath, localHeadSha, inkDirRel),
+      this.listGitTreeBlobs(vaultRealPath, remoteSha, inkDirRel),
+      baseSha
+        ? this.listGitTreeBlobs(vaultRealPath, baseSha, inkDirRel)
+        : Promise.resolve(new Map<string, string>()),
+    ]);
+    if (!oursTree || !theirsTree || !baseTree) return null;
+
+    const allPagePaths = new Set<string>([
+      ...oursTree.keys(),
+      ...theirsTree.keys(),
+      ...[...mergedPayloads.keys()].filter((p) => p.startsWith(`${inkDirRel}/`)),
+    ]);
+
+    const summaries: InkNotebookPageMarkdownSummary[] = [];
+    for (const pageRelPath of [...allPagePaths].sort()) {
+      const parsedPath = parseInkNotebookPageRelPath(pageRelPath);
+      if (!parsedPath || parsedPath.notebookRelPath.toLowerCase() !== notebookRelPath.toLowerCase()) {
+        continue;
+      }
+
+      let rawJson: string;
+      const preMerged = mergedPayloads.get(pageRelPath);
+      if (preMerged !== undefined) {
+        rawJson = preMerged;
+      } else {
+        const oOid = oursTree.get(pageRelPath);
+        const tOid = theirsTree.get(pageRelPath);
+        const bOid = baseTree.get(pageRelPath);
+
+        let sourceRef: string | null = null;
+        if (oOid && tOid) {
+          if (oOid === tOid) {
+            sourceRef = localHeadSha;
+          } else if (bOid && oOid === bOid) {
+            sourceRef = remoteSha;
+          } else if (bOid && tOid === bOid) {
+            sourceRef = localHeadSha;
+          } else {
+            return null; // Divergent non-merged page file; decline cleanly
+          }
+        } else if (oOid && !tOid) {
+          if (bOid) {
+            if (oOid === bOid) continue; // Cleanly deleted on remote
+            return null; // Modify/delete conflict
+          }
+          sourceRef = localHeadSha; // Newly added locally
+        } else if (!oOid && tOid) {
+          if (bOid) {
+            if (tOid === bOid) continue; // Cleanly deleted locally
+            return null; // Modify/delete conflict
+          }
+          sourceRef = remoteSha; // Newly added on remote
+        } else {
+          continue;
+        }
+
+        const buf = await this.readGitBlob(vaultRealPath, sourceRef, pageRelPath);
+        if (!buf || isBinaryBuffer(buf)) return null;
+        const decoded = buf.toString('utf8');
+        if (!Buffer.from(decoded, 'utf8').equals(buf)) return null;
+        rawJson = decoded;
+      }
+
+      const parsedPage = parseInkNotebookPageJson(rawJson);
+      if (!parsedPage.ok) return null;
+
+      const summary = buildInkNotebookPageMarkdownSummary({
+        page: parsedPath.page,
+        ...(parsedPath.pageKey ? { pageKey: parsedPath.pageKey } : {}),
+        pageData: parsedPage.page,
+        background: mergedMetadata.background,
+        pageDates: mergedMetadata.pageDates,
+      });
+      if (summary) summaries.push(summary);
+    }
+
+    return syncInkNotebookDateSectionsInMarkdown(mergedManifest, summaries);
   }
 
   private async readDiskBlob(vaultRealPath: string, relPath: string): Promise<Buffer | null> {

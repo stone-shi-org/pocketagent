@@ -16,6 +16,7 @@ import { isKnownLocalSlashCommandName } from './local-commands.js';
 export const MAX_NOTE_CONTEXT_SELECTION_CHARS = 8_000;
 
 export const CURRENT_NOTE_CONTEXT_PREFIX = '[Current note: ';
+export const CURRENT_PAGE_CONTEXT_PREFIX = '[Current page: ';
 export const SELECTED_TEXT_CONTEXT_PREFIX = '[Selected text: ';
 /**
  * Visible data-boundary preamble emitted right before the fenced selection body
@@ -176,11 +177,20 @@ export interface NoteSelectionContext {
   truncatedChars?: number;
 }
 
+export interface NotebookPagePromptContext {
+  page: number;
+  date?: string | null;
+  view?: string | null;
+  label?: string | null;
+}
+
 export interface NotePromptContext {
   /** Vault-relative path of the open note (e.g. `Projects/Roadmap.md`), or `null` when dismissed/absent. */
   notePath: string | null;
   /** Active text selection from the open note, or `null` when none or dismissed. */
   selection: NoteSelectionContext | null;
+  /** PA-297: Active ink notebook page context (page number + detected date + view). */
+  notebookPage?: NotebookPagePromptContext | null;
 }
 
 function sanitizeHeaderPath(raw: string): string {
@@ -230,9 +240,38 @@ export function clampSelectionText(
   };
 }
 
+function formatNotebookPageHeader(pg: NotebookPagePromptContext): string {
+  const parts: string[] = [`page ${pg.page}`];
+  if (pg.date) parts.push(`date ${sanitizeHeaderPath(pg.date)}`);
+  if (pg.view) parts.push(`view ${sanitizeHeaderPath(pg.view)}`);
+  if (pg.label) parts.push(`label ${sanitizeHeaderPath(pg.label)}`);
+  return `${CURRENT_PAGE_CONTEXT_PREFIX}${parts.join(', ')}]`;
+}
+
+function parseNotebookPageHeader(inner: string): NotebookPagePromptContext | null {
+  const pageMatch = /\bpage\s+(\d+)\b/.exec(inner);
+  if (!pageMatch?.[1]) return null;
+  const page = Number.parseInt(pageMatch[1], 10);
+  if (!Number.isInteger(page) || page < 1) return null;
+  let date: string | null = null;
+  let view: string | null = null;
+  let label: string | null = null;
+  for (const seg of inner.split(',').map((s) => s.trim())) {
+    if (seg.startsWith('date ')) date = seg.slice(5).trim() || null;
+    else if (seg.startsWith('view ')) view = seg.slice(5).trim() || null;
+    else if (seg.startsWith('label ')) label = seg.slice(6).trim() || null;
+  }
+  return {
+    page,
+    ...(date ? { date } : {}),
+    ...(view ? { view } : {}),
+    ...(label ? { label } : {}),
+  };
+}
+
 /**
  * Formats the visible trailing note-context block appended to a user prompt.
- * Returns `''` when neither a note path nor a non-empty selection is present.
+ * Returns `''` when neither a note path, notebook page, nor selection is present.
  */
 export function formatNoteContextBlock(ctx: NotePromptContext | null | undefined): string {
   if (!ctx) return '';
@@ -240,6 +279,9 @@ export function formatNoteContextBlock(ctx: NotePromptContext | null | undefined
   const cleanNotePath = ctx.notePath ? sanitizeHeaderPath(ctx.notePath) : '';
   if (cleanNotePath) {
     lines.push(`${CURRENT_NOTE_CONTEXT_PREFIX}${cleanNotePath}]`);
+  }
+  if (ctx.notebookPage && Number.isInteger(ctx.notebookPage.page) && ctx.notebookPage.page >= 1) {
+    lines.push(formatNotebookPageHeader(ctx.notebookPage));
   }
 
   const sel = ctx.selection;
@@ -351,6 +393,7 @@ export function parseNoteContextBlock(text: string): {
 
   let cursor = end;
   let selection: NoteSelectionContext | null = null;
+  let notebookPage: NotebookPagePromptContext | null = null;
   let notePath: string | null = null;
 
   // 1. Optional trailing fenced `[Selected text: ...]` block
@@ -403,7 +446,19 @@ export function parseNoteContextBlock(text: string): {
     }
   }
 
-  // 2. Optional `[Current note: ...]` line directly preceding the selection (or at the very end)
+  // 2. Optional `[Current page: ...]` line
+  if (cursor > 0) {
+    const candidate = lines[cursor - 1]!;
+    if (candidate.startsWith(CURRENT_PAGE_CONTEXT_PREFIX) && candidate.endsWith(']')) {
+      const parsedPage = parseNotebookPageHeader(candidate.slice(CURRENT_PAGE_CONTEXT_PREFIX.length, -1));
+      if (parsedPage) {
+        notebookPage = parsedPage;
+        cursor--;
+      }
+    }
+  }
+
+  // 3. Optional `[Current note: ...]` line directly preceding the page/selection (or at the very end)
   if (cursor > 0) {
     const candidate = lines[cursor - 1]!;
     if (candidate.startsWith(CURRENT_NOTE_CONTEXT_PREFIX) && candidate.endsWith(']')) {
@@ -415,7 +470,7 @@ export function parseNoteContextBlock(text: string): {
     }
   }
 
-  if (!notePath && !selection) {
+  if (!notePath && !selection && !notebookPage) {
     return { text, noteContext: null };
   }
 
@@ -430,6 +485,7 @@ export function parseNoteContextBlock(text: string): {
     noteContext: {
       notePath,
       selection,
+      ...(notebookPage ? { notebookPage } : {}),
     },
   };
 }

@@ -663,9 +663,10 @@ export const DOC_WORKSPACES_DDL = `
     name               TEXT NOT NULL,
     path               TEXT NOT NULL UNIQUE,
     created_at         INTEGER NOT NULL,
-    index_enabled      INTEGER NOT NULL DEFAULT 1,
-    auto_approve_edits INTEGER NOT NULL DEFAULT 0,
-    inbox_dir          TEXT NOT NULL DEFAULT 'inbox'
+    index_enabled                   INTEGER NOT NULL DEFAULT 1,
+    auto_approve_edits              INTEGER NOT NULL DEFAULT 0,
+    handwriting_recognition_enabled INTEGER NOT NULL DEFAULT 0,
+    inbox_dir                       TEXT NOT NULL DEFAULT 'inbox'
   );
 
   CREATE TABLE IF NOT EXISTS doc_files (
@@ -3430,6 +3431,9 @@ export function openDatabase(databasePath: string): Db {
   );
   if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('kind')) {
     db.exec("ALTER TABLE doc_workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'documents'");
+  }
+  if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('handwriting_recognition_enabled')) {
+    db.exec('ALTER TABLE doc_workspaces ADD COLUMN handwriting_recognition_enabled INTEGER NOT NULL DEFAULT 0');
   }
   // PA-190 (Notes 3), same positional-migration hazard: ensure `note_vault_sync` exists.
   db.exec(NOTE_VAULT_SYNC_DDL);

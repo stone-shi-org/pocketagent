@@ -24,6 +24,7 @@ import {
   defaultEndpointsForProviderKind,
   isSubscriptionProviderKind,
   plannerModelHasCapability,
+  plannerModelSupportsImages,
   LIST_MCP_TOOLS_NAME,
   PlannerMemoryTier,
   ExportPlannerSkillRequest,
@@ -204,6 +205,8 @@ import {
   writePlannerWebSearchEnabled,
   writePlannerYoloEnabled,
   writePlannerTitleModelId,
+  writePlannerHandwritingModelId,
+  writePlannerStickerImageModelId,
   writePlannerAutocompleteModelId,
   writePlannerAutocompleteModelLatencyMs,
   writePlannerAutocompleteRequestType,
@@ -1383,6 +1386,8 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       attachmentInlineTextMaxBytes,
       attachmentInlineExtractMaxTokens,
       titleModelId,
+      handwritingModelId,
+      stickerImageModelId,
       autocompleteModelId,
       autocompleteRequestType,
       autocompleteLogText,
@@ -1396,13 +1401,16 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       (autocompleteModelId !== undefined ||
         autocompleteRequestType !== undefined ||
         autocompleteLogText !== undefined ||
-        autocompleteContextLevel !== undefined) &&
+        autocompleteContextLevel !== undefined ||
+        handwritingModelId !== undefined ||
+        stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',
-          message: 'An MCP client cannot change prompt autocomplete settings on this host.',
+          message:
+            'An MCP client cannot change prompt autocomplete, handwriting, or sticker image model settings on this host.',
         },
       });
     }
@@ -1417,6 +1425,39 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       }
       if (!plannerModelHasCapability(titleModel, 'chat')) {
         return badRequest(reply, 'Only chat-capable models can be used for chat titles.');
+      }
+    }
+    // PA-298: handwriting model must be a catalogued image-capable chat model.
+    const handwritingModelRef =
+      handwritingModelId === undefined ? undefined : handwritingModelId?.trim() || null;
+    if (handwritingModelRef) {
+      const hwModel = readPlannerModelById(db, handwritingModelRef);
+      if (!hwModel) {
+        return badRequest(reply, 'Handwriting model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(hwModel, 'chat')) {
+        return badRequest(reply, 'Only chat-capable models with image support can be used for handwriting recognition.');
+      }
+      if (!plannerModelSupportsImages(hwModel.modelId, hwModel.supportsImages)) {
+        return badRequest(
+          reply,
+          'Selected model does not support image input. Choose an image-capable model (such as Claude).',
+        );
+      }
+    }
+    // PA-299: sticker image model must be a catalogued model with the `image` capability (PA-253 tags).
+    const stickerImageModelRef =
+      stickerImageModelId === undefined ? undefined : stickerImageModelId?.trim() || null;
+    if (stickerImageModelRef) {
+      const imgModel = readPlannerModelById(db, stickerImageModelRef);
+      if (!imgModel) {
+        return badRequest(reply, 'Sticker image model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(imgModel, 'image')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `image` capability. Choose an image-generation model (e.g. Imagen, DALL-E, GPT-Image, or Gemini Image).',
+        );
       }
     }
     // PA-244: autocomplete model must be a catalogued model on a non-subscription
@@ -1506,6 +1547,8 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       ...(attachmentInlineExtractMaxTokens !== undefined ? { extractMaxTokens: attachmentInlineExtractMaxTokens } : {}),
     });
     if (titleModelRef !== undefined) writePlannerTitleModelId(db, titleModelRef);
+    if (handwritingModelRef !== undefined) writePlannerHandwritingModelId(db, handwritingModelRef);
+    if (stickerImageModelRef !== undefined) writePlannerStickerImageModelId(db, stickerImageModelRef);
     if (autocompleteModelRef !== undefined) {
       writePlannerAutocompleteModelId(db, autocompleteModelRef);
       if (autocompleteModelRef !== prevAutocompleteModelId) {
@@ -2584,7 +2627,11 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
-    const generator = app.pocket.plannerChats.resolveApproval(id, approvalId, parsed.data.decision);
+    const generator = app.pocket.plannerChats.resolveApproval(id, approvalId, parsed.data.decision, {
+      ...(parsed.data.selectedPlacementIndices !== undefined
+        ? { selectedPlacementIndices: parsed.data.selectedPlacementIndices }
+        : {}),
+    });
     await streamPlannerEvents(request, reply, generator);
   });
 

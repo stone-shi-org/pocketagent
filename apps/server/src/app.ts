@@ -175,7 +175,13 @@ import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
 import { NoteAnnotationsService } from './notes/annotations.js';
+import { NotesInkNotebookService } from './notes/ink-notebooks.js';
+import { NotesInkRecognitionService } from './notes/ink-recognition.js';
 import { notesRoutes } from './routes/notes.js';
+import { ClipartGenerateService } from './clipart/generate.js';
+import { ClipartService } from './clipart/index.js';
+import { ClipartRemoteService, type ClipartRemoteServiceOptions } from './clipart/remote-sources.js';
+import { clipartRoutes } from './routes/clipart.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
 import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
 import { SkillRegistryService, resolvePlannerSkillsRoot, seedDefaultSkills } from './planner/skills.js';
@@ -329,6 +335,9 @@ export interface BuildAppOptions {
   notesSyncGitEnv?: Record<string, string>;
   /** PA-195: override bounded pre-pull / post-capture sync wait timeouts (test seam). */
   notesVaultOptions?: Pick<NotesVaultServiceOptions, 'captureSyncWaitMs' | 'capturePrePullWaitMs'>;
+  /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
+  clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
+  clipartGenerateFetch?: typeof fetch;
   /** PA-137: tests drive the retention sweep by hand. */
   disableAttachmentRetention?: boolean;
   /** PA-137: tests shorten the Telegram album window. */
@@ -337,6 +346,10 @@ export interface BuildAppOptions {
   durableTurnSpacingMs?: number;
   /** Injected in tests so a planner chat turn never makes a real network call. */
   plannerLlmFetch?: typeof fetch;
+  /** PA-298: Optional override for ink recognition debounce delay in ms (tests/demos). */
+  inkRecognitionDebounceMs?: number;
+  /** PA-298: Optional test seam to intercept handwriting recognition vision model batches. */
+  inkRecognitionBatchOverride?: ConstructorParameters<typeof NotesInkRecognitionService>[0]['recognizeBatchOverride'];
   /**
    * PA-171: injected in tests — the fetch the Hub dispatch client uses, and the
    * remote wait loop's timings (a real run polls every 10 s).
@@ -997,6 +1010,70 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     workspaces,
     logger: app.log,
   });
+  // PA-296 (Epic PA-295, Ink Notebooks 1): PDF-backed ink notebooks & sparse page storage.
+  const notesInkNotebooks = new NotesInkNotebookService({
+    docWorkspaces,
+    workspaces,
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    logger: app.log,
+  });
+
+  const envInkRecDebounce = Number(process.env.POCKETAGENT_INK_RECOGNITION_DEBOUNCE_MS);
+  const resolvedInkRecDebounceMs =
+    options.inkRecognitionDebounceMs !== undefined
+      ? options.inkRecognitionDebounceMs
+      : Number.isFinite(envInkRecDebounce) && envInkRecDebounce >= 50 && envInkRecDebounce <= 60_000
+        ? Math.trunc(envInkRecDebounce)
+        : undefined;
+  // PA-298 (Epic PA-295, Ink Notebooks 3): Per-vault opt-in handwriting recognition.
+  const notesInkRecognition = new NotesInkRecognitionService({
+    db,
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    docWorkspaces,
+    notesInkNotebooks,
+    logger: app.log,
+    ...(resolvedInkRecDebounceMs !== undefined ? { debounceMs: resolvedInkRecDebounceMs } : {}),
+    ...(options.inkRecognitionBatchOverride
+      ? { recognizeBatchOverride: options.inkRecognitionBatchOverride }
+      : {}),
+  });
+  notesInkNotebooks.attachRecognitionService(notesInkRecognition);
+  notesVaults.attachHandwritingRecognitionListener((vaultId, enabled, prevEnabled) => {
+    if (enabled && !prevEnabled) {
+      notesInkRecognition.scheduleVaultBackfill(vaultId);
+    } else if (!enabled) {
+      notesInkRecognition.cancelVaultJobs(vaultId);
+    }
+  });
+
+  // PA-297 (Epic PA-295, Ink Notebooks 2): Host-wide sticker & clipart library.
+  const clipart = new ClipartService({
+    dataDir: options.docWorkspacesRoot ?? config.dataDir,
+    docWorkspaces,
+    logger: app.log,
+  });
+
+  // PA-299 (Epic PA-295, Ink Notebooks 4): Closed-allowlist Iconify/Openclipart
+  // downloader & AI sticker generation via separately configured `image` model.
+  const clipartRemote = new ClipartRemoteService({
+    clipart,
+    iconifyBaseUrl:
+      options.clipartRemoteOptions?.iconifyBaseUrl ??
+      process.env.POCKETAGENT_CLIPART_ICONIFY_TEST_BASE_URL ??
+      null,
+    openclipartBaseUrl:
+      options.clipartRemoteOptions?.openclipartBaseUrl ??
+      process.env.POCKETAGENT_CLIPART_OPENCLIPART_TEST_BASE_URL ??
+      null,
+    fetchImpl: options.clipartRemoteOptions?.fetchImpl,
+  });
+
+  const clipartGenerate = new ClipartGenerateService({
+    db,
+    clipart,
+    settingsEncKey: config.settingsEncKey,
+    fetchImpl: options.clipartGenerateFetch ?? options.plannerLlmFetch,
+  });
 
   const plannerChats = new PlannerChatService({
     db,
@@ -1018,6 +1095,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks,
     notesTasks,
     noteAnnotations,
+    notesInkNotebooks,
+    notesVaultConfig,
+    clipart,
+    clipartGenerate,
     sessions,
     worktrees,
     historyDeps: { sessions, conversations, agyTranscripts, piTranscripts },
@@ -1273,6 +1354,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
   noteAnnotations.attachSyncService(notesSync);
+  notesInkNotebooks.attachSyncService(notesSync);
+  notesInkRecognition.attachPlannerChats(plannerChats);
+  clipart.attachSyncService(notesSync);
   plannerChats.attachVaultWriteLock((vaultId, fn) => notesSync.withVaultWriteLock(vaultId, fn));
 
   queuedWork = (): Map<string, QueuedRunSummary[]> => {
@@ -1452,6 +1536,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesTasks,
     notesCalendar,
     noteAnnotations,
+    notesInkNotebooks,
+    notesInkRecognition,
+    clipart,
+    clipartRemote,
+    clipartGenerate,
     plannerChats,
     plannerMemory,
     mcpRegistry,
@@ -2084,6 +2173,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(plannerRoutes);
   await app.register(docWorkspaceRoutes);
   await app.register(notesRoutes);
+  await app.register(clipartRoutes);
   await app.register(mcpRegistryRoutes);
   await app.register(telegramRoutes);
   await app.register(settingsRoutes);
@@ -2301,7 +2391,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         isCodeServerPath(request.url) ||
         request.url.startsWith('/assets/') ||
         request.url.startsWith('/excalidraw-assets/') ||
-        request.url.startsWith('/icon-packs/')
+        request.url.startsWith('/icon-packs/') ||
+        request.url.startsWith('/pdfjs-assets/')
       ) {
         return reply.code(404).send({ error: { code: 'not_found', message: 'Not found.' } });
       }
@@ -2362,6 +2453,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks.close();
     notesTasks.close();
     notesVaultConfig.close();
+    notesInkRecognition.close();
     notesIcons.close();
     noteAnnotations.close();
     await notesSync.stop();

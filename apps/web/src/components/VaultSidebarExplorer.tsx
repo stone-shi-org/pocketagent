@@ -10,6 +10,7 @@ import {
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
   type NoteRenamePreviewResponse,
+  type NoteSearchHit,
   type NoteVaultInfo,
   type VaultConfigResponse,
   type VaultTagItem,
@@ -30,6 +31,10 @@ import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
 import { Icon, type IconName } from './Icon.js';
 import { MenuItem } from './MenuItem.js';
 import {
+  submitCreateNotebookPayload,
+  type CreateNotebookRequestPayload,
+} from './NewNotebookDialog.js';
+import {
   PortalContextMenu,
   positionFromTriggerElement,
   type ContextMenuPosition,
@@ -40,6 +45,7 @@ import {
   type VaultIconPickerTarget,
 } from './VaultIconPickerDialog.js';
 import { VaultPinnedDashboards } from './VaultPinnedDashboards.js';
+import { VaultSearchPanel } from './VaultSearchPanel.js';
 import { VaultTagsView } from './VaultTagsView.js';
 
 const TREE_REFRESH_DEBOUNCE_MS = 180;
@@ -89,7 +95,7 @@ export function VaultSidebarExplorer({
   const hostId = endpoint.id;
   const vaultId = vault.id;
 
-  const [tab, setTab] = useState<'files' | 'tags'>('files');
+  const [tab, setTab] = useState<'files' | 'search' | 'tags'>('files');
   const [filterOpen, setFilterOpen] = useState(false);
   const [entries, setEntries] = useState<DocFileEntry[]>([]);
   const [truncated, setTruncated] = useState(false);
@@ -283,6 +289,22 @@ export function VaultSidebarExplorer({
     [hostId, vaultId, onSelectNote],
   );
 
+  const openSearchHit = useCallback(
+    (hit: NoteSearchHit) => {
+      emitVaultNoteOpenIntent({
+        hostId,
+        vaultId,
+        path: hit.path,
+        mode: 'permanent',
+        ...(hit.inkMatch?.page ? { page: hit.inkMatch.page } : {}),
+        ...(hit.inkMatch?.date ? { date: hit.inkMatch.date } : {}),
+        ...(hit.inkMatch?.groupId ? { highlightGroupId: hit.inkMatch.groupId } : {}),
+      });
+      onSelectNote(hit.path);
+    },
+    [hostId, vaultId, onSelectNote],
+  );
+
   const handleSelectTag = async (rawTag: string): Promise<void> => {
     const cleaned = rawTag.trim().replace(/^#+/, '').toLowerCase();
     if (!cleaned) return;
@@ -309,6 +331,13 @@ export function VaultSidebarExplorer({
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
     openNotePermanent(created.path);
+  };
+
+  const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
+    const created = await submitCreateNotebookPayload(api, vaultId, payload);
+    await loadTree();
+    emitVaultTreeChanged({ hostId, vaultId });
+    openNotePermanent(created.notebook.path);
   };
 
   const handleCreateBoard = async (relPath: string): Promise<void> => {
@@ -599,6 +628,14 @@ export function VaultSidebarExplorer({
       onClick: () => treeRef.current?.openNewNote(),
     },
     {
+      id: 'new-notebook',
+      icon: 'notebook',
+      title: 'New notebook',
+      ariaLabel: `New notebook in ${vault.name}`,
+      menuLabel: 'New notebook',
+      onClick: () => treeRef.current?.openNewNotebook(),
+    },
+    {
       id: 'filter',
       icon: 'search',
       title: 'Filter files',
@@ -711,6 +748,17 @@ export function VaultSidebarExplorer({
             {activeTag && (
               <span className="vault-sidebar-tag-dot" title={`Filtered by #${activeTag}`} />
             )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'search'}
+            data-testid="vault-sidebar-tab-search"
+            className={`vault-sidebar-seg-btn${tab === 'search' ? ' active' : ''}`}
+            onClick={() => setTab('search')}
+          >
+            <Icon name="search" size={12} className="vault-sidebar-seg-icon" />
+            <span className="vault-sidebar-seg-label">Search</span>
           </button>
           <button
             type="button"
@@ -862,6 +910,14 @@ export function VaultSidebarExplorer({
         </div>
         {loadingTree ? (
           <div className="vault-sidebar-loading">Loading files…</div>
+        ) : tab === 'search' ? (
+          <VaultSearchPanel
+            vaultId={vaultId}
+            vaultName={vault.name}
+            iconsData={iconsData}
+            onSelectHit={openSearchHit}
+            onApiError={onApiError}
+          />
         ) : tab === 'tags' ? (
           <VaultTagsView
             tags={vaultTags}
@@ -893,6 +949,7 @@ export function VaultSidebarExplorer({
             onSelectFile={(p) => openNotePreview(p)}
             onOpenFilePermanent={(p) => openNotePermanent(p)}
             onCreateNote={handleCreateNote}
+            onCreateNotebook={handleCreateNotebook}
             onCreateBoard={handleCreateBoard}
             onCreateDrawing={handleCreateDrawing}
             excalidrawConfig={vault.excalidrawConfig}
