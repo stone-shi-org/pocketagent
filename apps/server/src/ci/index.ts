@@ -438,8 +438,10 @@ export class CiBuildWatchService {
       }
     }
 
-    for (const e of all) {
-      add(e);
+    // Only fall back to an unattached Bamboo connection when unambiguously
+    // single-server (mirrors `resolveForgejoConnectionsForWebhook`).
+    if (ordered.length === 0 && all.length === 1) {
+      add(all[0]);
     }
     return ordered;
   }

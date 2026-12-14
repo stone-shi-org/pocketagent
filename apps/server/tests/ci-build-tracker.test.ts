@@ -867,19 +867,29 @@ describe('PA-259: Bamboo response mapping & BuildTracker', () => {
 
     const watch = tracker.recordPush(
       makeAttributedPush({
-        repoPath: '/repos/pocketagent',
         sha: SHA_FAIL,
         branch: 'feat/pa-301',
         pushedAt: clock - 5_000,
       }),
     )!;
 
-    // Before poll: not in builds_json yet, but SHA fallback finds it.
+    // Before poll: not in builds_json yet, but SHA fallback finds it only when repoPath shares tree (or omitted).
     expect(tracker.findLatestByBambooBuildKey('PA-PD-900')).toBeNull();
+    expect(
+      tracker.findLatestByBambooBuildKey('PA-PD-900', { sha: SHA_FAIL, repoPath: '/repos/other' }),
+    ).toBeNull();
+    expect(
+      tracker.findLatestByBambooBuildKey('PA-PD-900', { sha: SHA_FAIL, repoPath: '/repo' })?.id,
+    ).toBe(watch.id);
     expect(tracker.findLatestByBambooBuildKey('PA-PD-900', { sha: SHA_FAIL })?.id).toBe(watch.id);
 
-    // One-shot nudge resolves vcsRevisionKey from Bamboo REST and attaches build to watch.
-    const nudged = await tracker.nudgeBambooBuild('PA-PD-900', { repoPath: '/repos/pocketagent' });
+    // One-shot nudge with mismatched repoPath does not attach to an unrelated watch.
+    const mismatched = await tracker.nudgeBambooBuild('PA-PD-900', { repoPath: '/repos/other' });
+    expect(mismatched.watch).toBeNull();
+    expect(mismatched.vcsRevisionKey).toBe(SHA_FAIL);
+
+    // One-shot nudge resolves vcsRevisionKey from Bamboo REST and attaches build to matching watch.
+    const nudged = await tracker.nudgeBambooBuild('PA-PD-900', { repoPath: '/repo' });
     expect(nudged.vcsRevisionKey).toBe(SHA_FAIL);
     expect(nudged.watch?.id).toBe(watch.id);
     expect(nudged.watch?.builds.some((b) => b.buildKey === 'PA-PD-900')).toBe(true);

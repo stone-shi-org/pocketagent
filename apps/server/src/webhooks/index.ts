@@ -648,9 +648,26 @@ interface FrozenRun {
           title: string;
           /** Normal webhook fallback spec if re-validation fails after waiting in RunQueue. */
           fallback:
-            | { kind: 'coding'; run: Omit<RunSpec, 'prompt'>; cwd: string; agent: string }
-            | { kind: 'pocket'; run: Omit<PocketRunSpec, 'prompt'>; cwd: string; agent: string };
+            | {
+                kind: 'coding';
+                run: Omit<RunSpec, 'prompt'>;
+                cwd: string;
+                agent: string;
+                sharedTree?: string | null;
+                sharedBranchName?: string | null;
+              }
+            | {
+                kind: 'pocket';
+                run: Omit<PocketRunSpec, 'prompt'>;
+                cwd: string;
+                agent: string;
+                sharedTree?: null;
+                sharedBranchName?: null;
+              };
           fallbackPrompt: string;
+          /** Original webhook directory policy & skip-queue disclosure frozen before push routing. */
+          fallbackDirectoryPolicy?: WebhookDirectoryPolicy;
+          fallbackSkippedByLabel?: boolean;
         };
       };
   /**
@@ -1569,11 +1586,22 @@ export class WebhookService {
             route,
             prompt,
             pushRouting,
-            fallback: {
-              ...normalSpec,
-              cwd: route.cwd,
-              agent: resolved.agent,
-            },
+            fallback:
+              normalSpec.kind === 'coding'
+                ? {
+                    ...normalSpec,
+                    cwd: route.cwd,
+                    agent: resolved.agent,
+                    sharedTree: built?.sharedTree ?? null,
+                    sharedBranchName: built?.sharedBranchName ?? null,
+                  }
+                : {
+                    ...normalSpec,
+                    cwd: route.cwd,
+                    agent: resolved.agent,
+                    sharedTree: null,
+                    sharedBranchName: null,
+                  },
             directoryPolicy,
           });
           if (pushResult.handled) {
@@ -3161,10 +3189,17 @@ export class WebhookService {
       reason: frozen.autoRoutedReason ?? null,
     });
     const started = await this.startRun(hook, deliveryId, frozen, true);
+    // PA-301: a queue-wake push-session fallback that re-parked onto the
+    // fallback tree has already released the old push tree and claimed its new
+    // queued slot; do not release anything here.
+    if (started.requeued === true) return;
     // `startRun` failing means no session was ever created, so nothing will
     // ever settle it — the tree has to come back now or the queue stalls on a
     // holder that does not exist.
-    if (started.sessionId === null) release();
+    if (started.sessionId === null) {
+      this.releaseTree(deliveryId);
+      this.queue.release(key, deliveryId);
+    }
   }
 
   /**
@@ -3187,6 +3222,8 @@ export class WebhookService {
     error: string | null;
     /** PA-171: a remote dispatch a cap refused, closed as `throttled`. */
     throttled?: boolean;
+    /** PA-301: true when a queue-wake fallback re-parked onto its fallback tree. */
+    requeued?: boolean;
   }> {
     const { subjectKey, prompt, cwd } = frozen;
     const hostId = frozen.hostId ?? null;
@@ -3371,8 +3408,22 @@ export class WebhookService {
     prompt: { text: string; truncated: boolean };
     pushRouting: CiPushSessionRoutingConfig;
     fallback:
-      | { kind: 'coding'; run: Omit<RunSpec, 'prompt'>; cwd: string; agent: string }
-      | { kind: 'pocket'; run: Omit<PocketRunSpec, 'prompt'>; cwd: string; agent: string };
+      | {
+          kind: 'coding';
+          run: Omit<RunSpec, 'prompt'>;
+          cwd: string;
+          agent: string;
+          sharedTree: string | null;
+          sharedBranchName: string | null;
+        }
+      | {
+          kind: 'pocket';
+          run: Omit<PocketRunSpec, 'prompt'>;
+          cwd: string;
+          agent: string;
+          sharedTree: null;
+          sharedBranchName: null;
+        };
     directoryPolicy: { policy: WebhookDirectoryPolicy; skippedByLabel: boolean };
   }): Promise<
     | { handled: true; outcome: DeliveryOutcome }
@@ -3548,10 +3599,12 @@ export class WebhookService {
           title,
           fallback,
           fallbackPrompt: prompt.text,
+          fallbackDirectoryPolicy: directoryPolicy.policy,
+          fallbackSkippedByLabel: directoryPolicy.skippedByLabel,
         },
       },
       directoryPolicy: 'queue',
-      skippedByLabel: directoryPolicy.skippedByLabel,
+      skippedByLabel: false,
       autoRoutedReason: route.autoRoutedReason,
       hostId: null,
       sharedBranchName: null,
@@ -3649,6 +3702,7 @@ export class WebhookService {
     plannerChatId?: string;
     error: string | null;
     throttled?: boolean;
+    requeued?: boolean;
   }> {
     if (frozen.spec.kind !== 'push-session') {
       return { started: false, sessionId: null, error: 'Invalid push-session run spec.' };
@@ -3656,12 +3710,22 @@ export class WebhookService {
     const run = frozen.spec.run;
 
     const fallbackToNormal = async (fallbackReason: string) => {
+      // Release the pushing session's tree before evaluating the fallback's
+      // own tree gates so we neither hold an unrelated worktree grant nor
+      // bypass serialization on the fallback directory.
+      this.releaseTree(deliveryId);
+
+      const fallbackDirectoryPolicy =
+        run.fallbackDirectoryPolicy ?? (hook.directory_policy as WebhookDirectoryPolicy);
+      const fallbackSkippedByLabel = run.fallbackSkippedByLabel ?? false;
+
       updateWebhookDelivery(this.db, deliveryId, {
         routed_to_pushing_session: 0,
         push_routing_fallback_reason: fallbackReason,
         agent: run.fallback.agent,
         cwd: run.fallback.cwd,
         skip_permissions_enabled: hook.skip_permissions,
+        queue_skipped_by_label: fallbackSkippedByLabel ? 1 : 0,
         rendered_prompt: run.fallbackPrompt,
       });
       const fallbackFrozen: FrozenRun = {
@@ -3673,13 +3737,46 @@ export class WebhookService {
           run.fallback.kind === 'coding'
             ? { kind: 'coding', run: run.fallback.run }
             : { kind: 'pocket', run: run.fallback.run },
-        directoryPolicy: frozen.directoryPolicy,
-        skippedByLabel: frozen.skippedByLabel,
+        directoryPolicy: fallbackDirectoryPolicy,
+        skippedByLabel: fallbackSkippedByLabel,
         autoRoutedReason: frozen.autoRoutedReason ?? null,
         hostId: null,
-        sharedBranchName: frozen.sharedBranchName ?? null,
+        sharedBranchName: run.fallback.sharedBranchName ?? null,
         ...(frozen.ciLogFetch ? { ciLogFetch: frozen.ciLogFetch } : {}),
       };
+
+      // Route the fallback through the exact same normal gates as `deliver()`:
+      // 1. PA-199 boot-resume gate for `per-issue` targets.
+      const resumingTarget = this.resumingPerIssueTarget(hook, fallbackFrozen);
+      if (resumingTarget !== null) {
+        this.parkDelivery(
+          hook,
+          deliveryId,
+          resumingTarget.treeRoot,
+          fallbackFrozen,
+          this.queue.depth(resumingTarget.treeRoot) + 1,
+          `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+        );
+        return { started: false, sessionId: null, error: null, requeued: true };
+      }
+
+      // 2. Working-tree serialization gate (`queueKeyFor` + `tryAcquire`)
+      //    honouring the webhook's original `directoryPolicy`.
+      const fallbackSharedTree =
+        run.fallback.kind === 'coding'
+          ? (run.fallback.sharedTree ??
+            (run.fallback.run.worktree.mode === 'none' ? treeRootOf(run.fallback.cwd) : null))
+          : null;
+      const fallbackQueueKey = this.queueKeyFor(hook, fallbackFrozen, fallbackSharedTree);
+      if (fallbackQueueKey !== null && fallbackFrozen.directoryPolicy === 'queue') {
+        const acquired = this.queue.tryAcquire(fallbackQueueKey, deliveryId);
+        if (!acquired.granted) {
+          this.parkDelivery(hook, deliveryId, fallbackQueueKey, fallbackFrozen, acquired.position);
+          return { started: false, sessionId: null, error: null, requeued: true };
+        }
+        this.heldKeys.set(deliveryId, fallbackQueueKey);
+      }
+
       return this.startRun(hook, deliveryId, fallbackFrozen, false);
     };
 

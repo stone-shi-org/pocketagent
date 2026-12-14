@@ -379,7 +379,7 @@ export class BuildTracker {
       if (shaRows.length === 0) return null;
       if (opts.repoPath) {
         const pathMatch = shaRows.find((row) => pathsShareTree(row.repo_path, opts.repoPath!));
-        if (pathMatch) return this.rowToDto(pathMatch);
+        return pathMatch ? this.rowToDto(pathMatch) : null;
       }
       return this.rowToDto(shaRows[0]!);
     }
@@ -453,10 +453,9 @@ export class BuildTracker {
         .prepare('SELECT * FROM ci_watches WHERE sha = ? ORDER BY pushed_at DESC, created_at DESC')
         .all(shaLower) as CiWatchRow[];
 
-      const targetRow =
-        (opts.repoPath
-          ? shaRows.find((row) => pathsShareTree(row.repo_path, opts.repoPath!))
-          : undefined) ?? shaRows[0];
+      const targetRow = opts.repoPath
+        ? shaRows.find((row) => pathsShareTree(row.repo_path, opts.repoPath!))
+        : shaRows[0];
 
       if (!targetRow) {
         return { watch: null, vcsRevisionKey: shaLower };

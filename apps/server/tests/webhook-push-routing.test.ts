@@ -1135,4 +1135,490 @@ describe('PA-301: CI webhook push-session routing', () => {
     expect(d2.push_routing_fallback_reason).toContain('moved on to newer user prompt');
     expect(d2.session_id).not.toBe(pushingSession.id);
   });
+
+  it('enforces the unattended-provider gate (allowUnattended=false) across live, resumable, and recovery branches, and rejects resumable watches with missing session rows', async () => {
+    ctx = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: TEST_ENC_KEY_B64, MAX_SESSIONS: '50' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { ciFetch: makeCiFetch() },
+    );
+    initGitRepo(ctx.projectDir, 'main');
+    ctx.context.ci.connections.create({
+      kind: 'forgejo',
+      label: 'Forgejo',
+      baseUrl: FORGEJO_URL,
+      sshHost: 'git-ssh.shifamily.com',
+      token: FORGEJO_PAT,
+    });
+
+    // Register a custom Claude provider with allowUnattended: false (default).
+    const provRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/custom-claude-providers',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        name: 'Attended Only Provider',
+        providerKind: 'claude-compatible',
+        baseUrl: 'https://attended.example.com/anthropic',
+        apiKey: 'sk-test-attended-only',
+        models: ['claude-sonnet-4-6'],
+        defaultModel: 'claude-sonnet-4-6',
+        allowUnattended: false,
+      },
+    });
+    expect(provRes.statusCode, provRes.body).toBe(201);
+    const prov = provRes.json() as { id: string };
+    const attendedAgentId = prov.id;
+
+    // 1. Live pushing session running on the attended-only custom provider.
+    const liveAttended = (await ctx.context.sessions.create({
+      agent: attendedAgentId,
+      cwd: ctx.projectDir,
+      cols: 80,
+      rows: 24,
+      title: 'Attended custom session',
+      transport: 'structured',
+      skipPermissions: false,
+    })) as StructuredSession;
+    const livePrompts: string[] = [];
+    vi.spyOn(liveAttended, 'prompt').mockImplementation((text: string) => {
+      livePrompts.push(text);
+      return true;
+    });
+
+    const now = Date.now();
+    ctx.context.ci.tracker.recordPush({
+      push: {
+        gitdir: path.join(ctx.projectDir, '.git'),
+        repoPath: ctx.projectDir,
+        remote: 'origin',
+        remoteUrl: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'main',
+        oldSha: '0'.repeat(40),
+        newSha: SHA_1,
+        pushedAt: now - 2_000,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: liveAttended.id,
+        conversationId: 'conv-att-live',
+        chatId: null,
+        chatTitle: 'Attended custom session',
+      },
+    });
+
+    const createRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/webhooks',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        name: 'Forgejo Unattended Gate',
+        slug: 'fj-unattended-gate',
+        cwd: ctx.projectDir,
+        agent: 'claude',
+        authMode: 'hmac',
+        overlapPolicy: 'allow',
+        directoryPolicy: 'allow',
+        maxConcurrent: 10,
+        config: {
+          type: 'forgejo-actions',
+          filter: { buildStates: ['Failed', 'Recovered'] },
+          pushSessionRouting: { enabled: true, maxAutoFixAttempts: 3 },
+        },
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const { secret, webhook } = createRes.json();
+
+    const sendEvent = async (payloadStr: string, eventType = 'action_run_failure') =>
+      ctx!.app.inject({
+        method: 'POST',
+        url: '/api/hooks/fj-unattended-gate',
+        headers: {
+          'content-type': 'application/json',
+          'x-forgejo-signature': signHmacHex(secret, payloadStr),
+          'x-forgejo-event': 'action_run',
+          'x-forgejo-event-type': eventType,
+        },
+        payload: payloadStr,
+      });
+
+    // Live branch must refuse attended-only provider and fall back to normal webhook session.
+    await sendEvent(makeForgejoFailurePayload({ sha: SHA_1, branch: 'main', runId: 301 }));
+    expect(livePrompts).toHaveLength(0);
+    const dLive = readWebhookDeliveries(ctx.db, { webhookId: webhook.id, limit: 1 })[0]!;
+    expect(dLive.routed_to_pushing_session).toBe(0);
+    expect(dLive.push_routing_fallback_reason).toMatch(/third-party provider|only available for sessions you start yourself/i);
+
+    // 2. Resumable (exited) session on the attended-only provider must also be refused.
+    ctx.db
+      .prepare(
+        `INSERT INTO sessions (
+           id, title, agent, command, args_json, cwd, env_keys_json, status, pid,
+           cols, rows, created_at, started_at, ended_at, last_activity_at, backend,
+           external_id, transport, agent_session_id, skip_permissions
+         ) VALUES (?, ?, ?, '', '[]', ?, '[]', 'exited', NULL, 80, 24, ?, ?, ?, ?, 'direct', NULL, 'structured', ?, 0)`,
+      )
+      .run(
+        'sess-att-exited',
+        'Exited attended chat',
+        attendedAgentId,
+        ctx.projectDir,
+        now - 60_000,
+        now - 60_000,
+        now - 10_000,
+        now - 10_000,
+        'sdk-conv-att-exited',
+      );
+    ctx.context.ci.tracker.recordPush({
+      push: {
+        gitdir: path.join(ctx.projectDir, '.git'),
+        repoPath: ctx.projectDir,
+        remote: 'origin',
+        remoteUrl: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'main',
+        oldSha: '0'.repeat(40),
+        newSha: SHA_2,
+        pushedAt: now - 2_000,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: 'sess-att-exited',
+        conversationId: 'sdk-conv-att-exited',
+        chatId: null,
+        chatTitle: 'Exited attended chat',
+      },
+    });
+
+    await sendEvent(makeForgejoFailurePayload({ sha: SHA_2, branch: 'main', runId: 302 }));
+    expect(sdkQueryCalls.some((c) => c.options?.resume === 'sdk-conv-att-exited')).toBe(false);
+    const dResumable = readWebhookDeliveries(ctx.db, { webhookId: webhook.id, limit: 1 })[0]!;
+    expect(dResumable.routed_to_pushing_session).toBe(0);
+    expect(dResumable.push_routing_fallback_reason).toMatch(/third-party provider|only available for sessions you start yourself/i);
+
+    // 3. Recovery branch: terminate prior fallback sessions so ctx.projectDir is idle, enable allowUnattended briefly so a failure routes, then disable allowUnattended before Recovered arrives!
+    for (const s of ctx.context.sessions.list()) {
+      if (s.id !== liveAttended.id && s.status === 'running') {
+        ctx.context.sessions.terminate(s.id);
+      }
+    }
+    const enableRes = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/custom-claude-providers/${prov.id}`,
+      headers: authHeaders(ctx.cookie),
+      payload: { allowUnattended: true },
+    });
+    expect(enableRes.statusCode, enableRes.body).toBe(200);
+
+    await sendEvent(makeForgejoFailurePayload({ sha: SHA_1, branch: 'main', runId: 303 }));
+    expect(livePrompts).toHaveLength(1);
+    liveAttended.emit('event', 1, { kind: 'turn_complete', isError: false });
+
+    // Now revoke allowUnattended before Recovered confirmation arrives
+    const disableRes = await ctx.app.inject({
+      method: 'PATCH',
+      url: `/api/custom-claude-providers/${prov.id}`,
+      headers: authHeaders(ctx.cookie),
+      payload: { allowUnattended: false },
+    });
+    expect(disableRes.statusCode, disableRes.body).toBe(200);
+
+    await sendEvent(
+      makeForgejoFailurePayload({
+        sha: SHA_1,
+        branch: 'main',
+        runId: 304,
+        event: 'action_run_recover',
+        action: 'recover',
+        status: 'success',
+      }),
+      'action_run_recover',
+    );
+    expect(livePrompts).toHaveLength(1);
+    const dRecovery = readWebhookDeliveries(ctx.db, { webhookId: webhook.id, limit: 1 })[0]!;
+    expect(dRecovery.routed_to_pushing_session).toBe(0);
+    expect(dRecovery.push_routing_fallback_reason).toMatch(/third-party provider|only available for sessions you start yourself/i);
+
+    // 4. Resumable watch whose session row is missing from `sessions` falls back instead of guessing `watch.repoPath`.
+    ctx.context.ci.tracker.recordPush({
+      push: {
+        gitdir: path.join(ctx.projectDir, '.git'),
+        repoPath: ctx.projectDir,
+        remote: 'origin',
+        remoteUrl: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'main',
+        oldSha: '0'.repeat(40),
+        newSha: SHA_3,
+        pushedAt: now - 2_000,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: 'sess-missing-row',
+        conversationId: 'sdk-conv-missing-row',
+        chatId: null,
+        chatTitle: 'Pruned session',
+      },
+    });
+    await sendEvent(makeForgejoFailurePayload({ sha: SHA_3, branch: 'main', runId: 305 }));
+    const dMissing = readWebhookDeliveries(ctx.db, { webhookId: webhook.id, limit: 1 })[0]!;
+    expect(dMissing.routed_to_pushing_session).toBe(0);
+    expect(dMissing.push_routing_fallback_reason).toContain('session record was not found');
+  });
+
+  it('re-gates queue-wake fallback onto the fallback tree when the push came from a linked worktree and the route folder is busy, and preserves original directoryPolicy', async () => {
+    ctx = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: TEST_ENC_KEY_B64, MAX_SESSIONS: '50' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { ciFetch: makeCiFetch() },
+    );
+    initGitRepo(ctx.projectDir, 'main');
+    const linkedWorktree = path.join(ctx.projectDir, '.worktrees', 'feat-push');
+    fs.mkdirSync(path.dirname(linkedWorktree), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/push', linkedWorktree], {
+      cwd: ctx.projectDir,
+      stdio: 'ignore',
+    });
+
+    ctx.context.ci.connections.create({
+      kind: 'forgejo',
+      label: 'Forgejo',
+      baseUrl: FORGEJO_URL,
+      sshHost: 'git-ssh.shifamily.com',
+      token: FORGEJO_PAT,
+    });
+
+    // Busy session in the linked worktree (the pushing session)
+    const wtSession = (await ctx.context.sessions.create({
+      agent: 'claude',
+      cwd: linkedWorktree,
+      cols: 80,
+      rows: 24,
+      title: 'Linked worktree session',
+      transport: 'structured',
+      skipPermissions: false,
+    })) as StructuredSession;
+    const wtPrompts: string[] = [];
+    vi.spyOn(wtSession, 'prompt').mockImplementation((text: string) => {
+      wtPrompts.push(text);
+      return true;
+    });
+    let wtBusy = true;
+    Object.defineProperty(wtSession, 'busy', { configurable: true, get: () => wtBusy });
+    Object.defineProperty(wtSession, 'busySince', {
+      configurable: true,
+      get: () => (wtBusy ? Date.now() - 1_000 : null),
+    });
+
+    // Separate busy session occupying the main route directory `ctx.projectDir`
+    const mainSession = (await ctx.context.sessions.create({
+      agent: 'claude',
+      cwd: ctx.projectDir,
+      cols: 80,
+      rows: 24,
+      title: 'Main checkout busy session',
+      transport: 'structured',
+      skipPermissions: false,
+    })) as StructuredSession;
+    let mainBusy = true;
+    Object.defineProperty(mainSession, 'busy', { configurable: true, get: () => mainBusy });
+    Object.defineProperty(mainSession, 'busySince', {
+      configurable: true,
+      get: () => (mainBusy ? Date.now() - 1_000 : null),
+    });
+
+    const pushAt = Date.now() - 2_000;
+    ctx.context.ci.tracker.recordPush({
+      push: {
+        gitdir: path.join(ctx.projectDir, '.git', 'worktrees', 'feat-push'),
+        repoPath: linkedWorktree,
+        remote: 'origin',
+        remoteUrl: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'feat/push',
+        oldSha: '0'.repeat(40),
+        newSha: SHA_1,
+        pushedAt: pushAt,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: wtSession.id,
+        conversationId: 'conv-linked-wt',
+        chatId: null,
+        chatTitle: 'Linked worktree session',
+      },
+    });
+
+    // Webhook 1: directoryPolicy: 'queue', worktreeMode: 'none' -> fallback MUST wait on busy main checkout!
+    const createQueueHook = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/webhooks',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        name: 'Forgejo Linked WT Fallback Queue',
+        slug: 'fj-wt-fallback-queue',
+        cwd: ctx.projectDir,
+        agent: 'claude',
+        authMode: 'hmac',
+        worktreeMode: 'none',
+        directoryPolicy: 'queue',
+        overlapPolicy: 'allow',
+        maxConcurrent: 10,
+        config: {
+          type: 'forgejo-actions',
+          filter: { buildStates: ['Failed'] },
+          pushSessionRouting: {
+            enabled: true,
+            whenBusy: 'queue',
+            attachFailureLogs: false,
+          },
+        },
+      },
+    });
+    expect(createQueueHook.statusCode).toBe(201);
+    const { secret: qSecret, webhook: qHook } = createQueueHook.json();
+
+    const body1 = makeForgejoFailurePayload({ sha: SHA_1, branch: 'feat/push', runId: 401 });
+    const res1 = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/hooks/fj-wt-fallback-queue',
+      headers: {
+        'content-type': 'application/json',
+        'x-forgejo-signature': signHmacHex(qSecret, body1),
+        'x-forgejo-event': 'action_run',
+        'x-forgejo-event-type': 'action_run_failure',
+      },
+      payload: body1,
+    });
+    expect(res1.statusCode).toBe(202);
+    expect(res1.json().status).toBe('queued');
+
+    // Confirm initially parked on the linked worktree's tree root
+    const beforeWake = readWebhookDeliveries(ctx.db, { webhookId: qHook.id, limit: 1 })[0]!;
+    expect(beforeWake.queue_key).toBe(linkedWorktree);
+
+    // Human repurposes wtSession while queued, then wtSession finishes!
+    ctx.context.sessions.recordHumanPromptAt(wtSession.id, pushAt + 5_000);
+    wtBusy = false;
+    wtSession.emit('busy', false);
+    wtSession.emit('idle');
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Must NOT have started concurrently in the busy main checkout! Must be re-parked on `ctx.projectDir`!
+    expect(wtPrompts).toHaveLength(0);
+    const afterWake = readWebhookDeliveries(ctx.db, { webhookId: qHook.id, limit: 1 })[0]!;
+    expect(afterWake.routed_to_pushing_session).toBe(0);
+    expect(afterWake.push_routing_fallback_reason).toContain('moved on to newer user prompt');
+    expect(afterWake.status).toBe('queued');
+    expect(afterWake.queue_key).toBe(ctx.projectDir);
+    expect(afterWake.session_id).toBeNull();
+
+    // Now the busy session in `ctx.projectDir` finishes -> the re-parked fallback delivery wakes up and runs!
+    mainBusy = false;
+    mainSession.emit('busy', false);
+    mainSession.emit('idle');
+    await new Promise((r) => setTimeout(r, 80));
+
+    const afterMainIdle = readWebhookDeliveries(ctx.db, { webhookId: qHook.id, limit: 1 })[0]!;
+    expect(afterMainIdle.status).toBe('running');
+    expect(afterMainIdle.cwd).toBe(ctx.projectDir);
+    expect(afterMainIdle.session_id).toBeTruthy();
+    expect(afterMainIdle.session_id).not.toBe(wtSession.id);
+    expect(afterMainIdle.session_id).not.toBe(mainSession.id);
+
+    // Webhook 2: original directoryPolicy: 'allow' MUST be preserved on fallback (runs immediately even when main checkout is busy!)
+    const pushAt2 = Date.now() + 20_000;
+    wtBusy = true;
+    mainBusy = true;
+    ctx.context.ci.tracker.recordPush({
+      push: {
+        gitdir: path.join(ctx.projectDir, '.git', 'worktrees', 'feat-push'),
+        repoPath: linkedWorktree,
+        remote: 'origin',
+        remoteUrl: 'ssh://git@git-ssh.shifamily.com:2222/stoneshi/interview-question-bank.git',
+        branch: 'feat/push',
+        oldSha: SHA_1,
+        newSha: SHA_2,
+        pushedAt: pushAt2,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: wtSession.id,
+        conversationId: 'conv-linked-wt',
+        chatId: null,
+        chatTitle: 'Linked worktree session',
+      },
+    });
+    const createAllowHook = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/webhooks',
+      headers: authHeaders(ctx.cookie),
+      payload: {
+        name: 'Forgejo Linked WT Fallback Allow',
+        slug: 'fj-wt-fallback-allow',
+        cwd: ctx.projectDir,
+        agent: 'claude',
+        authMode: 'hmac',
+        worktreeMode: 'none',
+        directoryPolicy: 'allow',
+        overlapPolicy: 'allow',
+        maxConcurrent: 10,
+        config: {
+          type: 'forgejo-actions',
+          filter: { buildStates: ['Failed'] },
+          pushSessionRouting: {
+            enabled: true,
+            whenBusy: 'queue',
+            attachFailureLogs: false,
+          },
+        },
+      },
+    });
+    expect(createAllowHook.statusCode).toBe(201);
+    const { secret: aSecret, webhook: aHook } = createAllowHook.json();
+
+    const body2 = makeForgejoFailurePayload({ sha: SHA_2, branch: 'feat/push', runId: 402 });
+    const res2 = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/hooks/fj-wt-fallback-allow',
+      headers: {
+        'content-type': 'application/json',
+        'x-forgejo-signature': signHmacHex(aSecret, body2),
+        'x-forgejo-event': 'action_run',
+        'x-forgejo-event-type': 'action_run_failure',
+      },
+      payload: body2,
+    });
+    expect(res2.statusCode).toBe(202);
+    expect(res2.json().status).toBe('queued');
+
+    // Repurpose wtSession and release wtSession while mainSession is STILL busy
+    ctx.context.sessions.recordHumanPromptAt(wtSession.id, pushAt2 + 5_000);
+    wtBusy = false;
+    wtSession.emit('busy', false);
+    wtSession.emit('idle');
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Original directoryPolicy='allow' is honoured -> fallback starts immediately despite mainSession being busy!
+    const allowAfterWake = readWebhookDeliveries(ctx.db, { webhookId: aHook.id, limit: 1 })[0]!;
+    expect(allowAfterWake.routed_to_pushing_session).toBe(0);
+    expect(allowAfterWake.status).toBe('running');
+    expect(allowAfterWake.session_id).toBeTruthy();
+  });
 });

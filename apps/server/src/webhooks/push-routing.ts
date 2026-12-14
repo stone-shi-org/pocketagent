@@ -11,6 +11,7 @@ import {
 } from '../db/index.js';
 import { execSafeGit } from '../git/safe-git.js';
 import { treeRootOf } from '../git/worktree-paths.js';
+import { structuredAgentProblem } from '../routes/shared.js';
 import type { SessionManager, StructuredLikeSession } from '../sessions/manager.js';
 import { WorkspaceError, type WorkspaceRegistry } from '../workspaces/index.js';
 
@@ -177,6 +178,11 @@ export async function evaluatePushSessionRouting(
       };
     }
 
+    const agentProblem = checkTargetAgentForWebhook(deps.agents, live.spec.agent);
+    if (agentProblem !== null) {
+      return { eligible: false, watchId, reason: agentProblem };
+    }
+
     const cwdCheck = await validateCwdAndBranch(
       deps.workspaces,
       resolveBranch,
@@ -310,14 +316,22 @@ export async function evaluatePushSessionRouting(
       busy = live.busy;
     } else {
       const persisted = watch.sessionId ? deps.sessions.find(watch.sessionId) : null;
-      if (persisted && persisted.transport !== 'structured') {
+      if (!persisted) {
+        return {
+          eligible: false,
+          watchId: watch.id,
+          reason:
+            'Pushing coding session record was not found; falling back to normal webhook session',
+        };
+      }
+      if (persisted.transport !== 'structured') {
         return {
           eligible: false,
           watchId: watch.id,
           reason: 'Pushing session uses terminal transport; webhooks require structured sessions',
         };
       }
-      const resumeId = persisted?.agentSessionId ?? watch.conversationId ?? null;
+      const resumeId = persisted.agentSessionId ?? watch.conversationId ?? null;
       if (!resumeId) {
         return {
           eligible: false,
@@ -325,27 +339,22 @@ export async function evaluatePushSessionRouting(
           reason: 'Pushing coding session cannot be resumed (no saved conversation ID)',
         };
       }
-      const persistedAgent = persisted?.agent ?? 'claude';
-      const adapter = deps.agents.get(persistedAgent);
-      if (
-        !adapter ||
-        !adapter.transports.includes('structured') ||
-        adapter.isAvailable?.() === false
-      ) {
-        return {
-          eligible: false,
-          watchId: watch.id,
-          reason: `Pushing session agent "${persistedAgent}" is unavailable or does not support structured sessions`,
-        };
-      }
       targetKind = 'resumable';
-      sessionId = persisted?.id ?? watch.sessionId ?? resumeId;
+      sessionId = persisted.id;
       agentSessionId = resumeId;
-      agent = persistedAgent;
-      rawCwd = persisted?.cwd ?? watch.repoPath;
-      skipPermissionsEnabled = persisted?.skipPermissionsEnabled ?? false;
+      agent = persisted.agent;
+      rawCwd = persisted.cwd;
+      skipPermissionsEnabled = persisted.skipPermissionsEnabled;
       busy = false;
     }
+  }
+
+  // Enforce structured-transport, availability, and unattended-provider gate
+  // (`allow_unattended` / `requiresAttendedUse`) across live, resuming, and
+  // resumable branches alike.
+  const agentProblem = checkTargetAgentForWebhook(deps.agents, agent);
+  if (agentProblem !== null) {
+    return { eligible: false, watchId: watch.id, reason: agentProblem };
   }
 
   // ---- Guardrail 3: Working tree containment, existence & branch match ----
@@ -445,6 +454,16 @@ export async function evaluatePushSessionRouting(
     skipPermissionsEnabled,
     busy,
   };
+}
+
+function checkTargetAgentForWebhook(agents: AgentRegistry, agentId: string): string | null {
+  const problem = structuredAgentProblem(agents, agentId, 'triggered by a webhook');
+  if (problem !== null) return problem;
+  const adapter = agents.get(agentId);
+  if (!adapter || adapter.isAvailable?.() === false) {
+    return `Pushing session agent "${agentId}" is unavailable`;
+  }
+  return null;
 }
 
 function findLiveStructured(
