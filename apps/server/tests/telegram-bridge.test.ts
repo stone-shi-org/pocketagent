@@ -204,10 +204,17 @@ describe('TelegramBridge', () => {
     const link = t.context.telegramLinks.get(botId, '111');
     expect(link?.plannerChatId).toBeTruthy();
     const chatId = link!.plannerChatId!;
+    // Wait for turn 1's `finally -> endTurn()` cleanup so the second message exercises
+    // the idle resume path rather than racing into the busy prompt-queue path.
+    await waitFor(() => !t.context.plannerChats.isBusy(chatId));
 
     llmFetch.mockResolvedValueOnce(fakeCompletionResponse('Again!'));
     await bridge.handleUpdate(botId, messageUpdate('111', 'And again', 2), client);
-    await waitFor(() => calls.filter((c) => c.method === 'sendMessage').length >= 2);
+    await waitFor(
+      () =>
+        calls.some((c) => c.method === 'sendMessage' && String(c.body.text).includes('Again!')) &&
+        !t.context.plannerChats.isBusy(chatId),
+    );
 
     // Same chat, not a new one — "session from telegram id will be it's own session".
     expect(t.context.telegramLinks.get(botId, '111')?.plannerChatId).toBe(chatId);
