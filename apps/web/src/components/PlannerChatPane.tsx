@@ -227,19 +227,159 @@ interface EventKeyInfo {
   ephemeral: boolean;
 }
 
+const EPHEMERAL_DEDUPE_WINDOW_MS = 5000;
+const MAX_TRACKED_DELTA_IDS = 500;
+
+export type PlannerStreamSource = 'active' | 'observer';
+
+export interface PlannerEventDeduper {
+  seenPermanentKeys: Set<string>;
+  seenEphemeralKeys: Map<string, number>;
+  /**
+   * Block IDs (`text_delta` / `thinking_delta`) already observed on an active
+   * stream (`POST /messages`, approval, or browser-help), so a lagging observer
+   * SSE stream cannot replay those deltas after the active stream closes.
+   */
+  activeDeltaIds: Set<string>;
+}
+
+export function createPlannerEventDeduper(): PlannerEventDeduper {
+  return {
+    seenPermanentKeys: new Set(),
+    seenEphemeralKeys: new Map(),
+    activeDeltaIds: new Set(),
+  };
+}
+
+function isDeltaEvent(
+  event: AgentEvent,
+): event is Extract<AgentEvent, { kind: 'text_delta' | 'thinking_delta' }> {
+  return event.kind === 'text_delta' || event.kind === 'thinking_delta';
+}
+
+function isPlannerEventSeen(deduper: PlannerEventDeduper, info: EventKeyInfo): boolean {
+  if (!info.ephemeral) {
+    return deduper.seenPermanentKeys.has(info.key);
+  }
+  const lastSeen = deduper.seenEphemeralKeys.get(info.key);
+  if (lastSeen === undefined) return false;
+  return Date.now() - lastSeen < EPHEMERAL_DEDUPE_WINDOW_MS;
+}
+
+function markPlannerEventSeen(deduper: PlannerEventDeduper, info: EventKeyInfo): void {
+  if (!info.ephemeral) {
+    deduper.seenPermanentKeys.add(info.key);
+  } else {
+    deduper.seenEphemeralKeys.set(info.key, Date.now());
+  }
+}
+
+/**
+ * Fold one live event into a Pocket Agent transcript.
+ *
+ * Pocket Agent turns always emit `user_prompt` (setting `busy: true`) before
+ * any `text_delta` / `thinking_delta`, and `turn_complete` clears `busy`.
+ * Rejecting delta chunks while idle prevents a lagging observer stream or a
+ * history-overlap replay from leaving a stuck `streaming: true` block below
+ * `TurnFooter` and its follow-up chips.
+ */
+export function applyPlannerStreamEvent(
+  state: TranscriptState,
+  event: AgentEvent,
+): TranscriptState {
+  if (isDeltaEvent(event) && !state.busy) {
+    return state;
+  }
+  return applyEvent(state, event);
+}
+
+/**
+ * Gate and record one incoming live stream event before buffering/folding.
+ * Returns `false` when an observer delta belongs to an in-flight or already
+ * active-streamed block.
+ */
+export function acceptPlannerStreamDelta(
+  deduper: PlannerEventDeduper,
+  event: AgentEvent,
+  source: PlannerStreamSource,
+  activeStreamCount: number,
+): boolean {
+  if (!isDeltaEvent(event)) return true;
+  if (source === 'active') {
+    if (deduper.activeDeltaIds.size >= MAX_TRACKED_DELTA_IDS) {
+      deduper.activeDeltaIds.clear();
+    }
+    deduper.activeDeltaIds.add(event.id);
+    return true;
+  }
+  return activeStreamCount === 0 && !deduper.activeDeltaIds.has(event.id);
+}
+
+/**
+ * Rebuild a Pocket Agent transcript from fetched history plus any SSE/active
+ * events buffered while the history request was in flight.
+ */
+export function foldPlannerHistoryAndBuffer(
+  deduper: PlannerEventDeduper,
+  historyEvents: AgentEvent[],
+  bufferedEvents: AgentEvent[],
+): TranscriptState {
+  deduper.seenPermanentKeys.clear();
+  deduper.seenEphemeralKeys.clear();
+  for (const ev of historyEvents) {
+    const k = eventKey(ev);
+    if (k) markPlannerEventSeen(deduper, k);
+  }
+  let baseTranscript = applyEvents(emptyTranscript(), historyEvents);
+
+  // Any delta in `bufferedEvents` that precedes a `text` / `thinking` /
+  // `turn_complete` already present in `historyEvents` belongs to a finalized
+  // block/turn and must be skipped, since the matching terminal event in the
+  // buffer will be deduplicated away.
+  let lastSeenTextOrTurnIdx = -1;
+  let lastSeenThinkingOrTurnIdx = -1;
+  for (let i = 0; i < bufferedEvents.length; i++) {
+    const ev = bufferedEvents[i]!;
+    if (ev.kind !== 'text' && ev.kind !== 'thinking' && ev.kind !== 'turn_complete') continue;
+    const k = eventKey(ev);
+    if (!k || !isPlannerEventSeen(deduper, k)) continue;
+    if (ev.kind === 'text' || ev.kind === 'turn_complete') {
+      lastSeenTextOrTurnIdx = i;
+    }
+    if (ev.kind === 'thinking' || ev.kind === 'turn_complete') {
+      lastSeenThinkingOrTurnIdx = i;
+    }
+  }
+
+  for (let i = 0; i < bufferedEvents.length; i++) {
+    const ev = bufferedEvents[i]!;
+    if (ev.kind === 'text_delta' && i < lastSeenTextOrTurnIdx) continue;
+    if (ev.kind === 'thinking_delta' && i < lastSeenThinkingOrTurnIdx) continue;
+    const k = eventKey(ev);
+    if (k) {
+      if (isPlannerEventSeen(deduper, k)) continue;
+      markPlannerEventSeen(deduper, k);
+    }
+    baseTranscript = applyPlannerStreamEvent(baseTranscript, ev);
+  }
+  return baseTranscript;
+}
+
 /**
  * PA-76: generates a deduplication key for agent events when both the POST
  * stream (active turn) and GET SSE stream (observer) deliver events for the
- * same chat. `text_delta` is excluded from deduplication since it is only sent
- * on the active HTTP stream, not via SSE.
+ * same chat. Streaming deltas and TTS audio have no permanent identity and are
+ * gated separately by `acceptPlannerStreamDelta` / `applyPlannerStreamEvent`.
  *
  * Events with permanent IDs use permanent deduplication; un-id'd events
  * (notices, rate limits, model/effort changes) use ephemeral deduplication
  * with a short time-window so identical events across different turns are
  * not swallowed (R3).
  */
-function eventKey(event: AgentEvent): EventKeyInfo | null {
-  if (event.kind === 'text_delta' || event.kind === 'tts_audio') return null;
+export function eventKey(event: AgentEvent): EventKeyInfo | null {
+  if (event.kind === 'text_delta' || event.kind === 'thinking_delta' || event.kind === 'tts_audio') {
+    return null;
+  }
   if ('id' in event && typeof event.id === 'string' && event.id) {
     return { key: `${event.kind}:${event.id}`, ephemeral: false };
   }
@@ -642,7 +782,7 @@ export function PlannerChatPane({
     }
   }, [geminiAvailable, liveProvider, geminiSelected, chatId]);
 
-  const seenPermanentKeys = useRef<Set<string>>(new Set());
+  const eventDeduperRef = useRef<PlannerEventDeduper>(createPlannerEventDeduper());
   const chatMainRef = useRef<HTMLDivElement | null>(null);
   const [pinnedNote, setPinnedNote] = useState<PinnedChatNote | null>(() => loadPinnedChatNote(chatId));
 
@@ -704,27 +844,12 @@ export function PlannerChatPane({
   const handleUnpinNotes = useCallback(() => {
     updatePinnedNote(() => null);
   }, [updatePinnedNote]);
-  const seenEphemeralKeys = useRef<Map<string, number>>(new Map());
   const liveEventsBuffer = useRef<AgentEvent[]>([]);
   const loadingRef = useRef(false);
-  const EPHEMERAL_DEDUPE_WINDOW_MS = 5000;
 
-  const isEventSeen = useCallback((info: EventKeyInfo): boolean => {
-    if (!info.ephemeral) {
-      return seenPermanentKeys.current.has(info.key);
-    }
-    const lastSeen = seenEphemeralKeys.current.get(info.key);
-    if (lastSeen === undefined) return false;
-    return Date.now() - lastSeen < EPHEMERAL_DEDUPE_WINDOW_MS;
-  }, []);
-
-  const markEventSeen = useCallback((info: EventKeyInfo): void => {
-    if (!info.ephemeral) {
-      seenPermanentKeys.current.add(info.key);
-    } else {
-      seenEphemeralKeys.current.set(info.key, Date.now());
-    }
-  }, []);
+  useEffect(() => {
+    eventDeduperRef.current.activeDeltaIds.clear();
+  }, [chatId]);
   const [isDocumentVisible, setIsDocumentVisible] = useState(() =>
     typeof document !== 'undefined' ? document.visibilityState !== 'hidden' : true,
   );
@@ -1294,24 +1419,10 @@ export function PlannerChatPane({
       setModels(modelList);
       setProviders(providerList);
       setQueued(found?.queuedPrompts ?? []);
-      seenPermanentKeys.current.clear();
-      seenEphemeralKeys.current.clear();
-      for (const ev of events) {
-        const k = eventKey(ev);
-        if (k) markEventSeen(k);
-      }
-      let baseTranscript = applyEvents(emptyTranscript(), events);
       // PA-76: Replay any live events that arrived via SSE while the history fetch was in flight
       const inFlight = liveEventsBuffer.current;
       liveEventsBuffer.current = [];
-      for (const ev of inFlight) {
-        const k = eventKey(ev);
-        if (k) {
-          if (isEventSeen(k)) continue;
-          markEventSeen(k);
-        }
-        baseTranscript = applyEvent(baseTranscript, ev);
-      }
+      const baseTranscript = foldPlannerHistoryAndBuffer(eventDeduperRef.current, events, inFlight);
       setTranscript(baseTranscript);
       setSubagents(subagentData.subagents ?? []);
       setPlannerSubagents(subagentData.plannerChats ?? []);
@@ -1327,7 +1438,7 @@ export function PlannerChatPane({
       loadingRef.current = false;
       liveEventsBuffer.current = [];
     }
-  }, [chatId, onApiError, isEventSeen, markEventSeen]);
+  }, [chatId, onApiError]);
 
   useEffect(() => {
     void load();
@@ -1431,11 +1542,14 @@ export function PlannerChatPane({
   /** Folds one streamed event into the live transcript — same reducer a
       structured session's WebSocket events go through. */
   const handleStreamEvent = useCallback(
-    (event: AgentEvent, source: 'active' | 'observer'): void => {
+    (event: AgentEvent, source: PlannerStreamSource): void => {
       if (
-        source === 'observer' &&
-        activeStreamCountRef.current > 0 &&
-        (event.kind === 'text_delta' || event.kind === 'thinking_delta')
+        !acceptPlannerStreamDelta(
+          eventDeduperRef.current,
+          event,
+          source,
+          activeStreamCountRef.current,
+        )
       ) {
         return;
       }
@@ -1461,10 +1575,10 @@ export function PlannerChatPane({
       }
       const key = eventKey(event);
       if (key) {
-        if (isEventSeen(key)) return;
-        markEventSeen(key);
+        if (isPlannerEventSeen(eventDeduperRef.current, key)) return;
+        markPlannerEventSeen(eventDeduperRef.current, key);
       }
-      setTranscript((prev) => applyEvent(prev ?? emptyTranscript(), event));
+      setTranscript((prev) => applyPlannerStreamEvent(prev ?? emptyTranscript(), event));
       if (event.kind === 'user_prompt') {
         setChat((prev) => (prev ? { ...prev, busy: true } : null));
       } else if (event.kind === 'turn_complete') {
@@ -1486,7 +1600,7 @@ export function PlannerChatPane({
         })();
       }
     },
-    [chatId, refreshSubagents, refreshArtifacts, refreshDocWorkspaceFiles, isEventSeen, markEventSeen],
+    [chatId, refreshSubagents, refreshArtifacts, refreshDocWorkspaceFiles],
   );
 
   const onActiveStreamEvent = useCallback(
@@ -1679,8 +1793,9 @@ export function PlannerChatPane({
       void (async () => {
         try {
           await api.clearPlannerChatHistory(chatId);
-          seenPermanentKeys.current.clear();
-          seenEphemeralKeys.current.clear();
+          eventDeduperRef.current.seenPermanentKeys.clear();
+          eventDeduperRef.current.seenEphemeralKeys.clear();
+          eventDeduperRef.current.activeDeltaIds.clear();
           setTranscript({
             ...emptyTranscript(),
             items: [
