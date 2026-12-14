@@ -18,6 +18,15 @@ export function breakoutWindowTarget(vaultId: string): string {
 }
 
 /**
+ * PA-303: Dedicated named popup window target for Ink Breakout so Markdown
+ * Notes breakout (`pa-breakout-<vaultId>`) and Ink breakout can stay open
+ * side-by-side on desktop.
+ */
+export function inkBreakoutWindowTarget(vaultId: string): string {
+  return `pa-ink-breakout-${vaultId}`;
+}
+
+/**
  * Resolves the optional `#/h/<hostId>/` URL segment for a breakout window.
  *
  * Behind a Hub, always qualifies with the Hub registry host id (`hubHostId`)
@@ -71,6 +80,48 @@ export function buildBreakoutNoteUrl(opts: {
   return `${buildAppBaseUrl(opts.location)}${buildBreakoutHash(opts.vaultId, opts.notePath, opts.hostId ?? null)}`;
 }
 
+export interface BreakoutDeepLinkParams {
+  date?: string;
+  page?: number;
+  highlight?: string;
+}
+
+export function buildInkBreakoutHash(
+  vaultId: string,
+  notePath?: string,
+  hostId: string | null = null,
+  deepLink?: BreakoutDeepLinkParams,
+): string {
+  return locationToHash(
+    {
+      name: 'ink-breakout',
+      vaultId,
+      ...(notePath ? { notePath } : {}),
+      ...(deepLink?.date ? { date: deepLink.date } : {}),
+      ...(deepLink?.page !== undefined ? { page: deepLink.page } : {}),
+      ...(deepLink?.highlight ? { highlight: deepLink.highlight } : {}),
+    },
+    hostId,
+  );
+}
+
+export function buildInkBreakoutNoteUrl(opts: {
+  vaultId: string;
+  notePath?: string;
+  hostId?: string | null;
+  date?: string;
+  page?: number;
+  highlight?: string;
+  location?: Pick<Location, 'origin' | 'pathname'>;
+}): string {
+  const hash = buildInkBreakoutHash(opts.vaultId, opts.notePath, opts.hostId ?? null, {
+    ...(opts.date ? { date: opts.date } : {}),
+    ...(opts.page !== undefined ? { page: opts.page } : {}),
+    ...(opts.highlight ? { highlight: opts.highlight } : {}),
+  });
+  return `${buildAppBaseUrl(opts.location)}${hash}`;
+}
+
 export function buildFullAppRouteHash(
   route: Route,
   hostId: string | null = null,
@@ -111,6 +162,114 @@ export function buildFullAppNoteUrl(opts: {
 export interface BreakoutWindowLike {
   location: Pick<Location, 'origin' | 'pathname' | 'hash'>;
   open: (url?: string | URL, target?: string, features?: string) => { focus?: () => void } | null;
+}
+
+export interface InkBreakoutEnvLike {
+  matchMedia?: (query: string) => { matches: boolean };
+  navigator?: { standalone?: boolean };
+}
+
+export interface InkBreakoutWindowLike extends BreakoutWindowLike, InkBreakoutEnvLike {}
+
+/**
+ * PA-303: Touch tablets (iPad) and installed PWAs (`display-mode: standalone`
+ * or iOS `navigator.standalone`) navigate in-place into `#/breakout/ink/...`
+ * rather than spawning an awkward popup sheet, keeping the URL bookmarkable
+ * and Add-to-Home-Screen ready. Fine-pointer desktop browsers open a dedicated
+ * named Ink popup window (`pa-ink-breakout-<vaultId>`).
+ */
+export function shouldOpenInkBreakoutInPlace(env?: InkBreakoutEnvLike): boolean {
+  const target =
+    env ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as InkBreakoutEnvLike)
+      : undefined);
+  if (!target) return false;
+  if (target.navigator?.standalone === true) return true;
+  if (typeof target.matchMedia === 'function') {
+    try {
+      if (target.matchMedia('(pointer: coarse)').matches) return true;
+      if (target.matchMedia('(display-mode: standalone)').matches) return true;
+    } catch {
+      /* ignore matchMedia errors in restricted environments */
+    }
+  }
+  return false;
+}
+
+/**
+ * PA-303: Launches dedicated GoodNotes-style Ink Breakout:
+ * - On touch / iPad / PWA standalone (unless `newTab` is explicitly requested),
+ *   navigates in-place to `#/breakout/ink/...`.
+ * - On desktop (`pointer: fine`) with `newTab: true` (Shift/middle-click),
+ *   opens a normal browser tab.
+ * - On desktop (`pointer: fine`), opens or focuses the dedicated named window
+ *   `pa-ink-breakout-<vaultId>` (separate from `pa-breakout-<vaultId>`).
+ */
+export function openInkBreakoutWindow(opts: {
+  vaultId: string;
+  notePath?: string;
+  hostId?: string | null;
+  date?: string;
+  page?: number;
+  highlight?: string;
+  newTab?: boolean;
+  onNavigateInPlace?: () => void;
+  win?: InkBreakoutWindowLike;
+}): 'in-place' | 'new-tab' | 'popup' | null {
+  const win =
+    opts.win ??
+    (typeof window !== 'undefined'
+      ? (window as unknown as InkBreakoutWindowLike)
+      : undefined);
+  if (!win) {
+    if (opts.onNavigateInPlace) {
+      opts.onNavigateInPlace();
+      return 'in-place';
+    }
+    return null;
+  }
+
+  const deepLink: BreakoutDeepLinkParams = {
+    ...(opts.date ? { date: opts.date } : {}),
+    ...(opts.page !== undefined ? { page: opts.page } : {}),
+    ...(opts.highlight ? { highlight: opts.highlight } : {}),
+  };
+
+  if (!opts.newTab && shouldOpenInkBreakoutInPlace(win)) {
+    if (opts.onNavigateInPlace) {
+      opts.onNavigateInPlace();
+    } else {
+      win.location.hash = buildInkBreakoutHash(
+        opts.vaultId,
+        opts.notePath,
+        opts.hostId ?? null,
+        deepLink,
+      );
+    }
+    return 'in-place';
+  }
+
+  const url = buildInkBreakoutNoteUrl({
+    vaultId: opts.vaultId,
+    ...(opts.notePath ? { notePath: opts.notePath } : {}),
+    hostId: opts.hostId ?? null,
+    ...deepLink,
+    location: win.location,
+  });
+
+  if (opts.newTab) {
+    win.open(url, '_blank');
+    return 'new-tab';
+  }
+
+  const popup = win.open(url, inkBreakoutWindowTarget(opts.vaultId), BREAKOUT_WINDOW_FEATURES);
+  try {
+    popup?.focus?.();
+  } catch {
+    /* ignore focus restrictions */
+  }
+  return 'popup';
 }
 
 /**

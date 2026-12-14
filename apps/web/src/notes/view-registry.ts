@@ -56,6 +56,14 @@ export interface NoteViewComponentProps {
    * the registered view declares `ownsStatusBarLeft: true` (replaces breadcrumbs).
    */
   statusBarLeftSlot?: HTMLElement | null;
+  /**
+   * PA-303: Optional external Pages panel open control used by dedicated Ink
+   * Breakout mode so Row 1's `dock-left` button drives the Ink Notebook Pages
+   * panel without duplicating the toggle inside the ink toolbar.
+   */
+  pagesPanelOpen?: boolean;
+  onPagesPanelOpenChange?: (open: boolean) => void;
+  hideToolbarPagesToggle?: boolean;
 }
 
 export interface BlockViewComponentProps {

@@ -6,6 +6,7 @@ import {
   createNewCanvasContent,
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
+  isInkNotebookPath,
   normalizeVaultDashboardsConfig,
   VAULT_SETTINGS_VIRTUAL_PATH,
   type DocFileEntry,
@@ -24,7 +25,11 @@ import {
   saveNotesCollapsed,
 } from '../hosts/tree-pref.js';
 import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
-import { breakoutHostSegment, openBreakoutWindow } from '../notes/breakout.js';
+import {
+  breakoutHostSegment,
+  openBreakoutWindow,
+  openInkBreakoutWindow,
+} from '../notes/breakout.js';
 import { describeVaultSyncBadge } from '../notes/sync-format.js';
 import { getLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { resolveVaultTitleNotePath } from '../notes/vault-title-target.js';
@@ -837,6 +842,15 @@ export function NotesSection({
                           onOpenBreakout(vault.id, targetNotePath);
                           return;
                         }
+                        if (targetNotePath && isInkNotebookPath(targetNotePath)) {
+                          openInkBreakoutWindow({
+                            vaultId: vault.id,
+                            notePath: targetNotePath,
+                            hostId: breakoutHostSegment(endpoint, hubHostId),
+                            newTab: e.shiftKey || e.metaKey || e.ctrlKey,
+                          });
+                          return;
+                        }
                         openBreakoutWindow({
                           vaultId: vault.id,
                           ...(targetNotePath ? { notePath: targetNotePath } : {}),
@@ -854,6 +868,15 @@ export function NotesSection({
                         const targetNotePath = isActive && activeNotePath ? activeNotePath : undefined;
                         if (onOpenBreakout) {
                           onOpenBreakout(vault.id, targetNotePath);
+                          return;
+                        }
+                        if (targetNotePath && isInkNotebookPath(targetNotePath)) {
+                          openInkBreakoutWindow({
+                            vaultId: vault.id,
+                            notePath: targetNotePath,
+                            hostId: breakoutHostSegment(endpoint, hubHostId),
+                            newTab: true,
+                          });
                           return;
                         }
                         openBreakoutWindow({

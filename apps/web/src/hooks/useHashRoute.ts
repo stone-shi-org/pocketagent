@@ -48,6 +48,12 @@ export type Route =
    */
   | { name: 'notes-breakout'; vaultId: string; notePath?: string; date?: string; page?: number; highlight?: string }
   /**
+   * PA-303: dedicated GoodNotes-style Ink Breakout mode (slim document tab bar +
+   * single-row ink toolbar + slide-over Library drawer, zero Markdown topbar chrome).
+   * Served on the normal app shell (`/`), never `/embed/`.
+   */
+  | { name: 'ink-breakout'; vaultId: string; notePath?: string; date?: string; page?: number; highlight?: string }
+  /**
    * The Hub's config templates (PA-70) — see `HubTemplatesPage`.
    *
    * Never carries a host segment, and that is the point: a template lives on
@@ -215,6 +221,26 @@ function parse(hash: string): Route {
   const browser = /^#\/browser\/([^/?]+)/.exec(hash);
   if (browser?.[1]) return { name: 'browser', browserId: decodeURIComponent(browser[1]) };
 
+  // PA-303: Dedicated GoodNotes-style Ink breakout route parsed before `notes-vault`.
+  const inkBreakout = /^#\/breakout\/ink\/([^/?]+)(?:\/([^?]*))?(?:\?(.*))?$/.exec(hash);
+  if (inkBreakout?.[1]) {
+    const vaultId = decodeURIComponent(inkBreakout[1]);
+    const rawNote = inkBreakout[2] ? decodeURIComponent(inkBreakout[2]) : '';
+    const qs = inkBreakout[3] ? new URLSearchParams(inkBreakout[3]) : null;
+    const dateParam = qs?.get('date')?.trim() || undefined;
+    const rawPage = qs?.get('page');
+    const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
+    const highlightParam = qs?.get('highlight')?.trim() || undefined;
+    return {
+      name: 'ink-breakout',
+      vaultId,
+      ...(rawNote ? { notePath: rawNote } : {}),
+      ...(dateParam ? { date: dateParam } : {}),
+      ...(pageNum !== undefined ? { page: pageNum } : {}),
+      ...(highlightParam ? { highlight: highlightParam } : {}),
+    };
+  }
+
   // PA-255 / PA-297: Detail breakout route parsed before the generic `notes-vault` route.
   const notesBreakout = /^#\/breakout\/notes\/([^/?]+)(?:\/([^?]*))?(?:\?(.*))?$/.exec(hash);
   if (notesBreakout?.[1]) {
@@ -310,6 +336,17 @@ function toHash(route: Route): string {
       const base = route.notePath
         ? `#/breakout/notes/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
         : `#/breakout/notes/${encodeURIComponent(route.vaultId)}`;
+      const qs = new URLSearchParams();
+      if (route.date) qs.set('date', route.date);
+      if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
+      if (route.highlight) qs.set('highlight', route.highlight);
+      const suffix = qs.toString();
+      return suffix ? `${base}?${suffix}` : base;
+    }
+    case 'ink-breakout': {
+      const base = route.notePath
+        ? `#/breakout/ink/${encodeURIComponent(route.vaultId)}/${encodeURIComponent(route.notePath)}`
+        : `#/breakout/ink/${encodeURIComponent(route.vaultId)}`;
       const qs = new URLSearchParams();
       if (route.date) qs.set('date', route.date);
       if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));

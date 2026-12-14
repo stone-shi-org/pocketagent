@@ -180,6 +180,9 @@ export default function InkNotebookView({
   onAskAiWithImage,
   onShowSource,
   statusBarLeftSlot,
+  pagesPanelOpen: controlledPagesPanelOpen,
+  onPagesPanelOpenChange,
+  hideToolbarPagesToggle = false,
 }: NoteViewComponentProps): JSX.Element {
   const api = useHostApi();
   const isDesktop = useIsDesktop();
@@ -347,7 +350,19 @@ export default function InkNotebookView({
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
-  const [thumbsOpen, setThumbsOpen] = useState(isDesktop);
+  const [internalThumbsOpen, setInternalThumbsOpen] = useState(isDesktop);
+  const thumbsOpen =
+    controlledPagesPanelOpen !== undefined ? controlledPagesPanelOpen : internalThumbsOpen;
+  const setThumbsOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(thumbsOpen) : next;
+      if (controlledPagesPanelOpen === undefined) {
+        setInternalThumbsOpen(resolved);
+      }
+      onPagesPanelOpenChange?.(resolved);
+    },
+    [controlledPagesPanelOpen, onPagesPanelOpenChange, thumbsOpen],
+  );
   const [panelPref, setPanelPref] = useState<InkPanelPref>(() => loadInkPanelPref());
   const [panelTab, setPanelTab] = useState<InkPanelTab>('all');
   const [inkedOnly, setInkedOnly] = useState(false);
@@ -2611,19 +2626,21 @@ export default function InkNotebookView({
     >
       {/* PA-302: Single-Row Goodnotes-Style Primary Toolbar */}
       <div className="ink-nb-toolbar" role="toolbar" aria-label="Ink notebook tools" data-testid="ink-nb-toolbar">
-        {/* Left: Pages sidebar toggle · Undo · Redo */}
+        {/* Left: Pages sidebar toggle (when not hoisted into Ink Breakout Row 1) · Undo · Redo */}
         <div className="ink-nb-toolbar-left">
-          <button
-            type="button"
-            className={`ink-nb-tool-btn${thumbsOpen ? ' active' : ''}`}
-            title={thumbsOpen ? 'Hide pages panel' : 'Show pages panel'}
-            aria-label="Toggle page thumbnails"
-            aria-pressed={thumbsOpen}
-            data-testid="ink-nb-thumbs-toggle"
-            onClick={() => setThumbsOpen((v) => !v)}
-          >
-            <Icon name="panel-left" size={15} />
-          </button>
+          {!hideToolbarPagesToggle && (
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${thumbsOpen ? ' active' : ''}`}
+              title={thumbsOpen ? 'Hide pages panel' : 'Show pages panel'}
+              aria-label="Toggle page thumbnails"
+              aria-pressed={thumbsOpen}
+              data-testid="ink-nb-thumbs-toggle"
+              onClick={() => setThumbsOpen((v) => !v)}
+            >
+              <Icon name="panel-left" size={15} />
+            </button>
+          )}
           <button
             type="button"
             className="ink-nb-tool-btn"

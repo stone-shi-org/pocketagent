@@ -50,14 +50,14 @@ export const DEFAULT_OUTLINE_PANEL_PREF: OutlinePanelPref = {
   height: OUTLINE_PANEL_DEFAULT_HEIGHT,
 };
 
-export type OutlinePanelStorageScope = 'main' | 'breakout';
+export type OutlinePanelStorageScope = 'main' | 'breakout' | 'ink-breakout';
 
 function prefKey(
   hostId: string,
   vaultId: string,
   scope: OutlinePanelStorageScope = 'main',
 ): string {
-  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  const scopePart = scope === 'main' ? '' : `${scope}:`;
   return `${PREF_KEY_PREFIX}${scopePart}${hostId}:${vaultId}`;
 }
 

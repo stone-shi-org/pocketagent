@@ -250,4 +250,57 @@ describe('note-tabs-pref persistence (PA-248)', () => {
       expect(loadNoteTabsState('local', 'vault-1')).toEqual(rearrangedA);
     });
   });
+
+  it('isolates ink-breakout tab storage scope from main and classic breakout scopes (PA-303)', () => {
+    const storage = createMemoryStorage();
+    const mainTabs: NoteTabsState = {
+      tabs: [
+        {
+          id: 'm1',
+          path: 'Notes/Spec.md',
+          history: { entries: ['Notes/Spec.md'], index: 0 },
+          lastUsedAt: 1,
+        },
+      ],
+      activeTabId: 'm1',
+    };
+    const breakoutTabs: NoteTabsState = {
+      tabs: [
+        {
+          id: 'b1',
+          path: 'Notes/Meeting.md',
+          history: { entries: ['Notes/Meeting.md'], index: 0 },
+          lastUsedAt: 2,
+        },
+      ],
+      activeTabId: 'b1',
+    };
+    const inkTabs: NoteTabsState = {
+      tabs: [
+        {
+          id: 'i1',
+          path: 'Planners/2027 Daily.ink.md',
+          history: { entries: ['Planners/2027 Daily.ink.md'], index: 0 },
+          lastUsedAt: 3,
+        },
+      ],
+      activeTabId: 'i1',
+    };
+
+    expect(noteTabsStorageKey('local', 'v1', 'main')).toBe('pocketagent:note-tabs:v1:local:v1');
+    expect(noteTabsStorageKey('local', 'v1', 'breakout')).toBe(
+      'pocketagent:note-tabs:v1:breakout:local:v1',
+    );
+    expect(noteTabsStorageKey('local', 'v1', 'ink-breakout')).toBe(
+      'pocketagent:note-tabs:v1:ink-breakout:local:v1',
+    );
+
+    saveNoteTabsState('local', 'v1', mainTabs, storage, 'main');
+    saveNoteTabsState('local', 'v1', breakoutTabs, storage, 'breakout');
+    saveNoteTabsState('local', 'v1', inkTabs, storage, 'ink-breakout');
+
+    expect(loadNoteTabsState('local', 'v1', storage, 'main')).toEqual(mainTabs);
+    expect(loadNoteTabsState('local', 'v1', storage, 'breakout')).toEqual(breakoutTabs);
+    expect(loadNoteTabsState('local', 'v1', storage, 'ink-breakout')).toEqual(inkTabs);
+  });
 });

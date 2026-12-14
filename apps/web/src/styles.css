@@ -34508,6 +34508,654 @@ input.ink-nb-page-input {
   margin-top: 16px;
 }
 
+/* ============================================================================
+   PA-303: Dedicated GoodNotes-style Ink Breakout mode (#/breakout/ink/...)
+   ============================================================================ */
+
+.notes-vault-page--ink-breakout {
+  background: var(--bg);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.notes-vault-page--ink-breakout .notes-breakout-main {
+  position: relative;
+}
+
+.notes-vault-page--ink-breakout .notes-status-bar {
+  padding-bottom: max(0px, env(safe-area-inset-bottom, 0px));
+}
+
+/* Row 1: Slim GoodNotes Document Tab Bar (~36px), stacking seamlessly above Row 2 (.ink-nb-toolbar) */
+.ink-breakout-tabbar {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-height: calc(36px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 10px 0 8px;
+  background: color-mix(in srgb, var(--text) 4%, var(--bg-elev));
+  border-bottom: 1px solid var(--border);
+  flex: none;
+  z-index: 25;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ink-breakout-tabbar-left,
+.ink-breakout-tabbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-bottom: 2px;
+}
+
+.ink-breakout-library-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 8px 0 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease;
+}
+
+.ink-breakout-library-btn:hover,
+.ink-breakout-library-btn.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.ink-breakout-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.ink-breakout-icon-btn:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.ink-breakout-icon-btn.active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+
+.ink-breakout-chat-btn .chat-status-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+}
+
+.ink-breakout-tabs-scroll {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: visible;
+  scrollbar-width: none;
+  padding-top: 4px;
+}
+
+.ink-breakout-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.ink-breakout-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  max-width: 210px;
+  min-width: 72px;
+  padding: 0 8px 0 11px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 7px 7px 0 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ink-breakout-tab:hover:not(.active) {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+}
+
+/* Seamless join between active document pill and Row 2 (.ink-nb-toolbar) */
+.ink-breakout-tab.active {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+  z-index: 2;
+}
+
+.ink-breakout-tab.preview .ink-breakout-tab-label {
+  font-style: italic;
+}
+
+.ink-breakout-tab-pin {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.ink-breakout-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-breakout-tab-dirty {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.ink-breakout-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.ink-breakout-tab:hover .ink-breakout-tab-close,
+.ink-breakout-tab.active .ink-breakout-tab-close {
+  opacity: 1;
+}
+
+.ink-breakout-tab-close:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+.ink-breakout-add-btn {
+  margin-bottom: 3px;
+  margin-left: 2px;
+}
+
+.ink-breakout-menu-anchor,
+.ink-breakout-sync-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ink-breakout-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 65%, var(--muted));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 8%, transparent);
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ink-breakout-sync-dot.tone-idle {
+  opacity: 0.72;
+}
+
+.ink-breakout-sync-dot.tone-syncing {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+  animation: ink-sync-pulse 1.2s ease-in-out infinite;
+}
+
+.ink-breakout-sync-dot.tone-dirty,
+.ink-breakout-sync-dot.tone-warning {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 24%, transparent);
+}
+
+.ink-breakout-sync-dot.tone-danger {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+@keyframes ink-sync-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.ink-breakout-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  min-width: 210px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-lg, 0 12px 32px rgba(15, 23, 42, 0.18));
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ink-breakout-dropdown--right {
+  right: 0;
+}
+
+.ink-breakout-dropdown--left {
+  left: 0;
+}
+
+.ink-breakout-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ink-breakout-menu-item:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.ink-breakout-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* Zen exit floating chip when Row 1 tab bar is hidden */
+.ink-breakout-exit-zen-btn {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 6px);
+  right: calc(env(safe-area-inset-right, 0px) + 10px);
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-elev) 90%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm, 0 2px 8px rgba(15, 23, 42, 0.12));
+  opacity: 0.72;
+  touch-action: manipulation;
+  transition: opacity 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ink-breakout-exit-zen-btn:hover,
+.ink-breakout-exit-zen-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.notes-vault-page--ink-breakout.notes-vault-page--zen .ink-nb-toolbar {
+  padding-top: env(safe-area-inset-top, 0px);
+  height: calc(44px + env(safe-area-inset-top, 0px));
+  min-height: calc(44px + env(safe-area-inset-top, 0px));
+  padding-right: 96px;
+}
+
+/* Markdown / Source escape hatch banner inside Ink Breakout */
+.ink-breakout-source-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text);
+  flex: none;
+}
+
+.ink-breakout-empty-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Slide-over Notebook & Vault Library Drawer */
+.ink-library-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  background: rgba(15, 23, 42, 0.36);
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+.ink-library-drawer {
+  width: min(340px, 88vw);
+  max-width: 100%;
+  height: 100%;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg, 0 18px 44px rgba(15, 23, 42, 0.24));
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+}
+
+.ink-library-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 10px 14px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+.ink-library-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text);
+}
+
+.ink-library-drawer-title strong {
+  font-size: 14.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-library-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  flex: none;
+}
+
+.ink-library-drawer-actions .notes-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.ink-library-drawer-scope {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  margin: 0 12px 8px;
+  padding: 3px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 6%, var(--bg));
+  flex: none;
+}
+
+.ink-library-scope-tab {
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ink-library-scope-tab.active {
+  background: var(--bg-elev);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.ink-library-notebooks-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ink-library-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin: 0 12px 8px;
+  flex: none;
+}
+
+.ink-library-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.ink-library-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.ink-library-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.ink-library-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px 12px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ink-library-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.ink-library-item:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.ink-library-item.active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent);
+}
+
+.ink-library-item-icon {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.ink-library-item-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ink-library-item-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-library-item-folder {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-library-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.ink-library-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ink-library-all-files {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Stickers & Settings modal inside Ink Breakout */
+.ink-stickers-settings-card {
+  width: min(680px, 94vw);
+  max-height: min(82vh, 720px);
+  display: flex;
+  flex-direction: column;
+}
+
+.ink-stickers-settings-body {
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px 0 8px;
+}
+
+.ink-stickers-settings-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Touch / iPad ergonomics: slightly roomier tap targets in Ink Breakout */
+@media (pointer: coarse) {
+  .ink-breakout-tabbar {
+    min-height: calc(40px + env(safe-area-inset-top, 0px));
+  }
+
+  .ink-breakout-library-btn {
+    height: 30px;
+    padding: 0 10px 0 6px;
+  }
+
+  .ink-breakout-icon-btn {
+    width: 34px;
+    height: 30px;
+  }
+
+  .ink-breakout-tab {
+    height: 34px;
+    padding: 0 8px 0 12px;
+  }
+
+  .ink-breakout-tab-close {
+    width: 24px;
+    height: 24px;
+    opacity: 0.85;
+  }
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

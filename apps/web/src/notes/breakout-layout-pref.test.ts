@@ -303,4 +303,34 @@ describe('breakout-layout-pref (PA-255 / PA-263)', () => {
       expect(loadBreakoutLayoutPref('local', 'v1')).toEqual(layoutA);
     });
   });
+
+  it('isolates ink-breakout Zen and AI chat layout prefs from classic Notes breakout (PA-303)', () => {
+    const storage = createMemoryStorage();
+    expect(breakoutLayoutStorageKey('dev01', 'v-1', 'breakout')).toBe(
+      'pocketagent:breakout:dev01:v-1',
+    );
+    expect(breakoutLayoutStorageKey('dev01', 'v-1', 'ink-breakout')).toBe(
+      'pocketagent:ink-breakout:dev01:v-1',
+    );
+
+    const classicPref: BreakoutLayoutPref = {
+      ...DEFAULT_BREAKOUT_LAYOUT_PREF,
+      zen: false,
+      chatOpen: true,
+      chatWidth: 420,
+    };
+    const inkPref: BreakoutLayoutPref = {
+      ...DEFAULT_BREAKOUT_LAYOUT_PREF,
+      zen: true,
+      chatOpen: false,
+      chatWidth: 500,
+      activeChat: { kind: 'pocket', chatId: 'ink-chat-1' },
+    };
+
+    saveBreakoutLayoutPref('dev01', 'v-1', classicPref, storage, 'breakout');
+    saveBreakoutLayoutPref('dev01', 'v-1', inkPref, storage, 'ink-breakout');
+
+    expect(loadBreakoutLayoutPref('dev01', 'v-1', storage, 'breakout')).toEqual(classicPref);
+    expect(loadBreakoutLayoutPref('dev01', 'v-1', storage, 'ink-breakout')).toEqual(inkPref);
+  });
 });

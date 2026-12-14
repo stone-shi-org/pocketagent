@@ -36,6 +36,7 @@ describe('hub view (PA-110)', () => {
       { name: 'settings' },
       { name: 'compose' },
       { name: 'notes-breakout', vaultId: 'v-1' },
+      { name: 'ink-breakout', vaultId: 'v-1' },
     ] as const) {
       expect(hubViewActive('hub', 0, route)).toBe(true);
     }

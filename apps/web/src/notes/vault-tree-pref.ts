@@ -15,7 +15,7 @@ import { DEFAULT_HOST_ID } from '../api/host.js';
  * corrupted values safely fall back to the default (all expanded).
  */
 
-export type VaultTreeStorageScope = 'main' | 'breakout';
+export type VaultTreeStorageScope = 'main' | 'breakout' | 'ink-breakout';
 
 const KEY_PREFIX = 'pocketagent:vault-tree-collapsed:';
 
@@ -24,7 +24,7 @@ function storageKey(
   vaultId: string,
   scope: VaultTreeStorageScope = 'main',
 ): string {
-  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  const scopePart = scope === 'main' ? '' : `${scope}:`;
   return `${KEY_PREFIX}${scopePart}${hostId || DEFAULT_HOST_ID}:${vaultId}`;
 }
 

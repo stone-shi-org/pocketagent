@@ -47,10 +47,18 @@ export const DEFAULT_BREAKOUT_LAYOUT_PREF: BreakoutLayoutPref = {
 };
 
 const KEY_PREFIX = 'pocketagent:breakout:';
+const INK_KEY_PREFIX = 'pocketagent:ink-breakout:';
 
-export function breakoutLayoutStorageKey(hostId: string, vaultId: string): string {
+export type BreakoutLayoutStorageScope = 'breakout' | 'ink-breakout';
+
+export function breakoutLayoutStorageKey(
+  hostId: string,
+  vaultId: string,
+  scope: BreakoutLayoutStorageScope = 'breakout',
+): string {
   const effectiveHost = hostId || DEFAULT_HOST_ID;
-  return `${KEY_PREFIX}${encodeURIComponent(effectiveHost)}:${encodeURIComponent(vaultId)}`;
+  const prefix = scope === 'ink-breakout' ? INK_KEY_PREFIX : KEY_PREFIX;
+  return `${prefix}${encodeURIComponent(effectiveHost)}:${encodeURIComponent(vaultId)}`;
 }
 
 export function clampBreakoutTreeWidth(width: number): number {
@@ -102,9 +110,10 @@ export function loadBreakoutLayoutPref(
   hostId: string,
   vaultId: string,
   storage?: StorageLike | null,
+  scope: BreakoutLayoutStorageScope = 'breakout',
 ): BreakoutLayoutPref {
   if (!vaultId) return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
-  const key = breakoutLayoutStorageKey(hostId, vaultId);
+  const key = breakoutLayoutStorageKey(hostId, vaultId, scope);
   try {
     if (storage !== undefined) {
       if (!storage) return { ...DEFAULT_BREAKOUT_LAYOUT_PREF };
@@ -123,9 +132,10 @@ export function saveBreakoutLayoutPref(
   vaultId: string,
   pref: BreakoutLayoutPref,
   storage?: StorageLike | null,
+  scope: BreakoutLayoutStorageScope = 'breakout',
 ): void {
   if (!vaultId) return;
-  const key = breakoutLayoutStorageKey(hostId, vaultId);
+  const key = breakoutLayoutStorageKey(hostId, vaultId, scope);
   const serialized = serializeBreakoutLayoutPref(pref);
   if (storage !== undefined) {
     if (!storage) return;

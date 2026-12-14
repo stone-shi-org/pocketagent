@@ -265,4 +265,46 @@ describe('hashForCurrentHost', () => {
       ),
     ).toBe('#/notes/v-1/Planner.ink.md?page=2&highlight=g_a1b2c3d4e5f6');
   });
+
+  it('parses and formats dedicated ink-breakout routes with host prefix and deep-link params (PA-303)', () => {
+    expect(parseLocation('#/breakout/ink/v-1')).toEqual({
+      hostId: null,
+      route: { name: 'ink-breakout', vaultId: 'v-1' },
+    });
+    expect(parseLocation('#/breakout/ink/v-1/Planners%2F2027%20Daily.ink.md')).toEqual({
+      hostId: null,
+      route: { name: 'ink-breakout', vaultId: 'v-1', notePath: 'Planners/2027 Daily.ink.md' },
+    });
+    expect(
+      parseLocation(
+        '#/h/dev02/breakout/ink/v-1/Planner.ink.md?date=2027-07-30&page=3&highlight=g_abc123',
+      ),
+    ).toEqual({
+      hostId: 'dev02',
+      route: {
+        name: 'ink-breakout',
+        vaultId: 'v-1',
+        notePath: 'Planner.ink.md',
+        date: '2027-07-30',
+        page: 3,
+        highlight: 'g_abc123',
+      },
+    });
+    expect(
+      locationToHash(
+        {
+          name: 'ink-breakout',
+          vaultId: 'v-1',
+          notePath: 'Planners/2027 Daily.ink.md',
+          date: 'today',
+          page: 7,
+          highlight: 'g_xyz',
+        },
+        'dev02',
+      ),
+    ).toBe('#/h/dev02/breakout/ink/v-1/Planners%2F2027%20Daily.ink.md?date=today&page=7&highlight=g_xyz');
+    expect(locationToHash({ name: 'ink-breakout', vaultId: 'v-1' }, null)).toBe(
+      '#/breakout/ink/v-1',
+    );
+  });
 });

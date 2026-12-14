@@ -7,7 +7,7 @@
 
 export type SplitEditorMode = 'source' | 'live';
 export type SplitEditorSide = 'left' | 'right';
-export type SplitViewStorageScope = 'main' | 'breakout';
+export type SplitViewStorageScope = 'main' | 'breakout' | 'ink-breakout';
 
 export interface SplitViewPref {
   open: boolean;
@@ -42,7 +42,7 @@ function prefKey(
   vaultId: string,
   scope: SplitViewStorageScope = 'main',
 ): string {
-  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  const scopePart = scope === 'main' ? '' : `${scope}:`;
   return `${PREF_KEY_PREFIX}${scopePart}${hostId}:${vaultId}`;
 }
 

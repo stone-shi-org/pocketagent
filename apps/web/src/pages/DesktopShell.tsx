@@ -2180,6 +2180,14 @@ export function DesktopShell({
                                 : { name: 'notes-vault', vaultId: vaultRoute.vaultId },
                             )
                           }
+                          onOpenInkBreakoutInPlace={(nextPath) =>
+                            nav.openOn(
+                              tab.hostId,
+                              nextPath
+                                ? { name: 'ink-breakout', vaultId: vaultRoute.vaultId, notePath: nextPath }
+                                : { name: 'ink-breakout', vaultId: vaultRoute.vaultId },
+                            )
+                          }
                           onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
                           onOpenSession={(sessionId) => openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
                           onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}

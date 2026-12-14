@@ -47,6 +47,12 @@ import type { CodeMirrorNoteEditorHandle } from '../components/CodeMirrorNoteEdi
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CreateVaultWorktreeDialog } from '../components/CreateVaultWorktreeDialog.js';
 import { Icon } from '../components/Icon.js';
+import {
+  InkBreakoutTopBar,
+  type InkBreakoutSyncIndicator,
+  type InkBreakoutTabItem,
+} from '../components/InkBreakoutTopBar.js';
+import { InkLibraryDrawer } from '../components/InkLibraryDrawer.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteContentToolbar } from '../components/NoteContentToolbar.js';
 import { StickerTray } from '../components/StickerTray.js';
@@ -69,8 +75,10 @@ import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
 import {
+  NewNotebookDialog,
   submitCreateNotebookPayload,
   type CreateNotebookRequestPayload,
+  type NewNotebookDialogMode,
 } from '../components/NewNotebookDialog.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import {
@@ -88,8 +96,10 @@ import {
   breakoutDocumentTitle,
   breakoutHostSegment,
   openBreakoutWindow,
+  openInkBreakoutWindow,
   openNoteInFullApp,
   openRouteInFullApp,
+  shouldOpenInkBreakoutInPlace,
 } from '../notes/breakout.js';
 import {
   clampBreakoutChatWidth,
@@ -110,6 +120,7 @@ import {
   toggleBreakoutTree,
   toggleBreakoutZen,
   type BreakoutLayoutPref,
+  type BreakoutLayoutStorageScope,
 } from '../notes/breakout-layout-pref.js';
 import {
   loadVaultChatPanelOpen,
@@ -359,11 +370,15 @@ interface Props {
   active?: boolean;
   /** PA-255 / PA-263: focused breakout window (tree + note tabs + note + collapsible vault AI chat, no app shell). */
   breakout?: boolean;
+  /** PA-303: dedicated GoodNotes-style Ink Breakout mode (slim document tab bar + slide-over Library drawer, zero Markdown topbar). */
+  inkBreakout?: boolean;
   onSelectNote: (notePath: string | undefined) => void;
   /** PA-255: in-place fallback when opening the current note in the full app (e.g. phone or closed opener). */
   onOpenInFullApp?: () => void;
   /** PA-255: phone in-place navigation into `#/breakout/notes/...` (no new window). */
   onOpenBreakoutInPlace?: (notePath?: string) => void;
+  /** PA-303: in-place navigation into `#/breakout/ink/...` (used on iPad / touch / PWA standalone / phone). */
+  onOpenInkBreakoutInPlace?: (notePath?: string) => void;
   onComposeInVault: (cwd: string) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
@@ -484,10 +499,12 @@ export function NotesVaultPage({
   initialPage,
   initialHighlightGroupId,
   active = true,
-  breakout = false,
+  breakout: breakoutProp = false,
+  inkBreakout = false,
   onSelectNote,
   onOpenInFullApp,
   onOpenBreakoutInPlace,
+  onOpenInkBreakoutInPlace,
   onComposeInVault,
   onOpenSession,
   onOpenPlannerChat,
@@ -495,25 +512,39 @@ export function NotesVaultPage({
   onBack,
   onApiError,
 }: Props): JSX.Element {
+  const breakout = breakoutProp || inkBreakout;
   const api = useHostApi();
   const endpoint = useHostEndpoint();
   const hubHostId = useHubHostId();
   const isDesktop = useIsDesktop();
   const isWidePane = useIsWidePane();
+  const noteTabsEnabled = isDesktop || inkBreakout;
   const showToolbarLabels = isDesktop && isWidePane && !breakout;
-  const storageScope: NoteTabsStorageScope = breakout ? 'breakout' : 'main';
+  const storageScope: NoteTabsStorageScope = inkBreakout
+    ? 'ink-breakout'
+    : breakout
+      ? 'breakout'
+      : 'main';
+  const breakoutLayoutScope: BreakoutLayoutStorageScope = inkBreakout ? 'ink-breakout' : 'breakout';
   // Breakout persists layout, tabs, collapsed folders, and outline dock state
   // under its own `(hostId, vaultId)` namespace independent of the main app.
   const storageHostId = breakout ? (hubHostId ?? endpoint.id) : endpoint.id;
   const hostSegment = breakoutHostSegment(endpoint, hubHostId);
 
-  // PA-255 / PA-263: Breakout layout & chat state (tree width, tree collapsed, Zen, chat open/width/active) + phone tree sheet
+  // PA-255 / PA-263 / PA-303: Breakout layout & chat state (tree width, tree collapsed, Zen, chat open/width/active) + phone tree sheet
   const [breakoutLayout, setBreakoutLayoutState] = useState<BreakoutLayoutPref>(() =>
-    breakout ? loadBreakoutLayoutPref(storageHostId, vaultId) : { ...DEFAULT_BREAKOUT_LAYOUT_PREF },
+    breakout
+      ? loadBreakoutLayoutPref(storageHostId, vaultId, undefined, breakoutLayoutScope)
+      : { ...DEFAULT_BREAKOUT_LAYOUT_PREF },
   );
   const breakoutLayoutRef = useRef<BreakoutLayoutPref>(breakoutLayout);
   breakoutLayoutRef.current = breakoutLayout;
   const [phoneTreeSheetOpen, setPhoneTreeSheetOpen] = useState(false);
+  // PA-303: Ink Breakout slide-over Library drawer, controlled Pages panel, New Notebook modal, & Stickers/Settings modal
+  const [inkLibraryOpen, setInkLibraryOpen] = useState(false);
+  const [inkPagesPanelOpen, setInkPagesPanelOpen] = useState(isDesktop);
+  const [inkNewNotebookMode, setInkNewNotebookMode] = useState<NewNotebookDialogMode | null>(null);
+  const [inkStickersModalOpen, setInkStickersModalOpen] = useState(false);
   const [isResizingBreakoutTree, setIsResizingBreakoutTree] = useState(false);
   const isResizingBreakoutTreeRef = useRef(false);
   const [isResizingBreakoutChat, setIsResizingBreakoutChat] = useState(false);
@@ -526,21 +557,22 @@ export function NotesVaultPage({
         const next = updater(prev);
         breakoutLayoutRef.current = next;
         if (breakout) {
-          saveBreakoutLayoutPref(storageHostId, vaultId, next);
+          saveBreakoutLayoutPref(storageHostId, vaultId, next, undefined, breakoutLayoutScope);
         }
         return next;
       });
     },
-    [breakout, storageHostId, vaultId],
+    [breakout, breakoutLayoutScope, storageHostId, vaultId],
   );
 
   useEffect(() => {
     if (!breakout) return;
-    const loaded = loadBreakoutLayoutPref(storageHostId, vaultId);
+    const loaded = loadBreakoutLayoutPref(storageHostId, vaultId, undefined, breakoutLayoutScope);
     breakoutLayoutRef.current = loaded;
     setBreakoutLayoutState(loaded);
     setPhoneTreeSheetOpen(false);
-  }, [breakout, storageHostId, vaultId]);
+    setInkLibraryOpen(false);
+  }, [breakout, breakoutLayoutScope, storageHostId, vaultId]);
 
   // PA-191 / PA-201 / PA-263: per-vault AI chat state (main app uses `chat-panel-pref`;
   // breakout persists open/closed, width, and active chat inside `breakoutLayout`).
@@ -575,7 +607,7 @@ export function NotesVaultPage({
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
 
   const isChatPanelVisible = breakout
-    ? isBreakoutChatVisible(breakoutLayout, isDesktop)
+    ? isBreakoutChatVisible(breakoutLayout, isDesktop || inkBreakout)
     : chatPanelOpen;
 
   const setChatPanelOpen = useCallback(
@@ -583,12 +615,13 @@ export function NotesVaultPage({
       if (breakout) {
         updateBreakoutLayout((prev) => {
           const desktopNow = isDesktopRef.current;
-          const prevVisible = isBreakoutChatVisible(prev, desktopNow);
+          const zenScopeDesktop = desktopNow || inkBreakout;
+          const prevVisible = isBreakoutChatVisible(prev, zenScopeDesktop);
           const resolved = typeof next === 'function' ? next(prevVisible) : next;
           if (resolved && !desktopNow) {
             setPhoneTreeSheetOpen(false);
           }
-          return setBreakoutChatOpen(prev, resolved, desktopNow);
+          return setBreakoutChatOpen(prev, resolved, zenScopeDesktop);
         });
         return;
       }
@@ -598,14 +631,14 @@ export function NotesVaultPage({
         return resolved;
       });
     },
-    [breakout, endpoint.id, vaultId, updateBreakoutLayout],
+    [breakout, endpoint.id, inkBreakout, vaultId, updateBreakoutLayout],
   );
 
   const handleToggleChatPanel = useCallback(() => {
     if (breakout) {
       updateBreakoutLayout((prev) => {
         const desktopNow = isDesktopRef.current;
-        const next = toggleBreakoutChat(prev, desktopNow);
+        const next = toggleBreakoutChat(prev, desktopNow || inkBreakout);
         if (next.chatOpen && !desktopNow) {
           setPhoneTreeSheetOpen(false);
         }
@@ -614,7 +647,7 @@ export function NotesVaultPage({
       return;
     }
     setChatPanelOpen((v) => !v);
-  }, [breakout, updateBreakoutLayout, setChatPanelOpen]);
+  }, [breakout, inkBreakout, updateBreakoutLayout, setChatPanelOpen]);
 
   const breakoutActiveChatStore = useMemo(() => {
     if (!breakout) return undefined;
@@ -689,7 +722,7 @@ export function NotesVaultPage({
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [pendingHeading, setPendingHeading] = useState<string | null>(null);
   const [noteTabsState, setNoteTabsState] = useState<NoteTabsState>(() =>
-    initNoteTabsForVault(storageHostId, vaultId, notePath, isDesktop, storageScope),
+    initNoteTabsForVault(storageHostId, vaultId, notePath, noteTabsEnabled, storageScope),
   );
   const [phoneNavHistory, setPhoneNavHistory] = useState<NoteNavHistory>(() =>
     notePath ? singleEntryNoteHistory(notePath) : emptyNoteNavHistory(),
@@ -895,6 +928,7 @@ export function NotesVaultPage({
   const modeRef = useRef<NoteViewMode>('read');
   const lastEditModeRef = useRef<'live' | 'source'>('live');
   const isDesktopRef = useRef(isDesktop);
+  const noteTabsEnabledRef = useRef(noteTabsEnabled);
   const embeddedTargetsRef = useRef<string[]>([]);
   const skipNextLoadPathRef = useRef<string | null>(null);
   const lastEffectNotePathRef = useRef<string | null>(null);
@@ -956,12 +990,13 @@ export function NotesVaultPage({
   compareOpenRef.current = compareOpen;
   modeRef.current = mode;
   isDesktopRef.current = isDesktop;
+  noteTabsEnabledRef.current = noteTabsEnabled;
 
   const activeNoteTab = useMemo(
-    () => (isDesktop ? getActiveNoteTab(noteTabsState) : null),
-    [isDesktop, noteTabsState],
+    () => (noteTabsEnabled ? getActiveNoteTab(noteTabsState) : null),
+    [noteTabsEnabled, noteTabsState],
   );
-  const activeTrail = isDesktop
+  const activeTrail = noteTabsEnabled
     ? (activeNoteTab?.history ?? emptyNoteNavHistory())
     : phoneNavHistory;
   const activeTrailRef = useRef<NoteNavHistory>(activeTrail);
@@ -969,7 +1004,7 @@ export function NotesVaultPage({
 
   const applyNoteTabsAction = useCallback(
     (action: NoteTabsAction): NoteTabsState => {
-      if (!isDesktopRef.current) return noteTabsStateRef.current;
+      if (!noteTabsEnabledRef.current) return noteTabsStateRef.current;
       const next = noteTabsReducer(noteTabsStateRef.current, action);
       if (next !== noteTabsStateRef.current) {
         noteTabsStateRef.current = next;
@@ -985,13 +1020,13 @@ export function NotesVaultPage({
   // so a pin made on another device, in the tree, or from the topbar shows in
   // the strip. Only real notes in the loaded tree are reconciled.
   useEffect(() => {
-    if (!isDesktop || entries.length === 0) return;
+    if (!noteTabsEnabled || entries.length === 0) return;
     const pins = new Map<string, boolean>();
     for (const entry of entries) {
       if (!entry.isDir) pins.set(entry.path, Boolean(entry.pinned));
     }
     applyNoteTabsAction({ type: 'syncNotePins', pins });
-  }, [isDesktop, entries, noteTabsState, applyNoteTabsAction]);
+  }, [noteTabsEnabled, entries, noteTabsState, applyNoteTabsAction]);
 
   const updatePhoneNavHistory = useCallback((updater: (prev: NoteNavHistory) => NoteNavHistory) => {
     setPhoneNavHistory((prev) => {
@@ -1006,13 +1041,13 @@ export function NotesVaultPage({
     onSelectNoteRef.current(targetPath ?? undefined);
   }, []);
 
-  const lastDesktopForTabsRef = useRef(isDesktop);
+  const lastDesktopForTabsRef = useRef(noteTabsEnabled);
   useEffect(() => {
     const key = `${storageScope}\0${storageHostId}\0${vaultId}`;
     const vaultChanged = lastTabsVaultKeyRef.current !== key;
-    const enteredDesktop = isDesktop && !lastDesktopForTabsRef.current;
-    lastDesktopForTabsRef.current = isDesktop;
-    if (!vaultChanged && !enteredDesktop) return;
+    const enteredTabs = noteTabsEnabled && !lastDesktopForTabsRef.current;
+    lastDesktopForTabsRef.current = noteTabsEnabled;
+    if (!vaultChanged && !enteredTabs) return;
     if (vaultChanged) {
       lastTabsVaultKeyRef.current = key;
       internalTargetPathRef.current = undefined;
@@ -1026,26 +1061,26 @@ export function NotesVaultPage({
       storageHostId,
       vaultId,
       notePathRef.current,
-      isDesktop,
+      noteTabsEnabled,
       storageScope,
     );
     noteTabsStateRef.current = restored;
     setNoteTabsState(restored);
-  }, [storageHostId, vaultId, isDesktop, storageScope]);
+  }, [storageHostId, vaultId, noteTabsEnabled, storageScope]);
 
-  // If the vault opened without a `notePath` on desktop but persisted tabs exist
+  // If the vault opened without a `notePath` on desktop (or Ink Breakout) but persisted tabs exist
   // for this (host, vault), restore the active persisted tab into the URL once.
   const restoredVaultKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const key = `${storageScope}\0${storageHostId}\0${vaultId}`;
     if (restoredVaultKeyRef.current === key) return;
     restoredVaultKeyRef.current = key;
-    if (!isDesktop || notePath) return;
+    if (!noteTabsEnabled || notePath) return;
     const active = getActiveNoteTab(noteTabsStateRef.current);
     if (active?.path) {
       navigateInternalPath(active.path);
     }
-  }, [storageHostId, vaultId, isDesktop, notePath, storageScope, navigateInternalPath]);
+  }, [storageHostId, vaultId, noteTabsEnabled, notePath, storageScope, navigateInternalPath]);
 
   useEffect(() => {
     const navEl = breadcrumbsNavRef.current;
@@ -2202,7 +2237,7 @@ export function NotesVaultPage({
       },
       clearActive: () => {
         clearActiveFileState();
-        if (!wasInternal && isDesktopRef.current) {
+        if (!wasInternal && noteTabsEnabledRef.current) {
           applyNoteTabsAction({ type: 'syncUrl', path: null });
         }
       },
@@ -2641,7 +2676,7 @@ export function NotesVaultPage({
   }, [doc, isDesktop, annotationsOpen, outlinePref.open, outlinePref.mode, backlinksOpen, rightDockTab]);
 
   const getDirtyTabId = useCallback((): string | null => {
-    if (!isDesktopRef.current) return null;
+    if (!noteTabsEnabledRef.current) return null;
     return hasUnsavedEditorState(currentUnsavedSnapshot()) ? noteTabsStateRef.current.activeTabId : null;
   }, [currentUnsavedSnapshot]);
 
@@ -2853,20 +2888,75 @@ export function NotesVaultPage({
 
   const handleToggleBreakoutTree = useCallback((): void => {
     if (!breakout) return;
+    if (inkBreakout) {
+      setInkLibraryOpen((v) => !v);
+      return;
+    }
     if (!isDesktopRef.current) {
       setPhoneTreeSheetOpen((v) => !v);
       return;
     }
     updateBreakoutLayout(toggleBreakoutTree);
-  }, [breakout, updateBreakoutLayout]);
+  }, [breakout, inkBreakout, updateBreakoutLayout]);
 
   const handleToggleBreakoutZen = useCallback((): void => {
-    if (!breakout || !isDesktopRef.current) return;
+    if (!breakout) return;
+    if (!inkBreakout && !isDesktopRef.current) return;
+    const willEnterZen = !breakoutLayoutRef.current.zen;
     updateBreakoutLayout(toggleBreakoutZen);
-  }, [breakout, updateBreakoutLayout]);
+    if (inkBreakout && typeof document !== 'undefined' && !shouldOpenInkBreakoutInPlace()) {
+      try {
+        if (willEnterZen) {
+          if (!document.fullscreenElement) {
+            void document.documentElement.requestFullscreen?.()?.catch(() => undefined);
+          }
+        } else if (document.fullscreenElement) {
+          void document.exitFullscreen?.()?.catch(() => undefined);
+        }
+      } catch {
+        /* ignore browser fullscreen restrictions */
+      }
+    }
+  }, [breakout, inkBreakout, updateBreakoutLayout]);
 
   const handleOpenBreakout = useCallback(
     (opts?: { newTab?: boolean }): void => {
+      const targetIsInkNotebook = Boolean(notePath && isInkNotebookPath(notePath));
+      if (targetIsInkNotebook) {
+        if (
+          activePathRef.current &&
+          isEditableNotePath(activePathRef.current) &&
+          !conflictRef.current &&
+          !inFlightSaveRef.current &&
+          draftRef.current !== savedContentRef.current
+        ) {
+          cancelDebounce();
+          void runSave();
+        }
+        if (!isDesktopRef.current && !opts?.newTab && onOpenInkBreakoutInPlace) {
+          void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+            onOpenInkBreakoutInPlace(notePath);
+          });
+          return;
+        }
+        openInkBreakoutWindow({
+          vaultId,
+          ...(notePath ? { notePath } : {}),
+          hostId: hostSegment,
+          newTab: opts?.newTab === true,
+          ...(onOpenInkBreakoutInPlace
+            ? {
+                onNavigateInPlace: () => {
+                  void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+                    onOpenInkBreakoutInPlace(notePath);
+                  });
+                },
+              }
+            : {}),
+        });
+        return;
+      }
+
       if (!isDesktopRef.current && onOpenBreakoutInPlace) {
         void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
           onOpenBreakoutInPlace(notePath);
@@ -2897,14 +2987,30 @@ export function NotesVaultPage({
       notePath,
       hostSegment,
       onOpenBreakoutInPlace,
+      onOpenInkBreakoutInPlace,
       guardBeforeLeavingNote,
       cancelDebounce,
       runSave,
     ],
   );
 
+  const handleOpenClassicBreakout = useCallback((): void => {
+    if ((!isDesktopRef.current || shouldOpenInkBreakoutInPlace()) && onOpenBreakoutInPlace) {
+      void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
+        onOpenBreakoutInPlace(notePath);
+      });
+      return;
+    }
+    openBreakoutWindow({
+      vaultId,
+      ...(notePath ? { notePath } : {}),
+      hostId: hostSegment,
+    });
+  }, [vaultId, notePath, hostSegment, onOpenBreakoutInPlace, guardBeforeLeavingNote]);
+
   const handleOpenInFullApp = useCallback((): void => {
-    if (!isDesktopRef.current) {
+    const preferInPlace = !isDesktopRef.current || (inkBreakout && shouldOpenInkBreakoutInPlace());
+    if (preferInPlace) {
       void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
         openNoteInFullApp({
           vaultId,
@@ -2937,6 +3043,7 @@ export function NotesVaultPage({
     vaultId,
     notePath,
     hostSegment,
+    inkBreakout,
     onOpenInFullApp,
     guardBeforeLeavingNote,
     cancelDebounce,
@@ -3080,17 +3187,42 @@ export function NotesVaultPage({
     [updateBreakoutLayout],
   );
 
-  // PA-255: Dismiss phone breakout tree sheet on Escape.
+  // PA-255 / PA-303: Dismiss phone breakout tree sheet or Ink Breakout Zen mode on Escape.
   useEffect(() => {
-    if (!breakout || isDesktop || !phoneTreeSheetOpen) return;
+    if (!breakout) return;
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (!isDesktop && phoneTreeSheetOpen) {
         setPhoneTreeSheetOpen(false);
+        return;
+      }
+      if (
+        inkBreakout &&
+        breakoutLayoutRef.current.zen &&
+        !inkLibraryOpen &&
+        !inkNewNotebookMode &&
+        !inkStickersModalOpen &&
+        !quickSwitcherOpen &&
+        !syncPopoverOpen
+      ) {
+        e.preventDefault();
+        handleToggleBreakoutZen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [breakout, isDesktop, phoneTreeSheetOpen]);
+  }, [
+    breakout,
+    isDesktop,
+    phoneTreeSheetOpen,
+    inkBreakout,
+    inkLibraryOpen,
+    inkNewNotebookMode,
+    inkStickersModalOpen,
+    quickSwitcherOpen,
+    syncPopoverOpen,
+    handleToggleBreakoutZen,
+  ]);
 
   const handleCycleNoteTab = useCallback(
     (delta: -1 | 1): boolean => {
@@ -3621,10 +3753,10 @@ export function NotesVaultPage({
   ): Promise<void> => {
     const openMode = opts?.mode ?? 'permanent';
     const isSameActive =
-      targetPath === notePath && (!isDesktopRef.current || getActiveNoteTab(noteTabsStateRef.current)?.path === targetPath);
+      targetPath === notePath && (!noteTabsEnabledRef.current || getActiveNoteTab(noteTabsStateRef.current)?.path === targetPath);
     if (isSameActive) {
       if (opts?.heading) scrollToHeadingInActiveNote(opts.heading);
-      if (isDesktopRef.current) {
+      if (noteTabsEnabledRef.current) {
         applyNoteTabsAction({
           type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
           path: targetPath,
@@ -3639,7 +3771,7 @@ export function NotesVaultPage({
       if (!opts?.preserveMode) {
         setMode('read');
       }
-      if (isDesktopRef.current) {
+      if (noteTabsEnabledRef.current) {
         applyNoteTabsAction({
           type: openMode === 'permanent' ? 'openPermanent' : 'openPreview',
           path: targetPath,
@@ -6022,8 +6154,9 @@ export function NotesVaultPage({
   // `NotesVaultPage` only renders its inline tree pane on mobile (`!isDesktop && !notePath`).
   // PA-255: Breakout mode has no DesktopShell, so it owns its own collapsible
   // desktop tree sidebar and phone tree sheet.
+  const isInkZen = inkBreakout && breakoutLayout.zen;
   const showDesktopBreakoutTree =
-    breakout && isDesktop && !breakoutLayout.zen && !breakoutLayout.treeCollapsed;
+    breakout && !inkBreakout && isDesktop && !breakoutLayout.zen && !breakoutLayout.treeCollapsed;
   const showDesktopBreakoutChat = breakout && isDesktop && isChatPanelVisible && Boolean(vault);
   const showTreePane = !breakout && !isDesktop && !notePath;
   const showContentPane = isDesktop || breakout || Boolean(notePath);
@@ -6146,7 +6279,7 @@ export function NotesVaultPage({
   }, [activeTrail, isDesktop, notePath]);
 
   const noteTabsForBar = useMemo<Tab[]>(() => {
-    if (!isDesktop) return [];
+    if (!noteTabsEnabled) return [];
     const baseLabelCounts = new Map<string, number>();
     for (const tab of noteTabsState.tabs) {
       const label = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
@@ -6182,7 +6315,84 @@ export function NotesVaultPage({
         ),
       };
     });
-  }, [isDesktop, noteTabsState.tabs, iconsData]);
+  }, [noteTabsEnabled, noteTabsState.tabs, iconsData]);
+
+  const inkBreakoutTabs = useMemo<InkBreakoutTabItem[]>(() => {
+    if (!inkBreakout) return [];
+    const dirtyId =
+      saveState === 'dirty' || saveState === 'saving' || saveState === 'conflict' || saveState === 'error'
+        ? noteTabsState.activeTabId
+        : null;
+    const baseLabelCounts = new Map<string, number>();
+    for (const tab of noteTabsState.tabs) {
+      const label = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
+      baseLabelCounts.set(label, (baseLabelCounts.get(label) ?? 0) + 1);
+    }
+    return noteTabsState.tabs.map((tab) => {
+      const virtualView = defaultNoteViewRegistry.matchVirtualView(tab.path);
+      const baseLabel = formatNoteNavLabel(tab.path, resolveVirtualNavLabel);
+      let label = baseLabel;
+      if (!virtualView && (baseLabelCounts.get(baseLabel) ?? 0) > 1) {
+        const parts = tab.path.split('/');
+        if (parts.length > 1) {
+          label = `${parts[parts.length - 2]}/${baseLabel}`;
+        }
+      }
+      return {
+        id: tab.id,
+        path: tab.path,
+        label,
+        title: virtualView ? virtualView.label : tab.path,
+        dirty: tab.id === dirtyId,
+        pinned: Boolean(tab.pinned),
+        preview: Boolean(tab.preview),
+      };
+    });
+  }, [inkBreakout, noteTabsState.tabs, noteTabsState.activeTabId, saveState]);
+
+  const inkBreakoutSyncIndicator = useMemo<InkBreakoutSyncIndicator | null>(() => {
+    if (!inkBreakout || !vault?.isGitRepo || !syncBadge) return null;
+    if (syncStatus?.state === 'no_remote') return null;
+    if (syncStatus?.state === 'conflict') {
+      const count = syncStatus.conflict?.files.length ?? 0;
+      return {
+        tone: 'danger',
+        title: `Git sync conflict in ${count} ${count === 1 ? 'file' : 'files'} — click to resolve`,
+        ariaLabel: 'Git sync conflict',
+      };
+    }
+    if (syncStatus?.state === 'error') {
+      return {
+        tone: 'danger',
+        title: syncStatus.lastError ?? syncBadge.title,
+        ariaLabel: 'Git sync error',
+      };
+    }
+    if (syncStatus?.state === 'syncing' || syncingNow) {
+      return {
+        tone: 'syncing',
+        title: 'Syncing vault…',
+        ariaLabel: 'Syncing vault',
+      };
+    }
+    if (
+      syncStatus?.paused ||
+      (syncStatus?.dirtyCount ?? 0) > 0 ||
+      (syncStatus?.ahead ?? 0) > 0 ||
+      (syncStatus?.behind ?? 0) > 0
+    ) {
+      return {
+        tone: 'dirty',
+        title: syncBadge.title,
+        ariaLabel: `Git sync: ${syncBadge.label}`,
+      };
+    }
+    return {
+      tone: 'idle',
+      title: syncBadge.title,
+      ariaLabel: `Git sync: ${syncBadge.label}`,
+    };
+  }, [inkBreakout, vault?.isGitRepo, syncBadge, syncStatus, syncingNow]);
 
   const statusBarAlertTone =
     syncStatus?.state === 'conflict' || syncStatus?.state === 'error'
@@ -6209,15 +6419,16 @@ export function NotesVaultPage({
   }, [endpoint.id, vaultId, scheduleTreeRefresh, loadVaultConfig]);
 
   const showBreakoutTabs =
-    breakout && isDesktop && !breakoutLayout.zen && noteTabsForBar.length > 0;
+    breakout && !inkBreakout && isDesktop && !breakoutLayout.zen && noteTabsForBar.length > 0;
   const showNestedTabs = !breakout && isDesktop && noteTabsForBar.length > 0;
   const showNoteToolbar = Boolean(
-    doc && !loadingNote && !matchedVirtualView && (hasEditorPane || isMarkdownReadView),
+    !inkBreakout && doc && !loadingNote && !matchedVirtualView && (hasEditorPane || isMarkdownReadView),
   );
   showNoteToolbarRef.current = showNoteToolbar;
-  const showStatusBar =
-    !(breakout && isDesktop && breakoutLayout.zen) &&
-    Boolean(notePath || watcherStatus || (!breakout && vault?.isGitRepo && syncBadge));
+  const showStatusBar = inkBreakout
+    ? Boolean(notePath || watcherStatus)
+    : !(breakout && isDesktop && breakoutLayout.zen) &&
+      Boolean(notePath || watcherStatus || (!breakout && vault?.isGitRepo && syncBadge));
   const customStatusBarLeftActive = Boolean(
     doc &&
       !loadingNote &&
@@ -6251,6 +6462,112 @@ export function NotesVaultPage({
       }}
     />
   );
+
+  const renderSyncPopover = (isUp: boolean): JSX.Element | null => {
+    if (!syncPopoverOpen || !syncStatus || !syncBadge) return null;
+    return (
+      <>
+        <div
+          className="menu-backdrop"
+          onClick={() => setSyncPopoverOpen(false)}
+          role="presentation"
+        />
+        <div
+          className={`notes-sync-popover${isUp ? ' notes-sync-popover--up' : ''}`}
+          role="dialog"
+          aria-label="Git sync status"
+        >
+          <div className="notes-sync-popover-head">
+            <strong>Git sync</strong>
+            <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
+              {syncBadge.label}
+            </span>
+          </div>
+          <dl className="notes-sync-meta">
+            <div>
+              <dt>Last sync</dt>
+              <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
+            </div>
+            <div>
+              <dt>Ahead / behind</dt>
+              <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
+            </div>
+            {syncStatus.upstreamRef && (
+              <div>
+                <dt>Upstream</dt>
+                <dd>
+                  <code>{syncStatus.upstreamRef}</code>
+                </dd>
+              </div>
+            )}
+            {syncStatus.dirtyCount > 0 && (
+              <div>
+                <dt>Local changes</dt>
+                <dd>{syncStatus.dirtyCount} uncommitted</dd>
+              </div>
+            )}
+          </dl>
+
+          {syncStatus.lastError && (
+            <div className="notes-sync-error-box" role="alert">
+              {syncStatus.lastError}
+            </div>
+          )}
+
+          <div className="notes-sync-popover-controls">
+            <button
+              type="button"
+              className="notes-btn small primary"
+              disabled={syncingNow || syncStatus.state === 'syncing'}
+              onClick={() => void handleSyncNow()}
+            >
+              <Icon name="rotate" size={14} />
+              <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
+            </button>
+            <button
+              type="button"
+              className="notes-btn small"
+              onClick={() => void handleTogglePauseSync()}
+            >
+              <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
+              <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
+            </button>
+            {syncStatus.state === 'conflict' && (
+              <button
+                type="button"
+                className="notes-btn small danger"
+                onClick={() => {
+                  setSyncPopoverOpen(false);
+                  setConflictDialogOpen(true);
+                }}
+              >
+                Resolve conflicts…
+              </button>
+            )}
+          </div>
+
+          <label className="notes-sync-interval-field">
+            <span>Auto-sync interval</span>
+            <select
+              value={syncStatus.intervalSeconds}
+              onChange={(e) => void handleIntervalChange(Number(e.target.value))}
+            >
+              {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                <option key={opt.seconds} value={opt.seconds}>
+                  {opt.label}
+                </option>
+              ))}
+              {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
+                <option value={syncStatus.intervalSeconds}>
+                  Every {syncStatus.intervalSeconds}s
+                </option>
+              )}
+            </select>
+          </label>
+        </div>
+      </>
+    );
+  };
 
   const renderSyncStatusControl = (placement: 'up' | 'down'): JSX.Element | null => {
     if (!vault?.isGitRepo || !syncBadge) return null;
@@ -6333,108 +6650,7 @@ export function NotesVaultPage({
           </button>
         )}
 
-        {syncPopoverOpen && syncStatus && (
-          <>
-            <div
-              className="menu-backdrop"
-              onClick={() => setSyncPopoverOpen(false)}
-              role="presentation"
-            />
-            <div
-              className={`notes-sync-popover${isUp ? ' notes-sync-popover--up' : ''}`}
-              role="dialog"
-              aria-label="Git sync status"
-            >
-              <div className="notes-sync-popover-head">
-                <strong>Git sync</strong>
-                <span className={`notes-sync-badge tone-${syncBadge.tone}`}>
-                  {syncBadge.label}
-                </span>
-              </div>
-              <dl className="notes-sync-meta">
-                <div>
-                  <dt>Last sync</dt>
-                  <dd>{formatRelativeSyncTime(syncStatus.lastSyncAt)}</dd>
-                </div>
-                <div>
-                  <dt>Ahead / behind</dt>
-                  <dd>{formatAheadBehind(syncStatus.ahead, syncStatus.behind) ?? 'In sync'}</dd>
-                </div>
-                {syncStatus.upstreamRef && (
-                  <div>
-                    <dt>Upstream</dt>
-                    <dd>
-                      <code>{syncStatus.upstreamRef}</code>
-                    </dd>
-                  </div>
-                )}
-                {syncStatus.dirtyCount > 0 && (
-                  <div>
-                    <dt>Local changes</dt>
-                    <dd>{syncStatus.dirtyCount} uncommitted</dd>
-                  </div>
-                )}
-              </dl>
-
-              {syncStatus.lastError && (
-                <div className="notes-sync-error-box" role="alert">
-                  {syncStatus.lastError}
-                </div>
-              )}
-
-              <div className="notes-sync-popover-controls">
-                <button
-                  type="button"
-                  className="notes-btn small primary"
-                  disabled={syncingNow || syncStatus.state === 'syncing'}
-                  onClick={() => void handleSyncNow()}
-                >
-                  <Icon name="rotate" size={14} />
-                  <span>{syncingNow || syncStatus.state === 'syncing' ? 'Syncing…' : 'Sync now'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="notes-btn small"
-                  onClick={() => void handleTogglePauseSync()}
-                >
-                  <Icon name={syncStatus.paused ? 'play' : 'stop'} size={13} />
-                  <span>{syncStatus.paused ? 'Resume sync' : 'Pause sync'}</span>
-                </button>
-                {syncStatus.state === 'conflict' && (
-                  <button
-                    type="button"
-                    className="notes-btn small danger"
-                    onClick={() => {
-                      setSyncPopoverOpen(false);
-                      setConflictDialogOpen(true);
-                    }}
-                  >
-                    Resolve conflicts…
-                  </button>
-                )}
-              </div>
-
-              <label className="notes-sync-interval-field">
-                <span>Auto-sync interval</span>
-                <select
-                  value={syncStatus.intervalSeconds}
-                  onChange={(e) => void handleIntervalChange(Number(e.target.value))}
-                >
-                  {SYNC_INTERVAL_OPTIONS.map((opt) => (
-                    <option key={opt.seconds} value={opt.seconds}>
-                      {opt.label}
-                    </option>
-                  ))}
-                  {!SYNC_INTERVAL_OPTIONS.some((o) => o.seconds === syncStatus.intervalSeconds) && (
-                    <option value={syncStatus.intervalSeconds}>
-                      Every {syncStatus.intervalSeconds}s
-                    </option>
-                  )}
-                </select>
-              </label>
-            </div>
-          </>
-        )}
+        {renderSyncPopover(isUp)}
       </div>
     );
   };
@@ -6445,7 +6661,10 @@ export function NotesVaultPage({
     compactBreakout?: boolean;
   }): JSX.Element => {
     const closeSheet = (): void => {
-      if (opts.closeSheetOnSelect) setPhoneTreeSheetOpen(false);
+      if (opts.closeSheetOnSelect) {
+        setPhoneTreeSheetOpen(false);
+        setInkLibraryOpen(false);
+      }
     };
     if (loadingTree) {
       return <div className="spinner">Loading vault…</div>;
@@ -6679,21 +6898,40 @@ export function NotesVaultPage({
     );
   };
 
+  const isActiveInkNotebook = Boolean(notePath && isInkNotebookPath(notePath));
+  const isViewingInkMarkdownOrSource = Boolean(
+    inkBreakout && doc && isActiveInkNotebook && (mode !== 'read' || customViewBypass),
+  );
+
   return (
     <div
       className={[
         'app',
         'notes-vault-page',
         breakout ? 'notes-vault-page--breakout' : '',
+        inkBreakout ? 'notes-vault-page--ink-breakout' : '',
         breakout && isDesktop ? 'notes-vault-page--breakout-desktop' : '',
         breakout && !isDesktop ? 'notes-vault-page--breakout-phone' : '',
-        breakout && isDesktop && breakoutLayout.zen ? 'notes-vault-page--zen' : '',
+        (inkBreakout && breakoutLayout.zen) || (breakout && !inkBreakout && isDesktop && breakoutLayout.zen)
+          ? 'notes-vault-page--zen'
+          : '',
       ]
         .filter(Boolean)
         .join(' ')}
-      data-testid={breakout ? 'notes-breakout-page' : undefined}
+      data-testid={inkBreakout ? 'ink-breakout-page' : breakout ? 'notes-breakout-page' : undefined}
       data-breakout={breakout ? '1' : undefined}
-      data-zen={breakout && isDesktop ? (breakoutLayout.zen ? '1' : '0') : undefined}
+      data-ink-breakout={inkBreakout ? '1' : undefined}
+      data-zen={
+        inkBreakout
+          ? breakoutLayout.zen
+            ? '1'
+            : '0'
+          : breakout && isDesktop
+            ? breakoutLayout.zen
+              ? '1'
+              : '0'
+            : undefined
+      }
     >
       {showDesktopBreakoutTree && (
         <aside
@@ -6736,8 +6974,73 @@ export function NotesVaultPage({
       )}
 
       <div className={breakout ? 'notes-breakout-main' : 'notes-vault-main-shell'}>
+        {inkBreakout && !isInkZen && (
+          <InkBreakoutTopBar
+            libraryOpen={inkLibraryOpen}
+            onToggleLibrary={() => setInkLibraryOpen((v) => !v)}
+            showPagesToggle={isActiveInkNotebook && !isViewingInkMarkdownOrSource}
+            pagesPanelOpen={inkPagesPanelOpen}
+            onTogglePagesPanel={() => setInkPagesPanelOpen((v) => !v)}
+            tabs={inkBreakoutTabs}
+            activeTabId={noteTabsState.activeTabId}
+            onSelectTab={(id) => void handleSelectNoteTab(id)}
+            onCloseTab={(id) => void handleCloseNoteTab(id)}
+            onDoubleClickTab={handleDoubleClickNoteTab}
+            onNewNotebook={() => setInkNewNotebookMode('paper')}
+            onImportPdf={() => setInkNewNotebookMode('upload')}
+            onQuickOpen={() => {
+              void loadLinkIndexData();
+              setQuickSwitcherOpen(true);
+            }}
+            chatOpen={isChatPanelVisible}
+            chatDot={vaultChatDot}
+            onToggleChat={handleToggleChatPanel}
+            syncIndicator={inkBreakoutSyncIndicator}
+            syncPopoverOpen={syncPopoverOpen}
+            syncPopoverNode={renderSyncPopover(false)}
+            onClickSync={() => {
+              if (syncStatus?.state === 'conflict') {
+                setConflictDialogOpen(true);
+                return;
+              }
+              setSyncPopoverOpen((v) => !v);
+            }}
+            zen={breakoutLayout.zen}
+            onToggleZen={handleToggleBreakoutZen}
+            isActiveInkNotebook={isActiveInkNotebook}
+            isViewingMarkdownOrSource={isViewingInkMarkdownOrSource}
+            onOpenInFullApp={handleOpenInFullApp}
+            onOpenClassicBreakout={handleOpenClassicBreakout}
+            onToggleMarkdownOrSource={() => {
+              if (isViewingInkMarkdownOrSource) {
+                setCustomViewBypass(false);
+                if (mode !== 'read') void handleSelectMode('read');
+              } else {
+                void handleSelectMode('source');
+              }
+            }}
+            onOpenStickersAndSettings={() => setInkStickersModalOpen(true)}
+            onManagePdfPages={() => setInkPagesPanelOpen(true)}
+          />
+        )}
+
+        {inkBreakout && isInkZen && (
+          <button
+            type="button"
+            className="ink-breakout-exit-zen-btn"
+            data-testid="ink-breakout-exit-zen-btn"
+            onClick={handleToggleBreakoutZen}
+            aria-label="Exit Zen mode"
+            title="Exit Zen mode (Esc or Ctrl/Cmd+Shift+\)"
+          >
+            <Icon name="minimize" size={14} />
+            <span>Exit Zen</span>
+          </button>
+        )}
+
         {showBreakoutTabs && renderNoteTabBar()}
 
+      {!inkBreakout && (
       <header
         className={`topbar notes-topbar${breakout ? ' notes-topbar--breakout' : ''}${isDesktop && !isWidePane ? ' notes-topbar--compact' : ''}`}
       >
@@ -7203,7 +7506,7 @@ export function NotesVaultPage({
                   togglingAutoApprove={togglingAutoApprove}
                   breakout={breakout}
                   {...(breakout ? { onOpenInFullApp: handleOpenInFullApp } : {})}
-                  {...(!breakout && !isDesktop && onOpenBreakoutInPlace
+                  {...(!breakout && !isDesktop && (onOpenBreakoutInPlace || onOpenInkBreakoutInPlace)
                     ? { onOpenBreakout: () => handleOpenBreakout() }
                     : {})}
                   onClose={() => setActionsMenuOpen(false)}
@@ -7227,6 +7530,25 @@ export function NotesVaultPage({
           </div>
         )}
       </header>
+      )}
+
+      {isViewingInkMarkdownOrSource && (
+        <div className="ink-breakout-source-banner" data-testid="ink-breakout-source-banner">
+          <span>Viewing {mode === 'source' ? 'Markdown source' : 'Markdown preview'} for this notebook</span>
+          <button
+            type="button"
+            className="notes-btn small primary"
+            data-testid="ink-breakout-back-to-ink-btn"
+            onClick={() => {
+              setCustomViewBypass(false);
+              if (mode !== 'read') void handleSelectMode('read');
+            }}
+          >
+            <Icon name="notebook" size={14} />
+            <span>Back to Ink Notebook</span>
+          </button>
+        </div>
+      )}
 
       {syncActionError && (
         <div className="notes-sync-banner error" role="alert">
@@ -7634,18 +7956,44 @@ export function NotesVaultPage({
               <div className="spinner">Loading note…</div>
             ) : !notePath ? (
               <div className="notes-empty-pane">
-                <Icon name="book" size={32} />
+                <Icon name={inkBreakout ? 'notebook' : 'book'} size={32} />
                 <h3>{vault?.name ?? 'Notes vault'}</h3>
-                <p>Select a note from the file tree or create a new one.</p>
-                {breakout && !isDesktop && (
-                  <button
-                    type="button"
-                    className="notes-btn primary"
-                    onClick={() => setPhoneTreeSheetOpen(true)}
-                  >
-                    <Icon name="menu" size={15} />
-                    <span>Browse files</span>
-                  </button>
+                <p>
+                  {inkBreakout
+                    ? 'Open a notebook from your Library or create a new one.'
+                    : 'Select a note from the file tree or create a new one.'}
+                </p>
+                {inkBreakout ? (
+                  <div className="ink-breakout-empty-actions">
+                    <button
+                      type="button"
+                      className="notes-btn primary"
+                      onClick={() => setInkLibraryOpen(true)}
+                    >
+                      <Icon name="book" size={15} />
+                      <span>Open Library</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn"
+                      onClick={() => setInkNewNotebookMode('paper')}
+                    >
+                      <Icon name="plus" size={15} />
+                      <span>New Notebook</span>
+                    </button>
+                  </div>
+                ) : (
+                  breakout &&
+                  !isDesktop && (
+                    <button
+                      type="button"
+                      className="notes-btn primary"
+                      onClick={() => setPhoneTreeSheetOpen(true)}
+                    >
+                      <Icon name="menu" size={15} />
+                      <span>Browse files</span>
+                    </button>
+                  )
                 )}
                 {vault && (
                   <p className="notes-vault-meta">
@@ -7713,6 +8061,13 @@ export function NotesVaultPage({
                         onAskAiWithImage: handleAskAiWithImage,
                         statusBarLeftSlot:
                           customStatusBarLeftActive && showStatusBar ? statusBarLeftSlot : null,
+                        ...(inkBreakout
+                          ? {
+                              pagesPanelOpen: inkPagesPanelOpen,
+                              onPagesPanelOpenChange: setInkPagesPanelOpen,
+                              hideToolbarPagesToggle: !isInkZen,
+                            }
+                          : {}),
                       }}
                       fallbackMarkdownHtml={renderedHtml}
                       onShowMarkdown={() => setCustomViewBypass(true)}
@@ -8650,7 +9005,7 @@ export function NotesVaultPage({
       )}
       </div>
 
-      {breakout && !isDesktop && phoneTreeSheetOpen && (
+      {breakout && !inkBreakout && !isDesktop && phoneTreeSheetOpen && (
         <div
           className="notes-breakout-sheet-backdrop"
           role="presentation"
@@ -8957,6 +9312,94 @@ export function NotesVaultPage({
           onConfirm={() => void handleUndoLastRename(true)}
           onCancel={() => setConfirmForceUndoOpen(false)}
         />
+      )}
+
+      {inkBreakout && (
+        <InkLibraryDrawer
+          open={inkLibraryOpen}
+          vaultName={vault?.name ?? 'Notebooks'}
+          {...(vault?.path ? { vaultPath: vault.path } : {})}
+          entries={entries}
+          selectedPath={notePath ?? null}
+          onClose={() => setInkLibraryOpen(false)}
+          onSelectNotebook={(targetPath) => {
+            void openNoteDirect(targetPath, { mode: 'permanent' });
+          }}
+          onNewNotebook={() => setInkNewNotebookMode('paper')}
+          onImportPdf={() => setInkNewNotebookMode('upload')}
+          renderAllVaultFiles={() =>
+            renderTreeExplorer({
+              phoneStyle: !isDesktop,
+              closeSheetOnSelect: true,
+              compactBreakout: true,
+            })
+          }
+        />
+      )}
+
+      {inkBreakout && inkNewNotebookMode && (
+        <NewNotebookDialog
+          initialFolder=""
+          entries={entries}
+          initialMode={inkNewNotebookMode}
+          onClose={() => setInkNewNotebookMode(null)}
+          onSubmit={async (payload) => {
+            await handleCreateNotebook(payload);
+            setInkNewNotebookMode(null);
+          }}
+        />
+      )}
+
+      {inkBreakout && inkStickersModalOpen && (
+        <div
+          className="modal-backdrop"
+          data-testid="ink-stickers-settings-modal"
+          role="presentation"
+          onClick={() => setInkStickersModalOpen(false)}
+        >
+          <div
+            className="modal-card ink-stickers-settings-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Stickers and Settings"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>Stickers &amp; Settings</h3>
+              <button
+                type="button"
+                className="round-btn plain"
+                onClick={() => setInkStickersModalOpen(false)}
+                aria-label="Close"
+              >
+                <Icon name="close" size={18} />
+              </button>
+            </div>
+            <div className="ink-stickers-settings-body">
+              <StickerTray mode="manager" variant="manager" open={true} />
+            </div>
+            <div className="modal-foot ink-stickers-settings-foot">
+              <button
+                type="button"
+                className="notes-btn small"
+                onClick={() => {
+                  setInkStickersModalOpen(false);
+                  void openNoteDirect(VAULT_SETTINGS_VIRTUAL_PATH, { mode: 'permanent' });
+                }}
+              >
+                <Icon name="settings" size={14} />
+                <span>Vault Settings</span>
+              </button>
+              <button
+                type="button"
+                className="notes-btn small primary"
+                onClick={() => setInkStickersModalOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {confirmDiscardBranch && (

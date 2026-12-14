@@ -87,14 +87,18 @@ export async function submitCreateNotebookPayload(
   });
 }
 
+export type NewNotebookDialogMode = 'upload' | 'planner' | 'paper' | 'existing';
+
 export interface NewNotebookDialogProps {
   initialFolder: string;
   entries: readonly DocFileEntry[];
+  /** Optional initial creation tab (defaults to `'upload'` to preserve existing PDF import workflows). */
+  initialMode?: NewNotebookDialogMode;
   onClose: () => void;
   onSubmit: (payload: CreateNotebookRequestPayload) => Promise<void>;
 }
 
-type DialogMode = 'upload' | 'planner' | 'paper' | 'existing';
+type DialogMode = NewNotebookDialogMode;
 
 const PLANNER_SIZE_OPTIONS: ReadonlyArray<{ id: string; label: string; size: [number, number] }> = [
   { id: 'ipad-landscape', label: 'iPad Landscape (2048×1536 pt)', size: [INK_PLANNER_DEFAULT_SIZE_PT[0], INK_PLANNER_DEFAULT_SIZE_PT[1]] },
@@ -109,6 +113,7 @@ function stripPdfExt(name: string): string {
 export function NewNotebookDialog({
   initialFolder,
   entries,
+  initialMode = 'upload',
   onClose,
   onSubmit,
 }: NewNotebookDialogProps): JSX.Element {
@@ -130,7 +135,7 @@ export function NewNotebookDialog({
   );
 
   // Keep 'upload' as default tab so existing PDF import workflows/demos remain unchanged.
-  const [mode, setMode] = useState<DialogMode>('upload');
+  const [mode, setMode] = useState<DialogMode>(initialMode);
   const [name, setName] = useState('');
   const [dir, setDir] = useState(initialFolder);
   const [file, setFile] = useState<File | null>(null);

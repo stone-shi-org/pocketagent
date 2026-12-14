@@ -42,7 +42,7 @@ import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
 import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
 import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
-import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
+import { isInkNotebookPath, type AgentBuildWatch, type SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from './hosts/useAgentSummary.js';
 import { useCiBuilds } from './hosts/useCiBuilds.js';
 import { useHubCiBuilds } from './hosts/useHubCiBuilds.js';
@@ -127,7 +127,7 @@ export function App(): JSX.Element {
 
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {
   const [route, navigate, , hashHostId] = useHashRoute();
-  const isBreakout = route.name === 'notes-breakout';
+  const isBreakout = route.name === 'notes-breakout' || route.name === 'ink-breakout';
   const embedMode = isEmbedPath();
   const desktop = useIsDesktop() && !embedMode;
   const directory = useHostDirectory();
@@ -353,13 +353,15 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     return <UnknownHost hostId={selection.hostId} onAllHosts={() => nav.goToHost(null)} />;
   }
 
-  // PA-255 / PA-263: Notes breakout window (`#/breakout/notes/<vaultId>[/<notePath>]`
-  // or `#/h/<hostId>/breakout/notes/...`). Bypasses `DesktopShell`, the host
+  // PA-255 / PA-263 / PA-303: Notes breakout (`#/breakout/notes/<vaultId>[/<notePath>]`)
+  // and dedicated GoodNotes-style Ink breakout (`#/breakout/ink/<vaultId>[/<notePath>]`,
+  // plus `#/h/<hostId>/...` variants). Both bypass `DesktopShell`, the host
   // rail, Pocket Agents, Shell, Projects, and session/chat tab strip on both
   // desktop and phone while keeping normal app-shell framing headers and the
   // collapsible vault AI chat panel (collapsed by default). On a hostless Hub,
   // fall through so the Hub home view renders instead of spinning on "Loading…".
-  if (route.name === 'notes-breakout' && !hostless) {
+  if ((route.name === 'notes-breakout' || route.name === 'ink-breakout') && !hostless) {
+    const isInkBreakout = route.name === 'ink-breakout';
     const breakoutHostId = currentHostId(selection, hosts);
     const breakoutHostRecord = hosts.find((candidate) => candidate.endpoint.id === breakoutHostId);
     return (
@@ -368,26 +370,27 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         {...(breakoutHostRecord?.hubHostId ? { hubHostId: breakoutHostRecord.hubHostId } : {})}
       >
         <ErrorBoundary
-          boundary="notes-breakout"
-          resetKey={`breakout:${breakoutHostId}:${route.vaultId}`}
+          boundary={isInkBreakout ? 'ink-breakout' : 'notes-breakout'}
+          resetKey={`${isInkBreakout ? 'ink-breakout' : 'breakout'}:${breakoutHostId}:${route.vaultId}`}
           variant="page"
           onBack={() => navigate({ name: 'list' })}
           backLabel="Home"
         >
           <Suspense fallback={<PageFallback />}>
             <NotesVaultPage
-              key={`breakout:${breakoutHostId}:${route.vaultId}`}
+              key={`${isInkBreakout ? 'ink-breakout' : 'breakout'}:${breakoutHostId}:${route.vaultId}`}
               vaultId={route.vaultId}
               {...(route.notePath !== undefined ? { notePath: route.notePath } : {})}
               {...(route.date !== undefined ? { initialDate: route.date } : {})}
               {...(route.page !== undefined ? { initialPage: route.page } : {})}
               {...(route.highlight !== undefined ? { initialHighlightGroupId: route.highlight } : {})}
               breakout
+              inkBreakout={isInkBreakout}
               onSelectNote={(nextPath) =>
                 navigate(
                   nextPath
-                    ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
-                    : { name: 'notes-breakout', vaultId: route.vaultId },
+                    ? { name: route.name, vaultId: route.vaultId, notePath: nextPath }
+                    : { name: route.name, vaultId: route.vaultId },
                 )
               }
               onOpenInFullApp={() =>
@@ -395,6 +398,20 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
                   route.notePath
                     ? { name: 'notes-vault', vaultId: route.vaultId, notePath: route.notePath }
                     : { name: 'notes-vault', vaultId: route.vaultId },
+                )
+              }
+              onOpenBreakoutInPlace={(nextPath) =>
+                navigate(
+                  nextPath
+                    ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
+                    : { name: 'notes-breakout', vaultId: route.vaultId },
+                )
+              }
+              onOpenInkBreakoutInPlace={(nextPath) =>
+                navigate(
+                  nextPath
+                    ? { name: 'ink-breakout', vaultId: route.vaultId, notePath: nextPath }
+                    : { name: 'ink-breakout', vaultId: route.vaultId },
                 )
               }
               onComposeInVault={handleBreakoutComposeNoop}
@@ -575,14 +592,16 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           onOpenVault={(hostId, vaultId, notePath) =>
             nav.openOn(hostId, notePath ? { name: 'notes-vault', vaultId, notePath } : { name: 'notes-vault', vaultId })
           }
-          onOpenBreakout={(hostId, vaultId, notePath) =>
+          onOpenBreakout={(hostId, vaultId, notePath) => {
+            const targetRouteName =
+              notePath && isInkNotebookPath(notePath) ? 'ink-breakout' : 'notes-breakout';
             nav.openOn(
               hostId,
               notePath
-                ? { name: 'notes-breakout', vaultId, notePath }
-                : { name: 'notes-breakout', vaultId },
-            )
-          }
+                ? { name: targetRouteName, vaultId, notePath }
+                : { name: targetRouteName, vaultId },
+            );
+          }}
           onOpenNote={(hostId, vaultId, notePath) =>
             nav.openOn(hostId, { name: 'notes-vault', vaultId, notePath })
           }
@@ -888,6 +907,13 @@ function PhoneRoute({
               nextPath
                 ? { name: 'notes-breakout', vaultId: route.vaultId, notePath: nextPath }
                 : { name: 'notes-breakout', vaultId: route.vaultId },
+            )
+          }
+          onOpenInkBreakoutInPlace={(nextPath) =>
+            navigate(
+              nextPath
+                ? { name: 'ink-breakout', vaultId: route.vaultId, notePath: nextPath }
+                : { name: 'ink-breakout', vaultId: route.vaultId },
             )
           }
           onComposeInVault={(cwd) => navigate({ name: 'compose', cwd })}

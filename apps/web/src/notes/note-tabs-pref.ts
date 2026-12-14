@@ -31,14 +31,14 @@ const KEY_PREFIX = 'pocketagent:note-tabs:v1:';
 /** Maximum per-tab trail entries persisted to localStorage so storage stays bounded. */
 export const MAX_PERSISTED_NOTE_TRAIL = 30;
 
-export type NoteTabsStorageScope = 'main' | 'breakout';
+export type NoteTabsStorageScope = 'main' | 'breakout' | 'ink-breakout';
 
 export function noteTabsStorageKey(
   hostId: string,
   vaultId: string,
   scope: NoteTabsStorageScope = 'main',
 ): string {
-  const scopePart = scope === 'breakout' ? 'breakout:' : '';
+  const scopePart = scope === 'main' ? '' : `${scope}:`;
   return `${KEY_PREFIX}${scopePart}${encodeURIComponent(hostId)}:${encodeURIComponent(vaultId)}`;
 }
 

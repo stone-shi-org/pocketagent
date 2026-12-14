@@ -11,9 +11,14 @@ import {
   buildFullAppNoteHash,
   buildFullAppRouteHash,
   buildFullAppRouteUrl,
+  buildInkBreakoutHash,
+  buildInkBreakoutNoteUrl,
+  inkBreakoutWindowTarget,
   openBreakoutWindow,
+  openInkBreakoutWindow,
   openNoteInFullApp,
   openRouteInFullApp,
+  shouldOpenInkBreakoutInPlace,
 } from './breakout.js';
 
 describe('notes breakout helpers (PA-255)', () => {
@@ -240,5 +245,138 @@ describe('notes breakout helpers (PA-255)', () => {
       'Personal Vault',
     );
     expect(breakoutDocumentTitle({ notePath: null, vaultName: null })).toBe('Notes');
+  });
+
+  describe('dedicated Ink Breakout helpers (PA-303)', () => {
+    it('uses a separate named popup target per vault from classic Notes breakout', () => {
+      expect(inkBreakoutWindowTarget('v-1')).toBe('pa-ink-breakout-v-1');
+      expect(inkBreakoutWindowTarget('v-1')).not.toBe(breakoutWindowTarget('v-1'));
+    });
+
+    it('builds bare and host-qualified ink-breakout URLs with deep-link params and never /embed/', () => {
+      expect(buildInkBreakoutHash('v-1')).toBe('#/breakout/ink/v-1');
+      expect(
+        buildInkBreakoutHash('v-1', 'Planners/2027 Daily.ink.md', 'dev02', {
+          date: '2027-07-30',
+          page: 3,
+          highlight: 'g_123',
+        }),
+      ).toBe(
+        '#/h/dev02/breakout/ink/v-1/Planners%2F2027%20Daily.ink.md?date=2027-07-30&page=3&highlight=g_123',
+      );
+      expect(
+        buildInkBreakoutNoteUrl({
+          vaultId: 'v-1',
+          notePath: 'Daily.ink.md',
+          hostId: 'alpha',
+          page: 5,
+          location: { origin: 'https://hub.example.com', pathname: '/embed/' },
+        }),
+      ).toBe('https://hub.example.com/#/h/alpha/breakout/ink/v-1/Daily.ink.md?page=5');
+    });
+
+    it('detects coarse-pointer tablets and standalone PWAs for in-place navigation', () => {
+      const fineDesktop = {
+        matchMedia: () => ({ matches: false }),
+        navigator: { standalone: false },
+      };
+      expect(shouldOpenInkBreakoutInPlace(fineDesktop)).toBe(false);
+
+      const ipadTouch = {
+        matchMedia: (q: string) => ({ matches: q.includes('pointer: coarse') }),
+      };
+      expect(shouldOpenInkBreakoutInPlace(ipadTouch)).toBe(true);
+
+      const pwaStandalone = {
+        matchMedia: (q: string) => ({ matches: q.includes('display-mode: standalone') }),
+      };
+      expect(shouldOpenInkBreakoutInPlace(pwaStandalone)).toBe(true);
+
+      const iosStandalone = {
+        matchMedia: () => ({ matches: false }),
+        navigator: { standalone: true },
+      };
+      expect(shouldOpenInkBreakoutInPlace(iosStandalone)).toBe(true);
+    });
+
+    it('opens dedicated popup on desktop, _blank on Shift/middle-click, and navigates in-place on iPad/standalone', () => {
+      const focus = vi.fn();
+      const open = vi.fn().mockReturnValue({ focus });
+
+      // Desktop (pointer: fine) -> dedicated pa-ink-breakout-<vaultId> popup
+      const desktopWin = {
+        location: { origin: 'http://127.0.0.1:8787', pathname: '/', hash: '#/notes/v-1/Daily.ink.md' },
+        open,
+        matchMedia: () => ({ matches: false }),
+      };
+      expect(
+        openInkBreakoutWindow({
+          vaultId: 'v-1',
+          notePath: 'Daily.ink.md',
+          hostId: null,
+          win: desktopWin,
+        }),
+      ).toBe('popup');
+      expect(open).toHaveBeenCalledWith(
+        'http://127.0.0.1:8787/#/breakout/ink/v-1/Daily.ink.md',
+        'pa-ink-breakout-v-1',
+        BREAKOUT_WINDOW_FEATURES,
+      );
+      expect(focus).toHaveBeenCalledTimes(1);
+
+      // Desktop Shift/middle-click -> _blank tab
+      open.mockClear();
+      expect(
+        openInkBreakoutWindow({
+          vaultId: 'v-1',
+          notePath: 'Daily.ink.md',
+          hostId: 'beta',
+          newTab: true,
+          win: desktopWin,
+        }),
+      ).toBe('new-tab');
+      expect(open).toHaveBeenCalledWith(
+        'http://127.0.0.1:8787/#/h/beta/breakout/ink/v-1/Daily.ink.md',
+        '_blank',
+      );
+
+      // iPad (pointer: coarse) -> navigates in-place via callback without window.open
+      open.mockClear();
+      const onNavigateInPlace = vi.fn();
+      const ipadWin = {
+        location: { origin: 'https://hub.example.com', pathname: '/', hash: '#/notes/v-1/Daily.ink.md' },
+        open,
+        matchMedia: (q: string) => ({ matches: q.includes('pointer: coarse') }),
+      };
+      expect(
+        openInkBreakoutWindow({
+          vaultId: 'v-1',
+          notePath: 'Daily.ink.md',
+          hostId: 'alpha',
+          onNavigateInPlace,
+          win: ipadWin,
+        }),
+      ).toBe('in-place');
+      expect(onNavigateInPlace).toHaveBeenCalledTimes(1);
+      expect(open).not.toHaveBeenCalled();
+
+      // PWA standalone without callback -> updates window.location.hash directly
+      const pwaWin = {
+        location: { origin: 'https://hub.example.com', pathname: '/', hash: '#/notes/v-1/Daily.ink.md' },
+        open,
+        matchMedia: (q: string) => ({ matches: q.includes('display-mode: standalone') }),
+      };
+      expect(
+        openInkBreakoutWindow({
+          vaultId: 'v-1',
+          notePath: 'Daily.ink.md',
+          hostId: 'alpha',
+          page: 4,
+          win: pwaWin,
+        }),
+      ).toBe('in-place');
+      expect(pwaWin.location.hash).toBe('#/h/alpha/breakout/ink/v-1/Daily.ink.md?page=4');
+      expect(open).not.toHaveBeenCalled();
+    });
   });
 });
