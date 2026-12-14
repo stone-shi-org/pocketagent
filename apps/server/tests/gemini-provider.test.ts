@@ -616,11 +616,23 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
     expect(deriveGeminiModelCapabilities(['embedContent'], 'gemini-embedding-001')).toEqual(['embedding']);
     expect(deriveGeminiModelCapabilities(['bidiGenerateContent'], 'gemini-live-2.5')).toEqual(['live']);
     expect(deriveGeminiModelCapabilities(['predict'], 'imagen-3.0')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-nano-banana-2.1')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-nano-banana-3')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'nano-banana-pro-preview')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-2.5-flash-image')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-3-pro-image-preview')).toEqual(['image']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-2.5-flash-preview-tts')).toEqual(['audio']);
 
     expect(inferCapabilitiesFromModelId('BAAI/bge-large-en-v1.5')).toEqual(['embedding']);
     expect(inferCapabilitiesFromModelId('openai/text-embedding-3-small')).toEqual(['embedding']);
     expect(inferCapabilitiesFromModelId('openai/gpt-4o-realtime-preview')).toEqual(['live']);
     expect(inferCapabilitiesFromModelId('openai/dall-e-3')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('gemini-nano-banana-2.1')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('gemini-nano-banana-3')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('gemini-2.5-flash-image')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('qwen-image-2.1')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('z-image-turbo')).toEqual(['image']);
+    expect(inferCapabilitiesFromModelId('flux.2-klein-4b')).toEqual(['image']);
     expect(inferCapabilitiesFromModelId('openai/whisper-1')).toEqual(['audio']);
     expect(inferCapabilitiesFromModelId('openai/tts-1')).toEqual(['audio']);
     expect(inferCapabilitiesFromModelId('ds/deepseek-flash-none')).toEqual(['chat']);

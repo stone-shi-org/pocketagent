@@ -21,32 +21,41 @@ export function normalizeCapabilities(
   return PLANNER_MODEL_CAPABILITIES.filter((cap) => seen.has(cap));
 }
 
+const DEDICATED_GEMINI_IMAGE_MODEL_RE =
+  /(?:^|[-_/])(imagen|nano-banana|image-generation|image)(?:$|[-_/0-9])/;
+const DEDICATED_GEMINI_AUDIO_OUTPUT_MODEL_RE = /(?:^|[-_/])(tts|lyria)(?:$|[-_/0-9])/;
+
 /**
  * PA-253: Derives capability tags for a native Gemini model from its
  * `supportedGenerationMethods` array returned by `GET /v1beta/models`.
  *
  * Explicit method mapping:
- * - `generateContent` / `streamGenerateContent` -> `chat`
+ * - `generateContent` / `streamGenerateContent` -> `chat` (except for dedicated
+ *   image-generation / TTS models such as `nano-banana*`, `gemini-*-image*`,
+ *   `imagen-*`, and `*-tts` that use `:generateContent` as their transport)
  * - `embedContent` / `batchEmbedContents` / `embedText` / `asyncBatchEmbedContent` -> `embedding`
  * - `bidiGenerateContent` -> `live`
  * - `predict` / `predictLongRunning` / `generateImages` / `generateImage` -> `image`
  *
- * Also adds secondary `image` / `audio` hints for specialized Gemini models
- * (e.g. `gemini-2.5-flash-image`, `gemini-2.5-flash-preview-tts`,
- * `gemini-2.5-flash-native-audio-preview`) without falsely tagging
- * embedding-only or live-only models as `chat`.
+ * Also adds specialized `image` / `audio` hints from the model ID without
+ * falsely tagging embedding-only, live-only, or image-only models as `chat`.
  */
 export function deriveGeminiModelCapabilities(
   supportedGenerationMethods: readonly string[] | undefined,
   modelId: string,
 ): PlannerModelCapability[] {
   const found: PlannerModelCapability[] = [];
+  const bare = modelId.trim().toLowerCase().replace(/^models\//, '');
+  const isDedicatedImageModel = DEDICATED_GEMINI_IMAGE_MODEL_RE.test(bare);
+  const isDedicatedAudioOutputModel = DEDICATED_GEMINI_AUDIO_OUTPUT_MODEL_RE.test(bare);
 
   if (Array.isArray(supportedGenerationMethods) && supportedGenerationMethods.length > 0) {
     for (const rawMethod of supportedGenerationMethods) {
       const method = rawMethod.trim().toLowerCase();
       if (method === 'generatecontent' || method === 'streamgeneratecontent') {
-        found.push('chat');
+        if (!isDedicatedImageModel && !isDedicatedAudioOutputModel) {
+          found.push('chat');
+        }
       } else if (
         method === 'embedcontent' ||
         method === 'batchembedcontents' ||
@@ -68,8 +77,7 @@ export function deriveGeminiModelCapabilities(
 
     // Add specialized modality tags suggested by the model name alongside
     // method-derived capabilities (never adds `chat` if `generateContent` wasn't listed).
-    const bare = modelId.trim().toLowerCase().replace(/^models\//, '');
-    if (/(?:^|[-_/])(imagen|image-generation|image)(?:$|[-_/0-9])/.test(bare)) {
+    if (isDedicatedImageModel) {
       found.push('image');
     }
     if (/(?:^|[-_/])(tts|native-audio|audio|speech|lyria)(?:$|[-_/0-9])/.test(bare)) {
@@ -109,9 +117,10 @@ export function inferCapabilitiesFromModelId(modelId: string): PlannerModelCapab
   }
 
   if (
-    /(?:^|[-_.])(imagen|dall-e|dalle|flux|sdxl|stable-diffusion|midjourney|gpt-image|image-generation)(?:$|[-_.0-9])/.test(
+    /(?:^|[-_.])(imagen|nano-banana|dall-e|dalle|flux|sdxl|stable-diffusion|midjourney|gpt-image|qwen-image|z-image|flash-image|pro-image|image-generation)(?:$|[-_.0-9])/.test(
       bare,
-    )
+    ) ||
+    /(?:^|[-_.])image(?:$|[-_.](?:preview|exp|turbo|edit|mini|pro|v?\d))/.test(bare)
   ) {
     found.push('image');
   }
