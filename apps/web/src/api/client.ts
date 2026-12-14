@@ -279,6 +279,8 @@ import type {
   ManagePaperNotebookPagesResponse,
   ManagePdfNotebookPagesRequest,
   ManagePdfNotebookPagesResponse,
+  ToggleNotebookFlagRequest,
+  ToggleNotebookFlagResponse,
   SaveInkNotebookPageRequest,
   SaveInkNotebookPageResponse,
   DetectNotebookDatesRequest,
@@ -2728,6 +2730,16 @@ export function createApiClient(endpoint: HostEndpoint) {
     managePdfNotebookPages: (id: string, body: ManagePdfNotebookPagesRequest) =>
       request<ManagePdfNotebookPagesResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/manage-pdf-pages`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** Bookmark / flag or unflag a page in an ink notebook. */
+    setInkNotebookPageFlagged: (id: string, body: ToggleNotebookFlagRequest) =>
+      request<ToggleNotebookFlagResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/flag-page`,
         {
           method: 'POST',
           body: JSON.stringify(body),

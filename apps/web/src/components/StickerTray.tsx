@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type RefObject,
 } from 'react';
 import {
   STICKER_CATEGORIES,
@@ -22,15 +23,19 @@ import {
   type StickerStylePreset,
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { Icon } from './Icon.js';
 
 export interface StickerTrayProps {
   api?: ApiClient;
-  vaultId: string;
-  mode: 'notebook' | 'text-note';
+  vaultId?: string;
+  mode: 'notebook' | 'text-note' | 'manager';
+  /** Compact Goodnotes-style floating popover (default for notebook/text-note) vs full Settings manager. */
+  variant?: 'popover' | 'manager';
   open: boolean;
-  onClose: () => void;
+  onClose?: () => void;
+  /** Optional toolbar button ref used to anchor the Goodnotes floating popover beneath it. */
+  anchorRef?: RefObject<HTMLElement | null>;
   /** Called immediately on one-tap when placing onto an ink notebook page (no dialog). */
   onSelectForNotebook?: (sticker: ClipartSticker) => void;
   /** Called immediately on one-tap in a Markdown note after staging in `Assets/clipart/`. */
@@ -94,24 +99,32 @@ export function formatOccasionLabel(slug: string): string {
  */
 export function StickerTray({
   api: apiProp,
-  vaultId,
+  vaultId = '',
   mode,
+  variant,
   open,
   onClose,
+  anchorRef,
   onSelectForNotebook,
   onInsertInTextNote,
 }: StickerTrayProps): JSX.Element | null {
   const hostApi = useHostApi();
+  const endpoint = useHostEndpoint();
   const api = apiProp ?? hostApi;
+  const resolvedVariant: 'popover' | 'manager' =
+    variant ?? (mode === 'manager' ? 'manager' : 'popover');
   const [data, setData] = useState<ClipartListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const [query, setQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const [occasionFilter, setOccasionFilter] = useState<StickerOccasion | ''>('');
   const [categoryFilter, setCategoryFilter] = useState<string>('');
   const [tab, setTab] = useState<'all' | 'favorites' | 'recent' | 'download' | 'generate'>('all');
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number; caretLeft: number } | null>(null);
 
   // PA-299: Remote sticker download (Iconify / Openclipart) state
   const [remoteSource, setRemoteSource] = useState<RemoteStickerSource>('iconify');
@@ -157,7 +170,7 @@ export function StickerTray({
           {
             ...(query.trim() ? { q: query.trim() } : {}),
             ...(occasionFilter ? { occasion: occasionFilter } : {}),
-            ...(categoryFilter ? { category: categoryFilter } : {}),
+            ...(resolvedVariant === 'manager' && categoryFilter ? { category: categoryFilter } : {}),
           },
           signal,
         );
@@ -172,8 +185,55 @@ export function StickerTray({
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [api, query, occasionFilter, categoryFilter],
+    [api, query, occasionFilter, categoryFilter, resolvedVariant],
   );
+
+  useEffect(() => {
+    if (!open || resolvedVariant !== 'popover' || typeof window === 'undefined') {
+      setPopoverPos(null);
+      return;
+    }
+    const update = () => {
+      const anchor = anchorRef?.current;
+      const popW = Math.min(324, window.innerWidth - 16);
+      if (!anchor) {
+        setPopoverPos({ top: 56, left: Math.max(8, window.innerWidth - popW - 12), caretLeft: popW - 44 });
+        return;
+      }
+      const r = anchor.getBoundingClientRect();
+      const centerX = r.left + r.width / 2;
+      const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(centerX - popW / 2)));
+      const top = Math.min(window.innerHeight - 200, Math.round(r.bottom + 8));
+      const caretLeft = Math.max(20, Math.min(popW - 20, Math.round(centerX - left)));
+      setPopoverPos({ top, left, caretLeft });
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [open, resolvedVariant, anchorRef]);
+
+  useEffect(() => {
+    if (!open || resolvedVariant !== 'popover' || !onClose || typeof document === 'undefined') return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (anchorRef?.current?.contains(target)) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, resolvedVariant, anchorRef, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -213,16 +273,40 @@ export function StickerTray({
     return ids.map((id) => byId.get(id)).filter((s): s is ClipartSticker => Boolean(s));
   }, [data?.recentIds, byId]);
 
+  const categoryPacks = useMemo(() => {
+    const all = data?.stickers ?? [];
+    const seen = new Map<string, ClipartSticker>();
+    for (const s of all) {
+      if (s.category && !seen.has(s.category)) {
+        seen.set(s.category, s);
+      }
+    }
+    return [...seen.entries()].map(([category, preview]) => ({
+      category,
+      label: category[0] ? category[0].toUpperCase() + category.slice(1) : category,
+      preview,
+    }));
+  }, [data?.stickers]);
+
   const visibleStickers = useMemo(() => {
     const all = data?.stickers ?? [];
     if (tab === 'favorites') return all.filter((s) => favoriteSet.has(s.id));
     if (tab === 'recent') return recentStickers;
+    if (resolvedVariant === 'popover' && categoryFilter) {
+      return all.filter((s) => s.category === categoryFilter);
+    }
     return all;
-  }, [data?.stickers, tab, favoriteSet, recentStickers]);
+  }, [data?.stickers, tab, favoriteSet, recentStickers, resolvedVariant, categoryFilter]);
 
   if (!open) return null;
 
+  const settingsHref = endpoint.basePath ? `#${endpoint.basePath}/settings` : '#/settings';
+
   const handleOneTapSticker = async (sticker: ClipartSticker): Promise<void> => {
+    if (mode === 'manager') {
+      openEditor(sticker);
+      return;
+    }
     setError(null);
     // Record recents in background
     void api.updateClipartPrefs({ recentId: sticker.id }).then((prefs) => {
@@ -233,6 +317,7 @@ export function StickerTray({
 
     if (mode === 'notebook') {
       onSelectForNotebook?.(sticker);
+      if (resolvedVariant === 'popover') onClose?.();
       return;
     }
 
@@ -476,14 +561,351 @@ export function StickerTray({
     }
   };
 
+  if (resolvedVariant === 'popover') {
+    const activeTitle =
+      tab === 'recent'
+        ? 'Recent'
+        : tab === 'favorites'
+          ? 'Favorites'
+          : tab === 'download'
+            ? 'Download'
+            : tab === 'generate'
+              ? 'Generate'
+              : categoryFilter
+                ? categoryFilter[0]!.toUpperCase() + categoryFilter.slice(1)
+                : 'Stickers';
+
+    return (
+      <div
+        ref={popoverRef}
+        className="sticker-popover"
+        data-testid="sticker-tray"
+        role="dialog"
+        aria-label="Sticker library popover"
+        style={
+          popoverPos
+            ? {
+                top: `${popoverPos.top}px`,
+                left: `${popoverPos.left}px`,
+                ['--popover-caret-left' as string]: `${popoverPos.caretLeft}px`,
+              }
+            : undefined
+        }
+      >
+        <div className="ink-nb-popover-caret" aria-hidden="true" />
+        <div className="sticker-popover-head">
+          <button
+            type="button"
+            className="sticker-popover-circle-btn"
+            aria-label="Close sticker tray"
+            data-testid="sticker-tray-close"
+            onClick={() => onClose?.()}
+          >
+            <Icon name="close" size={14} />
+          </button>
+          <div className="sticker-popover-title-wrap">
+            <strong>{activeTitle}</strong>
+            {(tab === 'all' || tab === 'favorites' || tab === 'recent') && (
+              <button
+                type="button"
+                className={`sticker-popover-search-toggle${searchOpen || query ? ' active' : ''}`}
+                title="Search stickers"
+                aria-label="Search stickers"
+                onClick={() => setSearchOpen((v) => !v)}
+              >
+                <Icon name="search" size={13} />
+              </button>
+            )}
+          </div>
+          <a
+            href={settingsHref}
+            className="sticker-popover-circle-btn"
+            title="Manage stickers in Settings (upload, import ZIP/PDF, edit)"
+            aria-label="Manage stickers in Settings"
+            data-testid="sticker-tray-manage-btn"
+            onClick={() => onClose?.()}
+          >
+            <Icon name="settings" size={14} />
+          </a>
+        </div>
+
+        {(searchOpen || query) && (tab === 'all' || tab === 'favorites' || tab === 'recent') && (
+          <div className="sticker-popover-search-row">
+            <input
+              type="search"
+              className="sticker-tray-search"
+              placeholder="Search stickers…"
+              aria-label="Search stickers"
+              data-testid="sticker-tray-search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              autoFocus
+            />
+          </div>
+        )}
+
+        {statusMsg && (
+          <div className="sticker-tray-status" role="status">
+            {statusMsg}
+          </div>
+        )}
+        {error && (
+          <div className="sticker-tray-error" role="alert">
+            {error}
+          </div>
+        )}
+
+        {tab === 'download' ? (
+          <div className="sticker-tray-remote-panel" data-testid="sticker-remote-panel">
+            <form className="sticker-tray-remote-form" onSubmit={(e) => void handleRemoteSearch(e)}>
+              <select
+                className="sticker-tray-select"
+                aria-label="Remote sticker source"
+                data-testid="sticker-remote-source"
+                value={remoteSource}
+                onChange={(e) => setRemoteSource(e.target.value as RemoteStickerSource)}
+              >
+                <option value="iconify">Iconify</option>
+                <option value="openclipart">Openclipart</option>
+              </select>
+              <input
+                type="search"
+                className="sticker-tray-search"
+                placeholder="Search icons…"
+                aria-label="Search remote stickers"
+                data-testid="sticker-remote-query"
+                value={remoteQuery}
+                onChange={(e) => setRemoteQuery(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="notes-btn small primary"
+                disabled={remoteSearching || !remoteQuery.trim()}
+                data-testid="sticker-remote-search-btn"
+              >
+                {remoteSearching ? '…' : 'Go'}
+              </button>
+            </form>
+            {remoteResults && (
+              <div className="sticker-popover-grid">
+                {remoteResults.items.map((item) => {
+                  const previewUrl =
+                    item.source === 'iconify'
+                      ? api.clipartRemotePreviewUrl({
+                          source: 'iconify',
+                          prefix: item.prefix ?? item.remoteId.split(':')[0] ?? '',
+                          name: item.name,
+                        })
+                      : api.clipartRemotePreviewUrl({ source: 'openclipart', id: item.remoteId });
+                  const imported = downloadedByRemoteId[item.remoteId];
+                  const isBusy = downloadingRemoteId === item.remoteId;
+                  return (
+                    <button
+                      key={item.remoteId}
+                      type="button"
+                      className="sticker-popover-tile"
+                      disabled={isBusy}
+                      title={item.title}
+                      onClick={() => {
+                        if (imported) void handleOneTapSticker(imported);
+                        else void handleRemoteDownload(item);
+                      }}
+                    >
+                      <img src={previewUrl} alt={item.title} loading="lazy" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : tab === 'generate' ? (
+          <div className="sticker-tray-generate-panel" data-testid="sticker-generate-panel">
+            <form className="sticker-tray-generate-form" onSubmit={(e) => void handleGenerateSticker(e)}>
+              <textarea
+                rows={2}
+                placeholder="Describe sticker (e.g. red lantern)…"
+                data-testid="sticker-generate-prompt"
+                value={genPrompt}
+                onChange={(e) => setGenPrompt(e.target.value)}
+                required
+              />
+              <div className="sticker-tray-generate-actions">
+                <button
+                  type="submit"
+                  className="notes-btn small primary"
+                  disabled={generating || !genPrompt.trim() || (genStatus !== null && !genStatus.configured)}
+                  data-testid="sticker-generate-submit"
+                >
+                  <Icon name="sparkles" size={12} />
+                  <span>{generating ? 'Generating…' : 'Generate'}</span>
+                </button>
+              </div>
+            </form>
+            {lastGenerated && (
+              <div className="sticker-tray-generated-result" data-testid="sticker-generate-result">
+                <img src={api.clipartFileUrl(lastGenerated.id)} alt={lastGenerated.name} />
+                <button
+                  type="button"
+                  className="notes-btn small primary"
+                  data-testid="sticker-generate-place-btn"
+                  onClick={() => void handleOneTapSticker(lastGenerated)}
+                >
+                  Place
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="sticker-popover-body">
+            {loading && !data ? (
+              <div className="sticker-tray-empty">Loading stickers…</div>
+            ) : visibleStickers.length === 0 ? (
+              <div className="sticker-tray-empty">
+                {tab === 'recent'
+                  ? 'No recent stickers yet.'
+                  : tab === 'favorites'
+                    ? 'Star any sticker to save it here.'
+                    : 'No matching stickers.'}
+              </div>
+            ) : (
+              <div className="sticker-popover-grid" role="list">
+                {visibleStickers.map((s) => {
+                  const isFav = favoriteSet.has(s.id);
+                  return (
+                    <div key={s.id} role="listitem" className="sticker-popover-tile-wrap" data-sticker-id={s.id}>
+                      <button
+                        type="button"
+                        className="sticker-popover-tile"
+                        title={`${s.name} — Tap to ${mode === 'notebook' ? 'place' : 'insert'}`}
+                        data-testid={`sticker-tap-${s.id}`}
+                        onClick={() => void handleOneTapSticker(s)}
+                      >
+                        <img src={api.clipartFileUrl(s.id)} alt={s.name} loading="lazy" />
+                      </button>
+                      <button
+                        type="button"
+                        className={`sticker-popover-fav-dot${isFav ? ' active' : ''}`}
+                        aria-label={isFav ? `Unfavorite ${s.name}` : `Favorite ${s.name}`}
+                        title={isFav ? 'Remove from favorites' : 'Add to favorites'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleFavorite(s);
+                        }}
+                      >
+                        <Icon name="star" size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Goodnotes-style bottom horizontal circular pack dock */}
+        <div className="sticker-popover-dock" role="tablist" aria-label="Sticker collections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'recent'}
+            className={`sticker-dock-item sticker-dock-item--recent${tab === 'recent' ? ' active' : ''}`}
+            title={`Recent (${recentStickers.length})`}
+            aria-label="Recent stickers"
+            onClick={() => {
+              setTab('recent');
+              setCategoryFilter('');
+            }}
+          >
+            <Icon name="clock" size={16} />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'favorites'}
+            className={`sticker-dock-item${tab === 'favorites' ? ' active' : ''}`}
+            title={`Favorites (${data?.favoriteIds.length ?? 0})`}
+            aria-label="Favorite stickers"
+            onClick={() => {
+              setTab('favorites');
+              setCategoryFilter('');
+            }}
+          >
+            <Icon name="star" size={15} />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'all' && !categoryFilter}
+            className={`sticker-dock-item${tab === 'all' && !categoryFilter ? ' active' : ''}`}
+            title={`All stickers (${data?.total ?? 0})`}
+            aria-label="All stickers"
+            onClick={() => {
+              setTab('all');
+              setCategoryFilter('');
+            }}
+          >
+            <Icon name="dashboard" size={15} />
+          </button>
+          {categoryPacks.map((pack) => (
+            <button
+              key={pack.category}
+              type="button"
+              role="tab"
+              aria-selected={tab === 'all' && categoryFilter === pack.category}
+              className={`sticker-dock-item sticker-dock-item--pack${tab === 'all' && categoryFilter === pack.category ? ' active' : ''}`}
+              title={pack.label}
+              aria-label={pack.label}
+              onClick={() => {
+                setTab('all');
+                setCategoryFilter(pack.category);
+              }}
+            >
+              <img src={api.clipartFileUrl(pack.preview.id)} alt={pack.label} loading="lazy" />
+            </button>
+          ))}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'download'}
+            data-testid="sticker-tray-tab-download"
+            className={`sticker-dock-item${tab === 'download' ? ' active' : ''}`}
+            title="Download stickers (Iconify / Openclipart)"
+            aria-label="Download"
+            onClick={() => setTab('download')}
+          >
+            <Icon name="download" size={14} />
+            <span className="sr-only">Download</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'generate'}
+            data-testid="sticker-tray-tab-generate"
+            className={`sticker-dock-item${tab === 'generate' ? ' active' : ''}`}
+            title="Generate AI sticker"
+            aria-label="Generate"
+            onClick={() => setTab('generate')}
+          >
+            <Icon name="sparkles" size={14} />
+            <span className="sr-only">Generate</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="sticker-tray" data-testid="sticker-tray" role="region" aria-label="Sticker library tray">
+    <div className="sticker-tray sticker-tray--manager" data-testid="sticker-tray" role="region" aria-label="Sticker library manager">
       <div className="sticker-tray-head">
         <div className="sticker-tray-title">
           <Icon name="sparkles" size={14} />
-          <strong>Stickers</strong>
+          <strong>Sticker Library</strong>
           <span className="sticker-tray-hint">
-            {mode === 'notebook' ? 'Tap once to place on page' : 'Tap once to insert inline'}
+            {mode === 'manager'
+              ? 'Upload, import ZIP/PDF packs, download, generate, and organize stickers'
+              : mode === 'notebook'
+                ? 'Tap once to place on page'
+                : 'Tap once to insert inline'}
           </span>
         </div>
         <div className="sticker-tray-head-actions">
@@ -501,15 +923,17 @@ export function StickerTray({
           >
             Credits
           </button>
-          <button
-            type="button"
-            className="notes-btn small icon-only"
-            aria-label="Close sticker tray"
-            data-testid="sticker-tray-close"
-            onClick={onClose}
-          >
-            <Icon name="close" size={14} />
-          </button>
+          {onClose && (
+            <button
+              type="button"
+              className="notes-btn small icon-only"
+              aria-label="Close sticker tray"
+              data-testid="sticker-tray-close"
+              onClick={onClose}
+            >
+              <Icon name="close" size={14} />
+            </button>
+          )}
         </div>
       </div>
 

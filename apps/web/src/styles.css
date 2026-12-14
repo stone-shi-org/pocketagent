@@ -31775,24 +31775,33 @@ input.ink-nb-page-input {
 .ink-nb-viewport {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: auto;
-  background: color-mix(in srgb, var(--text) 5%, var(--bg));
-  padding: 0 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-x: none;
+  background: color-mix(in srgb, var(--text) 6%, var(--bg));
+  padding: 0;
   -webkit-overflow-scrolling: touch;
+}
+
+.ink-nb-viewport.is-zoomed {
+  overflow-x: auto;
 }
 
 .ink-nb-pages-canvas {
   position: relative;
   margin: 0 auto;
-  min-width: 100%;
+  width: 100%;
 }
 
 .ink-nb-page-card {
   position: relative;
   background: #ffffff;
-  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
-  border-radius: 4px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  border-top: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-left: none;
+  border-right: none;
+  border-radius: 0;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.06);
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
@@ -31974,7 +31983,7 @@ input.ink-nb-page-input {
   }
 
   .ink-nb-viewport {
-    padding: 0 8px;
+    padding: 0;
   }
 }
 
@@ -33315,4 +33324,544 @@ input.ink-nb-page-input {
   pointer-events: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
   text-transform: capitalize;
+}
+
+/* ---------------------------------------------------------------------------
+ * Ink Notebook Side Panel (Outline-style Dock / Floating / Minimize + Goodnotes Pill),
+ * Floating Calendar Popover, Goodnotes Sticker Popover & Settings Sticker Manager
+ * ------------------------------------------------------------------------ */
+
+.ink-nb-pages-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.ink-nb-pages-panel--docked {
+  flex: 0 0 auto;
+  border-right: 1px solid var(--border);
+  border-left: none;
+}
+
+.ink-nb-pages-panel--floating {
+  position: fixed;
+  z-index: 45;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+}
+
+.ink-nb-pages-panel--floating.is-collapsed {
+  height: auto !important;
+}
+
+.ink-nb-panel-header {
+  flex-shrink: 0;
+  padding: 6px 8px;
+}
+
+.ink-nb-panel-minimized-pill {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 25;
+}
+
+.ink-nb-panel-minimized-pill .notes-btn.small {
+  border-radius: 999px;
+  box-shadow: var(--shadow-sm);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+}
+
+.ink-nb-pill-bar {
+  display: flex;
+  justify-content: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.ink-nb-pill-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.ink-nb-pill-seg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 34px;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ink-nb-pill-seg:hover:not(:disabled) {
+  color: var(--text);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.ink-nb-pill-seg.active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.ink-nb-pill-badge {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.ink-nb-panel-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 4px 12px;
+}
+
+.ink-nb-panel-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 6px 6px;
+}
+
+.ink-nb-thumb-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ink-nb-thumb-flag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.ink-nb-thumb-flag:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
+.ink-nb-thumb-flag.active {
+  color: var(--accent);
+}
+
+.ink-nb-thumb-flag.active svg {
+  fill: currentColor;
+}
+
+.ink-nb-pdf-outline {
+  margin: 0 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.ink-nb-pdf-outline-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ink-nb-pdf-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+
+.ink-nb-pdf-outline-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ink-nb-pdf-outline-item:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.ink-nb-pdf-outline-item.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.ink-nb-pdf-outline-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-nb-pdf-outline-page {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+/* Shared floating popover caret for Calendar & Goodnotes Sticker popover */
+.ink-nb-popover-caret {
+  position: absolute;
+  top: -6px;
+  left: var(--popover-caret-left, 50%);
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  background: var(--bg);
+  border-top: 1px solid var(--border-strong);
+  border-left: 1px solid var(--border-strong);
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+/* Floating Planner Calendar Popover */
+.ink-nb-cal-popover {
+  position: fixed;
+  z-index: 60;
+  width: min(324px, calc(100vw - 16px));
+  max-height: min(490px, calc(100vh - 80px));
+  overflow-y: auto;
+  overflow-x: visible;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+  padding: 12px;
+  flex-shrink: 0;
+}
+
+.ink-nb-cal-month-nav-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ink-nb-cal-cell.is-today {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.ink-nb-cal-tools-disclosure {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.ink-nb-cal-tools-toggle {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ink-nb-cal-tools-toggle:hover {
+  color: var(--text);
+}
+
+.ink-nb-cal-tools-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* Goodnotes-style Floating Sticker Popover */
+.sticker-popover {
+  position: fixed;
+  z-index: 60;
+  width: min(324px, calc(100vw - 16px));
+  max-height: min(460px, calc(100vh - 80px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+  overflow: visible;
+}
+
+.sticker-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 8px;
+  flex-shrink: 0;
+}
+
+.sticker-popover-circle-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sticker-popover-circle-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sticker-popover-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+}
+
+.sticker-popover-search-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.sticker-popover-search-toggle:hover,
+.sticker-popover-search-toggle.active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.sticker-popover-search-row {
+  padding: 0 12px 8px;
+  flex-shrink: 0;
+}
+
+.sticker-popover-search-row .sticker-tray-search {
+  width: 100%;
+}
+
+.sticker-popover-body {
+  flex: 1 1 auto;
+  min-height: 120px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px 12px 10px;
+}
+
+.sticker-popover-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sticker-popover-tile-wrap {
+  position: relative;
+}
+
+.sticker-popover-tile {
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+
+.sticker-popover-tile:hover {
+  border-color: var(--accent);
+  transform: scale(1.03);
+}
+
+.sticker-popover-tile img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.sticker-popover-fav-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  cursor: pointer;
+}
+
+.sticker-popover-tile-wrap:hover .sticker-popover-fav-dot,
+.sticker-popover-fav-dot.active {
+  opacity: 1;
+}
+
+.sticker-popover-fav-dot.active {
+  color: var(--warn);
+}
+
+.sticker-popover-fav-dot.active svg {
+  fill: currentColor;
+}
+
+.sticker-popover-dock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev) 65%, var(--bg));
+  border-radius: 0 0 18px 18px;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.sticker-dock-item {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.sticker-dock-item:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.sticker-dock-item.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.sticker-dock-item--recent {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #ffffff;
+}
+
+.sticker-dock-item--recent:hover,
+.sticker-dock-item--recent.active {
+  color: #ffffff;
+  border-color: #16a34a;
+}
+
+.sticker-dock-item--pack img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+}
+
+.sticker-tray--manager {
+  max-height: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.settings-full-row {
+  margin-top: 16px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

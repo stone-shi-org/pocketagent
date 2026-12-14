@@ -34,6 +34,7 @@ import {
   SetNotePinRequest,
   SetNoteStarRequest,
   ToggleNoteTaskRequest,
+  ToggleNotebookFlagRequest,
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
   UpdateNoteAnnotationRequest,
@@ -1460,6 +1461,24 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await app.pocket.notesInkNotebooks.managePdfNotebookPages(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- Ink notebook page bookmark / flag toggle ----
+  app.post('/api/notes/vaults/:id/notebooks/flag-page', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ToggleNotebookFlagRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid flag-page body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.setPageFlagged(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

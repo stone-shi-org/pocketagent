@@ -133,6 +133,8 @@ export interface InkNotebookPageSurfaceProps {
   noteRenderContext?: NoteRenderContext | null;
   onNavigateNote?: (targetPath: string, heading?: string) => void;
   touchDraw: boolean;
+  /** True only when zoomed in (`zoom > 1`), preventing accidental horizontal pan at 100% zoom. */
+  allowHorizontalPan?: boolean;
   resolveStickerUrl?: (sticker: InkNotebookSticker) => string;
   onPenDetected: () => void;
   onCommitPageMutation: (
@@ -207,6 +209,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   noteRenderContext = null,
   onNavigateNote,
   touchDraw,
+  allowHorizontalPan = false,
   resolveStickerUrl,
   onPenDetected,
   onCommitPageMutation,
@@ -1649,7 +1652,12 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
             ? 'cell'
             : 'crosshair';
 
-  const touchActionStyle = touchDraw && tool !== 'hand' ? 'none' : 'pan-x pan-y pinch-zoom';
+  const touchActionStyle =
+    touchDraw && tool !== 'hand'
+      ? 'none'
+      : allowHorizontalPan
+        ? 'pan-x pan-y pinch-zoom'
+        : 'pan-y pinch-zoom';
 
   const internalLinkCount = useMemo(
     () => links.filter((l) => l.kind === 'internal').length,

@@ -444,6 +444,26 @@ export interface InkNotebookMetadata {
   datesConfirmed?: boolean;
   pageDates?: Record<string, InkNotebookPageDate>;
   regionOverrides?: Record<string, InkNotebookLayoutRegion[]>;
+  /** Bookmarked / flagged page keys (`"1"`, `"p_..."`, `"2027-12-14"`). */
+  flaggedPages?: string[];
+}
+
+/** Normalizes flagged page keys: validates against `INK_PAGE_KEY_RE`, deduplicates, and sorts deterministically. */
+export function normalizeFlaggedNotebookPages(pages: readonly string[] | undefined): string[] {
+  if (!pages || pages.length === 0) return [];
+  const set = new Set<string>();
+  for (const raw of pages) {
+    const clean = String(raw).trim();
+    if (clean && INK_PAGE_KEY_RE.test(clean)) {
+      set.add(clean);
+    }
+  }
+  return [...set].sort((a, b) => {
+    const aNum = /^[1-9]\d*$/.test(a);
+    const bNum = /^[1-9]\d*$/.test(b);
+    if (aNum && bNum) return Number(a) - Number(b);
+    return compareAscii(a, b);
+  });
 }
 
 /** Returns `[widthPt, heightPt]` for 1-based `page` (or paper pageId) from any notebook background. */
@@ -739,6 +759,7 @@ export function parseInkNotebookFrontmatter(
   let hasPageDates = false;
   const regionOverrides: Record<string, InkNotebookLayoutRegion[]> = {};
   let hasRegionOverrides = false;
+  const flaggedPagesRaw: string[] = [];
 
   let section:
     | 'root'
@@ -749,6 +770,7 @@ export function parseInkNotebookFrontmatter(
     | 'pageDates'
     | 'pageDateItem'
     | 'regionOverrides'
+    | 'flaggedPages'
     | 'other' = 'root';
   let bgIndent = 0;
   let psIndent = 0;
@@ -758,6 +780,7 @@ export function parseInkNotebookFrontmatter(
   let pdItemKey: string | null = null;
   let pdItemIndent = 0;
   let roIndent = 0;
+  let fpIndent = 0;
 
   for (const rawLine of yamlLines) {
     if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue;
@@ -787,6 +810,21 @@ export function parseInkNotebookFrontmatter(
       } else if (key === 'regionOverrides') {
         section = 'regionOverrides';
         roIndent = 0;
+      } else if (key === 'flaggedPages') {
+        if (val.startsWith('[')) {
+          const parsedList = parseInlineYamlValue(val);
+          if (Array.isArray(parsedList)) {
+            for (const item of parsedList) {
+              if (typeof item === 'string' || typeof item === 'number') {
+                flaggedPagesRaw.push(String(item));
+              }
+            }
+          }
+          section = 'root';
+        } else {
+          section = 'flaggedPages';
+          fpIndent = 0;
+        }
       } else {
         section = 'other';
       }
@@ -885,6 +923,18 @@ export function parseInkNotebookFrontmatter(
               }
             }
           }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'flaggedPages') {
+      if (indent <= fpIndent) {
+        section = 'root';
+      } else {
+        if (line.startsWith('-')) {
+          const item = parseYamlStringScalar(line.slice(1).trim());
+          if (item) flaggedPagesRaw.push(item);
         }
         continue;
       }
@@ -1021,6 +1071,8 @@ export function parseInkNotebookFrontmatter(
     }
   }
 
+  const normalizedFlagged = normalizeFlaggedNotebookPages(flaggedPagesRaw);
+
   return {
     ok: true,
     metadata: {
@@ -1030,15 +1082,16 @@ export function parseInkNotebookFrontmatter(
       ...(datesConfirmed !== undefined ? { datesConfirmed } : {}),
       ...(hasPageDates ? { pageDates } : {}),
       ...(hasRegionOverrides ? { regionOverrides } : {}),
+      ...(normalizedFlagged.length > 0 ? { flaggedPages: normalizedFlagged } : {}),
     },
     backgroundPath,
   };
 }
 
-const MANAGED_INK_FM_KEYS = new Set(['datesConfirmed', 'pageDates', 'regionOverrides']);
+const MANAGED_INK_FM_KEYS = new Set(['datesConfirmed', 'pageDates', 'regionOverrides', 'flaggedPages']);
 
 /**
- * Updates `background`, `datesConfirmed`, `pageDates`, and/or `regionOverrides`
+ * Updates `background`, `datesConfirmed`, `pageDates`, `regionOverrides`, and/or `flaggedPages`
  * in an existing `.ink.md` YAML frontmatter block while preserving all other
  * frontmatter keys (such as `tags`, `icon`) and the Markdown body untouched.
  */
@@ -1049,6 +1102,7 @@ export function spliceInkNotebookFrontmatter(
     datesConfirmed?: boolean | null;
     pageDates?: Record<string, InkNotebookPageDate> | null;
     regionOverrides?: Record<string, InkNotebookLayoutRegion[]> | null;
+    flaggedPages?: string[] | null;
   },
 ): string {
   const hasBom = markdown.startsWith('\uFEFF');
@@ -1117,6 +1171,15 @@ export function spliceInkNotebookFrontmatter(
         ? updates.regionOverrides
         : existingMeta?.regionOverrides;
 
+  const nextFlaggedPages =
+    updates.flaggedPages === null
+      ? undefined
+      : updates.flaggedPages !== undefined
+        ? normalizeFlaggedNotebookPages(updates.flaggedPages)
+        : existingMeta?.flaggedPages
+          ? normalizeFlaggedNotebookPages(existingMeta.flaggedPages)
+          : undefined;
+
   if (nextDatesConfirmed !== undefined) {
     keptLines.push(`datesConfirmed: ${nextDatesConfirmed ? 'true' : 'false'}`);
   }
@@ -1134,6 +1197,9 @@ export function spliceInkNotebookFrontmatter(
         keptLines.push(`  "${k}": ${JSON.stringify(list)}`);
       }
     }
+  }
+  if (nextFlaggedPages && nextFlaggedPages.length > 0) {
+    keptLines.push(`flaggedPages: ${JSON.stringify(nextFlaggedPages)}`);
   }
 
   return `${hasBom ? '\uFEFF' : ''}${openFence}${keptLines.join(eol)}${closeFence}${body}`;
@@ -2003,6 +2069,7 @@ const KNOWN_MANAGED_FM_KEYS = new Set([
   'datesConfirmed',
   'pageDates',
   'regionOverrides',
+  'flaggedPages',
 ]);
 
 const KNOWN_BG_KEYS_BY_KIND: Readonly<Record<InkNotebookBackground['kind'], ReadonlySet<string>>> = {
@@ -2575,6 +2642,20 @@ export function mergeInkNotebookManifests(opts: {
   );
   if (!regionOverridesMerged.ok) return regionOverridesMerged;
 
+  const baseFlagged = new Set(normalizeFlaggedNotebookPages(baseMeta.flaggedPages));
+  const oursFlagged = new Set(normalizeFlaggedNotebookPages(oursMeta.flaggedPages));
+  const theirsFlagged = new Set(normalizeFlaggedNotebookPages(theirsMeta.flaggedPages));
+  const unionFlagged = new Set<string>([...baseFlagged, ...oursFlagged, ...theirsFlagged]);
+  const mergedFlaggedRaw: string[] = [];
+  for (const key of unionFlagged) {
+    const inBase = baseFlagged.has(key);
+    const inOurs = oursFlagged.has(key);
+    const inTheirs = theirsFlagged.has(key);
+    const keep = inOurs === inTheirs ? inOurs : inOurs === inBase ? inTheirs : inOurs;
+    if (keep) mergedFlaggedRaw.push(key);
+  }
+  const mergedFlaggedPages = normalizeFlaggedNotebookPages(mergedFlaggedRaw);
+
   // 3. 3-way merge top-level comments and all unrecognised custom frontmatter keys
   const commentsMerged = mergeThreeWayScalar(
     baseInfo.topComments,
@@ -2948,6 +3029,9 @@ export function mergeInkNotebookManifests(opts: {
       }
     }
   }
+  if (mergedFlaggedPages.length > 0) {
+    fmLines.push(`flaggedPages: ${JSON.stringify(mergedFlaggedPages)}`);
+  }
   for (const extraBlock of mergedExtraBlocks) {
     fmLines.push(...extraBlock.split('\n'));
   }
@@ -2977,6 +3061,7 @@ export function mergeInkNotebookManifests(opts: {
     ...(datesConfirmedMerged.value !== undefined ? { datesConfirmed: datesConfirmedMerged.value } : {}),
     ...(pageDatesMerged.value ? { pageDates: pageDatesMerged.value } : {}),
     ...(regionOverridesMerged.value ? { regionOverrides: regionOverridesMerged.value } : {}),
+    ...(mergedFlaggedPages.length > 0 ? { flaggedPages: mergedFlaggedPages } : {}),
   };
 
   return {
@@ -3342,6 +3427,21 @@ export const ManagePdfNotebookPagesResponse = z.object({
   background: InkNotebookPdfBackground,
 });
 export type ManagePdfNotebookPagesResponse = z.infer<typeof ManagePdfNotebookPagesResponse>;
+
+export const ToggleNotebookFlagRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE),
+  flagged: z.boolean(),
+});
+export type ToggleNotebookFlagRequest = z.infer<typeof ToggleNotebookFlagRequest>;
+
+export const ToggleNotebookFlagResponse = z.object({
+  ok: z.literal(true),
+  notebookPath: z.string(),
+  version: z.string(),
+  flaggedPages: z.array(z.string()),
+});
+export type ToggleNotebookFlagResponse = z.infer<typeof ToggleNotebookFlagResponse>;
 
 export const InkNotebookCreateResponse = z.object({
   notebook: NoteDocumentResponse,

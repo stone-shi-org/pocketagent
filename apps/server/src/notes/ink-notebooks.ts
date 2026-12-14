@@ -20,6 +20,7 @@ import {
   MAX_INK_NOTEBOOK_PAGES,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   MAX_INK_PAGE_BYTES,
+  normalizeFlaggedNotebookPages,
   normalizeHiddenPdfPages,
   pageSizeForNotebookPage,
   paperTemplateForNotebookPage,
@@ -67,6 +68,8 @@ import {
   type SaveInkNotebookPageRequest,
   type SaveInkNotebookPageResponse,
   type TemplateDrawOp,
+  type ToggleNotebookFlagRequest,
+  type ToggleNotebookFlagResponse,
   type UpdateNotebookDatesRequest,
 } from '@pocketagent/protocol';
 import {
@@ -1222,6 +1225,44 @@ export class NotesInkNotebookService {
         notebookPath,
         version: saved.version,
         background: nextBg,
+      };
+    });
+  }
+
+  /**
+   * Toggle bookmark / flag state for a single page key (`"1"`, `"p_..."`, or `"2027-12-14"`)
+   * in `.ink.md` frontmatter `flaggedPages`.
+   */
+  async setPageFlagged(
+    vaultId: string,
+    input: ToggleNotebookFlagRequest,
+  ): Promise<ToggleNotebookFlagResponse> {
+    const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, input.path);
+
+    return this.runUnderSyncLock(vaultId, async () => {
+      const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+      const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+      if (!parsed.ok) {
+        throw new InkNotebookError(parsed.error, 'bad_request', 400);
+      }
+
+      const flagSet = new Set(normalizeFlaggedNotebookPages(parsed.metadata.flaggedPages));
+      if (input.flagged) {
+        flagSet.add(input.pageKey);
+      } else {
+        flagSet.delete(input.pageKey);
+      }
+      const nextFlagged = normalizeFlaggedNotebookPages([...flagSet]);
+      const nextMd = spliceInkNotebookFrontmatter(doc.content, {
+        flaggedPages: nextFlagged.length > 0 ? nextFlagged : null,
+      });
+      const saved = await this.docWorkspaces.saveTextFile(vaultId, notebookPath, nextMd, doc.version, 'user');
+
+      return {
+        ok: true,
+        notebookPath,
+        version: saved.version,
+        flaggedPages: nextFlagged,
       };
     });
   }

@@ -30,6 +30,7 @@ import { ApproveDevicePanel } from '../components/ApproveDevicePanel.js';
 import { AuthSessionsSection } from '../components/AuthSessionsSection.js';
 import { ClientErrorsSection } from '../components/ClientErrorsSection.js';
 import { PromptHistorySection } from '../components/PromptHistorySection.js';
+import { StickerTray } from '../components/StickerTray.js';
 import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/terminal-font-pref.js';
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
 import { useLayoutMode } from '../hooks/useMediaQuery.js';
@@ -924,6 +925,16 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
             </div>
           </SectionCard>
         </div>
+      </div>
+
+      <div id="stickers-section" className="settings-full-row" data-testid="settings-stickers-section">
+        <SectionCard
+          title="Stickers & Clipart"
+          icon="sparkles"
+          desc="Shared sticker library for Ink Notebooks and Markdown notes — upload SVG/PNG, import ZIP packs, extract from PDF, download, or generate with AI."
+        >
+          <StickerTray mode="manager" variant="manager" open={true} />
+        </SectionCard>
       </div>
 
       <p className="version-footer">

@@ -18,6 +18,7 @@ import {
   INK_TEXT_BOX_COLORS,
   INK_TEXT_BOX_FONT_SIZES,
   inkNotebookDirRelPath,
+  normalizeFlaggedNotebookPages,
   normalizeHiddenPdfPages,
   pageSizeForNotebookPage,
   paperTemplateForNotebookPage,
@@ -61,6 +62,12 @@ import {
   exportTemplatePagesToPdfBytes,
   exportTemplatePageToPngBlob,
 } from '../notes/template-renderer.js';
+import {
+  loadInkPanelPref,
+  saveInkPanelPref,
+  type InkPanelPref,
+  type InkPanelTab,
+} from '../notes/ink-panel-pref.js';
 import {
   canGoBackInkNav,
   canGoForwardInkNav,
@@ -108,8 +115,7 @@ import { StickerTray } from './StickerTray.js';
  * Goodnotes-style ink notebook editor & phone viewer.
  */
 
-const PAGE_GAP_PX = 20;
-const PAGE_PAD_X_PX = 24;
+const PAGE_GAP_PX = 12;
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 4.0;
 const WIDTH_PRESET_KEYS: readonly NotebookInkWidthPresetId[] = ['XS', 'S', 'M', 'L'];
@@ -171,10 +177,21 @@ export default function InkNotebookView({
   const manifestBackground = parsedManifest.ok ? parsedManifest.metadata.background : null;
   const [paperBgOverride, setPaperBgOverride] = useState<InkNotebookPaperBackground | null>(null);
   const [pdfBgOverride, setPdfBgOverride] = useState<InkNotebookPdfBackground | null>(null);
+  const [flaggedPagesOverride, setFlaggedPagesOverride] = useState<string[] | null>(null);
   useEffect(() => {
     setPaperBgOverride(null);
     setPdfBgOverride(null);
+    setFlaggedPagesOverride(null);
   }, [content, path]);
+
+  const flaggedPageKeys = useMemo(
+    () =>
+      new Set(
+        flaggedPagesOverride ??
+          (parsedManifest.ok ? normalizeFlaggedNotebookPages(parsedManifest.metadata.flaggedPages) : []),
+      ),
+    [flaggedPagesOverride, parsedManifest],
+  );
 
   const background = useMemo(() => {
     if (manifestBackground?.kind === 'paper' && paperBgOverride) {
@@ -300,9 +317,23 @@ export default function InkNotebookView({
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
   const [thumbsOpen, setThumbsOpen] = useState(isDesktop);
+  const [panelPref, setPanelPref] = useState<InkPanelPref>(() => loadInkPanelPref());
+  const [panelTab, setPanelTab] = useState<InkPanelTab>('all');
   const [inkedOnly, setInkedOnly] = useState(false);
   const [stickerTrayOpen, setStickerTrayOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const stickersBtnRef = useRef<HTMLButtonElement | null>(null);
+  const calendarBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleChangePanelPref = useCallback((next: InkPanelPref) => {
+    setPanelPref(next);
+    saveInkPanelPref(next);
+  }, []);
+
+  const handleSelectPanelTab = useCallback((next: InkPanelTab) => {
+    setPanelTab(next);
+    setInkedOnly(next === 'inked');
+  }, []);
   const [dailyCrossLinks, setDailyCrossLinks] = useState<NotebookDailyCrossLinksResponse | null>(null);
   const deepLinkAppliedRef = useRef<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
@@ -754,7 +785,7 @@ export default function InkNotebookView({
     if (!background || effectivePageCount <= 0) {
       return { items: [], totalHeight: 0, maxWidthPx: 0 };
     }
-    const availableW = Math.max(220, viewportSize.width - PAGE_PAD_X_PX * 2);
+    const availableW = Math.max(220, viewportSize.width);
     const items: Array<{
       page: number;
       storageKey: string;
@@ -768,14 +799,13 @@ export default function InkNotebookView({
       templateDrawOps?: readonly TemplateDrawOp[];
       templateLinks?: readonly PlannerTemplateLink[];
     }> = [];
-    let y = PAGE_GAP_PX;
+    let y = 0;
     let maxW = 0;
 
     if (background.kind === 'planner' && plannerSpec) {
       const [wPt, hPt] = [plannerSpec.widthPt, plannerSpec.heightPt];
-      const fitWidth = Math.min(availableW, 1180);
-      const baseScale = fitWidth / Math.max(1, wPt);
-      const displayWidthPx = Math.max(120, Math.round(wPt * baseScale * zoom));
+      const baseScale = availableW / Math.max(1, wPt);
+      const displayWidthPx = Math.max(120, Math.floor(wPt * baseScale * zoom));
       const displayHeightPx = Math.max(120, Math.round(hPt * baseScale * zoom));
       items.push({
         page: 1,
@@ -803,9 +833,8 @@ export default function InkNotebookView({
         const [wPt, hPt] = pageSizeForNotebookPage(background, entry.id);
         const tpl = paperTemplateForNotebookPage(background, entry.id);
         const spec = generatePaperPageSpec({ template: tpl, widthPt: wPt, heightPt: hPt });
-        const fitWidth = Math.min(availableW, 1100);
-        const baseScale = fitWidth / Math.max(1, wPt);
-        const displayWidthPx = Math.max(120, Math.round(wPt * baseScale * zoom));
+        const baseScale = availableW / Math.max(1, wPt);
+        const displayWidthPx = Math.max(120, Math.floor(wPt * baseScale * zoom));
         const displayHeightPx = Math.max(120, Math.round(hPt * baseScale * zoom));
         items.push({
           page: p,
@@ -829,10 +858,9 @@ export default function InkNotebookView({
       if (hiddenPdfPagesSet.has(p)) continue;
       if (inkedOnly && !writtenPages.has(p)) continue;
       const [wPt, hPt] = pageSizeForNotebookPage(background, p);
-      // At zoom=1.0, each page fits comfortably inside the viewport width (capped at 1100px on wide monitors).
-      const fitWidth = Math.min(availableW, 1100);
-      const baseScale = fitWidth / Math.max(1, wPt);
-      const displayWidthPx = Math.max(120, Math.round(wPt * baseScale * zoom));
+      // Fill the full viewport width at zoom=1.0 with only vertical gaps between pages.
+      const baseScale = availableW / Math.max(1, wPt);
+      const displayWidthPx = Math.max(120, Math.floor(wPt * baseScale * zoom));
       const displayHeightPx = Math.max(120, Math.round(hPt * baseScale * zoom));
       items.push({
         page: p,
@@ -938,6 +966,9 @@ export default function InkNotebookView({
         requestAnimationFrame(() => {
           if (scrollRef.current) {
             scrollRef.current.scrollTop = Math.max(0, centerOffset * ratio - scrollRef.current.clientHeight / 2);
+            if (nextZoom <= 1) {
+              scrollRef.current.scrollLeft = 0;
+            }
           }
         });
       } else {
@@ -1200,6 +1231,30 @@ export default function InkNotebookView({
     setCurrentPage(nextPage);
     setPageInput(String(nextPage));
   }, [isPdf, hiddenPdfPagesSet, currentPage, effectivePageCount]);
+
+  // Toggle bookmark / flag for any page key (`"1"`, `"p_..."`, `"2027-12-14"`)
+  const handleToggleFlagPage = useCallback(
+    async (pageKey: string) => {
+      const nextFlagged = !flaggedPageKeys.has(pageKey);
+      const optimistic = new Set(flaggedPageKeys);
+      if (nextFlagged) optimistic.add(pageKey);
+      else optimistic.delete(pageKey);
+      setFlaggedPagesOverride(normalizeFlaggedNotebookPages([...optimistic]));
+      try {
+        const res = await api.setInkNotebookPageFlagged(vaultId, {
+          path,
+          pageKey,
+          flagged: nextFlagged,
+        });
+        setFlaggedPagesOverride(res.flaggedPages);
+        await onReloadNote?.();
+      } catch (err) {
+        setFlaggedPagesOverride(null);
+        setSaveError(err instanceof Error ? err.message : 'Failed to update flagged page.');
+      }
+    },
+    [api, flaggedPageKeys, onReloadNote, path, vaultId],
+  );
 
   // Apply deep links (`?date=today|YYYY-MM-DD`, `?page=N`, `?highlight=<groupId>`) once ready
   useEffect(() => {
@@ -2432,6 +2487,27 @@ export default function InkNotebookView({
               )}
             </>
           )}
+          {(() => {
+            const activeFlagKey = isPlanner
+              ? currentDateKey
+              : isPaper
+                ? activePaperPage?.id ?? String(currentPage)
+                : String(currentPage);
+            const activeFlagged = flaggedPageKeys.has(activeFlagKey);
+            return (
+              <button
+                type="button"
+                className={`notes-btn small icon-only${activeFlagged ? ' active' : ''}`}
+                title={activeFlagged ? 'Remove flag from current page' : 'Flag current page'}
+                aria-label={activeFlagged ? 'Remove flag from current page' : 'Flag current page'}
+                aria-pressed={activeFlagged}
+                data-testid="ink-nb-flag-current-page"
+                onClick={() => void handleToggleFlagPage(activeFlagKey)}
+              >
+                <Icon name="bookmark" size={13} />
+              </button>
+            );
+          })()}
 
           {background.kind === 'paper' && activePaperPage && activePaperTemplate && (
             <div className="ink-nb-paper-bar" role="group" aria-label="Paper page controls">
@@ -2787,6 +2863,7 @@ export default function InkNotebookView({
             {isDesktop && <span>Search</span>}
           </button>
           <button
+            ref={stickersBtnRef}
             type="button"
             className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
             title="Stickers tray (tap once to place)"
@@ -2802,6 +2879,7 @@ export default function InkNotebookView({
             {isDesktop && <span>Stickers</span>}
           </button>
           <button
+            ref={calendarBtnRef}
             type="button"
             className={`notes-btn small${calendarOpen ? ' active' : ''}`}
             title="Planner calendar & page dates"
@@ -2877,7 +2955,9 @@ export default function InkNotebookView({
         api={api}
         vaultId={vaultId}
         mode="notebook"
+        variant="popover"
         open={stickerTrayOpen}
+        anchorRef={stickersBtnRef}
         onClose={() => setStickerTrayOpen(false)}
         onSelectForNotebook={(st) => void handleOneTapStickerPlace(st)}
       />
@@ -2887,6 +2967,7 @@ export default function InkNotebookView({
         vaultId={vaultId}
         notebookPath={path}
         open={calendarOpen}
+        anchorRef={calendarBtnRef}
         pageCount={effectivePageCount}
         currentPage={currentPage}
         writtenPages={writtenPages}
@@ -2897,7 +2978,7 @@ export default function InkNotebookView({
         writtenPageKeys={writtenPageKeys}
         onSelectDateKey={(dk) => {
           navigateToDateKey(dk);
-          if (!isDesktop) setCalendarOpen(false);
+          setCalendarOpen(false);
         }}
         onClose={() => setCalendarOpen(false)}
         onSelectPage={(p) => scrollToPage(p, { fromPage: currentPage })}
@@ -3000,10 +3081,17 @@ export default function InkNotebookView({
             currentPage={currentPage}
             writtenPages={writtenPages}
             writtenPageKeys={writtenPageKeys}
+            flaggedPageKeys={flaggedPageKeys}
             currentDateKey={isPlanner ? currentDateKey : undefined}
             inkedOnly={inkedOnly}
+            activeTab={panelTab}
+            onSelectTab={handleSelectPanelTab}
             pageDates={pageDates}
-            onToggleInkedOnly={() => setInkedOnly((v) => !v)}
+            onToggleInkedOnly={() => handleSelectPanelTab(panelTab === 'inked' ? 'all' : 'inked')}
+            onToggleFlagPage={(pageKey) => void handleToggleFlagPage(pageKey)}
+            panelPref={panelPref}
+            onChangePanelPref={handleChangePanelPref}
+            onClose={() => setThumbsOpen(false)}
             onSelectPage={(p) => {
               scrollToPage(p, { fromPage: currentPage });
               if (!isDesktop) setThumbsOpen(false);
@@ -3042,7 +3130,7 @@ export default function InkNotebookView({
 
         <div
           ref={scrollRef}
-          className="ink-nb-viewport"
+          className={`ink-nb-viewport${zoom > 1 ? ' is-zoomed' : ''}`}
           data-testid="ink-nb-viewport"
           onScroll={handleViewportScroll}
         >
@@ -3069,7 +3157,7 @@ export default function InkNotebookView({
               style={{
                 position: 'relative',
                 height: `${layout.totalHeight}px`,
-                minWidth: `${Math.max(viewportSize.width, layout.maxWidthPx + PAGE_PAD_X_PX * 2)}px`,
+                width: zoom > 1 ? `${Math.max(viewportSize.width, layout.maxWidthPx)}px` : '100%',
               }}
             >
               {visiblePages.map((item) => {
@@ -3116,6 +3204,7 @@ export default function InkNotebookView({
                     noteRenderContext={noteRenderContext}
                     onNavigateNote={onNavigateNote}
                     touchDraw={touchDraw}
+                    allowHorizontalPan={zoom > 1}
                     resolveStickerUrl={(stk) =>
                       stk.assetPath
                         ? api.docWorkspaceFileDownloadUrl(vaultId, stk.assetPath, true)

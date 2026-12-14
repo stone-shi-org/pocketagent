@@ -15,6 +15,7 @@ import { HostProvider } from '../hosts/HostContext.js';
 import { InkNotebookCalendarDrawer } from '../components/InkNotebookCalendarDrawer.js';
 import { InkNotebookPageSurface } from '../components/InkNotebookPageSurface.js';
 import { InkNotebookThumbnailStrip } from '../components/InkNotebookThumbnailStrip.js';
+import { StickerTray } from '../components/StickerTray.js';
 import { submitCreateNotebookPayload } from '../components/NewNotebookDialog.js';
 import {
   applyNotebookPartialErase,
@@ -471,7 +472,99 @@ describe('PA-300 Web: shape snapping, editable snapped strokes, generated planne
       expect(html).toContain('data-testid="ink-nb-pdf-page-del-3"');
       expect(html).toContain('data-testid="ink-nb-hidden-pages-toggle"');
       expect(html).toContain('Removed (1)');
-      expect(html).toContain('Inked only (1)');
+      expect(html).toContain('data-testid="ink-nb-panel-tab-all"');
+      expect(html).toContain('data-testid="ink-nb-panel-tab-flagged"');
+      expect(html).toContain('data-testid="ink-nb-inked-only-toggle"');
+    });
+
+    it('supports side panel dock/floating/minimize modes, Goodnotes flagged filter, floating Calendar popover, and Goodnotes Sticker popover vs Settings manager', () => {
+      const pdfBg = {
+        kind: 'pdf' as const,
+        file: 'deck.pdf',
+        pageCount: 3,
+        defaultSize: [612, 792] as [number, number],
+      };
+
+      // Flagged tab shows only flagged page 3
+      const flaggedHtml = renderToStaticMarkup(
+        <InkNotebookThumbnailStrip
+          background={pdfBg}
+          pdfDoc={null}
+          currentPage={1}
+          writtenPages={new Set([1])}
+          flaggedPageKeys={new Set(['3'])}
+          activeTab="flagged"
+          onSelectPage={vi.fn()}
+          onToggleFlagPage={vi.fn()}
+          panelPref={{ mode: 'floating', collapsed: false }}
+          onChangePanelPref={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(flaggedHtml).toContain('data-testid="ink-nb-pages-floating"');
+      expect(flaggedHtml).not.toContain('data-thumb-page="1"');
+      expect(flaggedHtml).toContain('data-thumb-page="3"');
+
+      // Docked + minimized renders compact floating pill
+      const minimizedHtml = renderToStaticMarkup(
+        <InkNotebookThumbnailStrip
+          background={pdfBg}
+          pdfDoc={null}
+          currentPage={2}
+          writtenPages={new Set()}
+          flaggedPageKeys={new Set(['3'])}
+          onSelectPage={vi.fn()}
+          panelPref={{ mode: 'docked', collapsed: true }}
+          onChangePanelPref={vi.fn()}
+        />,
+      );
+      expect(minimizedHtml).toContain('data-testid="ink-nb-panel-minimized"');
+      expect(minimizedHtml).toContain('Pages · P2');
+
+      // Calendar renders as floating popover with collapsible tools disclosure
+      const calHtml = renderToStaticMarkup(
+        <HostProvider endpoint={hostEndpoint('local', '')}>
+          <InkNotebookCalendarDrawer
+            vaultId="v1"
+            notebookPath="Deck.ink.md"
+            open={true}
+            pageCount={3}
+            currentPage={1}
+            writtenPages={new Set([1])}
+            pageDates={{ '1': { kind: 'day', date: '2026-12-14' } }}
+            datesConfirmed={true}
+            onClose={vi.fn()}
+            onSelectPage={vi.fn()}
+          />
+        </HostProvider>,
+      );
+      expect(calHtml).toContain('ink-nb-cal-popover');
+      expect(calHtml).toContain('data-testid="ink-nb-cal-tools-toggle"');
+
+      // StickerTray renders compact Goodnotes popover in notebook mode and full manager in Settings mode
+      const popHtml = renderToStaticMarkup(
+        <HostProvider endpoint={hostEndpoint('local', '')}>
+          <StickerTray vaultId="v1" mode="notebook" variant="popover" open={true} onClose={vi.fn()} />
+        </HostProvider>,
+      );
+      expect(popHtml).toContain('sticker-popover');
+      expect(popHtml).toContain('sticker-popover-dock');
+      expect(popHtml).toContain('data-testid="sticker-tray-manage-btn"');
+
+      const mgrHtml = renderToStaticMarkup(
+        <HostProvider endpoint={hostEndpoint('local', '')}>
+          <StickerTray mode="manager" variant="manager" open={true} />
+        </HostProvider>,
+      );
+      expect(mgrHtml).toContain('sticker-tray--manager');
+      expect(mgrHtml).toContain('data-testid="sticker-tray-upload-btn"');
+
+      // Viewport locks horizontal movement at 100% zoom and unlocks only when zoomed
+      const css = fs.readFileSync(path.resolve(import.meta.dirname, '../styles.css'), 'utf8');
+      const vpBlock = css.match(/\.ink-nb-viewport\s*\{[^}]*\}/)?.[0] ?? '';
+      expect(vpBlock).toContain('overflow-x: hidden;');
+      expect(vpBlock).toContain('padding: 0;');
+      expect(css).toContain('.ink-nb-viewport.is-zoomed');
     });
   });
 });

@@ -40,6 +40,7 @@ import {
   type InkNotebookTextBox,
   type ManagePaperNotebookPagesResponse,
   type ManagePdfNotebookPagesResponse,
+  type ToggleNotebookFlagResponse,
   type NotebookDailyCrossLinksResponse,
   type NotebookLayoutResponse,
   type NoteVaultInfo,
@@ -2162,6 +2163,49 @@ describe('PA-300 (Ink notebooks 5): generated planner templates, blank/paper not
       });
       expect(restoreAll.statusCode).toBe(200);
       expect(restoreAll.json<ManagePdfNotebookPagesResponse>().background.hiddenPages).toBeUndefined();
+
+      // Flag & unflag pages via /notebooks/flag-page and verify 3-way merge of flaggedPages
+      const flag1 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/flag-page`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, pageKey: '1', flagged: true },
+      });
+      expect(flag1.statusCode).toBe(200);
+      expect(flag1.json<ToggleNotebookFlagResponse>().flaggedPages).toEqual(['1']);
+
+      const flag3 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/flag-page`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, pageKey: '3', flagged: true },
+      });
+      expect(flag3.statusCode).toBe(200);
+      expect(flag3.json<ToggleNotebookFlagResponse>().flaggedPages).toEqual(['1', '3']);
+
+      const unflag1 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/flag-page`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, pageKey: '1', flagged: false },
+      });
+      expect(unflag1.statusCode).toBe(200);
+      expect(unflag1.json<ToggleNotebookFlagResponse>().flaggedPages).toEqual(['3']);
+
+      const fmFlagged = parseInkNotebookFrontmatter(fs.readFileSync(path.join(vault.path, nbPath), 'utf8'), nbPath);
+      expect(fmFlagged.ok).toBe(true);
+      if (fmFlagged.ok) {
+        expect(fmFlagged.metadata.flaggedPages).toEqual(['3']);
+      }
+
+      const fBase = spliceInkNotebookFrontmatter(baseMd, { flaggedPages: ['1'] });
+      const fOurs = spliceInkNotebookFrontmatter(baseMd, { flaggedPages: ['2'] });
+      const fTheirs = spliceInkNotebookFrontmatter(baseMd, { flaggedPages: ['1', '3'] });
+      const fMerged = mergeInkNotebookManifests({ baseRaw: fBase, oursRaw: fOurs, theirsRaw: fTheirs });
+      expect(fMerged.ok).toBe(true);
+      if (fMerged.ok) {
+        expect(fMerged.metadata.flaggedPages).toEqual(['2', '3']);
+      }
     });
   });
 });

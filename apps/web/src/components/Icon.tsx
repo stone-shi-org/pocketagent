@@ -111,7 +111,8 @@ export type IconName =
   | 'hand'
   | 'lasso'
   | 'scissors'
-  | 'panel-left';
+  | 'panel-left'
+  | 'bookmark';
 
 interface Props {
   name: IconName;
@@ -960,4 +961,6 @@ const PATHS: Record<IconName, JSX.Element> = {
       <path d="M9 3v18" />
     </>
   ),
+  // Bookmark / flag page icon.
+  bookmark: <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z" />,
 };
