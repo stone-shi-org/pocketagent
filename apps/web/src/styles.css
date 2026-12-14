@@ -32951,14 +32951,33 @@ input.ink-nb-page-input {
   flex-shrink: 0;
 }
 
-.vault-search-input {
+/* Higher specificity than global `input[type='search']` and `input:focus` so
+   the inner field stays borderless inside `.vault-search-input-wrap`, which
+   owns the border and `:focus-within` highlight. */
+.vault-search-input-wrap input.vault-search-input {
   flex: 1 1 auto;
   min-width: 0;
-  border: 0;
+  width: auto;
+  border: none;
+  border-radius: 0;
+  padding: 2px 0;
   outline: none;
+  box-shadow: none;
   background: transparent;
   color: var(--text);
   font-size: 12.5px;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.vault-search-input-wrap input.vault-search-input:focus {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+
+.vault-search-input-wrap input.vault-search-input::-webkit-search-cancel-button {
+  display: none;
 }
 
 .vault-search-clear-btn {
@@ -34215,9 +34234,10 @@ input.ink-nb-page-input {
   margin-left: 2px;
 }
 
-.ink-nb-fab-search-input {
+.ink-nb-fab-search-row input.ink-nb-fab-search-input {
   flex: 1 1 160px;
   min-width: 110px;
+  width: auto;
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
@@ -34226,11 +34246,16 @@ input.ink-nb-page-input {
   color: var(--text);
   font-size: 12.5px;
   outline: none;
+  box-shadow: none;
+  -webkit-appearance: none;
+  appearance: none;
   transition: border-color 0.12s ease;
 }
 
-.ink-nb-fab-search-input:focus {
+.ink-nb-fab-search-row input.ink-nb-fab-search-input:focus {
+  outline: none;
   border-color: var(--accent);
+  box-shadow: none;
 }
 
 .ink-nb-fab-search-count,
@@ -34248,14 +34273,14 @@ input.ink-nb-page-input {
   color: var(--danger);
 }
 
-.ink-nb-fab-search-find {
+.ink-nb-fab-action.ink-nb-fab-search-find {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;
   font-weight: 600;
 }
 
-.ink-nb-fab-search-find:hover:not(:disabled) {
+.ink-nb-fab-action.ink-nb-fab-search-find:hover:not(:disabled) {
   color: #ffffff;
   filter: brightness(1.06);
 }
@@ -35160,7 +35185,7 @@ input.ink-nb-page-input {
   pointer-events: none;
 }
 
-.ink-library-search-input {
+.ink-library-search-wrap input.ink-library-search-input {
   width: 100%;
   height: 32px;
   padding: 0 10px 0 30px;
@@ -35169,11 +35194,16 @@ input.ink-nb-page-input {
   background: var(--bg);
   color: var(--text);
   font-size: 13px;
+  outline: none;
+  box-shadow: none;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
-.ink-library-search-input:focus {
+.ink-library-search-wrap input.ink-library-search-input:focus {
   outline: none;
   border-color: var(--accent);
+  box-shadow: none;
 }
 
 .ink-library-list {
