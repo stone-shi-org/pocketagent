@@ -7,9 +7,12 @@ import zlib from 'node:zlib';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  createInkNotebookMarkdown,
   generatePaperPageSpec,
   generatePlannerPageSpec,
+  indexBlockHasRecognizedText,
   INK_PAGE_SCHEMA_VERSION,
+  INK_PAPER_PAGE_ID_RE,
   INK_PLANNER_DEFAULT_SIZE_PT,
   mergeInkNotebookManifests,
   parseInkNotebookFrontmatter,
@@ -22,8 +25,11 @@ import {
   serializeInkNotebookPage,
   spliceInkNotebookFrontmatter,
   stepPlannerDateKey,
+  syncInkNotebookDateSectionsInMarkdown,
   type InkNotebookCreateResponse,
+  type InkNotebookLayoutRegion,
   type InkNotebookPageData,
+  type InkNotebookPageDate,
   type InkNotebookPageReadResponse,
   type InkNotebookPageRecognitionResponse,
   type InkNotebookPagesListResponse,
@@ -31,6 +37,7 @@ import {
   type InkNotebookPlannerBackground,
   type InkNotebookRectPt,
   type InkNotebookStroke,
+  type InkNotebookTextBox,
   type ManagePaperNotebookPagesResponse,
   type NotebookDailyCrossLinksResponse,
   type NotebookLayoutResponse,
@@ -1194,6 +1201,9 @@ describe('PA-300 (Ink notebooks 5): generated planner templates, blank/paper not
         const mergedPages = (parsedFm.metadata.background as InkNotebookPaperBackground).pages;
         expect(mergedPages.map((p) => p.id)).toEqual([pageB!.id, pageA!.id, 'p_peer_new']);
       }
+      // Rebuilt index block reflects pageA's new position (Page 2) AND all 3 merged strokes!
+      expect(mergedMd).toContain('## Page 2');
+      expect(mergedMd).toContain('- 3 ink strokes');
 
       // Merged pageA JSON has ALL 3 strokes (s_base, s_clone_a, s_peer_b)
       const mergedPage = parseInkNotebookPageJson(
@@ -1252,6 +1262,768 @@ describe('PA-300 (Ink notebooks 5): generated planner templates, blank/paper not
       const rawJson = JSON.parse(fs.readFileSync(p1Path, 'utf8')) as Record<string, unknown>;
       expect(rawJson.page).toBe(1);
       expect(rawJson.pageKey).toBeUndefined();
+    });
+  });
+
+  describe('E. Safe 3-way .ink.md manifest merge, index block rebuild & lowercase page IDs', () => {
+    function makeTextBox(id: string, text: string, yPt = 140): InkNotebookTextBox {
+      const ts = '2027-02-01T10:00:00.000Z';
+      return {
+        id,
+        text,
+        xPt: 80,
+        yPt,
+        widthPt: 260,
+        heightPt: 40,
+        fontSizePt: 14,
+        color: '#1f2937',
+        source: 'user',
+        createdAt: ts,
+        updatedAt: ts,
+      };
+    }
+
+    function makeRegion(id: string, label: string, yPt = 100): InkNotebookLayoutRegion {
+      return {
+        id,
+        kind: 'section',
+        label,
+        rect: { xPt: 40, yPt, widthPt: 300, heightPt: 120 },
+        source: 'manual',
+      };
+    }
+
+    function setupBareGitRepo(): { bareRemote: string; peerB: string } {
+      const gitRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-300-merge-git-')));
+      cleanups.push(() => fs.rmSync(gitRoot, { recursive: true, force: true }));
+      const bareRemote = path.join(gitRoot, 'remote.git');
+      const seedDir = path.join(gitRoot, 'seed');
+      const peerB = path.join(gitRoot, 'peer-b');
+      fs.mkdirSync(bareRemote);
+      git(bareRemote, ['init', '--bare', '-b', 'main']);
+      git(gitRoot, ['clone', bareRemote, seedDir]);
+      configureGitIdentity(seedDir, 'Seed', 'seed@example.com');
+      fs.writeFileSync(path.join(seedDir, 'README.md'), '# Vault\n');
+      git(seedDir, ['add', '-A']);
+      git(seedDir, ['commit', '-m', 'Initial commit']);
+      git(seedDir, ['push', '-u', 'origin', 'main']);
+      git(gitRoot, ['clone', bareRemote, peerB]);
+      configureGitIdentity(peerB, 'Peer B', 'peerb@example.com');
+      return { bareRemote, peerB };
+    }
+
+    it('enforces strictly lowercase paper page IDs to prevent case-insensitive filesystem collisions', () => {
+      expect(INK_PAPER_PAGE_ID_RE.test('p_01m9rxj9w5nn7rwmwra59mw87j')).toBe(true);
+      expect(INK_PAPER_PAGE_ID_RE.test('p_page_1-a')).toBe(true);
+      expect(INK_PAPER_PAGE_ID_RE.test('p_01M9RXJ9')).toBe(false);
+      expect(INK_PAPER_PAGE_ID_RE.test('p_Upper')).toBe(false);
+    });
+
+    it('merges disjoint pageDates, regionOverrides, datesConfirmed, unrecognised keys & paper reorder without loss, and declines every same-field conflict', () => {
+      const basePaper = createInkNotebookMarkdown({
+        title: 'Field Book',
+        background: {
+          kind: 'paper',
+          defaultTemplate: 'lined',
+          defaultSize: [595.28, 841.89],
+          pageCount: 2,
+          pages: [{ id: 'p_alpha' }, { id: 'p_beta' }],
+        },
+      });
+
+      const d1: InkNotebookPageDate = { kind: 'day', date: '2027-03-01', source: 'manual' };
+      const d2: InkNotebookPageDate = { kind: 'day', date: '2027-03-02', source: 'manual' };
+      const d1Conflict: InkNotebookPageDate = { kind: 'day', date: '2027-03-09', source: 'manual' };
+      const r1 = [makeRegion('r_a', 'GOALS', 80)];
+      const r2 = [makeRegion('r_b', 'NOTES', 220)];
+      const r1Conflict = [makeRegion('r_a2', 'DIFFERENT', 120)];
+
+      const addCustomKey = (md: string, line: string) => md.replace('\n---\n', `\n${line}\n---\n`);
+
+      // Disjoint edits on BOTH sides:
+      // Ours: reorder [p_beta, p_alpha], set pageDates["1"], regionOverrides["1"], custom `icon: book`
+      const oursDisjoint = addCustomKey(
+        spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 2,
+            pages: [{ id: 'p_beta' }, { id: 'p_alpha', template: 'grid' }],
+          },
+          pageDates: { '1': d1 },
+          regionOverrides: { '1': r1 },
+        }),
+        'icon: book',
+      );
+      // Theirs: add p_gamma, set pageDates["2"], regionOverrides["2"], datesConfirmed: true, custom `tags: [field]`
+      const theirsDisjoint = addCustomKey(
+        spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 3,
+            pages: [{ id: 'p_alpha' }, { id: 'p_beta' }, { id: 'p_gamma', template: 'dotted' }],
+          },
+          datesConfirmed: true,
+          pageDates: { '2': d2 },
+          regionOverrides: { '2': r2 },
+        }),
+        'tags: [field]',
+      );
+
+      const merged = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: oursDisjoint,
+        theirsRaw: theirsDisjoint,
+      });
+      expect(merged.ok).toBe(true);
+      if (merged.ok) {
+        const parsed = parseInkNotebookFrontmatter(merged.serialized);
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          expect(parsed.metadata.datesConfirmed).toBe(true);
+          expect(parsed.metadata.pageDates).toEqual({ '1': d1, '2': d2 });
+          expect(parsed.metadata.regionOverrides).toEqual({ '1': r1, '2': r2 });
+          const bg = parsed.metadata.background as InkNotebookPaperBackground;
+          expect(bg.pages.map((p) => p.id)).toEqual(['p_beta', 'p_alpha', 'p_gamma']);
+          expect(bg.pages.find((p) => p.id === 'p_alpha')?.template).toBe('grid');
+          expect(bg.pages.find((p) => p.id === 'p_gamma')?.template).toBe('dotted');
+        }
+        // Unrecognised custom frontmatter keys from BOTH sides preserved
+        expect(merged.serialized).toContain('icon: book');
+        expect(merged.serialized).toContain('tags: [field]');
+      }
+
+      // Same pageDates key changed differently -> MUST decline
+      const pdConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: spliceInkNotebookFrontmatter(basePaper, { pageDates: { '1': d1 } }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePaper, { pageDates: { '1': d1Conflict } }),
+      });
+      expect(pdConflict).toEqual({ ok: false, reason: 'page_dates_conflict' });
+
+      // Same regionOverrides key changed differently -> MUST decline
+      const roConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: spliceInkNotebookFrontmatter(basePaper, { regionOverrides: { '1': r1 } }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePaper, { regionOverrides: { '1': r1Conflict } }),
+      });
+      expect(roConflict).toEqual({ ok: false, reason: 'region_overrides_conflict' });
+
+      // datesConfirmed changed differently -> MUST decline
+      const dcConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: spliceInkNotebookFrontmatter(basePaper, { datesConfirmed: true }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePaper, { datesConfirmed: false }),
+      });
+      expect(dcConflict).toEqual({ ok: false, reason: 'dates_confirmed_conflict' });
+
+      // Format version / minReaderVersion changed differently -> MUST decline
+      const fvConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: basePaper.replace('pa-ink-notebook: "1.0"', 'pa-ink-notebook: "1.1"'),
+        theirsRaw: basePaper.replace('pa-ink-notebook: "1.0"', 'pa-ink-notebook: "1.2"'),
+      });
+      expect(fvConflict).toEqual({ ok: false, reason: 'format_version_conflict' });
+
+      const futureMin = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: basePaper.replace('pa-ink-notebook-min: "1.0"', 'pa-ink-notebook-min: "2.0"'),
+        theirsRaw: basePaper,
+      });
+      expect(futureMin).toEqual({ ok: false, reason: 'unsupported_format_version' });
+
+      // Same unrecognised custom key changed differently -> MUST decline
+      const customConflict = mergeInkNotebookManifests({
+        baseRaw: addCustomKey(basePaper, 'icon: star'),
+        oursRaw: addCustomKey(basePaper, 'icon: moon'),
+        theirsRaw: addCustomKey(basePaper, 'icon: sun'),
+      });
+      expect(customConflict).toEqual({ ok: false, reason: 'unknown_frontmatter_key_conflict' });
+
+      // Same paper page template edited differently -> MUST decline
+      const tplConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 2,
+            pages: [{ id: 'p_alpha', template: 'grid' }, { id: 'p_beta' }],
+          },
+        }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 2,
+            pages: [{ id: 'p_alpha', template: 'dotted' }, { id: 'p_beta' }],
+          },
+        }),
+      });
+      expect(tplConflict).toEqual({ ok: false, reason: 'paper_page_template_conflict' });
+
+      // Paper page delete vs modify -> MUST decline
+      const delModConflict = mergeInkNotebookManifests({
+        baseRaw: basePaper,
+        oursRaw: spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 1,
+            pages: [{ id: 'p_beta' }],
+          },
+        }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePaper, {
+          background: {
+            kind: 'paper',
+            defaultTemplate: 'lined',
+            defaultSize: [595.28, 841.89],
+            pageCount: 2,
+            pages: [{ id: 'p_alpha', template: 'grid' }, { id: 'p_beta' }],
+          },
+        }),
+      });
+      expect(delModConflict).toEqual({ ok: false, reason: 'paper_page_delete_modify_conflict' });
+
+      // Non-paper backgrounds (PDF & generated planner):
+      // 1) Identical background + disjoint frontmatter edits -> merges field-wise without loss
+      const basePdf = createInkNotebookMarkdown({
+        title: 'Annual PDF',
+        background: { kind: 'pdf', file: 'Annual.pdf', pageCount: 10, defaultSize: [612, 792] },
+      });
+      const pdfOurs = addCustomKey(
+        spliceInkNotebookFrontmatter(basePdf, { pageDates: { '1': d1 }, regionOverrides: { '1': r1 } }),
+        'icon: calendar',
+      );
+      const pdfTheirs = spliceInkNotebookFrontmatter(basePdf, {
+        datesConfirmed: true,
+        pageDates: { '2': d2 },
+        regionOverrides: { '2': r2 },
+      });
+      const pdfMerged = mergeInkNotebookManifests({ baseRaw: basePdf, oursRaw: pdfOurs, theirsRaw: pdfTheirs });
+      expect(pdfMerged.ok).toBe(true);
+      if (pdfMerged.ok) {
+        expect(pdfMerged.metadata.datesConfirmed).toBe(true);
+        expect(pdfMerged.metadata.pageDates).toEqual({ '1': d1, '2': d2 });
+        expect(pdfMerged.metadata.regionOverrides).toEqual({ '1': r1, '2': r2 });
+        expect(pdfMerged.serialized).toContain('icon: calendar');
+      }
+
+      // 2) Non-paper background modified on one side -> MUST decline (never silently drop!)
+      const pdfBgChanged = mergeInkNotebookManifests({
+        baseRaw: basePdf,
+        oursRaw: spliceInkNotebookFrontmatter(basePdf, {
+          background: { kind: 'pdf', file: 'Annual-v2.pdf', pageCount: 10, defaultSize: [612, 792] },
+        }),
+        theirsRaw: pdfTheirs,
+      });
+      expect(pdfBgChanged).toEqual({ ok: false, reason: 'non_paper_background_changed' });
+
+      const basePlanner = createInkNotebookMarkdown({
+        title: '2027 Plan',
+        background: {
+          kind: 'planner',
+          template: 'pro-daily',
+          startYear: 2027,
+          weekStart: 'sunday',
+          defaultSize: [2048, 1536],
+        },
+      });
+      const plannerBgChanged = mergeInkNotebookManifests({
+        baseRaw: basePlanner,
+        oursRaw: spliceInkNotebookFrontmatter(basePlanner, {
+          background: {
+            kind: 'planner',
+            template: 'pro-daily',
+            startYear: 2027,
+            weekStart: 'monday',
+            defaultSize: [2048, 1536],
+          },
+        }),
+        theirsRaw: spliceInkNotebookFrontmatter(basePlanner, { datesConfirmed: true }),
+      });
+      expect(plannerBgChanged).toEqual({ ok: false, reason: 'non_paper_background_changed' });
+
+      // 3) Managed index block safety: conflicting index blocks decline without allowRebuildManagedIndex,
+      //    AND decline even WITH allowRebuildManagedIndex when recognized handwriting text is present!
+      const idxA = syncInkNotebookDateSectionsInMarkdown(basePdf, [
+        { page: 1, strokeCount: 1, stickerNames: [], textBoxes: ['From A'] },
+      ]);
+      const idxB = syncInkNotebookDateSectionsInMarkdown(basePdf, [
+        { page: 2, strokeCount: 1, stickerNames: [], textBoxes: ['From B'] },
+      ]);
+      expect(
+        mergeInkNotebookManifests({ baseRaw: basePdf, oursRaw: idxA, theirsRaw: idxB }),
+      ).toEqual({ ok: false, reason: 'managed_index_block_conflict' });
+
+      const idxAllowed = mergeInkNotebookManifests({
+        baseRaw: basePdf,
+        oursRaw: idxA,
+        theirsRaw: idxB,
+        allowRebuildManagedIndex: true,
+      });
+      expect(idxAllowed.ok).toBe(true);
+      if (idxAllowed.ok) {
+        expect(idxAllowed.needsIndexRebuild).toBe(true);
+      }
+
+      const idxRecA = syncInkNotebookDateSectionsInMarkdown(basePdf, [
+        {
+          page: 1,
+          strokeCount: 1,
+          stickerNames: [],
+          textBoxes: [],
+          recognizedGroups: [{ groupId: 'g_aaaa111122', text: 'Standup', contextLabel: '09:00' }],
+        },
+      ]);
+      expect(indexBlockHasRecognizedText(idxRecA.slice(idxRecA.indexOf('<!-- pa-ink-pages:start -->')))).toBe(true);
+      expect(
+        mergeInkNotebookManifests({
+          baseRaw: basePdf,
+          oursRaw: idxRecA,
+          theirsRaw: idxB,
+          allowRebuildManagedIndex: true,
+        }),
+      ).toEqual({ ok: false, reason: 'managed_index_has_recognized_text' });
+    });
+
+    it('git-sync: merges paper notebook pageDates, regionOverrides, reorder & concurrent different-page text boxes with rebuilt index block', async () => {
+      const dataDir = makeIsolatedDataDir();
+      const t = await createTestApp({ POCKETAGENT_DATA_DIR: dataDir });
+      cleanups.push(() => t.cleanup());
+      const { bareRemote, peerB } = setupBareGitRepo();
+
+      const cloneRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'clone',
+          remoteUrl: bareRemote,
+          parentDir: t.workspaceRoot,
+          folderName: 'clone-paper-meta',
+          name: 'Paper Meta Sync',
+        },
+      });
+      expect(cloneRes.statusCode).toBe(201);
+      const vault = cloneRes.json<NoteVaultInfo>();
+      configureGitIdentity(vault.path, 'Clone A', 'clonea@example.com');
+
+      const createRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks`,
+        headers: authHeaders(t.cookie),
+        payload: { kind: 'paper', name: 'Project Log', template: 'lined', sizePreset: 'a4', initialPages: 2 },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const created = createRes.json<InkNotebookCreateResponse>();
+      const nb = created.notebook;
+      const [pageA, pageB] = (created.background as InkNotebookPaperBackground).pages;
+      expect(pageA!.id).toMatch(INK_PAPER_PAGE_ID_RE);
+      expect(pageB!.id).toMatch(INK_PAPER_PAGE_ID_RE);
+
+      // Push initial notebook & pull into Peer B
+      const sync1 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(sync1.statusCode).toBe(200);
+      git(peerB, ['pull', '--rebase']);
+
+      const d1: InkNotebookPageDate = { kind: 'day', date: '2027-04-01', source: 'manual' };
+      const d2: InkNotebookPageDate = { kind: 'day', date: '2027-04-02', source: 'manual' };
+      const r1 = [makeRegion('r_p1', 'TASKS', 60)];
+      const r2 = [makeRegion('r_p2', 'IDEAS', 180)];
+
+      // Peer B: writes text box on pageB, sets pageDates["2"] + regionOverrides["2"] + datesConfirmed: true, adds p_peer_c
+      const peerMdPath = path.join(peerB, nb.path);
+      const peerMdBase = fs.readFileSync(peerMdPath, 'utf8');
+      const peerParsed = parseInkNotebookFrontmatter(peerMdBase);
+      if (!peerParsed.ok || peerParsed.metadata.background.kind !== 'paper') throw new Error('bad peer paper');
+      const peerPageBData: InkNotebookPageData = {
+        ...makePageData({ page: 2, pageKey: pageB!.id, widthPt: 595.28, heightPt: 841.89 }),
+        textBoxes: [makeTextBox('tb_peer_b', 'Agenda from Peer B')],
+      };
+      fs.mkdirSync(path.join(peerB, 'Project Log.ink'), { recursive: true });
+      fs.writeFileSync(
+        path.join(peerB, 'Project Log.ink', `${pageB!.id}.json`),
+        serializeInkNotebookPage(peerPageBData),
+      );
+      let peerMdNext = spliceInkNotebookFrontmatter(peerMdBase, {
+        background: {
+          ...peerParsed.metadata.background,
+          pages: [...peerParsed.metadata.background.pages, { id: 'p_peer_c', template: 'dotted' }],
+        },
+        datesConfirmed: true,
+        pageDates: { '2': d2 },
+        regionOverrides: { '2': r2 },
+      });
+      peerMdNext = syncInkNotebookDateSectionsInMarkdown(peerMdNext, [
+        { page: 2, pageKey: pageB!.id, pageDate: d2, strokeCount: 0, stickerNames: [], textBoxes: ['Agenda from Peer B'] },
+      ]);
+      fs.writeFileSync(peerMdPath, peerMdNext);
+      git(peerB, ['add', '-A']);
+      git(peerB, ['commit', '-m', 'Peer B adds page, metadata, and text box']);
+      git(peerB, ['push', 'origin', 'main']);
+
+      // Clone A concurrently: writes text box on pageA, reorders [pageB, pageA], sets pageDates["1"] + regionOverrides["1"]
+      const saveA = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: nb.path,
+          page: 1,
+          pageKey: pageA!.id,
+          baseVersion: null,
+          data: {
+            ...makePageData({ page: 1, pageKey: pageA!.id, widthPt: 595.28, heightPt: 841.89 }),
+            textBoxes: [makeTextBox('tb_clone_a', 'Decisions from Clone A')],
+          },
+        },
+      });
+      expect(saveA.statusCode).toBe(200);
+
+      const reorderRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nb.path, action: { op: 'reorder', pageIds: [pageB!.id, pageA!.id] } },
+      });
+      expect(reorderRes.statusCode).toBe(200);
+
+      const updDatesRes = await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/dates`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: nb.path,
+          pageDateUpdates: { '1': d1 },
+          regionOverrideUpdates: { '1': r1 },
+        },
+      });
+      expect(updDatesRes.statusCode).toBe(200);
+
+      // Sync Clone A -> must merge WITHOUT conflict pause and preserve ALL metadata + BOTH text boxes!
+      const sync2 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(sync2.statusCode).toBe(200);
+      const status2 = sync2.json<TriggerVaultSyncResponse>().syncStatus;
+      expect(status2.state).not.toBe('conflict');
+      expect(status2.paused).toBe(false);
+
+      const mergedMd = fs.readFileSync(path.join(vault.path, nb.path), 'utf8');
+      const mergedFm = parseInkNotebookFrontmatter(mergedMd);
+      expect(mergedFm.ok).toBe(true);
+      if (mergedFm.ok) {
+        expect(mergedFm.metadata.datesConfirmed).toBe(true);
+        expect(mergedFm.metadata.pageDates).toEqual({ '1': d1, '2': d2 });
+        expect(mergedFm.metadata.regionOverrides).toEqual({ '1': r1, '2': r2 });
+        expect((mergedFm.metadata.background as InkNotebookPaperBackground).pages.map((p) => p.id)).toEqual([
+          pageB!.id,
+          pageA!.id,
+          'p_peer_c',
+        ]);
+      }
+      // Index block rebuilt deterministically from merged page files + new order + merged pageDates!
+      expect(mergedMd).toContain('## 2027-04-01 — Page 1');
+      expect(mergedMd).toContain('- Agenda from Peer B');
+      expect(mergedMd).toContain('## 2027-04-02 — Page 2');
+      expect(mergedMd).toContain('- Decisions from Clone A');
+    });
+
+    it('git-sync: PDF notebook merges disjoint frontmatter + different-page index blocks, and PAUSES on conflicting frontmatter, background change, or recognized text conflict', async () => {
+      const dataDir = makeIsolatedDataDir();
+      const t = await createTestApp({ POCKETAGENT_DATA_DIR: dataDir });
+      cleanups.push(() => t.cleanup());
+      const { bareRemote, peerB } = setupBareGitRepo();
+
+      const cloneRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'clone',
+          remoteUrl: bareRemote,
+          parentDir: t.workspaceRoot,
+          folderName: 'clone-pdf-sync',
+          name: 'PDF Manifest Sync',
+        },
+      });
+      expect(cloneRes.statusCode).toBe(201);
+      const vault = cloneRes.json<NoteVaultInfo>();
+      configureGitIdentity(vault.path, 'Clone A', 'clonea@example.com');
+
+      const pdfBytes = await createSamplePdfBytes([
+        [612, 792],
+        [612, 792],
+      ]);
+      const impRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/import-pdf?name=Shared%20PDF&pdfName=shared.pdf`,
+        headers: { cookie: t.cookie, 'content-type': 'application/pdf' },
+        payload: Buffer.from(pdfBytes),
+      });
+      expect(impRes.statusCode).toBe(201);
+      const nb = impRes.json<InkNotebookCreateResponse>().notebook;
+
+      // Initial push + pull into Peer B
+      const sync1 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(sync1.statusCode).toBe(200);
+      git(peerB, ['pull', '--rebase']);
+
+      const d1: InkNotebookPageDate = { kind: 'day', date: '2026-06-01', source: 'manual' };
+      const d2: InkNotebookPageDate = { kind: 'day', date: '2026-06-02', source: 'manual' };
+
+      // --- Part 1: Disjoint PDF frontmatter + different-page text boxes -> merges cleanly! ---
+      const peerMdPath = path.join(peerB, nb.path);
+      fs.mkdirSync(path.join(peerB, 'Shared PDF.ink'), { recursive: true });
+      fs.writeFileSync(
+        path.join(peerB, 'Shared PDF.ink', 'page-0002.json'),
+        serializeInkNotebookPage({
+          ...makePageData({ page: 2, widthPt: 612, heightPt: 792 }),
+          textBoxes: [makeTextBox('tb_pdf_b', 'PDF Note Beta')],
+        }),
+      );
+      let peerMd1 = spliceInkNotebookFrontmatter(fs.readFileSync(peerMdPath, 'utf8'), {
+        datesConfirmed: true,
+        pageDates: { '2': d2 },
+      });
+      peerMd1 = syncInkNotebookDateSectionsInMarkdown(peerMd1, [
+        { page: 2, pageDate: d2, strokeCount: 0, stickerNames: [], textBoxes: ['PDF Note Beta'] },
+      ]);
+      fs.writeFileSync(peerMdPath, peerMd1);
+      git(peerB, ['add', '-A']);
+      git(peerB, ['commit', '-m', 'Peer B edits page 2 and date 2']);
+      git(peerB, ['push', 'origin', 'main']);
+
+      // Clone A concurrently writes text box on Page 1 and sets pageDates["1"]
+      const savePdfA = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: nb.path,
+          page: 1,
+          baseVersion: null,
+          data: {
+            ...makePageData({ page: 1, widthPt: 612, heightPt: 792 }),
+            textBoxes: [makeTextBox('tb_pdf_a', 'PDF Note Alpha')],
+          },
+        },
+      });
+      expect(savePdfA.statusCode).toBe(200);
+      const updPdfA = await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/dates`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nb.path, pageDateUpdates: { '1': d1 } },
+      });
+      expect(updPdfA.statusCode).toBe(200);
+
+      const syncDisjoint = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(syncDisjoint.statusCode).toBe(200);
+      expect(syncDisjoint.json<TriggerVaultSyncResponse>().syncStatus.state).not.toBe('conflict');
+
+      const mergedPdfMd = fs.readFileSync(path.join(vault.path, nb.path), 'utf8');
+      const parsedPdfFm = parseInkNotebookFrontmatter(mergedPdfMd);
+      expect(parsedPdfFm.ok).toBe(true);
+      if (parsedPdfFm.ok) {
+        expect(parsedPdfFm.metadata.datesConfirmed).toBe(true);
+        expect(parsedPdfFm.metadata.pageDates).toEqual({ '1': d1, '2': d2 });
+      }
+      expect(mergedPdfMd).toContain('- PDF Note Alpha');
+      expect(mergedPdfMd).toContain('- PDF Note Beta');
+
+      // --- Part 2: Conflicting PDF frontmatter (same pageDates["1"] edited differently) -> MUST pause! ---
+      git(peerB, ['pull', '--rebase']);
+      const peerConflictMd = spliceInkNotebookFrontmatter(fs.readFileSync(peerMdPath, 'utf8'), {
+        pageDates: { '1': { kind: 'day', date: '2026-06-10', source: 'manual' }, '2': d2 },
+      });
+      fs.writeFileSync(peerMdPath, peerConflictMd);
+      git(peerB, ['add', '-A']);
+      git(peerB, ['commit', '-m', 'Peer B changes page 1 date to June 10']);
+      git(peerB, ['push', 'origin', 'main']);
+
+      const updPdfConflictA = await t.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/dates`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: nb.path,
+          pageDateUpdates: { '1': { kind: 'day', date: '2026-06-20', source: 'manual' } },
+        },
+      });
+      expect(updPdfConflictA.statusCode).toBe(200);
+
+      const syncConflict = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(syncConflict.statusCode).toBe(200);
+      const conflictStatus = syncConflict.json<TriggerVaultSyncResponse>().syncStatus;
+      expect(conflictStatus.state).toBe('conflict');
+      expect(conflictStatus.paused).toBe(true);
+    });
+
+    it('git-sync: pauses on concurrent recognized-text index block conflict and non-paper background change without losing data', async () => {
+      const dataDir = makeIsolatedDataDir();
+      const t = await createTestApp({ POCKETAGENT_DATA_DIR: dataDir });
+      cleanups.push(() => t.cleanup());
+      const { bareRemote, peerB } = setupBareGitRepo();
+
+      const cloneRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: {
+          mode: 'clone',
+          remoteUrl: bareRemote,
+          parentDir: t.workspaceRoot,
+          folderName: 'clone-recog-pause',
+          name: 'Recog Pause Vault',
+        },
+      });
+      expect(cloneRes.statusCode).toBe(201);
+      const vault = cloneRes.json<NoteVaultInfo>();
+      configureGitIdentity(vault.path, 'Clone A', 'clonea@example.com');
+
+      const createRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          kind: 'planner',
+          name: '2027 Sync Plan',
+          startYear: 2027,
+          weekStart: 'sunday',
+          template: 'pro-daily',
+        },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const nb = createRes.json<InkNotebookCreateResponse>().notebook;
+
+      const sync1 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(sync1.statusCode).toBe(200);
+      git(peerB, ['pull', '--rebase']);
+
+      // Peer B adds recognized handwriting line for 2027-01-02 into `.ink.md`
+      const peerMdPath = path.join(peerB, nb.path);
+      const peerWithRec = syncInkNotebookDateSectionsInMarkdown(fs.readFileSync(peerMdPath, 'utf8'), [
+        {
+          page: 1,
+          pageKey: '2027-01-02',
+          pageDate: { kind: 'day', date: '2027-01-02', source: 'rule' },
+          strokeCount: 1,
+          stickerNames: [],
+          textBoxes: [],
+          recognizedGroups: [{ groupId: 'g_peer222222', text: 'Dentist appointment', contextLabel: '14:00' }],
+        },
+      ]);
+      fs.writeFileSync(peerMdPath, peerWithRec);
+      git(peerB, ['add', '-A']);
+      git(peerB, ['commit', '-m', 'Peer B writes recognized text for Jan 2']);
+      git(peerB, ['push', 'origin', 'main']);
+
+      // Clone A concurrently adds recognized handwriting line for 2027-01-01 into `.ink.md`
+      const cloneMdPath = path.join(vault.path, nb.path);
+      const cloneWithRec = syncInkNotebookDateSectionsInMarkdown(fs.readFileSync(cloneMdPath, 'utf8'), [
+        {
+          page: 1,
+          pageKey: '2027-01-01',
+          pageDate: { kind: 'day', date: '2027-01-01', source: 'rule' },
+          strokeCount: 1,
+          stickerNames: [],
+          textBoxes: [],
+          recognizedGroups: [{ groupId: 'g_clone11111', text: 'New Year brunch', contextLabel: '11:00' }],
+        },
+      ]);
+      fs.writeFileSync(cloneMdPath, cloneWithRec);
+
+      // Sync MUST pause so neither device's recognized handwriting is dropped!
+      const syncRecConflict = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(syncRecConflict.statusCode).toBe(200);
+      const recStatus = syncRecConflict.json<TriggerVaultSyncResponse>().syncStatus;
+      expect(recStatus.state).toBe('conflict');
+      expect(recStatus.paused).toBe(true);
+
+      // Resolve that conflict by keeping remote so we can also assert non-paper background change pauses in git sync
+      const resolveRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync/conflicts/resolve`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          resolutions: [{ path: nb.path, choice: 'remote' }],
+          resumeSync: true,
+        },
+      });
+      expect(resolveRes.statusCode).toBe(200);
+      git(peerB, ['pull', '--rebase']);
+
+      // Peer B and Clone A both edit the planner's non-paper background on the same lines
+      // (guaranteed git conflict -> mergeInkNotebookManifests MUST decline `non_paper_background_changed`!)
+      const peerBgChanged = spliceInkNotebookFrontmatter(fs.readFileSync(peerMdPath, 'utf8'), {
+        background: {
+          kind: 'planner',
+          template: 'pro-daily',
+          startYear: 2027,
+          weekStart: 'monday',
+          defaultSize: [1536, 2048],
+        },
+      });
+      fs.writeFileSync(peerMdPath, peerBgChanged);
+      git(peerB, ['add', '-A']);
+      git(peerB, ['commit', '-m', 'Peer B changes planner background']);
+      git(peerB, ['push', 'origin', 'main']);
+
+      const cloneBgChanged = spliceInkNotebookFrontmatter(fs.readFileSync(cloneMdPath, 'utf8'), {
+        background: {
+          kind: 'planner',
+          template: 'pro-daily',
+          startYear: 2027,
+          weekStart: 'sunday',
+          defaultSize: [1200, 900],
+        },
+        datesConfirmed: true,
+      });
+      fs.writeFileSync(cloneMdPath, cloneBgChanged);
+
+      const syncBgConflict = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/sync`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(syncBgConflict.statusCode).toBe(200);
+      const bgStatus = syncBgConflict.json<TriggerVaultSyncResponse>().syncStatus;
+      expect(bgStatus.state).toBe('conflict');
+      expect(bgStatus.paused).toBe(true);
     });
   });
 });

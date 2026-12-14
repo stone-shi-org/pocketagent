@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import {
+  buildInkNotebookPageMarkdownSummary,
   buildNewInkNotebookPaths,
   canonicalizeInkNotebookPage,
   compactExpiredInkPageTombstones,
@@ -1537,45 +1538,19 @@ export class NotesInkNotebookService {
       const parsedPage = parseInkNotebookPageJson(pageDoc.content);
       if (!parsedPage.ok) continue;
       const pData = parsedPage.page;
-      const stickerNames = (pData.stickers ?? []).map(
-        (s) => s.name || path.posix.basename(s.assetPath).replace(/\.[^.]+$/, ''),
-      );
-      const textBoxes = (pData.textBoxes ?? []).map((tb) => tb.text);
       const liveStrokeIds = new Set(pData.strokes.map((s) => s.id));
       const recognizedGroups = this.recognition
         ? this.recognition.getPageRecognizedLines(vaultId, notebookPath, wp.page, liveStrokeIds, wp.pageKey)
         : [];
-
-      let resolvedPageNum = wp.page;
-      let resolvedPageDate: InkNotebookPageDate | null = pageDates[String(wp.page)] ?? null;
-      if (bg.kind === 'planner' && wp.pageKey) {
-        const parsedDate = parsePlannerDateKey(wp.pageKey, bg.weekStart);
-        if (parsedDate) {
-          resolvedPageDate = {
-            kind: parsedDate.kind,
-            date: parsedDate.date,
-            startDate: parsedDate.startDate,
-            endDate: parsedDate.endDate,
-            label: parsedDate.label,
-            source: 'rule',
-          };
-        }
-      } else if (bg.kind === 'paper' && wp.pageKey) {
-        const idx = bg.pages.findIndex((p) => p.id === wp.pageKey);
-        if (idx < 0) continue; // Orphaned file for deleted page
-        resolvedPageNum = idx + 1;
-        resolvedPageDate = pageDates[String(resolvedPageNum)] ?? null;
-      }
-
-      summaries.push({
-        page: resolvedPageNum,
+      const summary = buildInkNotebookPageMarkdownSummary({
+        page: wp.page,
         ...(wp.pageKey ? { pageKey: wp.pageKey } : {}),
-        pageDate: resolvedPageDate,
-        strokeCount: pData.strokes.length,
-        stickerNames,
-        textBoxes,
+        pageData: pData,
+        background: bg,
+        pageDates,
         ...(recognizedGroups.length > 0 ? { recognizedGroups } : {}),
       });
+      if (summary) summaries.push(summary);
     }
 
     const nextContent = syncInkNotebookDateSectionsInMarkdown(doc.content, summaries);

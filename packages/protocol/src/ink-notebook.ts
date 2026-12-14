@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { escapeWindowsReservedFilename } from './filename-safety.js';
-import { SUPPORTED_FORMAT_VERSIONS } from './format-version.js';
+import { readerTier, SUPPORTED_FORMAT_VERSIONS } from './format-version.js';
 import {
   INK_PLANNER_DEFAULT_SIZE_PT,
   InkPaperOrientation,
@@ -9,6 +9,7 @@ import {
   InkPlannerTemplateStyle,
   InkPlannerWeekStart,
   isValidPlannerDateKey,
+  parsePlannerDateKey,
   PLANNER_MAX_YEAR,
   PLANNER_MIN_YEAR,
 } from './ink-planner-template.js';
@@ -51,10 +52,10 @@ export const INK_PAGE_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 d
 const INK_STROKE_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const INK_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 const PAGE_JSON_FILE_RE = /^page-(\d{4,6})\.json$/;
-export const INK_PAPER_PAGE_ID_RE = /^p_[A-Za-z0-9_-]{1,40}$/;
-const PAPER_PAGE_JSON_FILE_RE = /^(p_[A-Za-z0-9_-]{1,40})\.json$/;
+export const INK_PAPER_PAGE_ID_RE = /^p_[a-z0-9_-]{1,40}$/;
+const PAPER_PAGE_JSON_FILE_RE = /^(p_[a-z0-9_-]{1,40})\.json$/;
 const PLANNER_DATE_JSON_FILE_RE = /^(\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))?)\.json$/;
-export const INK_PAGE_KEY_RE = /^(?:[1-9]\d{0,5}|p_[A-Za-z0-9_-]{1,40}|\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))?)$/;
+export const INK_PAGE_KEY_RE = /^(?:[1-9]\d{0,5}|p_[a-z0-9_-]{1,40}|\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))?)$/;
 const PROTECTED_SEGMENT_RE = /^(\.git|\.obsidian|\.worktrees|\.annotations|\.pocketagent.*)$/i;
 
 const UTF8_ENCODER = new TextEncoder();
@@ -1921,94 +1922,716 @@ export function mergeInkNotebookPages(opts: {
 }
 
 // ---------------------------------------------------------------------------
-// PA-300: Deterministic 3-way merge for `.ink.md` manifest conflicts
-// (paper page reorder/add/delete/template changes + managed date-headed index)
+// PA-300: Deterministic, lossless 3-way merge for `.ink.md` manifest conflicts
+// (field-wise frontmatter merge + safe managed index block merge/rebuild)
 
 export type InkNotebookManifestMergeResult =
-  | { ok: true; serialized: string }
+  | {
+      ok: true;
+      serialized: string;
+      metadata: InkNotebookMetadata;
+      needsIndexRebuild: boolean;
+    }
   | { ok: false; reason: string };
 
-function stripInkPagesManagedBlock(body: string): string {
-  const startIdx = body.indexOf(INK_PAGES_SECTION_START);
-  const endIdx = body.indexOf(INK_PAGES_SECTION_END);
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = body.slice(0, startIdx).replace(/[ \t\r\n]+$/, '');
-    const after = body.slice(endIdx + INK_PAGES_SECTION_END.length).replace(/^[ \t\r\n]+/, '');
-    return after ? `${before}\n\n${after}`.trim() : before.trim();
+const KNOWN_MANAGED_FM_KEYS = new Set([
+  INK_NOTEBOOK_FRONTMATTER_KEY,
+  `${INK_NOTEBOOK_FRONTMATTER_KEY}-min`,
+  'background',
+  'datesConfirmed',
+  'pageDates',
+  'regionOverrides',
+]);
+
+const KNOWN_BG_KEYS_BY_KIND: Readonly<Record<InkNotebookBackground['kind'], ReadonlySet<string>>> = {
+  pdf: new Set(['kind', 'file', 'pageCount', 'defaultSize', 'pageSizes']),
+  planner: new Set(['kind', 'template', 'startYear', 'weekStart', 'defaultSize']),
+  paper: new Set(['kind', 'defaultTemplate', 'defaultSize', 'pageCount', 'pages']),
+};
+
+function canonicalizeForEquality(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalizeForEquality(item));
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(value as Record<string, unknown>).sort(compareAscii)) {
+    const v = (value as Record<string, unknown>)[k];
+    if (v !== undefined) {
+      out[k] = canonicalizeForEquality(v);
+    }
   }
-  return body.trim();
+  return out;
 }
 
-function extractInkBody(markdown: string): string {
-  const normalized = markdown.replace(/^\uFEFF/, '');
-  const fmMatch = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized);
-  return fmMatch ? normalized.slice(fmMatch[0].length) : normalized;
+function deepEqualCanonical(a: unknown, b: unknown): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return JSON.stringify(canonicalizeForEquality(a)) === JSON.stringify(canonicalizeForEquality(b));
 }
 
-function paperPageEntryEqual(a: InkPaperPageEntry | undefined, b: InkPaperPageEntry | undefined): boolean {
-  if (!a && !b) return true;
-  if (!a || !b) return false;
-  return (
-    a.id === b.id &&
-    a.template === b.template &&
-    (a.size?.[0] ?? null) === (b.size?.[0] ?? null) &&
-    (a.size?.[1] ?? null) === (b.size?.[1] ?? null)
-  );
+function mergeThreeWayScalar<T>(
+  base: T,
+  ours: T,
+  theirs: T,
+  conflictReason: string,
+): { ok: true; value: T; changed: boolean } | { ok: false; reason: string } {
+  const oChanged = !deepEqualCanonical(ours, base);
+  const tChanged = !deepEqualCanonical(theirs, base);
+  if (oChanged && tChanged) {
+    if (deepEqualCanonical(ours, theirs)) return { ok: true, value: ours, changed: true };
+    return { ok: false, reason: conflictReason };
+  }
+  if (tChanged) return { ok: true, value: theirs, changed: true };
+  if (oChanged) return { ok: true, value: ours, changed: true };
+  return { ok: true, value: base, changed: false };
+}
+
+function mergeThreeWayRecord<T>(
+  base: Readonly<Record<string, T>> | undefined,
+  ours: Readonly<Record<string, T>> | undefined,
+  theirs: Readonly<Record<string, T>> | undefined,
+  conflictReason: string,
+): { ok: true; value: Record<string, T> | undefined; changed: boolean } | { ok: false; reason: string } {
+  const allKeys = new Set<string>([
+    ...Object.keys(base ?? {}),
+    ...Object.keys(ours ?? {}),
+    ...Object.keys(theirs ?? {}),
+  ]);
+  const sortedKeys = [...allKeys].sort(compareAscii);
+  const out: Record<string, T> = {};
+  let changed = false;
+
+  for (const k of sortedKeys) {
+    const res = mergeThreeWayScalar(base?.[k], ours?.[k], theirs?.[k], conflictReason);
+    if (!res.ok) return res;
+    if (res.changed) changed = true;
+    if (res.value !== undefined) {
+      out[k] = res.value;
+    }
+  }
+
+  return {
+    ok: true,
+    value: Object.keys(out).length > 0 ? out : undefined,
+    changed,
+  };
+}
+
+interface InspectedFrontmatter {
+  hasBom: boolean;
+  eol: '\n' | '\r\n';
+  metadata: InkNotebookMetadata;
+  hasExplicitFormatVersion: boolean;
+  hasExplicitMinReaderVersion: boolean;
+  topComments: string[];
+  extraBlocks: Map<string, string>;
+  extraKeyOrder: string[];
+  body: string;
+}
+
+function inspectManifestFrontmatter(
+  raw: string,
+): { ok: true; info: InspectedFrontmatter } | { ok: false; reason: string } {
+  const hasBom = raw.startsWith('\uFEFF');
+  const normalized = hasBom ? raw.slice(1) : raw;
+  const eol: '\n' | '\r\n' = normalized.includes('\r\n') ? '\r\n' : '\n';
+  const fmMatch = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized);
+  if (!fmMatch) {
+    return { ok: false, reason: 'invalid_manifest_frontmatter' };
+  }
+
+  const parsed = parseInkNotebookFrontmatter(raw);
+  if (!parsed.ok) {
+    return { ok: false, reason: 'invalid_manifest_frontmatter' };
+  }
+
+  if (
+    readerTier(
+      INK_NOTEBOOK_SUPPORTED_VERSION,
+      parsed.metadata.formatVersion,
+      parsed.metadata.minReaderVersion,
+    ) === 'refuse'
+  ) {
+    return { ok: false, reason: 'unsupported_format_version' };
+  }
+
+  const innerLines = fmMatch[1]!.split(/\r?\n/);
+  const blocksByKey = new Map<string, string[]>();
+  const topComments: string[] = [];
+  const extraKeyOrder: string[] = [];
+  let currentKey: string | null = null;
+
+  for (const line of innerLines) {
+    const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) {
+      if (!trimmed) {
+        if (currentKey !== null) {
+          blocksByKey.get(currentKey)!.push(line);
+        }
+        continue;
+      }
+      if (trimmed.startsWith('#')) {
+        if (currentKey !== null && !KNOWN_MANAGED_FM_KEYS.has(currentKey)) {
+          blocksByKey.get(currentKey)!.push(line);
+        } else {
+          topComments.push(line.trimEnd());
+        }
+        continue;
+      }
+      const colon = trimmed.indexOf(':');
+      if (colon <= 0) {
+        return { ok: false, reason: 'unparseable_frontmatter_line' };
+      }
+      const key = trimmed.slice(0, colon).trim();
+      if (!key || blocksByKey.has(key)) {
+        return { ok: false, reason: 'duplicate_frontmatter_key' };
+      }
+      blocksByKey.set(key, [line.trimEnd()]);
+      if (!KNOWN_MANAGED_FM_KEYS.has(key)) {
+        extraKeyOrder.push(key);
+      }
+      currentKey = key;
+    } else {
+      if (currentKey === null) {
+        return { ok: false, reason: 'unparseable_frontmatter_line' };
+      }
+      blocksByKey.get(currentKey)!.push(line.trimEnd());
+    }
+  }
+
+  // Strictly validate known blocks so malformed or unrecognised nested fields
+  // are never silently discarded during an auto-merge.
+  const dcBlock = blocksByKey.get('datesConfirmed');
+  if (dcBlock) {
+    const nonEmpty = dcBlock.filter((l) => l.trim() && !l.trim().startsWith('#'));
+    const firstVal = nonEmpty[0]?.slice(nonEmpty[0].indexOf(':') + 1).trim();
+    if (nonEmpty.length !== 1 || (firstVal !== 'true' && firstVal !== 'false')) {
+      return { ok: false, reason: 'unparseable_dates_confirmed' };
+    }
+  }
+
+  const bgBlock = blocksByKey.get('background');
+  if (!bgBlock) {
+    return { ok: false, reason: 'invalid_manifest_frontmatter' };
+  }
+  const allowedBgKeys = KNOWN_BG_KEYS_BY_KIND[parsed.metadata.background.kind];
+  let bgChildIndent: number | null = null;
+  let subSection: 'none' | 'pageSizes' | 'pages' = 'none';
+  let subSectionIndent = 0;
+  let paperPagesItemCount = 0;
+  let pageSizesCount = 0;
+  const seenBgKeys = new Set<string>();
+  const seenPageSizeKeys = new Set<string>();
+
+  for (let i = 1; i < bgBlock.length; i++) {
+    const rawLine = bgBlock[i]!;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (subSection !== 'none' && indent <= subSectionIndent) {
+      subSection = 'none';
+    }
+    if (subSection === 'pages') {
+      if (!trimmed.startsWith('-')) {
+        return { ok: false, reason: 'unparseable_paper_page_entry' };
+      }
+      paperPagesItemCount += 1;
+      continue;
+    }
+    if (subSection === 'pageSizes') {
+      const colon = trimmed.indexOf(':');
+      if (colon <= 0) return { ok: false, reason: 'unparseable_page_sizes_entry' };
+      const psKey = parseYamlStringScalar(trimmed.slice(0, colon).trim());
+      if (
+        seenPageSizeKeys.has(psKey) ||
+        parsed.metadata.background.kind !== 'pdf' ||
+        !parsed.metadata.background.pageSizes?.[psKey]
+      ) {
+        return { ok: false, reason: 'unparseable_page_sizes_entry' };
+      }
+      seenPageSizeKeys.add(psKey);
+      pageSizesCount += 1;
+      continue;
+    }
+
+    if (bgChildIndent === null) bgChildIndent = indent;
+    if (indent !== bgChildIndent) {
+      return { ok: false, reason: 'unknown_background_field' };
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) return { ok: false, reason: 'unknown_background_field' };
+    const key = trimmed.slice(0, colon).trim();
+    const val = trimmed.slice(colon + 1).trim();
+    if (!allowedBgKeys.has(key) || seenBgKeys.has(key)) {
+      return { ok: false, reason: 'unknown_background_field' };
+    }
+    seenBgKeys.add(key);
+
+    if (key === 'pages') {
+      if (val.startsWith('[')) {
+        const inlineList = parseInlineYamlValue(val);
+        if (
+          !Array.isArray(inlineList) ||
+          parsed.metadata.background.kind !== 'paper' ||
+          inlineList.length !== parsed.metadata.background.pages.length
+        ) {
+          return { ok: false, reason: 'unparseable_paper_page_entry' };
+        }
+        paperPagesItemCount = inlineList.length;
+      } else {
+        subSection = 'pages';
+        subSectionIndent = indent;
+      }
+    } else if (key === 'pageSizes') {
+      if (val) return { ok: false, reason: 'unparseable_page_sizes_entry' };
+      subSection = 'pageSizes';
+      subSectionIndent = indent;
+    }
+  }
+
+  if (
+    parsed.metadata.background.kind === 'paper' &&
+    paperPagesItemCount !== parsed.metadata.background.pages.length
+  ) {
+    return { ok: false, reason: 'unparseable_paper_page_entry' };
+  }
+  if (
+    parsed.metadata.background.kind === 'pdf' &&
+    pageSizesCount !== Object.keys(parsed.metadata.background.pageSizes ?? {}).length
+  ) {
+    return { ok: false, reason: 'unparseable_page_sizes_entry' };
+  }
+
+  // Strictly verify every `pageDates` entry was parsed cleanly (no silent drop).
+  const pdBlock = blocksByKey.get('pageDates');
+  if (pdBlock) {
+    const firstVal = pdBlock[0]?.slice(pdBlock[0].indexOf(':') + 1).trim();
+    if (firstVal) return { ok: false, reason: 'unparseable_page_dates_entry' };
+    let childIndent: number | null = null;
+    const seenPdKeys = new Set<string>();
+    for (let i = 1; i < pdBlock.length; i++) {
+      const rawLine = pdBlock[i]!;
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = rawLine.length - rawLine.trimStart().length;
+      if (childIndent === null) childIndent = indent;
+      if (indent < childIndent) return { ok: false, reason: 'unparseable_page_dates_entry' };
+      if (indent > childIndent) continue; // Multi-line pageDateItem fields
+      const colon = trimmed.indexOf(':');
+      if (colon <= 0) return { ok: false, reason: 'unparseable_page_dates_entry' };
+      const k = parseYamlStringScalar(trimmed.slice(0, colon).trim());
+      if (seenPdKeys.has(k) || !parsed.metadata.pageDates?.[k]) {
+        return { ok: false, reason: 'unparseable_page_dates_entry' };
+      }
+      seenPdKeys.add(k);
+    }
+  }
+
+  // Strictly verify every `regionOverrides` entry was parsed cleanly.
+  const roBlock = blocksByKey.get('regionOverrides');
+  if (roBlock) {
+    const firstVal = roBlock[0]?.slice(roBlock[0].indexOf(':') + 1).trim();
+    if (firstVal) return { ok: false, reason: 'unparseable_region_overrides_entry' };
+    let childIndent: number | null = null;
+    const seenRoKeys = new Set<string>();
+    for (let i = 1; i < roBlock.length; i++) {
+      const rawLine = roBlock[i]!;
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = rawLine.length - rawLine.trimStart().length;
+      if (childIndent === null) childIndent = indent;
+      if (indent !== childIndent) return { ok: false, reason: 'unparseable_region_overrides_entry' };
+      const colon = trimmed.indexOf(':');
+      if (colon <= 0) return { ok: false, reason: 'unparseable_region_overrides_entry' };
+      const k = parseYamlStringScalar(trimmed.slice(0, colon).trim());
+      if (seenRoKeys.has(k) || !parsed.metadata.regionOverrides?.[k]) {
+        return { ok: false, reason: 'unparseable_region_overrides_entry' };
+      }
+      seenRoKeys.add(k);
+    }
+  }
+
+  const extraBlocks = new Map<string, string>();
+  for (const key of extraKeyOrder) {
+    const lines = blocksByKey.get(key)!;
+    while (lines.length > 1 && lines[lines.length - 1]!.trim() === '') {
+      lines.pop();
+    }
+    extraBlocks.set(key, lines.join('\n'));
+  }
+
+  return {
+    ok: true,
+    info: {
+      hasBom,
+      eol,
+      metadata: parsed.metadata,
+      hasExplicitFormatVersion: blocksByKey.has(INK_NOTEBOOK_FRONTMATTER_KEY),
+      hasExplicitMinReaderVersion: blocksByKey.has(`${INK_NOTEBOOK_FRONTMATTER_KEY}-min`),
+      topComments,
+      extraBlocks,
+      extraKeyOrder,
+      body: normalized.slice(fmMatch[0].length),
+    },
+  };
+}
+
+interface SplitInkBody {
+  beforeIndex: string;
+  indexBlock: string | null;
+  afterIndex: string;
+  malformed: boolean;
+}
+
+function splitInkBody(bodyRaw: string): SplitInkBody {
+  const norm = bodyRaw.replace(/\r\n/g, '\n');
+  const firstStart = norm.indexOf(INK_PAGES_SECTION_START);
+  const firstEnd = norm.indexOf(INK_PAGES_SECTION_END);
+
+  if (firstStart < 0 && firstEnd < 0) {
+    return {
+      beforeIndex: norm.replace(/[ \t\n]+$/, ''),
+      indexBlock: null,
+      afterIndex: '',
+      malformed: false,
+    };
+  }
+  if (
+    firstStart < 0 ||
+    firstEnd < 0 ||
+    firstEnd < firstStart ||
+    norm.indexOf(INK_PAGES_SECTION_START, firstStart + INK_PAGES_SECTION_START.length) >= 0 ||
+    norm.indexOf(INK_PAGES_SECTION_END, firstEnd + INK_PAGES_SECTION_END.length) >= 0
+  ) {
+    return { beforeIndex: '', indexBlock: null, afterIndex: '', malformed: true };
+  }
+
+  const beforeIndex = norm.slice(0, firstStart).replace(/[ \t\n]+$/, '');
+  const indexBlock = norm.slice(firstStart, firstEnd + INK_PAGES_SECTION_END.length);
+  const afterIndex = norm.slice(firstEnd + INK_PAGES_SECTION_END.length).replace(/^[ \t\n]+/, '').replace(/[ \t\n]+$/, '');
+  return { beforeIndex, indexBlock, afterIndex, malformed: false };
 }
 
 /**
- * PA-300: Deterministic 3-way merge for `.ink.md` manifests during git sync when
- * two devices concurrently update a paper notebook's page list (reorder, add,
- * delete, change template) or the auto-generated `<!-- pa-ink-pages:start -->`
- * index block. Any conflict in user-authored Markdown prose outside the managed
- * markers is strictly declined so human conflict resolution handles it.
+ * Returns `true` when an auto-generated `<!-- pa-ink-pages:start/end -->` block
+ * contains recognized handwriting entries (`<!-- pa-ink:... -->` or plain
+ * recognized text paragraphs) that cannot be reconstructed purely from `.ink/*.json`
+ * page files during git sync (because recognition caches live locally in `dataDir`).
+ */
+export function indexBlockHasRecognizedText(block: string | null): boolean {
+  if (!block) return false;
+  const lines = block.replace(/\r\n/g, '\n').split('\n');
+  let prevWasBullet = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      prevWasBullet = false;
+      continue;
+    }
+    if (trimmed === INK_PAGES_SECTION_START || trimmed === INK_PAGES_SECTION_END) {
+      prevWasBullet = false;
+      continue;
+    }
+    if (/<!--\s*pa-ink:/.test(rawLine)) {
+      return true;
+    }
+    if (/^##\s+/.test(trimmed)) {
+      prevWasBullet = false;
+      continue;
+    }
+    if (rawLine.startsWith('- ')) {
+      prevWasBullet = true;
+      continue;
+    }
+    if (rawLine.startsWith('  ') && prevWasBullet) {
+      // Multi-line text box continuation emitted by `syncInkNotebookDateSectionsInMarkdown`.
+      continue;
+    }
+    // Plain paragraph or unrecognized content (e.g. `recognizedText` fallback).
+    return true;
+  }
+  return false;
+}
+
+function posixBasenameWithoutExt(assetPath: string): string {
+  const clean = assetPath.replace(/\\/g, '/');
+  const slash = clean.lastIndexOf('/');
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  return base.replace(/\.[^.]+$/, '');
+}
+
+/**
+ * Shared pure summary builder turning one parsed `.ink/*.json` page + notebook
+ * metadata into an `InkNotebookPageMarkdownSummary` for the `.ink.md` index
+ * block. Returns `null` for orphaned paper page files not present in `background.pages`.
+ */
+export function buildInkNotebookPageMarkdownSummary(opts: {
+  page: number;
+  pageKey?: string;
+  pageData: InkNotebookPageData;
+  background: InkNotebookBackground;
+  pageDates?: Readonly<Record<string, InkNotebookPageDate>>;
+  recognizedGroups?: readonly InkRecognizedMarkdownLine[];
+}): InkNotebookPageMarkdownSummary | null {
+  const { pageData, background, pageDates = {}, recognizedGroups = [] } = opts;
+  const stickerNames = (pageData.stickers ?? []).map(
+    (s) => s.name || posixBasenameWithoutExt(s.assetPath),
+  );
+  const textBoxes = (pageData.textBoxes ?? []).map((tb) => tb.text);
+
+  let resolvedPageNum = opts.page;
+  let resolvedPageDate: InkNotebookPageDate | null = pageDates[String(opts.page)] ?? null;
+  if (background.kind === 'planner' && opts.pageKey) {
+    const parsedDate = parsePlannerDateKey(opts.pageKey, background.weekStart);
+    if (parsedDate) {
+      resolvedPageDate = {
+        kind: parsedDate.kind,
+        date: parsedDate.date,
+        startDate: parsedDate.startDate,
+        endDate: parsedDate.endDate,
+        label: parsedDate.label,
+        source: 'rule',
+      };
+    }
+  } else if (background.kind === 'paper' && opts.pageKey) {
+    const idx = background.pages.findIndex((p) => p.id === opts.pageKey);
+    if (idx < 0) return null; // Orphaned file for deleted page
+    resolvedPageNum = idx + 1;
+    resolvedPageDate = pageDates[String(resolvedPageNum)] ?? null;
+  }
+
+  return {
+    page: resolvedPageNum,
+    ...(opts.pageKey ? { pageKey: opts.pageKey } : {}),
+    pageDate: resolvedPageDate,
+    strokeCount: pageData.strokes.length,
+    stickerNames,
+    textBoxes,
+    ...(recognizedGroups.length > 0 ? { recognizedGroups } : {}),
+  };
+}
+
+/**
+ * PA-300: Deterministic, lossless 3-way merge for `.ink.md` manifests during git sync.
+ *
+ * Safety invariants (any violation returns `{ ok: false, reason }` so PA-190 pauses safely):
+ * 1. Every frontmatter field is 3-way merged individually: `pa-ink-notebook` (`formatVersion`),
+ *    `pa-ink-notebook-min` (`minReaderVersion`), `datesConfirmed`, `pageDates` (per page key),
+ *    `regionOverrides` (per page key), `background`, top-level comments, and all unrecognised
+ *    custom frontmatter keys (per key). Conflicting edits to the same field/key are declined.
+ * 2. Non-paper backgrounds (`pdf` and `planner`) are declined unless `ours` and `theirs` have
+ *    identical backgrounds (background-free diff or identical change).
+ * 3. Paper backgrounds (`kind: 'paper'`) 3-way merge `defaultTemplate`, `defaultSize`, page
+ *    deletions (declining delete-vs-modify), non-conflicting reorders (declining concurrent
+ *    conflicting reorders), page additions (declining case-insensitive ID collisions), and
+ *    per-page `template`/`size` (declining same-field conflicts).
+ * 4. User-authored Markdown prose before and after `<!-- pa-ink-pages:start/end -->` is 3-way
+ *    merged strictly; conflicting prose edits are declined.
+ * 5. The auto-generated `<!-- pa-ink-pages:start/end -->` index block is never silently dropped:
+ *    if both sides changed it differently (or frontmatter reordered paper pages / updated
+ *    `pageDates` against an existing block), the merge is declined unless `allowRebuildManagedIndex`
+ *    is set by the caller AND neither side's block contains unrebuildable recognized handwriting
+ *    entries (`<!-- pa-ink:... -->` / plain recognized text).
  */
 export function mergeInkNotebookManifests(opts: {
   oursRaw: string | null;
   theirsRaw: string | null;
   baseRaw: string | null;
+  /** Set `true` ONLY when caller will rebuild `<!-- pa-ink-pages:start/end -->` from merged `.ink/*.json` files whenever `needsIndexRebuild` is returned. */
+  allowRebuildManagedIndex?: boolean;
+  /** Set `true` when companion `.ink/*.json` files were concurrently modified/merged so the caller must refresh the index block. */
+  forceRebuildManagedIndex?: boolean;
 }): InkNotebookManifestMergeResult {
   const { oursRaw, theirsRaw, baseRaw } = opts;
   if (oursRaw === null || theirsRaw === null || baseRaw === null) {
     return { ok: false, reason: 'missing_manifest_version' };
   }
 
-  const oursParsed = parseInkNotebookFrontmatter(oursRaw);
-  const theirsParsed = parseInkNotebookFrontmatter(theirsRaw);
-  const baseParsed = parseInkNotebookFrontmatter(baseRaw);
-  if (!oursParsed.ok || !theirsParsed.ok || !baseParsed.ok) {
-    return { ok: false, reason: 'invalid_manifest_frontmatter' };
+  const baseInspected = inspectManifestFrontmatter(baseRaw);
+  const oursInspected = inspectManifestFrontmatter(oursRaw);
+  const theirsInspected = inspectManifestFrontmatter(theirsRaw);
+  if (!baseInspected.ok) return baseInspected;
+  if (!oursInspected.ok) return oursInspected;
+  if (!theirsInspected.ok) return theirsInspected;
+
+  const baseInfo = baseInspected.info;
+  const oursInfo = oursInspected.info;
+  const theirsInfo = theirsInspected.info;
+
+  const baseMeta = baseInfo.metadata;
+  const oursMeta = oursInfo.metadata;
+  const theirsMeta = theirsInfo.metadata;
+
+  // 1. 3-way merge format versions & reader compatibility
+  const formatVerMerged = mergeThreeWayScalar(
+    baseInfo.hasExplicitFormatVersion ? baseMeta.formatVersion : undefined,
+    oursInfo.hasExplicitFormatVersion ? oursMeta.formatVersion : undefined,
+    theirsInfo.hasExplicitFormatVersion ? theirsMeta.formatVersion : undefined,
+    'format_version_conflict',
+  );
+  if (!formatVerMerged.ok) return formatVerMerged;
+
+  const minReaderMerged = mergeThreeWayScalar(
+    baseInfo.hasExplicitMinReaderVersion ? baseMeta.minReaderVersion : undefined,
+    oursInfo.hasExplicitMinReaderVersion ? oursMeta.minReaderVersion : undefined,
+    theirsInfo.hasExplicitMinReaderVersion ? theirsMeta.minReaderVersion : undefined,
+    'min_reader_version_conflict',
+  );
+  if (!minReaderMerged.ok) return minReaderMerged;
+
+  const mergedFormatVersion = formatVerMerged.value ?? INK_NOTEBOOK_SUPPORTED_VERSION;
+  const mergedMinReaderVersion = minReaderMerged.value ?? '1.0';
+  if (
+    readerTier(INK_NOTEBOOK_SUPPORTED_VERSION, mergedFormatVersion, mergedMinReaderVersion) === 'refuse'
+  ) {
+    return { ok: false, reason: 'unsupported_format_version' };
   }
 
-  const oursBg = oursParsed.metadata.background;
-  const theirsBg = theirsParsed.metadata.background;
-  const baseBg = baseParsed.metadata.background;
+  // 2. 3-way merge `datesConfirmed`, `pageDates` (per key), `regionOverrides` (per page key)
+  const datesConfirmedMerged = mergeThreeWayScalar(
+    baseMeta.datesConfirmed,
+    oursMeta.datesConfirmed,
+    theirsMeta.datesConfirmed,
+    'dates_confirmed_conflict',
+  );
+  if (!datesConfirmedMerged.ok) return datesConfirmedMerged;
+
+  const pageDatesMerged = mergeThreeWayRecord(
+    baseMeta.pageDates,
+    oursMeta.pageDates,
+    theirsMeta.pageDates,
+    'page_dates_conflict',
+  );
+  if (!pageDatesMerged.ok) return pageDatesMerged;
+
+  const regionOverridesMerged = mergeThreeWayRecord(
+    baseMeta.regionOverrides,
+    oursMeta.regionOverrides,
+    theirsMeta.regionOverrides,
+    'region_overrides_conflict',
+  );
+  if (!regionOverridesMerged.ok) return regionOverridesMerged;
+
+  // 3. 3-way merge top-level comments and all unrecognised custom frontmatter keys
+  const commentsMerged = mergeThreeWayScalar(
+    baseInfo.topComments,
+    oursInfo.topComments,
+    theirsInfo.topComments,
+    'frontmatter_comment_conflict',
+  );
+  if (!commentsMerged.ok) return commentsMerged;
+
+  const allExtraKeysOrdered: string[] = [];
+  const seenExtraKeys = new Set<string>();
+  for (const k of baseInfo.extraKeyOrder) {
+    if (!seenExtraKeys.has(k)) {
+      seenExtraKeys.add(k);
+      allExtraKeysOrdered.push(k);
+    }
+  }
+  const newlyAddedExtraKeys: string[] = [];
+  for (const k of [...oursInfo.extraKeyOrder, ...theirsInfo.extraKeyOrder]) {
+    if (!seenExtraKeys.has(k)) {
+      seenExtraKeys.add(k);
+      newlyAddedExtraKeys.push(k);
+    }
+  }
+  newlyAddedExtraKeys.sort(compareAscii);
+  allExtraKeysOrdered.push(...newlyAddedExtraKeys);
+
+  const mergedExtraBlocks: string[] = [];
+  for (const k of allExtraKeysOrdered) {
+    const res = mergeThreeWayScalar(
+      baseInfo.extraBlocks.get(k),
+      oursInfo.extraBlocks.get(k),
+      theirsInfo.extraBlocks.get(k),
+      'unknown_frontmatter_key_conflict',
+    );
+    if (!res.ok) return res;
+    if (res.value !== undefined) {
+      mergedExtraBlocks.push(res.value);
+    }
+  }
+
+  // 4. 3-way merge `background`
+  const baseBg = baseMeta.background;
+  const oursBg = oursMeta.background;
+  const theirsBg = theirsMeta.background;
   if (oursBg.kind !== theirsBg.kind || oursBg.kind !== baseBg.kind) {
     return { ok: false, reason: 'background_kind_changed' };
   }
 
-  // Never auto-merge conflicting edits to user prose outside the managed index block.
-  const baseUserBody = stripInkPagesManagedBlock(extractInkBody(baseRaw));
-  const oursUserBody = stripInkPagesManagedBlock(extractInkBody(oursRaw));
-  const theirsUserBody = stripInkPagesManagedBlock(extractInkBody(theirsRaw));
-  const oursChangedBody = oursUserBody !== baseUserBody;
-  const theirsChangedBody = theirsUserBody !== baseUserBody;
-  if (oursChangedBody && theirsChangedBody && oursUserBody !== theirsUserBody) {
-    return { ok: false, reason: 'user_markdown_body_conflict' };
-  }
+  let mergedBg: InkNotebookBackground;
+  let paperOrderOrPagesChanged = false;
 
-  // Start from whichever side changed user prose (or ours if identical).
-  let mergedDoc = theirsChangedBody && !oursChangedBody ? theirsRaw : oursRaw;
+  if (oursBg.kind !== 'paper' || theirsBg.kind !== 'paper' || baseBg.kind !== 'paper') {
+    // Non-paper backgrounds (`pdf` or `planner`): decline unless identical / background-free.
+    if (!deepEqualCanonical(oursBg, theirsBg)) {
+      return { ok: false, reason: 'non_paper_background_changed' };
+    }
+    mergedBg = oursBg;
+  } else {
+    const defTemplateMerged = mergeThreeWayScalar(
+      baseBg.defaultTemplate,
+      oursBg.defaultTemplate,
+      theirsBg.defaultTemplate,
+      'paper_default_template_conflict',
+    );
+    if (!defTemplateMerged.ok) return defTemplateMerged;
 
-  if (oursBg.kind === 'paper' && theirsBg.kind === 'paper' && baseBg.kind === 'paper') {
-    const baseById = new Map(baseBg.pages.map((p) => [p.id, p]));
-    const oursById = new Map(oursBg.pages.map((p) => [p.id, p]));
-    const theirsById = new Map(theirsBg.pages.map((p) => [p.id, p]));
+    const defSizeMerged = mergeThreeWayScalar(
+      baseBg.defaultSize,
+      oursBg.defaultSize,
+      theirsBg.defaultSize,
+      'paper_default_size_conflict',
+    );
+    if (!defSizeMerged.ok) return defSizeMerged;
 
+    const mapUniquePages = (
+      pages: readonly InkPaperPageEntry[],
+    ): Map<string, InkPaperPageEntry> | null => {
+      const m = new Map<string, InkPaperPageEntry>();
+      const lowerSeen = new Set<string>();
+      for (const p of pages) {
+        const lk = p.id.toLowerCase();
+        if (lowerSeen.has(lk)) return null;
+        lowerSeen.add(lk);
+        m.set(p.id, p);
+      }
+      return m;
+    };
+
+    const baseById = mapUniquePages(baseBg.pages);
+    const oursById = mapUniquePages(oursBg.pages);
+    const theirsById = mapUniquePages(theirsBg.pages);
+    if (!baseById || !oursById || !theirsById) {
+      return { ok: false, reason: 'duplicate_paper_page_id' };
+    }
+
+    // Check deletions and guard against delete-vs-modify conflicts
     const deletedIds = new Set<string>();
-    for (const id of baseById.keys()) {
-      if (!oursById.has(id) || !theirsById.has(id)) {
+    let oursDeletedAny = false;
+    let theirsDeletedAny = false;
+    for (const [id, bEntry] of baseById) {
+      const inOurs = oursById.has(id);
+      const inTheirs = theirsById.has(id);
+      if (!inOurs && !inTheirs) {
         deletedIds.add(id);
+        oursDeletedAny = true;
+        theirsDeletedAny = true;
+      } else if (!inOurs && inTheirs) {
+        if (!deepEqualCanonical(theirsById.get(id), bEntry)) {
+          return { ok: false, reason: 'paper_page_delete_modify_conflict' };
+        }
+        deletedIds.add(id);
+        oursDeletedAny = true;
+      } else if (inOurs && !inTheirs) {
+        if (!deepEqualCanonical(oursById.get(id), bEntry)) {
+          return { ok: false, reason: 'paper_page_delete_modify_conflict' };
+        }
+        deletedIds.add(id);
+        theirsDeletedAny = true;
       }
     }
 
@@ -2019,8 +2642,6 @@ export function mergeInkNotebookManifests(opts: {
     const oursReordered = JSON.stringify(oursSurviving) !== JSON.stringify(baseSurviving);
     const theirsReordered = JSON.stringify(theirsSurviving) !== JSON.stringify(baseSurviving);
 
-    // Choose surviving base order: the side that reordered wins; if both reordered
-    // identically either works; if both reordered differently, decline cleanly.
     let orderedIds: string[];
     if (oursReordered && theirsReordered && JSON.stringify(oursSurviving) !== JSON.stringify(theirsSurviving)) {
       return { ok: false, reason: 'concurrent_conflicting_page_reorder' };
@@ -2030,17 +2651,38 @@ export function mergeInkNotebookManifests(opts: {
       orderedIds = [...oursSurviving];
     }
 
-    // Append newly added pages from ours, then theirs (sorted deterministically by id for tie-free commutativity)
-    const addedIds: string[] = [];
-    const seen = new Set(orderedIds);
-    for (const p of [...oursBg.pages, ...theirsBg.pages]) {
-      if (!baseById.has(p.id) && !seen.has(p.id)) {
-        seen.add(p.id);
-        addedIds.push(p.id);
+    const addedByOurs = oursBg.pages.map((p) => p.id).filter((id) => !baseById.has(id));
+    const addedByTheirs = theirsBg.pages.map((p) => p.id).filter((id) => !baseById.has(id));
+
+    // Reject case-insensitive collisions across surviving + added page IDs
+    const lowerMap = new Map<string, string>();
+    for (const id of [...orderedIds, ...addedByOurs, ...addedByTheirs]) {
+      const lk = id.toLowerCase();
+      const prev = lowerMap.get(lk);
+      if (prev && prev !== id) {
+        return { ok: false, reason: 'case_insensitive_page_id_collision' };
       }
+      lowerMap.set(lk, id);
     }
-    addedIds.sort(compareAscii);
-    const finalIds = [...orderedIds, ...addedIds];
+
+    let finalIds: string[];
+    if (!theirsReordered && addedByTheirs.length === 0 && !theirsDeletedAny) {
+      finalIds = oursBg.pages.map((p) => p.id);
+    } else if (!oursReordered && addedByOurs.length === 0 && !oursDeletedAny) {
+      finalIds = theirsBg.pages.map((p) => p.id);
+    } else {
+      const addedUnique: string[] = [];
+      const seen = new Set(orderedIds);
+      for (const id of [...addedByOurs, ...addedByTheirs]) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          addedUnique.push(id);
+        }
+      }
+      addedUnique.sort(compareAscii);
+      finalIds = [...orderedIds, ...addedUnique];
+    }
+
     if (finalIds.length === 0) {
       return { ok: false, reason: 'all_pages_deleted' };
     }
@@ -2051,14 +2693,32 @@ export function mergeInkNotebookManifests(opts: {
       const o = oursById.get(id);
       const t = theirsById.get(id);
       if (o && t) {
-        const oChanged = !paperPageEntryEqual(o, b);
-        const tChanged = !paperPageEntryEqual(t, b);
-        if (oChanged && !tChanged) mergedPages.push(o);
-        else if (tChanged && !oChanged) mergedPages.push(t);
-        else if (paperPageEntryEqual(o, t)) mergedPages.push(o);
-        else {
-          // Both changed the same page's template/size differently -> deterministic tie-break
-          mergedPages.push(JSON.stringify(o) >= JSON.stringify(t) ? o : t);
+        if (!b) {
+          // Both sides independently added the exact same page id -> must match identically
+          if (!deepEqualCanonical(o, t)) {
+            return { ok: false, reason: 'paper_page_entry_conflict' };
+          }
+          mergedPages.push(o);
+        } else {
+          const tplMerged = mergeThreeWayScalar(
+            b.template,
+            o.template,
+            t.template,
+            'paper_page_template_conflict',
+          );
+          if (!tplMerged.ok) return tplMerged;
+          const szMerged = mergeThreeWayScalar(
+            b.size,
+            o.size,
+            t.size,
+            'paper_page_size_conflict',
+          );
+          if (!szMerged.ok) return szMerged;
+          mergedPages.push({
+            id,
+            ...(tplMerged.value !== undefined ? { template: tplMerged.value } : {}),
+            ...(szMerged.value !== undefined ? { size: szMerged.value } : {}),
+          });
         }
       } else if (o) {
         mergedPages.push(o);
@@ -2067,24 +2727,171 @@ export function mergeInkNotebookManifests(opts: {
       }
     }
 
-    const mergedBg: InkNotebookPaperBackground = {
+    mergedBg = {
       kind: 'paper',
-      defaultTemplate:
-        theirsBg.defaultTemplate !== baseBg.defaultTemplate && oursBg.defaultTemplate === baseBg.defaultTemplate
-          ? theirsBg.defaultTemplate
-          : oursBg.defaultTemplate,
-      defaultSize:
-        JSON.stringify(theirsBg.defaultSize) !== JSON.stringify(baseBg.defaultSize) &&
-        JSON.stringify(oursBg.defaultSize) === JSON.stringify(baseBg.defaultSize)
-          ? theirsBg.defaultSize
-          : oursBg.defaultSize,
+      defaultTemplate: defTemplateMerged.value,
+      defaultSize: defSizeMerged.value,
       pageCount: mergedPages.length,
       pages: mergedPages,
     };
-    mergedDoc = spliceInkNotebookFrontmatter(mergedDoc, { background: mergedBg });
+
+    const baseIds = baseBg.pages.map((p) => p.id);
+    paperOrderOrPagesChanged = JSON.stringify(finalIds) !== JSON.stringify(baseIds);
   }
 
-  return { ok: true, serialized: mergedDoc };
+  // 5. 3-way merge Markdown body (user prose before/after + managed index block)
+  const baseBody = splitInkBody(baseInfo.body);
+  const oursBody = splitInkBody(oursInfo.body);
+  const theirsBody = splitInkBody(theirsInfo.body);
+  if (baseBody.malformed || oursBody.malformed || theirsBody.malformed) {
+    return { ok: false, reason: 'malformed_index_markers' };
+  }
+
+  const beforeMerged = mergeThreeWayScalar(
+    baseBody.beforeIndex,
+    oursBody.beforeIndex,
+    theirsBody.beforeIndex,
+    'user_markdown_body_conflict',
+  );
+  if (!beforeMerged.ok) return beforeMerged;
+
+  const afterMerged = mergeThreeWayScalar(
+    baseBody.afterIndex,
+    oursBody.afterIndex,
+    theirsBody.afterIndex,
+    'user_markdown_body_conflict',
+  );
+  if (!afterMerged.ok) return afterMerged;
+
+  const oursIndexChanged = oursBody.indexBlock !== baseBody.indexBlock;
+  const theirsIndexChanged = theirsBody.indexBlock !== baseBody.indexBlock;
+  const indexConflicted =
+    oursIndexChanged && theirsIndexChanged && oursBody.indexBlock !== theirsBody.indexBlock;
+
+  const winningIndexBlock = indexConflicted
+    ? oursBody.indexBlock
+    : theirsIndexChanged && !oursIndexChanged
+      ? theirsBody.indexBlock
+      : oursBody.indexBlock;
+
+  const hasAnyIndexOrCompanion =
+    baseBody.indexBlock !== null ||
+    oursBody.indexBlock !== null ||
+    theirsBody.indexBlock !== null ||
+    Boolean(opts.forceRebuildManagedIndex);
+
+  // Detect whether frontmatter changes (paper page reorder/delete or pageDates edits)
+  // invalidate an existing index block written without those changes.
+  const oursChangedPageDates = !deepEqualCanonical(oursMeta.pageDates, baseMeta.pageDates);
+  const theirsChangedPageDates = !deepEqualCanonical(theirsMeta.pageDates, baseMeta.pageDates);
+  const oursChangedPaperOrder =
+    oursBg.kind === 'paper' &&
+    baseBg.kind === 'paper' &&
+    JSON.stringify(oursBg.pages.map((p) => p.id)) !== JSON.stringify(baseBg.pages.map((p) => p.id));
+  const theirsChangedPaperOrder =
+    theirsBg.kind === 'paper' &&
+    baseBg.kind === 'paper' &&
+    JSON.stringify(theirsBg.pages.map((p) => p.id)) !== JSON.stringify(baseBg.pages.map((p) => p.id));
+
+  const indexNeedsHeadingRefresh =
+    hasAnyIndexOrCompanion &&
+    ((oursChangedPageDates && theirsIndexChanged) ||
+      (theirsChangedPageDates && oursIndexChanged) ||
+      (oursChangedPageDates && theirsChangedPageDates) ||
+      (oursChangedPaperOrder && theirsIndexChanged) ||
+      (theirsChangedPaperOrder && oursIndexChanged) ||
+      (paperOrderOrPagesChanged && (oursBody.indexBlock !== null || theirsBody.indexBlock !== null)) ||
+      (pageDatesMerged.changed && (oursBody.indexBlock !== null || theirsBody.indexBlock !== null)));
+
+  const needsIndexRebuild =
+    indexConflicted || indexNeedsHeadingRefresh || Boolean(opts.forceRebuildManagedIndex);
+
+  if (needsIndexRebuild) {
+    if (
+      indexBlockHasRecognizedText(oursBody.indexBlock) ||
+      indexBlockHasRecognizedText(theirsBody.indexBlock)
+    ) {
+      return { ok: false, reason: 'managed_index_has_recognized_text' };
+    }
+    if (!opts.allowRebuildManagedIndex) {
+      return {
+        ok: false,
+        reason: indexConflicted
+          ? 'managed_index_block_conflict'
+          : 'managed_index_requires_rebuild',
+      };
+    }
+  }
+
+  // 6. Reconstruct frontmatter deterministically from EVERY merged field
+  const eol = oursInfo.eol;
+  const fmLines: string[] = [];
+  for (const comment of commentsMerged.value) {
+    fmLines.push(comment);
+  }
+  if (formatVerMerged.value !== undefined || oursInfo.hasExplicitFormatVersion || theirsInfo.hasExplicitFormatVersion) {
+    fmLines.push(`${INK_NOTEBOOK_FRONTMATTER_KEY}: ${JSON.stringify(mergedFormatVersion)}`);
+  }
+  if (minReaderMerged.value !== undefined || oursInfo.hasExplicitMinReaderVersion || theirsInfo.hasExplicitMinReaderVersion) {
+    fmLines.push(`${INK_NOTEBOOK_FRONTMATTER_KEY}-min: ${JSON.stringify(mergedMinReaderVersion)}`);
+  }
+  fmLines.push(...serializeBackgroundYamlLines(mergedBg));
+
+  if (datesConfirmedMerged.value !== undefined) {
+    fmLines.push(`datesConfirmed: ${datesConfirmedMerged.value ? 'true' : 'false'}`);
+  }
+  if (pageDatesMerged.value && Object.keys(pageDatesMerged.value).length > 0) {
+    fmLines.push('pageDates:');
+    for (const k of Object.keys(pageDatesMerged.value).sort((a, b) => Number(a) - Number(b))) {
+      fmLines.push(`  "${k}": ${JSON.stringify(pageDatesMerged.value[k])}`);
+    }
+  }
+  if (regionOverridesMerged.value && Object.keys(regionOverridesMerged.value).length > 0) {
+    fmLines.push('regionOverrides:');
+    for (const k of Object.keys(regionOverridesMerged.value).sort(compareAscii)) {
+      const list = regionOverridesMerged.value[k];
+      if (list && list.length > 0) {
+        fmLines.push(`  "${k}": ${JSON.stringify(list)}`);
+      }
+    }
+  }
+  for (const extraBlock of mergedExtraBlocks) {
+    fmLines.push(...extraBlock.split('\n'));
+  }
+
+  // Reconstruct body preserving user prose before/after and index block
+  const beforeOut = beforeMerged.value.replace(/\n/g, eol);
+  const afterOut = afterMerged.value.replace(/\n/g, eol);
+  const idxOut = winningIndexBlock ? winningIndexBlock.replace(/\n/g, eol) : null;
+
+  let bodyOut: string;
+  if (idxOut) {
+    const prefix = beforeOut ? `${beforeOut}${eol}${eol}` : '';
+    bodyOut = afterOut
+      ? `${prefix}${idxOut}${eol}${eol}${afterOut}${eol}`
+      : `${prefix}${idxOut}${eol}`;
+  } else if (afterOut) {
+    bodyOut = beforeOut ? `${beforeOut}${eol}${eol}${afterOut}${eol}` : `${afterOut}${eol}`;
+  } else {
+    bodyOut = beforeOut ? `${beforeOut}${eol}` : '';
+  }
+
+  const serialized = `${oursInfo.hasBom ? '\uFEFF' : ''}---${eol}${fmLines.join(eol)}${eol}---${eol}${bodyOut}`;
+  const mergedMetadata: InkNotebookMetadata = {
+    formatVersion: mergedFormatVersion,
+    minReaderVersion: mergedMinReaderVersion,
+    background: mergedBg,
+    ...(datesConfirmedMerged.value !== undefined ? { datesConfirmed: datesConfirmedMerged.value } : {}),
+    ...(pageDatesMerged.value ? { pageDates: pageDatesMerged.value } : {}),
+    ...(regionOverridesMerged.value ? { regionOverrides: regionOverridesMerged.value } : {}),
+  };
+
+  return {
+    ok: true,
+    serialized,
+    metadata: mergedMetadata,
+    needsIndexRebuild,
+  };
 }
 
 // ---------------------------------------------------------------------------
