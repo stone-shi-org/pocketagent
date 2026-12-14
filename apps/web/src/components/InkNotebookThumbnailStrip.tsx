@@ -1,37 +1,59 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  generatePaperPageSpec,
+  generatePlannerPageSpec,
   pageSizeForNotebookPage,
+  paperTemplateForNotebookPage,
+  parsePlannerDateKey,
+  type InkNotebookBackground,
   type InkNotebookPageDate,
-  type InkNotebookPdfBackground,
+  type InkPaperTemplate,
+  type TemplateDrawOp,
 } from '@pocketagent/protocol';
 import {
   PdfCanvasLruCache,
   pdfRenderCacheKey,
   type PdfDocumentProxy,
 } from '../notes/pdf-loader.js';
+import { renderTemplateDrawOpsToCanvas } from '../notes/template-renderer.js';
 
 /**
- * PA-296 (Epic PA-295, Ink Notebooks 1): Virtualized lazy-rendered page
- * thumbnail strip for navigating 500+ page planners smoothly without rendering
- * off-screen pages.
+ * PA-296 / PA-300: Virtualized lazy-rendered page thumbnail strip supporting:
+ * - PDF-backed notebooks (lazy pdf.js thumbnails, Inked only filter)
+ * - Generated planner notebooks (active year + 12 months + written date pages)
+ * - Blank/paper notebooks (vector thumbnails + add/duplicate/reorder/delete/template controls)
  */
 
 const THUMB_WIDTH_PX = 104;
 const THUMB_ITEM_GAP_PX = 10;
 const THUMB_LABEL_H_PX = 20;
+const PAPER_ACTIONS_H_PX = 24;
 
 export interface InkNotebookThumbnailStripProps {
-  background: InkNotebookPdfBackground;
+  background: InkNotebookBackground;
   pdfDoc: PdfDocumentProxy | null;
   currentPage: number;
   writtenPages: ReadonlySet<number>;
+  /** PA-300: Set of written non-numeric pageKeys (planner date keys or paper page IDs). */
+  writtenPageKeys?: ReadonlySet<string>;
+  /** PA-300: Active planner dateKey (for `kind === 'planner'`). */
+  currentDateKey?: string;
   inkedOnly?: boolean;
   pageDates?: Readonly<Record<string, InkNotebookPageDate>>;
   onToggleInkedOnly?: () => void;
   onSelectPage: (page: number) => void;
+  onSelectDateKey?: (dateKey: string) => void;
+  /** PA-300: Paper notebook page management callbacks. */
+  paperBusy?: boolean;
+  onAddPaperPage?: (afterPageId?: string) => void;
+  onDuplicatePaperPage?: (pageId: string) => void;
+  onDeletePaperPage?: (pageId: string) => void;
+  onMovePaperPage?: (pageId: string, delta: -1 | 1) => void;
+  onReorderPaperPages?: (pageIds: string[]) => void;
+  onChangePaperTemplate?: (pageId: string, template: InkPaperTemplate) => void;
 }
 
-const ThumbnailItem = memo(function ThumbnailItem({
+const PdfThumbnailItem = memo(function PdfThumbnailItem({
   pageNumber,
   thumbWidthPx,
   thumbHeightPx,
@@ -159,27 +181,352 @@ const ThumbnailItem = memo(function ThumbnailItem({
   );
 });
 
+const VectorThumbnailCanvas = memo(function VectorThumbnailCanvas({
+  widthPt,
+  heightPt,
+  thumbWidthPx,
+  thumbHeightPx,
+  drawOps,
+}: {
+  widthPt: number;
+  heightPt: number;
+  thumbWidthPx: number;
+  thumbHeightPx: number;
+  drawOps: readonly TemplateDrawOp[];
+}): JSX.Element {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5);
+    const pw = Math.max(1, Math.round(thumbWidthPx * dpr));
+    const ph = Math.max(1, Math.round(thumbHeightPx * dpr));
+    canvas.width = pw;
+    canvas.height = ph;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pw, ph);
+    renderTemplateDrawOpsToCanvas(ctx, drawOps, pw / Math.max(1, widthPt), ph / Math.max(1, heightPt));
+  }, [widthPt, heightPt, thumbWidthPx, thumbHeightPx, drawOps]);
+
+  return <canvas ref={canvasRef} className="ink-nb-thumb-canvas" />;
+});
+
 export function InkNotebookThumbnailStrip({
   background,
   pdfDoc,
   currentPage,
   writtenPages,
+  writtenPageKeys,
+  currentDateKey,
   inkedOnly = false,
   pageDates,
   onToggleInkedOnly,
   onSelectPage,
+  onSelectDateKey,
+  paperBusy = false,
+  onAddPaperPage,
+  onDuplicatePaperPage,
+  onDeletePaperPage,
+  onMovePaperPage,
+  onReorderPaperPages,
 }: InkNotebookThumbnailStripProps): JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const thumbCacheRef = useRef<PdfCanvasLruCache | null>(null);
   if (!thumbCacheRef.current) {
     thumbCacheRef.current = new PdfCanvasLruCache({ maxEntries: 48, maxPixels: 6_000_000 });
   }
+  const [dragPageId, setDragPageId] = useState<string | null>(null);
 
   useEffect(() => {
     const cache = thumbCacheRef.current;
     return () => cache?.clear();
   }, [pdfDoc]);
 
+  // -------------------------------------------------------------------------
+  // Generated planner thumbnail strip: Year + 12 Months + Written date keys
+  if (background.kind === 'planner') {
+    const activeYear =
+      currentDateKey && /^\d{4}/.test(currentDateKey)
+        ? Number(currentDateKey.slice(0, 4))
+        : background.startYear;
+    const [wPt, hPt] = background.defaultSize;
+    const thumbH = Math.max(48, Math.min(120, Math.round((hPt / Math.max(1, wPt)) * THUMB_WIDTH_PX)));
+
+    const plannerKeys: string[] = inkedOnly
+      ? [...(writtenPageKeys ?? [])].sort()
+      : [
+          String(activeYear),
+          ...Array.from({ length: 12 }, (_, i) => `${activeYear}-${String(i + 1).padStart(2, '0')}`),
+          ...[...(writtenPageKeys ?? [])]
+            .filter((k) => k !== String(activeYear) && !/^\d{4}-\d{2}$/.test(k))
+            .sort(),
+        ];
+
+    return (
+      <aside className="ink-nb-thumb-strip" aria-label="Planner pages">
+        {onToggleInkedOnly && (
+          <div className="ink-nb-thumb-filter">
+            <button
+              type="button"
+              className={`notes-btn small${inkedOnly ? ' active' : ''}`}
+              data-testid="ink-nb-inked-only-toggle"
+              aria-pressed={inkedOnly}
+              onClick={onToggleInkedOnly}
+            >
+              Written ({writtenPageKeys?.size ?? 0})
+            </button>
+          </div>
+        )}
+        {plannerKeys.length === 0 ? (
+          <div className="ink-nb-thumb-empty">No written pages yet.</div>
+        ) : (
+          <div className="ink-nb-thumb-list">
+            {plannerKeys.map((key) => {
+              const parsed = parsePlannerDateKey(key, background.weekStart);
+              if (!parsed) return null;
+              const spec = generatePlannerPageSpec(key, {
+                template: background.template,
+                weekStart: background.weekStart,
+                widthPt: wPt,
+                heightPt: hPt,
+              });
+              const hasInk = Boolean(writtenPageKeys?.has(key));
+              const isCurrent = currentDateKey === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={`ink-nb-thumb-item static${isCurrent ? ' active' : ''}`}
+                  data-thumb-date-key={key}
+                  aria-current={isCurrent ? 'page' : undefined}
+                  onClick={() => onSelectDateKey?.(key)}
+                >
+                  <div
+                    className="ink-nb-thumb-frame"
+                    style={{ width: `${THUMB_WIDTH_PX}px`, height: `${thumbH}px` }}
+                  >
+                    <VectorThumbnailCanvas
+                      widthPt={wPt}
+                      heightPt={hPt}
+                      thumbWidthPx={THUMB_WIDTH_PX}
+                      thumbHeightPx={thumbH}
+                      drawOps={spec.drawOps}
+                    />
+                    {hasInk && (
+                      <span className="ink-nb-thumb-ink-dot" title="Page has ink" aria-label="Has ink" />
+                    )}
+                  </div>
+                  <span className="ink-nb-thumb-label">{key}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </aside>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Blank / Paper notebook thumbnail strip with add / duplicate / reorder / delete
+  if (background.kind === 'paper') {
+    const pages = background.pages;
+    const displayed = inkedOnly
+      ? pages.map((entry, idx) => ({ entry, pageNumber: idx + 1 })).filter((it) => writtenPageKeys?.has(it.entry.id))
+      : pages.map((entry, idx) => ({ entry, pageNumber: idx + 1 }));
+
+    const handleDropOn = (targetPageId: string) => {
+      if (!dragPageId || dragPageId === targetPageId || !onReorderPaperPages) return;
+      const ids = pages.map((p) => p.id);
+      const fromIdx = ids.indexOf(dragPageId);
+      const toIdx = ids.indexOf(targetPageId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const next = [...ids];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved!);
+      setDragPageId(null);
+      onReorderPaperPages(next);
+    };
+
+    return (
+      <aside className="ink-nb-thumb-strip" aria-label="Paper pages" data-testid="ink-nb-paper-thumbs">
+        <div className="ink-nb-thumb-filter">
+          {onAddPaperPage && (
+            <button
+              type="button"
+              className="notes-btn small primary"
+              disabled={paperBusy}
+              data-testid="ink-nb-thumb-add-page"
+              onClick={() => onAddPaperPage(pages[currentPage - 1]?.id)}
+            >
+              + Page
+            </button>
+          )}
+          {onToggleInkedOnly && (
+            <button
+              type="button"
+              className={`notes-btn small${inkedOnly ? ' active' : ''}`}
+              data-testid="ink-nb-inked-only-toggle"
+              aria-pressed={inkedOnly}
+              onClick={onToggleInkedOnly}
+            >
+              Inked ({writtenPageKeys?.size ?? 0})
+            </button>
+          )}
+        </div>
+        {displayed.length === 0 ? (
+          <div className="ink-nb-thumb-empty">No inked pages yet.</div>
+        ) : (
+          <div className="ink-nb-thumb-list">
+            {displayed.map(({ entry, pageNumber }) => {
+              const [wPt, hPt] = pageSizeForNotebookPage(background, entry.id);
+              const tpl = paperTemplateForNotebookPage(background, entry.id);
+              const thumbH = Math.max(48, Math.min(144, Math.round((hPt / Math.max(1, wPt)) * THUMB_WIDTH_PX)));
+              const spec = generatePaperPageSpec({ template: tpl, widthPt: wPt, heightPt: hPt });
+              const hasInk = Boolean(writtenPageKeys?.has(entry.id));
+              const isCurrent = pageNumber === currentPage;
+
+              return (
+                <div
+                  key={entry.id}
+                  className={`ink-nb-paper-thumb-card${isCurrent ? ' active' : ''}`}
+                  data-paper-page-id={entry.id}
+                  data-thumb-page={pageNumber}
+                  data-paper-template={tpl}
+                  draggable={!paperBusy && !inkedOnly && pages.length > 1}
+                  onDragStart={() => setDragPageId(entry.id)}
+                  onDragOver={(e) => {
+                    if (dragPageId && dragPageId !== entry.id) e.preventDefault();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    handleDropOn(entry.id);
+                  }}
+                  onDragEnd={() => setDragPageId(null)}
+                >
+                  <button
+                    type="button"
+                    className={`ink-nb-thumb-item static${isCurrent ? ' active' : ''}`}
+                    aria-current={isCurrent ? 'page' : undefined}
+                    onClick={() => onSelectPage(pageNumber)}
+                  >
+                    <div
+                      className="ink-nb-thumb-frame"
+                      style={{ width: `${THUMB_WIDTH_PX}px`, height: `${thumbH}px` }}
+                    >
+                      <VectorThumbnailCanvas
+                        widthPt={wPt}
+                        heightPt={hPt}
+                        thumbWidthPx={THUMB_WIDTH_PX}
+                        thumbHeightPx={thumbH}
+                        drawOps={spec.drawOps}
+                      />
+                      {hasInk && (
+                        <span className="ink-nb-thumb-ink-dot" title="Page has ink" aria-label="Has ink" />
+                      )}
+                    </div>
+                    <span className="ink-nb-thumb-label">
+                      {pageNumber} · {tpl}
+                    </span>
+                  </button>
+                  <div className="ink-nb-paper-thumb-actions" style={{ minHeight: `${PAPER_ACTIONS_H_PX}px` }}>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      title="Move page up"
+                      aria-label={`Move page ${pageNumber} up`}
+                      data-testid={`ink-nb-page-up-${pageNumber}`}
+                      disabled={paperBusy || pageNumber <= 1}
+                      onClick={() => onMovePaperPage?.(entry.id, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      title="Move page down"
+                      aria-label={`Move page ${pageNumber} down`}
+                      data-testid={`ink-nb-page-down-${pageNumber}`}
+                      disabled={paperBusy || pageNumber >= pages.length}
+                      onClick={() => onMovePaperPage?.(entry.id, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      title="Duplicate page"
+                      aria-label={`Duplicate page ${pageNumber}`}
+                      data-testid={`ink-nb-page-dup-${pageNumber}`}
+                      disabled={paperBusy}
+                      onClick={() => onDuplicatePaperPage?.(entry.id)}
+                    >
+                      ⧉
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      title="Delete page"
+                      aria-label={`Delete page ${pageNumber}`}
+                      data-testid={`ink-nb-page-del-${pageNumber}`}
+                      disabled={paperBusy || pages.length <= 1}
+                      onClick={() => onDeletePaperPage?.(entry.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </aside>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // PDF-backed notebook thumbnail strip (PA-296..PA-299 unchanged)
+  return (
+    <PdfThumbnailStripBody
+      scrollRef={scrollRef}
+      thumbCache={thumbCacheRef.current!}
+      background={background}
+      pdfDoc={pdfDoc}
+      currentPage={currentPage}
+      writtenPages={writtenPages}
+      inkedOnly={inkedOnly}
+      pageDates={pageDates}
+      onToggleInkedOnly={onToggleInkedOnly}
+      onSelectPage={onSelectPage}
+    />
+  );
+}
+
+function PdfThumbnailStripBody({
+  scrollRef,
+  thumbCache,
+  background,
+  pdfDoc,
+  currentPage,
+  writtenPages,
+  inkedOnly,
+  pageDates,
+  onToggleInkedOnly,
+  onSelectPage,
+}: {
+  scrollRef: React.MutableRefObject<HTMLDivElement | null>;
+  thumbCache: PdfCanvasLruCache;
+  background: Extract<InkNotebookBackground, { kind: 'pdf' }>;
+  pdfDoc: PdfDocumentProxy | null;
+  currentPage: number;
+  writtenPages: ReadonlySet<number>;
+  inkedOnly: boolean;
+  pageDates?: Readonly<Record<string, InkNotebookPageDate>>;
+  onToggleInkedOnly?: () => void;
+  onSelectPage: (page: number) => void;
+}): JSX.Element {
   const layout = useMemo(() => {
     const items: Array<{ page: number; top: number; height: number; thumbH: number; dateBadge: string | null }> = [];
     let y = 8;
@@ -210,9 +557,8 @@ export function InkNotebookThumbnailStrip({
       return () => ro.disconnect();
     }
     return undefined;
-  }, []);
+  }, [scrollRef]);
 
-  // Keep active thumbnail scrolled gently into view when jumping via PDF link.
   useEffect(() => {
     const el = scrollRef.current;
     const item = layout.items.find((it) => it.page === currentPage);
@@ -221,13 +567,12 @@ export function InkNotebookThumbnailStrip({
     if (item.top < el.scrollTop + 12 || itemBottom > el.scrollTop + el.clientHeight - 12) {
       el.scrollTop = Math.max(0, item.top - el.clientHeight / 3);
     }
-  }, [currentPage, layout]);
+  }, [currentPage, layout, scrollRef]);
 
   const overscan = 240;
   const visible = useMemo(() => {
     const minY = scrollTop - overscan;
     const maxY = scrollTop + viewportH + overscan;
-    // Binary search for first visible index
     const arr = layout.items;
     let lo = 0;
     let hi = arr.length;
@@ -271,7 +616,7 @@ export function InkNotebookThumbnailStrip({
       ) : (
         <div style={{ position: 'relative', height: `${layout.totalHeight}px` }}>
           {visible.map((item) => (
-            <ThumbnailItem
+            <PdfThumbnailItem
               key={item.page}
               pageNumber={item.page}
               thumbWidthPx={THUMB_WIDTH_PX}
@@ -281,7 +626,7 @@ export function InkNotebookThumbnailStrip({
               hasInk={writtenPages.has(item.page)}
               dateBadge={item.dateBadge}
               pdfDoc={pdfDoc}
-              thumbCache={thumbCacheRef.current!}
+              thumbCache={thumbCache}
               onSelect={onSelectPage}
             />
           ))}

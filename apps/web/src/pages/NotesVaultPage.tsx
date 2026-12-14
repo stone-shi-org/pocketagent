@@ -68,7 +68,10 @@ import type { PendingInlineImageAttachment } from '../components/PromptBox.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
-import type { CreateNotebookRequestPayload } from '../components/NewNotebookDialog.js';
+import {
+  submitCreateNotebookPayload,
+  type CreateNotebookRequestPayload,
+} from '../components/NewNotebookDialog.js';
 import { VaultIcon } from '../components/VaultIcon.js';
 import {
   VaultIconPickerDialog,
@@ -3753,20 +3756,10 @@ export function NotesVaultPage({
     });
   };
 
-  /** PA-296: Creates a PDF-backed Ink Notebook (`<name>.ink.md` + `<name>.ink/`) and opens it in Notebook view. */
+  /** PA-296 / PA-300: Creates a PDF, generated planner, or blank/paper Ink Notebook and opens it in Notebook view. */
   const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', async () => {
-      const created =
-        payload.kind === 'upload'
-          ? await api.importInkNotebookPdf(vaultId, payload.file, {
-              ...(payload.dir ? { dir: payload.dir } : {}),
-              name: payload.name,
-            })
-          : await api.createInkNotebookFromPdf(vaultId, {
-              existingPdfPath: payload.existingPdfPath,
-              ...(payload.dir ? { dir: payload.dir } : {}),
-              name: payload.name,
-            });
+      const created = await submitCreateNotebookPayload(api, vaultId, payload);
       await loadTree();
       emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
       setCustomViewBypass(false);

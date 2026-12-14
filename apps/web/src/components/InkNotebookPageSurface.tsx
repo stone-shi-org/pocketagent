@@ -20,6 +20,8 @@ import {
   type InkNotebookStrokeTombstone,
   type InkNotebookTextBox,
   type InkNotebookTool,
+  type PlannerTemplateLink,
+  type TemplateDrawOp,
 } from '@pocketagent/protocol';
 import { renderMarkdown, type NoteRenderContext } from '../agent/markdown.js';
 import {
@@ -48,6 +50,13 @@ import {
   type StrokeBoundsPt,
 } from '../notes/ink-notebook-engine.js';
 import {
+  buildSnappedArrowPoints,
+  buildSnappedLinePoints,
+  recognizeAndSnapShape,
+  SHAPE_SNAP_HOLD_MS,
+  type SnappedShapeKind,
+} from '../notes/ink-shape-snap.js';
+import {
   extractPdfPageLinks,
   hitTestPdfLink,
   type PdfLinkResolutionCache,
@@ -59,6 +68,7 @@ import {
   type PdfCanvasLruCache,
   type PdfDocumentProxy,
 } from '../notes/pdf-loader.js';
+import { renderTemplateDrawOpsToCanvas } from '../notes/template-renderer.js';
 import { Icon } from './Icon.js';
 
 /**
@@ -81,6 +91,10 @@ export interface InkHighlightedGroupOverlay {
 
 export interface InkNotebookPageSurfaceProps {
   pageNumber: number;
+  /** PA-300: Optional non-numeric pageKey (planner dateKey or paper stable page ID). */
+  pageKey?: string;
+  /** PA-300: Optional custom corner badge label (defaults to `pageNumber`). */
+  pageBadgeLabel?: string;
   widthPt: number;
   heightPt: number;
   displayWidthPx: number;
@@ -89,6 +103,12 @@ export interface InkNotebookPageSurfaceProps {
   pdfDoc: PdfDocumentProxy | null;
   pdfCache: PdfCanvasLruCache;
   linkCache: PdfLinkResolutionCache;
+  /** PA-300: Vector template draw ops (for generated planner or paper notebooks). */
+  templateDrawOps?: readonly TemplateDrawOp[] | null;
+  /** PA-300: Computed navigation links for generated planner templates. */
+  templateLinks?: readonly PlannerTemplateLink[] | null;
+  /** PA-300: Hold-at-end shape snapping enabled (default true). */
+  shapeSnapEnabled?: boolean;
   strokes: readonly InkNotebookStroke[];
   stickers?: readonly InkNotebookSticker[];
   textBoxes?: readonly InkNotebookTextBox[];
@@ -134,6 +154,7 @@ export interface InkNotebookPageSurfaceProps {
   /** PA-298: Lasso → Convert to text action for selected pen strokes. */
   onConvertToText?: (pageNumber: number, strokeIds: string[], clearSelection: () => void) => void;
   onFollowInternalLink: (targetPage: number, fromPage: number) => void;
+  onFollowTemplateLink?: (targetKey: string) => void;
   onRequestExternalLink: (url: string) => void;
 }
 
@@ -152,6 +173,8 @@ function computeCanvasDpr(displayWidthPx: number, displayHeightPx: number): numb
 
 export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   pageNumber,
+  pageKey,
+  pageBadgeLabel,
   widthPt,
   heightPt,
   displayWidthPx,
@@ -160,6 +183,9 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   pdfDoc,
   pdfCache,
   linkCache,
+  templateDrawOps = null,
+  templateLinks = null,
+  shapeSnapEnabled = true,
   strokes,
   stickers = [],
   textBoxes = [],
@@ -188,6 +214,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   onAskAiWithImage,
   onConvertToText,
   onFollowInternalLink,
+  onFollowTemplateLink,
   onRequestExternalLink,
 }: InkNotebookPageSurfaceProps): JSX.Element {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
@@ -198,6 +225,15 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   const [pdfRendered, setPdfRendered] = useState(false);
   const [links, setLinks] = useState<PdfPageLink[]>(() => linkCache.pageLinks.get(pageNumber) ?? []);
   const [hoveredLink, setHoveredLink] = useState<PdfPageLink | null>(null);
+  const templateLinkTargetByIdRef = useRef<Map<string, { targetKey: string; label: string }>>(new Map());
+
+  // PA-300: Live feedback badge when hold-to-snap triggers
+  const [snappedBadge, setSnappedBadge] = useState<SnappedShapeKind | null>(null);
+  const [lastSnappedKind, setLastSnappedKind] = useState<SnappedShapeKind | null>(null);
+  const snapHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shapeSnapEnabledRef = useRef(shapeSnapEnabled);
+  shapeSnapEnabledRef.current = shapeSnapEnabled;
 
   // Lasso selection state local to this page
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -263,7 +299,16 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   const activePointerIdRef = useRef<number | null>(null);
   const activeModeRef = useRef<
     | null
-    | { kind: 'draw'; stroke: InkNotebookStroke; predicted: InkNotebookPoint[]; startEpochMs: number; startPerfMs: number }
+    | {
+        kind: 'draw';
+        stroke: InkNotebookStroke;
+        predicted: InkNotebookPoint[];
+        startEpochMs: number;
+        startPerfMs: number;
+        holdAnchorPt: [number, number];
+        snappedKind: SnappedShapeKind | null;
+        snappedAnchorStart: [number, number] | null;
+      }
     | {
         kind: 'erase';
         partial: boolean;
@@ -320,7 +365,49 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
   );
 
   // -------------------------------------------------------------------------
-  // Layer 0: Lazy PDF page render with bounded LRU cache + debounced sharp zoom
+  // Layer 0: Vector template render (generated planner / paper) OR lazy PDF page render
+
+  useEffect(() => {
+    if (!templateDrawOps || pdfDoc) return;
+    const canvas = pdfCanvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    renderTemplateDrawOpsToCanvas(
+      ctx,
+      templateDrawOps,
+      canvas.width / Math.max(1, widthPt),
+      canvas.height / Math.max(1, heightPt),
+    );
+    setPdfRendered(true);
+  }, [templateDrawOps, pdfDoc, backingW, backingH, widthPt, heightPt]);
+
+  // Map generated planner templateLinks into PdfPageLink[] for unified link hit-testing
+  useEffect(() => {
+    if (!templateLinks) {
+      templateLinkTargetByIdRef.current.clear();
+      return;
+    }
+    const map = new Map<string, { targetKey: string; label: string }>();
+    const mapped: PdfPageLink[] = templateLinks.map((tl) => {
+      const id = `tpl:${tl.id}`;
+      map.set(id, { targetKey: tl.targetKey, label: tl.label });
+      return {
+        id,
+        kind: 'internal',
+        targetPage: 1,
+        rect: tl.rect,
+      };
+    });
+    templateLinkTargetByIdRef.current = map;
+    setLinks(mapped);
+  }, [templateLinks]);
 
   const targetPdfRenderScale = quantizePdfRenderScale(cssToPtScale * canvasDpr);
 
@@ -582,11 +669,48 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     drawLiveCanvasNow();
   }, [selectedIds, lassoAreaBounds, strokes, highlightedGroup, drawLiveCanvasNow]);
 
+  const clearSnapHoldTimer = useCallback(() => {
+    if (snapHoldTimerRef.current !== null) {
+      clearTimeout(snapHoldTimerRef.current);
+      snapHoldTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (rafLiveRef.current !== null) cancelAnimationFrame(rafLiveRef.current);
+      if (snapHoldTimerRef.current !== null) clearTimeout(snapHoldTimerRef.current);
+      if (snapBadgeTimerRef.current !== null) clearTimeout(snapBadgeTimerRef.current);
     };
   }, []);
+
+  const armSnapHoldTimer = useCallback(() => {
+    clearSnapHoldTimer();
+    if (!shapeSnapEnabledRef.current) return;
+    snapHoldTimerRef.current = setTimeout(() => {
+      snapHoldTimerRef.current = null;
+      const mode = activeModeRef.current;
+      if (!mode || mode.kind !== 'draw' || mode.snappedKind !== null) return;
+      const snapped = recognizeAndSnapShape(mode.stroke.points);
+      if (!snapped) return;
+      const firstPt = snapped.points[0]!;
+      mode.stroke = {
+        ...mode.stroke,
+        points: snapped.points,
+      };
+      mode.predicted = [];
+      mode.snappedKind = snapped.kind;
+      mode.snappedAnchorStart = [firstPt[0], firstPt[1]];
+      setSnappedBadge(snapped.kind);
+      setLastSnappedKind(snapped.kind);
+      if (snapBadgeTimerRef.current !== null) clearTimeout(snapBadgeTimerRef.current);
+      snapBadgeTimerRef.current = setTimeout(() => {
+        snapBadgeTimerRef.current = null;
+        setSnappedBadge(null);
+      }, 1400);
+      drawLiveCanvasNow();
+    }, SHAPE_SNAP_HOLD_MS);
+  }, [clearSnapHoldTimer, drawLiveCanvasNow]);
 
   // -------------------------------------------------------------------------
   // Non-passive touch listeners for iPadOS Apple Pencil palm rejection
@@ -660,13 +784,18 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
   const triggerLink = useCallback(
     (link: PdfPageLink) => {
+      const tplTarget = templateLinkTargetByIdRef.current.get(link.id);
+      if (tplTarget && onFollowTemplateLink) {
+        onFollowTemplateLink(tplTarget.targetKey);
+        return;
+      }
       if (link.kind === 'internal') {
         onFollowInternalLink(link.targetPage, pageNumber);
       } else {
         onRequestExternalLink(link.url);
       }
     },
-    [onFollowInternalLink, onRequestExternalLink, pageNumber],
+    [onFollowInternalLink, onFollowTemplateLink, onRequestExternalLink, pageNumber],
   );
 
   // -------------------------------------------------------------------------
@@ -872,13 +1001,18 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       updatedAt: nowIso,
       points: coalesced,
     };
+    const firstPt = coalesced[0] ?? [xPt, yPt, 0.5, 0, 0, 0];
     activeModeRef.current = {
       kind: 'draw',
       stroke: created,
       predicted,
       startEpochMs,
       startPerfMs,
+      holdAnchorPt: [firstPt[0], firstPt[1]],
+      snappedKind: null,
+      snappedAnchorStart: null,
     };
+    armSnapHoldTimer();
     scheduleLiveDraw();
   };
 
@@ -925,8 +1059,47 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         mode.startEpochMs,
         mode.startPerfMs,
       );
+      const lastNewPt = coalesced[coalesced.length - 1];
+      const holdTolPt = Math.max(6, 9 / Math.max(0.15, cssToPtScale));
+
+      if (mode.snappedKind !== null) {
+        // After snapping a line or arrow, allow smooth endpoint adjustment while pen stays down.
+        if (
+          lastNewPt &&
+          mode.snappedAnchorStart &&
+          (mode.snappedKind === 'line' || mode.snappedKind === 'arrow') &&
+          Math.hypot(lastNewPt[0] - mode.holdAnchorPt[0], lastNewPt[1] - mode.holdAnchorPt[1]) > holdTolPt * 0.5
+        ) {
+          const [sx, sy] = mode.snappedAnchorStart;
+          const meta = {
+            pressure: lastNewPt[2],
+            tiltX: lastNewPt[3],
+            tiltY: lastNewPt[4],
+            durationMs: Math.max(20, lastNewPt[5]),
+          };
+          mode.stroke = {
+            ...mode.stroke,
+            points:
+              mode.snappedKind === 'arrow'
+                ? buildSnappedArrowPoints(sx, sy, lastNewPt[0], lastNewPt[1], meta)
+                : buildSnappedLinePoints(sx, sy, lastNewPt[0], lastNewPt[1], meta),
+          };
+          mode.holdAnchorPt = [lastNewPt[0], lastNewPt[1]];
+          mode.predicted = [];
+          scheduleLiveDraw();
+        }
+        return;
+      }
+
       for (const pt of coalesced) mode.stroke.points.push(pt);
       mode.predicted = predicted;
+      if (
+        lastNewPt &&
+        Math.hypot(lastNewPt[0] - mode.holdAnchorPt[0], lastNewPt[1] - mode.holdAnchorPt[1]) > holdTolPt
+      ) {
+        mode.holdAnchorPt = [lastNewPt[0], lastNewPt[1]];
+        armSnapHoldTimer();
+      }
       scheduleLiveDraw();
       return;
     }
@@ -1042,6 +1215,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
 
     const mode = activeModeRef.current;
     activeModeRef.current = null;
+    clearSnapHoldTimer();
     if (!mode) return;
 
     if (cancelled) {
@@ -1051,8 +1225,11 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     }
 
     if (mode.kind === 'draw') {
-      const simplified = simplifyAndQuantizeNotebookStroke(mode.stroke);
-      const nextStrokes = [...strokesRef.current, simplified];
+      // Preserve snapped vertices/arcs verbatim; RDP-simplify freehand strokes as usual.
+      const finalStroke = mode.snappedKind
+        ? simplifyAndQuantizeNotebookStroke(mode.stroke, 0)
+        : simplifyAndQuantizeNotebookStroke(mode.stroke);
+      const nextStrokes = [...strokesRef.current, finalStroke];
       redrawCommittedCanvas(nextStrokes);
       drawLiveCanvasNow();
       onCommitPageMutation(pageNumber, nextStrokes, [...tombstonesRef.current]);
@@ -1490,6 +1667,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       data-internal-link-count={internalLinkCount}
       data-external-link-count={externalLinkCount}
       data-stroke-count={strokes.length}
+      data-page-key={pageKey ?? String(pageNumber)}
+      data-last-snapped-shape={lastSnappedKind ?? undefined}
       style={{
         position: 'absolute',
         top: `${topPx}px`,
@@ -1796,9 +1975,10 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
           className="ink-nb-link-hover"
           aria-hidden="true"
           title={
-            hoveredLink.kind === 'internal'
+            templateLinkTargetByIdRef.current.get(hoveredLink.id)?.label ??
+            (hoveredLink.kind === 'internal'
               ? `Go to page ${hoveredLink.targetPage}`
-              : `Open ${hoveredLink.url}`
+              : `Open ${hoveredLink.url}`)
           }
           style={{
             left: `${hoveredLink.rect.xPt * cssToPtScale}px`,
@@ -1807,6 +1987,18 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
             height: `${Math.max(4, hoveredLink.rect.heightPt * cssToPtScale)}px`,
           }}
         />
+      )}
+
+      {/* PA-300: Subtle hold-to-snap shape confirmation pill */}
+      {snappedBadge && (
+        <div
+          className="ink-nb-snap-toast"
+          data-testid="ink-nb-shape-snapped-badge"
+          data-snapped-kind={snappedBadge}
+          role="status"
+        >
+          Snapped: {snappedBadge}
+        </div>
       )}
 
       {/* Corrupt/newer-schema page warning (non-destructive) */}
@@ -1941,7 +2133,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       ) : null}
 
       <span className="ink-nb-page-badge" aria-hidden="true">
-        {pageNumber}
+        {pageBadgeLabel ?? pageNumber}
       </span>
     </div>
   );

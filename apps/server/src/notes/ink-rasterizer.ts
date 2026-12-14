@@ -12,6 +12,7 @@ import type {
   InkNotebookSticker,
   InkNotebookStroke,
   InkNotebookTextBox,
+  TemplateDrawOp,
 } from '@pocketagent/protocol';
 
 /**
@@ -1042,6 +1043,109 @@ async function renderPdfPageViaPdftoppm(
   }
 }
 
+function drawCircleFilled(
+  buf: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  r: number,
+  color: RgbaColor,
+): void {
+  const rad = Math.max(0.6, r);
+  const x0 = Math.max(0, Math.floor(cx - rad - 1));
+  const x1 = Math.min(width - 1, Math.ceil(cx + rad + 1));
+  const y0 = Math.max(0, Math.floor(cy - rad - 1));
+  const y1 = Math.min(height - 1, Math.ceil(cy + rad + 1));
+  for (let py = y0; py <= y1; py++) {
+    for (let px = x0; px <= x1; px++) {
+      const dist = Math.hypot(px + 0.5 - cx, py + 0.5 - cy);
+      const cov = Math.max(0, Math.min(1, rad + 0.5 - dist));
+      if (cov > 0) {
+        blendPixel(buf, width, height, px, py, color.r, color.g, color.b, color.a * cov);
+      }
+    }
+  }
+}
+
+/** PA-300: Renders pure protocol `TemplateDrawOp[]` (generated planner / paper templates) onto an RGBA canvas. */
+export function renderTemplateDrawOpsToRgba(
+  buf: Uint8Array,
+  width: number,
+  height: number,
+  ops: readonly TemplateDrawOp[],
+  scaleX: number,
+  scaleY: number,
+): void {
+  const sAvg = (scaleX + scaleY) / 2;
+  for (const op of ops) {
+    if (op.kind === 'rect') {
+      const x = op.x * scaleX;
+      const y = op.y * scaleY;
+      const w = op.w * scaleX;
+      const h = op.h * scaleY;
+      if (op.fill) {
+        drawRectFilled(buf, width, height, x, y, w, h, parseHexColor(op.fill));
+      }
+      if (op.stroke) {
+        const lw = Math.max(1, Math.round((op.lineWidth ?? 1) * sAvg));
+        drawRectOutline(buf, width, height, x, y, w, h, parseHexColor(op.stroke), lw);
+      }
+    } else if (op.kind === 'line') {
+      const x1 = op.x1 * scaleX;
+      const y1 = op.y1 * scaleY;
+      const x2 = op.x2 * scaleX;
+      const y2 = op.y2 * scaleY;
+      const col = parseHexColor(op.stroke);
+      const rad = Math.max(0.45, ((op.lineWidth ?? 1) * sAvg) / 2);
+      if (op.dashed) {
+        const total = Math.hypot(x2 - x1, y2 - y1);
+        const dash = Math.max(4, 6 * sAvg);
+        const gap = Math.max(3, 4 * sAvg);
+        if (total > 1) {
+          const ux = (x2 - x1) / total;
+          const uy = (y2 - y1) / total;
+          for (let d = 0; d < total; d += dash + gap) {
+            const dEnd = Math.min(total, d + dash);
+            drawCapsule(buf, width, height, x1 + ux * d, y1 + uy * d, rad, x1 + ux * dEnd, y1 + uy * dEnd, rad, col);
+          }
+        }
+      } else {
+        drawCapsule(buf, width, height, x1, y1, rad, x2, y2, rad, col);
+      }
+    } else if (op.kind === 'circle') {
+      const cx = op.cx * scaleX;
+      const cy = op.cy * scaleY;
+      const r = Math.max(0.8, op.r * sAvg);
+      if (op.fill) {
+        drawCircleFilled(buf, width, height, cx, cy, r, parseHexColor(op.fill));
+      }
+    } else if (op.kind === 'text') {
+      const col = parseHexColor(op.color);
+      const pxSize = Math.max(1, Math.min(4, Math.round((op.size * scaleY) / 9.5)));
+      const charW = 6 * pxSize;
+      const textW = op.text.length * charW;
+      const textH = 7 * pxSize;
+      let startX = op.x * scaleX;
+      if (op.align === 'center') startX -= textW / 2;
+      else if (op.align === 'right') startX -= textW;
+      const startY = op.y * scaleY - textH;
+      drawBitmapText(
+        buf,
+        width,
+        height,
+        op.text,
+        startX,
+        startY,
+        Math.max(textW + charW, (op.maxWidth ?? width) * scaleX),
+        textH + 4,
+        pxSize,
+        col,
+      );
+    }
+  }
+}
+
 export interface RenderInkPagePngOptions {
   pdfAbsPath: string | null;
   page: number;
@@ -1049,6 +1153,8 @@ export interface RenderInkPagePngOptions {
   heightPt: number;
   pageData: InkNotebookPageData | null;
   regions?: readonly InkNotebookLayoutRegion[];
+  /** PA-300: Vector template draw ops for generated planner / blank-paper pages. */
+  templateDrawOps?: readonly TemplateDrawOp[] | null;
   /** Safely loads raw sticker bytes + format for a placed sticker (returns null if unavailable). */
   loadStickerBytes?: (sticker: InkNotebookSticker) => Promise<{ bytes: Buffer; format: 'svg' | 'png' | 'webp' } | null>;
   maxDimPx?: number;
@@ -1098,8 +1204,11 @@ export async function renderInkNotebookPagePng(
   const scaleY = height / Math.max(1, opts.heightPt);
   const scale = (scaleX + scaleY) / 2;
 
-  // Fallback subtle region outlines if pdftoppm wasn't available
-  if (!usedPdfBackground && opts.regions && opts.regions.length > 0) {
+  // PA-300: Render generated planner or paper template vector background when present
+  if (!usedPdfBackground && opts.templateDrawOps && opts.templateDrawOps.length > 0) {
+    renderTemplateDrawOpsToRgba(canvas, width, height, opts.templateDrawOps, scaleX, scaleY);
+  } else if (!usedPdfBackground && opts.regions && opts.regions.length > 0) {
+    // Fallback subtle region outlines if pdftoppm wasn't available
     const borderCol: RgbaColor = { r: 210, g: 216, b: 226, a: 0.9 };
     const labelCol: RgbaColor = { r: 100, g: 116, b: 139, a: 0.9 };
     for (const reg of opts.regions) {

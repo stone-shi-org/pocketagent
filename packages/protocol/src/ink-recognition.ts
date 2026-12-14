@@ -1088,6 +1088,7 @@ export type InkNotebookPageRecognitionResponse = z.infer<typeof InkNotebookPageR
 export const ConvertInkToTextRequest = z.object({
   path: z.string().trim().min(1).max(1024),
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().trim().min(1).max(64).optional(),
   strokeIds: z.array(z.string().min(1).max(80)).min(1).max(2_000),
 });
 export type ConvertInkToTextRequest = z.infer<typeof ConvertInkToTextRequest>;

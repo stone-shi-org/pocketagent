@@ -39,7 +39,11 @@ import { CreateVaultDialog } from './CreateVaultDialog.js';
 import { HubNotesSearch } from './HubNotesSearch.js';
 import { Icon } from './Icon.js';
 import { MenuItem, MenuSeparator } from './MenuItem.js';
-import { NewNotebookDialog, type CreateNotebookRequestPayload } from './NewNotebookDialog.js';
+import {
+  NewNotebookDialog,
+  submitCreateNotebookPayload,
+  type CreateNotebookRequestPayload,
+} from './NewNotebookDialog.js';
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
 import {
@@ -377,17 +381,7 @@ export function NotesSection({
     vault: NoteVaultInfo,
     payload: CreateNotebookRequestPayload,
   ): Promise<void> => {
-    const created =
-      payload.kind === 'upload'
-        ? await api.importInkNotebookPdf(vault.id, payload.file, {
-            ...(payload.dir ? { dir: payload.dir } : {}),
-            name: payload.name,
-          })
-        : await api.createInkNotebookFromPdf(vault.id, {
-            existingPdfPath: payload.existingPdfPath,
-            ...(payload.dir ? { dir: payload.dir } : {}),
-            name: payload.name,
-          });
+    const created = await submitCreateNotebookPayload(api, vault.id, payload);
     emitVaultTreeChanged({ hostId, vaultId: vault.id });
     if (inlineVaultExplorer) expandVault(vault.id);
     emitVaultNoteOpenIntent({ hostId, vaultId: vault.id, path: created.notebook.path, mode: 'permanent' });

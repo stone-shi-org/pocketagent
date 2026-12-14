@@ -32,6 +32,7 @@ export interface InkPageSaveQueueApi {
     vaultId: string,
     notebookPath: string,
     page: number,
+    opts?: { pageKey?: string },
   ) => Promise<InkNotebookPageReadResponse>;
   saveInkNotebookPage: (
     vaultId: string,
@@ -41,13 +42,15 @@ export interface InkPageSaveQueueApi {
 }
 
 export interface InkPageSaveQueueCallbacks {
-  onSaveStart?: (page: number) => void;
+  onSaveStart?: (page: number, pageKey?: string) => void;
   onSaveSuccess?: (page: number, result: SaveInkNotebookPageResponse, mergedOnConflict: boolean) => void;
-  onSaveError?: (page: number, err: unknown) => void;
+  onSaveError?: (page: number, err: unknown, pageKey?: string) => void;
 }
 
 interface PageQueueEntry {
+  key: string;
   page: number;
+  pageKey?: string;
   timer: ReturnType<typeof setTimeout> | null;
   inFlight: boolean;
   queuedData: InkNotebookPageData | null;
@@ -80,9 +83,9 @@ export class InkPageSaveQueue {
   private readonly notebookPath: string;
   private readonly callbacks: InkPageSaveQueueCallbacks;
   private readonly debounceMs: number;
-  private readonly entries = new Map<number, PageQueueEntry>();
-  private readonly versionByPage = new Map<number, string | null>();
-  private readonly recentLocalVersionsByPage = new Map<number, string[]>();
+  private readonly entries = new Map<string, PageQueueEntry>();
+  private readonly versionByPage = new Map<string, string | null>();
+  private readonly recentLocalVersionsByPage = new Map<string, string[]>();
   private disposed = false;
 
   constructor(opts: {
@@ -99,34 +102,44 @@ export class InkPageSaveQueue {
     this.debounceMs = opts.debounceMs ?? NOTEBOOK_PAGE_SAVE_DEBOUNCE_MS;
   }
 
-  setKnownVersion(page: number, version: string | null, opts?: { localWrite?: boolean }): void {
-    this.versionByPage.set(page, version);
+  private normalizeKey(pageOrKey: number | string): string {
+    return typeof pageOrKey === 'string' ? pageOrKey : String(pageOrKey);
+  }
+
+  setKnownVersion(
+    pageOrKey: number | string,
+    version: string | null,
+    opts?: { localWrite?: boolean },
+  ): void {
+    const key = this.normalizeKey(pageOrKey);
+    this.versionByPage.set(key, version);
     if (opts?.localWrite && version) {
-      const list = this.recentLocalVersionsByPage.get(page) ?? [];
+      const list = this.recentLocalVersionsByPage.get(key) ?? [];
       if (!list.includes(version)) {
         list.push(version);
         if (list.length > MAX_RECENT_LOCAL_VERSIONS) {
           list.splice(0, list.length - MAX_RECENT_LOCAL_VERSIONS);
         }
-        this.recentLocalVersionsByPage.set(page, list);
+        this.recentLocalVersionsByPage.set(key, list);
       }
     }
   }
 
-  getKnownVersion(page: number): string | null {
-    return this.versionByPage.get(page) ?? null;
+  getKnownVersion(pageOrKey: number | string): string | null {
+    return this.versionByPage.get(this.normalizeKey(pageOrKey)) ?? null;
   }
 
-  shouldSkipSseRefresh(page: number, eventVersion: string | null | undefined): boolean {
+  shouldSkipSseRefresh(pageOrKey: number | string, eventVersion: string | null | undefined): boolean {
     if (!eventVersion) return false;
-    if (this.versionByPage.get(page) === eventVersion) return true;
-    const recent = this.recentLocalVersionsByPage.get(page);
+    const key = this.normalizeKey(pageOrKey);
+    if (this.versionByPage.get(key) === eventVersion) return true;
+    const recent = this.recentLocalVersionsByPage.get(key);
     return Boolean(recent && recent.includes(eventVersion));
   }
 
-  hasPendingWork(page?: number): boolean {
-    if (page !== undefined) {
-      const e = this.entries.get(page);
+  hasPendingWork(pageOrKey?: number | string): boolean {
+    if (pageOrKey !== undefined) {
+      const e = this.entries.get(this.normalizeKey(pageOrKey));
       return Boolean(e && (e.inFlight || e.timer !== null || e.queuedData !== null));
     }
     for (const e of this.entries.values()) {
@@ -135,19 +148,22 @@ export class InkPageSaveQueue {
     return false;
   }
 
-  enqueueSave(page: number, data: InkNotebookPageData): void {
+  enqueueSave(page: number, data: InkNotebookPageData, pageKey?: string): void {
     if (this.disposed) return;
-    let entry = this.entries.get(page);
+    const key = pageKey ?? data.pageKey ?? String(page);
+    let entry = this.entries.get(key);
     if (!entry) {
       entry = {
+        key,
         page,
+        ...(pageKey ?? data.pageKey ? { pageKey: pageKey ?? data.pageKey } : {}),
         timer: null,
         inFlight: false,
         queuedData: null,
         flushRequested: false,
         settleWaiters: [],
       };
-      this.entries.set(page, entry);
+      this.entries.set(key, entry);
     }
     entry.queuedData = data;
     if (entry.inFlight) return;
@@ -223,7 +239,7 @@ export class InkPageSaveQueue {
     }
     entry.queuedData = null;
     entry.inFlight = true;
-    this.callbacks.onSaveStart?.(entry.page);
+    this.callbacks.onSaveStart?.(entry.page, entry.pageKey);
 
     const limited = enforceNotebookPageLimits(rawData).page;
 
@@ -235,6 +251,7 @@ export class InkPageSaveQueue {
         const body: SaveInkNotebookPageRequest = {
           path: this.notebookPath,
           page: entry.page,
+          ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
           baseVersion,
           data: payloadData,
         };
@@ -249,17 +266,22 @@ export class InkPageSaveQueue {
       let mergedOnConflict = false;
       let result: SaveInkNotebookPageResponse;
       try {
-        result = await sendOnce(this.versionByPage.get(entry.page) ?? null, limited);
+        result = await sendOnce(this.versionByPage.get(entry.key) ?? null, limited);
       } catch (err) {
         if (!isVersionConflictError(err) || preferKeepalive) {
           throw err;
         }
         // Re-fetch latest disk version and merge strokes by ID cleanly.
-        const fresh = await this.api.readInkNotebookPage(this.vaultId, this.notebookPath, entry.page);
+        const fresh = await this.api.readInkNotebookPage(
+          this.vaultId,
+          this.notebookPath,
+          entry.page,
+          entry.pageKey ? { pageKey: entry.pageKey } : undefined,
+        );
         if (fresh.state === 'invalid') {
           throw new Error(fresh.error || 'Page file on disk is invalid; local edits were not saved.');
         }
-        this.setKnownVersion(entry.page, fresh.version);
+        this.setKnownVersion(entry.key, fresh.version);
 
         const latestLocal = entry.queuedData ? enforceNotebookPageLimits(entry.queuedData).page : limited;
         entry.queuedData = null;
@@ -273,7 +295,7 @@ export class InkPageSaveQueue {
             nowMs: Date.now(),
           });
           if (!merged.ok) {
-            throw new Error(`Could not merge concurrent edits on page ${entry.page}: ${merged.reason}`);
+            throw new Error(`Could not merge concurrent edits on page ${entry.key}: ${merged.reason}`);
           }
           nextData = merged.page;
           mergedOnConflict = true;
@@ -281,12 +303,12 @@ export class InkPageSaveQueue {
         result = await sendOnce(fresh.version, nextData);
       }
 
-      this.setKnownVersion(entry.page, result.version, { localWrite: true });
+      this.setKnownVersion(entry.key, result.version, { localWrite: true });
       entry.inFlight = false;
       this.callbacks.onSaveSuccess?.(entry.page, result, mergedOnConflict);
     } catch (err) {
       entry.inFlight = false;
-      this.callbacks.onSaveError?.(entry.page, err);
+      this.callbacks.onSaveError?.(entry.page, err, entry.pageKey);
     } finally {
       entry.inFlight = false;
       if (entry.queuedData && !this.disposed) {

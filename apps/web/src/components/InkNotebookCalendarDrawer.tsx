@@ -1,8 +1,12 @@
-import { useMemo, useState, type FormEvent } from 'react';
-import type {
-  InkNotebookDateDetectionSummary,
-  InkNotebookPageDate,
-  InkNotebookPageKind,
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  plannerDaysInMonth,
+  plannerFormatYmd,
+  plannerWeekKeyForDate,
+  type InkNotebookDateDetectionSummary,
+  type InkNotebookPageDate,
+  type InkNotebookPageKind,
+  type InkNotebookPlannerBackground,
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -19,28 +23,39 @@ export interface InkNotebookCalendarDrawerProps {
   pageDates: Readonly<Record<string, InkNotebookPageDate>>;
   datesConfirmed?: boolean;
   detectionSummary?: InkNotebookDateDetectionSummary | null;
+  /** PA-300: Set for generated planner notebooks (date-keyed, open-ended, native regions). */
+  plannerBackground?: InkNotebookPlannerBackground | null;
+  currentDateKey?: string;
+  writtenPageKeys?: ReadonlySet<string>;
+  onSelectDateKey?: (dateKey: string) => void;
   onClose: () => void;
   onSelectPage: (page: number) => void;
   onDatesUpdated?: () => Promise<void> | void;
 }
 
-const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const WEEKDAY_NAMES_SUN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const WEEKDAY_NAMES_MON = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
 
-function monthGridCells(year: number, month1: number): Array<{ iso: string; day: number } | null> {
+function monthGridCells(
+  year: number,
+  month1: number,
+  weekStart: 'sunday' | 'monday' = 'sunday',
+): Array<{ iso: string; day: number } | null> {
   const firstDow = new Date(Date.UTC(year, month1 - 1, 1)).getUTCDay();
-  const daysInMonth = new Date(Date.UTC(year, month1, 0)).getUTCDate();
+  const lead = weekStart === 'monday' ? (firstDow + 6) % 7 : firstDow;
+  const daysInMonth = plannerDaysInMonth(year, month1);
   const cells: Array<{ iso: string; day: number } | null> = [];
-  for (let i = 0; i < firstDow; i++) cells.push(null);
+  for (let i = 0; i < lead; i++) cells.push(null);
   for (let d = 1; d <= daysInMonth; d++) {
-    const iso = `${String(year).padStart(4, '0')}-${String(month1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    cells.push({ iso, day: d });
+    cells.push({ iso: plannerFormatYmd(year, month1, d), day: d });
   }
   return cells;
 }
 
 /**
- * PA-297 (Ink Notebooks 2): Calendar of written-on days + date mapping
- * verification banner + manual rule / per-page date editor drawer.
+ * PA-297 / PA-300: Calendar of written-on days for both PDF planners (with date
+ * mapping verification + manual rule / per-page overrides) and generated
+ * planners (open-ended, configurable week start, native date keys).
  */
 export function InkNotebookCalendarDrawer({
   api: apiProp,
@@ -53,26 +68,58 @@ export function InkNotebookCalendarDrawer({
   pageDates,
   datesConfirmed,
   detectionSummary,
+  plannerBackground = null,
+  currentDateKey,
+  writtenPageKeys,
+  onSelectDateKey,
   onClose,
   onSelectPage,
   onDatesUpdated,
 }: InkNotebookCalendarDrawerProps): JSX.Element | null {
   const hostApi = useHostApi();
   const api = apiProp ?? hostApi;
-  // Determine initial displayed month from current page date or today
+  const isGeneratedPlanner = plannerBackground !== null;
+  const weekStart = plannerBackground?.weekStart ?? 'sunday';
+
+  // Determine initial displayed month from current date key, current PDF page date, or startYear/today
   const currentEntry = pageDates[String(currentPage)];
   const now = new Date();
-  const initialYear =
-    currentEntry?.date && /^\d{4}/.test(currentEntry.date)
-      ? Number(currentEntry.date.slice(0, 4))
-      : now.getFullYear();
-  const initialMonth =
-    currentEntry?.date && /^\d{4}-\d{2}/.test(currentEntry.date)
-      ? Number(currentEntry.date.slice(5, 7))
-      : now.getMonth() + 1;
+  const deriveYearMonth = (): { y: number; m: number } => {
+    if (isGeneratedPlanner) {
+      if (currentDateKey && /^\d{4}-\d{2}/.test(currentDateKey)) {
+        return { y: Number(currentDateKey.slice(0, 4)), m: Number(currentDateKey.slice(5, 7)) };
+      }
+      if (currentDateKey && /^\d{4}/.test(currentDateKey)) {
+        return { y: Number(currentDateKey.slice(0, 4)), m: 1 };
+      }
+      return { y: plannerBackground.startYear, m: 1 };
+    }
+    const y =
+      currentEntry?.date && /^\d{4}/.test(currentEntry.date)
+        ? Number(currentEntry.date.slice(0, 4))
+        : now.getFullYear();
+    const m =
+      currentEntry?.date && /^\d{4}-\d{2}/.test(currentEntry.date)
+        ? Number(currentEntry.date.slice(5, 7))
+        : now.getMonth() + 1;
+    return { y, m };
+  };
 
-  const [viewYear, setViewYear] = useState(initialYear);
-  const [viewMonth, setViewMonth] = useState(initialMonth);
+  const initialYM = deriveYearMonth();
+  const [viewYear, setViewYear] = useState(initialYM.y);
+  const [viewMonth, setViewMonth] = useState(initialYM.m);
+
+  // Sync displayed month when opening on a new dateKey
+  useEffect(() => {
+    if (!open || !isGeneratedPlanner || !currentDateKey) return;
+    if (/^\d{4}-\d{2}/.test(currentDateKey)) {
+      setViewYear(Number(currentDateKey.slice(0, 4)));
+      setViewMonth(Number(currentDateKey.slice(5, 7)));
+    } else if (/^\d{4}$/.test(currentDateKey)) {
+      setViewYear(Number(currentDateKey));
+    }
+  }, [open, isGeneratedPlanner, currentDateKey]);
+
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,9 +127,7 @@ export function InkNotebookCalendarDrawer({
   // Manual sequence rule ("daily pages start at page X on YYYY-MM-DD")
   const [manualRuleOpen, setManualRuleOpen] = useState(false);
   const [ruleStartPage, setRuleStartPage] = useState(String(currentPage));
-  const [ruleStartDate, setRuleStartDate] = useState(
-    new Date().toISOString().slice(0, 10),
-  );
+  const [ruleStartDate, setRuleStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [ruleEndPage, setRuleEndPage] = useState(String(pageCount));
   const [ruleStepDays, setRuleStepDays] = useState('1');
 
@@ -90,9 +135,10 @@ export function InkNotebookCalendarDrawer({
   const [editKind, setEditKind] = useState<InkNotebookPageKind>(currentEntry?.kind ?? 'day');
   const [editDate, setEditDate] = useState(currentEntry?.date ?? '');
 
-  // Map YYYY-MM-DD -> best day page number & whether any page for that day has ink
+  // Map YYYY-MM-DD -> best day page number & whether any page for that day has ink (PDF mode)
   const dayPageLookup = useMemo(() => {
     const map = new Map<string, { dayPage: number | null; written: boolean; anyPage: number }>();
+    if (isGeneratedPlanner) return map;
     for (const [pKey, pd] of Object.entries(pageDates)) {
       const pNum = Number(pKey);
       if (!Number.isInteger(pNum) || pNum < 1) continue;
@@ -107,13 +153,50 @@ export function InkNotebookCalendarDrawer({
       }
     }
     return map;
-  }, [pageDates, writtenPages]);
+  }, [isGeneratedPlanner, pageDates, writtenPages]);
 
   const monthPages = useMemo(() => {
     const ym = `${String(viewYear).padStart(4, '0')}-${String(viewMonth).padStart(2, '0')}`;
-    const yearPageList: Array<{ page: number; label: string; written: boolean }> = [];
-    const monthPageList: Array<{ page: number; label: string; written: boolean }> = [];
-    const weekPageList: Array<{ page: number; label: string; written: boolean }> = [];
+    if (isGeneratedPlanner) {
+      const dim = plannerDaysInMonth(viewYear, viewMonth);
+      const weekKeys: string[] = [];
+      const seen = new Set<string>();
+      for (let d = 1; d <= dim; d++) {
+        const wk = plannerWeekKeyForDate(plannerFormatYmd(viewYear, viewMonth, d), weekStart);
+        if (!seen.has(wk)) {
+          seen.add(wk);
+          weekKeys.push(wk);
+        }
+      }
+      return {
+        yearPageList: [
+          {
+            page: 1,
+            dateKey: String(viewYear),
+            label: String(viewYear),
+            written: Boolean(writtenPageKeys?.has(String(viewYear))),
+          },
+        ],
+        monthPageList: [
+          {
+            page: 1,
+            dateKey: ym,
+            label: ym,
+            written: Boolean(writtenPageKeys?.has(ym)),
+          },
+        ],
+        weekPageList: weekKeys.map((wk) => ({
+          page: 1,
+          dateKey: wk,
+          label: wk.slice(5),
+          written: Boolean(writtenPageKeys?.has(wk)),
+        })),
+      };
+    }
+
+    const yearPageList: Array<{ page: number; dateKey?: string; label: string; written: boolean }> = [];
+    const monthPageList: Array<{ page: number; dateKey?: string; label: string; written: boolean }> = [];
+    const weekPageList: Array<{ page: number; dateKey?: string; label: string; written: boolean }> = [];
     for (const [pKey, pd] of Object.entries(pageDates)) {
       const pNum = Number(pKey);
       if (!Number.isInteger(pNum) || pNum < 1) continue;
@@ -126,15 +209,20 @@ export function InkNotebookCalendarDrawer({
         pd.kind === 'week' &&
         ((pd.startDate && pd.startDate.startsWith(ym)) || (pd.endDate && pd.endDate.startsWith(ym)))
       ) {
-        weekPageList.push({ page: pNum, label: pd.startDate ? `Wk ${pd.startDate.slice(5)}` : pd.date ?? `p.${pNum}`, written });
+        weekPageList.push({
+          page: pNum,
+          label: pd.startDate ? `Wk ${pd.startDate.slice(5)}` : pd.date ?? `p.${pNum}`,
+          written,
+        });
       }
     }
     return { yearPageList, monthPageList, weekPageList };
-  }, [pageDates, writtenPages, viewYear, viewMonth]);
+  }, [isGeneratedPlanner, pageDates, writtenPages, writtenPageKeys, viewYear, viewMonth, weekStart]);
 
   if (!open) return null;
 
-  const cells = monthGridCells(viewYear, viewMonth);
+  const cells = monthGridCells(viewYear, viewMonth, weekStart);
+  const weekdayNames = weekStart === 'monday' ? WEEKDAY_NAMES_MON : WEEKDAY_NAMES_SUN;
   const monthLabel = new Date(Date.UTC(viewYear, viewMonth - 1, 1)).toLocaleString('en-US', {
     month: 'long',
     year: 'numeric',
@@ -245,6 +333,7 @@ export function InkNotebookCalendarDrawer({
   };
 
   const mappedCount = Object.keys(pageDates).length;
+  const inkedCount = isGeneratedPlanner ? (writtenPageKeys?.size ?? 0) : writtenPages.size;
 
   return (
     <div
@@ -257,8 +346,8 @@ export function InkNotebookCalendarDrawer({
         <div className="ink-nb-cal-title">
           <Icon name="calendar" size={14} />
           <strong>Planner Calendar</strong>
-          <span className="ink-nb-cal-counts">
-            {writtenPages.size} inked · {mappedCount} dated
+          <span className="ink-nb-cal-counts" data-testid="ink-nb-cal-counts">
+            {isGeneratedPlanner ? `${inkedCount} written` : `${inkedCount} inked · ${mappedCount} dated`}
           </span>
         </div>
         <button
@@ -271,8 +360,8 @@ export function InkNotebookCalendarDrawer({
         </button>
       </div>
 
-      {/* Confirmation summary ("Found X day pages, Y week pages, Z month pages — looks right?") */}
-      {!datesConfirmed && mappedCount > 0 && (
+      {/* Confirmation summary (PDF planners only) */}
+      {!isGeneratedPlanner && !datesConfirmed && mappedCount > 0 && (
         <div className="ink-nb-cal-confirm-banner" data-testid="ink-nb-dates-confirm-banner">
           <span>
             {detectionSummary
@@ -313,13 +402,32 @@ export function InkNotebookCalendarDrawer({
       </div>
 
       <div className="ink-nb-cal-weekdays">
-        {WEEKDAY_NAMES.map((d) => (
+        {weekdayNames.map((d) => (
           <span key={d}>{d}</span>
         ))}
       </div>
       <div className="ink-nb-cal-grid">
         {cells.map((c, idx) => {
           if (!c) return <span key={`empty-${idx}`} className="ink-nb-cal-cell empty" />;
+          if (isGeneratedPlanner) {
+            const isWritten = Boolean(writtenPageKeys?.has(c.iso));
+            const isCurrent = currentDateKey === c.iso;
+            return (
+              <button
+                key={c.iso}
+                type="button"
+                data-cal-date={c.iso}
+                data-cal-written={isWritten ? 'true' : 'false'}
+                className={`ink-nb-cal-cell mapped${isWritten ? ' written' : ''}${isCurrent ? ' current' : ''}`}
+                title={`${c.iso}${isWritten ? ' (has ink)' : ''}`}
+                onClick={() => onSelectDateKey?.(c.iso)}
+              >
+                <span>{c.day}</span>
+                {isWritten && <span className="ink-nb-cal-ink-dot" aria-label="Written" />}
+              </button>
+            );
+          }
+
           const hit = dayPageLookup.get(c.iso);
           const targetPage = hit?.dayPage ?? hit?.anyPage ?? null;
           const isCurrent = targetPage !== null && targetPage === currentPage;
@@ -328,6 +436,8 @@ export function InkNotebookCalendarDrawer({
               key={c.iso}
               type="button"
               disabled={targetPage === null}
+              data-cal-date={c.iso}
+              data-cal-written={hit?.written ? 'true' : 'false'}
               className={`ink-nb-cal-cell${targetPage ? ' mapped' : ''}${hit?.written ? ' written' : ''}${isCurrent ? ' current' : ''}`}
               title={
                 targetPage
@@ -352,113 +462,126 @@ export function InkNotebookCalendarDrawer({
         <div className="ink-nb-cal-index-pills">
           {monthPages.yearPageList.map((p) => (
             <button
-              key={`y-${p.page}`}
+              key={`y-${p.dateKey ?? p.page}`}
               type="button"
-              className={`notes-btn small${p.page === currentPage ? ' active' : ''}`}
-              onClick={() => onSelectPage(p.page)}
+              className={`notes-btn small${
+                isGeneratedPlanner ? (p.dateKey === currentDateKey ? ' active' : '') : p.page === currentPage ? ' active' : ''
+              }`}
+              onClick={() => (isGeneratedPlanner && p.dateKey ? onSelectDateKey?.(p.dateKey) : onSelectPage(p.page))}
             >
               Year: {p.label}
+              {p.written ? ' •' : ''}
             </button>
           ))}
           {monthPages.monthPageList.map((p) => (
             <button
-              key={`m-${p.page}`}
+              key={`m-${p.dateKey ?? p.page}`}
               type="button"
-              className={`notes-btn small${p.page === currentPage ? ' active' : ''}`}
-              onClick={() => onSelectPage(p.page)}
+              className={`notes-btn small${
+                isGeneratedPlanner ? (p.dateKey === currentDateKey ? ' active' : '') : p.page === currentPage ? ' active' : ''
+              }`}
+              onClick={() => (isGeneratedPlanner && p.dateKey ? onSelectDateKey?.(p.dateKey) : onSelectPage(p.page))}
             >
-              Month p.{p.page}
+              {isGeneratedPlanner ? `Month: ${p.label}` : `Month p.${p.page}`}
+              {p.written ? ' •' : ''}
             </button>
           ))}
           {monthPages.weekPageList.map((p) => (
             <button
-              key={`w-${p.page}`}
+              key={`w-${p.dateKey ?? p.page}`}
               type="button"
-              className={`notes-btn small${p.page === currentPage ? ' active' : ''}`}
-              onClick={() => onSelectPage(p.page)}
+              className={`notes-btn small${
+                isGeneratedPlanner ? (p.dateKey === currentDateKey ? ' active' : '') : p.page === currentPage ? ' active' : ''
+              }`}
+              onClick={() => (isGeneratedPlanner && p.dateKey ? onSelectDateKey?.(p.dateKey) : onSelectPage(p.page))}
             >
               {p.label}
+              {p.written ? ' •' : ''}
             </button>
           ))}
         </div>
       )}
 
-      {/* Detection & manual override actions */}
-      <div className="ink-nb-cal-tools">
-        <button
-          type="button"
-          className="notes-btn small"
-          disabled={busy}
-          data-testid="ink-nb-redetect-dates"
-          onClick={() => void handleDetectDates(false)}
-        >
-          Re-detect dates
-        </button>
-        <button
-          type="button"
-          className="notes-btn small"
-          disabled={busy}
-          onClick={() => void handleDetectDates(true)}
-          title="Ask configured vision/chat model on unmapped sample pages"
-        >
-          Ask AI to detect dates
-        </button>
-        <button
-          type="button"
-          className="notes-btn small"
-          disabled={busy}
-          onClick={() => setManualRuleOpen((v) => !v)}
-        >
-          Manual rule…
-        </button>
-      </div>
-
-      {manualRuleOpen && (
-        <form className="ink-nb-cal-rule-form" onSubmit={(e) => void handleApplyManualRule(e)}>
-          <strong>Sequence rule (1 day per page)</strong>
-          <div className="ink-nb-cal-rule-grid">
-            <label>
-              <span>Start page</span>
-              <input type="number" min={1} max={pageCount} value={ruleStartPage} onChange={(e) => setRuleStartPage(e.target.value)} />
-            </label>
-            <label>
-              <span>End page</span>
-              <input type="number" min={1} max={pageCount} value={ruleEndPage} onChange={(e) => setRuleEndPage(e.target.value)} />
-            </label>
-            <label>
-              <span>Start date</span>
-              <input type="date" value={ruleStartDate} onChange={(e) => setRuleStartDate(e.target.value)} />
-            </label>
-            <label>
-              <span>Step days</span>
-              <input type="number" min={1} max={31} value={ruleStepDays} onChange={(e) => setRuleStepDays(e.target.value)} />
-            </label>
+      {/* Detection & manual override actions (PDF planners only) */}
+      {!isGeneratedPlanner && (
+        <>
+          <div className="ink-nb-cal-tools">
+            <button
+              type="button"
+              className="notes-btn small"
+              disabled={busy}
+              data-testid="ink-nb-redetect-dates"
+              onClick={() => void handleDetectDates(false)}
+            >
+              Re-detect dates
+            </button>
+            <button
+              type="button"
+              className="notes-btn small"
+              disabled={busy}
+              onClick={() => void handleDetectDates(true)}
+              title="Ask configured vision/chat model on unmapped sample pages"
+            >
+              Ask AI to detect dates
+            </button>
+            <button
+              type="button"
+              className="notes-btn small"
+              disabled={busy}
+              onClick={() => setManualRuleOpen((v) => !v)}
+            >
+              Manual rule…
+            </button>
           </div>
-          <button type="submit" className="notes-btn small primary" disabled={busy}>
-            Apply sequence
-          </button>
-        </form>
-      )}
 
-      <form className="ink-nb-cal-page-override" onSubmit={(e) => void handleSaveCurrentPageDate(e)}>
-        <span>Page {currentPage}:</span>
-        <select value={editKind} onChange={(e) => setEditKind(e.target.value as InkNotebookPageKind)}>
-          <option value="day">day</option>
-          <option value="week">week</option>
-          <option value="month">month</option>
-          <option value="year">year</option>
-          <option value="other">other</option>
-        </select>
-        <input
-          type="text"
-          placeholder="YYYY-MM-DD / YYYY-Www / YYYY-MM"
-          value={editDate}
-          onChange={(e) => setEditDate(e.target.value)}
-        />
-        <button type="submit" className="notes-btn small" disabled={busy}>
-          Set page date
-        </button>
-      </form>
+          {manualRuleOpen && (
+            <form className="ink-nb-cal-rule-form" onSubmit={(e) => void handleApplyManualRule(e)}>
+              <strong>Sequence rule (1 day per page)</strong>
+              <div className="ink-nb-cal-rule-grid">
+                <label>
+                  <span>Start page</span>
+                  <input type="number" min={1} max={pageCount} value={ruleStartPage} onChange={(e) => setRuleStartPage(e.target.value)} />
+                </label>
+                <label>
+                  <span>End page</span>
+                  <input type="number" min={1} max={pageCount} value={ruleEndPage} onChange={(e) => setRuleEndPage(e.target.value)} />
+                </label>
+                <label>
+                  <span>Start date</span>
+                  <input type="date" value={ruleStartDate} onChange={(e) => setRuleStartDate(e.target.value)} />
+                </label>
+                <label>
+                  <span>Step days</span>
+                  <input type="number" min={1} max={31} value={ruleStepDays} onChange={(e) => setRuleStepDays(e.target.value)} />
+                </label>
+              </div>
+              <button type="submit" className="notes-btn small primary" disabled={busy}>
+                Apply sequence
+              </button>
+            </form>
+          )}
+
+          <form className="ink-nb-cal-page-override" onSubmit={(e) => void handleSaveCurrentPageDate(e)}>
+            <span>Page {currentPage}:</span>
+            <select value={editKind} onChange={(e) => setEditKind(e.target.value as InkNotebookPageKind)}>
+              <option value="day">day</option>
+              <option value="week">week</option>
+              <option value="month">month</option>
+              <option value="year">year</option>
+              <option value="other">other</option>
+            </select>
+            <input
+              type="text"
+              placeholder="YYYY-MM-DD / YYYY-Www / YYYY-MM"
+              value={editDate}
+              onChange={(e) => setEditDate(e.target.value)}
+            />
+            <button type="submit" className="notes-btn small" disabled={busy}>
+              Set page date
+            </button>
+          </form>
+        </>
+      )}
 
       {status && <div className="ink-nb-cal-status" role="status">{status}</div>}
       {error && <div className="ink-nb-cal-error" role="alert">{error}</div>}

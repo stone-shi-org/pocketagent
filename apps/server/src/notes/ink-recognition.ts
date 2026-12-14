@@ -262,6 +262,7 @@ interface QueuedPageJob {
   vaultId: string;
   notebookPath: string;
   page: number;
+  pageKey?: string;
 }
 
 export class NotesInkRecognitionService {
@@ -442,10 +443,12 @@ export class NotesInkRecognitionService {
     vaultId: string,
     notebookPath: string,
     page: number,
+    pageKey?: string,
   ): InkNotebookPageRecognitionResponse {
     const cachePath = inkRecognitionCacheFilePath(this.dataDir, vaultId, notebookPath);
     const cache = readNotebookCacheSync(cachePath);
-    const pageEntry = cache.pages[String(page)];
+    const cachePageKey = pageKey ?? String(page);
+    const pageEntry = cache.pages[cachePageKey];
     const groups: InkRecognizedGroupDto[] = pageEntry
       ? pageEntry.groups.map((g) => ({
           groupId: g.groupId,
@@ -480,10 +483,11 @@ export class NotesInkRecognitionService {
     notebookPath: string,
     page: number,
     liveStrokeIds?: ReadonlySet<string>,
+    pageKey?: string,
   ): InkRecognizedMarkdownLine[] {
     const cachePath = inkRecognitionCacheFilePath(this.dataDir, vaultId, notebookPath);
     const cache = readNotebookCacheSync(cachePath);
-    const pageEntry = cache.pages[String(page)];
+    const pageEntry = cache.pages[pageKey ?? String(page)];
     if (!pageEntry || pageEntry.groups.length === 0) return [];
 
     const out: InkRecognizedMarkdownLine[] = [];
@@ -507,20 +511,20 @@ export class NotesInkRecognitionService {
    * Schedules debounced background recognition for one page after a pause in writing.
    * Strictly a no-op when handwriting recognition is off for `vaultId`.
    */
-  schedulePage(vaultId: string, notebookPath: string, page: number): void {
+  schedulePage(vaultId: string, notebookPath: string, page: number, pageKey?: string): void {
     if (this.closed) return;
     if (!this.isVaultEnabled(vaultId)) return;
     const model = this.describeConfiguredModel();
     if (!model.configured) return;
 
-    const key = `${vaultId}\0${notebookPath}\0${page}`;
+    const key = `${vaultId}\0${notebookPath}\0${pageKey ?? page}`;
     const existing = this.debounceTimers.get(key);
     if (existing) clearTimeout(existing);
 
     const timer = setTimeout(() => {
       this.debounceTimers.delete(key);
       if (this.closed || !this.isVaultEnabled(vaultId)) return;
-      this.enqueueJob({ vaultId, notebookPath, page });
+      this.enqueueJob({ vaultId, notebookPath, page, ...(pageKey ? { pageKey } : {}) });
     }, this.debounceMs);
     timer.unref?.();
     this.debounceTimers.set(key, timer);
@@ -538,7 +542,7 @@ export class NotesInkRecognitionService {
       const job = this.pendingQueue[i]!;
       if (job.vaultId === vaultId) {
         this.pendingQueue.splice(i, 1);
-        this.pendingJobKeys.delete(`${job.vaultId}\0${job.notebookPath}\0${job.page}`);
+        this.pendingJobKeys.delete(`${job.vaultId}\0${job.notebookPath}\0${job.pageKey ?? job.page}`);
       }
     }
     this.lastErrorByVault.delete(vaultId);
@@ -570,7 +574,12 @@ export class NotesInkRecognitionService {
         continue;
       }
       for (const wp of written) {
-        this.enqueueJob({ vaultId, notebookPath: entry.path, page: wp.page });
+        this.enqueueJob({
+          vaultId,
+          notebookPath: entry.path,
+          page: wp.page,
+          ...(wp.pageKey ? { pageKey: wp.pageKey } : {}),
+        });
         queued += 1;
       }
     }
@@ -579,7 +588,7 @@ export class NotesInkRecognitionService {
 
   private enqueueJob(job: QueuedPageJob): void {
     if (this.closed || !this.isVaultEnabled(job.vaultId)) return;
-    const key = `${job.vaultId}\0${job.notebookPath}\0${job.page}`;
+    const key = `${job.vaultId}\0${job.notebookPath}\0${job.pageKey ?? job.page}`;
     if (this.pendingJobKeys.has(key)) return;
     this.pendingJobKeys.add(key);
     this.pendingQueue.push(job);
@@ -594,13 +603,13 @@ export class NotesInkRecognitionService {
     try {
       while (!this.closed && this.pendingQueue.length > 0) {
         const job = this.pendingQueue.shift()!;
-        const key = `${job.vaultId}\0${job.notebookPath}\0${job.page}`;
+        const key = `${job.vaultId}\0${job.notebookPath}\0${job.pageKey ?? job.page}`;
         this.pendingJobKeys.delete(key);
         if (!this.isVaultEnabled(job.vaultId)) continue;
 
         this.activeVaultJobs.set(job.vaultId, (this.activeVaultJobs.get(job.vaultId) ?? 0) + 1);
         try {
-          await this.recognizePageNow(job.vaultId, job.notebookPath, job.page);
+          await this.recognizePageNow(job.vaultId, job.notebookPath, job.page, job.pageKey);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.lastErrorByVault.set(job.vaultId, msg);
@@ -609,6 +618,7 @@ export class NotesInkRecognitionService {
               vaultId: job.vaultId,
               notebookPath: job.notebookPath,
               page: job.page,
+              ...(job.pageKey ? { pageKey: job.pageKey } : {}),
               errCode: err instanceof InkRecognitionError ? err.code : 'recognition_failed',
             },
             'background ink recognition page failed',
@@ -710,6 +720,7 @@ export class NotesInkRecognitionService {
     vaultId: string,
     notebookPath: string,
     page: number,
+    pageKey?: string,
   ): Promise<{
     ok: boolean;
     skipped?: boolean;
@@ -735,14 +746,15 @@ export class NotesInkRecognitionService {
     }
 
     const started = Date.now();
-    const pageRead = await this.notesInkNotebooks.readPage(vaultId, notebookPath, page);
+    const cachePageKey = pageKey ?? String(page);
+    const pageRead = await this.notesInkNotebooks.readPage(vaultId, notebookPath, page, pageKey);
     const cachePath = inkRecognitionCacheFilePath(this.dataDir, vaultId, notebookPath);
 
     if (!pageRead.exists || !pageRead.data || pageRead.data.strokes.length === 0) {
       await this.withCacheLock(cachePath, async () => {
         const cache = readNotebookCacheSync(cachePath);
-        if (cache.pages[String(page)]) {
-          delete cache.pages[String(page)];
+        if (cache.pages[cachePageKey]) {
+          delete cache.pages[cachePageKey];
           await writeNotebookCacheAtomic(cachePath, cache);
         }
       });
@@ -758,8 +770,8 @@ export class NotesInkRecognitionService {
     if (grouped.groups.length === 0) {
       await this.withCacheLock(cachePath, async () => {
         const cache = readNotebookCacheSync(cachePath);
-        if (cache.pages[String(page)]) {
-          delete cache.pages[String(page)];
+        if (cache.pages[cachePageKey]) {
+          delete cache.pages[cachePageKey];
           await writeNotebookCacheAtomic(cachePath, cache);
         }
       });
@@ -767,11 +779,14 @@ export class NotesInkRecognitionService {
       return { ok: true, totalGroups: 0, recognizedFromModel: 0, fromCacheCount: 0 };
     }
 
-    // Join against PA-297 layout regions + page date
+    // Join against PA-297 / PA-300 layout regions + page date
     let regions: Awaited<ReturnType<NotesInkNotebookService['getNotebookLayout']>>['regions'] = [];
     let pageDate: Awaited<ReturnType<NotesInkNotebookService['getNotebookLayout']>>['pageDate'] = null;
     try {
-      const layout = await this.notesInkNotebooks.getNotebookLayout(vaultId, notebookPath, { page });
+      const layout = await this.notesInkNotebooks.getNotebookLayout(vaultId, notebookPath, {
+        page,
+        ...(pageKey ? { pageKey } : {}),
+      });
       regions = layout.regions;
       pageDate = layout.pageDate;
     } catch {
@@ -898,7 +913,7 @@ export class NotesInkRecognitionService {
       for (const item of newlyCached) {
         liveCache.byHash[item.key] = item.entry;
       }
-      liveCache.pages[String(page)] = pageCacheEntry;
+      liveCache.pages[cachePageKey] = pageCacheEntry;
       await writeNotebookCacheAtomic(cachePath, liveCache);
     });
 
@@ -943,10 +958,12 @@ export class NotesInkRecognitionService {
     notebookPath: string,
     page: number,
     strokeIds: readonly string[],
+    pageKey?: string,
   ): Promise<ConvertInkToTextResponse> {
-    const pageRead = await this.notesInkNotebooks.readPage(vaultId, notebookPath, page);
+    const cachePageKey = pageKey ?? String(page);
+    const pageRead = await this.notesInkNotebooks.readPage(vaultId, notebookPath, page, pageKey);
     if (!pageRead.exists || !pageRead.data) {
-      throw new InkRecognitionError(`Page ${page} has no saved strokes to convert.`, 'not_found', 404);
+      throw new InkRecognitionError(`Page ${pageKey ?? page} has no saved strokes to convert.`, 'not_found', 404);
     }
 
     const wantedSet = new Set(strokeIds);
@@ -987,7 +1004,7 @@ export class NotesInkRecognitionService {
 
     // Fast cache check: if every selected group's contentHash is already cached on this page,
     // return immediately with zero model calls even if recognition is currently toggled off.
-    const pageCache = cache.pages[String(page)];
+    const pageCache = cache.pages[cachePageKey];
     if (pageCache && grouped.groups.length > 0) {
       const byContentHash = new Map(pageCache.groups.map((g) => [g.contentHash, g]));
       const allCached = grouped.groups.every((g) => byContentHash.has(g.contentHash));
@@ -1048,7 +1065,10 @@ export class NotesInkRecognitionService {
     let regions: Awaited<ReturnType<NotesInkNotebookService['getNotebookLayout']>>['regions'] = [];
     let pageDate: Awaited<ReturnType<NotesInkNotebookService['getNotebookLayout']>>['pageDate'] = null;
     try {
-      const layout = await this.notesInkNotebooks.getNotebookLayout(vaultId, notebookPath, { page });
+      const layout = await this.notesInkNotebooks.getNotebookLayout(vaultId, notebookPath, {
+        page,
+        ...(pageKey ? { pageKey } : {}),
+      });
       regions = layout.regions;
       pageDate = layout.pageDate;
     } catch {

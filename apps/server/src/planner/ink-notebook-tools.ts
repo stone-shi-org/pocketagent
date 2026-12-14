@@ -60,6 +60,7 @@ export interface InkToolVaultDeps {
 
 export interface NotebookPreviewPageInfo {
   page: number;
+  pageKey?: string;
   widthPt: number;
   heightPt: number;
   date: string | null;
@@ -81,6 +82,7 @@ export interface NotebookPreviewPageInfo {
 export interface NotebookStickerPlacementPreviewItem {
   index: number;
   page: number;
+  pageKey?: string;
   date: string | null;
   view: string | null;
   stickerId: string;
@@ -283,19 +285,21 @@ export async function executeGetPlannerLayoutTool(
   if (!notebook) return { content: 'Parameter `notebook` is required.', isError: true };
 
   const page = typeof args.page === 'number' && Number.isInteger(args.page) ? args.page : undefined;
+  const pageKey = typeof args.pageKey === 'string' && args.pageKey.trim() ? args.pageKey.trim() : undefined;
   const date = typeof args.date === 'string' && args.date.trim() ? args.date.trim() : undefined;
   const view =
     args.view === 'day' || args.view === 'week' || args.view === 'month' || args.view === 'year' || args.view === 'other'
       ? (args.view as InkNotebookPageKind)
       : undefined;
 
-  if (page === undefined && !date) {
-    return { content: 'Provide either `page` or `date` to inspect planner layout.', isError: true };
+  if (page === undefined && !pageKey && !date) {
+    return { content: 'Provide either `page`, `pageKey`, or `date` to inspect planner layout.', isError: true };
   }
 
   try {
     const layout = await deps.notesInkNotebooks.getNotebookLayout(resolvedVault.vault.id, notebook, {
       ...(page !== undefined ? { page } : {}),
+      ...(pageKey ? { pageKey } : {}),
       ...(date ? { date } : {}),
       ...(view ? { view } : {}),
     });
@@ -322,6 +326,7 @@ export interface PreparedPlaceStickers {
   resolvedPlacements: Array<{
     index: number;
     page: number;
+    pageKey?: string;
     widthPt: number;
     heightPt: number;
     stickerId: string;
@@ -351,11 +356,11 @@ export async function preparePlaceStickersApproval(
 
   const vault = resolvedVault.vault;
   const pageLayoutCache = new Map<
-    number,
+    string,
     Awaited<ReturnType<NotesInkNotebookService['resolveNotebookPageForDate']>>
   >();
-  const pageDataCache = new Map<number, InkNotebookPageData | null>();
-  const pageObstacles = new Map<number, InkNotebookRectPt[]>();
+  const pageDataCache = new Map<string, InkNotebookPageData | null>();
+  const pageObstacles = new Map<string, InkNotebookRectPt[]>();
   const thumbCache = new Map<string, string | null>();
 
   const previewPlacements: NotebookStickerPlacementPreviewItem[] = [];
@@ -378,12 +383,13 @@ export async function preparePlaceStickersApproval(
     }
 
     const pageArg = typeof p.page === 'number' && Number.isInteger(p.page) ? p.page : undefined;
+    const pageKeyArg = typeof p.pageKey === 'string' && p.pageKey.trim() ? p.pageKey.trim() : undefined;
     const dateArg = typeof p.date === 'string' && p.date.trim() ? p.date.trim() : undefined;
     const viewArg =
       p.view === 'day' || p.view === 'week' || p.view === 'month' || p.view === 'year' || p.view === 'other'
         ? (p.view as InkNotebookPageKind)
         : undefined;
-    if (pageArg === undefined && !dateArg) {
+    if (pageArg === undefined && !pageKeyArg && !dateArg) {
       return { ok: false, error: `Placement at index ${i} must provide either \`date\` or \`page\`.` };
     }
 
@@ -391,6 +397,7 @@ export async function preparePlaceStickersApproval(
     try {
       layout = await deps.notesInkNotebooks.resolveNotebookPageForDate(vault.id, notebookRaw, {
         ...(pageArg !== undefined ? { page: pageArg } : {}),
+        ...(pageKeyArg ? { pageKey: pageKeyArg } : {}),
         ...(dateArg ? { date: dateArg } : {}),
         ...(viewArg ? { view: viewArg } : {}),
       });
@@ -399,15 +406,21 @@ export async function preparePlaceStickersApproval(
     }
 
     canonicalNotebookPath = layout.notebookPath;
-    pageLayoutCache.set(layout.page, layout);
+    const cacheKey = layout.pageKey ?? String(layout.page);
+    pageLayoutCache.set(cacheKey, layout);
 
-    if (!pageDataCache.has(layout.page)) {
-      const readRes = await deps.notesInkNotebooks.readPage(vault.id, layout.notebookPath, layout.page);
+    if (!pageDataCache.has(cacheKey)) {
+      const readRes = await deps.notesInkNotebooks.readPage(
+        vault.id,
+        layout.notebookPath,
+        layout.page,
+        layout.pageKey,
+      );
       if (readRes.state === 'invalid') {
-        return { ok: false, error: `Page ${layout.page} JSON is invalid and cannot be modified.` };
+        return { ok: false, error: `Page ${layout.pageKey ?? layout.page} JSON is invalid and cannot be modified.` };
       }
-      pageDataCache.set(layout.page, readRes.data);
-      pageObstacles.set(layout.page, collectPageObstacleRects(readRes.data));
+      pageDataCache.set(cacheKey, readRes.data);
+      pageObstacles.set(cacheKey, collectPageObstacleRects(readRes.data));
     }
 
     // Resolve target region inside page
@@ -434,7 +447,7 @@ export async function preparePlaceStickersApproval(
     const size: StickerPlacementSize =
       p.size === 'small' || p.size === 'medium' ? p.size : 'auto';
 
-    const obstacles = pageObstacles.get(layout.page)!;
+    const obstacles = pageObstacles.get(cacheKey)!;
     const placedRect = computeStickerPlacementRect({
       cellRect,
       labelRect: targetRegion?.labelRect ?? null,
@@ -454,6 +467,7 @@ export async function preparePlaceStickersApproval(
     previewPlacements.push({
       index: i,
       page: layout.page,
+      ...(layout.pageKey ? { pageKey: layout.pageKey } : {}),
       date: dateArg ?? layout.pageDate?.date ?? null,
       view: viewArg ?? layout.pageDate?.kind ?? null,
       stickerId: sticker.id,
@@ -468,6 +482,7 @@ export async function preparePlaceStickersApproval(
     resolvedPlacements.push({
       index: i,
       page: layout.page,
+      ...(layout.pageKey ? { pageKey: layout.pageKey } : {}),
       widthPt: layout.widthPt,
       heightPt: layout.heightPt,
       stickerId: sticker.id,
@@ -477,14 +492,15 @@ export async function preparePlaceStickersApproval(
   }
 
   const pages: NotebookPreviewPageInfo[] = [];
-  for (const [pageNum, layout] of [...pageLayoutCache.entries()].sort((a, b) => a[0] - b[0])) {
-    const pData = pageDataCache.get(pageNum);
+  for (const [cacheKey, layout] of [...pageLayoutCache.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const pData = pageDataCache.get(cacheKey);
     const strokeBounds: InkNotebookRectPt[] = [];
     for (const obs of collectPageObstacleRects(pData)) {
       strokeBounds.push(obs);
     }
     pages.push({
-      page: pageNum,
+      page: layout.page,
+      ...(layout.pageKey ? { pageKey: layout.pageKey } : {}),
       widthPt: layout.widthPt,
       heightPt: layout.heightPt,
       date: layout.pageDate?.date ?? null,
@@ -563,24 +579,33 @@ export async function executePlaceStickersTool(
     }
   }
 
-  const byPage = new Map<number, typeof chosen>();
+  const byPageKey = new Map<string, { page: number; pageKey?: string; items: typeof chosen }>();
   for (const p of chosen) {
-    const arr = byPage.get(p.page) ?? [];
-    arr.push(p);
-    byPage.set(p.page, arr);
+    const key = p.pageKey ?? String(p.page);
+    const bucket = byPageKey.get(key) ?? { page: p.page, ...(p.pageKey ? { pageKey: p.pageKey } : {}), items: [] };
+    bucket.items.push(p);
+    byPageKey.set(key, bucket);
   }
 
   const nowIso = new Date().toISOString();
-  const placedSummary: Array<{ page: number; stickerId: string; assetPath: string; rect: InkNotebookRectPt }> = [];
+  const placedSummary: Array<{ page: number; pageKey?: string; stickerId: string; assetPath: string; rect: InkNotebookRectPt }> = [];
 
-  for (const [pageNum, list] of byPage) {
-    const readRes = await deps.notesInkNotebooks!.readPage(prep.vault.id, prep.notebookPath, pageNum);
+  for (const bucket of byPageKey.values()) {
+    const pageNum = bucket.page;
+    const list = bucket.items;
+    const readRes = await deps.notesInkNotebooks!.readPage(
+      prep.vault.id,
+      prep.notebookPath,
+      pageNum,
+      bucket.pageKey,
+    );
     if (readRes.state === 'invalid') {
-      return { content: `Cannot modify page ${pageNum}: existing page JSON is invalid.`, isError: true };
+      return { content: `Cannot modify page ${bucket.pageKey ?? pageNum}: existing page JSON is invalid.`, isError: true };
     }
     const existingData: InkNotebookPageData = readRes.data ?? {
       version: INK_PAGE_SCHEMA_VERSION,
       page: pageNum,
+      ...(bucket.pageKey ? { pageKey: bucket.pageKey } : {}),
       widthPt: list[0]!.widthPt,
       heightPt: list[0]!.heightPt,
       strokes: [],
@@ -608,6 +633,7 @@ export async function executePlaceStickersTool(
       });
       placedSummary.push({
         page: pageNum,
+        ...(bucket.pageKey ? { pageKey: bucket.pageKey } : {}),
         stickerId: item.stickerId,
         assetPath: staged.assetPath,
         rect: item.rect,
@@ -619,6 +645,7 @@ export async function executePlaceStickersTool(
       {
         path: prep.notebookPath,
         page: pageNum,
+        ...(bucket.pageKey ? { pageKey: bucket.pageKey } : {}),
         baseVersion: readRes.version,
         data: {
           ...existingData,
@@ -635,7 +662,8 @@ export async function executePlaceStickersTool(
       ok: true,
       notebookPath: prep.notebookPath,
       placedCount: placedSummary.length,
-      pagesUpdated: [...byPage.keys()].sort((a, b) => a - b),
+      pagesUpdated: [...byPageKey.values()].map((b) => b.page).sort((a, b) => a - b),
+      pageKeysUpdated: [...byPageKey.values()].map((b) => b.pageKey ?? String(b.page)).sort(),
       placements: placedSummary,
     }),
   };
@@ -646,6 +674,7 @@ export interface PreparedAddNotebookTextBox {
   vault: DocWorkspace;
   notebookPath: string;
   page: number;
+  pageKey?: string;
   widthPt: number;
   heightPt: number;
   text: string;
@@ -692,9 +721,14 @@ export async function prepareAddNotebookTextBoxApproval(
     return { ok: false, error: (err as Error).message };
   }
 
-  const readRes = await deps.notesInkNotebooks.readPage(resolvedVault.vault.id, layout.notebookPath, layout.page);
+  const readRes = await deps.notesInkNotebooks.readPage(
+    resolvedVault.vault.id,
+    layout.notebookPath,
+    layout.page,
+    layout.pageKey,
+  );
   if (readRes.state === 'invalid') {
-    return { ok: false, error: `Page ${layout.page} JSON is invalid and cannot be modified.` };
+    return { ok: false, error: `Page ${layout.pageKey ?? layout.page} JSON is invalid and cannot be modified.` };
   }
 
   let targetRegion: InkNotebookLayoutRegion | null = null;
@@ -764,6 +798,7 @@ export async function prepareAddNotebookTextBoxApproval(
     vault: resolvedVault.vault,
     notebookPath: layout.notebookPath,
     page: layout.page,
+    ...(layout.pageKey ? { pageKey: layout.pageKey } : {}),
     widthPt: layout.widthPt,
     heightPt: layout.heightPt,
     text,
@@ -794,15 +829,21 @@ export async function executeAddNotebookTextBoxTool(
   if (!prep.ok) return { content: prep.error, isError: true };
 
   const actor = buildAgentActor(deps);
-  const readRes = await deps.notesInkNotebooks!.readPage(prep.vault.id, prep.notebookPath, prep.page);
+  const readRes = await deps.notesInkNotebooks!.readPage(
+    prep.vault.id,
+    prep.notebookPath,
+    prep.page,
+    prep.pageKey,
+  );
   if (readRes.state === 'invalid') {
-    return { content: `Cannot modify page ${prep.page}: existing page JSON is invalid.`, isError: true };
+    return { content: `Cannot modify page ${prep.pageKey ?? prep.page}: existing page JSON is invalid.`, isError: true };
   }
 
   const nowIso = new Date().toISOString();
   const existingData: InkNotebookPageData = readRes.data ?? {
     version: INK_PAGE_SCHEMA_VERSION,
     page: prep.page,
+    ...(prep.pageKey ? { pageKey: prep.pageKey } : {}),
     widthPt: prep.widthPt,
     heightPt: prep.heightPt,
     strokes: [],
@@ -828,6 +869,7 @@ export async function executeAddNotebookTextBoxTool(
     {
       path: prep.notebookPath,
       page: prep.page,
+      ...(prep.pageKey ? { pageKey: prep.pageKey } : {}),
       baseVersion: readRes.version,
       data: {
         ...existingData,
@@ -843,6 +885,7 @@ export async function executeAddNotebookTextBoxTool(
       ok: true,
       notebookPath: prep.notebookPath,
       page: prep.page,
+      ...(prep.pageKey ? { pageKey: prep.pageKey } : {}),
       textBox: newBox,
     }),
   };
@@ -882,14 +925,15 @@ export async function renderInkPageForTool(
   if (!notebook) return { ok: false, error: 'Parameter `notebook` is required.' };
 
   const page = typeof args.page === 'number' && Number.isInteger(args.page) ? args.page : undefined;
+  const pageKeyArg = typeof args.pageKey === 'string' && args.pageKey.trim() ? args.pageKey.trim() : undefined;
   const date = typeof args.date === 'string' && args.date.trim() ? args.date.trim() : undefined;
   const view =
     args.view === 'day' || args.view === 'week' || args.view === 'month' || args.view === 'year' || args.view === 'other'
       ? (args.view as InkNotebookPageKind)
       : undefined;
 
-  if (page === undefined && !date) {
-    return { ok: false, error: 'Provide either `page` or `date` to render an ink notebook page.' };
+  if (page === undefined && !pageKeyArg && !date) {
+    return { ok: false, error: 'Provide either `page`, `pageKey`, or `date` to render an ink notebook page.' };
   }
 
   const rawMaxDim =
@@ -904,6 +948,7 @@ export async function renderInkPageForTool(
   try {
     const resolved = await deps.notesInkNotebooks.resolveNotebookPageForDate(resolvedVault.vault.id, notebook, {
       ...(page !== undefined ? { page } : {}),
+      ...(pageKeyArg ? { pageKey: pageKeyArg } : {}),
       ...(date ? { date } : {}),
       ...(view ? { view } : {}),
     });
@@ -911,11 +956,18 @@ export async function renderInkPageForTool(
       resolvedVault.vault.id,
       resolved.notebookPath,
       resolved.page,
+      resolved.pageKey,
     );
     const pdfAbsPath = await deps.notesInkNotebooks.resolveBackgroundPdfAbsPath(
       resolvedVault.vault.id,
       resolved.notebookPath,
     );
+    const templateDrawOps = pdfAbsPath
+      ? null
+      : await deps.notesInkNotebooks.resolveTemplateDrawOps(resolvedVault.vault.id, resolved.notebookPath, {
+          page: resolved.page,
+          pageKey: resolved.pageKey,
+        });
 
     const loadStickerBytes = async (
       stk: InkNotebookSticker,
@@ -956,6 +1008,7 @@ export async function renderInkPageForTool(
       heightPt: resolved.heightPt,
       pageData: pageRead.state === 'ok' ? pageRead.data : null,
       regions: resolved.regions,
+      templateDrawOps,
       loadStickerBytes,
       maxDimPx,
     });

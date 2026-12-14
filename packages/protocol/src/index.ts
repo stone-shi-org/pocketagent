@@ -39,6 +39,7 @@ export * from './notes-tasks.js';
 export * from './notes-daily.js';
 export * from './notes-calendar.js';
 export * from './ink-notebook.js';
+export * from './ink-planner-template.js';
 export * from './ink-recognition.js';
 export * from './clipart.js';
 export * from './gemini-live.js';

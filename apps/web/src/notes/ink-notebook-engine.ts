@@ -1173,6 +1173,7 @@ export interface NotebookPageSnapshot {
 
 export interface NotebookUndoEntry {
   page: number;
+  pageKey?: string;
   before: NotebookPageSnapshot;
   after: NotebookPageSnapshot;
 }
@@ -1204,6 +1205,7 @@ export function pushNotebookUndoEntry(
 ): { canUndo: boolean; canRedo: boolean } {
   history.undoStack.push({
     page: entry.page,
+    ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
     before: cloneSnapshot(entry.before),
     after: cloneSnapshot(entry.after),
   });
@@ -1295,20 +1297,22 @@ function buildSyncSafeRestoredSnapshot(
 
 export function applyNotebookUndo(
   history: NotebookUndoHistory,
-  getCurrentSnapshot: (page: number) => NotebookPageSnapshot,
+  getCurrentSnapshot: (page: number, pageKey?: string) => NotebookPageSnapshot,
   nowIso = new Date().toISOString(),
-): { page: number; snapshot: NotebookPageSnapshot; canUndo: boolean; canRedo: boolean } | null {
+): { page: number; pageKey?: string; snapshot: NotebookPageSnapshot; canUndo: boolean; canRedo: boolean } | null {
   const entry = history.undoStack.pop();
   if (!entry) return null;
-  const current = getCurrentSnapshot(entry.page);
+  const current = getCurrentSnapshot(entry.page, entry.pageKey);
   const restored = buildSyncSafeRestoredSnapshot(current, entry.before, nowIso);
   history.redoStack.push({
     page: entry.page,
+    ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
     before: cloneSnapshot(restored),
     after: cloneSnapshot(current),
   });
   return {
     page: entry.page,
+    ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
     snapshot: restored,
     canUndo: history.undoStack.length > 0,
     canRedo: history.redoStack.length > 0,
@@ -1317,20 +1321,22 @@ export function applyNotebookUndo(
 
 export function applyNotebookRedo(
   history: NotebookUndoHistory,
-  getCurrentSnapshot: (page: number) => NotebookPageSnapshot,
+  getCurrentSnapshot: (page: number, pageKey?: string) => NotebookPageSnapshot,
   nowIso = new Date().toISOString(),
-): { page: number; snapshot: NotebookPageSnapshot; canUndo: boolean; canRedo: boolean } | null {
+): { page: number; pageKey?: string; snapshot: NotebookPageSnapshot; canUndo: boolean; canRedo: boolean } | null {
   const entry = history.redoStack.pop();
   if (!entry) return null;
-  const current = getCurrentSnapshot(entry.page);
+  const current = getCurrentSnapshot(entry.page, entry.pageKey);
   const restored = buildSyncSafeRestoredSnapshot(current, entry.after, nowIso);
   history.undoStack.push({
     page: entry.page,
+    ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
     before: cloneSnapshot(current),
     after: cloneSnapshot(restored),
   });
   return {
     page: entry.page,
+    ...(entry.pageKey ? { pageKey: entry.pageKey } : {}),
     snapshot: restored,
     canUndo: history.undoStack.length > 0,
     canRedo: history.redoStack.length > 0,

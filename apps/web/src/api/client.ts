@@ -271,9 +271,12 @@ import type {
   NoteAnnotationsBatchMutationResponse,
   NoteAnnotationsListResponse,
   CreateInkNotebookFromPdfRequest,
+  CreateInkNotebookRequest,
   InkNotebookCreateResponse,
   InkNotebookPageReadResponse,
   InkNotebookPagesListResponse,
+  ManagePaperNotebookPagesRequest,
+  ManagePaperNotebookPagesResponse,
   SaveInkNotebookPageRequest,
   SaveInkNotebookPageResponse,
   DetectNotebookDatesRequest,
@@ -2699,19 +2702,51 @@ export function createApiClient(endpoint: HostEndpoint) {
         },
       ),
 
-    /** PA-296 (Ink Notebooks 1): List written-on sparse page files (`page-NNNN.json`) for a notebook. */
+    /** PA-300 (Ink Notebooks 5): Create a PDF, generated planner, or blank/paper ink notebook. */
+    createInkNotebook: (id: string, body: CreateInkNotebookRequest) =>
+      request<InkNotebookCreateResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-300 (Ink Notebooks 5): Add, duplicate, delete, reorder, or change template on paper notebook pages. */
+    managePaperNotebookPages: (id: string, body: ManagePaperNotebookPagesRequest) =>
+      request<ManagePaperNotebookPagesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/manage-pages`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** PA-296 / PA-300: List written-on sparse page files (`page-NNNN.json`, `<dateKey>.json`, `p_<id>.json`) for a notebook. */
     listInkNotebookPages: (id: string, notebookPath: string, signal?: AbortSignal) =>
       request<InkNotebookPagesListResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/pages?path=${encodeURIComponent(notebookPath)}`,
         signal ? { signal } : undefined,
       ),
 
-    /** PA-296 (Ink Notebooks 1): Read a single notebook page (`page-NNNN.json`) or sparse empty state. */
-    readInkNotebookPage: (id: string, notebookPath: string, page: number, signal?: AbortSignal) =>
-      request<InkNotebookPageReadResponse>(
-        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page?path=${encodeURIComponent(notebookPath)}&page=${page}`,
+    /** PA-296 / PA-300: Read a single notebook page (by 1-based page number or `pageKey`) or sparse empty state. */
+    readInkNotebookPage: (
+      id: string,
+      notebookPath: string,
+      page: number,
+      signalOrOpts?: AbortSignal | { pageKey?: string; signal?: AbortSignal },
+    ) => {
+      const pageKey =
+        signalOrOpts && !(signalOrOpts instanceof AbortSignal) ? signalOrOpts.pageKey : undefined;
+      const signal =
+        signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal;
+      const qs = new URLSearchParams({ path: notebookPath, page: String(page) });
+      if (pageKey) qs.set('pageKey', pageKey);
+      return request<InkNotebookPageReadResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/page?${qs.toString()}`,
         signal ? { signal } : undefined,
-      ),
+      );
+    },
 
     /** PA-296 (Ink Notebooks 1): Save a single notebook page (`page-NNNN.json`) with optimistic `baseVersion`. */
     saveInkNotebookPage: (
@@ -2748,14 +2783,15 @@ export function createApiClient(endpoint: HostEndpoint) {
         body: JSON.stringify(body),
       }),
 
-    /** PA-297 (Ink Notebooks 2): Fetch derived layout regions for a notebook page or date. */
+    /** PA-297 / PA-300: Fetch derived or native layout regions for a notebook page or date. */
     getInkNotebookLayout: (
       id: string,
       notebookPath: string,
-      opts?: { page?: number; date?: string; view?: string; signal?: AbortSignal },
+      opts?: { page?: number; pageKey?: string; date?: string; view?: string; signal?: AbortSignal },
     ) => {
       const qs = new URLSearchParams({ path: notebookPath });
       if (opts?.page !== undefined) qs.set('page', String(opts.page));
+      if (opts?.pageKey) qs.set('pageKey', opts.pageKey);
       if (opts?.date) qs.set('date', opts.date);
       if (opts?.view) qs.set('view', opts.view);
       return request<NotebookLayoutResponse>(
@@ -2784,24 +2820,29 @@ export function createApiClient(endpoint: HostEndpoint) {
         signal ? { signal } : undefined,
       ),
 
-    /** PA-298 (Ink Notebooks 3): Read cached recognized ink groups for one notebook page. */
+    /** PA-298 / PA-300: Read cached recognized ink groups for one notebook page. */
     getInkNotebookPageRecognition: (
       id: string,
       notebookPath: string,
       page: number,
-      signal?: AbortSignal,
+      signalOrOpts?: AbortSignal | { pageKey?: string; signal?: AbortSignal },
     ) => {
+      const pageKey =
+        signalOrOpts && !(signalOrOpts instanceof AbortSignal) ? signalOrOpts.pageKey : undefined;
+      const signal =
+        signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal;
       const qs = new URLSearchParams({ path: notebookPath, page: String(page) });
+      if (pageKey) qs.set('pageKey', pageKey);
       return request<InkNotebookPageRecognitionResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/recognition?${qs.toString()}`,
         signal ? { signal } : undefined,
       );
     },
 
-    /** PA-298 (Ink Notebooks 3): Trigger recognition for one page or backfill all notebooks in a vault. */
+    /** PA-298 / PA-300: Trigger recognition for one page or backfill all notebooks in a vault. */
     recognizeInkNotebook: (
       id: string,
-      body: { path: string; page: number } | { backfill: true },
+      body: { path: string; page: number; pageKey?: string } | { backfill: true },
     ) =>
       request<{
         ok: boolean;

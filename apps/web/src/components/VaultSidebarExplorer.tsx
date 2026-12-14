@@ -30,7 +30,10 @@ import {
 import { stripMarkdownExtension } from '../notes/wikilink-resolver.js';
 import { Icon, type IconName } from './Icon.js';
 import { MenuItem } from './MenuItem.js';
-import type { CreateNotebookRequestPayload } from './NewNotebookDialog.js';
+import {
+  submitCreateNotebookPayload,
+  type CreateNotebookRequestPayload,
+} from './NewNotebookDialog.js';
 import {
   PortalContextMenu,
   positionFromTriggerElement,
@@ -331,17 +334,7 @@ export function VaultSidebarExplorer({
   };
 
   const handleCreateNotebook = async (payload: CreateNotebookRequestPayload): Promise<void> => {
-    const created =
-      payload.kind === 'upload'
-        ? await api.importInkNotebookPdf(vaultId, payload.file, {
-            ...(payload.dir ? { dir: payload.dir } : {}),
-            name: payload.name,
-          })
-        : await api.createInkNotebookFromPdf(vaultId, {
-            existingPdfPath: payload.existingPdfPath,
-            ...(payload.dir ? { dir: payload.dir } : {}),
-            name: payload.name,
-          });
+    const created = await submitCreateNotebookPayload(api, vaultId, payload);
     await loadTree();
     emitVaultTreeChanged({ hostId, vaultId });
     openNotePermanent(created.notebook.path);

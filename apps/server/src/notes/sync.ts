@@ -8,8 +8,10 @@ import {
   isAnnotationSidecarJsonPath,
   isAnnotationSidecarOrInkPath,
   isInkNotebookPageJsonPath,
+  isInkNotebookPath,
   mergeAnnotationInkFiles,
   mergeAnnotationSidecars,
+  mergeInkNotebookManifests,
   mergeInkNotebookPages,
   noteRelPathFromSidecarPath,
   parseInkNotebookPageRelPath,
@@ -2979,7 +2981,11 @@ export class NotesSyncService {
     baseSha: string | null,
   ): Promise<boolean> {
     if (allPaths.length === 0) return false;
-    if (!allPaths.every((p) => isAnnotationSidecarOrInkPath(p) || isInkNotebookPageJsonPath(p))) {
+    if (
+      !allPaths.every(
+        (p) => isAnnotationSidecarOrInkPath(p) || isInkNotebookPageJsonPath(p) || isInkNotebookPath(p),
+      )
+    ) {
       return false;
     }
 
@@ -3057,7 +3063,10 @@ export class NotesSyncService {
           baseRaw,
           nowMs: Date.now(),
         });
-        if (!merged.ok || merged.page.page !== parsedPath.page) {
+        const keyMatches = parsedPath.pageKey
+          ? merged.ok && merged.page.pageKey === parsedPath.pageKey
+          : merged.ok && merged.page.page === parsedPath.page;
+        if (!merged.ok || !keyMatches) {
           this.logger?.debug?.(
             {
               vaultId,
@@ -3065,6 +3074,18 @@ export class NotesSyncService {
               reason: merged.ok ? 'page_number_path_mismatch' : merged.reason,
             },
             'ink notebook page auto-merge declined; falling back to conflict pause',
+          );
+          return false;
+        }
+        mergedPayloads.set(relPath, merged.serialized);
+        absPaths.push(abs);
+        mergedNotebookPagePaths.push(relPath);
+      } else if (isInkNotebookPath(relPath)) {
+        const merged = mergeInkNotebookManifests({ oursRaw, theirsRaw, baseRaw });
+        if (!merged.ok) {
+          this.logger?.debug?.(
+            { vaultId, relPath, reason: merged.reason },
+            'ink notebook manifest auto-merge declined; falling back to conflict pause',
           );
           return false;
         }

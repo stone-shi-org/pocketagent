@@ -1,6 +1,17 @@
 import { z } from 'zod';
 import { escapeWindowsReservedFilename } from './filename-safety.js';
 import { SUPPORTED_FORMAT_VERSIONS } from './format-version.js';
+import {
+  INK_PLANNER_DEFAULT_SIZE_PT,
+  InkPaperOrientation,
+  InkPaperSizePreset,
+  InkPaperTemplate,
+  InkPlannerTemplateStyle,
+  InkPlannerWeekStart,
+  isValidPlannerDateKey,
+  PLANNER_MAX_YEAR,
+  PLANNER_MIN_YEAR,
+} from './ink-planner-template.js';
 import { NoteDocumentResponse } from './notes.js';
 
 /**
@@ -40,6 +51,10 @@ export const INK_PAGE_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 d
 const INK_STROKE_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const INK_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 const PAGE_JSON_FILE_RE = /^page-(\d{4,6})\.json$/;
+export const INK_PAPER_PAGE_ID_RE = /^p_[A-Za-z0-9_-]{1,40}$/;
+const PAPER_PAGE_JSON_FILE_RE = /^(p_[A-Za-z0-9_-]{1,40})\.json$/;
+const PLANNER_DATE_JSON_FILE_RE = /^(\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))?)\.json$/;
+export const INK_PAGE_KEY_RE = /^(?:[1-9]\d{0,5}|p_[A-Za-z0-9_-]{1,40}|\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?|-W(?:0[1-9]|[1-4]\d|5[0-3]))?)$/;
 const PROTECTED_SEGMENT_RE = /^(\.git|\.obsidian|\.worktrees|\.annotations|\.pocketagent.*)$/i;
 
 const UTF8_ENCODER = new TextEncoder();
@@ -97,26 +112,35 @@ export function inkNotebookDirRelPath(notebookRelPath: string): string {
   return `${clean}${INK_NOTEBOOK_DIR_SUFFIX}`;
 }
 
-/** Formats 1-based page number as `page-0001.json` (4+ zero-padded digits). */
-export function inkNotebookPageFilename(page: number): string {
-  const p = Math.max(1, Math.trunc(page));
+/** Formats a 1-based page number (`page-0001.json`) or string page key (`2027.json`, `2027-12-14.json`, `p_abc.json`). */
+export function inkNotebookPageFilename(pageOrKey: number | string): string {
+  if (typeof pageOrKey === 'string') {
+    return `${pageOrKey.trim()}.json`;
+  }
+  const p = Math.max(1, Math.trunc(pageOrKey));
   const width = p >= 10_000 ? String(p).length : 4;
   return `page-${String(p).padStart(width, '0')}.json`;
 }
 
-/** Returns `<dir>/<name>.ink/page-NNNN.json` for a notebook and 1-based page number. */
-export function inkNotebookPageRelPath(notebookRelPath: string, page: number): string {
-  return `${inkNotebookDirRelPath(notebookRelPath)}/${inkNotebookPageFilename(page)}`;
+/** Returns `<dir>/<name>.ink/<pageFile>.json` for a notebook and 1-based page number or pageKey. */
+export function inkNotebookPageRelPath(notebookRelPath: string, pageOrKey: number | string): string {
+  return `${inkNotebookDirRelPath(notebookRelPath)}/${inkNotebookPageFilename(pageOrKey)}`;
 }
 
 /**
- * Parses a vault-relative ink notebook page path (`<dir>/<name>.ink/page-NNNN.json`)
- * and returns its owning notebook manifest path, ink dir, and 1-based page number.
+ * Parses a vault-relative ink notebook page path (`<dir>/<name>.ink/page-NNNN.json`,
+ * `<dir>/<name>.ink/2027-12-14.json`, or `<dir>/<name>.ink/p_<id>.json`)
+ * and returns its owning notebook manifest path, ink dir, 1-based page number, and pageKey.
  * Returns `null` for any non-matching, hidden, or protected path (including `.annotations/`).
  */
 export function parseInkNotebookPageRelPath(
   relPath: string,
-): { notebookRelPath: string; inkDirRelPath: string; page: number } | null {
+): {
+  notebookRelPath: string;
+  inkDirRelPath: string;
+  page: number;
+  pageKey?: string;
+} | null {
   const clean = normalizePosixRelPath(relPath);
   if (hasUnsafeOrHiddenSegment(clean)) return null;
   const slashIdx = clean.lastIndexOf('/');
@@ -127,17 +151,39 @@ export function parseInkNotebookPageRelPath(
   const parentBase = parent.split('/').pop() ?? '';
   if (parentBase.length <= INK_NOTEBOOK_DIR_SUFFIX.length) return null;
 
-  const pageMatch = PAGE_JSON_FILE_RE.exec(file);
-  if (!pageMatch?.[1]) return null;
-  const page = Number(pageMatch[1]);
-  if (!Number.isSafeInteger(page) || page < 1 || page > MAX_INK_NOTEBOOK_PAGES) return null;
-
-  // Reject non-canonical zero-padding (e.g. `page-00001.json` for page 1) so
-  // one page maps to exactly one path in git sync and storage.
-  if (file !== inkNotebookPageFilename(page)) return null;
-
   const notebookRelPath = `${parent}.md`;
-  return { notebookRelPath, inkDirRelPath: parent, page };
+
+  const pageMatch = PAGE_JSON_FILE_RE.exec(file);
+  if (pageMatch?.[1]) {
+    const page = Number(pageMatch[1]);
+    if (!Number.isSafeInteger(page) || page < 1 || page > MAX_INK_NOTEBOOK_PAGES) return null;
+    // Reject non-canonical zero-padding (e.g. `page-00001.json` for page 1) so
+    // one page maps to exactly one path in git sync and storage.
+    if (file !== inkNotebookPageFilename(page)) return null;
+    return { notebookRelPath, inkDirRelPath: parent, page };
+  }
+
+  const paperMatch = PAPER_PAGE_JSON_FILE_RE.exec(file);
+  if (paperMatch?.[1]) {
+    return {
+      notebookRelPath,
+      inkDirRelPath: parent,
+      page: 1,
+      pageKey: paperMatch[1],
+    };
+  }
+
+  const plannerMatch = PLANNER_DATE_JSON_FILE_RE.exec(file);
+  if (plannerMatch?.[1] && isValidPlannerDateKey(plannerMatch[1])) {
+    return {
+      notebookRelPath,
+      inkDirRelPath: parent,
+      page: 1,
+      pageKey: plannerMatch[1],
+    };
+  }
+
+  return null;
 }
 
 /** True when `relPath` is a valid ink notebook page file `<notebook>.ink/page-NNNN.json`. */
@@ -258,6 +304,41 @@ export const InkNotebookPdfBackground = z.object({
 });
 export type InkNotebookPdfBackground = z.infer<typeof InkNotebookPdfBackground>;
 
+/** PA-300: Generated vector planner template background (pages keyed by date, open-ended). */
+export const InkNotebookPlannerBackground = z.object({
+  kind: z.literal('planner'),
+  template: InkPlannerTemplateStyle.default('pro-daily'),
+  startYear: z.number().int().min(PLANNER_MIN_YEAR).max(PLANNER_MAX_YEAR),
+  weekStart: InkPlannerWeekStart.default('sunday'),
+  defaultSize: InkNotebookPageSize.default([INK_PLANNER_DEFAULT_SIZE_PT[0], INK_PLANNER_DEFAULT_SIZE_PT[1]]),
+});
+export type InkNotebookPlannerBackground = z.infer<typeof InkNotebookPlannerBackground>;
+
+/** PA-300: Single page descriptor inside a blank/paper notebook manifest (stable page ID survives reorder). */
+export const InkPaperPageEntry = z.object({
+  id: z.string().regex(INK_PAPER_PAGE_ID_RE),
+  template: InkPaperTemplate.optional(),
+  size: InkNotebookPageSize.optional(),
+});
+export type InkPaperPageEntry = z.infer<typeof InkPaperPageEntry>;
+
+/** PA-300: Blank & paper notebook background with ordered stable-ID pages and per-page templates. */
+export const InkNotebookPaperBackground = z.object({
+  kind: z.literal('paper'),
+  defaultTemplate: InkPaperTemplate.default('lined'),
+  defaultSize: InkNotebookPageSize.default([595.28, 841.89]),
+  pageCount: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pages: z.array(InkPaperPageEntry).min(1).max(MAX_INK_NOTEBOOK_PAGES),
+});
+export type InkNotebookPaperBackground = z.infer<typeof InkNotebookPaperBackground>;
+
+export const InkNotebookBackground = z.discriminatedUnion('kind', [
+  InkNotebookPdfBackground,
+  InkNotebookPlannerBackground,
+  InkNotebookPaperBackground,
+]);
+export type InkNotebookBackground = z.infer<typeof InkNotebookBackground>;
+
 export const InkNotebookPageKind = z.enum(['day', 'week', 'month', 'year', 'other']);
 export type InkNotebookPageKind = z.infer<typeof InkNotebookPageKind>;
 
@@ -323,12 +404,13 @@ export const InkNotebookLayoutRegion = z.object({
   label: z.string().max(160).optional(),
   rect: InkNotebookRectPt,
   labelRect: InkNotebookRectPt.optional(),
-  source: z.enum(['link', 'text', 'manual']).optional(),
+  source: z.enum(['link', 'text', 'manual', 'template']).optional(),
 });
 export type InkNotebookLayoutRegion = z.infer<typeof InkNotebookLayoutRegion>;
 
 export const InkNotebookLayoutPage = z.object({
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
   widthPt: z.number().finite().positive(),
   heightPt: z.number().finite().positive(),
   pageDate: InkNotebookPageDate.nullable(),
@@ -339,20 +421,45 @@ export type InkNotebookLayoutPage = z.infer<typeof InkNotebookLayoutPage>;
 export interface InkNotebookMetadata {
   formatVersion: string;
   minReaderVersion: string;
-  background: InkNotebookPdfBackground;
+  background: InkNotebookBackground;
   datesConfirmed?: boolean;
   pageDates?: Record<string, InkNotebookPageDate>;
   regionOverrides?: Record<string, InkNotebookLayoutRegion[]>;
 }
 
-/** Returns `[widthPt, heightPt]` for 1-based `page` from a notebook's PDF background metadata. */
+/** Returns `[widthPt, heightPt]` for 1-based `page` (or paper pageId) from any notebook background. */
 export function pageSizeForNotebookPage(
-  bg: InkNotebookPdfBackground,
-  page: number,
+  bg: InkNotebookBackground,
+  pageOrKey: number | string,
 ): [number, number] {
-  const override = bg.pageSizes?.[String(page)];
-  if (override) return [override[0], override[1]];
+  if (bg.kind === 'pdf') {
+    const override = bg.pageSizes?.[String(pageOrKey)];
+    if (override) return [override[0], override[1]];
+    return [bg.defaultSize[0], bg.defaultSize[1]];
+  }
+  if (bg.kind === 'paper') {
+    const entry =
+      typeof pageOrKey === 'number'
+        ? bg.pages[pageOrKey - 1]
+        : bg.pages.find((p) => p.id === pageOrKey) ??
+          (/^[1-9]\d*$/.test(pageOrKey) ? bg.pages[Number(pageOrKey) - 1] : undefined);
+    if (entry?.size) return [entry.size[0], entry.size[1]];
+    return [bg.defaultSize[0], bg.defaultSize[1]];
+  }
   return [bg.defaultSize[0], bg.defaultSize[1]];
+}
+
+/** Returns the effective paper template for a page in a paper notebook. */
+export function paperTemplateForNotebookPage(
+  bg: InkNotebookPaperBackground,
+  pageOrKey: number | string,
+): InkPaperTemplate {
+  const entry =
+    typeof pageOrKey === 'number'
+      ? bg.pages[pageOrKey - 1]
+      : bg.pages.find((p) => p.id === pageOrKey) ??
+        (/^[1-9]\d*$/.test(pageOrKey) ? bg.pages[Number(pageOrKey) - 1] : undefined);
+  return entry?.template ?? bg.defaultTemplate;
 }
 
 /**
@@ -399,35 +506,92 @@ export function summarizeNotebookPageSizes(
     : { defaultSize: best.size };
 }
 
-/** Creates initial plain-Markdown `.ink.md` content for a newly imported PDF notebook. */
+function serializeBackgroundYamlLines(background: InkNotebookBackground): string[] {
+  const lines: string[] = ['background:'];
+  if (background.kind === 'pdf') {
+    lines.push(
+      '  kind: pdf',
+      `  file: ${JSON.stringify(background.file)}`,
+      `  pageCount: ${background.pageCount}`,
+      `  defaultSize: [${roundTo(background.defaultSize[0], 2)}, ${roundTo(background.defaultSize[1], 2)}]`,
+    );
+    const overrideKeys = background.pageSizes
+      ? Object.keys(background.pageSizes).sort((a, b) => Number(a) - Number(b))
+      : [];
+    if (overrideKeys.length > 0 && background.pageSizes) {
+      lines.push('  pageSizes:');
+      for (const k of overrideKeys) {
+        const sz = background.pageSizes[k]!;
+        lines.push(`    "${k}": [${roundTo(sz[0], 2)}, ${roundTo(sz[1], 2)}]`);
+      }
+    }
+    return lines;
+  }
+
+  if (background.kind === 'planner') {
+    lines.push(
+      '  kind: planner',
+      `  template: ${background.template}`,
+      `  startYear: ${background.startYear}`,
+      `  weekStart: ${background.weekStart}`,
+      `  defaultSize: [${roundTo(background.defaultSize[0], 2)}, ${roundTo(background.defaultSize[1], 2)}]`,
+    );
+    return lines;
+  }
+
+  // kind === 'paper'
+  lines.push(
+    '  kind: paper',
+    `  defaultTemplate: ${background.defaultTemplate}`,
+    `  defaultSize: [${roundTo(background.defaultSize[0], 2)}, ${roundTo(background.defaultSize[1], 2)}]`,
+    `  pageCount: ${background.pages.length}`,
+    '  pages:',
+  );
+  for (const p of background.pages) {
+    const cleanEntry: InkPaperPageEntry = {
+      id: p.id,
+      ...(p.template ? { template: p.template } : {}),
+      ...(p.size ? { size: [roundTo(p.size[0], 2), roundTo(p.size[1], 2)] } : {}),
+    };
+    lines.push(`    - ${JSON.stringify(cleanEntry)}`);
+  }
+  return lines;
+}
+
+/** Creates initial plain-Markdown `.ink.md` content for a newly created PDF, generated planner, or paper notebook. */
 export function createInkNotebookMarkdown(opts: {
   title: string;
-  background: InkNotebookPdfBackground;
+  pdfRelPath?: string;
+  background:
+    | InkNotebookBackground
+    | {
+        kind?: 'pdf';
+        file?: string;
+        pageCount: number;
+        defaultSize: InkNotebookPageSize;
+        pageSizes?: Record<string, InkNotebookPageSize>;
+      };
   pageDates?: Record<string, InkNotebookPageDate>;
   datesConfirmed?: boolean;
 }): string {
-  const { title, background, pageDates, datesConfirmed } = opts;
+  const { title, pageDates, datesConfirmed } = opts;
+  const rawBg = opts.background;
+  const background: InkNotebookBackground =
+    rawBg.kind === 'planner' || rawBg.kind === 'paper'
+      ? rawBg
+      : {
+          kind: 'pdf',
+          file: rawBg.file ?? opts.pdfRelPath ?? '',
+          pageCount: rawBg.pageCount,
+          defaultSize: rawBg.defaultSize,
+          ...(rawBg.pageSizes ? { pageSizes: rawBg.pageSizes } : {}),
+        };
   const lines: string[] = [
     '---',
     `${INK_NOTEBOOK_FRONTMATTER_KEY}: ${JSON.stringify(INK_NOTEBOOK_SUPPORTED_VERSION)}`,
     `${INK_NOTEBOOK_FRONTMATTER_KEY}-min: "1.0"`,
-    'background:',
-    '  kind: pdf',
-    `  file: ${JSON.stringify(background.file)}`,
-    `  pageCount: ${background.pageCount}`,
-    `  defaultSize: [${roundTo(background.defaultSize[0], 2)}, ${roundTo(background.defaultSize[1], 2)}]`,
+    ...serializeBackgroundYamlLines(background),
   ];
-
-  const overrideKeys = background.pageSizes
-    ? Object.keys(background.pageSizes).sort((a, b) => Number(a) - Number(b))
-    : [];
-  if (overrideKeys.length > 0 && background.pageSizes) {
-    lines.push('  pageSizes:');
-    for (const k of overrideKeys) {
-      const sz = background.pageSizes[k]!;
-      lines.push(`    "${k}": [${roundTo(sz[0], 2)}, ${roundTo(sz[1], 2)}]`);
-    }
-  }
 
   if (datesConfirmed !== undefined) {
     lines.push(`datesConfirmed: ${datesConfirmed ? 'true' : 'false'}`);
@@ -439,14 +603,14 @@ export function createInkNotebookMarkdown(opts: {
     }
   }
 
-  lines.push(
-    '---',
-    '',
-    `# ${title}`,
-    '',
-    `PDF-backed ink notebook (\`${background.file}\`, ${background.pageCount} ${background.pageCount === 1 ? 'page' : 'pages'}).`,
-    '',
-  );
+  const subtitle =
+    background.kind === 'pdf'
+      ? `PDF-backed ink notebook (\`${background.file}\`, ${background.pageCount} ${background.pageCount === 1 ? 'page' : 'pages'}).`
+      : background.kind === 'planner'
+        ? `Generated planner notebook (${background.startYear}, ${background.template}, week starts ${background.weekStart}).`
+        : `Paper ink notebook (${background.defaultTemplate}, ${background.pages.length} ${background.pages.length === 1 ? 'page' : 'pages'}).`;
+
+  lines.push('---', '', `# ${title}`, '', subtitle, '');
   return lines.join('\n');
 }
 
@@ -533,6 +697,12 @@ export function parseInkNotebookFrontmatter(
   let bgDefaultSize: [number, number] | null = null;
   const bgPageSizes: Record<string, [number, number]> = {};
   let hasPageSizeOverrides = false;
+  // Planner & paper background fields (PA-300)
+  let bgTemplate: string | null = null;
+  let bgStartYear: number | null = null;
+  let bgWeekStart: string | null = null;
+  let bgDefaultTemplate: string | null = null;
+  const bgPaperPages: InkPaperPageEntry[] = [];
 
   let datesConfirmed: boolean | undefined;
   const pageDates: Record<string, InkNotebookPageDate> = {};
@@ -540,9 +710,18 @@ export function parseInkNotebookFrontmatter(
   const regionOverrides: Record<string, InkNotebookLayoutRegion[]> = {};
   let hasRegionOverrides = false;
 
-  let section: 'root' | 'background' | 'pageSizes' | 'pageDates' | 'pageDateItem' | 'regionOverrides' | 'other' = 'root';
+  let section:
+    | 'root'
+    | 'background'
+    | 'pageSizes'
+    | 'paperPages'
+    | 'pageDates'
+    | 'pageDateItem'
+    | 'regionOverrides'
+    | 'other' = 'root';
   let bgIndent = 0;
   let psIndent = 0;
+  let ppIndent = 0;
   let pdIndent = 0;
   let pdItemKey: string | null = null;
   let pdItemIndent = 0;
@@ -594,6 +773,22 @@ export function parseInkNotebookFrontmatter(
           if (/^[1-9]\d{0,5}$/.test(rawKey) && sz) {
             bgPageSizes[rawKey] = sz;
             hasPageSizeOverrides = true;
+          }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'paperPages') {
+      if (indent <= ppIndent) {
+        section = indent > bgIndent ? 'background' : 'root';
+      } else {
+        if (line.startsWith('-')) {
+          const itemRaw = line.slice(1).trim();
+          const parsedItem = parseInlineYamlValue(itemRaw);
+          const validatedEntry = InkPaperPageEntry.safeParse(parsedItem);
+          if (validatedEntry.success) {
+            bgPaperPages.push(validatedEntry.data);
           }
         }
         continue;
@@ -657,7 +852,7 @@ export function parseInkNotebookFrontmatter(
         if (colon > 0) {
           const rawKey = parseYamlStringScalar(line.slice(0, colon).trim());
           const rawVal = line.slice(colon + 1).trim();
-          if (/^[1-9]\d{0,5}$/.test(rawKey) && rawVal) {
+          if (INK_PAGE_KEY_RE.test(rawKey) && rawVal) {
             const parsedArr = parseInlineYamlValue(rawVal);
             const validatedArr = z.array(InkNotebookLayoutRegion).safeParse(parsedArr);
             if (validatedArr.success) {
@@ -687,19 +882,60 @@ export function parseInkNotebookFrontmatter(
       } else if (key === 'pageSizes') {
         section = 'pageSizes';
         psIndent = indent;
+      } else if (key === 'template') {
+        bgTemplate = parseYamlStringScalar(val);
+      } else if (key === 'startYear') {
+        const n = Number(val);
+        if (Number.isInteger(n)) bgStartYear = n;
+      } else if (key === 'weekStart') {
+        bgWeekStart = parseYamlStringScalar(val);
+      } else if (key === 'defaultTemplate') {
+        bgDefaultTemplate = parseYamlStringScalar(val);
+      } else if (key === 'pages') {
+        if (val.startsWith('[')) {
+          const parsedList = parseInlineYamlValue(val);
+          if (Array.isArray(parsedList)) {
+            for (const item of parsedList) {
+              const v = InkPaperPageEntry.safeParse(item);
+              if (v.success) bgPaperPages.push(v.data);
+            }
+          }
+        } else {
+          section = 'paperPages';
+          ppIndent = indent;
+        }
       }
     }
   }
 
-  const bgCandidate = {
-    kind: bgKind,
-    file: bgFile,
-    pageCount: bgPageCount,
-    defaultSize: bgDefaultSize,
-    ...(hasPageSizeOverrides ? { pageSizes: bgPageSizes } : {}),
-  };
+  let bgCandidate: unknown;
+  if (bgKind === 'planner') {
+    bgCandidate = {
+      kind: 'planner',
+      ...(bgTemplate ? { template: bgTemplate } : {}),
+      startYear: bgStartYear,
+      ...(bgWeekStart ? { weekStart: bgWeekStart } : {}),
+      ...(bgDefaultSize ? { defaultSize: bgDefaultSize } : {}),
+    };
+  } else if (bgKind === 'paper') {
+    bgCandidate = {
+      kind: 'paper',
+      ...(bgDefaultTemplate ? { defaultTemplate: bgDefaultTemplate } : {}),
+      ...(bgDefaultSize ? { defaultSize: bgDefaultSize } : {}),
+      pageCount: bgPaperPages.length > 0 ? bgPaperPages.length : bgPageCount,
+      pages: bgPaperPages,
+    };
+  } else {
+    bgCandidate = {
+      kind: bgKind,
+      file: bgFile,
+      pageCount: bgPageCount,
+      defaultSize: bgDefaultSize,
+      ...(hasPageSizeOverrides ? { pageSizes: bgPageSizes } : {}),
+    };
+  }
 
-  const validated = InkNotebookPdfBackground.safeParse(bgCandidate);
+  const validated = InkNotebookBackground.safeParse(bgCandidate);
   if (!validated.success) {
     const issue = validated.error.issues[0];
     const loc = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
@@ -709,14 +945,17 @@ export function parseInkNotebookFrontmatter(
     };
   }
 
-  const backgroundPath = notebookRelPath
-    ? resolveInkNotebookBackgroundPath(notebookRelPath, validated.data.file)
-    : null;
-  if (notebookRelPath && !backgroundPath) {
-    return {
-      ok: false,
-      error: `Invalid notebook background file path: ${validated.data.file}`,
-    };
+  let backgroundPath: string | null = null;
+  if (validated.data.kind === 'pdf') {
+    backgroundPath = notebookRelPath
+      ? resolveInkNotebookBackgroundPath(notebookRelPath, validated.data.file)
+      : null;
+    if (notebookRelPath && !backgroundPath) {
+      return {
+        ok: false,
+        error: `Invalid notebook background file path: ${validated.data.file}`,
+      };
+    }
   }
 
   return {
@@ -736,13 +975,14 @@ export function parseInkNotebookFrontmatter(
 const MANAGED_INK_FM_KEYS = new Set(['datesConfirmed', 'pageDates', 'regionOverrides']);
 
 /**
- * Updates `datesConfirmed`, `pageDates`, and/or `regionOverrides` in an existing
- * `.ink.md` YAML frontmatter block while preserving all other frontmatter keys
- * (such as `tags`, `icon`, `background`) and the Markdown body untouched.
+ * Updates `background`, `datesConfirmed`, `pageDates`, and/or `regionOverrides`
+ * in an existing `.ink.md` YAML frontmatter block while preserving all other
+ * frontmatter keys (such as `tags`, `icon`) and the Markdown body untouched.
  */
 export function spliceInkNotebookFrontmatter(
   markdown: string,
   updates: {
+    background?: InkNotebookBackground;
     datesConfirmed?: boolean | null;
     pageDates?: Record<string, InkNotebookPageDate> | null;
     regionOverrides?: Record<string, InkNotebookLayoutRegion[]> | null;
@@ -759,7 +999,10 @@ export function spliceInkNotebookFrontmatter(
   const closeFence = fmMatch[3]!;
   const body = normalized.slice(fmMatch[0].length);
 
-  // Strip any existing managed top-level blocks so we rewrite them deterministically.
+  const keysToStrip = new Set(MANAGED_INK_FM_KEYS);
+  if (updates.background !== undefined) keysToStrip.add('background');
+
+  // Strip managed top-level blocks so we rewrite them deterministically.
   const keptLines: string[] = [];
   const rawLines = inner.split(/\r?\n/);
   let skippingManaged = false;
@@ -769,7 +1012,7 @@ export function spliceInkNotebookFrontmatter(
     if (indent === 0 && trimmed && !trimmed.startsWith('#')) {
       const colon = trimmed.indexOf(':');
       const key = colon > 0 ? trimmed.slice(0, colon).trim() : '';
-      if (MANAGED_INK_FM_KEYS.has(key)) {
+      if (keysToStrip.has(key)) {
         skippingManaged = true;
         continue;
       }
@@ -785,6 +1028,10 @@ export function spliceInkNotebookFrontmatter(
   // Re-append updated values (or preserved values when update field is undefined).
   const parsedExisting = parseInkNotebookFrontmatter(markdown);
   const existingMeta = parsedExisting.ok ? parsedExisting.metadata : null;
+
+  if (updates.background !== undefined) {
+    keptLines.push(...serializeBackgroundYamlLines(updates.background));
+  }
 
   const nextDatesConfirmed =
     updates.datesConfirmed === null
@@ -818,7 +1065,7 @@ export function spliceInkNotebookFrontmatter(
   }
   if (nextRegionOverrides && Object.keys(nextRegionOverrides).length > 0) {
     keptLines.push('regionOverrides:');
-    for (const k of Object.keys(nextRegionOverrides).sort((a, b) => Number(a) - Number(b))) {
+    for (const k of Object.keys(nextRegionOverrides).sort(compareAscii)) {
       const list = nextRegionOverrides[k];
       if (list && list.length > 0) {
         keptLines.push(`  "${k}": ${JSON.stringify(list)}`);
@@ -865,6 +1112,7 @@ export function formatInkRecognizedMarkdownLine(line: InkRecognizedMarkdownLine)
 
 export interface InkNotebookPageMarkdownSummary {
   page: number;
+  pageKey?: string;
   pageDate?: InkNotebookPageDate | null;
   strokeCount: number;
   stickerNames: string[];
@@ -892,7 +1140,10 @@ export function syncInkNotebookDateSectionsInMarkdown(
         Boolean(p.recognizedText?.trim()) ||
         Boolean(p.recognizedGroups && p.recognizedGroups.some((g) => g.text.trim().length > 0)),
     )
-    .sort((a, b) => a.page - b.page);
+    .sort((a, b) => {
+      if (a.page !== b.page) return a.page - b.page;
+      return compareAscii(a.pageKey ?? '', b.pageKey ?? '');
+    });
 
   let sectionBlock = '';
   if (sorted.length > 0) {
@@ -900,9 +1151,12 @@ export function syncInkNotebookDateSectionsInMarkdown(
     for (const entry of sorted) {
       const dateStr = entry.pageDate?.date ?? null;
       const kindStr = entry.pageDate?.kind && entry.pageDate.kind !== 'other' ? entry.pageDate.kind : null;
-      const heading = dateStr
-        ? `## ${dateStr}${kindStr && kindStr !== 'day' ? ` (${kindStr})` : ''} — Page ${entry.page}`
-        : `## Page ${entry.page}`;
+      const isDateKeyed = Boolean(entry.pageKey && !/^[1-9]\d*$/.test(entry.pageKey) && !INK_PAPER_PAGE_ID_RE.test(entry.pageKey));
+      const heading = isDateKeyed && dateStr
+        ? `## ${dateStr}${kindStr && kindStr !== 'day' ? ` (${kindStr})` : ''}`
+        : dateStr
+          ? `## ${dateStr}${kindStr && kindStr !== 'day' ? ` (${kindStr})` : ''} — Page ${entry.page}`
+          : `## Page ${entry.page}`;
       out.push('', heading);
       const formattedRecLines: string[] = [];
       if (entry.recognizedGroups && entry.recognizedGroups.length > 0) {
@@ -1071,6 +1325,8 @@ export const InkNotebookPageData = z
   .object({
     version: z.literal(INK_PAGE_SCHEMA_VERSION),
     page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+    /** Optional non-numeric page key for generated planner dates (`2027-12-14`) or paper stable IDs (`p_...`). */
+    pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
     widthPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
     heightPt: z.number().finite().gt(0).max(MAX_INK_PAGE_DIM_PT),
     strokes: z.array(InkNotebookStroke).max(MAX_INK_PAGE_STROKES),
@@ -1367,6 +1623,7 @@ export function canonicalizeInkNotebookPage(page: InkNotebookPageData): InkNoteb
   return {
     version: INK_PAGE_SCHEMA_VERSION,
     page: page.page,
+    ...(page.pageKey !== undefined ? { pageKey: page.pageKey } : {}),
     widthPt: roundTo(page.widthPt, 2),
     heightPt: roundTo(page.heightPt, 2),
     strokes: strokeResult.items,
@@ -1402,6 +1659,7 @@ export function serializeInkNotebookPage(page: InkNotebookPageData): string {
     '{',
     `  "version": ${canon.version},`,
     `  "page": ${canon.page},`,
+    ...(canon.pageKey !== undefined ? [`  "pageKey": ${JSON.stringify(canon.pageKey)},`] : []),
     `  "widthPt": ${canon.widthPt},`,
     `  "heightPt": ${canon.heightPt},`,
   ];
@@ -1551,7 +1809,15 @@ export function mergeInkNotebookPages(opts: {
   const theirsParsed = parseInkNotebookPageJson(theirsRaw);
   if (!theirsParsed.ok) return { ok: false, reason: `theirs: ${theirsParsed.error}` };
 
-  if (oursParsed.page.page !== theirsParsed.page.page) {
+  const oursKey = oursParsed.page.pageKey;
+  const theirsKey = theirsParsed.page.pageKey;
+  if (oursKey !== theirsKey) {
+    return {
+      ok: false,
+      reason: `mismatched_page_key (${oursKey ?? String(oursParsed.page.page)} vs ${theirsKey ?? String(theirsParsed.page.page)})`,
+    };
+  }
+  if (!oursKey && oursParsed.page.page !== theirsParsed.page.page) {
     return {
       ok: false,
       reason: `mismatched_page_number (${oursParsed.page.page} vs ${theirsParsed.page.page})`,
@@ -1562,7 +1828,7 @@ export function mergeInkNotebookPages(opts: {
   if (baseRaw !== null) {
     const baseParsed = parseInkNotebookPageJson(baseRaw);
     if (!baseParsed.ok) return { ok: false, reason: `base: ${baseParsed.error}` };
-    if (baseParsed.page.page !== oursParsed.page.page) {
+    if (oursKey ? baseParsed.page.pageKey !== oursKey : baseParsed.page.page !== oursParsed.page.page) {
       return { ok: false, reason: 'mismatched_base_page_number' };
     }
     basePage = baseParsed.page;
@@ -1631,6 +1897,7 @@ export function mergeInkNotebookPages(opts: {
   const candidate: InkNotebookPageData = canonicalizeInkNotebookPage({
     version: INK_PAGE_SCHEMA_VERSION,
     page: oursParsed.page.page,
+    ...(oursKey !== undefined ? { pageKey: oursKey } : {}),
     widthPt: newerPage.widthPt,
     heightPt: newerPage.heightPt,
     strokes: strokesMerged.items,
@@ -1651,6 +1918,173 @@ export function mergeInkNotebookPages(opts: {
   }
 
   return { ok: true, serialized, page: candidate };
+}
+
+// ---------------------------------------------------------------------------
+// PA-300: Deterministic 3-way merge for `.ink.md` manifest conflicts
+// (paper page reorder/add/delete/template changes + managed date-headed index)
+
+export type InkNotebookManifestMergeResult =
+  | { ok: true; serialized: string }
+  | { ok: false; reason: string };
+
+function stripInkPagesManagedBlock(body: string): string {
+  const startIdx = body.indexOf(INK_PAGES_SECTION_START);
+  const endIdx = body.indexOf(INK_PAGES_SECTION_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = body.slice(0, startIdx).replace(/[ \t\r\n]+$/, '');
+    const after = body.slice(endIdx + INK_PAGES_SECTION_END.length).replace(/^[ \t\r\n]+/, '');
+    return after ? `${before}\n\n${after}`.trim() : before.trim();
+  }
+  return body.trim();
+}
+
+function extractInkBody(markdown: string): string {
+  const normalized = markdown.replace(/^\uFEFF/, '');
+  const fmMatch = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(normalized);
+  return fmMatch ? normalized.slice(fmMatch[0].length) : normalized;
+}
+
+function paperPageEntryEqual(a: InkPaperPageEntry | undefined, b: InkPaperPageEntry | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.template === b.template &&
+    (a.size?.[0] ?? null) === (b.size?.[0] ?? null) &&
+    (a.size?.[1] ?? null) === (b.size?.[1] ?? null)
+  );
+}
+
+/**
+ * PA-300: Deterministic 3-way merge for `.ink.md` manifests during git sync when
+ * two devices concurrently update a paper notebook's page list (reorder, add,
+ * delete, change template) or the auto-generated `<!-- pa-ink-pages:start -->`
+ * index block. Any conflict in user-authored Markdown prose outside the managed
+ * markers is strictly declined so human conflict resolution handles it.
+ */
+export function mergeInkNotebookManifests(opts: {
+  oursRaw: string | null;
+  theirsRaw: string | null;
+  baseRaw: string | null;
+}): InkNotebookManifestMergeResult {
+  const { oursRaw, theirsRaw, baseRaw } = opts;
+  if (oursRaw === null || theirsRaw === null || baseRaw === null) {
+    return { ok: false, reason: 'missing_manifest_version' };
+  }
+
+  const oursParsed = parseInkNotebookFrontmatter(oursRaw);
+  const theirsParsed = parseInkNotebookFrontmatter(theirsRaw);
+  const baseParsed = parseInkNotebookFrontmatter(baseRaw);
+  if (!oursParsed.ok || !theirsParsed.ok || !baseParsed.ok) {
+    return { ok: false, reason: 'invalid_manifest_frontmatter' };
+  }
+
+  const oursBg = oursParsed.metadata.background;
+  const theirsBg = theirsParsed.metadata.background;
+  const baseBg = baseParsed.metadata.background;
+  if (oursBg.kind !== theirsBg.kind || oursBg.kind !== baseBg.kind) {
+    return { ok: false, reason: 'background_kind_changed' };
+  }
+
+  // Never auto-merge conflicting edits to user prose outside the managed index block.
+  const baseUserBody = stripInkPagesManagedBlock(extractInkBody(baseRaw));
+  const oursUserBody = stripInkPagesManagedBlock(extractInkBody(oursRaw));
+  const theirsUserBody = stripInkPagesManagedBlock(extractInkBody(theirsRaw));
+  const oursChangedBody = oursUserBody !== baseUserBody;
+  const theirsChangedBody = theirsUserBody !== baseUserBody;
+  if (oursChangedBody && theirsChangedBody && oursUserBody !== theirsUserBody) {
+    return { ok: false, reason: 'user_markdown_body_conflict' };
+  }
+
+  // Start from whichever side changed user prose (or ours if identical).
+  let mergedDoc = theirsChangedBody && !oursChangedBody ? theirsRaw : oursRaw;
+
+  if (oursBg.kind === 'paper' && theirsBg.kind === 'paper' && baseBg.kind === 'paper') {
+    const baseById = new Map(baseBg.pages.map((p) => [p.id, p]));
+    const oursById = new Map(oursBg.pages.map((p) => [p.id, p]));
+    const theirsById = new Map(theirsBg.pages.map((p) => [p.id, p]));
+
+    const deletedIds = new Set<string>();
+    for (const id of baseById.keys()) {
+      if (!oursById.has(id) || !theirsById.has(id)) {
+        deletedIds.add(id);
+      }
+    }
+
+    const baseSurviving = baseBg.pages.map((p) => p.id).filter((id) => !deletedIds.has(id));
+    const oursSurviving = oursBg.pages.map((p) => p.id).filter((id) => baseById.has(id) && !deletedIds.has(id));
+    const theirsSurviving = theirsBg.pages.map((p) => p.id).filter((id) => baseById.has(id) && !deletedIds.has(id));
+
+    const oursReordered = JSON.stringify(oursSurviving) !== JSON.stringify(baseSurviving);
+    const theirsReordered = JSON.stringify(theirsSurviving) !== JSON.stringify(baseSurviving);
+
+    // Choose surviving base order: the side that reordered wins; if both reordered
+    // identically either works; if both reordered differently, decline cleanly.
+    let orderedIds: string[];
+    if (oursReordered && theirsReordered && JSON.stringify(oursSurviving) !== JSON.stringify(theirsSurviving)) {
+      return { ok: false, reason: 'concurrent_conflicting_page_reorder' };
+    } else if (theirsReordered && !oursReordered) {
+      orderedIds = [...theirsSurviving];
+    } else {
+      orderedIds = [...oursSurviving];
+    }
+
+    // Append newly added pages from ours, then theirs (sorted deterministically by id for tie-free commutativity)
+    const addedIds: string[] = [];
+    const seen = new Set(orderedIds);
+    for (const p of [...oursBg.pages, ...theirsBg.pages]) {
+      if (!baseById.has(p.id) && !seen.has(p.id)) {
+        seen.add(p.id);
+        addedIds.push(p.id);
+      }
+    }
+    addedIds.sort(compareAscii);
+    const finalIds = [...orderedIds, ...addedIds];
+    if (finalIds.length === 0) {
+      return { ok: false, reason: 'all_pages_deleted' };
+    }
+
+    const mergedPages: InkPaperPageEntry[] = [];
+    for (const id of finalIds) {
+      const b = baseById.get(id);
+      const o = oursById.get(id);
+      const t = theirsById.get(id);
+      if (o && t) {
+        const oChanged = !paperPageEntryEqual(o, b);
+        const tChanged = !paperPageEntryEqual(t, b);
+        if (oChanged && !tChanged) mergedPages.push(o);
+        else if (tChanged && !oChanged) mergedPages.push(t);
+        else if (paperPageEntryEqual(o, t)) mergedPages.push(o);
+        else {
+          // Both changed the same page's template/size differently -> deterministic tie-break
+          mergedPages.push(JSON.stringify(o) >= JSON.stringify(t) ? o : t);
+        }
+      } else if (o) {
+        mergedPages.push(o);
+      } else if (t) {
+        mergedPages.push(t);
+      }
+    }
+
+    const mergedBg: InkNotebookPaperBackground = {
+      kind: 'paper',
+      defaultTemplate:
+        theirsBg.defaultTemplate !== baseBg.defaultTemplate && oursBg.defaultTemplate === baseBg.defaultTemplate
+          ? theirsBg.defaultTemplate
+          : oursBg.defaultTemplate,
+      defaultSize:
+        JSON.stringify(theirsBg.defaultSize) !== JSON.stringify(baseBg.defaultSize) &&
+        JSON.stringify(oursBg.defaultSize) === JSON.stringify(baseBg.defaultSize)
+          ? theirsBg.defaultSize
+          : oursBg.defaultSize,
+      pageCount: mergedPages.length,
+      pages: mergedPages,
+    };
+    mergedDoc = spliceInkNotebookFrontmatter(mergedDoc, { background: mergedBg });
+  }
+
+  return { ok: true, serialized: mergedDoc };
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,6 +2330,7 @@ export function computeTextBoxPlacementRect(opts: {
 // API DTOs
 
 export const CreateInkNotebookFromPdfRequest = z.object({
+  kind: z.literal('pdf').optional(),
   name: z.string().trim().min(1).max(160),
   /** Optional vault-relative destination folder for `<name>.ink.md` and `<name>.ink/`. */
   dir: z.string().trim().max(1024).optional(),
@@ -1904,17 +2339,93 @@ export const CreateInkNotebookFromPdfRequest = z.object({
 });
 export type CreateInkNotebookFromPdfRequest = z.infer<typeof CreateInkNotebookFromPdfRequest>;
 
+/** PA-300: Create a generated planner notebook (year/month/week/day vector template, date-keyed sparse pages). */
+export const CreateInkNotebookPlannerRequest = z.object({
+  kind: z.literal('planner'),
+  name: z.string().trim().min(1).max(160),
+  dir: z.string().trim().max(1024).optional(),
+  template: InkPlannerTemplateStyle.default('pro-daily'),
+  startYear: z.number().int().min(PLANNER_MIN_YEAR).max(PLANNER_MAX_YEAR),
+  weekStart: InkPlannerWeekStart.default('sunday'),
+  defaultSize: InkNotebookPageSize.optional(),
+});
+export type CreateInkNotebookPlannerRequest = z.infer<typeof CreateInkNotebookPlannerRequest>;
+
+/** PA-300: Create a blank/paper notebook (`blank`, `lined`, `grid`, `dotted` in A4, Letter, iPad, or custom size). */
+export const CreateInkNotebookPaperRequest = z.object({
+  kind: z.literal('paper'),
+  name: z.string().trim().min(1).max(160),
+  dir: z.string().trim().max(1024).optional(),
+  template: InkPaperTemplate.default('lined'),
+  sizePreset: InkPaperSizePreset.default('a4'),
+  orientation: InkPaperOrientation.default('portrait'),
+  customSize: InkNotebookPageSize.optional(),
+  initialPages: z.number().int().min(1).max(50).default(1),
+});
+export type CreateInkNotebookPaperRequest = z.infer<typeof CreateInkNotebookPaperRequest>;
+
+export const CreateInkNotebookRequest = z.union([
+  CreateInkNotebookPlannerRequest,
+  CreateInkNotebookPaperRequest,
+  CreateInkNotebookFromPdfRequest,
+]);
+export type CreateInkNotebookRequest = z.infer<typeof CreateInkNotebookRequest>;
+
+export const ManagePaperNotebookPagesAction = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('add'),
+    afterPageId: z.string().regex(INK_PAPER_PAGE_ID_RE).optional(),
+    template: InkPaperTemplate.optional(),
+    size: InkNotebookPageSize.optional(),
+  }),
+  z.object({
+    op: z.literal('duplicate'),
+    pageId: z.string().regex(INK_PAPER_PAGE_ID_RE),
+  }),
+  z.object({
+    op: z.literal('delete'),
+    pageId: z.string().regex(INK_PAPER_PAGE_ID_RE),
+  }),
+  z.object({
+    op: z.literal('reorder'),
+    pageIds: z.array(z.string().regex(INK_PAPER_PAGE_ID_RE)).min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  }),
+  z.object({
+    op: z.literal('set_template'),
+    pageId: z.string().regex(INK_PAPER_PAGE_ID_RE),
+    template: InkPaperTemplate,
+    size: InkNotebookPageSize.optional(),
+  }),
+]);
+export type ManagePaperNotebookPagesAction = z.infer<typeof ManagePaperNotebookPagesAction>;
+
+export const ManagePaperNotebookPagesRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  action: ManagePaperNotebookPagesAction,
+});
+export type ManagePaperNotebookPagesRequest = z.infer<typeof ManagePaperNotebookPagesRequest>;
+
+export const ManagePaperNotebookPagesResponse = z.object({
+  ok: z.literal(true),
+  notebookPath: z.string(),
+  version: z.string(),
+  background: InkNotebookPaperBackground,
+  addedPageId: z.string().optional(),
+});
+export type ManagePaperNotebookPagesResponse = z.infer<typeof ManagePaperNotebookPagesResponse>;
+
 export const InkNotebookCreateResponse = z.object({
   notebook: NoteDocumentResponse,
-  pdfPath: z.string(),
+  pdfPath: z.string().nullable(),
   inkDirPath: z.string(),
-  background: InkNotebookPdfBackground,
+  background: InkNotebookBackground,
   detectionSummary: InkNotebookDateDetectionSummary.optional(),
 });
 export type InkNotebookCreateResponse = z.infer<typeof InkNotebookCreateResponse>;
 
 export const InkNotebookWrittenPageSummary = z.object({
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
   path: z.string(),
   version: z.string(),
   size: z.number().int().nonnegative(),
@@ -1936,6 +2447,7 @@ export const InkNotebookPageReadResponse = z.object({
   exists: z.boolean(),
   path: z.string(),
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
   version: z.string().nullable(),
   data: InkNotebookPageData.nullable(),
   state: InkNotebookPageReadState,
@@ -1946,7 +2458,8 @@ export type InkNotebookPageReadResponse = z.infer<typeof InkNotebookPageReadResp
 export const SaveInkNotebookPageRequest = z.object({
   path: z.string().trim().min(1).max(1024),
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
-  /** Current SHA-256 of `page-NNNN.json`, or `null` when writing to an untouched page for the first time. */
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
+  /** Current SHA-256 of `<pageFile>.json`, or `null` when writing to an untouched page for the first time. */
   baseVersion: z.string().trim().min(8).max(128).nullable(),
   data: InkNotebookPageData,
 });
@@ -1956,6 +2469,7 @@ export const SaveInkNotebookPageResponse = z.object({
   ok: z.literal(true),
   path: z.string(),
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
   version: z.string().nullable(),
   size: z.number().int().nonnegative(),
   mtimeMs: z.number(),
@@ -2000,6 +2514,7 @@ export type UpdateNotebookDatesRequest = z.infer<typeof UpdateNotebookDatesReque
 export const NotebookLayoutResponse = z.object({
   notebookPath: z.string(),
   page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
   widthPt: z.number().finite().positive(),
   heightPt: z.number().finite().positive(),
   pageDate: InkNotebookPageDate.nullable(),
@@ -2018,6 +2533,7 @@ export const NotebookDailyCrossLinksResponse = z.object({
       notebookPath: z.string(),
       notebookTitle: z.string(),
       page: z.number().int().positive(),
+      pageKey: z.string().regex(INK_PAGE_KEY_RE).optional(),
       kind: InkNotebookPageKind,
       date: z.string(),
     }),

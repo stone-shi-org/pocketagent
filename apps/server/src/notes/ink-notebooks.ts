@@ -8,6 +8,10 @@ import {
   canonicalizeInkNotebookPage,
   compactExpiredInkPageTombstones,
   createInkNotebookMarkdown,
+  generatePaperPageSpec,
+  generatePlannerPageSpec,
+  generateUlid,
+  INK_PLANNER_DEFAULT_SIZE_PT,
   inkNotebookDirRelPath,
   inkNotebookPageRelPath,
   isInkNotebookPageEmpty,
@@ -15,35 +19,50 @@ import {
   MAX_INK_NOTEBOOK_PAGES,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   MAX_INK_PAGE_BYTES,
+  pageSizeForNotebookPage,
+  paperTemplateForNotebookPage,
   parseInkNotebookFrontmatter,
   parseInkNotebookPageJson,
   parseInkNotebookPageRelPath,
+  parsePlannerDateKey,
   resolveLocalDateParts,
+  resolvePaperSizePt,
   resolvePeriodicNoteDestination,
+  resolvePlannerDateKeyForQuery,
   serializeInkNotebookPage,
   spliceInkNotebookFrontmatter,
   summarizeNotebookPageSizes,
   syncInkNotebookDateSectionsInMarkdown,
   validateInkNotebookPageData,
   type CreateInkNotebookFromPdfRequest,
+  type CreateInkNotebookPaperRequest,
+  type CreateInkNotebookPlannerRequest,
   type DetectNotebookDatesRequest,
   type DetectNotebookDatesResponse,
   type DocWorkspace,
+  type InkNotebookBackground,
   type InkNotebookCreateResponse,
   type InkNotebookDateDetectionSummary,
   type InkNotebookLayoutPage,
   type InkNotebookLayoutRegion,
+  type InkNotebookPageData,
   type InkNotebookPageDate,
   type InkNotebookPageKind,
   type InkNotebookPageMarkdownSummary,
   type InkNotebookPageReadResponse,
   type InkNotebookPagesListResponse,
+  type InkNotebookPaperBackground,
   type InkNotebookPdfBackground,
+  type InkNotebookPlannerBackground,
   type InkNotebookWrittenPageSummary,
+  type InkPaperPageEntry,
+  type ManagePaperNotebookPagesRequest,
+  type ManagePaperNotebookPagesResponse,
   type NotebookDailyCrossLinksResponse,
   type NotebookLayoutResponse,
   type SaveInkNotebookPageRequest,
   type SaveInkNotebookPageResponse,
+  type TemplateDrawOp,
   type UpdateNotebookDatesRequest,
 } from '@pocketagent/protocol';
 import {
@@ -295,13 +314,13 @@ export class NotesInkNotebookService {
 
   /**
    * Resolves the immutable background PDF's real absolute path on disk (for
-   * `render_ink_page`), returning `null` if unavailable or outside vault roots.
+   * `render_ink_page`), returning `null` if unavailable, non-PDF, or outside vault roots.
    */
   async resolveBackgroundPdfAbsPath(vaultId: string, rawNotebookPath: string): Promise<string | null> {
     const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
     const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
     const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
-    if (!parsed.ok || !parsed.backgroundPath) return null;
+    if (!parsed.ok || parsed.metadata.background.kind !== 'pdf' || !parsed.backgroundPath) return null;
     try {
       const resolved = this.docWorkspaces.resolveExistingPath(vaultId, parsed.backgroundPath);
       const st = fs.lstatSync(resolved.absPath);
@@ -309,6 +328,40 @@ export class NotesInkNotebookService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * PA-300: Resolves vector template drawing ops (`TemplateDrawOp[]`) for a
+   * generated planner or blank/paper notebook page so `render_ink_page` renders
+   * the exact template background underneath ink, stickers, and text boxes.
+   */
+  async resolveTemplateDrawOps(
+    vaultId: string,
+    rawNotebookPath: string,
+    opts: { page?: number; pageKey?: string },
+  ): Promise<TemplateDrawOp[] | null> {
+    const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
+    const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+    const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+    if (!parsed.ok) return null;
+    const bg = parsed.metadata.background;
+    if (bg.kind === 'planner') {
+      const key = opts.pageKey ?? String(bg.startYear);
+      const spec = generatePlannerPageSpec(key, {
+        template: bg.template,
+        weekStart: bg.weekStart,
+        widthPt: bg.defaultSize[0],
+        heightPt: bg.defaultSize[1],
+      });
+      return spec.drawOps;
+    }
+    if (bg.kind === 'paper') {
+      const selector = opts.pageKey ?? opts.page ?? 1;
+      const [widthPt, heightPt] = pageSizeForNotebookPage(bg, selector);
+      const template = paperTemplateForNotebookPage(bg, selector);
+      return generatePaperPageSpec({ template, widthPt, heightPt }).drawOps;
+    }
+    return null;
   }
 
   /** Rebuilds the date-headed index sections in `.ink.md` under the vault sync lock. */
@@ -724,6 +777,373 @@ export class NotesInkNotebookService {
   }
 
   /**
+   * PA-300: Creates a generated planner notebook (`kind: 'planner'`) with
+   * open-ended date-keyed sparse storage (zero page files created upfront) and
+   * native PA-297 layout regions.
+   */
+  async createPlannerNotebook(
+    vaultId: string,
+    input: CreateInkNotebookPlannerRequest,
+  ): Promise<InkNotebookCreateResponse> {
+    this.requireNotesVault(vaultId);
+    const rawName = input.name.trim();
+    if (!rawName) {
+      throw new InkNotebookError('Notebook name is required.', 'bad_request', 400);
+    }
+
+    return this.runUnderSyncLock(vaultId, async () => {
+      const dir = (input.dir ?? '')
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\.$/, '')
+        .replace(/^\/+|\/+$/g, '');
+      const planned = buildNewInkNotebookPaths(dir, rawName);
+
+      const nbTarget = this.docWorkspaces.resolveCreatablePath(vaultId, planned.notebookPath);
+      if (fs.existsSync(nbTarget.absPath)) {
+        throw new DocWorkspaceAlreadyExistsError(`Notebook already exists: ${nbTarget.relPath}`);
+      }
+
+      const inkDirResolved = this.docWorkspaces.resolveCreatablePath(vaultId, planned.inkDirPath, {
+        isDir: true,
+      });
+      if (!fs.existsSync(inkDirResolved.absPath)) {
+        this.docWorkspaces.mkdir(vaultId, planned.inkDirPath);
+      }
+
+      const background: InkNotebookPlannerBackground = {
+        kind: 'planner',
+        template: input.template ?? 'pro-daily',
+        startYear: input.startYear,
+        weekStart: input.weekStart ?? 'sunday',
+        defaultSize: input.defaultSize ?? [INK_PLANNER_DEFAULT_SIZE_PT[0], INK_PLANNER_DEFAULT_SIZE_PT[1]],
+      };
+      const markdown = createInkNotebookMarkdown({
+        title: planned.title,
+        background,
+        datesConfirmed: true,
+      });
+      const notebook = await this.docWorkspaces.createTextFile(
+        vaultId,
+        planned.notebookPath,
+        markdown,
+        'user',
+      );
+
+      this.logger?.info?.(
+        {
+          vaultId,
+          notebookPath: notebook.path,
+          kind: 'planner',
+          startYear: background.startYear,
+          weekStart: background.weekStart,
+          template: background.template,
+        },
+        'created generated planner ink notebook',
+      );
+
+      return {
+        notebook,
+        pdfPath: null,
+        inkDirPath: inkNotebookDirRelPath(notebook.path),
+        background,
+      };
+    });
+  }
+
+  /**
+   * PA-300: Creates a blank / paper ink notebook (`kind: 'paper'`) with sparse
+   * stable-ID pages (`p_<id>.json` created only once written on).
+   */
+  async createPaperNotebook(
+    vaultId: string,
+    input: CreateInkNotebookPaperRequest,
+  ): Promise<InkNotebookCreateResponse> {
+    this.requireNotesVault(vaultId);
+    const rawName = input.name.trim();
+    if (!rawName) {
+      throw new InkNotebookError('Notebook name is required.', 'bad_request', 400);
+    }
+
+    const defaultSize = resolvePaperSizePt({
+      preset: input.sizePreset ?? 'a4',
+      orientation: input.orientation ?? 'portrait',
+      customSize: input.customSize,
+    });
+    const defaultTemplate = input.template ?? 'lined';
+    const initialCount = Math.max(1, Math.min(50, input.initialPages ?? 1));
+    const pages: InkPaperPageEntry[] = [];
+    for (let i = 0; i < initialCount; i++) {
+      pages.push({ id: `p_${generateUlid().toLowerCase()}` });
+    }
+
+    return this.runUnderSyncLock(vaultId, async () => {
+      const dir = (input.dir ?? '')
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\.$/, '')
+        .replace(/^\/+|\/+$/g, '');
+      const planned = buildNewInkNotebookPaths(dir, rawName);
+
+      const nbTarget = this.docWorkspaces.resolveCreatablePath(vaultId, planned.notebookPath);
+      if (fs.existsSync(nbTarget.absPath)) {
+        throw new DocWorkspaceAlreadyExistsError(`Notebook already exists: ${nbTarget.relPath}`);
+      }
+
+      const inkDirResolved = this.docWorkspaces.resolveCreatablePath(vaultId, planned.inkDirPath, {
+        isDir: true,
+      });
+      if (!fs.existsSync(inkDirResolved.absPath)) {
+        this.docWorkspaces.mkdir(vaultId, planned.inkDirPath);
+      }
+
+      const background: InkNotebookPaperBackground = {
+        kind: 'paper',
+        defaultTemplate,
+        defaultSize,
+        pageCount: pages.length,
+        pages,
+      };
+      const markdown = createInkNotebookMarkdown({
+        title: planned.title,
+        background,
+      });
+      const notebook = await this.docWorkspaces.createTextFile(
+        vaultId,
+        planned.notebookPath,
+        markdown,
+        'user',
+      );
+
+      this.logger?.info?.(
+        {
+          vaultId,
+          notebookPath: notebook.path,
+          kind: 'paper',
+          defaultTemplate,
+          pageCount: pages.length,
+        },
+        'created paper ink notebook',
+      );
+
+      return {
+        notebook,
+        pdfPath: null,
+        inkDirPath: inkNotebookDirRelPath(notebook.path),
+        background,
+      };
+    });
+  }
+
+  /**
+   * PA-300: Add, duplicate, delete, reorder, or change template on pages of a
+   * blank/paper notebook. Sparse invariant preserved: unwritten pages never
+   * create `.ink/*.json` files, and reorders update `.ink.md` frontmatter only
+   * without renaming any page JSON files (keeping git-sync auto-merge intact).
+   */
+  async managePaperNotebookPages(
+    vaultId: string,
+    input: ManagePaperNotebookPagesRequest,
+  ): Promise<ManagePaperNotebookPagesResponse> {
+    const { relPath: notebookPath, vaultRealPath } = this.requireNotebookManifest(vaultId, input.path);
+    const inkDirPath = inkNotebookDirRelPath(notebookPath);
+
+    return this.runUnderSyncLock(vaultId, async () => {
+      const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+      const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+      if (!parsed.ok) {
+        throw new InkNotebookError(parsed.error, 'bad_request', 400);
+      }
+      if (parsed.metadata.background.kind !== 'paper') {
+        throw new InkNotebookError(
+          'Page add/duplicate/reorder/delete/template operations are only supported on blank/paper notebooks.',
+          'bad_request',
+          400,
+        );
+      }
+
+      const bg = parsed.metadata.background;
+      const nextPages: InkPaperPageEntry[] = bg.pages.map((p) => ({ ...p }));
+      let addedPageId: string | undefined;
+      const action = input.action;
+
+      if (action.op === 'add') {
+        if (nextPages.length >= MAX_INK_NOTEBOOK_PAGES) {
+          throw new InkNotebookError(
+            `Notebook already has the maximum ${MAX_INK_NOTEBOOK_PAGES} pages.`,
+            'too_large',
+            413,
+          );
+        }
+        const newId = `p_${generateUlid().toLowerCase()}`;
+        const newEntry: InkPaperPageEntry = {
+          id: newId,
+          ...(action.template && action.template !== bg.defaultTemplate ? { template: action.template } : {}),
+          ...(action.size ? { size: action.size } : {}),
+        };
+        if (action.afterPageId) {
+          const idx = nextPages.findIndex((p) => p.id === action.afterPageId);
+          if (idx >= 0) nextPages.splice(idx + 1, 0, newEntry);
+          else nextPages.push(newEntry);
+        } else {
+          nextPages.push(newEntry);
+        }
+        addedPageId = newId;
+      } else if (action.op === 'duplicate') {
+        if (nextPages.length >= MAX_INK_NOTEBOOK_PAGES) {
+          throw new InkNotebookError(
+            `Notebook already has the maximum ${MAX_INK_NOTEBOOK_PAGES} pages.`,
+            'too_large',
+            413,
+          );
+        }
+        const idx = nextPages.findIndex((p) => p.id === action.pageId);
+        if (idx < 0) {
+          throw new InkNotebookError(`Page "${action.pageId}" not found.`, 'not_found', 404);
+        }
+        const srcEntry = nextPages[idx]!;
+        const newId = `p_${generateUlid().toLowerCase()}`;
+        const dupEntry: InkPaperPageEntry = {
+          id: newId,
+          ...(srcEntry.template ? { template: srcEntry.template } : {}),
+          ...(srcEntry.size ? { size: [...srcEntry.size] as [number, number] } : {}),
+        };
+        nextPages.splice(idx + 1, 0, dupEntry);
+        addedPageId = newId;
+
+        // Copy ink file ONLY if the source page has been written on (sparse storage!).
+        const srcRel = inkNotebookPageRelPath(notebookPath, srcEntry.id);
+        const srcAbs = path.join(vaultRealPath, ...srcRel.split('/'));
+        if (fs.existsSync(srcAbs)) {
+          const srcDoc = await this.docWorkspaces.readTextFile(vaultId, srcRel).catch(() => null);
+          if (srcDoc) {
+            const parsedSrc = parseInkNotebookPageJson(srcDoc.content);
+            if (parsedSrc.ok && !isInkNotebookPageEmpty(parsedSrc.page)) {
+              const nowIso = new Date().toISOString();
+              const copied: InkNotebookPageData = canonicalizeInkNotebookPage({
+                version: parsedSrc.page.version,
+                page: 1,
+                pageKey: newId,
+                widthPt: parsedSrc.page.widthPt,
+                heightPt: parsedSrc.page.heightPt,
+                strokes: parsedSrc.page.strokes.map((s) => ({
+                  ...s,
+                  id: generateUlid(),
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                })),
+                ...(parsedSrc.page.stickers?.length
+                  ? {
+                      stickers: parsedSrc.page.stickers.map((st) => ({
+                        ...st,
+                        id: `stk_${generateUlid()}`,
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      })),
+                    }
+                  : {}),
+                ...(parsedSrc.page.textBoxes?.length
+                  ? {
+                      textBoxes: parsedSrc.page.textBoxes.map((tb) => ({
+                        ...tb,
+                        id: `tb_${generateUlid()}`,
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      })),
+                    }
+                  : {}),
+                updatedAt: nowIso,
+              });
+              const inkDirAbs = path.join(vaultRealPath, ...inkDirPath.split('/'));
+              if (!fs.existsSync(inkDirAbs)) {
+                this.docWorkspaces.mkdir(vaultId, inkDirPath);
+              }
+              await this.docWorkspaces.createTextFile(
+                vaultId,
+                inkNotebookPageRelPath(notebookPath, newId),
+                serializeInkNotebookPage(copied),
+                'user',
+              );
+            }
+          }
+        }
+      } else if (action.op === 'delete') {
+        if (nextPages.length <= 1) {
+          throw new InkNotebookError('Cannot delete the last remaining page of a notebook.', 'bad_request', 400);
+        }
+        const idx = nextPages.findIndex((p) => p.id === action.pageId);
+        if (idx < 0) {
+          throw new InkNotebookError(`Page "${action.pageId}" not found.`, 'not_found', 404);
+        }
+        nextPages.splice(idx, 1);
+
+        // Remove page JSON if it exists on disk.
+        const pageRel = inkNotebookPageRelPath(notebookPath, action.pageId);
+        const pageAbs = path.join(vaultRealPath, ...pageRel.split('/'));
+        if (fs.existsSync(pageAbs)) {
+          try {
+            this.docWorkspaces.deleteFile(vaultId, pageRel, { actor: 'user' });
+          } catch {
+            // ignore if already removed
+          }
+        }
+      } else if (action.op === 'reorder') {
+        if (action.pageIds.length !== nextPages.length) {
+          throw new InkNotebookError(
+            'Reorder pageIds must include every page in the notebook exactly once.',
+            'bad_request',
+            400,
+          );
+        }
+        const byId = new Map(nextPages.map((p) => [p.id, p]));
+        const seen = new Set<string>();
+        const reordered: InkPaperPageEntry[] = [];
+        for (const pid of action.pageIds) {
+          const entry = byId.get(pid);
+          if (!entry || seen.has(pid)) {
+            throw new InkNotebookError(`Invalid or duplicate pageId "${pid}" in reorder list.`, 'bad_request', 400);
+          }
+          seen.add(pid);
+          reordered.push(entry);
+        }
+        nextPages.splice(0, nextPages.length, ...reordered);
+      } else if (action.op === 'set_template') {
+        const entry = nextPages.find((p) => p.id === action.pageId);
+        if (!entry) {
+          throw new InkNotebookError(`Page "${action.pageId}" not found.`, 'not_found', 404);
+        }
+        if (action.template === bg.defaultTemplate) {
+          delete entry.template;
+        } else {
+          entry.template = action.template;
+        }
+        if (action.size) {
+          entry.size = action.size;
+        }
+      }
+
+      const nextBg: InkNotebookPaperBackground = {
+        kind: 'paper',
+        defaultTemplate: bg.defaultTemplate,
+        defaultSize: bg.defaultSize,
+        pageCount: nextPages.length,
+        pages: nextPages,
+      };
+      const nextMd = spliceInkNotebookFrontmatter(doc.content, { background: nextBg });
+      const saved = await this.docWorkspaces.saveTextFile(vaultId, notebookPath, nextMd, doc.version, 'user');
+      await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, 'user').catch(() => undefined);
+
+      return {
+        ok: true,
+        notebookPath,
+        version: saved.version,
+        background: nextBg,
+        ...(addedPageId ? { addedPageId } : {}),
+      };
+    });
+  }
+
+  /**
    * Lists only the pages that currently have saved `page-NNNN.json` files inside
    * `<notebook>.ink/`. Untouched pages are omitted (sparse storage).
    */
@@ -756,6 +1176,7 @@ export class NotesInkNotebookService {
         const version = sha256File(absFile);
         writtenPages.push({
           page: parsedPath.page,
+          ...(parsedPath.pageKey ? { pageKey: parsedPath.pageKey } : {}),
           path: pageRelPath,
           version,
           size: st.size,
@@ -766,20 +1187,80 @@ export class NotesInkNotebookService {
       }
     }
 
-    writtenPages.sort((a, b) => a.page - b.page);
+    writtenPages.sort((a, b) => {
+      if (a.page !== b.page) return a.page - b.page;
+      return (a.pageKey ?? '').localeCompare(b.pageKey ?? '');
+    });
     return { notebookPath, inkDirPath, writtenPages };
   }
 
   /**
-   * Reads a single page's `page-NNNN.json` through `DocWorkspaceService`.
-   * Untouched pages return `{ exists: false, version: null, data: null, state: 'ok' }`.
-   * Corrupt or newer-schema files return `state: 'invalid'` without modifying disk.
+   * Resolves a caller's `(page, pageKey)` into a concrete storage filename key
+   * and canonical `(pageNum, effectivePageKey)` for PDF, generated planner, and
+   * paper notebooks.
    */
-  async readPage(
+  private async resolvePageStorageKey(
     vaultId: string,
-    rawNotebookPath: string,
+    notebookPath: string,
     page: number,
-  ): Promise<InkNotebookPageReadResponse> {
+    pageKey?: string,
+  ): Promise<{
+    background: InkNotebookBackground;
+    pageNum: number;
+    pageKey: string | undefined;
+    pageRelPath: string;
+  }> {
+    const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+    const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+    if (!parsed.ok) {
+      throw new InkNotebookError(parsed.error, 'bad_request', 400);
+    }
+    const bg = parsed.metadata.background;
+
+    if (bg.kind === 'planner') {
+      const key = (pageKey ?? '').trim();
+      if (!key || !parsePlannerDateKey(key, bg.weekStart)) {
+        throw new InkNotebookError(
+          `Generated planner requires a valid date pageKey (e.g. "2027", "2027-12", "2027-W50", "2027-12-14"); got "${key}".`,
+          'bad_request',
+          400,
+        );
+      }
+      return {
+        background: bg,
+        pageNum: 1,
+        pageKey: key,
+        pageRelPath: inkNotebookPageRelPath(notebookPath, key),
+      };
+    }
+
+    if (bg.kind === 'paper') {
+      let entry: InkPaperPageEntry | undefined;
+      let idx = -1;
+      if (pageKey && pageKey.trim()) {
+        idx = bg.pages.findIndex((p) => p.id === pageKey.trim());
+        entry = idx >= 0 ? bg.pages[idx] : undefined;
+      }
+      if (!entry && Number.isInteger(page) && page >= 1 && page <= bg.pages.length) {
+        idx = page - 1;
+        entry = bg.pages[idx];
+      }
+      if (!entry) {
+        throw new InkNotebookError(
+          `Paper notebook page not found (page=${page}, pageKey=${pageKey ?? 'none'}).`,
+          'not_found',
+          404,
+        );
+      }
+      return {
+        background: bg,
+        pageNum: idx + 1,
+        pageKey: entry.id,
+        pageRelPath: inkNotebookPageRelPath(notebookPath, entry.id),
+      };
+    }
+
+    // PDF notebook (PA-296..PA-299 unchanged)
     if (!Number.isInteger(page) || page < 1 || page > MAX_INK_NOTEBOOK_PAGES) {
       throw new InkNotebookError(
         `Page number must be an integer between 1 and ${MAX_INK_NOTEBOOK_PAGES}.`,
@@ -787,15 +1268,36 @@ export class NotesInkNotebookService {
         400,
       );
     }
+    return {
+      background: bg,
+      pageNum: page,
+      pageKey: undefined,
+      pageRelPath: inkNotebookPageRelPath(notebookPath, page),
+    };
+  }
+
+  /**
+   * Reads a single page's JSON (`page-NNNN.json`, `<dateKey>.json`, or `p_<id>.json`)
+   * through `DocWorkspaceService`. Untouched pages return `{ exists: false, version: null, data: null, state: 'ok' }`.
+   * Corrupt or newer-schema files return `state: 'invalid'` without modifying disk.
+   */
+  async readPage(
+    vaultId: string,
+    rawNotebookPath: string,
+    page: number,
+    pageKey?: string,
+  ): Promise<InkNotebookPageReadResponse> {
     const { relPath: notebookPath, vaultRealPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
-    const pageRelPath = inkNotebookPageRelPath(notebookPath, page);
+    const resolvedKey = await this.resolvePageStorageKey(vaultId, notebookPath, page, pageKey);
+    const pageRelPath = resolvedKey.pageRelPath;
     const pageAbsPath = path.join(vaultRealPath, ...pageRelPath.split('/'));
 
     if (!fs.existsSync(pageAbsPath)) {
       return {
         exists: false,
         path: pageRelPath,
-        page,
+        page: resolvedKey.pageNum,
+        ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
         version: null,
         data: null,
         state: 'ok',
@@ -808,29 +1310,44 @@ export class NotesInkNotebookService {
       return {
         exists: true,
         path: pageRelPath,
-        page,
+        page: resolvedKey.pageNum,
+        ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
         version: doc.version,
         data: null,
         state: 'invalid',
         error: parsed.error,
       };
     }
-    if (parsed.page.page !== page) {
+    if (resolvedKey.pageKey) {
+      if (parsed.page.pageKey && parsed.page.pageKey !== resolvedKey.pageKey) {
+        return {
+          exists: true,
+          path: pageRelPath,
+          page: resolvedKey.pageNum,
+          pageKey: resolvedKey.pageKey,
+          version: doc.version,
+          data: null,
+          state: 'invalid',
+          error: `Page file header reports pageKey "${parsed.page.pageKey}", expected "${resolvedKey.pageKey}".`,
+        };
+      }
+    } else if (parsed.page.page !== resolvedKey.pageNum) {
       return {
         exists: true,
         path: pageRelPath,
-        page,
+        page: resolvedKey.pageNum,
         version: doc.version,
         data: null,
         state: 'invalid',
-        error: `Page file header reports page ${parsed.page.page}, expected ${page}.`,
+        error: `Page file header reports page ${parsed.page.page}, expected ${resolvedKey.pageNum}.`,
       };
     }
 
     return {
       exists: true,
       path: pageRelPath,
-      page,
+      page: resolvedKey.pageNum,
+      ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
       version: doc.version,
       data: parsed.page,
       state: 'ok',
@@ -839,8 +1356,8 @@ export class NotesInkNotebookService {
 
   /**
    * Validates, canonicalizes, compacts expired tombstones, and saves a single
-   * notebook page (`page-NNNN.json`) through `DocWorkspaceService` (`baseVersion`,
-   * version store, History, "Undo this turn") under `NotesSyncService.withVaultWriteLock`.
+   * notebook page (`page-NNNN.json`, `<dateKey>.json`, or `p_<id>.json`)
+   * through `DocWorkspaceService` under `NotesSyncService.withVaultWriteLock`.
    */
   async savePage(
     vaultId: string,
@@ -848,7 +1365,15 @@ export class NotesInkNotebookService {
     actor: DocMutationActor = 'user',
     nowMs = Date.now(),
   ): Promise<SaveInkNotebookPageResponse> {
-    if (input.data.page !== input.page) {
+    const { relPath: notebookPath, vaultRealPath } = this.requireNotebookManifest(vaultId, input.path);
+    const resolvedKey = await this.resolvePageStorageKey(
+      vaultId,
+      notebookPath,
+      input.page,
+      input.pageKey ?? input.data.pageKey,
+    );
+
+    if (!resolvedKey.pageKey && input.data.page !== input.page) {
       throw new InkNotebookError(
         `Request page (${input.page}) does not match data.page (${input.data.page}).`,
         'bad_request',
@@ -856,7 +1381,11 @@ export class NotesInkNotebookService {
       );
     }
 
-    const validated = validateInkNotebookPageData(input.data);
+    const normalizedInputData: InkNotebookPageData = resolvedKey.pageKey
+      ? { ...input.data, page: 1, pageKey: resolvedKey.pageKey }
+      : input.data;
+
+    const validated = validateInkNotebookPageData(normalizedInputData);
     if (!validated.ok) {
       throw new InkNotebookError(
         validated.message,
@@ -896,9 +1425,8 @@ export class NotesInkNotebookService {
       );
     }
 
-    const { relPath: notebookPath, vaultRealPath } = this.requireNotebookManifest(vaultId, input.path);
     const inkDirPath = inkNotebookDirRelPath(notebookPath);
-    const pageRelPath = inkNotebookPageRelPath(notebookPath, input.page);
+    const pageRelPath = resolvedKey.pageRelPath;
     const pageAbsPath = path.join(vaultRealPath, ...pageRelPath.split('/'));
 
     return this.runUnderSyncLock(vaultId, async () => {
@@ -908,7 +1436,8 @@ export class NotesInkNotebookService {
           return {
             ok: true,
             path: pageRelPath,
-            page: input.page,
+            page: resolvedKey.pageNum,
+            ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
             version: null,
             size: 0,
             mtimeMs: nowMs,
@@ -943,11 +1472,12 @@ export class NotesInkNotebookService {
           actor,
         );
         await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, actor).catch(() => undefined);
-        this.recognition?.schedulePage(vaultId, notebookPath, input.page);
+        this.recognition?.schedulePage(vaultId, notebookPath, resolvedKey.pageNum, resolvedKey.pageKey);
         return {
           ok: true,
           path: created.path,
-          page: input.page,
+          page: resolvedKey.pageNum,
+          ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
           version: created.version,
           size: created.size,
           mtimeMs: created.mtimeMs,
@@ -965,12 +1495,13 @@ export class NotesInkNotebookService {
       );
       if (!saved.unchanged) {
         await this.syncDateHeadedSectionsUnlocked(vaultId, notebookPath, actor).catch(() => undefined);
-        this.recognition?.schedulePage(vaultId, notebookPath, input.page);
+        this.recognition?.schedulePage(vaultId, notebookPath, resolvedKey.pageNum, resolvedKey.pageKey);
       }
       return {
         ok: true,
         path: saved.path,
-        page: input.page,
+        page: resolvedKey.pageNum,
+        ...(resolvedKey.pageKey ? { pageKey: resolvedKey.pageKey } : {}),
         version: saved.version,
         size: saved.size,
         mtimeMs: saved.mtimeMs,
@@ -995,6 +1526,7 @@ export class NotesInkNotebookService {
     const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
     if (!parsed.ok) return;
 
+    const bg = parsed.metadata.background;
     const pageDates = parsed.metadata.pageDates ?? {};
     const list = this.listWrittenPages(vaultId, notebookPath);
     const summaries: InkNotebookPageMarkdownSummary[] = [];
@@ -1011,11 +1543,34 @@ export class NotesInkNotebookService {
       const textBoxes = (pData.textBoxes ?? []).map((tb) => tb.text);
       const liveStrokeIds = new Set(pData.strokes.map((s) => s.id));
       const recognizedGroups = this.recognition
-        ? this.recognition.getPageRecognizedLines(vaultId, notebookPath, wp.page, liveStrokeIds)
+        ? this.recognition.getPageRecognizedLines(vaultId, notebookPath, wp.page, liveStrokeIds, wp.pageKey)
         : [];
+
+      let resolvedPageNum = wp.page;
+      let resolvedPageDate: InkNotebookPageDate | null = pageDates[String(wp.page)] ?? null;
+      if (bg.kind === 'planner' && wp.pageKey) {
+        const parsedDate = parsePlannerDateKey(wp.pageKey, bg.weekStart);
+        if (parsedDate) {
+          resolvedPageDate = {
+            kind: parsedDate.kind,
+            date: parsedDate.date,
+            startDate: parsedDate.startDate,
+            endDate: parsedDate.endDate,
+            label: parsedDate.label,
+            source: 'rule',
+          };
+        }
+      } else if (bg.kind === 'paper' && wp.pageKey) {
+        const idx = bg.pages.findIndex((p) => p.id === wp.pageKey);
+        if (idx < 0) continue; // Orphaned file for deleted page
+        resolvedPageNum = idx + 1;
+        resolvedPageDate = pageDates[String(resolvedPageNum)] ?? null;
+      }
+
       summaries.push({
-        page: wp.page,
-        pageDate: pageDates[String(wp.page)] ?? null,
+        page: resolvedPageNum,
+        ...(wp.pageKey ? { pageKey: wp.pageKey } : {}),
+        pageDate: resolvedPageDate,
         strokeCount: pData.strokes.length,
         stickerNames,
         textBoxes,
@@ -1039,7 +1594,7 @@ export class NotesInkNotebookService {
   }> {
     const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
     const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
-    if (!parsed.ok || !parsed.backgroundPath) {
+    if (!parsed.ok || parsed.metadata.background.kind !== 'pdf' || !parsed.backgroundPath) {
       throw new InkNotebookError(
         parsed.ok ? 'Notebook has no valid PDF background.' : parsed.error,
         'bad_request',
@@ -1223,18 +1778,17 @@ export class NotesInkNotebookService {
   }
 
   /**
-   * Resolves `{ date, view }` to the best matching 1-based page number inside a
-   * notebook, checking both `pageDates` and derived `day-cell` layout regions
-   * (so e.g. `2027-12-25` + `view: 'year'` resolves to the specific year-view
-   * page containing the `2027-12-25` cell even when a planner has multiple `yc_N` pages).
+   * Resolves `{ page, pageKey, date, view }` to the best matching page & native
+   * layout regions inside a PDF, generated planner, or paper notebook.
    */
   async resolveNotebookPageForDate(
     vaultId: string,
     rawNotebookPath: string,
-    opts: { page?: number; date?: string; view?: InkNotebookPageKind },
+    opts: { page?: number; pageKey?: string; date?: string; view?: InkNotebookPageKind },
   ): Promise<{
     notebookPath: string;
     page: number;
+    pageKey?: string;
     pageDate: InkNotebookPageDate | null;
     regions: InkNotebookLayoutRegion[];
     widthPt: number;
@@ -1242,10 +1796,105 @@ export class NotesInkNotebookService {
     fromCache: boolean;
   }> {
     const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
+    const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+    const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+    if (!parsed.ok) {
+      throw new InkNotebookError(parsed.error, 'bad_request', 400);
+    }
+
+    const bg = parsed.metadata.background;
+    const overrides = parsed.metadata.regionOverrides ?? {};
+
+    // ---- PA-300: Generated planner notebook (native layout regions, zero detection) ----
+    if (bg.kind === 'planner') {
+      const dateKey =
+        opts.pageKey?.trim() ||
+        resolvePlannerDateKeyForQuery({
+          date: opts.date,
+          view: opts.view,
+          startYear: bg.startYear,
+          weekStart: bg.weekStart,
+        });
+      if (!dateKey || !parsePlannerDateKey(dateKey, bg.weekStart)) {
+        throw new InkNotebookError(
+          `Invalid planner date or key "${opts.pageKey ?? opts.date ?? ''}" for "${notebookPath}".`,
+          'not_found',
+          404,
+        );
+      }
+      const spec = generatePlannerPageSpec(dateKey, {
+        template: bg.template,
+        weekStart: bg.weekStart,
+        widthPt: bg.defaultSize[0],
+        heightPt: bg.defaultSize[1],
+      });
+      const manualRegs = overrides[dateKey];
+      const mergedRegions: InkNotebookLayoutRegion[] =
+        manualRegs && manualRegs.length > 0
+          ? [
+              ...spec.regions.filter((r) => !manualRegs.some((m) => m.id === r.id)),
+              ...manualRegs,
+            ]
+          : spec.regions;
+      return {
+        notebookPath,
+        page: 1,
+        pageKey: dateKey,
+        pageDate: spec.pageDate,
+        regions: mergedRegions,
+        widthPt: spec.widthPt,
+        heightPt: spec.heightPt,
+        fromCache: false,
+      };
+    }
+
+    // ---- PA-300: Blank / paper notebook ----
+    if (bg.kind === 'paper') {
+      const pageDates = parsed.metadata.pageDates ?? {};
+      let idx = -1;
+      if (opts.pageKey?.trim()) {
+        idx = bg.pages.findIndex((p) => p.id === opts.pageKey!.trim());
+      } else if (opts.page !== undefined) {
+        idx = opts.page - 1;
+      } else if (opts.date) {
+        for (const [k, pd] of Object.entries(pageDates)) {
+          if (pd.date === opts.date) {
+            idx = Number(k) - 1;
+            break;
+          }
+        }
+      } else {
+        idx = 0;
+      }
+      if (idx < 0 || idx >= bg.pages.length) {
+        throw new InkNotebookError(
+          `No matching page in paper notebook "${notebookPath}" (pages: 1..${bg.pages.length}).`,
+          'not_found',
+          404,
+        );
+      }
+      const entry = bg.pages[idx]!;
+      const [widthPt, heightPt] = pageSizeForNotebookPage(bg, entry.id);
+      const manualRegs = overrides[entry.id] ?? overrides[String(idx + 1)] ?? [];
+      return {
+        notebookPath,
+        page: idx + 1,
+        pageKey: entry.id,
+        pageDate: pageDates[String(idx + 1)] ?? null,
+        regions: manualRegs,
+        widthPt,
+        heightPt,
+        fromCache: false,
+      };
+    }
+
+    // ---- PDF-backed notebook (PA-296..PA-299 unchanged) ----
     const { metadata, regionsByPage, fromCache } = await this.loadOrBuildNotebookLayoutMap(vaultId, notebookPath);
-    const bg = metadata.metadata.background;
+    const pdfBg = metadata.metadata.background;
+    if (pdfBg.kind !== 'pdf') {
+      throw new InkNotebookError('Notebook has no valid PDF background.', 'bad_request', 400);
+    }
     const pageDates = metadata.metadata.pageDates ?? {};
-    const overrides = metadata.metadata.regionOverrides ?? {};
 
     let resolvedPage: number | null = opts.page ?? null;
 
@@ -1256,7 +1905,7 @@ export class NotesInkNotebookService {
       // First check if a derived region on a page matching `targetView` holds `targetDate`
       // (crucial when a planner has multiple `yc_N` year views or month views).
       const candidatePages: number[] = [];
-      for (let p = 1; p <= bg.pageCount; p++) {
+      for (let p = 1; p <= pdfBg.pageCount; p++) {
         const pd = pageDates[String(p)];
         const pageRegions = regionsByPage[String(p)] ?? [];
         const pageOverrides = overrides[String(p)] ?? [];
@@ -1304,11 +1953,11 @@ export class NotesInkNotebookService {
       }
     }
 
-    if (resolvedPage === null || resolvedPage < 1 || resolvedPage > bg.pageCount) {
+    if (resolvedPage === null || resolvedPage < 1 || resolvedPage > pdfBg.pageCount) {
       throw new InkNotebookError(
         opts.date
           ? `No page in "${notebookPath}" matches date "${opts.date}"${opts.view ? ` (view=${opts.view})` : ''}.`
-          : `Page number must be between 1 and ${bg.pageCount}.`,
+          : `Page number must be between 1 and ${pdfBg.pageCount}.`,
         'not_found',
         404,
       );
@@ -1325,9 +1974,9 @@ export class NotesInkNotebookService {
           ]
         : baseRegions;
 
-    const sizeOverride = bg.pageSizes?.[key];
-    const widthPt = sizeOverride ? sizeOverride[0] : bg.defaultSize[0];
-    const heightPt = sizeOverride ? sizeOverride[1] : bg.defaultSize[1];
+    const sizeOverride = pdfBg.pageSizes?.[key];
+    const widthPt = sizeOverride ? sizeOverride[0] : pdfBg.defaultSize[0];
+    const heightPt = sizeOverride ? sizeOverride[1] : pdfBg.defaultSize[1];
 
     return {
       notebookPath,
@@ -1343,7 +1992,7 @@ export class NotesInkNotebookService {
   async getNotebookLayout(
     vaultId: string,
     rawNotebookPath: string,
-    opts: { page?: number; date?: string; view?: InkNotebookPageKind },
+    opts: { page?: number; pageKey?: string; date?: string; view?: InkNotebookPageKind },
   ): Promise<NotebookLayoutResponse> {
     return this.resolveNotebookPageForDate(vaultId, rawNotebookPath, opts);
   }
@@ -1353,8 +2002,55 @@ export class NotesInkNotebookService {
     rawNotebookPath: string,
   ): Promise<InkNotebookLayoutPage[]> {
     const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, rawNotebookPath);
+    const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+    const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+    if (!parsed.ok) return [];
+    const bg = parsed.metadata.background;
+
+    if (bg.kind === 'planner') {
+      // Return startYear overview + any written date pages
+      const keys = new Set<string>([String(bg.startYear)]);
+      for (const wp of this.listWrittenPages(vaultId, notebookPath).writtenPages) {
+        if (wp.pageKey) keys.add(wp.pageKey);
+      }
+      const out: InkNotebookLayoutPage[] = [];
+      for (const key of keys) {
+        if (!parsePlannerDateKey(key, bg.weekStart)) continue;
+        const spec = generatePlannerPageSpec(key, {
+          template: bg.template,
+          weekStart: bg.weekStart,
+          widthPt: bg.defaultSize[0],
+          heightPt: bg.defaultSize[1],
+        });
+        out.push({
+          page: 1,
+          pageKey: key,
+          widthPt: spec.widthPt,
+          heightPt: spec.heightPt,
+          pageDate: spec.pageDate,
+          regions: spec.regions,
+        });
+      }
+      return out;
+    }
+
+    if (bg.kind === 'paper') {
+      const pageDates = parsed.metadata.pageDates ?? {};
+      const overrides = parsed.metadata.regionOverrides ?? {};
+      return bg.pages.map((entry, i) => {
+        const [w, h] = pageSizeForNotebookPage(bg, entry.id);
+        return {
+          page: i + 1,
+          pageKey: entry.id,
+          widthPt: w,
+          heightPt: h,
+          pageDate: pageDates[String(i + 1)] ?? null,
+          regions: overrides[entry.id] ?? overrides[String(i + 1)] ?? [],
+        };
+      });
+    }
+
     const { metadata, regionsByPage } = await this.loadOrBuildNotebookLayoutMap(vaultId, notebookPath);
-    const bg = metadata.metadata.background;
     const pageDates = metadata.metadata.pageDates ?? {};
     const overrides = metadata.metadata.regionOverrides ?? {};
     const out: InkNotebookLayoutPage[] = [];
@@ -1415,8 +2111,20 @@ export class NotesInkNotebookService {
       const doc = await this.docWorkspaces.readTextFile(vaultId, f.path).catch(() => null);
       if (!doc) continue;
       const parsed = parseInkNotebookFrontmatter(doc.content, f.path);
-      if (!parsed.ok || !parsed.metadata.pageDates) continue;
+      if (!parsed.ok) continue;
       const title = f.path.split('/').pop()?.replace(/\.ink\.md$/i, '') ?? f.path;
+      if (parsed.metadata.background.kind === 'planner') {
+        plannerMatches.push({
+          notebookPath: f.path,
+          notebookTitle: title,
+          page: 1,
+          pageKey: date,
+          kind: 'day',
+          date,
+        });
+        continue;
+      }
+      if (!parsed.metadata.pageDates) continue;
       let bestMatch: { page: number; kind: InkNotebookPageKind; date: string } | null = null;
       const order: Record<InkNotebookPageKind, number> = { day: 0, week: 1, month: 2, year: 3, other: 4 };
       for (const [pKey, pd] of Object.entries(parsed.metadata.pageDates)) {

@@ -6,7 +6,7 @@ import {
   BatchUpdateNoteAnnotationsRequest,
   ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
-  CreateInkNotebookFromPdfRequest,
+  CreateInkNotebookRequest,
   CreateNoteAnnotationRequest,
   CreateNoteRequest,
   CreateVaultRequest,
@@ -17,6 +17,7 @@ import {
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_INK_NOTEBOOK_PDF_BYTES,
+  ManagePaperNotebookPagesRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteRenamePreviewRequest,
@@ -1404,19 +1405,43 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // ---- PA-296 (Epic PA-295, Ink Notebooks 1): PDF-backed ink notebooks ----
+  // ---- PA-296 / PA-300 (Epic PA-295): Ink notebooks (PDF, generated planner, blank/paper) ----
   app.post('/api/notes/vaults/:id/notebooks', async (request, reply) => {
     if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
     const { id } = request.params as { id: string };
-    const parsed = CreateInkNotebookFromPdfRequest.safeParse(request.body);
+    const parsed = CreateInkNotebookRequest.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
       });
     }
     try {
-      const result = await app.pocket.notesInkNotebooks.createNotebookFromExistingPdf(id, parsed.data);
+      const body = parsed.data;
+      const result =
+        body.kind === 'planner'
+          ? await app.pocket.notesInkNotebooks.createPlannerNotebook(id, body)
+          : body.kind === 'paper'
+            ? await app.pocket.notesInkNotebooks.createPaperNotebook(id, body)
+            : await app.pocket.notesInkNotebooks.createNotebookFromExistingPdf(id, body);
       return noStore(reply).code(201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-300: Paper notebook page management (add, duplicate, delete, reorder, set_template) ----
+  app.post('/api/notes/vaults/:id/notebooks/manage-pages', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ManagePaperNotebookPagesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid manage-pages body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.managePaperNotebookPages(id, parsed.data);
+      return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }
@@ -1443,21 +1468,27 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/notes/vaults/:id/notebooks/page', async (request, reply) => {
     if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
     const { id } = request.params as { id: string };
-    const query = request.query as { path?: unknown; page?: unknown };
+    const query = request.query as { path?: unknown; page?: unknown; pageKey?: unknown };
     const rawPath = typeof query.path === 'string' ? query.path.trim() : '';
-    const pageNum = Number(query.page);
+    const pageKey = typeof query.pageKey === 'string' && query.pageKey.trim() ? query.pageKey.trim() : undefined;
+    const pageNum = query.page !== undefined ? Number(query.page) : pageKey ? 1 : Number.NaN;
     if (!rawPath) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: 'Missing required path query parameter.' },
       });
     }
-    if (!Number.isInteger(pageNum) || pageNum < 1) {
+    if (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1)) {
       return reply.code(400).send({
-        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
+        error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer (or pass "pageKey").' },
       });
     }
     try {
-      const result = await app.pocket.notesInkNotebooks.readPage(id, rawPath, pageNum);
+      const result = await app.pocket.notesInkNotebooks.readPage(
+        id,
+        rawPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
@@ -1571,7 +1602,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/notes/vaults/:id/notebooks/layout', async (request, reply) => {
     if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
     const { id } = request.params as { id: string };
-    const q = request.query as { path?: unknown; page?: unknown; date?: unknown; view?: unknown };
+    const q = request.query as { path?: unknown; page?: unknown; pageKey?: unknown; date?: unknown; view?: unknown };
     const rawPath = typeof q.path === 'string' ? q.path.trim() : '';
     if (!rawPath) {
       return reply.code(400).send({
@@ -1584,6 +1615,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
       });
     }
+    const pageKey = typeof q.pageKey === 'string' && q.pageKey.trim() ? q.pageKey.trim() : undefined;
     const dateStr = typeof q.date === 'string' && q.date.trim() ? q.date.trim() : undefined;
     const viewStr =
       q.view === 'day' || q.view === 'week' || q.view === 'month' || q.view === 'year' || q.view === 'other'
@@ -1592,6 +1624,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     try {
       const result = await app.pocket.notesInkNotebooks.getNotebookLayout(id, rawPath, {
         ...(pageNum !== undefined ? { page: pageNum } : {}),
+        ...(pageKey ? { pageKey } : {}),
         ...(dateStr ? { date: dateStr } : {}),
         ...(viewStr ? { view: viewStr } : {}),
       });
@@ -1642,22 +1675,28 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/notes/vaults/:id/notebooks/recognition', async (request, reply) => {
     if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
     const { id } = request.params as { id: string };
-    const q = request.query as { path?: unknown; page?: unknown };
+    const q = request.query as { path?: unknown; page?: unknown; pageKey?: unknown };
     const rawPath = typeof q.path === 'string' ? q.path.trim() : '';
-    const pageNum = Number(q.page);
+    const pageKey = typeof q.pageKey === 'string' && q.pageKey.trim() ? q.pageKey.trim() : undefined;
+    const pageNum = q.page !== undefined ? Number(q.page) : pageKey ? 1 : Number.NaN;
     if (!rawPath) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: 'Missing required path query parameter.' },
       });
     }
-    if (!Number.isInteger(pageNum) || pageNum < 1) {
+    if (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1)) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: 'Query parameter "page" must be a positive integer.' },
       });
     }
     try {
       const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, rawPath);
-      const res = app.pocket.notesInkRecognition.getPageRecognition(id, resolved.relPath, pageNum);
+      const res = app.pocket.notesInkRecognition.getPageRecognition(
+        id,
+        resolved.relPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
       return noStore(reply).send(res);
     } catch (err) {
       return mapNotesError(reply, err);
@@ -1667,7 +1706,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/notes/vaults/:id/notebooks/recognize', async (request, reply) => {
     if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { path?: unknown; page?: unknown; backfill?: unknown };
+    const body = (request.body ?? {}) as { path?: unknown; page?: unknown; pageKey?: unknown; backfill?: unknown };
     try {
       const ws = app.pocket.docWorkspaces.get(id);
       if (!ws || ws.kind !== 'notes') {
@@ -1692,14 +1731,20 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         return noStore(reply).send({ ok: true, queued });
       }
       const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
-      const pageNum = Number(body.page);
-      if (!rawPath || !Number.isInteger(pageNum) || pageNum < 1) {
+      const pageKey = typeof body.pageKey === 'string' && body.pageKey.trim() ? body.pageKey.trim() : undefined;
+      const pageNum = body.page !== undefined ? Number(body.page) : pageKey ? 1 : Number.NaN;
+      if (!rawPath || (!pageKey && (!Number.isInteger(pageNum) || pageNum < 1))) {
         return reply.code(400).send({
-          error: { code: 'bad_request', message: 'Provide { path, page } or { backfill: true }.' },
+          error: { code: 'bad_request', message: 'Provide { path, page } or { path, pageKey } or { backfill: true }.' },
         });
       }
       const resolved = app.pocket.docWorkspaces.resolveExistingPath(id, rawPath);
-      const res = await app.pocket.notesInkRecognition.recognizePageNow(id, resolved.relPath, pageNum);
+      const res = await app.pocket.notesInkRecognition.recognizePageNow(
+        id,
+        resolved.relPath,
+        Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : 1,
+        pageKey,
+      );
       return noStore(reply).send(res);
     } catch (err) {
       return mapNotesError(reply, err);
@@ -1722,6 +1767,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         resolved.relPath,
         parsed.data.page,
         parsed.data.strokeIds,
+        parsed.data.pageKey,
       );
       return noStore(reply).send(result);
     } catch (err) {
