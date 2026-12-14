@@ -42,7 +42,46 @@ import { inferStickerMetadataFromKeywords, type FetchLike } from './remote-sourc
 
 const IMAGE_GEN_TIMEOUT_MS = 60_000;
 const SVG_GEN_TIMEOUT_MS = 45_000;
+export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
+export const GENERATED_IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '4:3', '3:4', '9:16'] as const;
+export type GeneratedImageAspectRatio = (typeof GENERATED_IMAGE_ASPECT_RATIOS)[number];
 const VALID_OCCASION_SET = new Set<string>(STICKER_OCCASIONS);
+
+export function detectRasterImageFormat(
+  bytes: Buffer,
+  fallbackMimeType?: string,
+): { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; ext: 'png' | 'jpg' | 'webp' } {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { mimeType: 'image/png', ext: 'png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.toString('ascii', 0, 4) === 'RIFF' &&
+    bytes.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', ext: 'webp' };
+  }
+  const lower = (fallbackMimeType ?? '').toLowerCase();
+  if (lower.includes('jpeg') || lower.includes('jpg')) return { mimeType: 'image/jpeg', ext: 'jpg' };
+  if (lower.includes('webp')) return { mimeType: 'image/webp', ext: 'webp' };
+  return { mimeType: 'image/png', ext: 'png' };
+}
+
+function openAiSizeForAspectRatio(aspectRatio: GeneratedImageAspectRatio | undefined): string {
+  switch (aspectRatio) {
+    case '16:9':
+    case '4:3':
+      return '1536x1024';
+    case '9:16':
+    case '3:4':
+      return '1024x1536';
+    default:
+      return '1024x1024';
+  }
+}
 
 export const STICKER_STYLE_PROMPT_FRAGMENTS: Readonly<Record<StickerStylePreset, string>> = {
   'flat-sticker':
@@ -533,8 +572,14 @@ export class ClipartGenerateService {
     provider: PlannerProviderRow,
     modelRow: PlannerModelRow,
     fullPrompt: string,
+    opts: {
+      aspectRatio?: GeneratedImageAspectRatio;
+      transparent?: boolean;
+      maxBytes?: number;
+    } = {},
   ): Promise<{ bytes: Buffer; mimeType: string }> {
     const fetchFn = this.fetchImpl ?? fetch;
+    const maxBytes = opts.maxBytes ?? MAX_STICKER_RASTER_BYTES;
     const secret = decryptPlannerProviderSecret(provider, this.settingsEncKey);
     if (secret.error) {
       throw new ClipartError(secret.error, 'not_configured', 400);
@@ -565,7 +610,11 @@ export class ClipartGenerateService {
           },
           body: JSON.stringify({
             instances: [{ prompt: fullPrompt }],
-            parameters: { sampleCount: 1, outputOptions: { mimeType: 'image/png' } },
+            parameters: {
+              sampleCount: 1,
+              outputOptions: { mimeType: 'image/png' },
+              ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
+            },
           }),
           signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
         });
@@ -595,6 +644,10 @@ export class ClipartGenerateService {
         effectiveProviderBaseUrl(provider),
         `/models/${encodeURIComponent(bareModel)}:generateContent`,
       );
+      const promptWithRatio =
+        opts.aspectRatio && opts.aspectRatio !== '1:1'
+          ? `${fullPrompt}\n\nTarget aspect ratio: ${opts.aspectRatio}.`
+          : fullPrompt;
       const res = await fetchFn(url, {
         method: 'POST',
         headers: {
@@ -602,7 +655,7 @@ export class ClipartGenerateService {
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+          contents: [{ role: 'user', parts: [{ text: promptWithRatio }] }],
           generationConfig: { responseModalities: ['IMAGE'] },
         }),
         signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
@@ -664,16 +717,17 @@ export class ClipartGenerateService {
         signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
       });
 
+    const requestedSize = openAiSizeForAspectRatio(opts.aspectRatio);
     let res = await callOpenAi({
       model: modelRow.modelId,
       prompt: fullPrompt,
       n: 1,
-      size: '1024x1024',
+      size: requestedSize,
       response_format: 'b64_json',
-      background: 'transparent',
+      ...(opts.transparent ? { background: 'transparent' } : {}),
     });
 
-    // Some OpenAI-compatible gateways reject unknown keys like `background` or `response_format`.
+    // Some OpenAI-compatible gateways reject unknown keys like `background`, `response_format`, or non-square sizes.
     if (res.status === 400 || res.status === 422) {
       res = await callOpenAi({
         model: modelRow.modelId,
@@ -727,13 +781,66 @@ export class ClipartGenerateService {
         throw new ClipartError(`Failed to fetch generated image (HTTP ${imgRes.status}).`, 'bad_request', 502);
       }
       const buf = Buffer.from(await imgRes.arrayBuffer());
-      if (buf.byteLength > MAX_STICKER_RASTER_BYTES) {
+      if (buf.byteLength > maxBytes) {
         throw new ClipartError('Generated image exceeds maximum allowed size.', 'too_large', 413);
       }
       return { bytes: buf, mimeType: imgRes.headers.get('content-type') || 'image/png' };
     }
 
     throw new ClipartError('Image model returned neither base64 image data nor a valid image URL.', 'bad_request', 502);
+  }
+
+  /**
+   * Generates a general raster image (UI mockup, illustration, diagram, etc.)
+   * using the configured `image`-capable model, preserving original dimensions
+   * and format without sticker background removal.
+   */
+  async generateRawImage(opts: {
+    prompt: string;
+    aspectRatio?: GeneratedImageAspectRatio;
+  }): Promise<{
+    bytes: Buffer;
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    ext: 'png' | 'jpg' | 'webp';
+    modelLabel: string;
+    providerLabel: string;
+    providerBaseUrl: string | null;
+  }> {
+    const desc = this.describeImageModel();
+    if (!desc.configured || !desc.modelRowId || !desc.providerId || !desc.modelLabel || !desc.providerLabel) {
+      throw new ClipartError(
+        'No image-generation model configured. Pick an `image`-capable model (e.g. Gemini `gemini-2.5-flash-image` / `imagen-*` or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
+        'not_configured',
+        503,
+      );
+    }
+    const modelRow = readPlannerModelById(this.db, desc.modelRowId);
+    const provider = readPlannerProvider(this.db, desc.providerId);
+    if (!modelRow || !provider) {
+      throw new ClipartError('Configured image-generation model is no longer available.', 'not_configured', 503);
+    }
+
+    const raw = await this.invokeImageModel(provider, modelRow, opts.prompt.trim(), {
+      ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
+      transparent: false,
+      maxBytes: MAX_GENERATED_IMAGE_BYTES,
+    });
+    if (raw.bytes.byteLength === 0 || raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES) {
+      throw new ClipartError(
+        `Generated image size (${raw.bytes.byteLength} bytes) is invalid or exceeds limit.`,
+        raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES ? 'too_large' : 'bad_request',
+        raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES ? 413 : 502,
+      );
+    }
+    const detected = detectRasterImageFormat(raw.bytes, raw.mimeType);
+    return {
+      bytes: raw.bytes,
+      mimeType: detected.mimeType,
+      ext: detected.ext,
+      modelLabel: desc.modelLabel,
+      providerLabel: desc.providerLabel,
+      providerBaseUrl: desc.providerBaseUrl,
+    };
   }
 
   private async invokeSvgChatModel(
@@ -855,7 +962,10 @@ export class ClipartGenerateService {
     }
 
     const fullPrompt = buildStickerGenerationPrompt(req.prompt, style);
-    const rawImage = await this.invokeImageModel(provider, modelRow, fullPrompt);
+    const rawImage = await this.invokeImageModel(provider, modelRow, fullPrompt, {
+      transparent: true,
+      maxBytes: MAX_STICKER_RASTER_BYTES,
+    });
 
     if (rawImage.bytes.byteLength === 0 || rawImage.bytes.byteLength > MAX_STICKER_RASTER_BYTES) {
       throw new ClipartError(

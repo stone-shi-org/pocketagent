@@ -194,6 +194,7 @@ import {
   prepareAddNotebookTextBoxApproval,
   prepareArtifactCreateApproval,
   prepareDocEditApproval,
+  prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   prepareNoteAnnotationCreateApproval,
   preparePlaceStickersApproval,
@@ -382,7 +383,9 @@ export function basePlannerSystemPrompt(
     '- To show a file from the artifacts folder in your reply, reference it by its path inside that folder ' +
       'with the artifact: scheme: ![Architecture](artifact:diagram.svg) displays an image (png, jpg, gif, webp, ' +
       'svg) inline, and [the report](artifact:report.md) links to any other file. Do not write a URL or an ' +
-      'absolute path for it; the chat turns the reference into a link the user can open.',
+      'absolute path for it; the chat turns the reference into a link the user can open. ' +
+      'When asked to render or generate a raster picture, illustration, or UI mockup, use generate_image(prompt, aspectRatio?, filename?) ' +
+      '(approval-gated; saves to artifacts/ and returns an artifact: ref to embed inline).',
     '- For Excel workbooks (.xlsx / .xlsm), use sheet_info, sheet_read, sheet_find, sheet_check and sheet_edit ' +
       'instead of bash: they inspect formulas, number formats, tables, charts and pivot tables directly, and ' +
       'sheet_edit patches XML in place (or into a new outputPath) so charts, pivots and macros survive unchanged. ' +
@@ -4300,7 +4303,8 @@ export class PlannerChatService {
       const builtInDisallowed =
         pendingCall.function.name === 'place_stickers' ||
         pendingCall.function.name === 'add_notebook_text_box' ||
-        pendingCall.function.name === 'generate_sticker'
+        pendingCall.function.name === 'generate_sticker' ||
+        pendingCall.function.name === 'generate_image'
           ? ([] as const)
           : undefined;
       const allowed = mcpAllowed ?? builtInDisallowed;
@@ -5669,7 +5673,8 @@ export class PlannerChatService {
       !mcpIdentity &&
       (tool.name === 'place_stickers' ||
         tool.name === 'add_notebook_text_box' ||
-        tool.name === 'generate_sticker')
+        tool.name === 'generate_sticker' ||
+        tool.name === 'generate_image')
     ) {
       return { kind: 'needs_approval', tool, mcpIdentity: null };
     }
@@ -6152,7 +6157,8 @@ export class PlannerChatService {
       name !== 'create_note_annotation' &&
       name !== 'place_stickers' &&
       name !== 'add_notebook_text_box' &&
-      name !== 'generate_sticker'
+      name !== 'generate_sticker' &&
+      name !== 'generate_image'
     ) {
       return args;
     }
@@ -6194,6 +6200,19 @@ export class PlannerChatService {
           const enriched: Record<string, unknown> = {
             ...args,
             _stickerGeneratePreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
+      if (name === 'generate_image') {
+        const prep = prepareGenerateImageApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _imageGeneratePreview: prep.preview,
           };
           call.function.arguments = JSON.stringify(enriched);
           return enriched;
@@ -7545,7 +7564,8 @@ function permissionRequestEvent(
       ? [...mcpIdentity.rememberScopes]
       : tool.name === 'place_stickers' ||
           tool.name === 'add_notebook_text_box' ||
-          tool.name === 'generate_sticker'
+          tool.name === 'generate_sticker' ||
+          tool.name === 'generate_image'
         ? []
         : undefined;
   return {

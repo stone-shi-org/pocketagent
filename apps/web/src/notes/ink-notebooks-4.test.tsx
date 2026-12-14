@@ -5,7 +5,9 @@ import { hostEndpoint } from '../api/host.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { InkNotebookPageSurface } from '../components/InkNotebookPageSurface.js';
 import {
+  ImageGenerateApprovalPreview,
   StickerGenerateApprovalPreview,
+  imageGeneratePreviewFromToolInput,
   stickerGeneratePreviewFromToolInput,
 } from '../components/NotebookPlacementApprovalPreview.js';
 import { StickerTray } from '../components/StickerTray.js';
@@ -132,5 +134,30 @@ describe('PA-299 Web integration: Markdown text boxes, StickerTray Download/Gene
     expect(html).toContain('GPT Image 1');
     expect(html).toContain('lunar-new-year');
     expect(html).toContain('Incurs per-image API charges');
+  });
+
+  it('parses and renders ImageGenerateApprovalPreview with prompt, aspect ratio, artifact filename, and cost disclosure', () => {
+    const preview = imageGeneratePreviewFromToolInput('generate_image', {
+      prompt: 'Clean iPad UI mockup of a minimalist dashboard',
+      aspectRatio: '16:9',
+      filename: 'dashboard-mockup',
+      _imageGeneratePreview: {
+        kind: 'generate_image',
+        prompt: 'Clean iPad UI mockup of a minimalist dashboard',
+        aspectRatio: '16:9',
+        filename: 'dashboard-mockup',
+        modelLabel: 'Gemini 2.5 Flash Image',
+        providerLabel: 'Google AI Studio',
+        providerBaseUrl: 'https://generativelanguage.googleapis.com',
+        costDisclosure: 'Generates a 16:9 image into workspace artifacts/.',
+      },
+    });
+    expect(preview).not.toBeNull();
+    const html = renderToStaticMarkup(<ImageGenerateApprovalPreview preview={preview!} />);
+    expect(html).toContain('data-testid="image-generate-approval-preview"');
+    expect(html).toContain('AI Image (16:9)');
+    expect(html).toContain('Gemini 2.5 Flash Image');
+    expect(html).toContain('artifacts/dashboard-mockup');
+    expect(html).toContain('Generates a 16:9 image into workspace artifacts/.');
   });
 });

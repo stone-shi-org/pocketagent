@@ -1518,14 +1518,16 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
           </div>
 
           <div className="planner-section" data-testid="sticker-image-model-section">
-            <h3>Sticker image generation</h3>
+            <h3>Image generation (Stickers &amp; Chat)</h3>
             <p className="planner-row-meta" style={{ marginBottom: 10 }}>
               Image-generation model (<code>image</code> capability tag) used by the sticker tray
-              &ldquo;Generate&rdquo; tab and the approval-gated <code>generate_sticker</code> Pocket
-              Agent tool. Costs depend on the selected provider&apos;s per-image API pricing.
+              &ldquo;Generate&rdquo; tab (Image PNG mode) and the approval-gated{' '}
+              <code>generate_sticker</code> and <code>generate_image</code> Pocket Agent tools.
+              Costs depend on the selected provider&apos;s per-image API pricing. When unset, the
+              sticker tray can still generate Vector (SVG) stickers via any configured chat model.
             </p>
             <div className="planner-field">
-              <label htmlFor="planner-sticker-image-model">Sticker image model</label>
+              <label htmlFor="planner-sticker-image-model">Image generation model</label>
               <select
                 id="planner-sticker-image-model"
                 data-testid="planner-sticker-image-model"

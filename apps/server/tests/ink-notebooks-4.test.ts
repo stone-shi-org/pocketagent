@@ -1083,4 +1083,191 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
     expect(fileRes.body).toContain('<circle');
     expect(fileRes.body).not.toContain('<script');
   });
+
+  // -------------------------------------------------------------------------
+  // 9. Integration: Approval-gated `generate_image` Pocket Agent tool -> workspace artifacts/
+  it('gates generate_image with mandatory approval and saves full-res raster image into workspace artifacts/', async () => {
+    const samplePng = makeOpaqueWhiteBackdropPng(128, 72, 30, 120, 220);
+    const fakeImageServer = await startLocalServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url?.includes('/images/generations')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ b64_json: samplePng.toString('base64') }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+    });
+    cleanups.push(fakeImageServer.close);
+
+    let chatCallIdx = 0;
+    const plannerLlmFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/images/generations')) {
+        return fetch(input, init);
+      }
+      chatCallIdx += 1;
+      if (chatCallIdx === 1) {
+        return callTool(
+          'generate_image',
+          {
+            prompt: 'Clean iPad UI mockup of a minimalist dashboard',
+            aspectRatio: '16:9',
+            filename: 'dashboard-mockup',
+          },
+          'call_gen_img_1',
+        );
+      }
+      return textReply('Here is your mockup:\n\n![Dashboard Mockup](artifact:dashboard-mockup.png)');
+    };
+
+    const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-gen-img-')));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const t = await createTestApp(
+      {
+        POCKETAGENT_DATA_DIR: dataDir,
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      plannerLlmFetch,
+    );
+    cleanups.push(t.cleanup);
+
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(t.cookie),
+      payload: {
+        kind: 'openai-compatible',
+        label: 'Test Image Provider',
+        baseUrl: `${fakeImageServer.baseUrl}/v1`,
+        apiKey: 'sk-img-key',
+      },
+    });
+    expect(provRes.statusCode).toBe(201);
+    const providerId = provRes.json<{ id: string }>().id;
+
+    const chatModelRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: { providerId, modelId: 'gpt-4o-mini', label: 'GPT-4o Mini', capabilities: ['chat'] },
+    });
+    expect(chatModelRes.statusCode).toBe(201);
+    const chatModelId = chatModelRes.json<{ id: string }>().id;
+
+    const imgModelRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: { providerId, modelId: 'gpt-image-1', label: 'GPT Image 1', capabilities: ['image'] },
+    });
+    expect(imgModelRes.statusCode).toBe(201);
+    const imgModelId = imgModelRes.json<{ id: string }>().id;
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { stickerImageModelId: imgModelId },
+    });
+
+    const defaultAgent = t.context.plannerWorkspaces.list()[0]!;
+    const chatRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/chats',
+      headers: authHeaders(t.cookie),
+      payload: {
+        workspaceId: defaultAgent.id,
+        title: 'Image Gen Chat',
+        modelId: chatModelId,
+      },
+    });
+    expect(chatRes.statusCode).toBe(201);
+    const chatId = chatRes.json<{ id: string }>().id;
+    t.app.pocket.db
+      .prepare('UPDATE planner_chats SET skip_tool_approvals = 1 WHERE id = ?')
+      .run(chatId);
+
+    const turnRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Render a picture for a minimalist dashboard mockup.' },
+    });
+    expect(turnRes.statusCode).toBe(200);
+    const events = turnRes.body
+      .split('\n')
+      .filter((l) => l.startsWith('data: '))
+      .map((l) => {
+        try {
+          return JSON.parse(l.slice(6)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Record<string, unknown> => x !== null);
+
+    const permReq = events.find(
+      (e) => e.kind === 'permission_request' && e.toolName === 'generate_image',
+    );
+    expect(permReq).toBeDefined();
+    expect(permReq!.rememberScopes).toEqual([]);
+    const inputObj = permReq!.input as Record<string, unknown>;
+    expect(inputObj._imageGeneratePreview).toBeDefined();
+
+    // Attempting allow_global MUST be refused
+    const badApprove = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(permReq!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'allow_global' },
+    });
+    expect(badApprove.statusCode).toBe(400);
+
+    // Approve once -> executes generate_image and saves to workspace artifacts/
+    const approveRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(permReq!.id))}`,
+      headers: authHeaders(t.cookie),
+      payload: { decision: 'allow_once' },
+    });
+    expect(approveRes.statusCode).toBe(200);
+    const afterEvents = approveRes.body
+      .split('\n')
+      .filter((l) => l.startsWith('data: '))
+      .map((l) => {
+        try {
+          return JSON.parse(l.slice(6)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Record<string, unknown> => x !== null);
+    const toolResEvt = afterEvents.find(
+      (e) => e.kind === 'tool_result' && e.toolUseId === 'call_gen_img_1',
+    );
+    expect(toolResEvt).toBeDefined();
+    expect(toolResEvt!.isError).toBe(false);
+    const payload = JSON.parse(String(toolResEvt!.content)) as {
+      ok: boolean;
+      artifactRef: string;
+      relativePath: string;
+      mimeType: string;
+    };
+    expect(payload.ok).toBe(true);
+    expect(payload.artifactRef).toBe('artifact:dashboard-mockup.png');
+    expect(payload.relativePath).toBe('artifacts/dashboard-mockup.png');
+    expect(payload.mimeType).toBe('image/png');
+
+    // Verify file exists on disk inside workspace artifacts/
+    const artifactPath = path.join(defaultAgent.path, 'artifacts', 'dashboard-mockup.png');
+    expect(fs.existsSync(artifactPath)).toBe(true);
+    expect(fs.readFileSync(artifactPath).equals(samplePng)).toBe(true);
+  });
 });

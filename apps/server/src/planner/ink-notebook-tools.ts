@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import {
   collectPageObstacleRects,
   computeStickerPlacementRect,
@@ -7,6 +9,7 @@ import {
   DEFAULT_HOLIDAY_REGIONS,
   generateUlid,
   INK_PAGE_SCHEMA_VERSION,
+  MAX_IMAGE_BYTES,
   STICKER_OCCASIONS,
   STICKER_STYLE_PRESETS,
   type DocWorkspace,
@@ -22,7 +25,11 @@ import {
   type StickerPlacementSize,
   type StickerStylePreset,
 } from '@pocketagent/protocol';
-import type { ClipartGenerateService } from '../clipart/generate.js';
+import {
+  GENERATED_IMAGE_ASPECT_RATIOS,
+  type ClipartGenerateService,
+  type GeneratedImageAspectRatio,
+} from '../clipart/generate.js';
 import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
 import type { DocWorkspaceService, DocMutationActor } from '../doc-workspaces/index.js';
 import { listHolidays } from '../notes/holidays.js';
@@ -46,6 +53,8 @@ import type { NotesVaultConfigService } from '../notes/vault-config.js';
  */
 
 export interface InkToolVaultDeps {
+  workspacePath?: string;
+  docWorkspacePath?: string | null;
   docWorkspaces?: DocWorkspaceService;
   docWorkspaceId?: string | null;
   notesInkNotebooks?: NotesInkNotebookService;
@@ -1199,6 +1208,190 @@ export async function executeGenerateStickerTool(
   } catch (err) {
     return {
       content: err instanceof Error ? err.message : String(err),
+      isError: true,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Approval-gated `generate_image` Pocket Agent tool (general raster images -> workspace artifacts/)
+
+const VALID_ASPECT_RATIO_SET = new Set<string>(GENERATED_IMAGE_ASPECT_RATIOS);
+
+export interface ImageGenerateApprovalPreview {
+  kind: 'generate_image';
+  prompt: string;
+  aspectRatio: GeneratedImageAspectRatio;
+  filename: string | null;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export interface PreparedGenerateImage {
+  ok: true;
+  prompt: string;
+  aspectRatio: GeneratedImageAspectRatio;
+  filenameSlug: string | null;
+  preview: ImageGenerateApprovalPreview;
+}
+
+function sanitizeImageFilenameSlug(raw: string): string {
+  const base = raw
+    .trim()
+    .replace(/\.(?:png|jpe?g|webp|gif|svg)$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return base;
+}
+
+export function prepareGenerateImageApproval(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): PreparedGenerateImage | { ok: false; error: string } {
+  if (!deps.clipartGenerate) {
+    return { ok: false, error: 'Image generation service is not available on this server.' };
+  }
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) {
+    return { ok: false, error: 'Parameter `prompt` must be a non-empty image description.' };
+  }
+  if (prompt.length > 2000) {
+    return { ok: false, error: 'Parameter `prompt` exceeds 2000 characters.' };
+  }
+
+  const rawRatio = typeof args.aspectRatio === 'string' ? args.aspectRatio.trim() : '1:1';
+  if (!VALID_ASPECT_RATIO_SET.has(rawRatio)) {
+    return {
+      ok: false,
+      error: `Unknown aspectRatio "${rawRatio}". Valid values: ${GENERATED_IMAGE_ASPECT_RATIOS.join(', ')}`,
+    };
+  }
+  const aspectRatio = rawRatio as GeneratedImageAspectRatio;
+
+  let filenameSlug: string | null = null;
+  if (args.filename !== undefined && args.filename !== null && String(args.filename).trim() !== '') {
+    const rawName = String(args.filename).trim();
+    if (rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
+      return {
+        ok: false,
+        error: 'Parameter `filename` must be a plain file name without directory separators.',
+      };
+    }
+    const slug = sanitizeImageFilenameSlug(rawName);
+    if (!slug) {
+      return { ok: false, error: 'Parameter `filename` contains no valid filename characters.' };
+    }
+    filenameSlug = slug;
+  }
+
+  const modelDesc = deps.clipartGenerate.describeImageModel();
+  if (!modelDesc.configured || !modelDesc.modelLabel || !modelDesc.providerLabel) {
+    return {
+      ok: false,
+      error:
+        'No image-generation model is configured. Pick an `image`-capable model (e.g. Gemini `gemini-2.5-flash-image` / `imagen-*` or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
+    };
+  }
+
+  const target = modelDesc.providerBaseUrl
+    ? `${modelDesc.providerLabel} (${modelDesc.providerBaseUrl})`
+    : modelDesc.providerLabel;
+  const costDisclosure = `Generating an image (${aspectRatio}) sends your prompt to ${target} using ${modelDesc.modelLabel}, incurs per-image provider API charges, and saves the result to workspace artifacts/.`;
+
+  return {
+    ok: true,
+    prompt,
+    aspectRatio,
+    filenameSlug,
+    preview: {
+      kind: 'generate_image',
+      prompt,
+      aspectRatio,
+      filename: filenameSlug,
+      modelLabel: modelDesc.modelLabel,
+      providerLabel: modelDesc.providerLabel,
+      providerBaseUrl: modelDesc.providerBaseUrl,
+      costDisclosure,
+    },
+  };
+}
+
+export async function executeGenerateImageTool(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): Promise<{ content: string; isError?: boolean; image?: PromptImage }> {
+  const prep = prepareGenerateImageApproval(deps, args);
+  if (!prep.ok) return { content: prep.error, isError: true };
+
+  const attachedDocWs =
+    deps.docWorkspaceId && deps.docWorkspaces ? deps.docWorkspaces.get(deps.docWorkspaceId) : null;
+  const workspaceRoot = attachedDocWs?.path ?? deps.docWorkspacePath ?? deps.workspacePath;
+  if (!workspaceRoot) {
+    return { content: 'No workspace directory available to save generated image.', isError: true };
+  }
+
+  try {
+    const generated = await deps.clipartGenerate!.generateRawImage({
+      prompt: prep.prompt,
+      aspectRatio: prep.aspectRatio,
+    });
+
+    const artifactsDir = path.join(workspaceRoot, 'artifacts');
+    await fsp.mkdir(artifactsDir, { recursive: true });
+    const realRoot = await fsp.realpath(workspaceRoot);
+    const realArtifacts = await fsp.realpath(artifactsDir);
+    const relArtifacts = path.relative(realRoot, realArtifacts);
+    if (relArtifacts.startsWith('..') || path.isAbsolute(relArtifacts)) {
+      return { content: 'Refused to write outside the workspace artifacts directory.', isError: true };
+    }
+
+    const fallbackSlug =
+      sanitizeImageFilenameSlug(prep.prompt.split(/\s+/).slice(0, 5).join('-')) || 'generated-image';
+    const baseSlug = prep.filenameSlug ?? fallbackSlug;
+    let fileName = `${baseSlug}.${generated.ext}`;
+    let destPath = path.join(realArtifacts, fileName);
+    if (fs.existsSync(destPath)) {
+      const suffix = crypto.randomBytes(3).toString('hex');
+      fileName = `${baseSlug}-${suffix}.${generated.ext}`;
+      destPath = path.join(realArtifacts, fileName);
+    }
+
+    const relDest = path.relative(realArtifacts, destPath);
+    if (relDest.startsWith('..') || path.isAbsolute(relDest)) {
+      return { content: 'Refused to write outside the artifacts directory.', isError: true };
+    }
+
+    await fsp.writeFile(destPath, generated.bytes);
+    const artifactRef = `artifact:${fileName}`;
+    const inlineImage: PromptImage | undefined =
+      generated.bytes.byteLength <= MAX_IMAGE_BYTES
+        ? {
+            mediaType: generated.mimeType,
+            data: generated.bytes.toString('base64'),
+          }
+        : undefined;
+
+    return {
+      content: JSON.stringify({
+        ok: true,
+        artifactRef,
+        relativePath: `artifacts/${fileName}`,
+        mimeType: generated.mimeType,
+        bytes: generated.bytes.byteLength,
+        aspectRatio: prep.aspectRatio,
+        modelLabel: generated.modelLabel,
+        providerLabel: generated.providerLabel,
+        embedMarkdown: `![${prep.prompt.slice(0, 80).replace(/[[\]\r\n]+/g, ' ').trim() || 'Generated image'}](${artifactRef})`,
+      }),
+      ...(inlineImage ? { image: inlineImage } : {}),
+    };
+  } catch (err) {
+    return {
+      content: `generate_image failed: ${err instanceof Error ? err.message : String(err)}`,
       isError: true,
     };
   }

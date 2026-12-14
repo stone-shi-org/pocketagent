@@ -424,3 +424,87 @@ export function StickerGenerateApprovalPreview({
     </div>
   );
 }
+
+export interface ImageGenerateApprovalPreviewData {
+  prompt: string;
+  aspectRatio: string;
+  filename: string | null;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export function imageGeneratePreviewFromToolInput(
+  toolName: string,
+  input: Record<string, unknown>,
+): ImageGenerateApprovalPreviewData | null {
+  if (toolName !== 'generate_image') return null;
+  const raw =
+    input._imageGeneratePreview &&
+    typeof input._imageGeneratePreview === 'object' &&
+    !Array.isArray(input._imageGeneratePreview)
+      ? (input._imageGeneratePreview as Record<string, unknown>)
+      : null;
+
+  const prompt =
+    (typeof raw?.prompt === 'string' && raw.prompt) ||
+    (typeof input.prompt === 'string' && input.prompt) ||
+    '';
+  const aspectRatio =
+    (typeof raw?.aspectRatio === 'string' && raw.aspectRatio) ||
+    (typeof input.aspectRatio === 'string' && input.aspectRatio) ||
+    '1:1';
+  const filename =
+    typeof raw?.filename === 'string' && raw.filename
+      ? raw.filename
+      : typeof input.filename === 'string' && input.filename
+        ? input.filename
+        : null;
+  const modelLabel = typeof raw?.modelLabel === 'string' ? raw.modelLabel : 'Configured image model';
+  const providerLabel = typeof raw?.providerLabel === 'string' ? raw.providerLabel : 'Configured provider';
+  const providerBaseUrl = typeof raw?.providerBaseUrl === 'string' ? raw.providerBaseUrl : null;
+  const costDisclosure =
+    typeof raw?.costDisclosure === 'string' && raw.costDisclosure
+      ? raw.costDisclosure
+      : `Calls ${modelLabel} (${providerLabel}), incurs image generation cost, and saves the image into workspace artifacts/.`;
+
+  return {
+    prompt,
+    aspectRatio,
+    filename,
+    modelLabel,
+    providerLabel,
+    providerBaseUrl,
+    costDisclosure,
+  };
+}
+
+export function ImageGenerateApprovalPreview({
+  preview,
+}: {
+  preview: ImageGenerateApprovalPreviewData;
+}): JSX.Element {
+  return (
+    <div
+      className="pa-nb-approval-preview pa-sticker-gen-approval"
+      data-testid="image-generate-approval-preview"
+    >
+      <div className="pa-nb-approval-head">
+        <span className="pa-nb-approval-badge">AI Image ({preview.aspectRatio})</span>
+        <span className="pa-nb-approval-path">
+          {preview.modelLabel} · {preview.providerLabel}
+        </span>
+      </div>
+      <blockquote className="pa-nb-approval-tb-quote">{preview.prompt}</blockquote>
+      {preview.filename && (
+        <div className="pa-sticker-gen-approval-meta">
+          Artifact: <code>artifacts/{preview.filename}</code>
+        </div>
+      )}
+      <div className="pa-sticker-gen-approval-cost" role="note">
+        {preview.costDisclosure}
+      </div>
+    </div>
+  );
+}

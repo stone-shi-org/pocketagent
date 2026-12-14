@@ -132,10 +132,11 @@ import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
-import type { ClipartGenerateService } from '../clipart/generate.js';
+import { GENERATED_IMAGE_ASPECT_RATIOS, type ClipartGenerateService } from '../clipart/generate.js';
 import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
 import {
   executeAddNotebookTextBoxTool,
+  executeGenerateImageTool,
   executeGenerateStickerTool,
   executeGetPlannerLayoutTool,
   executeListHolidaysTool,
@@ -143,8 +144,10 @@ import {
   executeRenderInkPageTool,
   executeSearchStickersTool,
   prepareAddNotebookTextBoxApproval,
+  prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
+  type ImageGenerateApprovalPreview,
   type NotebookPlacementApprovalPreview,
   type StickerGenerateApprovalPreview,
 } from './ink-notebook-tools.js';
@@ -1728,8 +1731,10 @@ function resolveNotesVaultForTool(
 
 export {
   prepareAddNotebookTextBoxApproval,
+  prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
+  type ImageGenerateApprovalPreview,
   type NotebookPlacementApprovalPreview,
   type StickerGenerateApprovalPreview,
 };
@@ -7582,6 +7587,38 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     readOnly: false,
     execute(deps, args) {
       return executeGenerateStickerTool(deps, args);
+    },
+  },
+  {
+    name: 'generate_image',
+    description:
+      'Generate a raster image (UI mockup, illustration, concept art, diagram, or photo) using the configured ' +
+      'image-generation model and save it into the workspace artifacts/ directory. Always requires user approval ' +
+      'because it incurs per-image provider API cost. Embed the returned artifactRef in your reply using ' +
+      '![caption](artifact:<filename>) so it displays inline in chat.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Detailed visual description of the image or UI mockup to generate.',
+        },
+        aspectRatio: {
+          type: 'string',
+          enum: [...GENERATED_IMAGE_ASPECT_RATIOS],
+          description: 'Target aspect ratio: 1:1 (default), 16:9 (widescreen/UI mockups), 4:3, 3:4, or 9:16.',
+        },
+        filename: {
+          type: 'string',
+          description: 'Optional plain filename slug (without directory separators; extension is matched automatically).',
+        },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executeGenerateImageTool(deps, args);
     },
   },
 ];
