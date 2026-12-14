@@ -315,8 +315,21 @@ function strokeHalfWidth(stroke: NoteAnnotationInkStroke, pressure: number): num
     return baseHalf;
   }
   const p = clamp(pressure, 0.05, 1);
-  return baseHalf * (0.42 + 0.85 * p);
+  return baseHalf * (0.88 + 0.22 * p);
 }
+
+function smoothstep01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+const CAP_ARC_OFFSETS: readonly number[] = [
+  Math.PI / 3,
+  Math.PI / 6,
+  0,
+  -Math.PI / 6,
+  -Math.PI / 3,
+];
 
 /**
  * Computes left/right ribbon vertices in pixel coordinates `(refWidth x refHeight)`.
@@ -332,12 +345,13 @@ export function buildRibbonOutlinePixels(
   if (rawPts.length === 0) return [];
 
   // Deduplicate near-identical consecutive points in pixel space
+  const dedupMinDist = stroke.tool === 'highlighter' ? Math.max(1.2, stroke.width * 0.14) : 0.4;
   const pts: Array<[number, number, number]> = [];
   for (const [nx, ny, pr] of rawPts) {
     const px = nx * safeW;
     const py = ny * safeH;
     const prev = pts[pts.length - 1];
-    if (!prev || Math.hypot(px - prev[0], py - prev[1]) >= 0.4) {
+    if (!prev || Math.hypot(px - prev[0], py - prev[1]) >= dedupMinDist) {
       pts.push([px, py, pr]);
     }
   }
@@ -355,50 +369,150 @@ export function buildRibbonOutlinePixels(
     return circlePts;
   }
 
+  // Zero-phase corner-preserving position smoothing for interior samples
+  if (pts.length > 2) {
+    const maxShift = stroke.tool === 'highlighter'
+      ? Math.min(2.0, stroke.width * 0.2)
+      : Math.min(0.8, stroke.width * 0.25);
+    for (let pass = 0; pass < 2; pass++) {
+      const nextCoords: Array<[number, number]> = pts.map((p) => [p[0], p[1]]);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const prev = pts[i - 1]!;
+        const cur = pts[i]!;
+        const next = pts[i + 1]!;
+        const v1x = cur[0] - prev[0];
+        const v1y = cur[1] - prev[1];
+        const v2x = next[0] - cur[0];
+        const v2y = next[1] - cur[1];
+        const l1 = Math.hypot(v1x, v1y);
+        const l2 = Math.hypot(v2x, v2y);
+        if (l1 < 1e-6 || l2 < 1e-6) continue;
+        if ((v1x * v2x + v1y * v2y) / (l1 * l2) < 0.2) continue;
+        let sx = 0.25 * prev[0] + 0.5 * cur[0] + 0.25 * next[0] - cur[0];
+        let sy = 0.25 * prev[1] + 0.5 * cur[1] + 0.25 * next[1] - cur[1];
+        const sLen = Math.hypot(sx, sy);
+        if (sLen > maxShift && sLen > 1e-6) {
+          sx *= maxShift / sLen;
+          sy *= maxShift / sLen;
+        }
+        nextCoords[i] = [cur[0] + sx, cur[1] + sy];
+      }
+      for (let i = 1; i < pts.length - 1; i++) {
+        pts[i]![0] = nextCoords[i]![0];
+        pts[i]![1] = nextCoords[i]![1];
+      }
+    }
+  }
+
+  const cumLen: number[] = new Array(pts.length);
+  cumLen[0] = 0;
+  for (let i = 1; i < pts.length; i++) {
+    cumLen[i] = cumLen[i - 1]! + Math.hypot(pts[i]![0] - pts[i - 1]![0], pts[i]![1] - pts[i - 1]![1]);
+  }
+  const totalLen = cumLen[pts.length - 1]!;
+
+  let halfWidths: number[] = pts.map((p) => strokeHalfWidth(stroke, p[2]));
+  if (stroke.tool !== 'highlighter' && halfWidths.length > 2) {
+    for (let pass = 0; pass < 3; pass++) {
+      const smoothed = halfWidths.slice();
+      for (let i = 1; i < halfWidths.length - 1; i++) {
+        smoothed[i] = 0.25 * halfWidths[i - 1]! + 0.5 * halfWidths[i]! + 0.25 * halfWidths[i + 1]!;
+      }
+      halfWidths = smoothed;
+    }
+    const firstPt = pts[0]!;
+    const lastPt = pts[pts.length - 1]!;
+    const isClosedLoop =
+      totalLen > stroke.width * 8 &&
+      Math.hypot(lastPt[0] - firstPt[0], lastPt[1] - firstPt[1]) < stroke.width * 2.5;
+    if (!isClosedLoop && totalLen > stroke.width * 3.5) {
+      const startTaperLen = Math.min(totalLen * 0.14, Math.max(3, stroke.width * 2.2));
+      const endTaperLen = Math.min(totalLen * 0.18, Math.max(4, stroke.width * 3.0));
+      for (let i = 0; i < pts.length; i++) {
+        const s = cumLen[i]!;
+        const distFromEnd = totalLen - s;
+        let factor = 1;
+        if (s < startTaperLen && startTaperLen > 1e-6) {
+          factor *= 0.72 + 0.28 * smoothstep01(s / startTaperLen);
+        }
+        if (distFromEnd < endTaperLen && endTaperLen > 1e-6) {
+          factor *= 0.58 + 0.42 * smoothstep01(distFromEnd / endTaperLen);
+        }
+        halfWidths[i] = Math.max(0.3, halfWidths[i]! * factor);
+      }
+    }
+  }
+
   const left: Array<[number, number]> = [];
   const right: Array<[number, number]> = [];
 
   for (let i = 0; i < pts.length; i++) {
     const cur = pts[i]!;
-    const prev = pts[Math.max(0, i - 1)]!;
-    const next = pts[Math.min(pts.length - 1, i + 1)]!;
-    let dx = next[0] - prev[0];
-    let dy = next[1] - prev[1];
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-6) {
-      dx = 1;
-      dy = 0;
+    let dx = 1;
+    let dy = 0;
+    if (i === 0) {
+      const next = pts[1]!;
+      const len = Math.hypot(next[0] - cur[0], next[1] - cur[1]);
+      if (len >= 1e-6) {
+        dx = (next[0] - cur[0]) / len;
+        dy = (next[1] - cur[1]) / len;
+      }
+    } else if (i === pts.length - 1) {
+      const prev = pts[i - 1]!;
+      const len = Math.hypot(cur[0] - prev[0], cur[1] - prev[1]);
+      if (len >= 1e-6) {
+        dx = (cur[0] - prev[0]) / len;
+        dy = (cur[1] - prev[1]) / len;
+      }
     } else {
-      dx /= len;
-      dy /= len;
+      const prev = pts[i - 1]!;
+      const next = pts[i + 1]!;
+      const d1x = cur[0] - prev[0];
+      const d1y = cur[1] - prev[1];
+      const d2x = next[0] - cur[0];
+      const d2y = next[1] - cur[1];
+      const l1 = Math.hypot(d1x, d1y);
+      const l2 = Math.hypot(d2x, d2y);
+      const u1x = l1 >= 1e-6 ? d1x / l1 : 0;
+      const u1y = l1 >= 1e-6 ? d1y / l1 : 0;
+      const u2x = l2 >= 1e-6 ? d2x / l2 : 0;
+      const u2y = l2 >= 1e-6 ? d2y / l2 : 0;
+      const bx = u1x + u2x;
+      const by = u1y + u2y;
+      const bLen = Math.hypot(bx, by);
+      if (bLen >= 1e-4) {
+        dx = bx / bLen;
+        dy = by / bLen;
+      } else if (l1 >= 1e-6) {
+        dx = u1x;
+        dy = u1y;
+      }
     }
     const nx = -dy;
     const ny = dx;
-    const hw = strokeHalfWidth(stroke, cur[2]);
+    const hw = halfWidths[i]!;
     left.push([cur[0] + nx * hw, cur[1] + ny * hw]);
     right.push([cur[0] - nx * hw, cur[1] - ny * hw]);
   }
 
-  // Rounded start & end cap points
+  // Semicircular start & end caps with non-crossing winding
   const first = pts[0]!;
   const second = pts[1]!;
   const sAngle = Math.atan2(first[1] - second[1], first[0] - second[0]);
-  const sRad = strokeHalfWidth(stroke, first[2]);
-  const startCap: Array<[number, number]> = [
-    [first[0] + Math.cos(sAngle - Math.PI / 4) * sRad, first[1] + Math.sin(sAngle - Math.PI / 4) * sRad],
-    [first[0] + Math.cos(sAngle) * sRad, first[1] + Math.sin(sAngle) * sRad],
-    [first[0] + Math.cos(sAngle + Math.PI / 4) * sRad, first[1] + Math.sin(sAngle + Math.PI / 4) * sRad],
-  ];
+  const sRad = halfWidths[0]!;
+  const startCap: Array<[number, number]> = CAP_ARC_OFFSETS.map((off) => [
+    first[0] + Math.cos(sAngle + off) * sRad,
+    first[1] + Math.sin(sAngle + off) * sRad,
+  ]);
 
   const last = pts[pts.length - 1]!;
   const prevLast = pts[pts.length - 2]!;
   const eAngle = Math.atan2(last[1] - prevLast[1], last[0] - prevLast[0]);
-  const eRad = strokeHalfWidth(stroke, last[2]);
-  const endCap: Array<[number, number]> = [
-    [last[0] + Math.cos(eAngle - Math.PI / 4) * eRad, last[1] + Math.sin(eAngle - Math.PI / 4) * eRad],
-    [last[0] + Math.cos(eAngle) * eRad, last[1] + Math.sin(eAngle) * eRad],
-    [last[0] + Math.cos(eAngle + Math.PI / 4) * eRad, last[1] + Math.sin(eAngle + Math.PI / 4) * eRad],
-  ];
+  const eRad = halfWidths[pts.length - 1]!;
+  const endCap: Array<[number, number]> = CAP_ARC_OFFSETS.map((off) => [
+    last[0] + Math.cos(eAngle + off) * eRad,
+    last[1] + Math.sin(eAngle + off) * eRad,
+  ]);
 
   return [...left, ...endCap, ...right.reverse(), ...startCap];
 }

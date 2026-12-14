@@ -388,23 +388,155 @@ export function enforceNotebookPageLimits(page: InkNotebookPageData): {
 // ---------------------------------------------------------------------------
 // Pressure-variable ribbon polygon & Canvas 2D stroke rendering
 
+/**
+ * Computes the half-width (in PDF points) for a notebook stroke sample.
+ *
+ * Highlighters are strictly uniform width. Pen strokes intentionally keep a
+ * tight, consistent body width (~0.88x..1.10x of `widthPt`) with no noisy
+ * tilt-boost bulges so real iPad Apple Pencil handwriting stays crisp instead
+ * of producing "sausage" width swings in the middle of a stroke; natural tip
+ * tapering is applied smoothly along arc length in `buildNotebookRibbonOutlinePt`.
+ */
 export function notebookStrokeHalfWidthPt(
   tool: InkNotebookTool,
   widthPt: number,
   pressure: number,
-  tiltX = 0,
-  tiltY = 0,
+  _tiltX = 0,
+  _tiltY = 0,
 ): number {
   const baseHalf = Math.max(0.25, widthPt / 2);
   if (tool === 'highlighter') {
     return baseHalf;
   }
-  const p = clamp(pressure, 0.05, 1.25);
-  // Subtle tilt shading boost when stylus leans sharply (> 30 deg).
-  const tiltMag = Math.hypot(tiltX, tiltY);
-  const tiltBoost = tiltMag > 30 ? 1 + Math.min(0.25, (tiltMag - 30) / 180) : 1;
-  return baseHalf * (0.42 + 0.85 * Math.min(1, p)) * tiltBoost;
+  const p = clamp(pressure, 0.05, 1);
+  return baseHalf * (0.88 + 0.22 * p);
 }
+
+function smoothstep01(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c * c * (3 - 2 * c);
+}
+
+/**
+ * Deduplicates and applies zero-phase, corner-preserving position smoothing to
+ * raw pointer samples so high-frequency Apple Pencil sub-pixel jitter does not
+ * make stroke edges lumpy while keeping snapped shapes and sharp corners intact.
+ */
+function prepareCleanStrokePoints(
+  stroke: Pick<InkNotebookStroke, 'tool' | 'widthPt' | 'points'>,
+  extraPredictedPoints?: readonly InkNotebookPoint[],
+): InkNotebookPoint[] {
+  const dedupMinDist =
+    stroke.tool === 'highlighter'
+      ? Math.max(1.2, stroke.widthPt * 0.14)
+      : Math.max(0.35, stroke.widthPt * 0.18);
+
+  const pts: InkNotebookPoint[] = [];
+  const pushPoint = (pt: InkNotebookPoint) => {
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= dedupMinDist) {
+      pts.push([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]]);
+    }
+  };
+  for (const pt of stroke.points) pushPoint(pt);
+  if (extraPredictedPoints) {
+    for (const pt of extraPredictedPoints) pushPoint(pt);
+  }
+
+  // For pen strokes, always retain the true last endpoint if it moved meaningfully
+  // from the last kept point so the tip stays directly under the nib. For wide
+  // highlighters, skip sub-threshold lift-off twitches that can flip end-cap tangents.
+  if (stroke.tool !== 'highlighter') {
+    const rawLast =
+      extraPredictedPoints && extraPredictedPoints.length > 0
+        ? extraPredictedPoints[extraPredictedPoints.length - 1]
+        : stroke.points[stroke.points.length - 1];
+    if (rawLast && pts.length > 0) {
+      const tail = pts[pts.length - 1]!;
+      const tailDist = Math.hypot(rawLast[0] - tail[0], rawLast[1] - tail[1]);
+      if (tailDist >= 0.2 && tailDist < dedupMinDist) {
+        pts.push([rawLast[0], rawLast[1], rawLast[2], rawLast[3], rawLast[4], rawLast[5]]);
+      }
+    }
+  } else if (pts.length >= 3) {
+    // Trim tiny backward micro-hooks at highlighter touch-down / lift-off that
+    // otherwise invert start/end ribbon cap normals on wide strokes.
+    const hookMaxLen = Math.max(3, stroke.widthPt * 0.4);
+    const isBackwardHook = (a: InkNotebookPoint, b: InkNotebookPoint, c: InkNotebookPoint) => {
+      const d1x = b[0] - a[0];
+      const d1y = b[1] - a[1];
+      const d2x = c[0] - b[0];
+      const d2y = c[1] - b[1];
+      const l1 = Math.hypot(d1x, d1y);
+      const l2 = Math.hypot(d2x, d2y);
+      if (l1 > hookMaxLen || l1 < 1e-6 || l2 < 1e-6) return false;
+      return (d1x * d2x + d1y * d2y) / (l1 * l2) < -0.2;
+    };
+    while (pts.length >= 3 && isBackwardHook(pts[0]!, pts[1]!, pts[2]!)) {
+      pts.shift();
+    }
+    while (
+      pts.length >= 3 &&
+      isBackwardHook(pts[pts.length - 1]!, pts[pts.length - 2]!, pts[pts.length - 3]!)
+    ) {
+      pts.pop();
+    }
+  }
+
+  if (pts.length <= 2) return pts;
+
+  // 2 passes of corner-preserving, displacement-capped Laplacian smoothing on interior points.
+  // Zero spatial lag (symmetric [0.25, 0.5, 0.25]) and skips sharp intentional corners.
+  const maxShift = stroke.tool === 'highlighter'
+    ? Math.min(1.8, stroke.widthPt * 0.2)
+    : Math.min(0.6, stroke.widthPt * 0.25);
+
+  for (let pass = 0; pass < 2; pass++) {
+    const nextCoords: Array<[number, number]> = pts.map((p) => [p[0], p[1]]);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1]!;
+      const cur = pts[i]!;
+      const next = pts[i + 1]!;
+      const v1x = cur[0] - prev[0];
+      const v1y = cur[1] - prev[1];
+      const v2x = next[0] - cur[0];
+      const v2y = next[1] - cur[1];
+      const l1 = Math.hypot(v1x, v1y);
+      const l2 = Math.hypot(v2x, v2y);
+      if (l1 < 1e-6 || l2 < 1e-6) continue;
+
+      // Preserve sharp corners (< ~78 deg) such as snapped polygons or crisp letter vertices.
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      if (dot < 0.2) continue;
+
+      const avgX = 0.25 * prev[0] + 0.5 * cur[0] + 0.25 * next[0];
+      const avgY = 0.25 * prev[1] + 0.5 * cur[1] + 0.25 * next[1];
+      let sx = avgX - cur[0];
+      let sy = avgY - cur[1];
+      const sLen = Math.hypot(sx, sy);
+      if (sLen > maxShift && sLen > 1e-6) {
+        const k = maxShift / sLen;
+        sx *= k;
+        sy *= k;
+      }
+      nextCoords[i] = [cur[0] + sx, cur[1] + sy];
+    }
+    for (let i = 1; i < pts.length - 1; i++) {
+      pts[i]![0] = nextCoords[i]![0];
+      pts[i]![1] = nextCoords[i]![1];
+    }
+  }
+
+  return pts;
+}
+
+const CAP_ARC_OFFSETS: readonly number[] = [
+  Math.PI / 3,
+  Math.PI / 6,
+  0,
+  -Math.PI / 6,
+  -Math.PI / 3,
+];
 
 /**
  * Builds the closed ribbon outline polygon in absolute PDF points (top-left origin).
@@ -414,21 +546,10 @@ export function buildNotebookRibbonOutlinePt(
   stroke: Pick<InkNotebookStroke, 'tool' | 'widthPt' | 'points'>,
   extraPredictedPoints?: readonly InkNotebookPoint[],
 ): Array<[number, number]> {
-  const totalLen = stroke.points.length + (extraPredictedPoints?.length ?? 0);
-  if (totalLen === 0) return [];
+  const totalInputLen = stroke.points.length + (extraPredictedPoints?.length ?? 0);
+  if (totalInputLen === 0) return [];
 
-  const dedupMinDist = Math.max(0.15, stroke.widthPt * 0.08);
-  const pts: InkNotebookPoint[] = [];
-  const pushPoint = (pt: InkNotebookPoint) => {
-    const prev = pts[pts.length - 1];
-    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= dedupMinDist) {
-      pts.push(pt);
-    }
-  };
-  for (const pt of stroke.points) pushPoint(pt);
-  if (extraPredictedPoints) {
-    for (const pt of extraPredictedPoints) pushPoint(pt);
-  }
+  const pts = prepareCleanStrokePoints(stroke, extraPredictedPoints);
 
   if (pts.length <= 1) {
     const p0 = pts[0] ?? stroke.points[0]!;
@@ -442,57 +563,140 @@ export function buildNotebookRibbonOutlinePt(
     return circle;
   }
 
+  // Compute cumulative arc length along the cleaned stroke.
+  const cumLen: number[] = new Array(pts.length);
+  cumLen[0] = 0;
+  for (let i = 1; i < pts.length; i++) {
+    cumLen[i] = cumLen[i - 1]! + Math.hypot(pts[i]![0] - pts[i - 1]![0], pts[i]![1] - pts[i - 1]![1]);
+  }
+  const totalLen = cumLen[pts.length - 1]!;
+
+  // Compute low-pass-smoothed per-vertex half-widths so mid-stroke width is silky & uniform.
+  let halfWidths: number[] = pts.map((p) =>
+    notebookStrokeHalfWidthPt(stroke.tool, stroke.widthPt, p[2], p[3], p[4]),
+  );
+
+  if (stroke.tool !== 'highlighter' && halfWidths.length > 2) {
+    // 3 symmetric passes of [0.25, 0.5, 0.25] eliminate rapid Apple Pencil pressure ripples.
+    for (let pass = 0; pass < 3; pass++) {
+      const smoothed = halfWidths.slice();
+      for (let i = 1; i < halfWidths.length - 1; i++) {
+        smoothed[i] = 0.25 * halfWidths[i - 1]! + 0.5 * halfWidths[i]! + 0.25 * halfWidths[i + 1]!;
+      }
+      halfWidths = smoothed;
+    }
+
+    // Subtle natural taper at entry/exit tips only (never in the middle body, and skipped
+    // for short dots/marks or closed loops such as snapped circles/rectangles).
+    const firstPt = pts[0]!;
+    const lastPt = pts[pts.length - 1]!;
+    const isClosedLoop =
+      totalLen > stroke.widthPt * 8 &&
+      Math.hypot(lastPt[0] - firstPt[0], lastPt[1] - firstPt[1]) < stroke.widthPt * 2.5;
+    if (!isClosedLoop && totalLen > stroke.widthPt * 3.5) {
+      const startTaperLen = Math.min(totalLen * 0.14, Math.max(2.5, stroke.widthPt * 2.2));
+      const endTaperLen = Math.min(totalLen * 0.18, Math.max(3.5, stroke.widthPt * 3.0));
+      for (let i = 0; i < pts.length; i++) {
+        const s = cumLen[i]!;
+        const distFromEnd = totalLen - s;
+        let factor = 1;
+        if (s < startTaperLen && startTaperLen > 1e-6) {
+          factor *= 0.72 + 0.28 * smoothstep01(s / startTaperLen);
+        }
+        if (distFromEnd < endTaperLen && endTaperLen > 1e-6) {
+          factor *= 0.58 + 0.42 * smoothstep01(distFromEnd / endTaperLen);
+        }
+        halfWidths[i] = Math.max(0.22, halfWidths[i]! * factor);
+      }
+    }
+  }
+
   const left: Array<[number, number]> = [];
   const right: Array<[number, number]> = [];
 
   for (let i = 0; i < pts.length; i++) {
     const cur = pts[i]!;
-    const prev = pts[Math.max(0, i - 1)]!;
-    const next = pts[Math.min(pts.length - 1, i + 1)]!;
-    let dx = next[0] - prev[0];
-    let dy = next[1] - prev[1];
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-6) {
-      dx = 1;
-      dy = 0;
+    let dx = 1;
+    let dy = 0;
+
+    if (i === 0) {
+      const next = pts[1]!;
+      const len = Math.hypot(next[0] - cur[0], next[1] - cur[1]);
+      if (len >= 1e-6) {
+        dx = (next[0] - cur[0]) / len;
+        dy = (next[1] - cur[1]) / len;
+      }
+    } else if (i === pts.length - 1) {
+      const prev = pts[i - 1]!;
+      const len = Math.hypot(cur[0] - prev[0], cur[1] - prev[1]);
+      if (len >= 1e-6) {
+        dx = (cur[0] - prev[0]) / len;
+        dy = (cur[1] - prev[1]) / len;
+      }
     } else {
-      dx /= len;
-      dy /= len;
+      // Angle-bisector unit tangent so uneven RDP spacing never skews the normal.
+      const prev = pts[i - 1]!;
+      const next = pts[i + 1]!;
+      const d1x = cur[0] - prev[0];
+      const d1y = cur[1] - prev[1];
+      const d2x = next[0] - cur[0];
+      const d2y = next[1] - cur[1];
+      const l1 = Math.hypot(d1x, d1y);
+      const l2 = Math.hypot(d2x, d2y);
+      const u1x = l1 >= 1e-6 ? d1x / l1 : 0;
+      const u1y = l1 >= 1e-6 ? d1y / l1 : 0;
+      const u2x = l2 >= 1e-6 ? d2x / l2 : 0;
+      const u2y = l2 >= 1e-6 ? d2y / l2 : 0;
+      const bx = u1x + u2x;
+      const by = u1y + u2y;
+      const bLen = Math.hypot(bx, by);
+      if (bLen >= 1e-4) {
+        dx = bx / bLen;
+        dy = by / bLen;
+      } else if (l1 >= 1e-6) {
+        dx = u1x;
+        dy = u1y;
+      }
     }
+
     const nx = -dy;
     const ny = dx;
-    const hw = notebookStrokeHalfWidthPt(stroke.tool, stroke.widthPt, cur[2], cur[3], cur[4]);
+    const hw = halfWidths[i]!;
     left.push([cur[0] + nx * hw, cur[1] + ny * hw]);
     right.push([cur[0] - nx * hw, cur[1] - ny * hw]);
   }
 
+  // Semicircular start & end caps with non-crossing winding:
+  // `left` lies at `tangent + pi/2`, `right` lies at `tangent - pi/2`.
+  // Polygon order is `[...left, ...endCap, ...right.reverse(), ...startCap]`, so:
+  // - `endCap` sweeps from `eAngle + pi/2` (left[last]) down to `eAngle - pi/2` (right[last])
+  // - `startCap` sweeps from `sAngle + pi/2` (right[0]) down to `sAngle - pi/2` (left[0])
   const first = pts[0]!;
   const second = pts[1]!;
   const sAngle = Math.atan2(first[1] - second[1], first[0] - second[0]);
-  const sRad = notebookStrokeHalfWidthPt(stroke.tool, stroke.widthPt, first[2], first[3], first[4]);
-  const startCap: Array<[number, number]> = [
-    [first[0] + Math.cos(sAngle - Math.PI / 4) * sRad, first[1] + Math.sin(sAngle - Math.PI / 4) * sRad],
-    [first[0] + Math.cos(sAngle) * sRad, first[1] + Math.sin(sAngle) * sRad],
-    [first[0] + Math.cos(sAngle + Math.PI / 4) * sRad, first[1] + Math.sin(sAngle + Math.PI / 4) * sRad],
-  ];
+  const sRad = halfWidths[0]!;
+  const startCap: Array<[number, number]> = CAP_ARC_OFFSETS.map((off) => [
+    first[0] + Math.cos(sAngle + off) * sRad,
+    first[1] + Math.sin(sAngle + off) * sRad,
+  ]);
 
   const last = pts[pts.length - 1]!;
   const prevLast = pts[pts.length - 2]!;
   const eAngle = Math.atan2(last[1] - prevLast[1], last[0] - prevLast[0]);
-  const eRad = notebookStrokeHalfWidthPt(stroke.tool, stroke.widthPt, last[2], last[3], last[4]);
-  const endCap: Array<[number, number]> = [
-    [last[0] + Math.cos(eAngle - Math.PI / 4) * eRad, last[1] + Math.sin(eAngle - Math.PI / 4) * eRad],
-    [last[0] + Math.cos(eAngle) * eRad, last[1] + Math.sin(eAngle) * eRad],
-    [last[0] + Math.cos(eAngle + Math.PI / 4) * eRad, last[1] + Math.sin(eAngle + Math.PI / 4) * eRad],
-  ];
+  const eRad = halfWidths[pts.length - 1]!;
+  const endCap: Array<[number, number]> = CAP_ARC_OFFSETS.map((off) => [
+    last[0] + Math.cos(eAngle + off) * eRad,
+    last[1] + Math.sin(eAngle + off) * eRad,
+  ]);
 
   return [...left, ...endCap, ...right.reverse(), ...startCap];
 }
 
 /**
  * Draws a single stroke onto a Canvas 2D context scaled from PDF points by `scale`.
- * Highlighters use uniform flat/rounded strokes with `multiply` compositing so
- * printed planner schedule grids remain dark and crisp underneath time blocks.
+ * Highlighters use a native Canvas 2D round-capped stroked quadratic centerline
+ * with `multiply` compositing for flawless rounded ends and zero self-intersection
+ * artifacts; pen strokes use the smoothed quadratic ribbon outline.
  */
 export function drawNotebookStrokeOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -500,15 +704,55 @@ export function drawNotebookStrokeOnCanvas(
   scale: number,
   extraPredictedPoints?: readonly InkNotebookPoint[],
 ): void {
+  const totalInputLen = stroke.points.length + (extraPredictedPoints?.length ?? 0);
+  if (totalInputLen === 0) return;
+
+  if (stroke.tool === 'highlighter') {
+    const pts = prepareCleanStrokePoints(stroke, extraPredictedPoints);
+    if (pts.length === 0) return;
+
+    ctx.save();
+    ctx.globalAlpha = clamp(stroke.opacity, 0.05, 1);
+    ctx.globalCompositeOperation = 'multiply';
+    const lw = Math.max(0.5, stroke.widthPt) * scale;
+
+    if (pts.length === 1) {
+      ctx.fillStyle = stroke.color;
+      ctx.beginPath();
+      ctx.arc(pts[0]![0] * scale, pts[0]![1] * scale, lw / 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = stroke.color;
+      ctx.lineWidth = lw;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pts[0]![0] * scale, pts[0]![1] * scale);
+      if (pts.length === 2) {
+        ctx.lineTo(pts[1]![0] * scale, pts[1]![1] * scale);
+      } else {
+        for (let i = 1; i < pts.length - 1; i++) {
+          const cur = pts[i]!;
+          const next = pts[i + 1]!;
+          const midX = ((cur[0] + next[0]) / 2) * scale;
+          const midY = ((cur[1] + next[1]) / 2) * scale;
+          ctx.quadraticCurveTo(cur[0] * scale, cur[1] * scale, midX, midY);
+        }
+        const last = pts[pts.length - 1]!;
+        ctx.lineTo(last[0] * scale, last[1] * scale);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
   const outline = buildNotebookRibbonOutlinePt(stroke, extraPredictedPoints);
   if (outline.length === 0) return;
 
   ctx.save();
   ctx.globalAlpha = clamp(stroke.opacity, 0.05, 1);
   ctx.fillStyle = stroke.color;
-  if (stroke.tool === 'highlighter') {
-    ctx.globalCompositeOperation = 'multiply';
-  }
 
   ctx.beginPath();
   if (outline.length === 1) {

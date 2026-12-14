@@ -11,10 +11,12 @@ import {
   applyNotebookRedo,
   applyNotebookStrokeErase,
   applyNotebookUndo,
+  buildNotebookRibbonOutlinePt,
   classifyNotebookPointerInput,
   computeStrokesBounds,
   createNotebookUndoHistory,
   deleteSelectedStrokes,
+  drawNotebookStrokeOnCanvas,
   extractNotebookPointerSamples,
   findStrokesInLasso,
   pushNotebookUndoEntry,
@@ -493,5 +495,130 @@ describe('PA-296: page nav history, save queue, export, and LRU canvas cache', (
     expect(c1.width).toBe(0);
     expect(c3.width).toBe(0);
     expect(cache.size).toBe(0);
+  });
+
+  it('builds non-crossing semicircular caps for highlighters and trims tiny lift-off hooks', () => {
+    const stroke: InkNotebookStroke = {
+      ...makeHorizontalStroke('hl-caps', 100, 20, 220, 20),
+      tool: 'highlighter',
+      color: '#fde047',
+      widthPt: 20,
+      opacity: 0.45,
+    };
+    const outline = buildNotebookRibbonOutlinePt(stroke);
+    expect(outline.length).toBeGreaterThan(10);
+
+    // Every vertex around the right end cap (x > 220) must sweep monotonically
+    // downward in y from +hw (+10) to -hw (-10) with zero bowtie crossing.
+    const endCapPts = outline.filter(([x]) => x > 220.5);
+    expect(endCapPts.length).toBe(5);
+    for (let i = 1; i < endCapPts.length; i++) {
+      expect(endCapPts[i]![1]).toBeLessThan(endCapPts[i - 1]![1]);
+    }
+
+    // Every vertex around the left start cap (x < 20) must sweep monotonically
+    // upward in y from -hw (-10) to +hw (+10) with zero bowtie crossing.
+    const startCapPts = outline.filter(([x]) => x < 19.5);
+    expect(startCapPts.length).toBe(5);
+    for (let i = 1; i < startCapPts.length; i++) {
+      expect(startCapPts[i]![1]).toBeGreaterThan(startCapPts[i - 1]![1]);
+    }
+
+    // Tiny backward micro-hook at lift-off must be trimmed instead of flipping the end cap.
+    const hooked: InkNotebookStroke = {
+      ...stroke,
+      id: 'hl-hook',
+      points: [
+        [20, 100, 0.5, 0, 0, 0],
+        [120, 100, 0.5, 0, 0, 50],
+        [220, 100, 0.5, 0, 0, 100],
+        [218, 101, 0.5, 0, 0, 105],
+      ],
+    };
+    const hookedOutline = buildNotebookRibbonOutlinePt(hooked);
+    const hookedEndCap = hookedOutline.filter(([x]) => x > 220.5);
+    expect(hookedEndCap.length).toBe(5);
+    for (let i = 1; i < hookedEndCap.length; i++) {
+      expect(hookedEndCap[i]![1]).toBeLessThan(hookedEndCap[i - 1]![1]);
+    }
+  });
+
+  it('keeps pen stroke body width consistent under noisy Apple Pencil pressure while tapering tips', () => {
+    const noisyPts = Array.from({ length: 41 }, (_, i) => {
+      const t = i / 40;
+      const pressure = i % 2 === 0 ? 0.15 : 0.95;
+      const tiltX = i % 2 === 0 ? 5 : 65;
+      return [20 + t * 200, 100, pressure, tiltX, -15, i * 8] as [number, number, number, number, number, number];
+    });
+    const stroke: InkNotebookStroke = {
+      id: 'pen-noisy',
+      tool: 'pen',
+      color: '#111827',
+      widthPt: 4,
+      opacity: 1,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      points: noisyPts,
+    };
+
+    const outline = buildNotebookRibbonOutlinePt(stroke);
+    // For a horizontal stroke at y=100, left edge has y > 100 and distance from y=100 is half-width.
+    const bodyLeftHalfWidths = outline
+      .filter(([x, y]) => x >= 60 && x <= 180 && y > 100)
+      .map(([, y]) => y - 100);
+    expect(bodyLeftHalfWidths.length).toBeGreaterThan(10);
+
+    const minBodyHw = Math.min(...bodyLeftHalfWidths);
+    const maxBodyHw = Math.max(...bodyLeftHalfWidths);
+    // Body stays smooth and uniform (no sausage bulges despite alternating 0.15 / 0.95 pressure & 65 deg tilt).
+    expect(maxBodyHw / minBodyHw).toBeLessThan(1.15);
+
+    // Exit tip is gently tapered narrower than the middle body.
+    const tipHalfWidth = Math.max(
+      ...outline.filter(([x, y]) => x >= 219.5 && y > 100).map(([, y]) => y - 100),
+    );
+    expect(tipHalfWidth).toBeLessThan(minBodyHw * 0.85);
+  });
+
+  it('renders highlighter strokes on Canvas 2D with native round-capped multiply stroke()', () => {
+    const calls: string[] = [];
+    const ctx = {
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 0,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      save: () => calls.push('save'),
+      restore: () => calls.push('restore'),
+      beginPath: () => calls.push('beginPath'),
+      moveTo: () => calls.push('moveTo'),
+      lineTo: () => calls.push('lineTo'),
+      quadraticCurveTo: () => calls.push('quadraticCurveTo'),
+      stroke: () => calls.push(`stroke:${ctx.lineCap}:${ctx.lineJoin}:${ctx.globalCompositeOperation}`),
+      fill: () => calls.push('fill'),
+      closePath: () => calls.push('closePath'),
+      arc: () => calls.push('arc'),
+    } as unknown as CanvasRenderingContext2D;
+
+    drawNotebookStrokeOnCanvas(
+      ctx,
+      {
+        tool: 'highlighter',
+        color: '#fde047',
+        widthPt: 18,
+        opacity: 0.45,
+        points: [
+          [10, 10, 0.5, 0, 0, 0],
+          [80, 12, 0.5, 0, 0, 20],
+          [150, 10, 0.5, 0, 0, 40],
+        ],
+      },
+      2,
+    );
+
+    expect(calls).toContain('stroke:round:round:multiply');
+    expect(calls).not.toContain('fill');
   });
 });
