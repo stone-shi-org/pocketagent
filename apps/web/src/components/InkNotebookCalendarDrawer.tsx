@@ -31,8 +31,10 @@ export interface InkNotebookCalendarDrawerProps {
   onClose: () => void;
   onSelectPage: (page: number) => void;
   onDatesUpdated?: () => Promise<void> | void;
-  /** Optional toolbar button ref used to anchor the floating popover cleanly beneath it. */
+  /** Optional toolbar/floating button ref used to anchor the floating popover cleanly. */
   anchorRef?: RefObject<HTMLElement | null>;
+  /** Secondary fallback anchor ref (e.g. bottom-right launcher when slide-out bar is collapsed). */
+  fallbackAnchorRef?: RefObject<HTMLElement | null>;
 }
 
 const WEEKDAY_NAMES_SUN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
@@ -78,6 +80,7 @@ export function InkNotebookCalendarDrawer({
   onSelectPage,
   onDatesUpdated,
   anchorRef,
+  fallbackAnchorRef,
 }: InkNotebookCalendarDrawerProps): JSX.Element | null {
   const hostApi = useHostApi();
   const api = apiProp ?? hostApi;
@@ -131,7 +134,13 @@ export function InkNotebookCalendarDrawer({
   // Manual sequence rule ("daily pages start at page X on YYYY-MM-DD")
   const [manualRuleOpen, setManualRuleOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ top: number; left: number; caretLeft: number } | null>(null);
+  const [pos, setPos] = useState<{
+    placement: 'below' | 'above';
+    top?: number;
+    bottom?: number;
+    left: number;
+    caretLeft: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!open || typeof window === 'undefined') {
@@ -139,23 +148,38 @@ export function InkNotebookCalendarDrawer({
       return;
     }
     const update = () => {
-      const anchor = anchorRef?.current;
+      const primary = anchorRef?.current;
+      const primaryRect = primary ? primary.getBoundingClientRect() : null;
+      const primaryVisible = Boolean(primaryRect && primaryRect.width > 0 && primaryRect.height > 0);
+      const anchor = primaryVisible ? primary : fallbackAnchorRef?.current ?? primary;
       const popW = Math.min(324, window.innerWidth - 16);
       if (!anchor) {
-        setPos({ top: 56, left: Math.max(8, window.innerWidth - popW - 12), caretLeft: popW - 36 });
+        setPos({
+          placement: 'below',
+          top: 56,
+          left: Math.max(8, window.innerWidth - popW - 12),
+          caretLeft: popW - 36,
+        });
         return;
       }
       const r = anchor.getBoundingClientRect();
       const centerX = r.left + r.width / 2;
       const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(centerX - popW / 2)));
-      const top = Math.min(window.innerHeight - 160, Math.round(r.bottom + 8));
       const caretLeft = Math.max(18, Math.min(popW - 18, Math.round(centerX - left)));
-      setPos({ top, left, caretLeft });
+      const spaceBelow = window.innerHeight - r.bottom;
+      const spaceAbove = r.top;
+      if (spaceBelow < 340 && spaceAbove > spaceBelow) {
+        const bottom = Math.max(8, Math.round(window.innerHeight - r.top + 10));
+        setPos({ placement: 'above', bottom, left, caretLeft });
+      } else {
+        const top = Math.min(window.innerHeight - 160, Math.round(r.bottom + 8));
+        setPos({ placement: 'below', top, left, caretLeft });
+      }
     };
     update();
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
-  }, [open, anchorRef]);
+  }, [open, anchorRef, fallbackAnchorRef]);
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return;
@@ -164,6 +188,7 @@ export function InkNotebookCalendarDrawer({
       if (!target) return;
       if (popoverRef.current?.contains(target)) return;
       if (anchorRef?.current?.contains(target)) return;
+      if (fallbackAnchorRef?.current?.contains(target)) return;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -178,7 +203,7 @@ export function InkNotebookCalendarDrawer({
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, anchorRef, onClose]);
+  }, [open, anchorRef, fallbackAnchorRef, onClose]);
   const [ruleStartPage, setRuleStartPage] = useState(String(currentPage));
   const [ruleStartDate, setRuleStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [ruleEndPage, setRuleEndPage] = useState(String(pageCount));
@@ -406,21 +431,26 @@ export function InkNotebookCalendarDrawer({
   return (
     <div
       ref={popoverRef}
-      className="ink-nb-cal-drawer ink-nb-cal-popover"
+      className={`ink-nb-cal-drawer ink-nb-cal-popover${pos?.placement === 'above' ? ' is-above' : ''}`}
       data-testid="ink-nb-cal-drawer"
       role="dialog"
       aria-label="Planner calendar & date mapping"
       style={
         pos
           ? {
-              top: `${pos.top}px`,
+              ...(pos.placement === 'above'
+                ? { bottom: `${pos.bottom}px` }
+                : { top: `${pos.top}px` }),
               left: `${pos.left}px`,
               ['--popover-caret-left' as string]: `${pos.caretLeft}px`,
             }
           : undefined
       }
     >
-      <div className="ink-nb-popover-caret" aria-hidden="true" />
+      <div
+        className={`ink-nb-popover-caret${pos?.placement === 'above' ? ' ink-nb-popover-caret--bottom' : ''}`}
+        aria-hidden="true"
+      />
       <div className="ink-nb-cal-head">
         <div className="ink-nb-cal-title">
           <Icon name="calendar" size={14} />

@@ -51,6 +51,11 @@ export interface NoteViewComponentProps {
   onNotebookPageContextChange?: (ctx: NotebookPagePromptContext | null) => void;
   /** PA-297: Opens Vault Ask AI panel with a cropped lasso image staged cleanly. */
   onAskAiWithImage?: (file: File, promptHint: string) => void;
+  /**
+   * PA-302: Optional portal mount target inside `.notes-status-bar-left` when
+   * the registered view declares `ownsStatusBarLeft: true` (replaces breadcrumbs).
+   */
+  statusBarLeftSlot?: HTMLElement | null;
 }
 
 export interface BlockViewComponentProps {
@@ -140,6 +145,11 @@ export interface NoteViewRegistration {
    * padding so the view fills 100% of the note area edge-to-edge (e.g. Ink Notebook).
    */
   fullBleed?: boolean;
+  /**
+   * PA-302: When true, the view replaces the default note breadcrumb trail in
+   * `.notes-status-bar-left` by portaling its own compact controls into `statusBarLeftSlot`.
+   */
+  ownsStatusBarLeft?: boolean;
   /** Optional PocketAgent two-version format stamp config (omitted for borrowed plugin formats). */
   formatVersion?: NoteFormatVersionSpec;
   /** Lazy component loader (`() => import('./MyView.js')`). */

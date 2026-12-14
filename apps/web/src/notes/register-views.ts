@@ -154,6 +154,7 @@ export function registerBuiltInNoteViews(): void {
     label: 'Notebook',
     priority: 26,
     fullBleed: true,
+    ownsStatusBarLeft: true,
     match: {
       kind: 'extension',
       extensions: INK_NOTEBOOK_EXTENSIONS,

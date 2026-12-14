@@ -557,6 +557,7 @@ export function NotesVaultPage({
   const [noteSelection, setNoteSelection] = useState<NoteSelectionContext | null>(null);
   const [noteSelectionAnchor, setNoteSelectionAnchor] = useState<NoteSelectionAnchor | null>(null);
   const [notebookPageContext, setNotebookPageContext] = useState<NotebookPagePromptContext | null>(null);
+  const [statusBarLeftSlot, setStatusBarLeftSlot] = useState<HTMLDivElement | null>(null);
   const [textStickerTrayOpen, setTextStickerTrayOpen] = useState(false);
   const [dailyPlannerLinks, setDailyPlannerLinks] = useState<NotebookDailyCrossLinksResponse | null>(null);
   const [pendingNotebookJump, setPendingNotebookJump] = useState<{
@@ -6217,6 +6218,14 @@ export function NotesVaultPage({
   const showStatusBar =
     !(breakout && isDesktop && breakoutLayout.zen) &&
     Boolean(notePath || watcherStatus || (!breakout && vault?.isGitRepo && syncBadge));
+  const customStatusBarLeftActive = Boolean(
+    doc &&
+      !loadingNote &&
+      !matchedVirtualView &&
+      hasReadPane &&
+      matchedNoteView?.ownsStatusBarLeft &&
+      !customViewBypass,
+  );
 
   const renderNoteTabBar = (): JSX.Element => (
     <TabBar
@@ -7702,6 +7711,8 @@ export function NotesVaultPage({
                             : undefined,
                         onNotebookPageContextChange: setNotebookPageContext,
                         onAskAiWithImage: handleAskAiWithImage,
+                        statusBarLeftSlot:
+                          customStatusBarLeftActive && showStatusBar ? statusBarLeftSlot : null,
                       }}
                       fallbackMarkdownHtml={renderedHtml}
                       onShowMarkdown={() => setCustomViewBypass(true)}
@@ -8503,79 +8514,87 @@ export function NotesVaultPage({
           aria-label="Note status bar"
         >
           <div className="notes-status-bar-left">
-            {notePath && (
-              <>
-                <div className="notes-nav-controls" role="group" aria-label="Note history">
-                  <button
-                    type="button"
-                    className="notes-nav-btn"
-                    disabled={!canNavigateBack}
-                    onClick={() => void handleHistoryStep(-1)}
-                    aria-label={backTargetLabel ? `Back to ${backTargetLabel}` : 'Back'}
-                    title={backTargetLabel ? `Back to ${backTargetLabel}` : 'No previous note'}
-                    data-note-nav="back"
-                  >
-                    <Icon name="arrow-left" size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-nav-btn"
-                    disabled={!canNavigateForward}
-                    onClick={() => void handleHistoryStep(1)}
-                    aria-label={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'Forward'}
-                    title={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'No next note'}
-                    data-note-nav="forward"
-                  >
-                    <Icon name="arrow-right" size={14} />
-                  </button>
-                </div>
+            {customStatusBarLeftActive ? (
+              <div
+                ref={setStatusBarLeftSlot}
+                className="notes-status-bar-custom-left"
+                data-testid="notes-status-bar-custom-left"
+              />
+            ) : (
+              notePath && (
+                <>
+                  <div className="notes-nav-controls" role="group" aria-label="Note history">
+                    <button
+                      type="button"
+                      className="notes-nav-btn"
+                      disabled={!canNavigateBack}
+                      onClick={() => void handleHistoryStep(-1)}
+                      aria-label={backTargetLabel ? `Back to ${backTargetLabel}` : 'Back'}
+                      title={backTargetLabel ? `Back to ${backTargetLabel}` : 'No previous note'}
+                      data-note-nav="back"
+                    >
+                      <Icon name="arrow-left" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-nav-btn"
+                      disabled={!canNavigateForward}
+                      onClick={() => void handleHistoryStep(1)}
+                      aria-label={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'Forward'}
+                      title={forwardTargetLabel ? `Forward to ${forwardTargetLabel}` : 'No next note'}
+                      data-note-nav="forward"
+                    >
+                      <Icon name="arrow-right" size={14} />
+                    </button>
+                  </div>
 
-                <nav
-                  ref={breadcrumbsNavRef}
-                  className="notes-breadcrumbs"
-                  aria-label="Note navigation trail"
-                >
-                  <ol className="notes-breadcrumbs-list">
-                    {navBreadcrumbs.map((item, idx) => (
-                      <li
-                        key={item.kind === 'ellipsis' ? 'ellipsis' : `${item.index}:${item.path}`}
-                        className="notes-breadcrumb-item"
-                      >
-                        {idx > 0 && (
-                          <Icon name="chevron-right" size={12} className="notes-breadcrumb-sep" />
-                        )}
-                        {item.kind === 'ellipsis' ? (
-                          <span
-                            className="notes-breadcrumb-ellipsis"
-                            title={`${item.hiddenCount} earlier ${item.hiddenCount === 1 ? 'note' : 'notes'}: ${item.hiddenPaths.map((p) => formatNoteNavLabel(p, resolveVirtualNavLabel)).join(' › ')}`}
-                            aria-label={`${item.hiddenCount} earlier notes`}
-                          >
-                            …
-                          </span>
-                        ) : item.current ? (
-                          <span
-                            className="notes-breadcrumb-current"
-                            aria-current="page"
-                            title={matchedVirtualView ? matchedVirtualView.label : item.path}
-                          >
-                            {item.label}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="notes-breadcrumb-link"
-                            onClick={() => void handleHistoryJump(item.index)}
-                            title={resolveVirtualNavLabel(item.path) ?? item.path}
-                            data-note-crumb-path={item.path}
-                          >
-                            {item.label}
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                </nav>
-              </>
+                  <nav
+                    ref={breadcrumbsNavRef}
+                    className="notes-breadcrumbs"
+                    aria-label="Note navigation trail"
+                  >
+                    <ol className="notes-breadcrumbs-list">
+                      {navBreadcrumbs.map((item, idx) => (
+                        <li
+                          key={item.kind === 'ellipsis' ? 'ellipsis' : `${item.index}:${item.path}`}
+                          className="notes-breadcrumb-item"
+                        >
+                          {idx > 0 && (
+                            <Icon name="chevron-right" size={12} className="notes-breadcrumb-sep" />
+                          )}
+                          {item.kind === 'ellipsis' ? (
+                            <span
+                              className="notes-breadcrumb-ellipsis"
+                              title={`${item.hiddenCount} earlier ${item.hiddenCount === 1 ? 'note' : 'notes'}: ${item.hiddenPaths.map((p) => formatNoteNavLabel(p, resolveVirtualNavLabel)).join(' › ')}`}
+                              aria-label={`${item.hiddenCount} earlier notes`}
+                            >
+                              …
+                            </span>
+                          ) : item.current ? (
+                            <span
+                              className="notes-breadcrumb-current"
+                              aria-current="page"
+                              title={matchedVirtualView ? matchedVirtualView.label : item.path}
+                            >
+                              {item.label}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="notes-breadcrumb-link"
+                              onClick={() => void handleHistoryJump(item.index)}
+                              title={resolveVirtualNavLabel(item.path) ?? item.path}
+                              data-note-crumb-path={item.path}
+                            >
+                              {item.label}
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </nav>
+                </>
+              )
             )}
           </div>
 

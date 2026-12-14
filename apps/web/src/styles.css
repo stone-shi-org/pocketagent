@@ -31464,12 +31464,180 @@ mark.notes-find-mark--active,
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-  padding: 6px 10px;
+  flex-wrap: nowrap;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
   font-size: 12px;
   flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ink-nb-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.ink-nb-toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ink-nb-toolbar-center {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 0 auto;
+  flex-shrink: 0;
+}
+
+.ink-nb-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 32px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ink-nb-tool-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.ink-nb-tool-btn.active {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+
+.ink-nb-tool-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.ink-nb-tool-btn--size {
+  width: auto;
+  min-width: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.ink-nb-tool-btn--pill {
+  width: auto;
+  padding: 0 10px;
+}
+
+.ink-nb-toolbar-slots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+
+.ink-nb-toolbar-sep {
+  width: 1px;
+  height: 22px;
+  background: var(--border-strong);
+  margin: 0 6px;
+  flex-shrink: 0;
+}
+
+.ink-nb-toolbar-sep--subtle {
+  height: 18px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+.ink-nb-thickness-slots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ink-nb-thickness-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease;
+}
+
+.ink-nb-thickness-slot:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.ink-nb-thickness-slot.active {
+  background: color-mix(in srgb, var(--text) 13%, transparent);
+}
+
+.ink-nb-color-slots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ink-nb-color-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, transform 0.1s ease;
+}
+
+.ink-nb-color-slot:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.ink-nb-color-slot.active {
+  background: color-mix(in srgb, var(--text) 15%, transparent);
+}
+
+.ink-nb-color-slot-fill {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
+}
+
+.ink-nb-color-slot.is-light .ink-nb-color-slot-fill {
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+}
+
+.ink-nb-color-slot-chevron {
+  display: block;
 }
 
 .ink-nb-tool-group {
@@ -33569,6 +33737,492 @@ input.ink-nb-page-input {
   border-left: 1px solid var(--border-strong);
   transform: rotate(45deg);
   pointer-events: none;
+}
+
+.ink-nb-popover-caret--bottom {
+  top: auto;
+  bottom: -6px;
+  border-top: none;
+  border-left: none;
+  border-bottom: 1px solid var(--border-strong);
+  border-right: 1px solid var(--border-strong);
+}
+
+/* PA-302: Pen / Highlighter Thickness & Color Slot Popovers */
+.ink-nb-slot-popover {
+  position: fixed;
+  z-index: 65;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  padding: 12px;
+  touch-action: manipulation;
+}
+
+.ink-nb-thickness-popover {
+  width: min(224px, calc(100vw - 16px));
+}
+
+.ink-nb-color-popover {
+  width: min(232px, calc(100vw - 16px));
+}
+
+.ink-nb-slot-popover-title {
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 10px;
+  color: var(--text);
+}
+
+.ink-nb-slot-popover-hint {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  text-align: center;
+  margin-top: 8px;
+}
+
+.ink-nb-thickness-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ink-nb-thickness-readout {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 56px;
+  flex-shrink: 0;
+}
+
+.ink-nb-thickness-mm {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.ink-nb-thickness-pt {
+  font-size: 10px;
+  color: var(--text-dim);
+  line-height: 1.2;
+}
+
+.ink-nb-taper-slider-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  height: 28px;
+  display: flex;
+  align-items: center;
+}
+
+.ink-nb-taper-track {
+  width: 100%;
+  height: 18px;
+  color: var(--text);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.ink-nb-taper-thumb {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ink-nb-taper-thumb-dot {
+  border-radius: 999px;
+  background: var(--text);
+}
+
+.ink-nb-taper-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.ink-nb-color-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  justify-items: center;
+  margin-bottom: 10px;
+}
+
+.ink-nb-color-cell {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+
+.ink-nb-color-cell:hover {
+  transform: scale(1.1);
+}
+
+.ink-nb-color-cell.is-light {
+  border-color: rgba(0, 0, 0, 0.24);
+}
+
+.ink-nb-color-cell.active {
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.ink-nb-color-check {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.ink-nb-color-custom-panel {
+  margin-bottom: 10px;
+}
+
+.ink-nb-color-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ink-nb-custom-color--lg {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.ink-nb-color-hex-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ink-nb-color-history-panel {
+  min-height: 54px;
+  margin-bottom: 10px;
+}
+
+.ink-nb-color-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.ink-nb-color-tab {
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.ink-nb-color-tab.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* PA-302: Bottom Status Bar Ink Notebook Controls */
+.notes-status-bar-custom-left {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.notes-status-bar-custom-left::-webkit-scrollbar {
+  display: none;
+}
+
+.ink-nb-status-bar-fallback {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ink-nb-status-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ink-nb-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ink-nb-status-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.ink-nb-status-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.ink-nb-status-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.ink-nb-status-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.ink-nb-status-zoom-label {
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 5px;
+  cursor: pointer;
+  min-width: 40px;
+  text-align: center;
+  touch-action: manipulation;
+}
+
+.ink-nb-status-zoom-label:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.ink-nb-status-view-btn {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  height: 20px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.ink-nb-status-view-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.ink-nb-status-view-btn.active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 600;
+}
+
+.ink-nb-status-controls input.ink-nb-page-input {
+  width: 42px;
+  min-width: 38px;
+  max-width: 50px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ink-nb-status-controls .ink-nb-page-total {
+  font-size: 11.5px;
+}
+
+.ink-nb-status-controls .ink-nb-paper-template-select {
+  height: 22px;
+  font-size: 11px;
+  padding: 0 5px;
+}
+
+.ink-nb-status-controls .ink-nb-save-pill {
+  font-size: 11px;
+  padding: 1px 8px;
+}
+
+.ink-nb-status-controls .ink-nb-save-pill.state-saved {
+  background: color-mix(in srgb, var(--ok) 14%, var(--bg));
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+}
+
+/* PA-302: Floating Round Start-Menu Horizontal Slide-Out Bar (Option A) */
+.ink-nb-fab-shell {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  pointer-events: none;
+  max-width: calc(100% - 28px);
+}
+
+.ink-nb-fab-launcher {
+  pointer-events: auto;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+  touch-action: manipulation;
+  transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.ink-nb-fab-launcher:hover {
+  transform: scale(1.05);
+}
+
+.ink-nb-fab-launcher.is-open {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.ink-nb-fab-pill {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
+  opacity: 0;
+  transform: translateX(16px) scale(0.96);
+  visibility: hidden;
+  max-width: calc(100vw - 92px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.16s ease;
+}
+
+.ink-nb-fab-pill::-webkit-scrollbar {
+  display: none;
+}
+
+.ink-nb-fab-pill.is-open {
+  pointer-events: auto;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  visibility: visible;
+}
+
+.ink-nb-fab-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ink-nb-fab-action:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ink-nb-fab-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ink-nb-fab-action.active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ink-nb-fab-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  flex-shrink: 0;
+  margin: 0 2px;
 }
 
 /* Floating Planner Calendar Popover */

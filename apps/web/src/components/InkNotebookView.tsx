@@ -78,18 +78,30 @@ import {
   type InkNavHistoryState,
 } from '../notes/ink-nav-history.js';
 import {
-  NOTEBOOK_HIGHLIGHTER_COLORS,
-  NOTEBOOK_PEN_COLORS,
   applyNotebookRedo,
   applyNotebookUndo,
   createEmptyNotebookPage,
   createNotebookUndoHistory,
-  notebookWidthPresetsForPage,
   pushNotebookUndoEntry,
-  type NotebookInkWidthPresetId,
   type NotebookTool,
   type NotebookUndoHistory,
 } from '../notes/ink-notebook-engine.js';
+import {
+  THICKNESS_RANGES,
+  formatThicknessMm,
+  isLightHexColor,
+  loadInkToolSlotsPref,
+  mmToPageWidthPt,
+  saveInkToolSlotsPref,
+  selectColorSlot,
+  selectThicknessSlot,
+  updateColorSlot,
+  updateThicknessSlot,
+  type ColorSlotIndex,
+  type InkCustomizableTool,
+  type InkToolSlotsPref,
+  type ThicknessSlotIndex,
+} from '../notes/ink-tool-slots-pref.js';
 import { InkPageSaveQueue } from '../notes/ink-page-save-queue.js';
 import { createPdfLinkResolutionCache, type PdfLinkResolutionCache } from '../notes/pdf-links.js';
 import {
@@ -102,12 +114,14 @@ import { subscribeVaultInkEvents } from '../notes/vault-ink-bus.js';
 import type { NoteViewComponentProps } from '../notes/view-registry.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
+import { InkFloatingActionBar } from './InkFloatingActionBar.js';
 import { InkNotebookCalendarDrawer } from './InkNotebookCalendarDrawer.js';
 import {
   InkNotebookPageSurface,
   type InkHighlightedGroupOverlay,
 } from './InkNotebookPageSurface.js';
 import { InkNotebookThumbnailStrip } from './InkNotebookThumbnailStrip.js';
+import { InkColorPopover, InkThicknessPopover } from './InkToolSlotPopovers.js';
 import { StickerTray } from './StickerTray.js';
 
 /**
@@ -118,7 +132,6 @@ import { StickerTray } from './StickerTray.js';
 const PAGE_GAP_PX = 12;
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 4.0;
-const WIDTH_PRESET_KEYS: readonly NotebookInkWidthPresetId[] = ['XS', 'S', 'M', 'L'];
 
 interface PageStateEntry {
   strokes: InkNotebookStroke[];
@@ -166,6 +179,7 @@ export default function InkNotebookView({
   onNotebookPageContextChange,
   onAskAiWithImage,
   onShowSource,
+  statusBarLeftSlot,
 }: NoteViewComponentProps): JSX.Element {
   const api = useHostApi();
   const isDesktop = useIsDesktop();
@@ -288,22 +302,39 @@ export default function InkNotebookView({
   );
 
   const defaultWidthPt = background?.defaultSize[0] ?? 612;
-  const penPresets = useMemo(
-    () => notebookWidthPresetsForPage('pen', defaultWidthPt),
-    [defaultWidthPt],
-  );
-  const hlPresets = useMemo(
-    () => notebookWidthPresetsForPage('highlighter', defaultWidthPt),
-    [defaultWidthPt],
-  );
+  const [toolSlots, setToolSlots] = useState<InkToolSlotsPref>(() => loadInkToolSlotsPref());
+  const [activeSlotPopover, setActiveSlotPopover] = useState<
+    | { kind: 'thickness'; tool: InkCustomizableTool; slotIndex: ThicknessSlotIndex }
+    | { kind: 'color'; tool: InkCustomizableTool; slotIndex: ColorSlotIndex }
+    | null
+  >(null);
+  const slotPopoverAnchorRef = useRef<HTMLElement | null>(null);
+  const thicknessSlotRefs = useRef<[HTMLButtonElement | null, HTMLButtonElement | null, HTMLButtonElement | null]>([
+    null,
+    null,
+    null,
+  ]);
+  const colorSlotRefs = useRef<
+    [HTMLButtonElement | null, HTMLButtonElement | null, HTMLButtonElement | null, HTMLButtonElement | null]
+  >([null, null, null, null]);
 
-  const [penColor, setPenColor] = useState<string>(NOTEBOOK_PEN_COLORS[0].hex);
-  const [penPreset, setPenPreset] = useState<NotebookInkWidthPresetId>('M');
-  const [highlighterColor, setHighlighterColor] = useState<string>(NOTEBOOK_HIGHLIGHTER_COLORS[0].hex);
-  const [highlighterPreset, setHighlighterPreset] = useState<NotebookInkWidthPresetId>('M');
+  const mutateToolSlots = useCallback((updater: (prev: InkToolSlotsPref) => InkToolSlotsPref) => {
+    setToolSlots((prev) => {
+      const next = updater(prev);
+      if (next !== prev) {
+        saveInkToolSlotsPref(next);
+      }
+      return next;
+    });
+  }, []);
 
-  const penWidthPt = penPresets[penPreset];
-  const highlighterWidthPt = hlPresets[highlighterPreset];
+  const penColor = toolSlots.pen.colors[toolSlots.pen.activeColorIndex];
+  const penThicknessMm = toolSlots.pen.thicknessesMm[toolSlots.pen.activeThicknessIndex];
+  const penWidthPt = mmToPageWidthPt(penThicknessMm, defaultWidthPt);
+  const highlighterColor = toolSlots.highlighter.colors[toolSlots.highlighter.activeColorIndex];
+  const highlighterThicknessMm =
+    toolSlots.highlighter.thicknessesMm[toolSlots.highlighter.activeThicknessIndex];
+  const highlighterWidthPt = mmToPageWidthPt(highlighterThicknessMm, defaultWidthPt);
 
   // Undo / Redo history
   const undoHistoryRef = useRef<NotebookUndoHistory>(createNotebookUndoHistory(100));
@@ -322,8 +353,10 @@ export default function InkNotebookView({
   const [inkedOnly, setInkedOnly] = useState(false);
   const [stickerTrayOpen, setStickerTrayOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
   const stickersBtnRef = useRef<HTMLButtonElement | null>(null);
   const calendarBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fabLauncherRef = useRef<HTMLButtonElement | null>(null);
 
   const handleChangePanelPref = useCallback((next: InkPanelPref) => {
     setPanelPref(next);
@@ -393,6 +426,8 @@ export default function InkNotebookView({
   // Select tool helper keeping `lastInkTool` in sync so Apple Pencil always writes
   const selectTool = useCallback((next: NotebookTool) => {
     setTool(next);
+    setActiveSlotPopover(null);
+    setStickerTrayOpen(false);
     if (next !== 'hand' && next !== 'text') {
       setLastInkTool(next);
     }
@@ -2329,22 +2364,43 @@ export default function InkNotebookView({
     );
   }
 
-  const activeColorPalette =
-    tool === 'highlighter' ? NOTEBOOK_HIGHLIGHTER_COLORS : NOTEBOOK_PEN_COLORS;
-  const activeColor = tool === 'highlighter' ? highlighterColor : penColor;
-  const activePreset = tool === 'highlighter' ? highlighterPreset : penPreset;
-  const activePresetsMap = tool === 'highlighter' ? hlPresets : penPresets;
-
-  const setActiveColor = (hex: string) => {
-    if (tool === 'highlighter') setHighlighterColor(hex);
-    else setPenColor(hex);
-  };
-  const setActivePreset = (id: NotebookInkWidthPresetId) => {
-    if (tool === 'highlighter') setHighlighterPreset(id);
-    else setPenPreset(id);
-  };
-
   const showPaletteControls = tool === 'pen' || tool === 'highlighter';
+  const activeCustomTool: InkCustomizableTool = tool === 'highlighter' ? 'highlighter' : 'pen';
+  const activeToolSlots = toolSlots[activeCustomTool];
+  const activeThicknessRange = THICKNESS_RANGES[activeCustomTool];
+
+  const handleThicknessSlotClick = (idx: ThicknessSlotIndex, btnEl: HTMLButtonElement | null) => {
+    setStickerTrayOpen(false);
+    setCalendarOpen(false);
+    if (activeToolSlots.activeThicknessIndex === idx) {
+      slotPopoverAnchorRef.current = btnEl;
+      setActiveSlotPopover((prev) =>
+        prev?.kind === 'thickness' && prev.tool === activeCustomTool && prev.slotIndex === idx
+          ? null
+          : { kind: 'thickness', tool: activeCustomTool, slotIndex: idx },
+      );
+      return;
+    }
+    setActiveSlotPopover(null);
+    mutateToolSlots((prev) => selectThicknessSlot(prev, activeCustomTool, idx));
+  };
+
+  const handleColorSlotClick = (idx: ColorSlotIndex, btnEl: HTMLButtonElement | null) => {
+    setStickerTrayOpen(false);
+    setCalendarOpen(false);
+    if (activeToolSlots.activeColorIndex === idx) {
+      slotPopoverAnchorRef.current = btnEl;
+      setActiveSlotPopover((prev) =>
+        prev?.kind === 'color' && prev.tool === activeCustomTool && prev.slotIndex === idx
+          ? null
+          : { kind: 'color', tool: activeCustomTool, slotIndex: idx },
+      );
+      return;
+    }
+    setActiveSlotPopover(null);
+    mutateToolSlots((prev) => selectColorSlot(prev, activeCustomTool, idx));
+  };
+
   const visiblePdfPageCount = isPdf ? Math.max(1, effectivePageCount - hiddenPdfPagesSet.size) : effectivePageCount;
   const totalWrittenCount = isPlanner || isPaper
     ? writtenPageKeys.size
@@ -2355,6 +2411,189 @@ export default function InkNotebookView({
     background.kind === 'paper' && activePaperPage
       ? paperTemplateForNotebookPage(background, activePaperPage.id)
       : null;
+
+  const statusBarControls = (
+    <div className="ink-nb-status-controls" data-testid="ink-nb-status-controls">
+      <div className="ink-nb-status-group" role="group" aria-label="Page history">
+        <button
+          type="button"
+          className="ink-nb-status-btn"
+          title="Previous visited page (Alt+Left)"
+          aria-label="Back to previous visited page"
+          data-testid="ink-nb-nav-back"
+          disabled={!canGoBack}
+          onClick={handleNavBack}
+        >
+          <Icon name="arrow-left" size={13} />
+        </button>
+        <button
+          type="button"
+          className="ink-nb-status-btn"
+          title="Next visited page (Alt+Right)"
+          aria-label="Forward to next visited page"
+          data-testid="ink-nb-nav-forward"
+          disabled={!canGoForward}
+          onClick={handleNavForward}
+        >
+          <Icon name="arrow-right" size={13} />
+        </button>
+      </div>
+
+      <span className="ink-nb-status-sep" aria-hidden="true" />
+
+      {background.kind === 'planner' && plannerSpec ? (
+        <div className="ink-nb-status-group" role="group" aria-label="Planner date navigation">
+          <button
+            type="button"
+            className="ink-nb-status-btn"
+            title={`Previous (${plannerSpec.prevKey})`}
+            aria-label="Previous date"
+            data-testid="ink-nb-planner-prev"
+            onClick={() => navigateToDateKey(plannerSpec.prevKey)}
+          >
+            ‹
+          </button>
+          <span className="ink-nb-planner-date-pill" data-testid="ink-nb-planner-date-label">
+            {plannerSpec.dateKey}
+          </span>
+          <button
+            type="button"
+            className="ink-nb-status-btn"
+            title={`Next (${plannerSpec.nextKey})`}
+            aria-label="Next date"
+            data-testid="ink-nb-planner-next"
+            onClick={() => navigateToDateKey(plannerSpec.nextKey)}
+          >
+            ›
+          </button>
+          <div className="ink-nb-planner-views" role="group" aria-label="Planner view">
+            {(['year', 'month', 'week', 'day'] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={`ink-nb-status-view-btn${plannerSpec.pageDate.kind === v ? ' active' : ''}`}
+                data-testid={`ink-nb-planner-view-${v}`}
+                aria-pressed={plannerSpec.pageDate.kind === v}
+                onClick={() => switchPlannerView(v)}
+              >
+                {v[0]!.toUpperCase() + v.slice(1)}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <form className="ink-nb-page-jump" onSubmit={handlePageJumpSubmit}>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="ink-nb-page-input"
+            aria-label="Current page number"
+            data-testid="ink-nb-page-input"
+            value={pageInput}
+            onChange={(e) => setPageInput(e.target.value)}
+            onBlur={() => setPageInput(String(currentPage))}
+          />
+          <span
+            className="ink-nb-page-total"
+            title={
+              isPdf && hiddenPdfPages.length > 0
+                ? `${visiblePdfPageCount} visible of ${effectivePageCount} PDF pages (${hiddenPdfPages.length} removed from view)`
+                : undefined
+            }
+          >
+            / {effectivePageCount}
+          </span>
+        </form>
+      )}
+
+      {background.kind === 'paper' && activePaperPage && activePaperTemplate && (
+        <>
+          <span className="ink-nb-status-sep" aria-hidden="true" />
+          <div className="ink-nb-paper-bar" role="group" aria-label="Paper page controls">
+            <button
+              type="button"
+              className="ink-nb-status-view-btn"
+              disabled={paperBusy}
+              title="Add new page after current page"
+              data-testid="ink-nb-paper-add-page"
+              onClick={() => void runPaperPageAction({ op: 'add', afterPageId: activePaperPage.id })}
+            >
+              + Page
+            </button>
+            <select
+              className="ink-nb-paper-template-select"
+              aria-label="Current page paper template"
+              data-testid="ink-nb-paper-template-select"
+              disabled={paperBusy}
+              value={activePaperTemplate}
+              onChange={(e) =>
+                void runPaperPageAction({
+                  op: 'set_template',
+                  pageId: activePaperPage.id,
+                  template: e.target.value as InkPaperTemplate,
+                })
+              }
+            >
+              <option value="blank">Blank</option>
+              <option value="lined">Lined</option>
+              <option value="grid">Grid</option>
+              <option value="dotted">Dotted</option>
+            </select>
+          </div>
+        </>
+      )}
+
+      <span className="ink-nb-status-sep" aria-hidden="true" />
+
+      <div className="ink-nb-status-group" role="group" aria-label="Zoom controls">
+        <button
+          type="button"
+          className="ink-nb-status-btn"
+          title="Zoom out"
+          aria-label="Zoom out"
+          data-testid="ink-nb-zoom-out"
+          onClick={() => applyZoom(zoom / 1.25)}
+        >
+          <Icon name="minus" size={12} />
+        </button>
+        <button
+          type="button"
+          className="ink-nb-status-zoom-label"
+          title="Reset zoom to fit width"
+          aria-label="Reset zoom"
+          data-testid="ink-nb-zoom-reset"
+          onClick={() => applyZoom(1)}
+        >
+          {Math.round(zoom * 100)}%
+        </button>
+        <button
+          type="button"
+          className="ink-nb-status-btn"
+          title="Zoom in"
+          aria-label="Zoom in"
+          data-testid="ink-nb-zoom-in"
+          onClick={() => applyZoom(zoom * 1.25)}
+        >
+          <Icon name="plus" size={12} />
+        </button>
+      </div>
+
+      <span className="ink-nb-status-sep" aria-hidden="true" />
+
+      <span
+        className={`ink-nb-save-pill state-${saveState}`}
+        role="status"
+        title={saveError ?? undefined}
+        data-testid="ink-nb-save-status"
+      >
+        {saveState === 'saving'
+          ? 'Saving…'
+          : saveState === 'error'
+            ? 'Save error'
+            : `${totalWrittenCount}p saved`}
+      </span>
+    </div>
+  );
 
   return (
     <div
@@ -2370,299 +2609,272 @@ export default function InkNotebookView({
       data-shape-snap={shapeSnapEnabled ? 'true' : 'false'}
       data-save-state={saveState}
     >
-      {/* Primary Toolbar */}
-      <div className="ink-nb-toolbar" role="toolbar" aria-label="Ink notebook tools">
-        {/* Navigation & Thumbnails group */}
-        <div className="ink-nb-tool-group">
+      {/* PA-302: Single-Row Goodnotes-Style Primary Toolbar */}
+      <div className="ink-nb-toolbar" role="toolbar" aria-label="Ink notebook tools" data-testid="ink-nb-toolbar">
+        {/* Left: Pages sidebar toggle · Undo · Redo */}
+        <div className="ink-nb-toolbar-left">
           <button
             type="button"
-            className={`notes-btn small icon-only${thumbsOpen ? ' active' : ''}`}
-            title={thumbsOpen ? 'Hide thumbnails' : 'Show thumbnails'}
+            className={`ink-nb-tool-btn${thumbsOpen ? ' active' : ''}`}
+            title={thumbsOpen ? 'Hide pages panel' : 'Show pages panel'}
             aria-label="Toggle page thumbnails"
             aria-pressed={thumbsOpen}
             data-testid="ink-nb-thumbs-toggle"
             onClick={() => setThumbsOpen((v) => !v)}
           >
-            <Icon name="panel-left" size={14} />
+            <Icon name="panel-left" size={15} />
           </button>
           <button
             type="button"
-            className="notes-btn small icon-only"
-            title="Previous visited page (Alt+Left)"
-            aria-label="Back to previous visited page"
-            data-testid="ink-nb-nav-back"
-            disabled={!canGoBack}
-            onClick={handleNavBack}
+            className="ink-nb-tool-btn"
+            title="Undo (Ctrl/Cmd+Z)"
+            aria-label="Undo"
+            data-testid="ink-nb-undo"
+            disabled={!undoRedoState.canUndo}
+            onClick={handleUndo}
           >
-            <Icon name="arrow-left" size={14} />
+            <Icon name="undo" size={15} />
           </button>
           <button
             type="button"
-            className="notes-btn small icon-only"
-            title="Next visited page (Alt+Right)"
-            aria-label="Forward to next visited page"
-            data-testid="ink-nb-nav-forward"
-            disabled={!canGoForward}
-            onClick={handleNavForward}
+            className="ink-nb-tool-btn"
+            title="Redo (Ctrl/Cmd+Shift+Z)"
+            aria-label="Redo"
+            data-testid="ink-nb-redo"
+            disabled={!undoRedoState.canRedo}
+            onClick={handleRedo}
           >
-            <Icon name="arrow-right" size={14} />
-          </button>
-
-          {background.kind === 'planner' && plannerSpec ? (
-            <>
-              <button
-                type="button"
-                className="notes-btn small"
-                title={`Previous (${plannerSpec.prevKey})`}
-                aria-label="Previous date"
-                data-testid="ink-nb-planner-prev"
-                onClick={() => navigateToDateKey(plannerSpec.prevKey)}
-              >
-                ‹
-              </button>
-              <span className="ink-nb-planner-date-pill" data-testid="ink-nb-planner-date-label">
-                {plannerSpec.dateKey}
-              </span>
-              <button
-                type="button"
-                className="notes-btn small"
-                title={`Next (${plannerSpec.nextKey})`}
-                aria-label="Next date"
-                data-testid="ink-nb-planner-next"
-                onClick={() => navigateToDateKey(plannerSpec.nextKey)}
-              >
-                ›
-              </button>
-              <div className="ink-nb-planner-views" role="group" aria-label="Planner view">
-                {(['year', 'month', 'week', 'day'] as const).map((v) => (
-                  <button
-                    key={v}
-                    type="button"
-                    className={`notes-btn small${plannerSpec.pageDate.kind === v ? ' active' : ''}`}
-                    data-testid={`ink-nb-planner-view-${v}`}
-                    aria-pressed={plannerSpec.pageDate.kind === v}
-                    onClick={() => switchPlannerView(v)}
-                  >
-                    {v[0]!.toUpperCase() + v.slice(1)}
-                  </button>
-                ))}
-              </div>
-            </>
-          ) : (
-            <>
-              <form className="ink-nb-page-jump" onSubmit={handlePageJumpSubmit}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  className="ink-nb-page-input"
-                  aria-label="Current page number"
-                  data-testid="ink-nb-page-input"
-                  value={pageInput}
-                  onChange={(e) => setPageInput(e.target.value)}
-                  onBlur={() => setPageInput(String(currentPage))}
-                />
-                <span
-                  className="ink-nb-page-total"
-                  title={
-                    isPdf && hiddenPdfPages.length > 0
-                      ? `${visiblePdfPageCount} visible of ${effectivePageCount} PDF pages (${hiddenPdfPages.length} removed from view)`
-                      : undefined
-                  }
-                >
-                  / {effectivePageCount}
-                </span>
-              </form>
-              {isPdf && (
-                <button
-                  type="button"
-                  className="notes-btn small icon-only"
-                  title="Remove current page from view (PDF file is not modified)"
-                  aria-label={`Remove page ${currentPage} from view`}
-                  data-testid="ink-nb-remove-current-page"
-                  disabled={pdfPageBusy || visiblePdfPageCount <= 1}
-                  onClick={() => void runPdfPageAction({ op: 'hide', page: currentPage })}
-                >
-                  <Icon name="trash" size={13} />
-                </button>
-              )}
-            </>
-          )}
-          {(() => {
-            const activeFlagKey = isPlanner
-              ? currentDateKey
-              : isPaper
-                ? activePaperPage?.id ?? String(currentPage)
-                : String(currentPage);
-            const activeFlagged = flaggedPageKeys.has(activeFlagKey);
-            return (
-              <button
-                type="button"
-                className={`notes-btn small icon-only${activeFlagged ? ' active' : ''}`}
-                title={activeFlagged ? 'Remove flag from current page' : 'Flag current page'}
-                aria-label={activeFlagged ? 'Remove flag from current page' : 'Flag current page'}
-                aria-pressed={activeFlagged}
-                data-testid="ink-nb-flag-current-page"
-                onClick={() => void handleToggleFlagPage(activeFlagKey)}
-              >
-                <Icon name="bookmark" size={13} />
-              </button>
-            );
-          })()}
-
-          {background.kind === 'paper' && activePaperPage && activePaperTemplate && (
-            <div className="ink-nb-paper-bar" role="group" aria-label="Paper page controls">
-              <button
-                type="button"
-                className="notes-btn small"
-                disabled={paperBusy}
-                title="Add new page after current page"
-                data-testid="ink-nb-paper-add-page"
-                onClick={() => void runPaperPageAction({ op: 'add', afterPageId: activePaperPage.id })}
-              >
-                + Page
-              </button>
-              <select
-                className="ink-nb-paper-template-select"
-                aria-label="Current page paper template"
-                data-testid="ink-nb-paper-template-select"
-                disabled={paperBusy}
-                value={activePaperTemplate}
-                onChange={(e) =>
-                  void runPaperPageAction({
-                    op: 'set_template',
-                    pageId: activePaperPage.id,
-                    template: e.target.value as InkPaperTemplate,
-                  })
-                }
-              >
-                <option value="blank">Blank</option>
-                <option value="lined">Lined</option>
-                <option value="grid">Grid</option>
-                <option value="dotted">Dotted</option>
-              </select>
-            </div>
-          )}
-        </div>
-
-        {/* Zoom group */}
-        <div className="ink-nb-tool-group">
-          <button
-            type="button"
-            className="notes-btn small icon-only"
-            title="Zoom out"
-            aria-label="Zoom out"
-            data-testid="ink-nb-zoom-out"
-            onClick={() => applyZoom(zoom / 1.25)}
-          >
-            <Icon name="minus" size={13} />
-          </button>
-          <button
-            type="button"
-            className="notes-btn small ink-nb-zoom-label"
-            title="Reset zoom to fit width"
-            aria-label="Reset zoom"
-            data-testid="ink-nb-zoom-reset"
-            onClick={() => applyZoom(1)}
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            className="notes-btn small icon-only"
-            title="Zoom in"
-            aria-label="Zoom in"
-            data-testid="ink-nb-zoom-in"
-            onClick={() => applyZoom(zoom * 1.25)}
-          >
-            <Icon name="plus" size={13} />
+            <Icon name="redo" size={15} />
           </button>
         </div>
 
-        {/* Desktop / Tablet ink tools */}
+        {/* Center: Primary Drawing & Element Tools */}
         {isDesktop ? (
-          <>
-            <div className="ink-nb-tool-group" role="group" aria-label="Drawing tools">
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'hand' ? ' active' : ''}`}
-                title="Navigate & follow PDF links"
-                aria-label="Hand tool (follow links)"
-                aria-pressed={tool === 'hand'}
-                data-testid="ink-nb-tool-hand"
-                onClick={() => selectTool('hand')}
+          <div className="ink-nb-toolbar-center" role="group" aria-label="Drawing tools">
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'hand' ? ' active' : ''}`}
+              title="Navigate & follow PDF links"
+              aria-label="Hand tool (follow links)"
+              aria-pressed={tool === 'hand'}
+              data-testid="ink-nb-tool-hand"
+              onClick={() => selectTool('hand')}
+            >
+              <Icon name="hand" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'pen' ? ' active' : ''}`}
+              title="Pen (pressure-sensitive)"
+              aria-label="Pen tool"
+              aria-pressed={tool === 'pen'}
+              data-testid="ink-nb-tool-pen"
+              onClick={() => selectTool('pen')}
+            >
+              <Icon name="pen-tool" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'stroke_eraser' ? ' active' : ''}`}
+              title="Stroke eraser (erases whole strokes)"
+              aria-label="Stroke eraser"
+              aria-pressed={tool === 'stroke_eraser'}
+              data-testid="ink-nb-tool-stroke-eraser"
+              onClick={() => selectTool('stroke_eraser')}
+            >
+              <Icon name="eraser" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'partial_eraser' ? ' active' : ''}`}
+              title="Partial eraser (splits strokes)"
+              aria-label="Partial eraser"
+              aria-pressed={tool === 'partial_eraser'}
+              data-testid="ink-nb-tool-partial-eraser"
+              onClick={() => selectTool('partial_eraser')}
+            >
+              <Icon name="scissors" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'highlighter' ? ' active' : ''}`}
+              title="Highlighter (time blocks & highlights)"
+              aria-label="Highlighter tool"
+              aria-pressed={tool === 'highlighter'}
+              data-testid="ink-nb-tool-highlighter"
+              onClick={() => selectTool('highlighter')}
+            >
+              <Icon name="highlighter" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'lasso' ? ' active' : ''}`}
+              title="Lasso select (move, resize, recolor, delete)"
+              aria-label="Lasso select"
+              aria-pressed={tool === 'lasso'}
+              data-testid="ink-nb-tool-lasso"
+              onClick={() => selectTool('lasso')}
+            >
+              <Icon name="lasso" size={16} />
+            </button>
+            <button
+              ref={stickersBtnRef}
+              type="button"
+              className={`ink-nb-tool-btn${stickerTrayOpen ? ' active' : ''}`}
+              title="Stickers tray (tap once to place)"
+              aria-label="Stickers"
+              aria-pressed={stickerTrayOpen}
+              data-testid="ink-nb-stickers-btn"
+              onClick={() => {
+                setStickerTrayOpen((v) => !v);
+                setActiveSlotPopover(null);
+                setCalendarOpen(false);
+                setSearchOpen(false);
+              }}
+            >
+              <Icon name="sparkles" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`ink-nb-tool-btn${tool === 'text' ? ' active' : ''}`}
+              title="Text box (Markdown, [[wikilinks]], #tags, Scribble)"
+              aria-label="Text box tool"
+              aria-pressed={tool === 'text'}
+              data-testid="ink-nb-tool-text"
+              onClick={() => selectTool('text')}
+            >
+              <span className="ink-nb-tool-text-glyph" aria-hidden="true">T</span>
+            </button>
+
+            {/* Right contextual section: Pen/Highlighter 3 thickness + 4 color slots */}
+            {showPaletteControls && (
+              <div
+                className="ink-nb-toolbar-slots"
+                data-testid="ink-nb-contextual-slots"
+                data-slot-tool={activeCustomTool}
               >
-                <Icon name="hand" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'pen' ? ' active' : ''}`}
-                title="Pen (pressure-sensitive)"
-                aria-label="Pen tool"
-                aria-pressed={tool === 'pen'}
-                data-testid="ink-nb-tool-pen"
-                onClick={() => selectTool('pen')}
-              >
-                <Icon name="pen-tool" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'highlighter' ? ' active' : ''}`}
-                title="Highlighter (time blocks & highlights)"
-                aria-label="Highlighter tool"
-                aria-pressed={tool === 'highlighter'}
-                data-testid="ink-nb-tool-highlighter"
-                onClick={() => selectTool('highlighter')}
-              >
-                <Icon name="highlighter" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'stroke_eraser' ? ' active' : ''}`}
-                title="Stroke eraser (erases whole strokes)"
-                aria-label="Stroke eraser"
-                aria-pressed={tool === 'stroke_eraser'}
-                data-testid="ink-nb-tool-stroke-eraser"
-                onClick={() => selectTool('stroke_eraser')}
-              >
-                <Icon name="eraser" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'partial_eraser' ? ' active' : ''}`}
-                title="Partial eraser (splits strokes)"
-                aria-label="Partial eraser"
-                aria-pressed={tool === 'partial_eraser'}
-                data-testid="ink-nb-tool-partial-eraser"
-                onClick={() => selectTool('partial_eraser')}
-              >
-                <Icon name="scissors" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'lasso' ? ' active' : ''}`}
-                title="Lasso select (move, resize, recolor, delete)"
-                aria-label="Lasso select"
-                aria-pressed={tool === 'lasso'}
-                data-testid="ink-nb-tool-lasso"
-                onClick={() => selectTool('lasso')}
-              >
-                <Icon name="lasso" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${tool === 'text' ? ' active' : ''}`}
-                title="Text box (Markdown, [[wikilinks]], #tags, Scribble)"
-                aria-label="Text box tool"
-                aria-pressed={tool === 'text'}
-                data-testid="ink-nb-tool-text"
-                onClick={() => selectTool('text')}
-              >
-                <span className="ink-nb-tool-text-glyph" aria-hidden="true">T</span>
-              </button>
-            </div>
+                <span className="ink-nb-toolbar-sep" aria-hidden="true" />
+                <div
+                  className="ink-nb-thickness-slots"
+                  role="group"
+                  aria-label={`${activeCustomTool === 'highlighter' ? 'Highlighter' : 'Pen'} thickness slots`}
+                  data-testid="ink-nb-thickness-slots"
+                >
+                  {([0, 1, 2] as const).map((idx) => {
+                    const mm = activeToolSlots.thicknessesMm[idx];
+                    const isActive = activeToolSlots.activeThicknessIndex === idx;
+                    const ratio = Math.max(
+                      0,
+                      Math.min(
+                        1,
+                        (mm - activeThicknessRange.minMm) /
+                          Math.max(0.01, activeThicknessRange.maxMm - activeThicknessRange.minMm),
+                      ),
+                    );
+                    const strokeW = 1.5 + ratio * 4.1;
+                    const circleR = 3.2 + ratio * 4.8;
+                    return (
+                      <button
+                        key={idx}
+                        ref={(el) => {
+                          thicknessSlotRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        className={`ink-nb-thickness-slot${isActive ? ' active' : ''}`}
+                        title={
+                          isActive
+                            ? `${formatThicknessMm(mm)} — click again to customize slot ${idx + 1}`
+                            : `Thickness slot ${idx + 1}: ${formatThicknessMm(mm)}`
+                        }
+                        aria-label={`${activeCustomTool === 'highlighter' ? 'Highlighter' : 'Pen'} thickness slot ${idx + 1} (${formatThicknessMm(mm)})`}
+                        aria-pressed={isActive}
+                        data-testid={`ink-nb-thickness-slot-${idx}`}
+                        data-thickness-mm={mm}
+                        onClick={(e) => handleThicknessSlotClick(idx, e.currentTarget)}
+                      >
+                        {activeCustomTool === 'highlighter' ? (
+                          <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+                            <circle cx="10" cy="10" r={circleR} fill="currentColor" />
+                          </svg>
+                        ) : (
+                          <svg width="20" height="16" viewBox="0 0 20 16" aria-hidden="true">
+                            <line
+                              x1="2.5"
+                              y1="8"
+                              x2="17.5"
+                              y2="8"
+                              stroke="currentColor"
+                              strokeWidth={strokeW}
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span className="ink-nb-toolbar-sep ink-nb-toolbar-sep--subtle" aria-hidden="true" />
+
+                <div
+                  className="ink-nb-color-slots"
+                  role="group"
+                  aria-label={`${activeCustomTool === 'highlighter' ? 'Highlighter' : 'Pen'} color slots`}
+                  data-testid="ink-nb-color-slots"
+                >
+                  {([0, 1, 2, 3] as const).map((idx) => {
+                    const hex = activeToolSlots.colors[idx];
+                    const isActive = activeToolSlots.activeColorIndex === idx;
+                    const light = isLightHexColor(hex);
+                    return (
+                      <button
+                        key={idx}
+                        ref={(el) => {
+                          colorSlotRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        className={`ink-nb-color-slot${isActive ? ' active' : ''}${light ? ' is-light' : ''}`}
+                        title={
+                          isActive
+                            ? `${hex} — click again to customize color slot ${idx + 1}`
+                            : `Color slot ${idx + 1} (${hex})`
+                        }
+                        aria-label={`${activeCustomTool === 'highlighter' ? 'Highlighter' : 'Pen'} color slot ${idx + 1} (${hex})`}
+                        aria-pressed={isActive}
+                        data-testid={`ink-nb-color-slot-${idx}`}
+                        data-color-hex={hex}
+                        onClick={(e) => handleColorSlotClick(idx, e.currentTarget)}
+                      >
+                        <span className="ink-nb-color-slot-fill" style={{ backgroundColor: hex }}>
+                          {isActive && (
+                            <svg
+                              className="ink-nb-color-slot-chevron"
+                              width="10"
+                              height="10"
+                              viewBox="0 0 10 10"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M2.2 3.7L5 6.5L7.8 3.7"
+                                fill="none"
+                                stroke={light ? '#111827' : '#ffffff'}
+                                strokeWidth="1.6"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {tool === 'text' && (
-              <div className="ink-nb-tool-group ink-nb-palette-group" data-testid="ink-nb-text-presets">
+              <div className="ink-nb-toolbar-slots" data-testid="ink-nb-text-presets">
+                <span className="ink-nb-toolbar-sep" aria-hidden="true" />
                 <div className="ink-nb-swatches" role="group" aria-label="Text box color presets">
                   {INK_TEXT_BOX_COLORS.map((c) => (
                     <button
@@ -2682,7 +2894,7 @@ export default function InkNotebookView({
                     <button
                       key={sz}
                       type="button"
-                      className={`notes-btn small ink-nb-width-btn${textFontSizePt === sz ? ' active' : ''}`}
+                      className={`ink-nb-tool-btn ink-nb-tool-btn--size${textFontSizePt === sz ? ' active' : ''}`}
                       title={`${sz} pt`}
                       aria-pressed={textFontSizePt === sz}
                       onClick={() => setTextFontSizePt(sz)}
@@ -2693,107 +2905,13 @@ export default function InkNotebookView({
                 </div>
               </div>
             )}
-
-            {showPaletteControls && (
-              <div className="ink-nb-tool-group ink-nb-palette-group">
-                <div className="ink-nb-swatches" role="group" aria-label="Color palette">
-                  {activeColorPalette.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className={`ink-nb-swatch${activeColor.toLowerCase() === c.hex.toLowerCase() ? ' active' : ''}`}
-                      style={{ backgroundColor: c.hex }}
-                      title={c.label}
-                      aria-label={c.label}
-                      aria-pressed={activeColor.toLowerCase() === c.hex.toLowerCase()}
-                      onClick={() => setActiveColor(c.hex)}
-                    />
-                  ))}
-                  <label className="ink-nb-custom-color" title="Custom color">
-                    <input
-                      type="color"
-                      aria-label="Custom ink color"
-                      value={activeColor}
-                      onChange={(e) => setActiveColor(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="ink-nb-widths" role="group" aria-label="Stroke width presets">
-                  {WIDTH_PRESET_KEYS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      className={`notes-btn small ink-nb-width-btn${activePreset === preset ? ' active' : ''}`}
-                      title={`${preset} (${activePresetsMap[preset]} pt)`}
-                      aria-pressed={activePreset === preset}
-                      onClick={() => setActivePreset(preset)}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="ink-nb-tool-group">
-              <button
-                type="button"
-                className="notes-btn small icon-only"
-                title="Undo (Ctrl/Cmd+Z)"
-                aria-label="Undo"
-                data-testid="ink-nb-undo"
-                disabled={!undoRedoState.canUndo}
-                onClick={handleUndo}
-              >
-                <Icon name="undo" size={14} />
-              </button>
-              <button
-                type="button"
-                className="notes-btn small icon-only"
-                title="Redo (Ctrl/Cmd+Shift+Z)"
-                aria-label="Redo"
-                data-testid="ink-nb-redo"
-                disabled={!undoRedoState.canRedo}
-                onClick={handleRedo}
-              >
-                <Icon name="redo" size={14} />
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${!touchDraw ? ' active' : ''}`}
-                title={
-                  touchDraw
-                    ? 'Touch draw enabled (finger draws; switch to Hand for links)'
-                    : 'Palm rejection on (Pencil writes; finger scrolls & taps PDF links)'
-                }
-                aria-pressed={!touchDraw}
-                data-testid="ink-nb-palm-toggle"
-                onClick={() => setTouchDraw((v) => !v)}
-              >
-                {touchDraw ? 'Touch draw' : 'Pencil only'}
-              </button>
-              <button
-                type="button"
-                className={`notes-btn small${shapeSnapEnabled ? ' active' : ''}`}
-                title={
-                  shapeSnapEnabled
-                    ? 'Shape snapping ON: hold pen at end of stroke to snap to line, rectangle, ellipse, or arrow'
-                    : 'Shape snapping OFF'
-                }
-                aria-pressed={shapeSnapEnabled}
-                data-testid="ink-nb-shape-snap-toggle"
-                onClick={() => setShapeSnapEnabled((v) => !v)}
-              >
-                Snap shapes
-              </button>
-            </div>
-          </>
+          </div>
         ) : (
-          /* Phone compact toggle for optional drawing */
-          <div className="ink-nb-tool-group">
+          /* Phone compact single-row controls */
+          <div className="ink-nb-toolbar-center">
             <button
               type="button"
-              className={`notes-btn small${phoneDrawBarOpen ? ' active' : ''}`}
+              className={`ink-nb-tool-btn ink-nb-tool-btn--pill${phoneDrawBarOpen ? ' active' : ''}`}
               aria-pressed={phoneDrawBarOpen}
               data-testid="ink-nb-phone-draw-toggle"
               onClick={() => {
@@ -2810,115 +2928,63 @@ export default function InkNotebookView({
                 });
               }}
             >
-              <Icon name="pen-tool" size={13} />
+              <Icon name="pen-tool" size={14} />
               <span>{phoneDrawBarOpen ? 'Done' : 'Draw'}</span>
+            </button>
+            <button
+              ref={stickersBtnRef}
+              type="button"
+              className={`ink-nb-tool-btn${stickerTrayOpen ? ' active' : ''}`}
+              title="Stickers tray"
+              aria-label="Stickers"
+              aria-pressed={stickerTrayOpen}
+              data-testid="ink-nb-stickers-btn"
+              onClick={() => {
+                setStickerTrayOpen((v) => !v);
+                setCalendarOpen(false);
+                setSearchOpen(false);
+              }}
+            >
+              <Icon name="sparkles" size={15} />
             </button>
           </div>
         )}
-
-        {/* Right side: Stickers + Calendar + Today + Export + Save Status */}
-        <div className="ink-nb-tool-group ink-nb-tool-group--right">
-          {(isPlanner || todayPage !== null) && (
-            <button
-              type="button"
-              className="notes-btn small"
-              title={isPlanner ? `Jump to today (${localTodayIso()})` : `Jump to today (Page ${todayPage})`}
-              data-testid="ink-nb-today-btn"
-              onClick={() => {
-                if (isPlanner) {
-                  navigateToDateKey(localTodayIso());
-                } else if (todayPage !== null) {
-                  scrollToPage(todayPage, { fromPage: currentPage });
-                }
-              }}
-            >
-              Today
-            </button>
-          )}
-          {dailyCrossLinks?.dailyNotePath && dailyCrossLinks.dailyNoteExists && onNavigateNote && (
-            <button
-              type="button"
-              className="notes-btn small"
-              title={`Open daily note: ${dailyCrossLinks.dailyNotePath}`}
-              data-testid="ink-nb-daily-link-btn"
-              onClick={() => onNavigateNote(dailyCrossLinks.dailyNotePath!)}
-            >
-              <Icon name="book" size={13} />
-              {isDesktop && <span>Daily note</span>}
-            </button>
-          )}
-          <button
-            type="button"
-            className={`notes-btn small${searchOpen ? ' active' : ''}`}
-            title="Search recognized handwriting in this notebook"
-            aria-pressed={searchOpen}
-            data-testid="ink-nb-search-btn"
-            onClick={() => {
-              setSearchOpen((v) => !v);
-              setStickerTrayOpen(false);
-              setCalendarOpen(false);
-            }}
-          >
-            <Icon name="search" size={13} />
-            {isDesktop && <span>Search</span>}
-          </button>
-          <button
-            ref={stickersBtnRef}
-            type="button"
-            className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
-            title="Stickers tray (tap once to place)"
-            aria-pressed={stickerTrayOpen}
-            data-testid="ink-nb-stickers-btn"
-            onClick={() => {
-              setStickerTrayOpen((v) => !v);
-              setCalendarOpen(false);
-              setSearchOpen(false);
-            }}
-          >
-            <Icon name="sparkles" size={13} />
-            {isDesktop && <span>Stickers</span>}
-          </button>
-          <button
-            ref={calendarBtnRef}
-            type="button"
-            className={`notes-btn small${calendarOpen ? ' active' : ''}`}
-            title="Planner calendar & page dates"
-            aria-pressed={calendarOpen}
-            data-testid="ink-nb-calendar-btn"
-            onClick={() => {
-              setCalendarOpen((v) => !v);
-              setStickerTrayOpen(false);
-              setSearchOpen(false);
-            }}
-          >
-            <Icon name="calendar" size={13} />
-            {isDesktop && <span>Calendar</span>}
-          </button>
-          <button
-            type="button"
-            className="notes-btn small"
-            title="Export flattened PDF or PNG"
-            data-testid="ink-nb-export-btn"
-            disabled={isPdf && !pdfDoc}
-            onClick={openExportDialog}
-          >
-            <Icon name="download" size={13} />
-            {isDesktop && <span>Export</span>}
-          </button>
-          <span
-            className={`ink-nb-save-pill state-${saveState}`}
-            role="status"
-            title={saveError ?? undefined}
-            data-testid="ink-nb-save-status"
-          >
-            {saveState === 'saving'
-              ? 'Saving…'
-              : saveState === 'error'
-                ? 'Save error'
-                : `${totalWrittenCount}p saved`}
-          </span>
-        </div>
       </div>
+
+      {/* Contextual Pen / Highlighter Thickness & Color Slot Popovers */}
+      {activeSlotPopover?.kind === 'thickness' && (
+        <InkThicknessPopover
+          open={true}
+          tool={activeSlotPopover.tool}
+          slotIndex={activeSlotPopover.slotIndex}
+          thicknessMm={toolSlots[activeSlotPopover.tool].thicknessesMm[activeSlotPopover.slotIndex]}
+          pageWidthPt={defaultWidthPt}
+          anchorRef={slotPopoverAnchorRef}
+          onChangeThickness={(nextMm) =>
+            mutateToolSlots((prev) =>
+              updateThicknessSlot(prev, activeSlotPopover.tool, activeSlotPopover.slotIndex, nextMm),
+            )
+          }
+          onClose={() => setActiveSlotPopover(null)}
+        />
+      )}
+
+      {activeSlotPopover?.kind === 'color' && (
+        <InkColorPopover
+          open={true}
+          tool={activeSlotPopover.tool}
+          slotIndex={activeSlotPopover.slotIndex}
+          color={toolSlots[activeSlotPopover.tool].colors[activeSlotPopover.slotIndex]}
+          history={toolSlots[activeSlotPopover.tool].colorHistory}
+          anchorRef={slotPopoverAnchorRef}
+          onSelectColor={(hex) =>
+            mutateToolSlots((prev) =>
+              updateColorSlot(prev, activeSlotPopover.tool, activeSlotPopover.slotIndex, hex),
+            )
+          }
+          onClose={() => setActiveSlotPopover(null)}
+        />
+      )}
 
       {/* Unconfirmed planner dates banner */}
       {!datesConfirmed && Object.keys(pageDates).length > 0 && !calendarOpen && (
@@ -2968,6 +3034,7 @@ export default function InkNotebookView({
         notebookPath={path}
         open={calendarOpen}
         anchorRef={calendarBtnRef}
+        fallbackAnchorRef={fabLauncherRef}
         pageCount={effectivePageCount}
         currentPage={currentPage}
         writtenPages={writtenPages}
@@ -3232,7 +3299,79 @@ export default function InkNotebookView({
             </div>
           )}
         </div>
+
+        {/* PA-302: Floating round Start-Menu launcher + horizontal slide-out action bar */}
+        <InkFloatingActionBar
+          open={fabOpen}
+          onToggleOpen={() => {
+            setFabOpen((v) => !v);
+            setActiveSlotPopover(null);
+            setStickerTrayOpen(false);
+          }}
+          onClose={() => setFabOpen(false)}
+          launcherRef={fabLauncherRef}
+          calendarBtnRef={calendarBtnRef}
+          showToday={isPlanner || todayPage !== null}
+          todayTitle={
+            isPlanner ? `Jump to today (${localTodayIso()})` : `Jump to today (Page ${todayPage})`
+          }
+          onJumpToday={() => {
+            if (isPlanner) {
+              navigateToDateKey(localTodayIso());
+            } else if (todayPage !== null) {
+              scrollToPage(todayPage, { fromPage: currentPage });
+            }
+          }}
+          showDailyNote={Boolean(
+            dailyCrossLinks?.dailyNotePath && dailyCrossLinks.dailyNoteExists && onNavigateNote,
+          )}
+          dailyNoteTitle={
+            dailyCrossLinks?.dailyNotePath
+              ? `Open daily note: ${dailyCrossLinks.dailyNotePath}`
+              : undefined
+          }
+          onOpenDailyNote={() => {
+            if (dailyCrossLinks?.dailyNotePath && onNavigateNote) {
+              onNavigateNote(dailyCrossLinks.dailyNotePath);
+            }
+          }}
+          searchOpen={searchOpen}
+          onToggleSearch={() => {
+            setSearchOpen((v) => !v);
+            setStickerTrayOpen(false);
+            setCalendarOpen(false);
+            setActiveSlotPopover(null);
+          }}
+          calendarOpen={calendarOpen}
+          onToggleCalendar={() => {
+            setCalendarOpen((v) => !v);
+            setStickerTrayOpen(false);
+            setSearchOpen(false);
+            setActiveSlotPopover(null);
+          }}
+          exportDisabled={isPdf && !pdfDoc}
+          onOpenExport={() => {
+            setActiveSlotPopover(null);
+            setStickerTrayOpen(false);
+            setCalendarOpen(false);
+            openExportDialog();
+          }}
+          showDrawToggles={isDesktop}
+          touchDraw={touchDraw}
+          onToggleTouchDraw={() => setTouchDraw((v) => !v)}
+          shapeSnapEnabled={shapeSnapEnabled}
+          onToggleShapeSnap={() => setShapeSnapEnabled((v) => !v)}
+        />
       </div>
+
+      {/* Bottom status bar controls: portal into NotesVaultPage .notes-status-bar-left when available */}
+      {statusBarLeftSlot
+        ? createPortal(statusBarControls, statusBarLeftSlot)
+        : (
+          <div className="ink-nb-status-bar-fallback" data-testid="ink-nb-status-bar-fallback">
+            {statusBarControls}
+          </div>
+        )}
 
       {/* Optional Phone bottom drawing bar */}
       {!isDesktop && phoneDrawBarOpen && (
@@ -3316,16 +3455,20 @@ export default function InkNotebookView({
           </button>
           {showPaletteControls && (
             <div className="ink-nb-swatches compact">
-              {activeColorPalette.slice(0, 4).map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`ink-nb-swatch tiny${activeColor.toLowerCase() === c.hex.toLowerCase() ? ' active' : ''}`}
-                  style={{ backgroundColor: c.hex }}
-                  aria-label={c.label}
-                  onClick={() => setActiveColor(c.hex)}
-                />
-              ))}
+              {([0, 1, 2, 3] as const).map((idx) => {
+                const hex = activeToolSlots.colors[idx];
+                const isActive = activeToolSlots.activeColorIndex === idx;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`ink-nb-swatch tiny${isActive ? ' active' : ''}`}
+                    style={{ backgroundColor: hex }}
+                    aria-label={`Color slot ${idx + 1} (${hex})`}
+                    onClick={() => mutateToolSlots((prev) => selectColorSlot(prev, activeCustomTool, idx))}
+                  />
+                );
+              })}
             </div>
           )}
         </div>
