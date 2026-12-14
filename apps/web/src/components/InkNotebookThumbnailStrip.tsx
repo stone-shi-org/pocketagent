@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   generatePaperPageSpec,
   generatePlannerPageSpec,
+  normalizeHiddenPdfPages,
   pageSizeForNotebookPage,
   paperTemplateForNotebookPage,
   parsePlannerDateKey,
@@ -26,7 +27,7 @@ import { renderTemplateDrawOpsToCanvas } from '../notes/template-renderer.js';
 
 const THUMB_WIDTH_PX = 104;
 const THUMB_ITEM_GAP_PX = 10;
-const THUMB_LABEL_H_PX = 20;
+const THUMB_LABEL_H_PX = 22;
 const PAPER_ACTIONS_H_PX = 24;
 
 export interface InkNotebookThumbnailStripProps {
@@ -43,6 +44,11 @@ export interface InkNotebookThumbnailStripProps {
   onToggleInkedOnly?: () => void;
   onSelectPage: (page: number) => void;
   onSelectDateKey?: (dateKey: string) => void;
+  /** PDF notebook view-only page hide/restore callbacks (underlying PDF is never modified). */
+  pdfBusy?: boolean;
+  onHidePdfPage?: (page: number) => void;
+  onRestorePdfPage?: (page: number) => void;
+  onRestoreAllPdfPages?: () => void;
   /** PA-300: Paper notebook page management callbacks. */
   paperBusy?: boolean;
   onAddPaperPage?: (afterPageId?: string) => void;
@@ -63,7 +69,10 @@ const PdfThumbnailItem = memo(function PdfThumbnailItem({
   dateBadge,
   pdfDoc,
   thumbCache,
+  canHide,
+  busy,
   onSelect,
+  onHide,
 }: {
   pageNumber: number;
   thumbWidthPx: number;
@@ -74,7 +83,10 @@ const PdfThumbnailItem = memo(function PdfThumbnailItem({
   dateBadge?: string | null;
   pdfDoc: PdfDocumentProxy | null;
   thumbCache: PdfCanvasLruCache;
+  canHide: boolean;
+  busy: boolean;
   onSelect: (page: number) => void;
+  onHide?: (page: number) => void;
 }): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -150,12 +162,9 @@ const PdfThumbnailItem = memo(function PdfThumbnailItem({
   }, [pdfDoc, pageNumber, thumbWidthPx, thumbCache]);
 
   return (
-    <button
-      type="button"
-      className={`ink-nb-thumb-item${isCurrent ? ' active' : ''}`}
+    <div
+      className={`ink-nb-thumb-item ink-nb-thumb-item--pdf${isCurrent ? ' active' : ''}`}
       data-thumb-page={pageNumber}
-      aria-current={isCurrent ? 'page' : undefined}
-      onClick={() => onSelect(pageNumber)}
       style={{
         position: 'absolute',
         top: `${topPx}px`,
@@ -164,20 +173,46 @@ const PdfThumbnailItem = memo(function PdfThumbnailItem({
         height: `${thumbHeightPx + THUMB_LABEL_H_PX}px`,
       }}
     >
-      <div
-        className="ink-nb-thumb-frame"
-        style={{ width: `${thumbWidthPx}px`, height: `${thumbHeightPx}px` }}
+      <button
+        type="button"
+        className="ink-nb-thumb-select"
+        aria-label={`Go to page ${pageNumber}`}
+        aria-current={isCurrent ? 'page' : undefined}
+        onClick={() => onSelect(pageNumber)}
       >
-        <canvas ref={canvasRef} className="ink-nb-thumb-canvas" />
-        {hasInk && (
-          <span className="ink-nb-thumb-ink-dot" title="Page has ink strokes" aria-label="Has ink" />
+        <div
+          className="ink-nb-thumb-frame"
+          style={{ width: `${thumbWidthPx}px`, height: `${thumbHeightPx}px` }}
+        >
+          <canvas ref={canvasRef} className="ink-nb-thumb-canvas" />
+          {hasInk && (
+            <span className="ink-nb-thumb-ink-dot" title="Page has ink strokes" aria-label="Has ink" />
+          )}
+        </div>
+      </button>
+      <div className="ink-nb-thumb-footer">
+        <span className="ink-nb-thumb-label">
+          {pageNumber}
+          {dateBadge ? ` · ${dateBadge}` : ''}
+        </span>
+        {onHide && (
+          <button
+            type="button"
+            className="ink-nb-thumb-remove"
+            title="Remove page from ink view (PDF unchanged)"
+            aria-label={`Remove page ${pageNumber} from view`}
+            data-testid={`ink-nb-pdf-page-del-${pageNumber}`}
+            disabled={busy || !canHide}
+            onClick={(e) => {
+              e.stopPropagation();
+              onHide(pageNumber);
+            }}
+          >
+            ×
+          </button>
         )}
       </div>
-      <span className="ink-nb-thumb-label">
-        {pageNumber}
-        {dateBadge ? ` · ${dateBadge}` : ''}
-      </span>
-    </button>
+    </div>
   );
 });
 
@@ -226,6 +261,10 @@ export function InkNotebookThumbnailStrip({
   onToggleInkedOnly,
   onSelectPage,
   onSelectDateKey,
+  pdfBusy = false,
+  onHidePdfPage,
+  onRestorePdfPage,
+  onRestoreAllPdfPages,
   paperBusy = false,
   onAddPaperPage,
   onDuplicatePaperPage,
@@ -487,7 +526,7 @@ export function InkNotebookThumbnailStrip({
   }
 
   // -------------------------------------------------------------------------
-  // PDF-backed notebook thumbnail strip (PA-296..PA-299 unchanged)
+  // PDF-backed notebook thumbnail strip (supports non-destructive view-only hide/restore)
   return (
     <PdfThumbnailStripBody
       scrollRef={scrollRef}
@@ -498,8 +537,12 @@ export function InkNotebookThumbnailStrip({
       writtenPages={writtenPages}
       inkedOnly={inkedOnly}
       pageDates={pageDates}
+      busy={pdfBusy}
       onToggleInkedOnly={onToggleInkedOnly}
       onSelectPage={onSelectPage}
+      onHidePdfPage={onHidePdfPage}
+      onRestorePdfPage={onRestorePdfPage}
+      onRestoreAllPdfPages={onRestoreAllPdfPages}
     />
   );
 }
@@ -513,8 +556,12 @@ function PdfThumbnailStripBody({
   writtenPages,
   inkedOnly,
   pageDates,
+  busy,
   onToggleInkedOnly,
   onSelectPage,
+  onHidePdfPage,
+  onRestorePdfPage,
+  onRestoreAllPdfPages,
 }: {
   scrollRef: React.MutableRefObject<HTMLDivElement | null>;
   thumbCache: PdfCanvasLruCache;
@@ -524,13 +571,38 @@ function PdfThumbnailStripBody({
   writtenPages: ReadonlySet<number>;
   inkedOnly: boolean;
   pageDates?: Readonly<Record<string, InkNotebookPageDate>>;
+  busy: boolean;
   onToggleInkedOnly?: () => void;
   onSelectPage: (page: number) => void;
+  onHidePdfPage?: (page: number) => void;
+  onRestorePdfPage?: (page: number) => void;
+  onRestoreAllPdfPages?: () => void;
 }): JSX.Element {
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+
+  const hiddenPages = useMemo(
+    () => normalizeHiddenPdfPages(background.hiddenPages, background.pageCount),
+    [background.hiddenPages, background.pageCount],
+  );
+  const hiddenSet = useMemo(() => new Set(hiddenPages), [hiddenPages]);
+  const visibleTotalCount = Math.max(0, background.pageCount - hiddenSet.size);
+  const visibleWrittenCount = useMemo(() => {
+    let n = 0;
+    for (const p of writtenPages) {
+      if (!hiddenSet.has(p)) n += 1;
+    }
+    return n;
+  }, [writtenPages, hiddenSet]);
+
+  useEffect(() => {
+    if (hiddenPages.length === 0) setHiddenOpen(false);
+  }, [hiddenPages.length]);
+
   const layout = useMemo(() => {
     const items: Array<{ page: number; top: number; height: number; thumbH: number; dateBadge: string | null }> = [];
     let y = 8;
     for (let p = 1; p <= background.pageCount; p++) {
+      if (hiddenSet.has(p)) continue;
       if (inkedOnly && !writtenPages.has(p)) continue;
       const [wPt, hPt] = pageSizeForNotebookPage(background, p);
       const thumbH = Math.max(48, Math.min(156, Math.round((hPt / Math.max(1, wPt)) * THUMB_WIDTH_PX)));
@@ -541,7 +613,7 @@ function PdfThumbnailStripBody({
       y += itemH + THUMB_ITEM_GAP_PX;
     }
     return { items, totalHeight: y + 8 };
-  }, [background, inkedOnly, writtenPages, pageDates]);
+  }, [background, hiddenSet, inkedOnly, writtenPages, pageDates]);
 
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
@@ -598,17 +670,66 @@ function PdfThumbnailStripBody({
       aria-label="Page thumbnails"
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
-      {onToggleInkedOnly && (
+      {(onToggleInkedOnly || hiddenPages.length > 0) && (
         <div className="ink-nb-thumb-filter">
-          <button
-            type="button"
-            className={`notes-btn small${inkedOnly ? ' active' : ''}`}
-            data-testid="ink-nb-inked-only-toggle"
-            aria-pressed={inkedOnly}
-            onClick={onToggleInkedOnly}
-          >
-            Inked only ({writtenPages.size})
-          </button>
+          {onToggleInkedOnly && (
+            <button
+              type="button"
+              className={`notes-btn small${inkedOnly ? ' active' : ''}`}
+              data-testid="ink-nb-inked-only-toggle"
+              aria-pressed={inkedOnly}
+              onClick={onToggleInkedOnly}
+            >
+              Inked only ({visibleWrittenCount})
+            </button>
+          )}
+          {hiddenPages.length > 0 && (
+            <button
+              type="button"
+              className={`notes-btn small${hiddenOpen ? ' active' : ''}`}
+              data-testid="ink-nb-hidden-pages-toggle"
+              aria-expanded={hiddenOpen}
+              onClick={() => setHiddenOpen((v) => !v)}
+            >
+              Removed ({hiddenPages.length})
+            </button>
+          )}
+        </div>
+      )}
+      {hiddenOpen && hiddenPages.length > 0 && (
+        <div className="ink-nb-hidden-panel" data-testid="ink-nb-hidden-pages-panel">
+          <div className="ink-nb-hidden-panel-head">
+            <span>Removed from view</span>
+            {onRestoreAllPdfPages && (
+              <button
+                type="button"
+                className="notes-btn small"
+                data-testid="ink-nb-restore-all-pages"
+                disabled={busy}
+                onClick={onRestoreAllPdfPages}
+              >
+                Restore all
+              </button>
+            )}
+          </div>
+          <div className="ink-nb-hidden-list">
+            {hiddenPages.map((p) => (
+              <div key={p} className="ink-nb-hidden-row">
+                <span>Page {p}</span>
+                {onRestorePdfPage && (
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    data-testid={`ink-nb-restore-page-${p}`}
+                    disabled={busy}
+                    onClick={() => onRestorePdfPage(p)}
+                  >
+                    Restore
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
       {inkedOnly && layout.items.length === 0 ? (
@@ -627,7 +748,10 @@ function PdfThumbnailStripBody({
               dateBadge={item.dateBadge}
               pdfDoc={pdfDoc}
               thumbCache={thumbCache}
+              canHide={visibleTotalCount > 1}
+              busy={busy}
               onSelect={onSelectPage}
+              onHide={onHidePdfPage}
             />
           ))}
         </div>

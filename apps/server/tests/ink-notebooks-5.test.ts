@@ -39,6 +39,7 @@ import {
   type InkNotebookStroke,
   type InkNotebookTextBox,
   type ManagePaperNotebookPagesResponse,
+  type ManagePdfNotebookPagesResponse,
   type NotebookDailyCrossLinksResponse,
   type NotebookLayoutResponse,
   type NoteVaultInfo,
@@ -2024,6 +2025,143 @@ describe('PA-300 (Ink notebooks 5): generated planner templates, blank/paper not
       const bgStatus = syncBgConflict.json<TriggerVaultSyncResponse>().syncStatus;
       expect(bgStatus.state).toBe('conflict');
       expect(bgStatus.paused).toBe(true);
+    });
+
+    it('hides and restores PDF notebook pages in view without modifying the PDF file or page ink', async () => {
+      const dataDir = makeIsolatedDataDir();
+      const t = await createTestApp({ POCKETAGENT_DATA_DIR: dataDir });
+      cleanups.push(() => t.cleanup());
+
+      const vaultRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/notes/vaults',
+        headers: authHeaders(t.cookie),
+        payload: { mode: 'new', parentDir: t.workspaceRoot, folderName: 'pdf-hide-vault', name: 'PDF Hide Test Vault' },
+      });
+      expect(vaultRes.statusCode).toBe(201);
+      const vault = vaultRes.json<NoteVaultInfo>();
+
+      const pdfBytes = await createSamplePdfBytes([
+        [612, 792],
+        [612, 792],
+        [612, 792],
+      ]);
+      const impRes = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/import-pdf?name=Deck&pdfName=deck.pdf`,
+        headers: { cookie: t.cookie, 'content-type': 'application/pdf' },
+        payload: Buffer.from(pdfBytes),
+      });
+      expect(impRes.statusCode).toBe(201);
+      const created = impRes.json<InkNotebookCreateResponse>();
+      const nbPath = created.notebook.path;
+      const pdfAbsPath = path.join(vault.path, created.pdfPath!);
+      const origPdfBytes = fs.readFileSync(pdfAbsPath);
+
+      // Write ink on page 2 before hiding it
+      const saveP2 = await t.app.inject({
+        method: 'PUT',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page`,
+        headers: authHeaders(t.cookie),
+        payload: {
+          path: nbPath,
+          page: 2,
+          baseVersion: null,
+          data: {
+            ...makePageData({ page: 2, widthPt: 612, heightPt: 792 }),
+            textBoxes: [makeTextBox('tb_hide_p2', 'Preserved note on hidden page 2')],
+          },
+        },
+      });
+      expect(saveP2.statusCode).toBe(200);
+
+      // Hide page 2 and page 3
+      const hide2 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pdf-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, action: { op: 'hide', page: 2 } },
+      });
+      expect(hide2.statusCode).toBe(200);
+      expect(hide2.json<ManagePdfNotebookPagesResponse>().background.hiddenPages).toEqual([2]);
+
+      const hide3 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pdf-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, action: { op: 'hide', page: 3 } },
+      });
+      expect(hide3.statusCode).toBe(200);
+      expect(hide3.json<ManagePdfNotebookPagesResponse>().background.hiddenPages).toEqual([2, 3]);
+
+      // Refuses hiding the last remaining visible page (page 1)
+      const hideLast = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pdf-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, action: { op: 'hide', page: 1 } },
+      });
+      expect(hideLast.statusCode).toBe(400);
+
+      // Underlying PDF bytes and page 2 ink JSON remain completely untouched
+      expect(Buffer.compare(fs.readFileSync(pdfAbsPath), origPdfBytes)).toBe(0);
+      const readP2 = await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/page?path=${encodeURIComponent(nbPath)}&page=2`,
+        headers: authHeaders(t.cookie),
+      });
+      expect(readP2.statusCode).toBe(200);
+      expect(readP2.json<{ exists: boolean }>().exists).toBe(true);
+
+      // Manifest frontmatter parses hiddenPages back cleanly
+      const mdAfterHide = fs.readFileSync(path.join(vault.path, nbPath), 'utf8');
+      const parsedAfterHide = parseInkNotebookFrontmatter(mdAfterHide, nbPath);
+      expect(parsedAfterHide.ok).toBe(true);
+      if (parsedAfterHide.ok && parsedAfterHide.metadata.background.kind === 'pdf') {
+        expect(parsedAfterHide.metadata.background.hiddenPages).toEqual([2, 3]);
+      }
+
+      // 3-way manifest merge combines disjoint hiddenPages edits cleanly
+      const baseMd = createInkNotebookMarkdown({
+        title: 'Deck',
+        background: { kind: 'pdf', file: 'deck.pdf', pageCount: 4, defaultSize: [612, 792], hiddenPages: [2] },
+      });
+      const oursMd = createInkNotebookMarkdown({
+        title: 'Deck',
+        background: { kind: 'pdf', file: 'deck.pdf', pageCount: 4, defaultSize: [612, 792], hiddenPages: [3] },
+      });
+      const theirsMd = createInkNotebookMarkdown({
+        title: 'Deck',
+        background: { kind: 'pdf', file: 'deck.pdf', pageCount: 4, defaultSize: [612, 792], hiddenPages: [2, 4] },
+      });
+      const merged = mergeInkNotebookManifests({ baseRaw: baseMd, oursRaw: oursMd, theirsRaw: theirsMd });
+      expect(merged.ok).toBe(true);
+      if (merged.ok) {
+        const mergedFm = parseInkNotebookFrontmatter(merged.serialized, nbPath);
+        expect(mergedFm.ok).toBe(true);
+        if (mergedFm.ok && mergedFm.metadata.background.kind === 'pdf') {
+          expect(mergedFm.metadata.background.hiddenPages).toEqual([3, 4]);
+        }
+      }
+
+      // Restore single page (2), then restore_all
+      const restore2 = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pdf-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, action: { op: 'restore', page: 2 } },
+      });
+      expect(restore2.statusCode).toBe(200);
+      expect(restore2.json<ManagePdfNotebookPagesResponse>().background.hiddenPages).toEqual([3]);
+
+      const restoreAll = await t.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/notebooks/manage-pdf-pages`,
+        headers: authHeaders(t.cookie),
+        payload: { path: nbPath, action: { op: 'restore_all' } },
+      });
+      expect(restoreAll.statusCode).toBe(200);
+      expect(restoreAll.json<ManagePdfNotebookPagesResponse>().background.hiddenPages).toBeUndefined();
     });
   });
 });

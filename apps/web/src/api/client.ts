@@ -277,6 +277,8 @@ import type {
   InkNotebookPagesListResponse,
   ManagePaperNotebookPagesRequest,
   ManagePaperNotebookPagesResponse,
+  ManagePdfNotebookPagesRequest,
+  ManagePdfNotebookPagesResponse,
   SaveInkNotebookPageRequest,
   SaveInkNotebookPageResponse,
   DetectNotebookDatesRequest,
@@ -2716,6 +2718,16 @@ export function createApiClient(endpoint: HostEndpoint) {
     managePaperNotebookPages: (id: string, body: ManagePaperNotebookPagesRequest) =>
       request<ManagePaperNotebookPagesResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/manage-pages`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /** Hide or restore pages in a PDF-backed ink notebook view without modifying the underlying PDF. */
+    managePdfNotebookPages: (id: string, body: ManagePdfNotebookPagesRequest) =>
+      request<ManagePdfNotebookPagesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/notebooks/manage-pdf-pages`,
         {
           method: 'POST',
           body: JSON.stringify(body),

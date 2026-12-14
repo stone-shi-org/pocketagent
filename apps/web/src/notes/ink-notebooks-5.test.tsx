@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -12,6 +14,7 @@ import { hostEndpoint } from '../api/host.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { InkNotebookCalendarDrawer } from '../components/InkNotebookCalendarDrawer.js';
 import { InkNotebookPageSurface } from '../components/InkNotebookPageSurface.js';
+import { InkNotebookThumbnailStrip } from '../components/InkNotebookThumbnailStrip.js';
 import { submitCreateNotebookPayload } from '../components/NewNotebookDialog.js';
 import {
   applyNotebookPartialErase,
@@ -425,6 +428,50 @@ describe('PA-300 Web: shape snapping, editable snapped strokes, generated planne
         />,
       );
       expect(paperHtml).toContain('data-page-key="p_sample"');
+    });
+
+    it('constrains and clips the custom color picker input inside the ink notebook toolbar', () => {
+      const cssPath = path.resolve(import.meta.dirname, '../styles.css');
+      const css = fs.readFileSync(cssPath, 'utf8');
+      const labelBlock = css.match(/\.ink-nb-custom-color\s*\{[^}]*\}/)?.[0] ?? '';
+      const inputBlock =
+        css.match(/\.ink-nb-custom-color\s+input\[type='color'\]\s*\{[^}]*\}/)?.[0] ?? '';
+
+      expect(labelBlock).toContain('overflow: hidden;');
+      expect(inputBlock).toContain('width: 100%;');
+      expect(inputBlock).toContain('height: 100%;');
+      expect(inputBlock).toContain('border: 0;');
+      expect(css).toContain(".ink-nb-custom-color input[type='color']::-webkit-color-swatch-wrapper");
+    });
+
+    it('renders PDF thumbnail strip without hidden pages and exposes remove/restore controls', () => {
+      const html = renderToStaticMarkup(
+        <InkNotebookThumbnailStrip
+          background={{
+            kind: 'pdf',
+            file: 'deck.pdf',
+            pageCount: 3,
+            defaultSize: [612, 792],
+            hiddenPages: [2],
+          }}
+          pdfDoc={null}
+          currentPage={1}
+          writtenPages={new Set([1, 2])}
+          onToggleInkedOnly={vi.fn()}
+          onSelectPage={vi.fn()}
+          onHidePdfPage={vi.fn()}
+          onRestorePdfPage={vi.fn()}
+          onRestoreAllPdfPages={vi.fn()}
+        />,
+      );
+      expect(html).toContain('data-thumb-page="1"');
+      expect(html).not.toContain('data-thumb-page="2"');
+      expect(html).toContain('data-thumb-page="3"');
+      expect(html).toContain('data-testid="ink-nb-pdf-page-del-1"');
+      expect(html).toContain('data-testid="ink-nb-pdf-page-del-3"');
+      expect(html).toContain('data-testid="ink-nb-hidden-pages-toggle"');
+      expect(html).toContain('Removed (1)');
+      expect(html).toContain('Inked only (1)');
     });
   });
 });

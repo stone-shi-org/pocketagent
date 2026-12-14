@@ -147,22 +147,30 @@ export function RegisteredNoteViewHost({
     </NoteViewErrorBoundary>
   );
 
+  const fullBleed = Boolean(registration.fullBleed);
+
   return (
-    <div className="notes-custom-view-host" data-note-view-id={registration.id}>
-      <div className="notes-custom-view-bar">
-        <span className="notes-custom-view-label">{registration.label}</span>
-        <div className="notes-custom-view-actions" role="group" aria-label="View mode">
-          <button type="button" className="notes-btn small active" aria-pressed="true">
-            {registration.label}
-          </button>
-          <button type="button" className="notes-btn small" onClick={onShowMarkdown}>
-            Markdown
-          </button>
-          <button type="button" className="notes-btn small" onClick={onShowSource}>
-            Source
-          </button>
+    <div
+      className={`notes-custom-view-host${fullBleed ? ' notes-custom-view-host--fullbleed' : ''}`}
+      data-note-view-id={registration.id}
+      data-full-bleed={fullBleed ? 'true' : undefined}
+    >
+      {!fullBleed && (
+        <div className="notes-custom-view-bar">
+          <span className="notes-custom-view-label">{registration.label}</span>
+          <div className="notes-custom-view-actions" role="group" aria-label="View mode">
+            <button type="button" className="notes-btn small active" aria-pressed="true">
+              {registration.label}
+            </button>
+            <button type="button" className="notes-btn small" onClick={onShowMarkdown}>
+              Markdown
+            </button>
+            <button type="button" className="notes-btn small" onClick={onShowSource}>
+              Source
+            </button>
+          </div>
         </div>
-      </div>
+      )}
       {registration.formatVersion && stamp ? (
         <FormatCompatibilityGate
           formatId={registration.formatVersion.formatId}

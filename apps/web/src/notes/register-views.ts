@@ -153,6 +153,7 @@ export function registerBuiltInNoteViews(): void {
     id: 'ink-notebook',
     label: 'Notebook',
     priority: 26,
+    fullBleed: true,
     match: {
       kind: 'extension',
       extensions: INK_NOTEBOOK_EXTENSIONS,

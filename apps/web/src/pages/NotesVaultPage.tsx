@@ -7659,8 +7659,12 @@ export function NotesVaultPage({
             ) : doc ? (
               <>
                 {(() => {
+                  const isFullBleedCustomView = Boolean(matchedNoteView?.fullBleed && !customViewBypass);
                   const readPane = hasReadPane ? (
-                <div ref={readerScrollRef} className="notes-reader-scroll">
+                <div
+                  ref={readerScrollRef}
+                  className={`notes-reader-scroll${isFullBleedCustomView ? ' notes-reader-scroll--fullbleed' : ''}`}
+                >
                   {matchedNoteView && !customViewBypass ? (
                     <RegisteredNoteViewHost
                       registry={defaultNoteViewRegistry}

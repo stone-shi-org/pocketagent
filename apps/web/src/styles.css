@@ -15556,6 +15556,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   gap: 12px;
 }
 
+.notes-custom-view-host--fullbleed {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  gap: 0;
+}
+
 .notes-custom-view-bar {
   display: flex;
   align-items: center;
@@ -15628,6 +15635,14 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   width: 100%;
   max-width: 100%;
   box-sizing: border-box;
+}
+
+.notes-reader-scroll.notes-reader-scroll--fullbleed,
+.notes-split-pane-body .notes-reader-scroll.notes-reader-scroll--fullbleed {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
 }
 
 .notes-properties-card {
@@ -31436,10 +31451,11 @@ mark.notes-find-mark--active,
 .ink-nb-view {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 150px);
-  min-height: 480px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
   overflow: hidden;
   background: var(--bg);
 }
@@ -31495,7 +31511,8 @@ input.ink-nb-page-input {
 }
 
 .ink-nb-palette-group {
-  padding: 0 4px;
+  padding: 0 6px;
+  gap: 6px;
   border-left: 1px solid var(--border);
   border-right: 1px solid var(--border);
 }
@@ -31507,6 +31524,7 @@ input.ink-nb-page-input {
 }
 
 .ink-nb-swatch {
+  flex: 0 0 auto;
   width: 18px;
   height: 18px;
   padding: 0;
@@ -31526,14 +31544,57 @@ input.ink-nb-page-input {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
+/* Clip and size the native color input inside its 22x22 label; without this,
+   browsers render the input at its default UA size (~44x23px) overflowing
+   out of the label and underneath the adjacent width preset buttons. */
 .ink-nb-custom-color {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
   width: 22px;
   height: 22px;
   padding: 0;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   background: transparent;
+  overflow: hidden;
   cursor: pointer;
+}
+
+.ink-nb-custom-color:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.ink-nb-custom-color input[type='color'] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ink-nb-custom-color input[type='color']::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.ink-nb-custom-color input[type='color']::-webkit-color-swatch {
+  border: 0;
+  border-radius: 0;
+}
+
+.ink-nb-custom-color input[type='color']::-moz-color-swatch {
+  border: 0;
+  border-radius: 0;
 }
 
 .ink-nb-widths {
@@ -31613,6 +31674,66 @@ input.ink-nb-page-input {
 .ink-nb-thumb-item.active {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.ink-nb-thumb-item--pdf {
+  width: auto;
+  padding: 4px;
+  gap: 2px;
+  cursor: default;
+}
+
+.ink-nb-thumb-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ink-nb-thumb-select:hover:not(:disabled) {
+  border-color: transparent;
+}
+
+.ink-nb-thumb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 104px;
+  min-height: 18px;
+}
+
+.ink-nb-thumb-footer .ink-nb-thumb-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ink-nb-thumb-remove {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ink-nb-thumb-remove:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg));
 }
 
 .ink-nb-thumb-frame {
@@ -31842,14 +31963,6 @@ input.ink-nb-page-input {
 }
 
 @media (max-width: 640px) {
-  .ink-nb-view {
-    height: calc(100dvh - 205px);
-    min-height: 360px;
-    border-radius: 0;
-    border-left: none;
-    border-right: none;
-  }
-
   .ink-nb-thumb-strip {
     position: absolute;
     top: 0;
@@ -32057,12 +32170,57 @@ input.ink-nb-page-input {
 }
 
 .ink-nb-thumb-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   position: sticky;
   top: 0;
   z-index: 2;
   background: var(--bg);
+}
+
+.ink-nb-hidden-panel {
+  margin: 6px 2px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ink-nb-hidden-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.ink-nb-hidden-panel .notes-btn.small {
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+
+.ink-nb-hidden-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.ink-nb-hidden-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--text);
 }
 
 .ink-nb-thumb-empty,

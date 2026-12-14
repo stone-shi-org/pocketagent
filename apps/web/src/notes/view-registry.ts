@@ -135,6 +135,11 @@ export interface NoteViewRegistration {
   match: NoteViewMatch;
   /** Higher priority wins when multiple views match; defaults to frontmatter=20, extension=10. */
   priority?: number;
+  /**
+   * When true, omit the generic View/Markdown/Source header bar and outer reader
+   * padding so the view fills 100% of the note area edge-to-edge (e.g. Ink Notebook).
+   */
+  fullBleed?: boolean;
   /** Optional PocketAgent two-version format stamp config (omitted for borrowed plugin formats). */
   formatVersion?: NoteFormatVersionSpec;
   /** Lazy component loader (`() => import('./MyView.js')`). */

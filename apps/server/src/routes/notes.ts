@@ -18,6 +18,7 @@ import {
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   ManagePaperNotebookPagesRequest,
+  ManagePdfNotebookPagesRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteRenamePreviewRequest,
@@ -1441,6 +1442,24 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await app.pocket.notesInkNotebooks.managePaperNotebookPages(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PDF-backed ink notebook view-only page hide / restore ----
+  app.post('/api/notes/vaults/:id/notebooks/manage-pdf-pages', async (request, reply) => {
+    if (refuseDisallowedAnnotationPrincipal(request, reply)) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ManagePdfNotebookPagesRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid manage-pdf-pages body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesInkNotebooks.managePdfNotebookPages(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

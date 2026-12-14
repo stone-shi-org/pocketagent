@@ -18,6 +18,7 @@ import {
   INK_TEXT_BOX_COLORS,
   INK_TEXT_BOX_FONT_SIZES,
   inkNotebookDirRelPath,
+  normalizeHiddenPdfPages,
   pageSizeForNotebookPage,
   paperTemplateForNotebookPage,
   parseInkNotebookFrontmatter,
@@ -29,6 +30,7 @@ import {
   type InkNotebookPageData,
   type InkNotebookPageDate,
   type InkNotebookPaperBackground,
+  type InkNotebookPdfBackground,
   type InkNotebookRectPt,
   type InkNotebookSticker,
   type InkNotebookStroke,
@@ -38,6 +40,7 @@ import {
   type InkRecognitionStatusResponse,
   type InkRecognizedGroupDto,
   type ManagePaperNotebookPagesAction,
+  type ManagePdfNotebookPagesAction,
   type NotebookDailyCrossLinksResponse,
   type NoteSearchHit,
   type PlannerTemplateLink,
@@ -127,6 +130,22 @@ function localTodayIso(): string {
   return `${String(now.getFullYear()).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
+function findNearestVisiblePdfPage(
+  target: number,
+  pageCount: number,
+  hidden: ReadonlySet<number>,
+): number {
+  const clamped = Math.max(1, Math.min(Math.max(1, pageCount), Math.trunc(target)));
+  if (!hidden.has(clamped)) return clamped;
+  for (let p = clamped + 1; p <= pageCount; p++) {
+    if (!hidden.has(p)) return p;
+  }
+  for (let p = clamped - 1; p >= 1; p--) {
+    if (!hidden.has(p)) return p;
+  }
+  return clamped;
+}
+
 export default function InkNotebookView({
   vaultId,
   path,
@@ -151,20 +170,34 @@ export default function InkNotebookView({
   );
   const manifestBackground = parsedManifest.ok ? parsedManifest.metadata.background : null;
   const [paperBgOverride, setPaperBgOverride] = useState<InkNotebookPaperBackground | null>(null);
+  const [pdfBgOverride, setPdfBgOverride] = useState<InkNotebookPdfBackground | null>(null);
   useEffect(() => {
     setPaperBgOverride(null);
+    setPdfBgOverride(null);
   }, [content, path]);
 
   const background = useMemo(() => {
     if (manifestBackground?.kind === 'paper' && paperBgOverride) {
       return paperBgOverride;
     }
+    if (manifestBackground?.kind === 'pdf' && pdfBgOverride) {
+      return pdfBgOverride;
+    }
     return manifestBackground;
-  }, [manifestBackground, paperBgOverride]);
+  }, [manifestBackground, paperBgOverride, pdfBgOverride]);
 
   const isPlanner = background?.kind === 'planner';
   const isPaper = background?.kind === 'paper';
   const isPdf = background?.kind === 'pdf';
+  const hiddenPdfPages = useMemo(
+    () =>
+      background?.kind === 'pdf'
+        ? normalizeHiddenPdfPages(background.hiddenPages, background.pageCount)
+        : [],
+    [background],
+  );
+  const hiddenPdfPagesSet = useMemo(() => new Set(hiddenPdfPages), [hiddenPdfPages]);
+  const [pdfPageBusy, setPdfPageBusy] = useState(false);
   const backgroundPath = parsedManifest.ok ? parsedManifest.backgroundPath : null;
   const pageDates: Readonly<Record<string, InkNotebookPageDate>> = useMemo(
     () => (parsedManifest.ok && parsedManifest.metadata.pageDates ? parsedManifest.metadata.pageDates : {}),
@@ -793,6 +826,7 @@ export default function InkNotebookView({
     }
 
     for (let p = 1; p <= effectivePageCount; p++) {
+      if (hiddenPdfPagesSet.has(p)) continue;
       if (inkedOnly && !writtenPages.has(p)) continue;
       const [wPt, hPt] = pageSizeForNotebookPage(background, p);
       // At zoom=1.0, each page fits comfortably inside the viewport width (capped at 1100px on wide monitors).
@@ -814,7 +848,7 @@ export default function InkNotebookView({
     }
 
     return { items, totalHeight: y, maxWidthPx: maxW };
-  }, [background, plannerSpec, effectivePageCount, viewportSize.width, zoom, inkedOnly, writtenPages, writtenPageKeys]);
+  }, [background, plannerSpec, effectivePageCount, viewportSize.width, zoom, inkedOnly, writtenPages, writtenPageKeys, hiddenPdfPagesSet]);
 
   const visiblePages = useMemo(() => {
     const arr = layout.items;
@@ -965,7 +999,10 @@ export default function InkNotebookView({
 
   const scrollToPage = useCallback(
     (targetPage: number, opts?: { recordHistory?: boolean; fromPage?: number }) => {
-      const clamped = Math.max(1, Math.min(Math.max(1, effectivePageCount), Math.trunc(targetPage)));
+      const clampedRaw = Math.max(1, Math.min(Math.max(1, effectivePageCount), Math.trunc(targetPage)));
+      const clamped = isPdf
+        ? findNearestVisiblePdfPage(clampedRaw, effectivePageCount, hiddenPdfPagesSet)
+        : clampedRaw;
       if (inkedOnly && !writtenPages.has(clamped)) {
         setInkedOnly(false);
       }
@@ -983,7 +1020,7 @@ export default function InkNotebookView({
         });
       }
     },
-    [effectivePageCount, layout.items, inkedOnly, writtenPages],
+    [effectivePageCount, isPdf, hiddenPdfPagesSet, layout.items, inkedOnly, writtenPages],
   );
 
   // PA-297: Resolve date mapping -> page number helper (prefers day pages)
@@ -995,6 +1032,7 @@ export default function InkNotebookView({
       for (const [pKey, pd] of Object.entries(pageDates)) {
         const pNum = Number(pKey);
         if (!Number.isInteger(pNum) || pNum < 1) continue;
+        if (isPdf && hiddenPdfPagesSet.has(pNum)) continue;
         const matches =
           pd.date === isoDate ||
           Boolean(pd.startDate && pd.endDate && isoDate >= pd.startDate && isoDate <= pd.endDate);
@@ -1007,7 +1045,7 @@ export default function InkNotebookView({
       }
       return bestPage;
     },
-    [pageDates],
+    [pageDates, isPdf, hiddenPdfPagesSet],
   );
 
   const todayPage = useMemo(() => findPageForDate(localTodayIso()), [findPageForDate]);
@@ -1124,6 +1162,44 @@ export default function InkNotebookView({
     },
     [api, background, currentPage, onReloadNote, path, vaultId],
   );
+
+  // PDF notebook view-only page hide/restore helper (never modifies the underlying PDF)
+  const runPdfPageAction = useCallback(
+    async (action: ManagePdfNotebookPagesAction) => {
+      if (background?.kind !== 'pdf') return;
+      setPdfPageBusy(true);
+      setSaveError(null);
+      try {
+        saveQueueRef.current?.flushAll();
+        await saveQueueRef.current?.waitForIdle();
+        const res = await api.managePdfNotebookPages(vaultId, { path, action });
+        setPdfBgOverride(res.background);
+        const nextHidden = new Set(normalizeHiddenPdfPages(res.background.hiddenPages, res.background.pageCount));
+        if (action.op === 'hide' && action.page === currentPage) {
+          const nextPage = findNearestVisiblePdfPage(action.page, res.background.pageCount, nextHidden);
+          setCurrentPage(nextPage);
+          setPageInput(String(nextPage));
+        } else if (action.op === 'restore') {
+          setCurrentPage(action.page);
+          setPageInput(String(action.page));
+        }
+        await onReloadNote?.();
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Failed to update notebook pages.');
+      } finally {
+        setPdfPageBusy(false);
+      }
+    },
+    [api, background, currentPage, onReloadNote, path, vaultId],
+  );
+
+  // Keep currentPage pointing at a visible page when opening a PDF notebook with hidden pages
+  useEffect(() => {
+    if (!isPdf || !hiddenPdfPagesSet.has(currentPage)) return;
+    const nextPage = findNearestVisiblePdfPage(currentPage, effectivePageCount, hiddenPdfPagesSet);
+    setCurrentPage(nextPage);
+    setPageInput(String(nextPage));
+  }, [isPdf, hiddenPdfPagesSet, currentPage, effectivePageCount]);
 
   // Apply deep links (`?date=today|YYYY-MM-DD`, `?page=N`, `?highlight=<groupId>`) once ready
   useEffect(() => {
@@ -2109,13 +2185,15 @@ export default function InkNotebookView({
     if (exportScope === 'current') {
       targetPages = [currentPage];
     } else if (exportScope === 'written') {
-      targetPages = [...writtenPages].sort((a, b) => a - b);
+      targetPages = [...writtenPages].filter((p) => !hiddenPdfPagesSet.has(p)).sort((a, b) => a - b);
       if (targetPages.length === 0) {
         setExportError('No pages have ink strokes yet.');
         return;
       }
     } else if (exportScope === 'all') {
-      targetPages = Array.from({ length: effectivePageCount }, (_, i) => i + 1);
+      targetPages = Array.from({ length: effectivePageCount }, (_, i) => i + 1).filter(
+        (p) => !hiddenPdfPagesSet.has(p),
+      );
     } else {
       const parsedRange = parsePageRange(exportRangeInput, effectivePageCount);
       if (!parsedRange.ok) {
@@ -2212,7 +2290,10 @@ export default function InkNotebookView({
   };
 
   const showPaletteControls = tool === 'pen' || tool === 'highlighter';
-  const totalWrittenCount = isPlanner || isPaper ? writtenPageKeys.size : writtenPages.size;
+  const visiblePdfPageCount = isPdf ? Math.max(1, effectivePageCount - hiddenPdfPagesSet.size) : effectivePageCount;
+  const totalWrittenCount = isPlanner || isPaper
+    ? writtenPageKeys.size
+    : [...writtenPages].filter((p) => !hiddenPdfPagesSet.has(p)).length;
   const activePaperPage =
     background.kind === 'paper' ? background.pages[Math.max(0, Math.min(background.pages.length - 1, currentPage - 1))] : null;
   const activePaperTemplate =
@@ -2313,19 +2394,43 @@ export default function InkNotebookView({
               </div>
             </>
           ) : (
-            <form className="ink-nb-page-jump" onSubmit={handlePageJumpSubmit}>
-              <input
-                type="text"
-                inputMode="numeric"
-                className="ink-nb-page-input"
-                aria-label="Current page number"
-                data-testid="ink-nb-page-input"
-                value={pageInput}
-                onChange={(e) => setPageInput(e.target.value)}
-                onBlur={() => setPageInput(String(currentPage))}
-              />
-              <span className="ink-nb-page-total">/ {effectivePageCount}</span>
-            </form>
+            <>
+              <form className="ink-nb-page-jump" onSubmit={handlePageJumpSubmit}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="ink-nb-page-input"
+                  aria-label="Current page number"
+                  data-testid="ink-nb-page-input"
+                  value={pageInput}
+                  onChange={(e) => setPageInput(e.target.value)}
+                  onBlur={() => setPageInput(String(currentPage))}
+                />
+                <span
+                  className="ink-nb-page-total"
+                  title={
+                    isPdf && hiddenPdfPages.length > 0
+                      ? `${visiblePdfPageCount} visible of ${effectivePageCount} PDF pages (${hiddenPdfPages.length} removed from view)`
+                      : undefined
+                  }
+                >
+                  / {effectivePageCount}
+                </span>
+              </form>
+              {isPdf && (
+                <button
+                  type="button"
+                  className="notes-btn small icon-only"
+                  title="Remove current page from view (PDF file is not modified)"
+                  aria-label={`Remove page ${currentPage} from view`}
+                  data-testid="ink-nb-remove-current-page"
+                  disabled={pdfPageBusy || visiblePdfPageCount <= 1}
+                  onClick={() => void runPdfPageAction({ op: 'hide', page: currentPage })}
+                >
+                  <Icon name="trash" size={13} />
+                </button>
+              )}
+            </>
           )}
 
           {background.kind === 'paper' && activePaperPage && activePaperTemplate && (
@@ -2907,6 +3012,10 @@ export default function InkNotebookView({
               navigateToDateKey(dk);
               if (!isDesktop) setThumbsOpen(false);
             }}
+            pdfBusy={pdfPageBusy}
+            onHidePdfPage={(page) => void runPdfPageAction({ op: 'hide', page })}
+            onRestorePdfPage={(page) => void runPdfPageAction({ op: 'restore', page })}
+            onRestoreAllPdfPages={() => void runPdfPageAction({ op: 'restore_all' })}
             paperBusy={paperBusy}
             onAddPaperPage={(afterId) =>
               void runPaperPageAction({ op: 'add', ...(afterId ? { afterPageId: afterId } : {}) })

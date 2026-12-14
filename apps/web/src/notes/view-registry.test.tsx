@@ -466,4 +466,42 @@ describe('Client View Registry & Three-Tier Compatibility Fixtures (PA-203)', ()
     const registry = createFixtureRegistry();
     expect(registry.splitMarkdownByRegisteredBlocks('# Hello\n\n```ts\nconst x = 1;\n```\n')).toBeNull();
   });
+
+  it('omits the View/Markdown/Source header bar when a note view registers fullBleed: true', () => {
+    const registry = new NoteViewRegistry();
+    const NotebookStub = () => <div data-rendered-view="ink-notebook">Full bleed notebook</div>;
+    registry.registerNoteView({
+      id: 'ink-notebook',
+      label: 'Notebook',
+      priority: 26,
+      fullBleed: true,
+      match: { kind: 'extension', extensions: ['.ink.md'] },
+      loader: async () => ({ default: NotebookStub }),
+      component: NotebookStub,
+    });
+    const reg = registry.listNoteViews()[0]!;
+    const html = renderToStaticMarkup(
+      <RegisteredNoteViewHost
+        registry={registry}
+        registration={reg}
+        viewProps={{
+          vaultId: 'v1',
+          path: 'Notes/Sketch.ink.md',
+          content: '---\npa-ink-notebook: "1.0"\n---\n',
+          version: 'v1',
+          frontmatter: parseFrontmatter('---\npa-ink-notebook: "1.0"\n---\n'),
+          entries: [],
+          vaultConfig: null,
+        }}
+        fallbackMarkdownHtml="<p>Fallback</p>"
+        onShowMarkdown={vi.fn()}
+        onShowSource={vi.fn()}
+      />,
+    );
+    expect(html).toContain('notes-custom-view-host--fullbleed');
+    expect(html).toContain('data-rendered-view="ink-notebook"');
+    expect(html).not.toContain('notes-custom-view-bar');
+    expect(html).not.toContain('>Markdown<');
+    expect(html).not.toContain('>Source<');
+  });
 });

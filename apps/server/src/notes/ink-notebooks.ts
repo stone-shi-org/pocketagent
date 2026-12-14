@@ -20,6 +20,7 @@ import {
   MAX_INK_NOTEBOOK_PAGES,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   MAX_INK_PAGE_BYTES,
+  normalizeHiddenPdfPages,
   pageSizeForNotebookPage,
   paperTemplateForNotebookPage,
   parseInkNotebookFrontmatter,
@@ -59,6 +60,8 @@ import {
   type InkPaperPageEntry,
   type ManagePaperNotebookPagesRequest,
   type ManagePaperNotebookPagesResponse,
+  type ManagePdfNotebookPagesRequest,
+  type ManagePdfNotebookPagesResponse,
   type NotebookDailyCrossLinksResponse,
   type NotebookLayoutResponse,
   type SaveInkNotebookPageRequest,
@@ -1140,6 +1143,85 @@ export class NotesInkNotebookService {
         version: saved.version,
         background: nextBg,
         ...(addedPageId ? { addedPageId } : {}),
+      };
+    });
+  }
+
+  /**
+   * Hide or restore 1-based pages in a PDF-backed ink notebook's view without
+   * modifying the underlying immutable PDF or deleting any `.ink/page-NNNN.json`
+   * stroke files.
+   */
+  async managePdfNotebookPages(
+    vaultId: string,
+    input: ManagePdfNotebookPagesRequest,
+  ): Promise<ManagePdfNotebookPagesResponse> {
+    const { relPath: notebookPath } = this.requireNotebookManifest(vaultId, input.path);
+
+    return this.runUnderSyncLock(vaultId, async () => {
+      const doc = await this.docWorkspaces.readTextFile(vaultId, notebookPath);
+      const parsed = parseInkNotebookFrontmatter(doc.content, notebookPath);
+      if (!parsed.ok) {
+        throw new InkNotebookError(parsed.error, 'bad_request', 400);
+      }
+      if (parsed.metadata.background.kind !== 'pdf') {
+        throw new InkNotebookError(
+          'Hiding or restoring PDF pages is only supported on PDF-backed ink notebooks.',
+          'bad_request',
+          400,
+        );
+      }
+
+      const bg = parsed.metadata.background;
+      const hiddenSet = new Set(normalizeHiddenPdfPages(bg.hiddenPages, bg.pageCount));
+      const action = input.action;
+
+      if (action.op === 'hide') {
+        if (action.page < 1 || action.page > bg.pageCount) {
+          throw new InkNotebookError(
+            `Page ${action.page} is out of range (1..${bg.pageCount}).`,
+            'bad_request',
+            400,
+          );
+        }
+        if (!hiddenSet.has(action.page) && hiddenSet.size + 1 >= bg.pageCount) {
+          throw new InkNotebookError(
+            'Cannot remove the last remaining visible page of a notebook.',
+            'bad_request',
+            400,
+          );
+        }
+        hiddenSet.add(action.page);
+      } else if (action.op === 'restore') {
+        if (action.page < 1 || action.page > bg.pageCount) {
+          throw new InkNotebookError(
+            `Page ${action.page} is out of range (1..${bg.pageCount}).`,
+            'bad_request',
+            400,
+          );
+        }
+        hiddenSet.delete(action.page);
+      } else {
+        hiddenSet.clear();
+      }
+
+      const nextHidden = normalizeHiddenPdfPages([...hiddenSet], bg.pageCount);
+      const nextBg: InkNotebookPdfBackground = {
+        kind: 'pdf',
+        file: bg.file,
+        pageCount: bg.pageCount,
+        defaultSize: bg.defaultSize,
+        ...(bg.pageSizes ? { pageSizes: bg.pageSizes } : {}),
+        ...(nextHidden.length > 0 ? { hiddenPages: nextHidden } : {}),
+      };
+      const nextMd = spliceInkNotebookFrontmatter(doc.content, { background: nextBg });
+      const saved = await this.docWorkspaces.saveTextFile(vaultId, notebookPath, nextMd, doc.version, 'user');
+
+      return {
+        ok: true,
+        notebookPath,
+        version: saved.version,
+        background: nextBg,
       };
     });
   }

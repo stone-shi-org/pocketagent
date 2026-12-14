@@ -302,8 +302,26 @@ export const InkNotebookPdfBackground = z.object({
   defaultSize: InkNotebookPageSize,
   /** Sparse overrides for pages whose `[widthPt, heightPt]` differs from `defaultSize` (1-based string keys). */
   pageSizes: z.record(z.string().regex(/^[1-9]\d{0,5}$/), InkNotebookPageSize).optional(),
+  /** 1-based PDF page numbers hidden from the ink notebook view (underlying PDF is never modified). */
+  hiddenPages: z.array(z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES)).max(MAX_INK_NOTEBOOK_PAGES).optional(),
 });
 export type InkNotebookPdfBackground = z.infer<typeof InkNotebookPdfBackground>;
+
+/** Normalizes a list of 1-based hidden PDF page numbers: bounds-checked, deduplicated, sorted ascending. */
+export function normalizeHiddenPdfPages(
+  pages: readonly number[] | undefined,
+  pageCount?: number,
+): number[] {
+  if (!pages || pages.length === 0) return [];
+  const maxPage = pageCount !== undefined ? Math.min(pageCount, MAX_INK_NOTEBOOK_PAGES) : MAX_INK_NOTEBOOK_PAGES;
+  const set = new Set<number>();
+  for (const p of pages) {
+    if (Number.isInteger(p) && p >= 1 && p <= maxPage) {
+      set.add(p);
+    }
+  }
+  return [...set].sort((a, b) => a - b);
+}
 
 /** PA-300: Generated vector planner template background (pages keyed by date, open-ended). */
 export const InkNotebookPlannerBackground = z.object({
@@ -526,6 +544,10 @@ function serializeBackgroundYamlLines(background: InkNotebookBackground): string
         lines.push(`    "${k}": [${roundTo(sz[0], 2)}, ${roundTo(sz[1], 2)}]`);
       }
     }
+    const hidden = normalizeHiddenPdfPages(background.hiddenPages, background.pageCount);
+    if (hidden.length > 0) {
+      lines.push(`  hiddenPages: [${hidden.join(', ')}]`);
+    }
     return lines;
   }
 
@@ -571,12 +593,17 @@ export function createInkNotebookMarkdown(opts: {
         pageCount: number;
         defaultSize: InkNotebookPageSize;
         pageSizes?: Record<string, InkNotebookPageSize>;
+        hiddenPages?: number[];
       };
   pageDates?: Record<string, InkNotebookPageDate>;
   datesConfirmed?: boolean;
 }): string {
   const { title, pageDates, datesConfirmed } = opts;
   const rawBg = opts.background;
+  const pdfHidden =
+    rawBg.kind !== 'planner' && rawBg.kind !== 'paper'
+      ? normalizeHiddenPdfPages(rawBg.hiddenPages, rawBg.pageCount)
+      : [];
   const background: InkNotebookBackground =
     rawBg.kind === 'planner' || rawBg.kind === 'paper'
       ? rawBg
@@ -586,6 +613,7 @@ export function createInkNotebookMarkdown(opts: {
           pageCount: rawBg.pageCount,
           defaultSize: rawBg.defaultSize,
           ...(rawBg.pageSizes ? { pageSizes: rawBg.pageSizes } : {}),
+          ...(pdfHidden.length > 0 ? { hiddenPages: pdfHidden } : {}),
         };
   const lines: string[] = [
     '---',
@@ -698,6 +726,7 @@ export function parseInkNotebookFrontmatter(
   let bgDefaultSize: [number, number] | null = null;
   const bgPageSizes: Record<string, [number, number]> = {};
   let hasPageSizeOverrides = false;
+  const bgHiddenPages: number[] = [];
   // Planner & paper background fields (PA-300)
   let bgTemplate: string | null = null;
   let bgStartYear: number | null = null;
@@ -715,6 +744,7 @@ export function parseInkNotebookFrontmatter(
     | 'root'
     | 'background'
     | 'pageSizes'
+    | 'hiddenPages'
     | 'paperPages'
     | 'pageDates'
     | 'pageDateItem'
@@ -722,6 +752,7 @@ export function parseInkNotebookFrontmatter(
     | 'other' = 'root';
   let bgIndent = 0;
   let psIndent = 0;
+  let hpIndent = 0;
   let ppIndent = 0;
   let pdIndent = 0;
   let pdItemKey: string | null = null;
@@ -774,6 +805,20 @@ export function parseInkNotebookFrontmatter(
           if (/^[1-9]\d{0,5}$/.test(rawKey) && sz) {
             bgPageSizes[rawKey] = sz;
             hasPageSizeOverrides = true;
+          }
+        }
+        continue;
+      }
+    }
+
+    if (section === 'hiddenPages') {
+      if (indent <= hpIndent) {
+        section = indent > bgIndent ? 'background' : 'root';
+      } else {
+        if (line.startsWith('-')) {
+          const n = Number(line.slice(1).trim());
+          if (Number.isInteger(n) && n >= 1 && n <= MAX_INK_NOTEBOOK_PAGES) {
+            bgHiddenPages.push(n);
           }
         }
         continue;
@@ -883,6 +928,21 @@ export function parseInkNotebookFrontmatter(
       } else if (key === 'pageSizes') {
         section = 'pageSizes';
         psIndent = indent;
+      } else if (key === 'hiddenPages') {
+        if (val.startsWith('[')) {
+          const parsedList = parseInlineYamlValue(val);
+          if (Array.isArray(parsedList)) {
+            for (const item of parsedList) {
+              const n = Number(item);
+              if (Number.isInteger(n) && n >= 1 && n <= MAX_INK_NOTEBOOK_PAGES) {
+                bgHiddenPages.push(n);
+              }
+            }
+          }
+        } else {
+          section = 'hiddenPages';
+          hpIndent = indent;
+        }
       } else if (key === 'template') {
         bgTemplate = parseYamlStringScalar(val);
       } else if (key === 'startYear') {
@@ -927,12 +987,14 @@ export function parseInkNotebookFrontmatter(
       pages: bgPaperPages,
     };
   } else {
+    const normalizedHidden = normalizeHiddenPdfPages(bgHiddenPages, bgPageCount ?? undefined);
     bgCandidate = {
       kind: bgKind,
       file: bgFile,
       pageCount: bgPageCount,
       defaultSize: bgDefaultSize,
       ...(hasPageSizeOverrides ? { pageSizes: bgPageSizes } : {}),
+      ...(normalizedHidden.length > 0 ? { hiddenPages: normalizedHidden } : {}),
     };
   }
 
@@ -1944,7 +2006,7 @@ const KNOWN_MANAGED_FM_KEYS = new Set([
 ]);
 
 const KNOWN_BG_KEYS_BY_KIND: Readonly<Record<InkNotebookBackground['kind'], ReadonlySet<string>>> = {
-  pdf: new Set(['kind', 'file', 'pageCount', 'defaultSize', 'pageSizes']),
+  pdf: new Set(['kind', 'file', 'pageCount', 'defaultSize', 'pageSizes', 'hiddenPages']),
   planner: new Set(['kind', 'template', 'startYear', 'weekStart', 'defaultSize']),
   paper: new Set(['kind', 'defaultTemplate', 'defaultSize', 'pageCount', 'pages']),
 };
@@ -2565,8 +2627,39 @@ export function mergeInkNotebookManifests(opts: {
   let mergedBg: InkNotebookBackground;
   let paperOrderOrPagesChanged = false;
 
-  if (oursBg.kind !== 'paper' || theirsBg.kind !== 'paper' || baseBg.kind !== 'paper') {
-    // Non-paper backgrounds (`pdf` or `planner`): decline unless identical / background-free.
+  if (oursBg.kind === 'pdf' && theirsBg.kind === 'pdf' && baseBg.kind === 'pdf') {
+    const stripHidden = (bg: InkNotebookPdfBackground) => ({
+      kind: bg.kind,
+      file: bg.file,
+      pageCount: bg.pageCount,
+      defaultSize: bg.defaultSize,
+      ...(bg.pageSizes ? { pageSizes: bg.pageSizes } : {}),
+    });
+    if (!deepEqualCanonical(stripHidden(oursBg), stripHidden(theirsBg))) {
+      return { ok: false, reason: 'non_paper_background_changed' };
+    }
+    const baseHidden = new Set(normalizeHiddenPdfPages(baseBg.hiddenPages, baseBg.pageCount));
+    const oursHidden = new Set(normalizeHiddenPdfPages(oursBg.hiddenPages, oursBg.pageCount));
+    const theirsHidden = new Set(normalizeHiddenPdfPages(theirsBg.hiddenPages, theirsBg.pageCount));
+    const unionPages = new Set<number>([...baseHidden, ...oursHidden, ...theirsHidden]);
+    const mergedHiddenList: number[] = [];
+    for (const p of unionPages) {
+      const inBase = baseHidden.has(p);
+      const inOurs = oursHidden.has(p);
+      const inTheirs = theirsHidden.has(p);
+      const keep = inOurs === inTheirs ? inOurs : inOurs === inBase ? inTheirs : inOurs;
+      if (keep) mergedHiddenList.push(p);
+    }
+    const normalizedMergedHidden = normalizeHiddenPdfPages(mergedHiddenList, oursBg.pageCount);
+    if (normalizedMergedHidden.length >= oursBg.pageCount) {
+      return { ok: false, reason: 'non_paper_background_changed' };
+    }
+    mergedBg = {
+      ...stripHidden(oursBg),
+      ...(normalizedMergedHidden.length > 0 ? { hiddenPages: normalizedMergedHidden } : {}),
+    };
+  } else if (oursBg.kind !== 'paper' || theirsBg.kind !== 'paper' || baseBg.kind !== 'paper') {
+    // Non-paper backgrounds (`planner`): decline unless identical.
     if (!deepEqualCanonical(oursBg, theirsBg)) {
       return { ok: false, reason: 'non_paper_background_changed' };
     }
@@ -3220,6 +3313,35 @@ export const ManagePaperNotebookPagesResponse = z.object({
   addedPageId: z.string().optional(),
 });
 export type ManagePaperNotebookPagesResponse = z.infer<typeof ManagePaperNotebookPagesResponse>;
+
+export const ManagePdfNotebookPagesAction = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('hide'),
+    page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  }),
+  z.object({
+    op: z.literal('restore'),
+    page: z.number().int().min(1).max(MAX_INK_NOTEBOOK_PAGES),
+  }),
+  z.object({
+    op: z.literal('restore_all'),
+  }),
+]);
+export type ManagePdfNotebookPagesAction = z.infer<typeof ManagePdfNotebookPagesAction>;
+
+export const ManagePdfNotebookPagesRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  action: ManagePdfNotebookPagesAction,
+});
+export type ManagePdfNotebookPagesRequest = z.infer<typeof ManagePdfNotebookPagesRequest>;
+
+export const ManagePdfNotebookPagesResponse = z.object({
+  ok: z.literal(true),
+  notebookPath: z.string(),
+  version: z.string(),
+  background: InkNotebookPdfBackground,
+});
+export type ManagePdfNotebookPagesResponse = z.infer<typeof ManagePdfNotebookPagesResponse>;
 
 export const InkNotebookCreateResponse = z.object({
   notebook: NoteDocumentResponse,
