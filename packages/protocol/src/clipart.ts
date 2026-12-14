@@ -275,9 +275,15 @@ export const STICKER_STYLE_PRESETS = ['flat-sticker', 'line-icon', 'watercolor',
 export type StickerStylePreset = (typeof STICKER_STYLE_PRESETS)[number];
 export const StickerStylePreset = z.enum(STICKER_STYLE_PRESETS);
 
+export const STICKER_GENERATION_MODES = ['auto', 'image', 'svg'] as const;
+export type StickerGenerationMode = (typeof STICKER_GENERATION_MODES)[number];
+export const StickerGenerationMode = z.enum(STICKER_GENERATION_MODES);
+
 export const GenerateStickerRequest = z.object({
   prompt: z.string().trim().min(1).max(600),
   style: StickerStylePreset.default('flat-sticker'),
+  /** Generation backend: `auto` uses the configured image model if set, else falls back to vector SVG via a configured chat model. */
+  mode: StickerGenerationMode.optional(),
   occasions: z.array(StickerOccasion).max(12).optional(),
   removeBackground: z.boolean().default(true),
   autoTag: z.boolean().optional(),
@@ -290,6 +296,7 @@ export const GenerateStickerResponse = z.object({
   modelLabel: z.string(),
   providerLabel: z.string(),
   backgroundRemoved: z.boolean(),
+  generationMode: z.enum(['image', 'svg']).optional(),
   autoTagModel: z.string().nullable().optional(),
 });
 export type GenerateStickerResponse = z.infer<typeof GenerateStickerResponse>;
@@ -301,5 +308,12 @@ export const StickerGenerateStatusResponse = z.object({
   providerLabel: z.string().nullable(),
   providerBaseUrl: z.string().nullable(),
   costDisclosure: z.string(),
+  mode: z.enum(['image', 'svg']).nullable().optional(),
+  imageConfigured: z.boolean().optional(),
+  imageModelLabel: z.string().nullable().optional(),
+  imageProviderLabel: z.string().nullable().optional(),
+  svgConfigured: z.boolean().optional(),
+  svgModelLabel: z.string().nullable().optional(),
+  svgProviderLabel: z.string().nullable().optional(),
 });
 export type StickerGenerateStatusResponse = z.infer<typeof StickerGenerateStatusResponse>;

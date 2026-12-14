@@ -19,6 +19,7 @@ import {
   type RemoteStickerSource,
   type StageStickerInVaultResponse,
   type StickerGenerateStatusResponse,
+  type StickerGenerationMode,
   type StickerOccasion,
   type StickerStylePreset,
 } from '@pocketagent/protocol';
@@ -138,10 +139,42 @@ export function StickerTray({
   const [genStatus, setGenStatus] = useState<StickerGenerateStatusResponse | null>(null);
   const [genPrompt, setGenPrompt] = useState('');
   const [genStyle, setGenStyle] = useState<StickerStylePreset>('flat-sticker');
+  const [genMode, setGenMode] = useState<StickerGenerationMode>('auto');
   const [genOccasions, setGenOccasions] = useState<Set<StickerOccasion>>(new Set());
   const [genRemoveBg, setGenRemoveBg] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [lastGenerated, setLastGenerated] = useState<ClipartSticker | null>(null);
+
+  const effectiveGenMode: 'image' | 'svg' | null = useMemo(() => {
+    if (!genStatus) return null;
+    if (genMode === 'image') return genStatus.imageConfigured ? 'image' : null;
+    if (genMode === 'svg') return genStatus.svgConfigured ? 'svg' : null;
+    if (genStatus.mode === 'image' || genStatus.mode === 'svg') return genStatus.mode;
+    if (genStatus.imageConfigured) return 'image';
+    if (genStatus.svgConfigured) return 'svg';
+    return genStatus.configured ? 'image' : null;
+  }, [genStatus, genMode]);
+
+  const activeGenModelInfo = useMemo(() => {
+    if (!genStatus) return null;
+    if (effectiveGenMode === 'svg') {
+      return {
+        label: genStatus.svgModelLabel ?? genStatus.modelLabel,
+        provider: genStatus.svgProviderLabel ?? genStatus.providerLabel,
+        modeLabel: 'Vector SVG',
+      };
+    }
+    if (effectiveGenMode === 'image') {
+      return {
+        label: genStatus.imageModelLabel ?? genStatus.modelLabel,
+        provider: genStatus.imageProviderLabel ?? genStatus.providerLabel,
+        modeLabel: 'Image PNG',
+      };
+    }
+    return null;
+  }, [genStatus, effectiveGenMode]);
+
+  const canGenerateInSelectedMode = genStatus === null || effectiveGenMode !== null;
 
   // Upload / import state
   const [importing, setImporting] = useState(false);
@@ -545,13 +578,20 @@ export function StickerTray({
       const res = await api.generateClipartSticker({
         prompt,
         style: genStyle,
+        ...(genMode !== 'auto' ? { mode: genMode } : {}),
         ...(genOccasions.size > 0 ? { occasions: [...genOccasions] } : {}),
-        removeBackground: genRemoveBg,
+        removeBackground: effectiveGenMode === 'svg' ? false : genRemoveBg,
         autoTag: autoTagOnImport,
       });
       setLastGenerated(res.sticker);
+      const formatNote =
+        res.generationMode === 'svg' || res.sticker.format === 'svg'
+          ? ' (vector SVG)'
+          : res.backgroundRemoved
+            ? ' (transparent PNG)'
+            : '';
       setStatusMsg(
-        `Generated "${res.sticker.name}" via ${res.modelLabel}${res.backgroundRemoved ? ' (transparent PNG)' : ''} — added to library`,
+        `Generated "${res.sticker.name}" via ${res.modelLabel}${formatNote} — added to library`,
       );
       await loadStickers();
     } catch (err) {
@@ -720,6 +760,17 @@ export function StickerTray({
           </div>
         ) : tab === 'generate' ? (
           <div className="sticker-tray-generate-panel" data-testid="sticker-generate-panel">
+            {genStatus && (
+              <div className="sticker-tray-generate-disclosure" data-testid="sticker-generate-disclosure">
+                {activeGenModelInfo ? (
+                  <span>
+                    <strong>{activeGenModelInfo.modeLabel}</strong> · {activeGenModelInfo.label}
+                  </span>
+                ) : (
+                  <span>{genStatus.costDisclosure}</span>
+                )}
+              </div>
+            )}
             <form className="sticker-tray-generate-form" onSubmit={(e) => void handleGenerateSticker(e)}>
               <textarea
                 rows={2}
@@ -730,10 +781,22 @@ export function StickerTray({
                 required
               />
               <div className="sticker-tray-generate-actions">
+                {genStatus && (genStatus.imageConfigured || genStatus.svgConfigured) && (
+                  <select
+                    className="sticker-tray-select"
+                    aria-label="Sticker output format"
+                    data-testid="sticker-generate-mode"
+                    value={effectiveGenMode ?? 'svg'}
+                    onChange={(e) => setGenMode(e.target.value as StickerGenerationMode)}
+                  >
+                    {genStatus.svgConfigured && <option value="svg">Vector (SVG)</option>}
+                    {genStatus.imageConfigured && <option value="image">Image (PNG)</option>}
+                  </select>
+                )}
                 <button
                   type="submit"
                   className="notes-btn small primary"
-                  disabled={generating || !genPrompt.trim() || (genStatus !== null && !genStatus.configured)}
+                  disabled={generating || !genPrompt.trim() || !canGenerateInSelectedMode}
                   data-testid="sticker-generate-submit"
                 >
                   <Icon name="sparkles" size={12} />
@@ -1331,15 +1394,19 @@ export function StickerTray({
         <div className="sticker-tray-generate-panel" data-testid="sticker-generate-panel">
           <div className="sticker-tray-generate-disclosure" data-testid="sticker-generate-disclosure">
             {genStatus ? (
-              genStatus.configured ? (
+              activeGenModelInfo ? (
                 <span>
-                  Model: <strong>{genStatus.modelLabel}</strong> ({genStatus.providerLabel}) — {genStatus.costDisclosure}
+                  {activeGenModelInfo.modeLabel} via <strong>{activeGenModelInfo.label}</strong> (
+                  {activeGenModelInfo.provider})
+                  {effectiveGenMode === 'svg'
+                    ? ' — generates a crisp transparent vector SVG using your configured chat model.'
+                    : ` — ${genStatus.costDisclosure}`}
                 </span>
               ) : (
                 <span>{genStatus.costDisclosure}</span>
               )
             ) : (
-              <span>Checking configured Sticker image model…</span>
+              <span>Checking configured Sticker generation model…</span>
             )}
           </div>
           <form className="sticker-tray-generate-form" onSubmit={(e) => void handleGenerateSticker(e)}>
@@ -1355,6 +1422,19 @@ export function StickerTray({
               />
             </label>
             <div className="sticker-tray-generate-row">
+              {genStatus && (genStatus.imageConfigured || genStatus.svgConfigured) && (
+                <label className="sticker-tray-generate-field">
+                  <span>Output format</span>
+                  <select
+                    data-testid="sticker-generate-mode"
+                    value={effectiveGenMode ?? 'svg'}
+                    onChange={(e) => setGenMode(e.target.value as StickerGenerationMode)}
+                  >
+                    {genStatus.svgConfigured && <option value="svg">Vector (SVG · chat model)</option>}
+                    {genStatus.imageConfigured && <option value="image">Image (PNG · image model)</option>}
+                  </select>
+                </label>
+              )}
               <label className="sticker-tray-generate-field">
                 <span>Style preset</span>
                 <select
@@ -1369,15 +1449,17 @@ export function StickerTray({
                   ))}
                 </select>
               </label>
-              <label className="sticker-tray-autotag-toggle">
-                <input
-                  type="checkbox"
-                  data-testid="sticker-generate-remove-bg"
-                  checked={genRemoveBg}
-                  onChange={(e) => setGenRemoveBg(e.target.checked)}
-                />
-                <span>Remove background</span>
-              </label>
+              {effectiveGenMode !== 'svg' && (
+                <label className="sticker-tray-autotag-toggle">
+                  <input
+                    type="checkbox"
+                    data-testid="sticker-generate-remove-bg"
+                    checked={genRemoveBg}
+                    onChange={(e) => setGenRemoveBg(e.target.checked)}
+                  />
+                  <span>Remove background</span>
+                </label>
+              )}
             </div>
             <div className="sticker-tray-editor-occasions">
               <span>Occasions (optional):</span>
@@ -1410,7 +1492,7 @@ export function StickerTray({
               <button
                 type="submit"
                 className="notes-btn small primary"
-                disabled={generating || !genPrompt.trim() || (genStatus !== null && !genStatus.configured)}
+                disabled={generating || !genPrompt.trim() || !canGenerateInSelectedMode}
                 data-testid="sticker-generate-submit"
               >
                 <Icon name="sparkles" size={13} />

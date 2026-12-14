@@ -23,7 +23,7 @@ import {
   type StickerGenerateStatusResponse,
   type VaultTagsResponse,
 } from '@pocketagent/protocol';
-import { processGeneratedPngSticker } from '../src/clipart/generate.js';
+import { extractSvgFromLlmReply, processGeneratedPngSticker } from '../src/clipart/generate.js';
 import {
   evaluateFreeToUseLicense,
   fetchAllowlistedBytes,
@@ -966,5 +966,121 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
     expect(searchRes.statusCode).toBe(200);
     const search = searchRes.json<NotesSearchResponse>();
     expect(search.results.some((h) => h.path === nb.notebook.path)).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. Integration: Vector (SVG) sticker generation via configured chat model (no image API required)
+  it('generates and sanitizes Vector (SVG) stickers via any configured chat model with auto fallback', async () => {
+    // Unit check: extractSvgFromLlmReply strips <think>, fences, prose and adds missing xmlns/viewBox
+    const extracted = extractSvgFromLlmReply(
+      '<think>drafting star</think>\nHere you go:\n```svg\n<svg><circle cx="64" cy="64" r="40" fill="#fbbf24"/></svg>\n```',
+    );
+    expect(extracted).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(extracted).toContain('viewBox="0 0 128 128"');
+    expect(extracted).toContain('<circle');
+    expect(extractSvgFromLlmReply('No svg here at all')).toBeNull();
+
+    const plannerLlmFetch: typeof fetch = async () =>
+      textReply(
+        '```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><script>alert(1)</script><circle cx="64" cy="64" r="48" fill="#ef4444"/><circle cx="64" cy="64" r="18" fill="#fbbf24"/></svg>\n```',
+      );
+
+    const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ink4-svg-')));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const t = await createTestApp(
+      {
+        POCKETAGENT_DATA_DIR: dataDir,
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      plannerLlmFetch,
+    );
+    cleanups.push(t.cleanup);
+
+    // Configure ONLY a chat provider + chat model (no image-capable model!)
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(t.cookie),
+      payload: {
+        kind: 'openai-compatible',
+        label: 'Test Chat Provider',
+        baseUrl: 'https://chat.example.test/v1',
+        apiKey: 'chat-test-key',
+      },
+    });
+    expect(provRes.statusCode).toBe(201);
+    const provId = provRes.json<{ id: string }>().id;
+
+    const chatModelRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: {
+        providerId: provId,
+        modelId: 'test-chat-svg',
+        label: 'Test Chat SVG',
+        capabilities: ['chat'],
+      },
+    });
+    expect(chatModelRes.statusCode).toBe(201);
+
+    // Status should report SVG fallback ready even without stickerImageModelId
+    const statusRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/clipart/generate/status',
+      headers: authHeaders(t.cookie),
+    });
+    expect(statusRes.statusCode).toBe(200);
+    const status = statusRes.json<StickerGenerateStatusResponse>();
+    expect(status.configured).toBe(true);
+    expect(status.mode).toBe('svg');
+    expect(status.svgConfigured).toBe(true);
+    expect(status.imageConfigured).toBe(false);
+    expect(status.svgModelLabel).toBe('Test Chat SVG');
+
+    // Explicitly requesting raster `image` mode without an image model still fails with 503
+    const imgFailRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/clipart/generate',
+      headers: authHeaders(t.cookie),
+      payload: { prompt: 'red lantern', style: 'flat-sticker', mode: 'image', autoTag: false },
+    });
+    expect(imgFailRes.statusCode).toBe(503);
+
+    // Auto / SVG mode generates a clean, sanitized SVG sticker
+    const genRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/clipart/generate',
+      headers: authHeaders(t.cookie),
+      payload: {
+        prompt: 'festive red lantern',
+        style: 'flat-sticker',
+        occasions: ['lunar-new-year'],
+        autoTag: false,
+      },
+    });
+    expect(genRes.statusCode).toBe(201);
+    const genBody = genRes.json<GenerateStickerResponse>();
+    expect(genBody.generationMode).toBe('svg');
+    expect(genBody.backgroundRemoved).toBe(false);
+    expect(genBody.modelLabel).toBe('Test Chat SVG');
+    expect(genBody.providerLabel).toBe('Test Chat Provider');
+    expect(genBody.sticker.format).toBe('svg');
+    expect(genBody.sticker.tags).toContain('vector');
+    expect(genBody.sticker.tags).toContain('ai-generated');
+    expect(genBody.sticker.occasions).toContain('lunar-new-year');
+
+    // Stored SVG must be sanitized (no <script> tag!)
+    const fileRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/clipart/${encodeURIComponent(genBody.sticker.id)}/file`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(fileRes.statusCode).toBe(200);
+    expect(fileRes.body).toContain('<circle');
+    expect(fileRes.body).not.toContain('<script');
   });
 });

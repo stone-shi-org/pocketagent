@@ -9,6 +9,7 @@ import {
   type GenerateStickerRequest,
   type GenerateStickerResponse,
   type StickerGenerateStatusResponse,
+  type StickerGenerationMode,
   type StickerOccasion,
   type StickerStylePreset,
 } from '@pocketagent/protocol';
@@ -17,7 +18,9 @@ import {
   downscaleRgba,
   encodeRgbaToPng,
 } from '../notes/ink-rasterizer.js';
+import type { PlannerChatService } from '../planner/chats.js';
 import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
+import type { PlannerChatMessage } from '../planner/llm-client.js';
 import {
   decryptPlannerProviderSecret,
   readPlannerModelById,
@@ -30,13 +33,15 @@ import { ClipartError, type ClipartService, type StickerAutoTagger } from './ind
 import { inferStickerMetadataFromKeywords, type FetchLike } from './remote-sources.js';
 
 /**
- * PA-299 (Epic PA-295, Ink Notebooks 4): AI sticker generation using a
- * separately configured `image`-capable model (`stickerImageModelId`), with
- * optional pure-TypeScript transparent background removal and full PA-297
- * metadata enrichment (`occasions`, `category`, `tags`, `ai-generated`, `aiPrompt`).
+ * PA-299 (Epic PA-295, Ink Notebooks 4): AI sticker generation supporting both:
+ * 1. Raster PNG/WebP generation via a configured `image`-capable model
+ *    (`stickerImageModelId`) with optional transparent background removal, and
+ * 2. Vector SVG generation via any configured chat model (Claude, Codex, Gemini,
+ *    OpenAI-compatible, etc.) sanitized through `sanitizeSvg` on ingest.
  */
 
 const IMAGE_GEN_TIMEOUT_MS = 60_000;
+const SVG_GEN_TIMEOUT_MS = 45_000;
 const VALID_OCCASION_SET = new Set<string>(STICKER_OCCASIONS);
 
 export const STICKER_STYLE_PROMPT_FRAGMENTS: Readonly<Record<StickerStylePreset, string>> = {
@@ -50,6 +55,17 @@ export const STICKER_STYLE_PROMPT_FRAGMENTS: Readonly<Record<StickerStylePreset,
     'cute glossy expressive emoji-like icon sticker with friendly bold shapes and bright shading, no text',
 };
 
+export const SVG_STYLE_GUIDANCE: Readonly<Record<StickerStylePreset, string>> = {
+  'flat-sticker':
+    'Flat die-cut planner sticker with vibrant harmonious colors, crisp shapes, subtle highlights/shadows, and an optional thin white outer sticker contour.',
+  'line-icon':
+    'Minimalist clean monoline vector icon with crisp uniform strokes (stroke-linecap="round", stroke-linejoin="round"), clear silhouette, and 1-2 subtle accent fills.',
+  watercolor:
+    'Soft pastel layered vector illustration using translucent fills, gentle gradients (<linearGradient>/<radialGradient>), and organic curves to evoke a delicate watercolor sticker.',
+  emoji:
+    'Cute glossy expressive emoji-style vector sticker with friendly rounded shapes, bold cheerful colors, and subtle glossy highlight arcs.',
+};
+
 export function buildStickerGenerationPrompt(
   userPrompt: string,
   style: StickerStylePreset,
@@ -60,6 +76,52 @@ export function buildStickerGenerationPrompt(
     `Create a single centered ${styleFrag} depicting: ${clean}. ` +
     'Isolated on a plain transparent or solid pure-white background, no frame, no watermark, no extra text, suitable as a small planner sticker.'
   );
+}
+
+export function buildSvgStickerPromptMessages(
+  userPrompt: string,
+  style: StickerStylePreset,
+): PlannerChatMessage[] {
+  const clean = userPrompt.trim().replace(/\s+/g, ' ');
+  const styleDesc = SVG_STYLE_GUIDANCE[style] ?? SVG_STYLE_GUIDANCE['flat-sticker'];
+  return [
+    {
+      role: 'system',
+      content:
+        'You design crisp, charming vector planner stickers as standalone SVG markup. ' +
+        'Output ONLY raw valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">...</svg> markup with NO prose, NO explanation, and NO markdown fences. ' +
+        'Rules: transparent background (do NOT add a full-canvas background rectangle); center the artwork nicely inside viewBox="0 0 128 128" with ~10px padding; ' +
+        'use only standard SVG geometry/gradient elements (<path>, <circle>, <ellipse>, <rect>, <polygon>, <polyline>, <line>, <g>, <defs>, <linearGradient>, <radialGradient>, <stop>); ' +
+        'NEVER include <script>, <foreignObject>, <image>, external URLs, event handlers, or <text> unless the prompt explicitly asks for letters/numbers.',
+    },
+    {
+      role: 'user',
+      content: `Create a vector planner sticker depicting: ${clean}\nStyle: ${styleDesc}`,
+    },
+  ];
+}
+
+/**
+ * Extracts a standalone `<svg>...</svg>` element from an LLM reply (stripping
+ * reasoning blocks, markdown fences, and surrounding prose) and normalizes the
+ * root `xmlns` and `viewBox` attributes before handing it to `sanitizeSvg`.
+ */
+export function extractSvgFromLlmReply(rawText: string): string | null {
+  const stripped = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```(?:svg|xml|html)?\s*/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const match = /<svg\b[\s\S]*?<\/svg>/i.exec(stripped);
+  if (!match) return null;
+  let svg = match[0].trim();
+  if (!/\bxmlns\s*=/i.test(svg)) {
+    svg = svg.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (!/\bviewBox\s*=/i.test(svg)) {
+    svg = svg.replace(/^<svg\b/i, '<svg viewBox="0 0 128 128"');
+  }
+  return svg;
 }
 
 function summarizeStickerNameFromPrompt(prompt: string): string {
@@ -270,6 +332,7 @@ export function processGeneratedPngSticker(
 
 export interface StickerImageModelDescriptor {
   configured: boolean;
+  mode: 'image' | 'svg' | null;
   modelRowId: string | null;
   modelId: string | null;
   modelLabel: string | null;
@@ -297,6 +360,7 @@ function normalizeOpenAiImagesUrl(baseUrl: string): string {
 export interface ClipartGenerateServiceOptions {
   db: Database.Database;
   clipart: ClipartService;
+  plannerChats?: PlannerChatService;
   settingsEncKey?: Buffer;
   fetchImpl?: FetchLike;
 }
@@ -304,22 +368,29 @@ export interface ClipartGenerateServiceOptions {
 export class ClipartGenerateService {
   private readonly db: Database.Database;
   private readonly clipart: ClipartService;
+  private plannerChats: PlannerChatService | null;
   private readonly settingsEncKey?: Buffer;
   private readonly fetchImpl?: FetchLike;
 
   constructor(opts: ClipartGenerateServiceOptions) {
     this.db = opts.db;
     this.clipart = opts.clipart;
+    this.plannerChats = opts.plannerChats ?? null;
     this.settingsEncKey = opts.settingsEncKey;
     this.fetchImpl = opts.fetchImpl;
   }
 
-  describeConfiguredModel(): StickerImageModelDescriptor {
+  attachPlannerChats(plannerChats: PlannerChatService): void {
+    this.plannerChats = plannerChats;
+  }
+
+  describeImageModel(): StickerImageModelDescriptor {
     const settings = readPlannerSettings(this.db);
     const ref = settings.stickerImageModelId;
     if (!ref) {
       return {
         configured: false,
+        mode: null,
         modelRowId: null,
         modelId: null,
         modelLabel: null,
@@ -336,6 +407,7 @@ export class ClipartGenerateService {
     if (!modelRow || !plannerModelHasCapability(modelRow, 'image')) {
       return {
         configured: false,
+        mode: null,
         modelRowId: ref,
         modelId: modelRow?.modelId ?? null,
         modelLabel: modelRow?.label ?? null,
@@ -352,6 +424,7 @@ export class ClipartGenerateService {
     if (!provider) {
       return {
         configured: false,
+        mode: null,
         modelRowId: modelRow.id,
         modelId: modelRow.modelId,
         modelLabel: modelRow.label,
@@ -368,6 +441,7 @@ export class ClipartGenerateService {
     const target = baseUrl ? `${provider.label} (${baseUrl})` : provider.label;
     return {
       configured: true,
+      mode: 'image',
       modelRowId: modelRow.id,
       modelId: modelRow.modelId,
       modelLabel: modelRow.label,
@@ -375,19 +449,83 @@ export class ClipartGenerateService {
       providerKind: provider.kind,
       providerLabel: provider.label,
       providerBaseUrl: baseUrl || null,
-      costDisclosure: `Generating a sticker sends your prompt to ${target} using ${modelRow.label} and incurs per-image provider API charges.`,
+      costDisclosure: `Generating a raster sticker sends your prompt to ${target} using ${modelRow.label} and incurs per-image provider API charges.`,
+    };
+  }
+
+  describeSvgModel(): StickerImageModelDescriptor {
+    const target = this.plannerChats?.resolveFastPromptTarget({
+      requireChatCapability: true,
+      retry: false,
+    });
+    if (!target) {
+      return {
+        configured: false,
+        mode: null,
+        modelRowId: null,
+        modelId: null,
+        modelLabel: null,
+        providerId: null,
+        providerKind: null,
+        providerLabel: null,
+        providerBaseUrl: null,
+        costDisclosure:
+          'No chat model configured for Vector (SVG) sticker generation. Configure a chat provider/model in Settings → Providers and Models.',
+      };
+    }
+
+    const baseUrl = effectiveProviderBaseUrl(target.provider);
+    const providerTarget = baseUrl ? `${target.provider.label} (${baseUrl})` : target.provider.label;
+    return {
+      configured: true,
+      mode: 'svg',
+      modelRowId: target.modelId,
+      modelId: target.modelId,
+      modelLabel: target.label,
+      providerId: target.provider.id,
+      providerKind: target.provider.kind,
+      providerLabel: target.provider.label,
+      providerBaseUrl: baseUrl || null,
+      costDisclosure: `Generates a transparent vector SVG sticker via ${providerTarget} using ${target.label} (no separate image-generation API required).`,
+    };
+  }
+
+  describeConfiguredModel(requestedMode: StickerGenerationMode = 'auto'): StickerImageModelDescriptor {
+    if (requestedMode === 'image') {
+      return this.describeImageModel();
+    }
+    if (requestedMode === 'svg') {
+      return this.describeSvgModel();
+    }
+    const imageDesc = this.describeImageModel();
+    if (imageDesc.configured) return imageDesc;
+    const svgDesc = this.describeSvgModel();
+    if (svgDesc.configured) return svgDesc;
+    return {
+      ...imageDesc,
+      costDisclosure:
+        'No Sticker image model or chat model configured. Add any chat model (for Vector SVG stickers) or an `image`-capable model in Settings → Providers and Models.',
     };
   }
 
   getStatus(): StickerGenerateStatusResponse {
-    const desc = this.describeConfiguredModel();
+    const imageDesc = this.describeImageModel();
+    const svgDesc = this.describeSvgModel();
+    const active = imageDesc.configured ? imageDesc : svgDesc.configured ? svgDesc : this.describeConfiguredModel('auto');
     return {
-      configured: desc.configured,
-      modelId: desc.modelRowId,
-      modelLabel: desc.modelLabel,
-      providerLabel: desc.providerLabel,
-      providerBaseUrl: desc.providerBaseUrl,
-      costDisclosure: desc.costDisclosure,
+      configured: active.configured,
+      modelId: active.modelRowId,
+      modelLabel: active.modelLabel,
+      providerLabel: active.providerLabel,
+      providerBaseUrl: active.providerBaseUrl,
+      costDisclosure: active.costDisclosure,
+      mode: active.mode,
+      imageConfigured: imageDesc.configured,
+      imageModelLabel: imageDesc.configured ? imageDesc.modelLabel : null,
+      imageProviderLabel: imageDesc.configured ? imageDesc.providerLabel : null,
+      svgConfigured: svgDesc.configured,
+      svgModelLabel: svgDesc.configured ? svgDesc.modelLabel : null,
+      svgProviderLabel: svgDesc.configured ? svgDesc.providerLabel : null,
     };
   }
 
@@ -598,12 +736,116 @@ export class ClipartGenerateService {
     throw new ClipartError('Image model returned neither base64 image data nor a valid image URL.', 'bad_request', 502);
   }
 
+  private async invokeSvgChatModel(
+    userPrompt: string,
+    style: StickerStylePreset,
+  ): Promise<{ svg: string; modelLabel: string; providerLabel: string }> {
+    if (!this.plannerChats) {
+      throw new ClipartError(
+        'Chat model service is not available for Vector (SVG) sticker generation.',
+        'not_configured',
+        503,
+      );
+    }
+    const target = this.plannerChats.resolveFastPromptTarget({
+      requireChatCapability: true,
+      retry: false,
+    });
+    if (!target) {
+      throw new ClipartError(
+        'No chat model configured for Vector (SVG) sticker generation. Configure a chat provider/model in Settings → Providers and Models.',
+        'not_configured',
+        503,
+      );
+    }
+
+    const messages = buildSvgStickerPromptMessages(userPrompt, style);
+    let content = '';
+    for await (const evt of this.plannerChats.streamFastPrompt({
+      target,
+      messages,
+      signal: AbortSignal.timeout(SVG_GEN_TIMEOUT_MS),
+    })) {
+      if (evt.type === 'text_delta') {
+        content += evt.text;
+      } else if (evt.type === 'done' && evt.content) {
+        content = evt.content;
+      }
+    }
+
+    const svg = extractSvgFromLlmReply(content);
+    if (!svg) {
+      throw new ClipartError(
+        `${target.label} did not return valid <svg> markup. Try rephrasing your sticker prompt or switching models.`,
+        'bad_request',
+        502,
+      );
+    }
+
+    return {
+      svg,
+      modelLabel: target.label,
+      providerLabel: target.provider.label,
+    };
+  }
+
   async generateSticker(
     req: GenerateStickerRequest,
     opts?: { autoTagger?: StickerAutoTagger | null },
   ): Promise<GenerateStickerResponse> {
-    const desc = this.describeConfiguredModel();
-    if (!desc.configured || !desc.modelRowId || !desc.providerId || !desc.modelLabel || !desc.providerLabel) {
+    const requestedMode: StickerGenerationMode = req.mode ?? 'auto';
+    const desc = this.describeConfiguredModel(requestedMode);
+    if (!desc.configured || !desc.mode || !desc.modelLabel || !desc.providerLabel) {
+      throw new ClipartError(desc.costDisclosure, 'not_configured', 503);
+    }
+
+    const style: StickerStylePreset = req.style ?? 'flat-sticker';
+    const explicitOccasions = (req.occasions ?? []).filter((o): o is StickerOccasion =>
+      VALID_OCCASION_SET.has(o),
+    );
+    const displayName = summarizeStickerNameFromPrompt(req.prompt);
+
+    if (desc.mode === 'svg') {
+      const svgResult = await this.invokeSvgChatModel(req.prompt, style);
+      const inferred = inferStickerMetadataFromKeywords({
+        name: req.prompt,
+        tags: ['ai-generated', 'vector', style],
+        explicitOccasions,
+      });
+      const tags = [...new Set(['ai-generated', 'vector', style, ...inferred.tags])].slice(0, 30);
+
+      const ingested = await this.clipart.ingestSticker({
+        fileName: `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'ai-sticker'}.svg`,
+        bytes: Buffer.from(svgResult.svg, 'utf8'),
+        name: displayName,
+        description: `AI-generated vector (${style}) sticker: ${req.prompt.trim().slice(0, 220)}`,
+        tags,
+        occasions: inferred.occasions,
+        category: inferred.category,
+        style,
+        pack: 'ai-generated',
+        defaultSize: 'small',
+        source: 'ai-generated',
+        license: 'AI Generated',
+        attribution: `Generated (SVG) by ${svgResult.modelLabel} (${svgResult.providerLabel})`,
+        aiPrompt: req.prompt.trim(),
+        aiModel: `${svgResult.modelLabel} (${svgResult.providerLabel})`,
+        autoTagger: opts?.autoTagger ?? null,
+        mergeAutoTag: true,
+      });
+
+      return {
+        ok: true,
+        sticker: ingested.sticker,
+        modelLabel: svgResult.modelLabel,
+        providerLabel: svgResult.providerLabel,
+        backgroundRemoved: false,
+        generationMode: 'svg',
+        ...(ingested.autoTagModel ? { autoTagModel: ingested.autoTagModel } : {}),
+      };
+    }
+
+    if (!desc.modelRowId || !desc.providerId) {
       throw new ClipartError(desc.costDisclosure, 'not_configured', 503);
     }
     const modelRow = readPlannerModelById(this.db, desc.modelRowId);
@@ -612,7 +854,6 @@ export class ClipartGenerateService {
       throw new ClipartError('Configured Sticker image model is no longer available.', 'not_configured', 503);
     }
 
-    const style: StickerStylePreset = req.style ?? 'flat-sticker';
     const fullPrompt = buildStickerGenerationPrompt(req.prompt, style);
     const rawImage = await this.invokeImageModel(provider, modelRow, fullPrompt);
 
@@ -639,15 +880,11 @@ export class ClipartGenerateService {
       ext = 'png';
     }
 
-    const explicitOccasions = (req.occasions ?? []).filter((o): o is StickerOccasion =>
-      VALID_OCCASION_SET.has(o),
-    );
     const inferred = inferStickerMetadataFromKeywords({
       name: req.prompt,
       tags: ['ai-generated', style],
       explicitOccasions,
     });
-    const displayName = summarizeStickerNameFromPrompt(req.prompt);
     const tags = [...new Set(['ai-generated', style, ...inferred.tags])].slice(0, 30);
 
     const ingested = await this.clipart.ingestSticker({
@@ -676,6 +913,7 @@ export class ClipartGenerateService {
       modelLabel: desc.modelLabel,
       providerLabel: desc.providerLabel,
       backgroundRemoved,
+      generationMode: 'image',
       ...(ingested.autoTagModel ? { autoTagModel: ingested.autoTagModel } : {}),
     };
   }

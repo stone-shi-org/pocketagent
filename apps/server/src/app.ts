@@ -1116,6 +1116,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(options.telegramFetch ? { telegramFetch: options.telegramFetch } : {}),
   });
 
+  // Enable Vector (SVG) sticker generation fallback via any configured chat model.
+  clipartGenerate.attachPlannerChats(plannerChats);
+
   // PA-53: the Telegram bridge and its background long-poll loop. Constructed
   // after `plannerChats` (which it drives, the same way `RunExecutor` does
   // for a webhook's Pocket Agent runs) and `mcpRegistry` (its `/mcp` slash
