@@ -1688,7 +1688,10 @@ export class WebhookService {
           const cachedSession = cachedIssue.session_id
             ? this.opts.sessions.find(cachedIssue.session_id)
             : null;
-          const skipMismatch = !workersSkipPermissions && cachedSession?.skipPermissionsEnabled === true;
+          const skipMismatch =
+            !workersSkipPermissions &&
+            cachedIssue.session_id !== null &&
+            this.opts.sessions.hasPerSessionSkipPermissions(cachedIssue.session_id);
           if (cachedSession && !skipMismatch) {
             existingWorkerSessionId = cachedIssue.session_id;
             existingWorkerAgentSessionId = cachedIssue.agent_session_id;
@@ -1711,7 +1714,10 @@ export class WebhookService {
             existingLoop.worker_agent === workerAgent && existingLoop.worker_session_id
               ? this.opts.sessions.find(existingLoop.worker_session_id)
               : null;
-          const skipMismatch = !workersSkipPermissions && prevWorker?.skipPermissionsEnabled === true;
+          const skipMismatch =
+            !workersSkipPermissions &&
+            existingLoop.worker_session_id !== null &&
+            this.opts.sessions.hasPerSessionSkipPermissions(existingLoop.worker_session_id);
           if (prevWorker && !skipMismatch) {
             existingWorkerSessionId = existingLoop.worker_session_id;
             existingWorkerAgentSessionId = existingLoop.worker_agent_session_id;

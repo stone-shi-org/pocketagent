@@ -58,8 +58,164 @@ import type { PushService } from '../push/index.js';
 import { structuredAgentProblem } from '../routes/shared.js';
 import { buildChildEnv } from '../sessions/env.js';
 import type { SessionManager } from '../sessions/manager.js';
+import type { UsageService } from '../usage/index.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { JiraEventFacts } from './jira.js';
+
+const REVIEWER_RATE_LIMIT_TEXT_PATTERNS: readonly RegExp[] = [
+  /\byou(?:'|’)?ve hit your\b[\s\S]{0,60}\blimit\b/i,
+  /\bhit your\b[\s\S]{0,40}\b(?:5-hour|five[- ]hour|weekly|daily|usage|session)\s+limit\b/i,
+  /\b(?:usage|rate)\s+limit\s+(?:reached|exceeded)\b/i,
+  /\b(?:quota\s+exceeded|insufficient_quota|too\s+many\s+requests)\b/i,
+  /\bcredit\s+balance\s+is\s+too\s+low\b/i,
+  /\bout\s+of\s+extra\s+usage\b/i,
+];
+
+export interface ReviewerCandidate {
+  agent: string;
+  model: string | null;
+  effectiveModel: string | null;
+  family: string;
+}
+
+export interface ReviewerSkipEntry {
+  agent: string;
+  reason: 'failed_in_loop' | 'quota_exhausted' | 'unavailable';
+}
+
+export function parseFailedReviewers(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string' && v.trim() !== '');
+  } catch {
+    return [];
+  }
+}
+
+export function isQuotaOrRateLimitFailureText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  return REVIEWER_RATE_LIMIT_TEXT_PATTERNS.some((re) => re.test(trimmed));
+}
+
+export function isFailedReviewerOutcome(args: {
+  verdict: string | null;
+  status: string;
+  isError?: boolean;
+  rateLimited?: boolean;
+  text: string;
+}): boolean {
+  if (args.verdict !== null) return false;
+  if (args.rateLimited === true) return true;
+  if (args.isError === true) return true;
+  if (
+    args.status === 'failed' ||
+    args.status === 'error' ||
+    args.status === 'exited' ||
+    args.status === 'interrupted'
+  ) {
+    return true;
+  }
+  return isQuotaOrRateLimitFailureText(args.text);
+}
+
+export function isReviewerQuotaExhausted(
+  usage: UsageService | undefined,
+  agent: string,
+): boolean {
+  if (!usage) return false;
+  const reading = usage.peek().find((u) => u.agent === agent);
+  if (!reading || !reading.available) return false;
+  if (reading.percentUsed !== null && reading.percentUsed >= 100) return true;
+  if (reading.windows && (agent === 'claude' || agent === 'codex')) {
+    return reading.windows.some(
+      (w) => !/code review/i.test(w.label) && w.percentUsed >= 100,
+    );
+  }
+  return false;
+}
+
+export function formatReviewerSkipSummary(skipped: readonly ReviewerSkipEntry[]): string {
+  return skipped
+    .map((s) => {
+      const label =
+        s.reason === 'failed_in_loop'
+          ? 'failed/rate-limited earlier in this loop'
+          : s.reason === 'quota_exhausted'
+            ? '100% quota used'
+            : 'not installed/available';
+      return `${s.agent} (${label})`;
+    })
+    .join(', ');
+}
+
+export function filterEligibleReviewers<T extends ReviewerCandidate>(
+  candidates: readonly T[],
+  opts: {
+    agents: AgentRegistry;
+    usage?: UsageService;
+    failedReviewers?: ReadonlySet<string>;
+  },
+): {
+  eligible: T[];
+  skipped: ReviewerSkipEntry[];
+  allExhaustedOrFailed: boolean;
+} {
+  const failed = opts.failedReviewers ?? new Set<string>();
+  const skipped: ReviewerSkipEntry[] = [];
+  const afterFailureAndQuota: T[] = [];
+
+  for (const c of candidates) {
+    if (failed.has(c.agent)) {
+      skipped.push({ agent: c.agent, reason: 'failed_in_loop' });
+      continue;
+    }
+    if (isReviewerQuotaExhausted(opts.usage, c.agent)) {
+      skipped.push({ agent: c.agent, reason: 'quota_exhausted' });
+      continue;
+    }
+    afterFailureAndQuota.push(c);
+  }
+
+  if (afterFailureAndQuota.length === 0) {
+    return {
+      eligible: [],
+      skipped,
+      allExhaustedOrFailed: candidates.length > 0,
+    };
+  }
+
+  // Prefer installed / structured-capable reviewers when at least one remaining
+  // candidate is installed, while falling back to `afterFailureAndQuota` when
+  // none are installed (e.g. thin CI images with mocked SDKs).
+  const installed = afterFailureAndQuota.filter((c) => {
+    const adapter = opts.agents.get(c.agent);
+    if (!adapter || !adapter.transports.includes('structured')) return false;
+    return adapter.isAvailable?.() ?? true;
+  });
+
+  if (installed.length > 0) {
+    const installedAgents = new Set(installed.map((c) => c.agent));
+    for (const c of afterFailureAndQuota) {
+      if (!installedAgents.has(c.agent)) {
+        skipped.push({ agent: c.agent, reason: 'unavailable' });
+      }
+    }
+    return {
+      eligible: installed,
+      skipped,
+      allExhaustedOrFailed: false,
+    };
+  }
+
+  return {
+    eligible: afterFailureAndQuota,
+    skipped,
+    allExhaustedOrFailed: false,
+  };
+}
 
 /** Maximum time for a `git rev-parse` / `git status` snapshot before failing closed. */
 const GIT_SNAPSHOT_TIMEOUT_MS = 15_000;
@@ -129,6 +285,7 @@ export interface ReviewLoopServiceDeps {
   plannerChats: PlannerChatService;
   mcpRegistry?: McpRegistryService;
   push: PushService;
+  usage?: UsageService;
   now?: () => number;
   logger?: {
     info: (o: object, m?: string) => void;
@@ -234,16 +391,16 @@ export function isApprovalCommentText(rawBody: string): boolean {
 export function parseReviewVerdict(summary: string): 'approved' | 'changes_requested' | null {
   const text = summary.trim();
   if (!text) return null;
-  if (/\*{0,2}verdict\*{0,2}\s*:\s*`?changes[_\s-]*requested`?/i.test(text)) {
+  if (/\*{0,2}verdict(?::\*{0,2}|\*{0,2}\s*:)\s*`?changes[_\s-]*requested`?/i.test(text)) {
     return 'changes_requested';
   }
-  if (/\*{0,2}verdict\*{0,2}\s*:\s*`?approve[d]?`?/i.test(text)) {
+  if (/\*{0,2}verdict(?::\*{0,2}|\*{0,2}\s*:)\s*`?approve[d]?`?/i.test(text)) {
     return 'approved';
   }
   if (/\b(?:changes\s+needed|changes\s+requested|must\s+be\s+fixed)\b/i.test(text)) {
     return 'changes_requested';
   }
-  const blockingMatch = /\*{0,2}blocking\s+findings\*{0,2}\s*:\s*([^\n]+)/i.exec(text);
+  const blockingMatch = /\*{0,2}blocking\s+findings(?::\*{0,2}|\*{0,2}\s*:)\s*([^\n]+)/i.exec(text);
   if (blockingMatch) {
     const rest = blockingMatch[1]!.trim().toLowerCase();
     if (rest && !/^none\b/.test(rest) && !/^no\s+blocking\b/.test(rest)) {
@@ -885,6 +1042,7 @@ export class ReviewLoopService {
     workerAgent: string,
     workerModel: string | null,
     reviewLoop: JiraReviewLoopConfig,
+    failedReviewers?: readonly string[],
   ): {
     workerEffectiveModel: string | null;
     workerFamily: string;
@@ -895,6 +1053,8 @@ export class ReviewLoopService {
       family: string;
     }>;
     selectedReviewer: SelectedReviewLoopReviewer | null;
+    skippedReviewers: ReviewerSkipEntry[];
+    allExhaustedOrFailed: boolean;
   } {
     const workerEffectiveModel = this.resolveEffectiveCodingModel(workerAgent, workerModel);
     const workerFamily = inferModelFamily(workerAgent, workerEffectiveModel);
@@ -908,11 +1068,25 @@ export class ReviewLoopService {
         family: inferModelFamily(entry.agent, effectiveModel),
       };
     });
-    const selectedReviewer = selectReviewLoopReviewer(
-      { agent: workerAgent, model: workerModel, effectiveModel: workerEffectiveModel },
+    const filtered = filterEligibleReviewers(configuredReviewers, {
+      agents: this.deps.agents,
+      usage: this.deps.usage,
+      failedReviewers: failedReviewers ? new Set(failedReviewers) : undefined,
+    });
+    const selectedReviewer = filtered.allExhaustedOrFailed
+      ? null
+      : selectReviewLoopReviewer(
+          { agent: workerAgent, model: workerModel, effectiveModel: workerEffectiveModel },
+          filtered.eligible,
+        );
+    return {
+      workerEffectiveModel,
+      workerFamily,
       configuredReviewers,
-    );
-    return { workerEffectiveModel, workerFamily, configuredReviewers, selectedReviewer };
+      selectedReviewer,
+      skippedReviewers: filtered.skipped,
+      allExhaustedOrFailed: filtered.allExhaustedOrFailed,
+    };
   }
 
   /**
@@ -979,6 +1153,7 @@ export class ReviewLoopService {
       reviewer_baseline_refs: null,
       current_labels_json: JSON.stringify(latestLabels),
       bot_comment_ids_json: JSON.stringify([]),
+      failed_reviewers_json: JSON.stringify([]),
       jira_transitioned_in_review: 0,
       jira_removed_agent_ready: 0,
       delivery_id: args.deliveryId,
@@ -1129,7 +1304,12 @@ export class ReviewLoopService {
     let configuredReviewers: ReviewLoopLedgerView['configuredReviewers'] = [];
     let selectedReviewer: SelectedReviewLoopReviewer | null = null;
     if (cfg && cfg.reviewers.length > 0) {
-      const sel = this.resolveReviewerSelection(loop.worker_agent, loop.worker_model, cfg);
+      const sel = this.resolveReviewerSelection(
+        loop.worker_agent,
+        loop.worker_model,
+        cfg,
+        parseFailedReviewers(loop.failed_reviewers_json),
+      );
       configuredReviewers = sel.configuredReviewers;
       selectedReviewer = sel.selectedReviewer;
     }
@@ -1641,7 +1821,20 @@ export class ReviewLoopService {
       };
     }
 
-    const selection = this.resolveReviewerSelection(loop.worker_agent, loop.worker_model, cfg);
+    const selection = this.resolveReviewerSelection(
+      loop.worker_agent,
+      loop.worker_model,
+      cfg,
+      parseFailedReviewers(loop.failed_reviewers_json),
+    );
+    if (selection.allExhaustedOrFailed) {
+      return {
+        ok: false,
+        error:
+          `Refusing reviewer spawn: all configured reviewers for ${loop.issue_key} are currently unavailable or rate-limited ` +
+          `(${formatReviewerSkipSummary(selection.skippedReviewers)}).`,
+      };
+    }
     const selected = selection.selectedReviewer;
     if (!selected) {
       return {
@@ -1729,7 +1922,9 @@ export class ReviewLoopService {
     const now = this.now();
 
     if (args.effectiveRole === 'worker') {
-      const actualSkip = this.deps.sessions.find(args.sessionId)?.skipPermissionsEnabled === true;
+      const actualSkip =
+        loop.workers_skip_permissions === 1 &&
+        this.deps.sessions.hasPerSessionSkipPermissions(args.sessionId);
       updateReviewLoop(this.db, loop.id, {
         worker_session_id: args.sessionId,
         worker_agent_session_id: args.agentSessionId ?? loop.worker_agent_session_id,
@@ -1853,7 +2048,7 @@ export class ReviewLoopService {
     }
 
     const skipPermissions = this.effectiveWorkersSkipPermissions(loop);
-    if (!skipPermissions && targetInfo?.skipPermissionsEnabled === true) {
+    if (!skipPermissions && this.deps.sessions.hasPerSessionSkipPermissions(sessionId)) {
       return {
         ok: false,
         error:
@@ -1877,7 +2072,9 @@ export class ReviewLoopService {
     const loop = readReviewLoopByChatId(this.db, chatId);
     if (!loop) return;
     const now = this.now();
-    const actualSkip = this.deps.sessions.find(sessionId)?.skipPermissionsEnabled === true;
+    const actualSkip =
+      loop.workers_skip_permissions === 1 &&
+      this.deps.sessions.hasPerSessionSkipPermissions(sessionId);
     updateReviewLoop(this.db, loop.id, {
       worker_session_id: sessionId,
       worker_agent_session_id: agentSessionId ?? loop.worker_agent_session_id,
@@ -1998,11 +2195,57 @@ export class ReviewLoopService {
         return { allowDelivery: false };
       }
 
-      // Tree is verified unchanged. Ensure same-model-family warning is present
-      // when reviewer and worker share a model family. The reviewer's verdict
-      // and findings sit ABOVE the generic `## RESULT` trailer, so the whole
-      // answer is judged and delivered, never the trailer alone (PA-213).
+      // Tree is verified unchanged. The reviewer's verdict and findings sit
+      // ABOVE the generic `## RESULT` trailer, so the whole answer is judged
+      // and delivered, never the trailer alone (PA-213).
       const reviewText = outcome.fullText?.trim() ? outcome.fullText : outcome.summary;
+      const verdict = parseReviewVerdict(reviewText);
+      const failedRun = isFailedReviewerOutcome({
+        verdict,
+        status: outcome.status,
+        isError: outcome.isError,
+        rateLimited: sessionInfo?.rateLimit != null,
+        text: reviewText,
+      });
+
+      if (failedRun) {
+        const prevFailed = parseFailedReviewers(loop.failed_reviewers_json);
+        const nextFailed =
+          loop.reviewer_agent && !prevFailed.includes(loop.reviewer_agent)
+            ? [...prevFailed, loop.reviewer_agent]
+            : prevFailed;
+        const refundedRound = Math.max(0, loop.round - 1);
+        updateReviewLoop(this.db, loop.id, {
+          state: 'running',
+          round: refundedRound,
+          failed_reviewers_json: JSON.stringify(nextFailed),
+          reviewer_baseline_head: null,
+          reviewer_baseline_status: null,
+          reviewer_baseline_refs: null,
+          updated_at: now,
+        });
+        this.onReviewerTreeReleased?.();
+
+        const hook = readWebhook(this.db, loop.webhook_id);
+        const cfg = hook ? parseReviewLoopConfig(hook.review_loop_json) : null;
+        const nextSelection =
+          cfg && cfg.reviewers.length > 0
+            ? this.resolveReviewerSelection(
+                loop.worker_agent,
+                loop.worker_model,
+                cfg,
+                nextFailed,
+              )
+            : null;
+        const nextRev = nextSelection?.selectedReviewer ?? null;
+        const failedLabel = loop.reviewer_agent ?? 'reviewer';
+        const serverNote = nextRev
+          ? `[Server note: Reviewer "${failedLabel}" failed or hit a rate limit without producing a verdict, so this attempt was not counted against maxRounds (round ${refundedRound}/${loop.max_rounds}). The server has switched the selected reviewer to "${formatAgentModelLabel(nextRev.agent, nextRev.model ?? nextRev.effectiveModel)}" (${nextRev.sameFamily ? 'same-family fallback' : 'cross-family'}). Call get_review_loop and start_subagent_session (role: "reviewer") with the updated selectedReviewer.]`
+          : `[Server note: Reviewer "${failedLabel}" failed or hit a rate limit without producing a verdict (round ${refundedRound}/${loop.max_rounds}), and no other configured reviewer is currently available.]`;
+        const summary = reviewText.trim() ? `${reviewText}\n\n${serverNote}` : serverNote;
+        return { allowDelivery: true, summary };
+      }
+
       let summary = reviewText;
       if (loop.reviewer_agent) {
         const workerEffModel = this.resolveEffectiveCodingModel(
@@ -2027,7 +2270,6 @@ export class ReviewLoopService {
         }
       }
 
-      const verdict = parseReviewVerdict(reviewText);
       updateReviewLoop(this.db, loop.id, {
         state: 'running',
         last_review_verdict: verdict,

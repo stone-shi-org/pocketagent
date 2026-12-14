@@ -4938,4 +4938,236 @@ describe('PA-200 epic orchestration end-to-end', () => {
     expect(opened.review_enabled).toBe(1);
     expect(JSON.parse(opened.current_labels_json ?? '[]')).toContain('ai-review');
   });
+
+  it('allows send_instruction on its own child worker when globalSkipPermissions is on and workersInheritSkipPermissions is off, and fails closed if global is turned off', async () => {
+    const h = await setupHarness({
+      epicConfigOverrides: {
+        workersInheritSkipPermissions: false,
+      },
+      llmHandler: () => textReply('noop'),
+    });
+
+    await h.app.context.sessions.setGlobalSkipPermissions(true);
+
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchestratorWsId,
+      title: 'Epic Global Skip Check',
+    });
+    const hook = h.app.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(h.hookId) as never;
+    h.app.context.epicOrchestrations.openOrResetOrchestration({
+      hook,
+      epicConfig: {
+        enabled: true,
+        reviewTriggerLabel: 'ai-review',
+        orchestratorAgent: h.orchestratorWsId,
+        defaultWorkerAgent: 'claude',
+        reviewers: [],
+        maxRounds: 3,
+        workersInheritSkipPermissions: false,
+        epicLinkFieldId: 'parent',
+      },
+      epicKey: 'PA-998',
+      orchestratorChatId: chat.id,
+      worktreeCwd: h.app.projectDir,
+      branchName: 'epic/pa-998',
+      baseCommit: 'HEAD',
+      reviewEnabled: true,
+      defaultWorkerAgent: 'claude',
+      defaultWorkerModel: null,
+      deliveryId: 'global-skip-epic-delivery',
+      initialLabels: ['agent-ready', 'approve', 'ai-review'],
+    });
+    h.app.context.epicOrchestrations.updateLedgerFromTool(chat.id, {
+      setPlan: [{ childKey: 'PA-997', summary: 'Child task', dependsOn: [], labels: [] }],
+    });
+
+    // Spawn worker without explicit per-session `skipPermissions: true` while globalSkipPermissions is on.
+    const workerSession = await h.app.context.sessions.create({
+      agent: 'claude',
+      cwd: h.app.projectDir,
+      cols: 0,
+      rows: 0,
+      transport: 'structured',
+      plannerChatId: chat.id,
+    });
+    expect(h.app.context.sessions.find(workerSession.id)?.skipPermissionsEnabled).toBe(true);
+    expect(h.app.context.sessions.hasPerSessionSkipPermissions(workerSession.id)).toBe(false);
+
+    h.app.context.epicOrchestrations.afterStartCodingSubagent(chat.id, {
+      effectiveRole: 'worker',
+      childKey: 'PA-997',
+      sessionId: workerSession.id,
+      agentSessionId: workerSession.agentSessionId ?? null,
+      agent: 'claude',
+      model: null,
+      baseline: null,
+      reviewerFamily: null,
+    });
+    // Worker finishes turn -> back to running so rework instruction can be sent.
+    await h.app.context.epicOrchestrations.onBeforeDeliverCodingSubagent(chat.id, workerSession.id, {
+      status: 'idle',
+      summary: 'done',
+    });
+
+    const ledgerAfterStart = h.app.context.epicOrchestrations.getLedgerForChat(chat.id)!;
+    expect(ledgerAfterStart.workersSkipPermissions).toBe(false);
+
+    // Rework `beforeSendInstruction` MUST succeed while globalSkipPermissions is on.
+    const allowedCheck = h.app.context.epicOrchestrations.beforeSendInstruction(
+      chat.id,
+      workerSession.id,
+    );
+    expect(allowedCheck).toMatchObject({ ok: true, skipPermissions: false });
+
+    // Once globalSkipPermissions is turned OFF while that live worker is still running bypassed,
+    // `beforeSendInstruction` MUST fail closed.
+    await h.app.context.sessions.setGlobalSkipPermissions(false);
+    expect(h.app.context.sessions.hasPerSessionSkipPermissions(workerSession.id)).toBe(true);
+    const refusedCheck = h.app.context.epicOrchestrations.beforeSendInstruction(
+      chat.id,
+      workerSession.id,
+    );
+    expect(refusedCheck).toMatchObject({ ok: false });
+    if (refusedCheck && !refusedCheck.ok) {
+      expect(refusedCheck.error).toMatch(/workersInheritSkipPermissions is off/i);
+    }
+  });
+
+  it('refunds epic review round and switches to the next configured reviewer when the primary reviewer hits a rate limit', async () => {
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: () => textReply('noop'),
+    });
+    const providerAId = h.openaiProviderId!;
+
+    // Add backup reviewer B (`google` family)
+    const provBRes = await post(h.app, '/api/custom-claude-providers', {
+      name: 'Epic Backup Gemini',
+      providerKind: 'claude-compatible',
+      baseUrl: 'https://epic-backup.example.com/anthropic',
+      apiKey: 'sk-epic-backup',
+      models: ['gemini-4-neon-high'],
+      defaultModel: 'gemini-4-neon-high',
+      allowUnattended: true,
+    });
+    expect(provBRes.statusCode, provBRes.body).toBe(201);
+    const providerBId = provBRes.json().id as string;
+
+    const epicConfig = {
+      enabled: true,
+      reviewTriggerLabel: 'ai-review',
+      orchestratorAgent: h.orchestratorWsId,
+      defaultWorkerAgent: 'claude',
+      reviewers: [
+        { agent: providerAId, model: 'gpt-5.4' },
+        { agent: providerBId, model: 'gemini-4-neon-high' },
+      ],
+      maxRounds: 3,
+      workersInheritSkipPermissions: false,
+      epicLinkFieldId: 'parent',
+    };
+    h.app.db
+      .prepare('UPDATE webhooks SET epic_orchestration_json = ? WHERE id = ?')
+      .run(JSON.stringify(epicConfig), h.hookId);
+
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchestratorWsId,
+      title: 'Epic Reviewer Fallback',
+    });
+    const hook = h.app.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(h.hookId) as never;
+    h.app.context.epicOrchestrations.openOrResetOrchestration({
+      hook,
+      epicConfig,
+      epicKey: 'PA-995',
+      orchestratorChatId: chat.id,
+      worktreeCwd: h.app.projectDir,
+      branchName: 'epic/pa-995',
+      baseCommit: 'HEAD',
+      reviewEnabled: true,
+      defaultWorkerAgent: 'claude',
+      defaultWorkerModel: null,
+      deliveryId: 'epic-reviewer-fallback-delivery',
+      initialLabels: ['agent-ready', 'approve', 'ai-review'],
+    });
+
+    // 1. Primary reviewer selected is providerA
+    const firstCheck = await h.app.context.epicOrchestrations.beforeStartCodingSubagent(chat.id, {
+      role: 'reviewer',
+      cwd: h.app.projectDir,
+      agent: providerAId,
+      prompt: 'Review epic PA-995.',
+    });
+    expect(firstCheck).toMatchObject({ ok: true, effectiveRole: 'reviewer', agent: providerAId });
+    if (!firstCheck || !firstCheck.ok) throw new Error('expected ok');
+
+    h.app.context.epicOrchestrations.afterStartCodingSubagent(chat.id, {
+      effectiveRole: 'reviewer',
+      childKey: null,
+      sessionId: 'sess-epic-rev-1',
+      agentSessionId: null,
+      agent: providerAId,
+      model: firstCheck.model,
+      baseline: firstCheck.baseline,
+      reviewerFamily: firstCheck.reviewerFamily,
+    });
+    expect(h.app.context.epicOrchestrations.getLedgerForChat(chat.id)?.round).toBe(1);
+
+    // 2. Primary reviewer hits 5-hour limit -> round refunded to 0, providerA marked failed,
+    //    summary announces fallback to providerB.
+    const delivery = await h.app.context.epicOrchestrations.onBeforeDeliverCodingSubagent(
+      chat.id,
+      'sess-epic-rev-1',
+      {
+        status: 'idle',
+        summary: "You've hit your 5-hour limit · resets 5:10pm (America/Los_Angeles)",
+      },
+    );
+    expect(delivery.allowDelivery).toBe(true);
+    expect(delivery.summary).toMatch(/not counted against maxRounds \(round 0\/3\)/i);
+    expect(delivery.summary).toContain(providerBId);
+
+    const ledgerAfterFail = h.app.context.epicOrchestrations.getLedgerForChat(chat.id)!;
+    expect(ledgerAfterFail.round).toBe(0);
+    expect(ledgerAfterFail.selectedReviewer?.agent).toBe(providerBId);
+
+    // 3. Next reviewer spawn selects providerB automatically!
+    const secondCheck = await h.app.context.epicOrchestrations.beforeStartCodingSubagent(chat.id, {
+      role: 'reviewer',
+      cwd: h.app.projectDir,
+      agent: providerBId,
+      prompt: 'Review epic PA-995 round 1 fallback.',
+    });
+    expect(secondCheck).toMatchObject({ ok: true, effectiveRole: 'reviewer', agent: providerBId });
+    if (!secondCheck || !secondCheck.ok) throw new Error('expected ok');
+
+    // 4. If providerB also fails, all configured reviewers are exhausted -> refused clearly.
+    h.app.context.epicOrchestrations.afterStartCodingSubagent(chat.id, {
+      effectiveRole: 'reviewer',
+      childKey: null,
+      sessionId: 'sess-epic-rev-2',
+      agentSessionId: null,
+      agent: providerBId,
+      model: secondCheck.model,
+      baseline: secondCheck.baseline,
+      reviewerFamily: secondCheck.reviewerFamily,
+    });
+    await h.app.context.epicOrchestrations.onBeforeDeliverCodingSubagent(chat.id, 'sess-epic-rev-2', {
+      status: 'idle',
+      isError: true,
+      summary: 'Rate limit exceeded.',
+    });
+    const exhaustedCheck = await h.app.context.epicOrchestrations.beforeStartCodingSubagent(
+      chat.id,
+      {
+        role: 'reviewer',
+        cwd: h.app.projectDir,
+        agent: providerAId,
+        prompt: 'Third attempt after all reviewers failed.',
+      },
+    );
+    expect(exhaustedCheck).toMatchObject({ ok: false });
+    if (exhaustedCheck && !exhaustedCheck.ok) {
+      expect(exhaustedCheck.error).toMatch(/all configured reviewers.*unavailable or rate-limited/i);
+    }
+  });
 });

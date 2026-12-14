@@ -20,6 +20,11 @@ export class UsageService {
     return Promise.all(this.sources.map((s) => s.get()));
   }
 
+  /** Synchronous read of cached usage snapshots without triggering CLI polls. */
+  peek(): AgentUsageInfo[] {
+    return this.sources.map((s) => s.peek());
+  }
+
   /** Stops every source's background timer. Any in-flight refresh is left to finish. */
   stop(): void {
     for (const source of this.sources) source.stop();

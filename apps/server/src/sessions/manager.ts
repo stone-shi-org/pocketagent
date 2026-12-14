@@ -12,7 +12,11 @@ import type {
   SessionStatus,
   SessionTransport,
 } from '@pocketagent/protocol';
-import { clampTitle, isCustomClaudeProviderId } from '@pocketagent/protocol';
+import {
+  clampTitle,
+  isAutoApprovingAgentMode,
+  isCustomClaudeProviderId,
+} from '@pocketagent/protocol';
 import { buildEffectiveSessionPins, isSessionPinned, readAllPinnedItems } from '../chats/pins.js';
 import type { AgentDefaultsRow, Db, SessionRow } from '../db/index.js';
 import {
@@ -5215,6 +5219,59 @@ export class SessionManager {
       | SessionRow
       | undefined;
     return row ? this.rowToInfo(row) : null;
+  }
+
+  /**
+   * True when session `id` has a per-session approval bypass — as distinct from
+   * host-wide `globalSkipPermissions`, host-level `AgySession.bypassedBySettings`
+   * (`~/.gemini/antigravity-cli/settings.json`), or an adapter with
+   * `forcesSkipPermissions` (`pi`).
+   *
+   * Used by review-loop and epic-orchestration guards so `workersInheritSkipPermissions: false`
+   * refuses reusing or instructing sessions that were explicitly opted into
+   * per-session skip-permissions (or individually flipped into an auto-approving
+   * mode, or still running bypassed from a global switch that has since been
+   * turned off), without locking an active loop out of a worker it just spawned
+   * under host-wide `globalSkipPermissions` or `agy`'s host settings.
+   */
+  hasPerSessionSkipPermissions(id: string): boolean {
+    const live = this.live.get(id);
+    if (live) {
+      const adapter = this.opts.agents.get(live.spec.agent);
+      if (adapter?.forcesSkipPermissions === true) return false;
+      if (this.explicitSkipPermissionsBySession.get(id) === true) return true;
+      if (!this.globalSkipPermissions) {
+        if (live.isAlive() && live.spec.skipPermissions === true) return true;
+        if (live instanceof AgySession && live.autoApprovedByMode) return true;
+        if (
+          live instanceof StructuredSession &&
+          live.autoApprovedByMode &&
+          (live.isAlive() || live.currentMode !== 'bypassPermissions')
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const row = this.opts.db
+      .prepare('SELECT agent, explicit_skip_permissions, mode FROM sessions WHERE id = ?')
+      .get(id) as
+      | Pick<SessionRow, 'agent' | 'explicit_skip_permissions' | 'mode'>
+      | undefined;
+    if (!row) return false;
+    const adapter = this.opts.agents.get(row.agent);
+    if (adapter?.forcesSkipPermissions === true) return false;
+    if (row.explicit_skip_permissions === 1) return true;
+    if (
+      !this.globalSkipPermissions &&
+      row.mode &&
+      row.mode !== 'bypassPermissions' &&
+      isAutoApprovingAgentMode(row.mode)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   /**

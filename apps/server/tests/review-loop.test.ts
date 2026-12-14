@@ -33,11 +33,16 @@ import { parseJiraEvent } from '../src/webhooks/jira.js';
 import {
   extractCreatedCommentId,
   extractStatusNameFromMcpResult,
+  filterEligibleReviewers,
   hasImplementationApproval,
   isApprovalCommentText,
+  isFailedReviewerOutcome,
+  isQuotaOrRateLimitFailureText,
+  parseFailedReviewers,
   parseLabelsFromUpdateArgs,
   shouldEngageReviewLoop,
 } from '../src/webhooks/review-loop.js';
+import { UsageService } from '../src/usage/index.js';
 import { authHeaders, createTestApp, waitFor, type TestApp } from './helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -1187,7 +1192,8 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
         };
       }
       if (prompt.includes('Review round 2')) {
-        expect(options.permissionMode).toBe('bypassPermissions');
+        // Reviewers NEVER inherit `workersInheritSkipPermissions` — always supervised.
+        expect(options.permissionMode).not.toBe('bypassPermissions');
         return {
           mode: 'complete',
           text: 'Looks good — blocking findings resolved, no further issues.',
@@ -3875,6 +3881,483 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     expect(termRes.allowed).toBe(false);
     if (!termRes.allowed) {
       expect(termRes.message).toMatch(/already finished/i);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Y. Host-wide globalSkipPermissions with workersInheritSkipPermissions: false
+  // -------------------------------------------------------------------------
+
+  it('allows rework send_instruction on its own worker when globalSkipPermissions is on and workersInheritSkipPermissions is off, and fails closed if global is turned off mid-loop', async () => {
+    let step = 0;
+    let reviewRound = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let ledgerAfterWorker: Record<string, unknown> | null = null;
+    let sendInstructionResult = '';
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review PA-301')) {
+        reviewRound += 1;
+        if (reviewRound === 1) {
+          return {
+            mode: 'complete',
+            text: '**Verdict:** `CHANGES_REQUESTED`\n**Blocking findings:**\n1. Fix edge case.',
+          };
+        }
+        return { mode: 'complete', text: '**Verdict:** `APPROVE`' };
+      }
+      return { mode: 'complete', text: 'Worker completed changes.' };
+    };
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      webhookOverrides: { skipPermissions: true },
+      reviewLoopOverrides: {
+        workersInheritSkipPermissions: false,
+        maxRounds: 3,
+      },
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-301.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 4 && lastTool) {
+          ledgerAfterWorker = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 5;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledgerAfterWorker.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-301 round 1.',
+          });
+        }
+        if (step === 5) {
+          step = 6;
+          return textReply('Waiting on reviewer round 1.');
+        }
+        if (step === 6) {
+          step = 7;
+          return toolCallReply('send_instruction', {
+            sessionId: String(ledgerAfterWorker?.workerSessionId),
+            prompt: 'Address blocking finding 1 on PA-301.',
+          });
+        }
+        if (step === 7 && lastTool) {
+          sendInstructionResult = lastTool;
+          step = 8;
+          return textReply('Waiting on worker rework.');
+        }
+        if (step === 8) {
+          step = 9;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledgerAfterWorker?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-301 round 2.',
+          });
+        }
+        if (step === 9) {
+          step = 10;
+          return textReply('Waiting on reviewer round 2.');
+        }
+        return textReply('Approved after round 2.');
+      },
+    });
+
+    // Enable host-wide globalSkipPermissions while the webhook has workersInheritSkipPermissions: false.
+    await h.app.context.sessions.setGlobalSkipPermissions(true);
+
+    // 1. Pre-approval delivery runs with webhook `skipPermissions: true` -> creates an
+    //    explicitly bypassed session (`explicit_skip_permissions = 1`). Even under
+    //    globalSkipPermissions, the loop must STILL refuse to reuse it when
+    //    `workersInheritSkipPermissions` is false.
+    const d1 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-301', labels: ['ai-review', 'agent-ready'] }),
+    );
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, d1.json().deliveryId as string)?.status === 'succeeded',
+      10_000,
+    );
+    const preSessionId = readWebhookIssueSession(h.app.db, h.hookId, 'PA-301')!.session_id!;
+    expect(h.app.context.sessions.hasPerSessionSkipPermissions(preSessionId)).toBe(true);
+
+    // 2. Approved delivery engages the review loop: it must spawn a fresh worker
+    //    (not reuse `preSessionId`), keep `workers_skip_permissions === 0` in the ledger
+    //    despite `skipPermissionsEnabled === true` from the global switch, and allow
+    //    `send_instruction` for round-1 rework!
+    const d2 = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-301', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d2.statusCode).toBe(202);
+    const d2Id = d2.json().deliveryId as string;
+    await waitFor(() => {
+      const row = readWebhookDelivery(h.app.db, d2Id);
+      if (row?.status === 'failed') throw new Error(`d2 failed: ${row.error ?? row.reason}`);
+      return row?.status === 'succeeded';
+    }, 15_000);
+
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-301')!;
+    expect(loop.worker_session_id).toBeTruthy();
+    expect(loop.worker_session_id).not.toBe(preSessionId);
+    expect(loop.workers_skip_permissions).toBe(0);
+    expect(ledgerAfterWorker?.workersSkipPermissions).toBe(false);
+    expect(h.app.context.sessions.find(loop.worker_session_id!)?.skipPermissionsEnabled).toBe(true);
+    expect(h.app.context.sessions.hasPerSessionSkipPermissions(loop.worker_session_id!)).toBe(false);
+    expect(sendInstructionResult).not.toMatch(/Refusing.*workersInheritSkipPermissions/i);
+    expect(loop.round).toBe(2);
+    expect(loop.state).toBe('completed');
+
+    // 3. Fail-closed check: if the operator turns globalSkipPermissions OFF while that
+    //    live worker (born with `spec.skipPermissions: true`) is still running,
+    //    `hasPerSessionSkipPermissions` flips to true and `beforeSendInstruction` refuses.
+    await h.app.context.sessions.setGlobalSkipPermissions(false);
+    expect(h.app.context.sessions.hasPerSessionSkipPermissions(loop.worker_session_id!)).toBe(true);
+    upsertReviewLoop(h.app.db, {
+      ...loop,
+      state: 'running',
+      finished_at: null,
+      actions_used: 0,
+    });
+    const blockedCheck = h.app.context.reviewLoops.beforeSendInstruction(
+      loop.orchestrator_chat_id,
+      loop.worker_session_id!,
+    );
+    expect(blockedCheck).toMatchObject({ ok: false });
+    if (blockedCheck && !blockedCheck.ok) {
+      expect(blockedCheck.error).toMatch(/workersInheritSkipPermissions is off/i);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Z. Reviewer quota exhaustion & rate-limit fallback + round refund
+  // -------------------------------------------------------------------------
+
+  it('classifies rate-limit/error reviewer outcomes accurately and skips quota-exhausted reviewers', () => {
+    // Rate-limit / quota CLI text with no verdict
+    expect(
+      isQuotaOrRateLimitFailureText("You've hit your 5-hour limit · resets 5:10pm (America/Los_Angeles)"),
+    ).toBe(true);
+    expect(isQuotaOrRateLimitFailureText('Rate limit exceeded. Try again later.')).toBe(true);
+    expect(isQuotaOrRateLimitFailureText('Credit balance is too low to access the API.')).toBe(true);
+
+    // Long real review (>600 chars) mentioning rate limits without a verdict must NOT be misclassified
+    const longReview = `Reviewed the diff thoroughly. The rate limit exceeded branch looks solid. ${'Details about implementation correctness. '.repeat(20)}`;
+    expect(longReview.length).toBeGreaterThan(600);
+    expect(isQuotaOrRateLimitFailureText(longReview)).toBe(false);
+
+    // Explicit verdict always wins even if text mentions rate limit
+    expect(
+      isFailedReviewerOutcome({
+        verdict: 'approved',
+        status: 'idle',
+        isError: false,
+        rateLimited: true,
+        text: "**Verdict:** `APPROVE`\nRate limit exceeded handling looks good.",
+      }),
+    ).toBe(false);
+
+    // Structured rateLimit signal or isError with no verdict -> failed
+    expect(
+      isFailedReviewerOutcome({
+        verdict: null,
+        status: 'idle',
+        isError: false,
+        rateLimited: true,
+        text: 'Unable to continue.',
+      }),
+    ).toBe(true);
+    expect(
+      isFailedReviewerOutcome({
+        verdict: null,
+        status: 'idle',
+        isError: true,
+        text: 'Unexpected error',
+      }),
+    ).toBe(true);
+
+    // Quota-exhausted UsageService.peek() skips claude (100%) and picks codex (8%)
+    const fakeUsage = new UsageService([
+      {
+        get: async () => ({
+          agent: 'claude',
+          agentDisplayName: 'Claude',
+          available: true,
+          percentUsed: 100,
+          windowLabel: '5-hour',
+          resetsAtLabel: 'Dec 13, 5:10pm',
+          timezone: 'America/Los_Angeles',
+          windows: [{ label: '5-hour', percentUsed: 100, resetsAtLabel: 'Dec 13, 5:10pm', timezone: 'America/Los_Angeles' }],
+          updatedAt: '2026-12-14T00:33:15.933Z',
+          error: null,
+        }),
+        peek: () => ({
+          agent: 'claude',
+          agentDisplayName: 'Claude',
+          available: true,
+          percentUsed: 100,
+          windowLabel: '5-hour',
+          resetsAtLabel: 'Dec 13, 5:10pm',
+          timezone: 'America/Los_Angeles',
+          windows: [{ label: '5-hour', percentUsed: 100, resetsAtLabel: 'Dec 13, 5:10pm', timezone: 'America/Los_Angeles' }],
+          updatedAt: '2026-12-14T00:33:15.933Z',
+          error: null,
+        }),
+        stop: () => {},
+      },
+      {
+        get: async () => ({
+          agent: 'codex',
+          agentDisplayName: 'Codex',
+          available: true,
+          percentUsed: 8,
+          windowLabel: '5-hour',
+          resetsAtLabel: 'Dec 13, 9:23pm',
+          timezone: 'America/Los_Angeles',
+          windows: [{ label: '5-hour', percentUsed: 8, resetsAtLabel: 'Dec 13, 9:23pm', timezone: 'America/Los_Angeles' }],
+          updatedAt: '2026-12-14T00:33:06.777Z',
+          error: null,
+        }),
+        peek: () => ({
+          agent: 'codex',
+          agentDisplayName: 'Codex',
+          available: true,
+          percentUsed: 8,
+          windowLabel: '5-hour',
+          resetsAtLabel: 'Dec 13, 9:23pm',
+          timezone: 'America/Los_Angeles',
+          windows: [{ label: '5-hour', percentUsed: 8, resetsAtLabel: 'Dec 13, 9:23pm', timezone: 'America/Los_Angeles' }],
+          updatedAt: '2026-12-14T00:33:06.777Z',
+          error: null,
+        }),
+        stop: () => {},
+      },
+    ]);
+    const fakeAgents = {
+      get: () => ({ transports: ['structured'], isAvailable: () => true }),
+    } as never;
+    const filtered = filterEligibleReviewers(
+      [
+        { agent: 'claude', model: 'opus', effectiveModel: 'opus', family: 'anthropic' },
+        { agent: 'codex', model: 'gpt-6.2-sol', effectiveModel: 'gpt-6.2-sol', family: 'openai' },
+        { agent: 'agy', model: 'gemini-4-neon-xhigh', effectiveModel: 'gemini-4-neon-xhigh', family: 'google' },
+      ],
+      { agents: fakeAgents, usage: fakeUsage },
+    );
+    expect(filtered.allExhaustedOrFailed).toBe(false);
+    expect(filtered.eligible.map((c) => c.agent)).toEqual(['codex', 'agy']);
+    expect(filtered.skipped).toEqual([{ agent: 'claude', reason: 'quota_exhausted' }]);
+    const chosen = selectReviewLoopReviewer(
+      { agent: 'agy', model: 'gemini-4-neon-high', effectiveModel: 'gemini-4-neon-high' },
+      filtered.eligible,
+    );
+    expect(chosen?.agent).toBe('codex');
+    expect(chosen?.sameFamily).toBe(false);
+  });
+
+  it('refunds round and falls back to the next configured reviewer when the primary reviewer hits a 5-hour limit', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    let fallbackLedger: Record<string, unknown> | null = null;
+    let firstReviewerMailbox = '';
+    let providerAId = '';
+    let providerBId = '';
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review PA-302 attempt 1')) {
+        return {
+          mode: 'complete',
+          text: "You've hit your 5-hour limit · resets 5:10pm (America/Los_Angeles)",
+        };
+      }
+      if (prompt.includes('Review PA-302 attempt 2')) {
+        return {
+          mode: 'complete',
+          text: '**Verdict:** `APPROVE`\nEverything looks solid.',
+        };
+      }
+      return { mode: 'complete', text: 'Implemented PA-302.' };
+    };
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-302.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: providerAId,
+            prompt: 'Review PA-302 attempt 1.',
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          return textReply('Waiting on primary reviewer.');
+        }
+        if (step === 5) {
+          const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+          firstReviewerMailbox = typeof lastUser?.content === 'string' ? lastUser.content : '';
+          step = 6;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 6 && lastTool) {
+          fallbackLedger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 7;
+          const nextRev = fallbackLedger.selectedReviewer as { agent: string; model?: string | null };
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(fallbackLedger.worktreeCwd),
+            agent: nextRev.agent,
+            ...(nextRev.model ? { model: nextRev.model } : {}),
+            prompt: 'Review PA-302 attempt 2.',
+          });
+        }
+        if (step === 7) {
+          step = 8;
+          return textReply('Waiting on fallback reviewer.');
+        }
+        return textReply('Approved via fallback reviewer.');
+      },
+    });
+    providerAId = h.openaiProviderId!;
+
+    // Add a second cross-family custom provider (`google` family) as backup reviewer #2.
+    const provBRes = await post(h.app, '/api/custom-claude-providers', {
+      name: 'Gemini Backup Router',
+      providerKind: 'claude-compatible',
+      baseUrl: 'https://gemini-router.example.com/anthropic',
+      apiKey: 'sk-test-backup-key',
+      models: ['gemini-4-neon-high'],
+      defaultModel: 'gemini-4-neon-high',
+      allowUnattended: true,
+    });
+    expect(provBRes.statusCode, provBRes.body).toBe(201);
+    providerBId = provBRes.json().id as string;
+
+    // Configure reviewers in priority order: [providerA (openai), providerB (google)]
+    const patchRes = await patch(h.app, `/api/webhooks/${h.hookId}`, {
+      config: {
+        type: 'jira',
+        filter: { excludeActors: ['Bamboozen'] },
+        projectMap: [{ projectKey: 'PA', cwd: h.app.projectDir }],
+        reviewLoop: {
+          enabled: true,
+          triggerLabel: 'ai-review',
+          orchestratorAgent: h.orchAgentId,
+          orchestratorModel: 'gpt-4o-mini',
+          reviewers: [
+            { agent: providerAId, model: 'gpt-5.4' },
+            { agent: providerBId, model: 'gemini-4-neon-high' },
+          ],
+          maxRounds: 2,
+          workersInheritSkipPermissions: true,
+        },
+      },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-302', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    expect(d.statusCode).toBe(202);
+    const deliveryId = d.json().deliveryId as string;
+    await waitFor(() => {
+      const row = readWebhookDelivery(h.app.db, deliveryId);
+      if (row?.status === 'failed') throw new Error(`delivery failed: ${row.error ?? row.reason}`);
+      return row?.status === 'succeeded';
+    }, 15_000);
+
+    // 1. Primary reviewer's 5-hour limit was detected, round refunded, and fallback announced.
+    expect(firstReviewerMailbox).toMatch(/not counted against maxRounds \(round 0\/2\)/i);
+    expect(firstReviewerMailbox).toContain(providerBId);
+
+    // 2. `get_review_loop()` after the failure automatically switched `selectedReviewer` to providerB
+    //    and kept `round` at 0.
+    expect(fallbackLedger?.round).toBe(0);
+    expect((fallbackLedger?.selectedReviewer as { agent: string } | null)?.agent).toBe(providerBId);
+
+    // 3. Final loop state: completed after ONLY 1 counted review round (not 2!), with providerA recorded failed.
+    const loop = readReviewLoop(h.app.db, h.hookId, 'PA-302')!;
+    expect(loop.state).toBe('completed');
+    expect(loop.round).toBe(1);
+    expect(loop.reviewer_agent).toBe(providerBId);
+    expect(loop.last_review_verdict).toBe('approved');
+    expect(parseFailedReviewers(loop.failed_reviewers_json)).toEqual([providerAId]);
+
+    // 4. If ALL configured reviewers fail, `beforeStartCodingSubagent` refuses clearly instead of looping.
+    upsertReviewLoop(h.app.db, {
+      ...loop,
+      state: 'running',
+      finished_at: null,
+      round: 0,
+      actions_used: 0,
+      failed_reviewers_json: JSON.stringify([providerAId, providerBId]),
+    });
+    const allExhausted = await h.app.context.reviewLoops.beforeStartCodingSubagent(
+      loop.orchestrator_chat_id,
+      {
+        role: 'reviewer',
+        cwd: loop.worktree_cwd,
+        agent: providerAId,
+        prompt: 'Retry when all reviewers failed.',
+      },
+    );
+    expect(allExhausted).toMatchObject({ ok: false });
+    if (allExhausted && !allExhausted.ok) {
+      expect(allExhausted.error).toMatch(/all configured reviewers.*unavailable or rate-limited/i);
     }
   });
 });

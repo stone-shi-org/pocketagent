@@ -1,6 +1,12 @@
 export interface Polled<T> {
   /** Cached value, refreshed in the background after the first call primes it. */
   get(): Promise<T>;
+  /**
+   * Synchronous read of the last cached snapshot without starting timers or
+   * spawning external CLIs. Before the first `get()`, returns the initial
+   * unavailable placeholder.
+   */
+  peek(): T;
   /** Stops the background timer. Any in-flight refresh is left to finish. */
   stop(): void;
 }
@@ -44,6 +50,9 @@ export function createPolled<T>(initial: T, refreshMs: number, doRefresh: () => 
         timer = setInterval(() => void refresh(), refreshMs);
         timer.unref?.();
       }
+      return snapshot;
+    },
+    peek(): T {
       return snapshot;
     },
     stop(): void {

@@ -975,6 +975,7 @@ export const REVIEW_LOOPS_DDL = `
     reviewer_baseline_refs   TEXT,
     current_labels_json      TEXT,
     bot_comment_ids_json     TEXT,
+    failed_reviewers_json    TEXT,
     jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0,
     jira_removed_agent_ready    INTEGER NOT NULL DEFAULT 0,
     delivery_id              TEXT,
@@ -1045,6 +1046,7 @@ export const EPIC_ORCHESTRATIONS_DDL = `
     current_labels_json      TEXT,
     bot_comment_ids_json     TEXT,
     reviewer_session_ids_json TEXT,
+    failed_reviewers_json    TEXT,
     jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0,
     jira_removed_agent_ready    INTEGER NOT NULL DEFAULT 0,
     delivery_id              TEXT,
@@ -3625,6 +3627,9 @@ export function openDatabase(databasePath: string): Db {
   if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('bot_comment_ids_json')) {
     db.exec('ALTER TABLE review_loops ADD COLUMN bot_comment_ids_json TEXT');
   }
+  if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('failed_reviewers_json')) {
+    db.exec('ALTER TABLE review_loops ADD COLUMN failed_reviewers_json TEXT');
+  }
   if (reviewLoopColumns.size > 0 && !reviewLoopColumns.has('jira_transitioned_in_review')) {
     db.exec('ALTER TABLE review_loops ADD COLUMN jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0');
   }
@@ -3677,6 +3682,9 @@ export function openDatabase(databasePath: string): Db {
     }
     if (!epicOrchColumns.has('reviewer_session_ids_json')) {
       db.exec('ALTER TABLE epic_orchestrations ADD COLUMN reviewer_session_ids_json TEXT');
+    }
+    if (!epicOrchColumns.has('failed_reviewers_json')) {
+      db.exec('ALTER TABLE epic_orchestrations ADD COLUMN failed_reviewers_json TEXT');
     }
     if (!epicOrchColumns.has('jira_transitioned_in_review')) {
       db.exec('ALTER TABLE epic_orchestrations ADD COLUMN jira_transitioned_in_review INTEGER NOT NULL DEFAULT 0');
@@ -6269,6 +6277,7 @@ export interface ReviewLoopRow {
   reviewer_baseline_refs: string | null;
   current_labels_json: string | null;
   bot_comment_ids_json: string | null;
+  failed_reviewers_json?: string | null;
   jira_transitioned_in_review: number;
   jira_removed_agent_ready: number;
   delivery_id: string | null;
@@ -6297,7 +6306,7 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        round, max_rounds, actions_used, max_actions, state, last_reviewer_family,
        last_review_verdict, max_rounds_hit, workers_skip_permissions,
        reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
-       current_labels_json, bot_comment_ids_json,
+       current_labels_json, bot_comment_ids_json, failed_reviewers_json,
        jira_transitioned_in_review, jira_removed_agent_ready,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
@@ -6307,7 +6316,7 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        @round, @max_rounds, @actions_used, @max_actions, @state, @last_reviewer_family,
        @last_review_verdict, @max_rounds_hit, @workers_skip_permissions,
        @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
-       @current_labels_json, @bot_comment_ids_json,
+       @current_labels_json, @bot_comment_ids_json, @failed_reviewers_json,
        @jira_transitioned_in_review, @jira_removed_agent_ready,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
@@ -6335,13 +6344,17 @@ export function upsertReviewLoop(db: Db, row: ReviewLoopRow): ReviewLoopRow {
        reviewer_baseline_refs      = excluded.reviewer_baseline_refs,
        current_labels_json         = excluded.current_labels_json,
        bot_comment_ids_json        = excluded.bot_comment_ids_json,
+       failed_reviewers_json       = excluded.failed_reviewers_json,
        jira_transitioned_in_review = excluded.jira_transitioned_in_review,
        jira_removed_agent_ready    = excluded.jira_removed_agent_ready,
        delivery_id                 = excluded.delivery_id,
        error                    = excluded.error,
        updated_at               = excluded.updated_at,
        finished_at              = excluded.finished_at`,
-  ).run(row);
+  ).run({
+    ...row,
+    failed_reviewers_json: row.failed_reviewers_json ?? null,
+  });
   return readReviewLoop(db, row.webhook_id, row.issue_key)!;
 }
 
@@ -6495,6 +6508,7 @@ export interface EpicOrchestrationRow {
   current_labels_json: string | null;
   bot_comment_ids_json: string | null;
   reviewer_session_ids_json: string | null;
+  failed_reviewers_json?: string | null;
   jira_transitioned_in_review: number;
   jira_removed_agent_ready: number;
   delivery_id: string | null;
@@ -6547,7 +6561,7 @@ export function upsertEpicOrchestration(
        prefetch_mode, prefetch_note,
        state, active_child_key, last_reviewer_family, last_review_verdict, max_rounds_hit,
        workers_skip_permissions, reviewer_baseline_head, reviewer_baseline_status, reviewer_baseline_refs,
-       current_labels_json, bot_comment_ids_json, reviewer_session_ids_json,
+       current_labels_json, bot_comment_ids_json, reviewer_session_ids_json, failed_reviewers_json,
        jira_transitioned_in_review, jira_removed_agent_ready,
        delivery_id, error, created_at, updated_at, finished_at
      ) VALUES (
@@ -6558,7 +6572,7 @@ export function upsertEpicOrchestration(
        @prefetch_mode, @prefetch_note,
        @state, @active_child_key, @last_reviewer_family, @last_review_verdict, @max_rounds_hit,
        @workers_skip_permissions, @reviewer_baseline_head, @reviewer_baseline_status, @reviewer_baseline_refs,
-       @current_labels_json, @bot_comment_ids_json, @reviewer_session_ids_json,
+       @current_labels_json, @bot_comment_ids_json, @reviewer_session_ids_json, @failed_reviewers_json,
        @jira_transitioned_in_review, @jira_removed_agent_ready,
        @delivery_id, @error, @created_at, @updated_at, @finished_at
      )
@@ -6594,13 +6608,17 @@ export function upsertEpicOrchestration(
        current_labels_json         = excluded.current_labels_json,
        bot_comment_ids_json        = excluded.bot_comment_ids_json,
        reviewer_session_ids_json   = excluded.reviewer_session_ids_json,
+       failed_reviewers_json       = excluded.failed_reviewers_json,
        jira_transitioned_in_review = excluded.jira_transitioned_in_review,
        jira_removed_agent_ready    = excluded.jira_removed_agent_ready,
        delivery_id                 = excluded.delivery_id,
        error                       = excluded.error,
        updated_at                  = excluded.updated_at,
        finished_at                 = excluded.finished_at`,
-  ).run(row);
+  ).run({
+    ...row,
+    failed_reviewers_json: row.failed_reviewers_json ?? null,
+  });
   return readEpicOrchestration(db, row.webhook_id, row.epic_key)!;
 }
 

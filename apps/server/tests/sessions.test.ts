@@ -507,6 +507,54 @@ describe('agy adapter: structured, forced skip-permissions', () => {
     });
     expect(historyRes.statusCode).toBe(200);
     expect(historyRes.json().skipPermissionsEnabled).toBe(true);
+    // Persisted sticky disclosure (`skip_permissions = 1`) must NOT be conflated
+    // with per-session opt-in (`explicit_skip_permissions = 0`).
+    expect(t.context.sessions.hasPerSessionSkipPermissions(id)).toBe(false);
+  });
+
+  it('distinguishes host settings.json always-proceed from per-session skipPermissions in hasPerSessionSkipPermissions', async () => {
+    const settingsDir = path.join(fakeHome, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(settingsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(settingsDir, 'settings.json'),
+      JSON.stringify({ toolPermission: 'always-proceed' }),
+    );
+
+    // 1. Default session: bypassed only via host settings.json -> disclosure badge is true,
+    //    but per-session skipPermissions is false.
+    const defaultRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: headers(t),
+      payload: { agent: 'agy', cwd: t.projectDir, cols: 80, rows: 24 },
+    });
+    expect(defaultRes.statusCode).toBe(201);
+    const defaultId = defaultRes.json().id as string;
+    expect(defaultRes.json().skipPermissionsEnabled).toBe(true);
+    expect(t.context.sessions.hasPerSessionSkipPermissions(defaultId)).toBe(false);
+
+    // 2. Explicitly opted-in session (`skipPermissions: true`) -> per-session skipPermissions is true.
+    const explicitRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: headers(t),
+      payload: { agent: 'agy', cwd: t.projectDir, cols: 80, rows: 24, skipPermissions: true },
+    });
+    expect(explicitRes.statusCode).toBe(201);
+    const explicitId = explicitRes.json().id as string;
+    expect(explicitRes.json().skipPermissionsEnabled).toBe(true);
+    expect(t.context.sessions.hasPerSessionSkipPermissions(explicitId)).toBe(true);
+
+    // After eviction from memory, DB-backed checks preserve the exact same distinction.
+    for (const sid of [defaultId, explicitId]) {
+      const s = t.context.sessions.getOrThrow(sid);
+      t.context.sessions.persist(s);
+      s.terminate();
+      await waitFor(() => !s.isAlive());
+      (t.context.sessions as unknown as { live: Map<string, unknown> }).live.delete(sid);
+    }
+    expect(t.context.sessions.hasPerSessionSkipPermissions(defaultId)).toBe(false);
+    expect(t.context.sessions.hasPerSessionSkipPermissions(explicitId)).toBe(true);
   });
 
   it('omits agy approvalDisclosure when host settings.json sets toolPermission: "strict" (PA-183)', async () => {

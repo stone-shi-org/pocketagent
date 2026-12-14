@@ -83,6 +83,7 @@ import type { PushService } from '../push/index.js';
 import { structuredAgentProblem } from '../routes/shared.js';
 import { buildChildEnv } from '../sessions/env.js';
 import type { SessionManager } from '../sessions/manager.js';
+import type { UsageService } from '../usage/index.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
 import type { JiraEventFacts } from './jira.js';
 import {
@@ -90,12 +91,17 @@ import {
   captureGitTreeSnapshot,
   extractCreatedCommentId,
   extractStatusNameFromMcpResult,
+  filterEligibleReviewers,
+  formatReviewerSkipSummary,
   hasImplementationApproval,
   hasJiraLabel,
   indicatesInReviewTransition,
+  isFailedReviewerOutcome,
+  parseFailedReviewers,
   parseLabelsFromUpdateArgs,
   parseReviewVerdict,
   type GitTreeSnapshot,
+  type ReviewerSkipEntry,
 } from './review-loop.js';
 
 const GIT_LOG_TIMEOUT_MS = 15_000;
@@ -202,6 +208,7 @@ export interface EpicOrchestrationServiceDeps {
   plannerChats: PlannerChatService;
   mcpRegistry?: McpRegistryService;
   push: PushService;
+  usage?: UsageService;
   now?: () => number;
   logger?: {
     info: (o: object, m?: string) => void;
@@ -1336,6 +1343,41 @@ export class EpicOrchestrationService {
     });
   }
 
+  private resolveEpicReviewerSelection(
+    epic: EpicOrchestrationRow,
+    children: readonly EpicOrchestrationChildRow[],
+    cfg: JiraEpicOrchestrationConfig,
+    failedReviewersOverride?: readonly string[],
+  ): {
+    configuredReviewers: Array<{
+      agent: string;
+      model: string | null;
+      effectiveModel: string | null;
+      family: string;
+    }>;
+    selectedReviewer: SelectedReviewLoopReviewer | null;
+    skippedReviewers: ReviewerSkipEntry[];
+    allExhaustedOrFailed: boolean;
+  } {
+    const configuredReviewers = this.resolveConfiguredReviewers(cfg);
+    const failed = failedReviewersOverride ?? parseFailedReviewers(epic.failed_reviewers_json);
+    const filtered = filterEligibleReviewers(configuredReviewers, {
+      agents: this.deps.agents,
+      usage: this.deps.usage,
+      failedReviewers: new Set(failed),
+    });
+    const workers = this.participatingWorkers(epic, children);
+    const selectedReviewer = filtered.allExhaustedOrFailed
+      ? null
+      : selectEpicReviewer(workers, filtered.eligible);
+    return {
+      configuredReviewers,
+      selectedReviewer,
+      skippedReviewers: filtered.skipped,
+      allExhaustedOrFailed: filtered.allExhaustedOrFailed,
+    };
+  }
+
   private participatingWorkers(
     epic: EpicOrchestrationRow,
     children: readonly EpicOrchestrationChildRow[],
@@ -1463,6 +1505,7 @@ export class EpicOrchestrationService {
       current_labels_json: JSON.stringify(latestLabels),
       bot_comment_ids_json: '[]',
       reviewer_session_ids_json: '[]',
+      failed_reviewers_json: '[]',
       jira_transitioned_in_review: 0,
       jira_removed_agent_ready: 0,
       delivery_id: args.deliveryId,
@@ -1842,9 +1885,9 @@ export class EpicOrchestrationService {
     let configuredReviewers: EpicOrchestrationLedgerView['configuredReviewers'] = [];
     let selectedReviewer: SelectedReviewLoopReviewer | null = null;
     if (cfg && cfg.reviewers.length > 0) {
-      configuredReviewers = this.resolveConfiguredReviewers(cfg);
-      const workers = this.participatingWorkers(epic, childRows);
-      selectedReviewer = selectEpicReviewer(workers, configuredReviewers);
+      const sel = this.resolveEpicReviewerSelection(epic, childRows, cfg);
+      configuredReviewers = sel.configuredReviewers;
+      selectedReviewer = sel.selectedReviewer;
     }
 
     return {
@@ -2806,11 +2849,20 @@ export class EpicOrchestrationService {
       };
     }
 
-    // Server-authoritative reviewer selection from `cfg.reviewers` (model cannot substitute an arbitrary agent).
+    // Server-authoritative reviewer selection from `cfg.reviewers` (skipping
+    // failed/rate-limited or quota-exhausted reviewers so fallback progresses
+    // cleanly down the priority list).
     const children = readEpicOrchestrationChildren(this.db, epic.id);
-    const workers = this.participatingWorkers(epic, children);
-    const configuredReviewers = this.resolveConfiguredReviewers(cfg);
-    const selected = selectEpicReviewer(workers, configuredReviewers);
+    const selection = this.resolveEpicReviewerSelection(epic, children, cfg);
+    if (selection.allExhaustedOrFailed) {
+      return {
+        ok: false,
+        error:
+          `Refusing reviewer spawn: all configured reviewers for epic ${epic.epic_key} are currently unavailable or rate-limited ` +
+          `(${formatReviewerSkipSummary(selection.skippedReviewers)}).`,
+      };
+    }
+    const selected = selection.selectedReviewer;
     if (!selected) {
       return {
         ok: false,
@@ -2892,8 +2944,9 @@ export class EpicOrchestrationService {
     const now = this.now();
 
     if (args.effectiveRole === 'worker' && args.childKey) {
-      const workerInfo = this.deps.sessions.find(args.sessionId);
-      const actualSkip = workerInfo?.skipPermissionsEnabled === true;
+      const actualSkip =
+        epic.workers_skip_permissions === 1 &&
+        this.deps.sessions.hasPerSessionSkipPermissions(args.sessionId);
       updateEpicOrchestrationChild(this.db, epic.id, args.childKey, {
         worker_session_id: args.sessionId,
         worker_agent_session_id: args.agentSessionId,
@@ -3035,7 +3088,7 @@ export class EpicOrchestrationService {
     }
 
     const workersSkipPermissions = this.effectiveWorkersSkipPermissions(epic);
-    if (!workersSkipPermissions && targetInfo?.skipPermissionsEnabled === true) {
+    if (!workersSkipPermissions && this.deps.sessions.hasPerSessionSkipPermissions(sessionId)) {
       return {
         ok: false,
         error:
@@ -3096,8 +3149,9 @@ export class EpicOrchestrationService {
     const child = readEpicOrchestrationChild(this.db, epic.id, childKey);
     if (!child) return;
     const now = this.now();
-    const workerInfo = this.deps.sessions.find(sessionId);
-    const actualSkip = workerInfo?.skipPermissionsEnabled === true;
+    const actualSkip =
+      epic.workers_skip_permissions === 1 &&
+      this.deps.sessions.hasPerSessionSkipPermissions(sessionId);
     updateEpicOrchestrationChild(this.db, epic.id, childKey, {
       worker_session_id: sessionId,
       worker_agent_session_id: agentSessionId ?? child.worker_agent_session_id,
@@ -3229,7 +3283,51 @@ export class EpicOrchestrationService {
       // The reviewer's per-child verdicts and findings sit ABOVE the generic
       // `## RESULT` trailer every subagent prompt carries, so the whole answer
       // is what is judged and delivered, never the trailer alone (PA-213).
-      let summary = outcome.fullText?.trim() ? outcome.fullText : outcome.summary;
+      const reviewText = outcome.fullText?.trim() ? outcome.fullText : outcome.summary;
+      const verdict = parseEpicReviewVerdict(reviewText);
+      const failedRun = isFailedReviewerOutcome({
+        verdict,
+        status: outcome.status,
+        isError: outcome.isError,
+        rateLimited: sessionInfo?.rateLimit != null,
+        text: reviewText,
+      });
+
+      if (failedRun) {
+        const prevFailed = parseFailedReviewers(epic.failed_reviewers_json);
+        const nextFailed =
+          epic.reviewer_agent && !prevFailed.includes(epic.reviewer_agent)
+            ? [...prevFailed, epic.reviewer_agent]
+            : prevFailed;
+        const refundedRound = Math.max(0, epic.round - 1);
+        updateEpicOrchestration(this.db, epic.id, {
+          state: 'running',
+          round: refundedRound,
+          failed_reviewers_json: JSON.stringify(nextFailed),
+          reviewer_baseline_head: null,
+          reviewer_baseline_status: null,
+          reviewer_baseline_refs: null,
+          updated_at: now,
+        });
+        this.onReviewerTreeReleased?.();
+
+        const hook = readWebhook(this.db, epic.webhook_id);
+        const cfg = hook ? parseEpicOrchestrationConfig(hook.epic_orchestration_json) : null;
+        const children = readEpicOrchestrationChildren(this.db, epic.id);
+        const nextSelection =
+          cfg && cfg.reviewers.length > 0
+            ? this.resolveEpicReviewerSelection(epic, children, cfg, nextFailed)
+            : null;
+        const nextRev = nextSelection?.selectedReviewer ?? null;
+        const failedLabel = epic.reviewer_agent ?? 'reviewer';
+        const serverNote = nextRev
+          ? `[Server note: Epic reviewer "${failedLabel}" failed or hit a rate limit without producing a verdict, so this attempt was not counted against maxRounds (round ${refundedRound}/${epic.max_rounds}). The server has switched the selected reviewer to "${formatAgentModelLabel(nextRev.agent, nextRev.model ?? nextRev.effectiveModel)}" (${nextRev.sameFamily ? 'same-family fallback' : 'cross-family'}). Call get_epic_ledger and start_subagent_session (role: "reviewer") with the updated selectedReviewer.]`
+          : `[Server note: Epic reviewer "${failedLabel}" failed or hit a rate limit without producing a verdict (round ${refundedRound}/${epic.max_rounds}), and no other configured reviewer is currently available.]`;
+        const summary = reviewText.trim() ? `${reviewText}\n\n${serverNote}` : serverNote;
+        return { allowDelivery: true, summary };
+      }
+
+      let summary = reviewText;
       // Enforce same-model-family opening warning if reviewer matches any worker family.
       if (epic.reviewer_agent) {
         const children = readEpicOrchestrationChildren(this.db, epic.id);
@@ -3260,7 +3358,6 @@ export class EpicOrchestrationService {
         }
       }
 
-      const verdict = parseEpicReviewVerdict(summary);
       updateEpicOrchestration(this.db, epic.id, {
         state: 'running',
         last_review_verdict: verdict,

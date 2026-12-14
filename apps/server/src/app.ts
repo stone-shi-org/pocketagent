@@ -1151,6 +1151,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerChats,
     mcpRegistry,
     push,
+    usage,
     logger: app.log,
   });
   plannerChats.attachReviewLoopService(reviewLoops);
@@ -1166,6 +1167,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerChats,
     mcpRegistry,
     push,
+    usage,
     logger: app.log,
   });
   plannerChats.attachEpicOrchestrationService(epicOrchestrations);
