@@ -1054,6 +1054,8 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     const rect = getRect();
 
     if (mode.kind === 'draw') {
+      const prevCommittedPt =
+        mode.stroke.points.length > 0 ? mode.stroke.points[mode.stroke.points.length - 1] : null;
       const { coalesced, predicted } = extractNotebookPointerSamples(
         e.nativeEvent,
         rect,
@@ -1061,6 +1063,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
         heightPt,
         mode.startEpochMs,
         mode.startPerfMs,
+        prevCommittedPt,
       );
       const lastNewPt = coalesced[coalesced.length - 1];
       const holdTolPt = Math.max(6, 9 / Math.max(0.15, cssToPtScale));

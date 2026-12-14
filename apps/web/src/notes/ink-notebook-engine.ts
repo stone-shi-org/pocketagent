@@ -248,6 +248,11 @@ function pointerEventToNotebookPoint(
  * speculative look-ahead samples (`getPredictedEvents()`) from a PointerEvent
  * for low-latency Apple Pencil rendering. Predicted points are rendered on the
  * live canvas only and NEVER committed to storage.
+ *
+ * iPadOS Safari (`WebKit`) can emit `getCoalescedEvents()` in non-monotonic or
+ * reversed order within a frame; we sort chronologically by `timeStamp`, check
+ * spatial continuity against `prevCommittedPoint` when timestamps tie, and drop
+ * stale earlier-timestamp samples so strokes never zig-zag backward.
  */
 export function extractNotebookPointerSamples(
   ev: PointerEvent,
@@ -256,13 +261,49 @@ export function extractNotebookPointerSamples(
   pageHeightPt: number,
   strokeStartEpochMs: number,
   strokeStartPerfMs: number,
+  prevCommittedPoint?: InkNotebookPoint | null,
 ): { coalesced: InkNotebookPoint[]; predicted: InkNotebookPoint[] } {
   const rawCoalesced =
     typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
-  const events = rawCoalesced && rawCoalesced.length > 0 ? rawCoalesced : [ev];
-  const coalesced = events.map((item) =>
+  let events: PointerEvent[] =
+    rawCoalesced && rawCoalesced.length > 0 ? Array.from(rawCoalesced) : [ev];
+
+  if (events.length > 1) {
+    const withIdx = events.map((item, idx) => ({ item, idx }));
+    withIdx.sort((a, b) => {
+      const ta = Number.isFinite(a.item.timeStamp) ? a.item.timeStamp : 0;
+      const tb = Number.isFinite(b.item.timeStamp) ? b.item.timeStamp : 0;
+      return ta !== tb ? ta - tb : a.idx - b.idx;
+    });
+    events = withIdx.map((x) => x.item);
+  }
+
+  let coalesced = events.map((item) =>
     pointerEventToNotebookPoint(item, rect, pageWidthPt, pageHeightPt, strokeStartEpochMs, strokeStartPerfMs),
   );
+
+  // If iPadOS Safari delivered equal-timestamp coalesced samples in reverse spatial
+  // order, orient the batch so its start is closer to the previous committed point.
+  if (prevCommittedPoint && coalesced.length > 1) {
+    const first = coalesced[0]!;
+    const last = coalesced[coalesced.length - 1]!;
+    const sameTs = Math.abs(last[5] - first[5]) <= 1;
+    if (sameTs) {
+      const dFirst = Math.hypot(first[0] - prevCommittedPoint[0], first[1] - prevCommittedPoint[1]);
+      const dLast = Math.hypot(last[0] - prevCommittedPoint[0], last[1] - prevCommittedPoint[1]);
+      if (dFirst > dLast * 1.15 && dFirst > 0.5) {
+        coalesced = coalesced.slice().reverse();
+      }
+    }
+  }
+
+  // Drop stale coalesced events whose timestamp precedes the previous committed point.
+  if (prevCommittedPoint && prevCommittedPoint[5] > 0 && coalesced.length > 1) {
+    const filtered = coalesced.filter((pt) => pt[5] >= prevCommittedPoint[5]);
+    if (filtered.length > 0) {
+      coalesced = filtered;
+    }
+  }
 
   const rawPredicted =
     typeof ev.getPredictedEvents === 'function' ? ev.getPredictedEvents() : null;
@@ -418,44 +459,95 @@ function smoothstep01(t: number): number {
 }
 
 /**
- * Deduplicates and applies zero-phase, corner-preserving position smoothing to
- * raw pointer samples so high-frequency Apple Pencil sub-pixel jitter does not
- * make stroke edges lumpy while keeping snapped shapes and sharp corners intact.
+ * Orders non-monotonic timestamps, strips short iPadOS Safari frame-boundary
+ * backtrack glitches, deduplicates, and applies zero-phase, corner-preserving
+ * position smoothing so strokes stay silky and never twist into ribbon pinches.
  */
 function prepareCleanStrokePoints(
   stroke: Pick<InkNotebookStroke, 'tool' | 'widthPt' | 'points'>,
   extraPredictedPoints?: readonly InkNotebookPoint[],
 ): InkNotebookPoint[] {
+  // 1. Combine committed + optional predicted points and stably restore chronological
+  //    order when timestamps are present and out-of-order (heals Safari coalesced reversals).
+  let combined: InkNotebookPoint[] = stroke.points.slice();
+  if (extraPredictedPoints && extraPredictedPoints.length > 0) {
+    combined = combined.concat(extraPredictedPoints);
+  }
+  if (combined.length > 2) {
+    let hasTime = false;
+    let outOfOrder = false;
+    for (let i = 1; i < combined.length; i++) {
+      const tPrev = combined[i - 1]![5];
+      const tCur = combined[i]![5];
+      if (tCur > 0 || tPrev > 0) hasTime = true;
+      if (tCur < tPrev) outOfOrder = true;
+    }
+    if (hasTime && outOfOrder) {
+      combined = combined
+        .map((pt, idx) => ({ pt, idx }))
+        .sort((a, b) => a.pt[5] - b.pt[5] || a.idx - b.idx)
+        .map((x) => x.pt);
+    }
+  }
+
   const dedupMinDist =
     stroke.tool === 'highlighter'
       ? Math.max(1.2, stroke.widthPt * 0.14)
-      : Math.max(0.35, stroke.widthPt * 0.18);
+      : Math.max(0.55, stroke.widthPt * 0.24);
+  const backtrackMaxDist = Math.max(8, stroke.widthPt * 2.5);
 
   const pts: InkNotebookPoint[] = [];
-  const pushPoint = (pt: InkNotebookPoint) => {
+  for (const pt of combined) {
     const prev = pts[pts.length - 1];
-    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= dedupMinDist) {
+    if (!prev) {
       pts.push([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]]);
+      continue;
     }
-  };
-  for (const pt of stroke.points) pushPoint(pt);
-  if (extraPredictedPoints) {
-    for (const pt of extraPredictedPoints) pushPoint(pt);
+    const d = Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+    if (d < dedupMinDist) continue;
+
+    // Reject short backward micro-reversals (e.g. Safari frame-boundary coalesced backtrack)
+    // that otherwise cause sharp zigzags and 180-degree ribbon inversions.
+    if (pts.length >= 2 && d < backtrackMaxDist) {
+      const prev2 = pts[pts.length - 2]!;
+      const v1x = prev[0] - prev2[0];
+      const v1y = prev[1] - prev2[1];
+      const l1 = Math.hypot(v1x, v1y);
+      const v2x = pt[0] - prev[0];
+      const v2y = pt[1] - prev[1];
+      if (l1 > 1e-6) {
+        const dot = (v1x * v2x + v1y * v2y) / (l1 * d);
+        if (dot < -0.55) {
+          continue;
+        }
+      }
+    }
+    pts.push([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]]);
   }
 
-  // For pen strokes, always retain the true last endpoint if it moved meaningfully
+  // For pen strokes, always retain the true last endpoint if it moved forward meaningfully
   // from the last kept point so the tip stays directly under the nib. For wide
   // highlighters, skip sub-threshold lift-off twitches that can flip end-cap tangents.
   if (stroke.tool !== 'highlighter') {
-    const rawLast =
-      extraPredictedPoints && extraPredictedPoints.length > 0
-        ? extraPredictedPoints[extraPredictedPoints.length - 1]
-        : stroke.points[stroke.points.length - 1];
+    const rawLast = combined[combined.length - 1];
     if (rawLast && pts.length > 0) {
       const tail = pts[pts.length - 1]!;
       const tailDist = Math.hypot(rawLast[0] - tail[0], rawLast[1] - tail[1]);
-      if (tailDist >= 0.2 && tailDist < dedupMinDist) {
-        pts.push([rawLast[0], rawLast[1], rawLast[2], rawLast[3], rawLast[4], rawLast[5]]);
+      if (tailDist >= 0.25 && tailDist < dedupMinDist) {
+        let isBacktrack = false;
+        if (pts.length >= 2) {
+          const prev2 = pts[pts.length - 2]!;
+          const v1x = tail[0] - prev2[0];
+          const v1y = tail[1] - prev2[1];
+          const l1 = Math.hypot(v1x, v1y);
+          if (l1 > 1e-6) {
+            const dot = (v1x * (rawLast[0] - tail[0]) + v1y * (rawLast[1] - tail[1])) / (l1 * tailDist);
+            if (dot < -0.55) isBacktrack = true;
+          }
+        }
+        if (!isBacktrack) {
+          pts.push([rawLast[0], rawLast[1], rawLast[2], rawLast[3], rawLast[4], rawLast[5]]);
+        }
       }
     }
   } else if (pts.length >= 3) {
@@ -489,7 +581,7 @@ function prepareCleanStrokePoints(
   // Zero spatial lag (symmetric [0.25, 0.5, 0.25]) and skips sharp intentional corners.
   const maxShift = stroke.tool === 'highlighter'
     ? Math.min(1.8, stroke.widthPt * 0.2)
-    : Math.min(0.6, stroke.widthPt * 0.25);
+    : Math.min(0.9, stroke.widthPt * 0.3);
 
   for (let pass = 0; pass < 2; pass++) {
     const nextCoords: Array<[number, number]> = pts.map((p) => [p[0], p[1]]);
@@ -694,9 +786,14 @@ export function buildNotebookRibbonOutlinePt(
 
 /**
  * Draws a single stroke onto a Canvas 2D context scaled from PDF points by `scale`.
- * Highlighters use a native Canvas 2D round-capped stroked quadratic centerline
- * with `multiply` compositing for flawless rounded ends and zero self-intersection
- * artifacts; pen strokes use the smoothed quadratic ribbon outline.
+ *
+ * - Highlighters use a single native Canvas 2D round-capped stroked quadratic
+ *   centerline with `multiply` compositing for flawless rounded ends and zero
+ *   double-alpha or self-intersection artifacts.
+ * - Opaque pen strokes use round-capped variable-width quadratic centerline
+ *   segments with uniform smoothed body width and smoothstep tip taper at entry
+ *   and exit ends only, making ribbon twists / mid-stroke "sausage" pinches
+ *   mathematically impossible even on tight bends or noisy Safari stylus input.
  */
 export function drawNotebookStrokeOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -707,12 +804,14 @@ export function drawNotebookStrokeOnCanvas(
   const totalInputLen = stroke.points.length + (extraPredictedPoints?.length ?? 0);
   if (totalInputLen === 0) return;
 
+  const alpha = clamp(stroke.opacity, 0.05, 1);
+
   if (stroke.tool === 'highlighter') {
     const pts = prepareCleanStrokePoints(stroke, extraPredictedPoints);
     if (pts.length === 0) return;
 
     ctx.save();
-    ctx.globalAlpha = clamp(stroke.opacity, 0.05, 1);
+    ctx.globalAlpha = alpha;
     ctx.globalCompositeOperation = 'multiply';
     const lw = Math.max(0.5, stroke.widthPt) * scale;
 
@@ -747,11 +846,189 @@ export function drawNotebookStrokeOnCanvas(
     return;
   }
 
+  // Opaque pen strokes: twist-proof round-capped quadratic centerline with gentle tip taper.
+  if (alpha >= 0.99) {
+    const pts = prepareCleanStrokePoints(stroke, extraPredictedPoints);
+    if (pts.length === 0) return;
+
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = stroke.color;
+    ctx.fillStyle = stroke.color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (pts.length === 1) {
+      const r = notebookStrokeHalfWidthPt('pen', stroke.widthPt, pts[0]![2]) * scale;
+      ctx.beginPath();
+      ctx.arc(pts[0]![0] * scale, pts[0]![1] * scale, Math.max(0.5, r), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    const cumLen: number[] = new Array(pts.length);
+    cumLen[0] = 0;
+    for (let i = 1; i < pts.length; i++) {
+      cumLen[i] = cumLen[i - 1]! + Math.hypot(pts[i]![0] - pts[i - 1]![0], pts[i]![1] - pts[i - 1]![1]);
+    }
+    const totalLen = cumLen[pts.length - 1]!;
+
+    // Uniform smoothed body width (2 * halfWidth), 3-pass symmetric low-pass filtered.
+    let widthsPt: number[] = pts.map(
+      (p) => 2 * notebookStrokeHalfWidthPt('pen', stroke.widthPt, p[2], p[3], p[4]),
+    );
+    if (widthsPt.length > 2) {
+      for (let pass = 0; pass < 3; pass++) {
+        const smoothed = widthsPt.slice();
+        for (let i = 1; i < widthsPt.length - 1; i++) {
+          smoothed[i] = 0.25 * widthsPt[i - 1]! + 0.5 * widthsPt[i]! + 0.25 * widthsPt[i + 1]!;
+        }
+        widthsPt = smoothed;
+      }
+    }
+
+    const firstPt = pts[0]!;
+    const lastPt = pts[pts.length - 1]!;
+    const isClosedLoop =
+      totalLen > stroke.widthPt * 8 &&
+      Math.hypot(lastPt[0] - firstPt[0], lastPt[1] - firstPt[1]) < stroke.widthPt * 2.5;
+    const doTaper = !isClosedLoop && totalLen > stroke.widthPt * 3.5;
+    const startTaperLen = Math.min(totalLen * 0.14, Math.max(2.5, stroke.widthPt * 2.2));
+    const endTaperLen = Math.min(totalLen * 0.18, Math.max(3.5, stroke.widthPt * 3.0));
+
+    const widthPxAtS = (s: number, baseWPt: number): number => {
+      let f = 1;
+      if (doTaper) {
+        if (s < startTaperLen && startTaperLen > 1e-6) {
+          f *= 0.68 + 0.32 * smoothstep01(s / startTaperLen);
+        }
+        const rem = totalLen - s;
+        if (rem < endTaperLen && endTaperLen > 1e-6) {
+          f *= 0.52 + 0.48 * smoothstep01(rem / endTaperLen);
+        }
+      }
+      return Math.max(0.5, baseWPt * f * scale);
+    };
+
+    const drawQuadSegment = (
+      x0: number,
+      y0: number,
+      cx: number,
+      cy: number,
+      x1: number,
+      y1: number,
+      s0: number,
+      s1: number,
+      w0: number,
+      w1: number,
+    ) => {
+      const segLen = Math.hypot(x1 - x0, y1 - y0);
+      const inTaper = doTaper && (s0 < startTaperLen || totalLen - s1 < endTaperLen);
+      if (!inTaper && Math.abs(w1 - w0) * scale < 0.35) {
+        ctx.lineWidth = Math.max(0.5, ((w0 + w1) / 2) * scale);
+        ctx.beginPath();
+        ctx.moveTo(x0 * scale, y0 * scale);
+        ctx.quadraticCurveTo(cx * scale, cy * scale, x1 * scale, y1 * scale);
+        ctx.stroke();
+        return;
+      }
+      const steps = Math.max(2, Math.min(8, Math.ceil(segLen / Math.max(1.2, stroke.widthPt * 0.4))));
+      let px = x0 * scale;
+      let py = y0 * scale;
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const omt = 1 - t;
+        const nx = (omt * omt * x0 + 2 * omt * t * cx + t * t * x1) * scale;
+        const ny = (omt * omt * y0 + 2 * omt * t * cy + t * t * y1) * scale;
+        const midRatio = (k - 0.5) / steps;
+        const sMid = s0 + (s1 - s0) * midRatio;
+        const baseW = w0 + (w1 - w0) * midRatio;
+        ctx.lineWidth = widthPxAtS(sMid, baseW);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+        px = nx;
+        py = ny;
+      }
+    };
+
+    if (pts.length === 2) {
+      drawQuadSegment(
+        pts[0]![0],
+        pts[0]![1],
+        (pts[0]![0] + pts[1]![0]) / 2,
+        (pts[0]![1] + pts[1]![1]) / 2,
+        pts[1]![0],
+        pts[1]![1],
+        0,
+        totalLen,
+        widthsPt[0]!,
+        widthsPt[1]!,
+      );
+    } else {
+      const m0x = (pts[0]![0] + pts[1]![0]) / 2;
+      const m0y = (pts[0]![1] + pts[1]![1]) / 2;
+      drawQuadSegment(
+        pts[0]![0],
+        pts[0]![1],
+        (pts[0]![0] + m0x) / 2,
+        (pts[0]![1] + m0y) / 2,
+        m0x,
+        m0y,
+        cumLen[0]!,
+        (cumLen[0]! + cumLen[1]!) / 2,
+        widthsPt[0]!,
+        (widthsPt[0]! + widthsPt[1]!) / 2,
+      );
+
+      for (let i = 1; i < pts.length - 1; i++) {
+        const ax = (pts[i - 1]![0] + pts[i]![0]) / 2;
+        const ay = (pts[i - 1]![1] + pts[i]![1]) / 2;
+        const bx = (pts[i]![0] + pts[i + 1]![0]) / 2;
+        const by = (pts[i]![1] + pts[i + 1]![1]) / 2;
+        drawQuadSegment(
+          ax,
+          ay,
+          pts[i]![0],
+          pts[i]![1],
+          bx,
+          by,
+          (cumLen[i - 1]! + cumLen[i]!) / 2,
+          (cumLen[i]! + cumLen[i + 1]!) / 2,
+          (widthsPt[i - 1]! + widthsPt[i]!) / 2,
+          (widthsPt[i]! + widthsPt[i + 1]!) / 2,
+        );
+      }
+
+      const n = pts.length;
+      const mlX = (pts[n - 2]![0] + pts[n - 1]![0]) / 2;
+      const mlY = (pts[n - 2]![1] + pts[n - 1]![1]) / 2;
+      drawQuadSegment(
+        mlX,
+        mlY,
+        (mlX + pts[n - 1]![0]) / 2,
+        (mlY + pts[n - 1]![1]) / 2,
+        pts[n - 1]![0],
+        pts[n - 1]![1],
+        (cumLen[n - 2]! + cumLen[n - 1]!) / 2,
+        totalLen,
+        (widthsPt[n - 2]! + widthsPt[n - 1]!) / 2,
+        widthsPt[n - 1]!,
+      );
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Fallback for translucent non-highlighter strokes: single filled outline avoids alpha overlap.
   const outline = buildNotebookRibbonOutlinePt(stroke, extraPredictedPoints);
   if (outline.length === 0) return;
 
   ctx.save();
-  ctx.globalAlpha = clamp(stroke.opacity, 0.05, 1);
+  ctx.globalAlpha = alpha;
   ctx.fillStyle = stroke.color;
 
   ctx.beginPath();

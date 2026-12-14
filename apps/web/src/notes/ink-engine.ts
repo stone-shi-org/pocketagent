@@ -344,16 +344,30 @@ export function buildRibbonOutlinePixels(
   const rawPts = stroke.points;
   if (rawPts.length === 0) return [];
 
-  // Deduplicate near-identical consecutive points in pixel space
-  const dedupMinDist = stroke.tool === 'highlighter' ? Math.max(1.2, stroke.width * 0.14) : 0.4;
+  // Deduplicate near-identical consecutive points & drop short backward micro-reversals
+  const dedupMinDist = stroke.tool === 'highlighter' ? Math.max(1.2, stroke.width * 0.14) : Math.max(0.55, stroke.width * 0.24);
+  const backtrackMaxDist = Math.max(8, stroke.width * 2.5);
   const pts: Array<[number, number, number]> = [];
   for (const [nx, ny, pr] of rawPts) {
     const px = nx * safeW;
     const py = ny * safeH;
     const prev = pts[pts.length - 1];
-    if (!prev || Math.hypot(px - prev[0], py - prev[1]) >= dedupMinDist) {
+    if (!prev) {
       pts.push([px, py, pr]);
+      continue;
     }
+    const d = Math.hypot(px - prev[0], py - prev[1]);
+    if (d < dedupMinDist) continue;
+    if (pts.length >= 2 && d < backtrackMaxDist) {
+      const prev2 = pts[pts.length - 2]!;
+      const v1x = prev[0] - prev2[0];
+      const v1y = prev[1] - prev2[1];
+      const l1 = Math.hypot(v1x, v1y);
+      if (l1 > 1e-6 && ((v1x * (px - prev[0]) + v1y * (py - prev[1])) / (l1 * d)) < -0.55) {
+        continue;
+      }
+    }
+    pts.push([px, py, pr]);
   }
 
   if (pts.length <= 1) {

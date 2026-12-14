@@ -621,4 +621,111 @@ describe('PA-296: page nav history, save queue, export, and LRU canvas cache', (
     expect(calls).toContain('stroke:round:round:multiply');
     expect(calls).not.toContain('fill');
   });
+
+  it('orders reversed/out-of-order Safari coalesced events chronologically and spatially', () => {
+    const rect = { left: 0, top: 0, width: 612, height: 792 };
+    // Case 1: Out-of-order timestamps in getCoalescedEvents()
+    const reversedTsEv = {
+      pointerType: 'pen',
+      clientX: 200,
+      clientY: 100,
+      pressure: 0.6,
+      tiltX: 0,
+      tiltY: 0,
+      timeStamp: 1030,
+      getCoalescedEvents: () => [
+        { pointerType: 'pen', clientX: 200, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1030 },
+        { pointerType: 'pen', clientX: 160, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1020 },
+        { pointerType: 'pen', clientX: 120, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1010 },
+      ],
+      getPredictedEvents: () => [],
+    } as unknown as PointerEvent;
+
+    const r1 = extractNotebookPointerSamples(reversedTsEv, rect, 612, 792, 1000, 1000);
+    expect(r1.coalesced.map((p) => p[0])).toEqual([120, 160, 200]);
+
+    // Case 2: Equal timestamps delivered in reverse spatial order relative to prevCommittedPoint
+    const reversedSpatialEv = {
+      pointerType: 'pen',
+      clientX: 240,
+      clientY: 100,
+      pressure: 0.6,
+      tiltX: 0,
+      tiltY: 0,
+      timeStamp: 1040,
+      getCoalescedEvents: () => [
+        { pointerType: 'pen', clientX: 240, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1040 },
+        { pointerType: 'pen', clientX: 220, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1040 },
+        { pointerType: 'pen', clientX: 205, clientY: 100, pressure: 0.6, tiltX: 0, tiltY: 0, timeStamp: 1040 },
+      ],
+      getPredictedEvents: () => [],
+    } as unknown as PointerEvent;
+
+    const r2 = extractNotebookPointerSamples(
+      reversedSpatialEv,
+      rect,
+      612,
+      792,
+      1000,
+      1000,
+      [200, 100, 0.6, 0, 0, 30],
+    );
+    expect(r2.coalesced.map((p) => Math.round(p[0]))).toEqual([205, 220, 240]);
+  });
+
+  it('renders opaque pen strokes on Canvas 2D with twist-proof round-capped stroke() segments', () => {
+    const strokeWidths: number[] = [];
+    let fillCount = 0;
+    const ctx = {
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 0,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      quadraticCurveTo: () => {},
+      stroke: () => {
+        expect(ctx.lineCap).toBe('round');
+        expect(ctx.lineJoin).toBe('round');
+        strokeWidths.push(ctx.lineWidth);
+      },
+      fill: () => {
+        fillCount += 1;
+      },
+      closePath: () => {},
+      arc: () => {},
+    } as unknown as CanvasRenderingContext2D;
+
+    // Even with frame-boundary backtrack glitches, opaque pen renders cleanly via stroke() without ribbon fill()
+    drawNotebookStrokeOnCanvas(
+      ctx,
+      {
+        tool: 'pen',
+        color: '#111827',
+        widthPt: 4,
+        opacity: 1,
+        points: [
+          [10, 50, 0.5, 0, 0, 0],
+          [40, 50, 0.2, 0, 0, 10],
+          [37, 50, 0.9, 0, 0, 12], // backward glitch
+          [80, 50, 0.8, 0, 0, 20],
+          [120, 50, 0.5, 0, 0, 30],
+        ],
+      },
+      2,
+    );
+
+    expect(fillCount).toBe(0);
+    expect(strokeWidths.length).toBeGreaterThan(2);
+    // Exit tip tapers narrower than the middle body
+    const midWidth = strokeWidths[Math.floor(strokeWidths.length / 2)]!;
+    const lastWidth = strokeWidths[strokeWidths.length - 1]!;
+    expect(lastWidth).toBeLessThan(midWidth);
+  });
 });

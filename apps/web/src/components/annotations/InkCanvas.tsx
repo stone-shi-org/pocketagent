@@ -164,7 +164,18 @@ export function extractCoalescedInkPoints(
 ): NoteAnnotationInkPoint[] {
   const coalesced =
     typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
-  const events = coalesced && coalesced.length > 0 ? coalesced : [ev];
+  let events: PointerEvent[] =
+    coalesced && coalesced.length > 0 ? Array.from(coalesced) : [ev];
+  if (events.length > 1) {
+    events = events
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        const ta = Number.isFinite(a.item.timeStamp) ? a.item.timeStamp : 0;
+        const tb = Number.isFinite(b.item.timeStamp) ? b.item.timeStamp : 0;
+        return ta !== tb ? ta - tb : a.idx - b.idx;
+      })
+      .map((x) => x.item);
+  }
   const out: NoteAnnotationInkPoint[] = [];
   for (const item of events) {
     const [nx, ny] = pixelToNormalized(
