@@ -1405,6 +1405,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     void ci.tracker.nudgeForgejo(repoFullName, sha);
   });
 
+  // PA-301: Wire internal-only CI push-session lookup & best-effort failing log
+  // fetcher into WebhookService (keeping POST /api/ci/agent-builds/:id/send-failure
+  // strictly human-only and refused from MCP principals per PA-262).
+  webhooks.setCiPushRoutingCallbacks({
+    findForgejoWatchBySha: (sha, opts) => ci.tracker.findLatestByForgejoSha(sha, opts),
+    findBambooWatchByBuildKey: (buildKey, opts) =>
+      ci.tracker.findLatestByBambooBuildKey(buildKey, opts),
+    nudgeBambooBuild: (buildResultKey, opts) => ci.tracker.nudgeBambooBuild(buildResultKey, opts),
+    getWatchById: (watchId) => ci.tracker.get(watchId),
+    updateWatchSessionId: (watchId, sessionId) => ci.tracker.updateSessionId(watchId, sessionId),
+    fetchFailureLogsForWebhook: (params) => ci.fetchFailureLogsForWebhook(params),
+  });
+
   localCommands.attachServices({ sessions, workspaces, usage });
 
   const context: PocketContext = {

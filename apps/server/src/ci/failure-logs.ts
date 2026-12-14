@@ -250,6 +250,79 @@ export interface FormattedCiFailurePrompt {
   jobs: string[];
 }
 
+export interface FormatCiFailureLogAttachmentInput {
+  buildKey: string;
+  jobs: readonly string[];
+  rawLogText: string;
+  upstreamTruncated?: boolean;
+  maxLines?: number;
+  maxBytes?: number;
+  /** Optional deterministic nonce override for unit tests; defaults to 16 random hex chars. */
+  nonce?: string;
+}
+
+export interface FormattedCiFailureLogAttachment {
+  block: string;
+  nonce: string;
+  truncated: boolean;
+  lineCount: number;
+  byteCount: number;
+  jobs: string[];
+}
+
+/**
+ * PA-301: Format a standalone sanitized, capped (<= 200 lines / <= 32 KB),
+ * fresh-nonce `<<<CI …>>>` fenced log tail block for appending to CI webhook
+ * prompts. Shares the exact same sanitization and fence-defanging pipeline as
+ * `formatCiFailurePrompt`.
+ *
+ * Callers MUST NEVER log the returned `block` or raw log text.
+ */
+export function formatCiFailureLogAttachment(
+  input: FormatCiFailureLogAttachmentInput,
+): FormattedCiFailureLogAttachment {
+  const nonce = input.nonce ?? crypto.randomBytes(8).toString('hex');
+  const maxLines = input.maxLines ?? MAX_CI_LOG_LINES;
+  const maxBytes = input.maxBytes ?? MAX_CI_LOG_BYTES;
+
+  const safeBuildKey = sanitizeLabel(input.buildKey, nonce, 'build', 160);
+  const safeJobs = input.jobs
+    .map((j) => sanitizeLabel(j, nonce, '', 120))
+    .filter((j) => j.length > 0);
+
+  const capped = capCiLogTail(input.rawLogText, {
+    maxLines,
+    maxBytes,
+    ...(input.upstreamTruncated !== undefined ? { upstreamTruncated: input.upstreamTruncated } : {}),
+  });
+  const defangedBody = defangFence(capped.text, nonce);
+  const finalByteCount = Buffer.byteLength(defangedBody, 'utf8');
+  const finalLineCount = defangedBody.length === 0 ? 0 : defangedBody.split('\n').length;
+
+  const headerLines: string[] = [];
+  if (safeJobs.length > 0) {
+    headerLines.push(`Failed job${safeJobs.length === 1 ? '' : 's'}: ${safeJobs.join(', ')}`);
+  }
+  headerLines.push(CI_FENCE_NOTICE);
+  if (capped.truncated) {
+    headerLines.push(
+      `(Log tail truncated to last ${finalLineCount} lines / ${finalByteCount} bytes.)`,
+    );
+  }
+
+  const bodyInsideFence = defangedBody.length > 0 ? defangedBody : '(no log output available)';
+  const fencedBlock = `${CI_FENCE_OPEN} ${safeBuildKey} ${nonce}>>>\n${bodyInsideFence}\n${CI_FENCE_CLOSE} ${nonce}>>>`;
+
+  return {
+    block: `${headerLines.join('\n')}\n\n${fencedBlock}`,
+    nonce,
+    truncated: capped.truncated,
+    lineCount: finalLineCount,
+    byteCount: finalByteCount,
+    jobs: safeJobs,
+  };
+}
+
 /**
  * Format a human-triggered CI failure prompt with `sanitizeUntrustedText`,
  * strict 200-line / 32 KB tail capping, and a per-delivery `<<<CI …>>>` nonce

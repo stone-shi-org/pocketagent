@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import type {
+  AgentBuildWatch,
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
   BambooWebhookFilter,
+  CiPushSessionRoutingConfig,
   ForgejoActionsPromptTemplateMapEntry,
   ForgejoActionsWebhookFilter,
   ForgejoIssuePromptTemplateMapEntry,
@@ -84,6 +86,7 @@ import {
   readActiveWebhookDeliveries,
   readAgentDefaults,
   readLastRunAgentForIssue,
+  readLastPushRoutedFailureForSubject,
   readEpicOrchestration,
   readEpicOrchestrationById,
   readLastSettledWebhookDeliveryAtForIssue,
@@ -133,6 +136,17 @@ import {
   shouldEngageEpicOrchestration,
   type EpicOrchestrationService,
 } from './epic-orchestration.js';
+import type {
+  WebhookFailureLogFetchParams,
+  WebhookFailureLogFetchResult,
+} from '../ci/index.js';
+import {
+  evaluatePushSessionRouting,
+  normalizePushSessionRoutingConfig,
+  parsePushSessionRoutingConfig,
+  type GitBranchResolution,
+  type PriorPushRoutedTarget,
+} from './push-routing.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import type { CustomClaudeProviderStore } from '../agents/custom-providers-store.js';
 import { safeTokenEqual } from '../auth/index.js';
@@ -402,12 +416,39 @@ export interface WebhookServiceOptions {
   reviewLoops?: ReviewLoopService;
   /** PA-200: epic orchestration service (dependency-ordered children + optional epic-wide review). */
   epicOrchestrations?: EpicOrchestrationService;
+  /** PA-301: injectable git HEAD branch resolver for deterministic push-routing tests. */
+  resolveGitBranch?: (cwd: string) => Promise<GitBranchResolution>;
   logger?: {
     info: (o: object, m?: string) => void;
     warn: (o: object, m?: string) => void;
   };
   /** Injectable for tests, so delivery behaviour is checkable without waiting. */
   now?: () => number;
+}
+
+/**
+ * PA-301: Callbacks injected from `CiBuildWatchService` into `WebhookService`
+ * for attributed push lookup, Bamboo one-shot build lookup, and best-effort
+ * failing log fetching (internal-only, never exposed to MCP).
+ */
+export interface CiPushRoutingCallbacks {
+  findForgejoWatchBySha: (
+    sha: string,
+    opts?: { repoFullName?: string | null; repoPath?: string | null },
+  ) => AgentBuildWatch | null;
+  findBambooWatchByBuildKey: (
+    buildKey: string,
+    opts?: { sha?: string | null; repoPath?: string | null },
+  ) => AgentBuildWatch | null;
+  nudgeBambooBuild: (
+    buildResultKey: string,
+    opts?: { repoPath?: string | null },
+  ) => Promise<{ watch: AgentBuildWatch | null; vcsRevisionKey: string | null }>;
+  getWatchById: (watchId: string) => AgentBuildWatch | null;
+  updateWatchSessionId: (watchId: string, sessionId: string) => void;
+  fetchFailureLogsForWebhook: (
+    params: WebhookFailureLogFetchParams,
+  ) => Promise<WebhookFailureLogFetchResult>;
 }
 
 /** Fields shared by every provider — the part the ticket that added Bamboo called "reuse as-is". */
@@ -454,12 +495,14 @@ export type WebhookSpec =
       filter: BambooWebhookFilter;
       planMap: BambooPlanMapEntry[];
       promptTemplateMap?: BambooPromptTemplateMapEntry[];
+      pushSessionRouting?: CiPushSessionRoutingConfig | null;
     })
   | (WebhookSpecCommon & {
       type: 'forgejo-actions';
       filter: ForgejoActionsWebhookFilter;
       repoMap: ForgejoRepoMapEntry[];
       promptTemplateMap?: ForgejoActionsPromptTemplateMapEntry[];
+      pushSessionRouting?: CiPushSessionRoutingConfig | null;
     })
   | (WebhookSpecCommon & {
       type: 'forgejo-issue';
@@ -474,6 +517,7 @@ interface WebhookSpecConfigPatch {
   promptTemplateMap?: AnyPromptTemplateMapEntry[];
   reviewLoop?: JiraReviewLoopConfig | null;
   epicOrchestration?: JiraEpicOrchestrationConfig | null;
+  pushSessionRouting?: CiPushSessionRoutingConfig | null;
 }
 
 /** What the delivery route needs back to answer the request. */
@@ -510,6 +554,29 @@ export interface DeliveryOutcome {
  * `startRun`. Whether an issue's conversation is live, ended, or elsewhere is a
  * fact about right now, so it is asked again at the moment the run starts.
  */
+/**
+ * PA-301: Minimal, log-free metadata persisted in `queued_spec_json` so CI
+ * failure logs are fetched right before delivery and never written raw into
+ * SQLite.
+ */
+type FrozenCiLogFetchSpec =
+  | {
+      kind: 'forgejo';
+      watchId: string | null;
+      repoFullName: string;
+      runId: string | null;
+      buildNumber: number | null;
+      sha: string | null;
+      repositoryUrl: string | null;
+      buildKey: string;
+    }
+  | {
+      kind: 'bamboo';
+      watchId: string | null;
+      buildResultKey: string;
+      buildKey: string;
+    };
+
 interface FrozenRun {
   subjectKey: string;
   prompt: string;
@@ -564,6 +631,44 @@ interface FrozenRun {
           initialLabels?: string[];
           payload?: unknown;
         };
+      }
+    | {
+        kind: 'push-session';
+        run: {
+          watchId: string | null;
+          pushedAt: number | null;
+          targetSessionId: string;
+          targetAgentSessionId: string | null;
+          targetAgent: string;
+          targetCwd: string;
+          targetSkipPermissions: boolean;
+          expectedBranch: string | null;
+          buildState: 'Failed' | 'Recovered' | 'Successful';
+          buildLabel: string;
+          title: string;
+          /** Normal webhook fallback spec if re-validation fails after waiting in RunQueue. */
+          fallback:
+            | {
+                kind: 'coding';
+                run: Omit<RunSpec, 'prompt'>;
+                cwd: string;
+                agent: string;
+                sharedTree?: string | null;
+                sharedBranchName?: string | null;
+              }
+            | {
+                kind: 'pocket';
+                run: Omit<PocketRunSpec, 'prompt'>;
+                cwd: string;
+                agent: string;
+                sharedTree?: null;
+                sharedBranchName?: null;
+              };
+          fallbackPrompt: string;
+          /** Original webhook directory policy & skip-queue disclosure frozen before push routing. */
+          fallbackDirectoryPolicy?: WebhookDirectoryPolicy;
+          fallbackSkippedByLabel?: boolean;
+        };
       };
   /**
    * PA-39: the directory policy this *delivery* runs under — `hook.directory_policy`,
@@ -592,6 +697,8 @@ interface FrozenRun {
    * before this existed read as null.
    */
   sharedBranchName?: string | null;
+  /** PA-301: best-effort CI failure log fetch parameters (IDs/keys only, never raw logs). */
+  ciLogFetch?: FrozenCiLogFetchSpec | null;
 }
 
 export class WebhookService {
@@ -801,6 +908,8 @@ export class WebhookService {
   private forgejoActionsBuildNudge:
     | ((nudge: { repoFullName: string; sha: string }) => void)
     | null = null;
+  /** PA-301: Internal CI push-routing lookups and best-effort log fetcher. */
+  private ciPushRouting: CiPushRoutingCallbacks | null = null;
 
   setPendingReactivationChecker(fn: (deliveryId: string) => boolean): void {
     this.isDeliveryPendingReactivation = fn;
@@ -820,6 +929,10 @@ export class WebhookService {
     fn: ((nudge: { repoFullName: string; sha: string }) => void) | null,
   ): void {
     this.forgejoActionsBuildNudge = fn;
+  }
+
+  setCiPushRoutingCallbacks(callbacks: CiPushRoutingCallbacks | null): void {
+    this.ciPushRouting = callbacks;
   }
 
   /**
@@ -1444,28 +1557,72 @@ export class WebhookService {
       // not something to re-derive against a payload that may not even be
       // stored (`storePayloads: false`) once the queue finally lets it through.
       const directoryPolicy = this.resolveDirectoryPolicy(hook, facts);
+      const normalSpec:
+        | { kind: 'coding'; run: Omit<RunSpec, 'prompt'> }
+        | { kind: 'pocket'; run: Omit<PocketRunSpec, 'prompt'> } =
+        built !== null
+          ? { kind: 'coding', run: built.spec }
+          : {
+              kind: 'pocket',
+              run: this.pocketSpecFor(
+                hook,
+                facts,
+                resolved.plannerWorkspaceId as string,
+                resolved.model,
+              ),
+            };
+
+      // 8a. PA-301: Opt-in push-session routing for `forgejo-actions` and `bamboo`.
+      let ciLogFetch: FrozenCiLogFetchSpec | null = null;
+      if (type === 'forgejo-actions' || type === 'bamboo') {
+        const pushRouting = parsePushSessionRoutingConfig(hook.push_session_routing_json);
+        if (pushRouting?.enabled === true) {
+          const pushResult = await this.tryDispatchPushSessionRouting({
+            hook,
+            type,
+            deliveryId,
+            facts: facts as ForgejoActionsEventFacts | BambooEventFacts,
+            subjectKey,
+            route,
+            prompt,
+            pushRouting,
+            fallback:
+              normalSpec.kind === 'coding'
+                ? {
+                    ...normalSpec,
+                    cwd: route.cwd,
+                    agent: resolved.agent,
+                    sharedTree: built?.sharedTree ?? null,
+                    sharedBranchName: built?.sharedBranchName ?? null,
+                  }
+                : {
+                    ...normalSpec,
+                    cwd: route.cwd,
+                    agent: resolved.agent,
+                    sharedTree: null,
+                    sharedBranchName: null,
+                  },
+            directoryPolicy,
+          });
+          if (pushResult.handled) {
+            return pushResult.outcome;
+          }
+          ciLogFetch = pushResult.ciLogFetch;
+        }
+      }
+
       const frozen: FrozenRun = {
         subjectKey,
         prompt: prompt.text,
         cwd: route.cwd,
         agent: resolved.agent,
-        spec:
-          built !== null
-            ? { kind: 'coding', run: built.spec }
-            : {
-                kind: 'pocket',
-                run: this.pocketSpecFor(
-                  hook,
-                  facts,
-                  resolved.plannerWorkspaceId as string,
-                  resolved.model,
-                ),
-              },
+        spec: normalSpec,
         directoryPolicy: directoryPolicy.policy,
         skippedByLabel: directoryPolicy.skippedByLabel,
         autoRoutedReason: route.autoRoutedReason,
         hostId: route.hostId,
         sharedBranchName: built?.sharedBranchName ?? null,
+        ...(ciLogFetch !== null ? { ciLogFetch } : {}),
       };
       updateWebhookDelivery(this.db, deliveryId, {
         rendered_prompt: prompt.text,
@@ -2872,7 +3029,7 @@ export class WebhookService {
     // delivery is closed out rather than given a queue slot of its own. Scoped
     // to `per-issue`: that is the only mode with a stable subject identity to
     // merge on — every other delivery is independent work by design.
-    if (hook.conversation_mode === 'per-issue') {
+    if (hook.conversation_mode === 'per-issue' && frozen.spec.kind !== 'push-session') {
       const existing = readQueuedWebhookDeliveries(this.db, hook.id).find(
         (d) => d.issue_key === frozen.subjectKey && d.id !== deliveryId,
       );
@@ -3005,15 +3162,50 @@ export class WebhookService {
       return;
     }
 
+    // PA-301: If this queued push-session delivery's target session is STILL
+    // inside PA-199's boot-resume gate, keep waiting on its tree root.
+    if (frozen.spec.kind === 'push-session') {
+      const target = frozen.spec.run;
+      const resuming =
+        this.resumingSessionFor(target.targetSessionId) ??
+        (target.targetAgentSessionId
+          ? this.resumingSessionFor(target.targetAgentSessionId)
+          : null);
+      if (resuming !== null) {
+        const targetKey = resuming.treeRoot;
+        if (targetKey !== key) {
+          updateWebhookDelivery(this.db, deliveryId, { queue_key: targetKey });
+        }
+        release();
+        this.queue.requeue(
+          {
+            id: deliveryId,
+            key: targetKey,
+            enqueuedAt: row.queued_at ?? row.received_at,
+            run: () => this.runQueued(deliveryId, targetKey),
+          },
+          this.queueStore,
+        );
+        return;
+      }
+    }
+
     updateWebhookDelivery(this.db, deliveryId, {
       status: 'starting',
       reason: frozen.autoRoutedReason ?? null,
     });
-    const started = await this.startRun(hook, deliveryId, frozen);
+    const started = await this.startRun(hook, deliveryId, frozen, true);
+    // PA-301: a queue-wake push-session fallback that re-parked onto the
+    // fallback tree has already released the old push tree and claimed its new
+    // queued slot; do not release anything here.
+    if (started.requeued === true) return;
     // `startRun` failing means no session was ever created, so nothing will
     // ever settle it — the tree has to come back now or the queue stalls on a
     // holder that does not exist.
-    if (started.sessionId === null) release();
+    if (started.sessionId === null) {
+      this.releaseTree(deliveryId);
+      this.queue.release(key, deliveryId);
+    }
   }
 
   /**
@@ -3028,6 +3220,7 @@ export class WebhookService {
     hook: WebhookRow,
     deliveryId: string,
     frozen: FrozenRun,
+    fromQueue = false,
   ): Promise<{
     started: boolean;
     sessionId: string | null;
@@ -3035,11 +3228,19 @@ export class WebhookService {
     error: string | null;
     /** PA-171: a remote dispatch a cap refused, closed as `throttled`. */
     throttled?: boolean;
+    /** PA-301: true when a queue-wake fallback re-parked onto its fallback tree. */
+    requeued?: boolean;
   }> {
     const { subjectKey, prompt, cwd } = frozen;
     const hostId = frozen.hostId ?? null;
     const startedAt = this.now();
     updateWebhookDelivery(this.db, deliveryId, { started_at: startedAt });
+
+    // PA-301: Push-session routed delivery (direct or woken from RunQueue).
+    if (frozen.spec.kind === 'push-session') {
+      return this.startPushSessionRun(hook, deliveryId, frozen, startedAt, fromQueue);
+    }
+
     // PA-26: the sink stamps the conversation cache with the agent that is
     // actually running, which is what makes the mismatch below detectable at
     // all — `frozen.agent`, never `hook.agent`, or a label-overridden delivery
@@ -3106,6 +3307,10 @@ export class WebhookService {
     // of it applies — the three `per-issue` session cases are about resuming a
     // *session*, and a pocket conversation is a chat that `startPocketAgent`
     // resumes itself from the mapping row.
+    const effectivePrompt = frozen.ciLogFetch
+      ? await this.attachCiLogsToPrompt(deliveryId, prompt, frozen.ciLogFetch)
+      : prompt;
+
     if (frozen.spec.kind === 'pocket') {
       const pocketSpec = frozen.spec.run;
       // PA-26: a chat belongs to the Pocket Agent that has been having it, and
@@ -3117,7 +3322,7 @@ export class WebhookService {
         deliveryId,
         {
           ...pocketSpec,
-          prompt,
+          prompt: effectivePrompt,
           ...(mapped?.planner_chat_id ? { resumeChatId: mapped.planner_chat_id } : {}),
           turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
         },
@@ -3147,7 +3352,7 @@ export class WebhookService {
           const ok = this.executor.followUp(
             deliveryId,
             live as StructuredLikeSession,
-            prompt,
+            effectivePrompt,
             sink,
             { origin: 'webhook', webhookDeliveryId: deliveryId },
           );
@@ -3165,7 +3370,7 @@ export class WebhookService {
             ...codingSpec,
             reuseCwd: mapped.cwd,
             resume: { agentSessionId: mapped.agent_session_id },
-            prompt,
+            prompt: effectivePrompt,
             turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
           },
           sink,
@@ -3178,12 +3383,599 @@ export class WebhookService {
 
     const outcome = await this.executor.start(
       deliveryId,
-      { ...codingSpec, prompt, turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId } },
+      {
+        ...codingSpec,
+        prompt: effectivePrompt,
+        turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
+      },
       sink,
     );
     return outcome.ok
       ? { started: true, sessionId: outcome.sessionId, error: null }
       : { started: false, sessionId: null, error: outcome.error };
+  }
+
+  /**
+   * PA-301: Attempt hybrid push-session routing for an inbound `forgejo-actions`
+   * or `bamboo` delivery when `pushSessionRouting.enabled` is true.
+   *
+   * Returns `{ handled: true, outcome }` when routed (or parked on `RunQueue`
+   * for `whenBusy === 'queue'`), or `{ handled: false, ciLogFetch }` when
+   * ineligible (after recording `push_watch_id` and `push_routing_fallback_reason`
+   * on the delivery row so the normal fallback path proceeds cleanly).
+   */
+  private async tryDispatchPushSessionRouting(params: {
+    hook: WebhookRow;
+    type: 'forgejo-actions' | 'bamboo';
+    deliveryId: string;
+    facts: ForgejoActionsEventFacts | BambooEventFacts;
+    subjectKey: string;
+    route: { cwd: string; autoRoutedReason: string | null; hostId: string | null };
+    prompt: { text: string; truncated: boolean };
+    pushRouting: CiPushSessionRoutingConfig;
+    fallback:
+      | {
+          kind: 'coding';
+          run: Omit<RunSpec, 'prompt'>;
+          cwd: string;
+          agent: string;
+          sharedTree: string | null;
+          sharedBranchName: string | null;
+        }
+      | {
+          kind: 'pocket';
+          run: Omit<PocketRunSpec, 'prompt'>;
+          cwd: string;
+          agent: string;
+          sharedTree: null;
+          sharedBranchName: null;
+        };
+    directoryPolicy: { policy: WebhookDirectoryPolicy; skippedByLabel: boolean };
+  }): Promise<
+    | { handled: true; outcome: DeliveryOutcome }
+    | { handled: false; ciLogFetch: FrozenCiLogFetchSpec | null }
+  > {
+    const {
+      hook,
+      type,
+      deliveryId,
+      facts,
+      subjectKey,
+      route,
+      prompt,
+      pushRouting,
+      fallback,
+      directoryPolicy,
+    } = params;
+
+    const buildState = facts.buildState;
+    if (buildState !== 'Failed' && buildState !== 'Recovered' && buildState !== 'Successful') {
+      return { handled: false, ciLogFetch: null };
+    }
+
+    const fj = type === 'forgejo-actions' ? (facts as ForgejoActionsEventFacts) : null;
+    const bamboo = type === 'bamboo' ? (facts as BambooEventFacts) : null;
+
+    const buildLabel = fj
+      ? fj.sha
+        ? `commit ${fj.sha.slice(0, 8)}`
+        : fj.subjectKey
+      : bamboo?.buildResultKey
+        ? `build ${bamboo.buildResultKey}`
+        : (bamboo?.planKey ?? subjectKey);
+
+    const expectedBranch = fj ? fj.branch : (bamboo?.branch ?? null);
+
+    const buildCiLogFetch = (watchId: string | null): FrozenCiLogFetchSpec | null => {
+      if (buildState !== 'Failed' || !pushRouting.attachFailureLogs || route.hostId !== null) {
+        return null;
+      }
+      if (fj) {
+        const buildKey = fj.workflow
+          ? `${fj.repoFullName}:${fj.workflow}${fj.runNumber !== null ? ` #${fj.runNumber}` : ''}`
+          : `${fj.repoFullName}${fj.runNumber !== null ? ` #${fj.runNumber}` : ''}`;
+        return {
+          kind: 'forgejo',
+          watchId,
+          repoFullName: fj.repoFullName,
+          runId: fj.runId,
+          buildNumber: fj.runNumber,
+          sha: fj.sha,
+          repositoryUrl: fj.repositoryUrl,
+          buildKey,
+        };
+      }
+      if (bamboo?.buildResultKey) {
+        return {
+          kind: 'bamboo',
+          watchId,
+          buildResultKey: bamboo.buildResultKey,
+          buildKey: bamboo.buildResultKey,
+        };
+      }
+      return null;
+    };
+
+    let watch: AgentBuildWatch | null = null;
+    let priorFailureTarget: PriorPushRoutedTarget | null = null;
+
+    if (buildState === 'Failed') {
+      if (fj && fj.sha && this.ciPushRouting) {
+        watch = this.ciPushRouting.findForgejoWatchBySha(fj.sha, {
+          repoFullName: fj.repoFullName,
+          repoPath: route.cwd,
+        });
+      } else if (bamboo && this.ciPushRouting) {
+        watch = this.ciPushRouting.findBambooWatchByBuildKey(bamboo.buildResultKey ?? '', {
+          sha: bamboo.sha ?? null,
+          repoPath: route.cwd,
+        });
+        if (watch === null && bamboo.buildResultKey) {
+          const nudged = await this.ciPushRouting.nudgeBambooBuild(bamboo.buildResultKey, {
+            repoPath: route.cwd,
+          });
+          watch = nudged.watch;
+        }
+      }
+    } else {
+      // Recovered / Successful follow-up: only route if the most recent CI state
+      // delivery for this subject was a push-routed failure.
+      const priorFailure = readLastPushRoutedFailureForSubject(
+        this.db,
+        hook.id,
+        subjectKey,
+        deliveryId,
+      );
+      if (priorFailure === null) {
+        return { handled: false, ciLogFetch: null };
+      }
+      watch =
+        priorFailure.push_watch_id && this.ciPushRouting
+          ? this.ciPushRouting.getWatchById(priorFailure.push_watch_id)
+          : null;
+      priorFailureTarget = {
+        sessionId: priorFailure.session_id,
+        agentSessionId: priorFailure.agent_session_id,
+        watchId: priorFailure.push_watch_id ?? null,
+        pushedAt: watch?.pushedAt ?? null,
+        cwd: priorFailure.cwd,
+        branch: watch?.branch ?? null,
+      };
+    }
+
+    const decision = await evaluatePushSessionRouting({
+      config: pushRouting,
+      webhookId: hook.id,
+      webhookSkipPermissions: hook.skip_permissions === 1,
+      subjectKey,
+      deliveryId,
+      routeHostId: route.hostId,
+      buildState,
+      buildLabel,
+      expectedBranch,
+      watch,
+      priorFailureTarget,
+      now: this.now(),
+      deps: {
+        db: this.db,
+        sessions: this.opts.sessions,
+        agents: this.opts.agents,
+        workspaces: this.opts.workspaces,
+        resumingSessionFor: (idOrConv) => this.resumingSessionFor(idOrConv),
+        ...(this.opts.resolveGitBranch ? { resolveBranch: this.opts.resolveGitBranch } : {}),
+      },
+    });
+
+    const ciLogFetch = buildCiLogFetch(decision.watchId);
+
+    if (!decision.eligible) {
+      updateWebhookDelivery(this.db, deliveryId, {
+        routed_to_pushing_session: 0,
+        push_watch_id: decision.watchId,
+        push_routing_fallback_reason: decision.reason,
+      });
+      return { handled: false, ciLogFetch };
+    }
+
+    const routedHeader =
+      buildState === 'Failed'
+        ? `Auto-routed CI failure: the commit pushed by this session failed CI (${buildLabel}).`
+        : `Auto-routed CI ${buildState.toLowerCase()}: CI for the commit pushed by this session is now green (${buildLabel}).`;
+    const routedPrompt = `${routedHeader}\n\n${prompt.text}`;
+    const title = titleOf(hook.name, type, facts);
+
+    const pushFrozen: FrozenRun = {
+      subjectKey,
+      prompt: routedPrompt,
+      cwd: decision.cwd,
+      agent: decision.agent,
+      spec: {
+        kind: 'push-session',
+        run: {
+          watchId: decision.watchId,
+          pushedAt: decision.pushedAt,
+          targetSessionId: decision.sessionId,
+          targetAgentSessionId: decision.agentSessionId,
+          targetAgent: decision.agent,
+          targetCwd: decision.cwd,
+          targetSkipPermissions: decision.skipPermissionsEnabled,
+          expectedBranch: expectedBranch ?? watch?.branch ?? null,
+          buildState,
+          buildLabel,
+          title,
+          fallback,
+          fallbackPrompt: prompt.text,
+          fallbackDirectoryPolicy: directoryPolicy.policy,
+          fallbackSkippedByLabel: directoryPolicy.skippedByLabel,
+        },
+      },
+      directoryPolicy: 'queue',
+      skippedByLabel: false,
+      autoRoutedReason: route.autoRoutedReason,
+      hostId: null,
+      sharedBranchName: null,
+      ...(ciLogFetch !== null ? { ciLogFetch } : {}),
+    };
+
+    updateWebhookDelivery(this.db, deliveryId, {
+      rendered_prompt: routedPrompt,
+      payload_truncated: prompt.truncated ? 1 : 0,
+      queue_skipped_by_label: directoryPolicy.skippedByLabel ? 1 : 0,
+      routed_to_pushing_session: 1,
+      push_watch_id: decision.watchId,
+      push_routing_fallback_reason: null,
+      agent: decision.agent,
+      cwd: decision.cwd,
+      skip_permissions_enabled: decision.skipPermissionsEnabled ? 1 : 0,
+      ...(route.autoRoutedReason !== null ? { reason: route.autoRoutedReason } : {}),
+    });
+
+    // Busy or boot-resuming pushing session (only reachable when `whenBusy === 'queue'`).
+    if (decision.busy || decision.targetKind === 'resuming') {
+      return {
+        handled: true,
+        outcome: this.parkDelivery(
+          hook,
+          deliveryId,
+          decision.treeRoot,
+          pushFrozen,
+          this.queue.depth(decision.treeRoot) + 1,
+          `Waiting for pushing session ${decision.sessionId} in ${decision.treeRoot}.`,
+        ),
+      };
+    }
+
+    const acquired = this.queue.tryAcquire(decision.treeRoot, deliveryId);
+    if (!acquired.granted) {
+      if (buildState === 'Failed' && pushRouting.whenBusy === 'queue') {
+        return {
+          handled: true,
+          outcome: this.parkDelivery(
+            hook,
+            deliveryId,
+            decision.treeRoot,
+            pushFrozen,
+            acquired.position,
+            `Waiting for pushing session ${decision.sessionId} in ${decision.treeRoot}.`,
+          ),
+        };
+      }
+      const busyReason =
+        buildState === 'Failed'
+          ? 'Pushing session working tree is busy (whenBusy=fallback)'
+          : 'Pushing session working tree is busy; skipping recovery routing';
+      updateWebhookDelivery(this.db, deliveryId, {
+        routed_to_pushing_session: 0,
+        push_routing_fallback_reason: busyReason,
+        agent: fallback.agent,
+        cwd: fallback.cwd,
+        skip_permissions_enabled: hook.skip_permissions,
+      });
+      return { handled: false, ciLogFetch };
+    }
+
+    this.heldKeys.set(deliveryId, decision.treeRoot);
+    const started = await this.startRun(hook, deliveryId, pushFrozen, false);
+    return {
+      handled: true,
+      outcome: {
+        status: started.started ? 'running' : started.throttled === true ? 'throttled' : 'failed',
+        httpStatus: 202,
+        deliveryId,
+        sessionId: started.sessionId,
+        ...(started.plannerChatId !== undefined ? { plannerChatId: started.plannerChatId } : {}),
+        reason: started.error ?? route.autoRoutedReason,
+        duplicate: false,
+      },
+    };
+  }
+
+  /**
+   * PA-301: Execute a push-session routed delivery (either directly or after
+   * waiting on `RunQueue`). Re-validates guardrails when waking from the queue
+   * so any branch switch, deleted worktree, or newer human prompt that occurred
+   * while parked cleanly falls back to the normal webhook run.
+   */
+  private async startPushSessionRun(
+    hook: WebhookRow,
+    deliveryId: string,
+    frozen: FrozenRun,
+    startedAt: number,
+    fromQueue: boolean,
+  ): Promise<{
+    started: boolean;
+    sessionId: string | null;
+    plannerChatId?: string;
+    error: string | null;
+    throttled?: boolean;
+    requeued?: boolean;
+  }> {
+    if (frozen.spec.kind !== 'push-session') {
+      return { started: false, sessionId: null, error: 'Invalid push-session run spec.' };
+    }
+    const run = frozen.spec.run;
+
+    const fallbackToNormal = async (fallbackReason: string) => {
+      // Release the pushing session's tree before evaluating the fallback's
+      // own tree gates so we neither hold an unrelated worktree grant nor
+      // bypass serialization on the fallback directory.
+      this.releaseTree(deliveryId);
+
+      const fallbackDirectoryPolicy =
+        run.fallbackDirectoryPolicy ?? (hook.directory_policy as WebhookDirectoryPolicy);
+      const fallbackSkippedByLabel = run.fallbackSkippedByLabel ?? false;
+
+      updateWebhookDelivery(this.db, deliveryId, {
+        routed_to_pushing_session: 0,
+        push_routing_fallback_reason: fallbackReason,
+        agent: run.fallback.agent,
+        cwd: run.fallback.cwd,
+        skip_permissions_enabled: hook.skip_permissions,
+        queue_skipped_by_label: fallbackSkippedByLabel ? 1 : 0,
+        rendered_prompt: run.fallbackPrompt,
+      });
+      const fallbackFrozen: FrozenRun = {
+        subjectKey: frozen.subjectKey,
+        prompt: run.fallbackPrompt,
+        cwd: run.fallback.cwd,
+        agent: run.fallback.agent,
+        spec:
+          run.fallback.kind === 'coding'
+            ? { kind: 'coding', run: run.fallback.run }
+            : { kind: 'pocket', run: run.fallback.run },
+        directoryPolicy: fallbackDirectoryPolicy,
+        skippedByLabel: fallbackSkippedByLabel,
+        autoRoutedReason: frozen.autoRoutedReason ?? null,
+        hostId: null,
+        sharedBranchName: run.fallback.sharedBranchName ?? null,
+        ...(frozen.ciLogFetch ? { ciLogFetch: frozen.ciLogFetch } : {}),
+      };
+
+      // Route the fallback through the exact same normal gates as `deliver()`:
+      // 1. PA-199 boot-resume gate for `per-issue` targets.
+      const resumingTarget = this.resumingPerIssueTarget(hook, fallbackFrozen);
+      if (resumingTarget !== null) {
+        this.parkDelivery(
+          hook,
+          deliveryId,
+          resumingTarget.treeRoot,
+          fallbackFrozen,
+          this.queue.depth(resumingTarget.treeRoot) + 1,
+          `Waiting for resuming session ${resumingTarget.sessionId} in ${resumingTarget.treeRoot}.`,
+        );
+        return { started: false, sessionId: null, error: null, requeued: true };
+      }
+
+      // 2. Working-tree serialization gate (`queueKeyFor` + `tryAcquire`)
+      //    honouring the webhook's original `directoryPolicy`.
+      const fallbackSharedTree =
+        run.fallback.kind === 'coding'
+          ? (run.fallback.sharedTree ??
+            (run.fallback.run.worktree.mode === 'none' ? treeRootOf(run.fallback.cwd) : null))
+          : null;
+      const fallbackQueueKey = this.queueKeyFor(hook, fallbackFrozen, fallbackSharedTree);
+      if (fallbackQueueKey !== null && fallbackFrozen.directoryPolicy === 'queue') {
+        const acquired = this.queue.tryAcquire(fallbackQueueKey, deliveryId);
+        if (!acquired.granted) {
+          this.parkDelivery(hook, deliveryId, fallbackQueueKey, fallbackFrozen, acquired.position);
+          return { started: false, sessionId: null, error: null, requeued: true };
+        }
+        this.heldKeys.set(deliveryId, fallbackQueueKey);
+      }
+
+      return this.startRun(hook, deliveryId, fallbackFrozen, false);
+    };
+
+    let targetSessionId = run.targetSessionId;
+    let targetAgentSessionId = run.targetAgentSessionId;
+    let targetAgent = run.targetAgent;
+    let targetCwd = run.targetCwd;
+    let targetSkipPermissions = run.targetSkipPermissions;
+
+    if (fromQueue) {
+      const currentConfig = parsePushSessionRoutingConfig(hook.push_session_routing_json);
+      if (!currentConfig?.enabled) {
+        return fallbackToNormal('Push-session routing was disabled while this delivery was queued');
+      }
+      const watch =
+        run.watchId && this.ciPushRouting ? this.ciPushRouting.getWatchById(run.watchId) : null;
+      const recheck = await evaluatePushSessionRouting({
+        config: {
+          ...normalizePushSessionRoutingConfig(currentConfig),
+          // Once granted the tree by RunQueue, the pushing session must be idle.
+          whenBusy: 'fallback',
+        },
+        webhookId: hook.id,
+        webhookSkipPermissions: hook.skip_permissions === 1,
+        subjectKey: frozen.subjectKey,
+        deliveryId,
+        routeHostId: null,
+        buildState: run.buildState,
+        buildLabel: run.buildLabel,
+        expectedBranch: run.expectedBranch,
+        watch,
+        priorFailureTarget:
+          run.buildState === 'Failed'
+            ? null
+            : {
+                sessionId: run.targetSessionId,
+                agentSessionId: run.targetAgentSessionId,
+                watchId: run.watchId,
+                pushedAt: run.pushedAt,
+                cwd: run.targetCwd,
+                branch: run.expectedBranch,
+              },
+        now: this.now(),
+        deps: {
+          db: this.db,
+          sessions: this.opts.sessions,
+          agents: this.opts.agents,
+          workspaces: this.opts.workspaces,
+          resumingSessionFor: (idOrConv) => this.resumingSessionFor(idOrConv),
+          ...(this.opts.resolveGitBranch ? { resolveBranch: this.opts.resolveGitBranch } : {}),
+        },
+      });
+      if (!recheck.eligible) {
+        return fallbackToNormal(recheck.reason);
+      }
+      targetSessionId = recheck.sessionId;
+      targetAgentSessionId = recheck.agentSessionId;
+      targetAgent = recheck.agent;
+      targetCwd = recheck.cwd;
+      targetSkipPermissions = recheck.skipPermissionsEnabled;
+      updateWebhookDelivery(this.db, deliveryId, {
+        agent: targetAgent,
+        cwd: targetCwd,
+        skip_permissions_enabled: targetSkipPermissions ? 1 : 0,
+      });
+    }
+
+    const fullPrompt = frozen.ciLogFetch
+      ? await this.attachCiLogsToPrompt(deliveryId, frozen.prompt, frozen.ciLogFetch)
+      : frozen.prompt;
+
+    this.recordEffectiveAgent(deliveryId, targetAgent);
+
+    // Push-routed deliveries never overwrite `webhook_issue_sessions`; if a
+    // finished pushing session is resumed, update `ci_watches.session_id`.
+    const sink = this.localSink(hook, deliveryId, startedAt, (patch) => {
+      if (patch.sessionId && run.watchId) {
+        this.ciPushRouting?.updateWatchSessionId(run.watchId, patch.sessionId);
+      }
+    });
+
+    const directLive = this.opts.sessions.get(targetSessionId);
+    const live =
+      directLive && directLive.isAlive() && directLive.transport === 'structured'
+        ? directLive
+        : targetAgentSessionId
+          ? this.opts.sessions.findLiveConversationHolder(targetAgentSessionId)
+          : null;
+
+    if (live && live.isAlive() && live.transport === 'structured') {
+      if (live.agentSessionId) {
+        updateWebhookDelivery(this.db, deliveryId, { agent_session_id: live.agentSessionId });
+      }
+      const ok = this.executor.followUp(
+        deliveryId,
+        live as StructuredLikeSession,
+        fullPrompt,
+        sink,
+        { origin: 'webhook', webhookDeliveryId: deliveryId },
+      );
+      return {
+        started: ok,
+        sessionId: ok ? live.id : null,
+        error: ok
+          ? null
+          : 'The pushing coding session ended before the CI delivery could be sent.',
+      };
+    }
+
+    if (targetAgentSessionId) {
+      const outcome = await this.executor.start(
+        deliveryId,
+        {
+          cwd: targetCwd,
+          reuseCwd: targetCwd,
+          worktree: { mode: 'none' },
+          agent: targetAgent,
+          title: run.title,
+          prompt: fullPrompt,
+          // Permission invariant: preserve the pushing session's own posture,
+          // NEVER elevate to `hook.skip_permissions`.
+          skipPermissions: targetSkipPermissions,
+          resume: { agentSessionId: targetAgentSessionId },
+          turnOrigin: { origin: 'webhook', webhookDeliveryId: deliveryId },
+        },
+        sink,
+      );
+      return outcome.ok
+        ? { started: true, sessionId: outcome.sessionId, error: null }
+        : { started: false, sessionId: null, error: outcome.error };
+    }
+
+    const err = 'The pushing coding session is no longer live or resumable.';
+    this.settleDelivery(deliveryId, hook.id, 'failed', err, startedAt);
+    return { started: false, sessionId: null, error: err };
+  }
+
+  /**
+   * PA-301: Best-effort fetch & attach a sanitized, nonce-fenced CI failure log
+   * tail right before delivering to the agent.
+   *
+   * Privacy invariant: NEVER persists raw CI log text or the fenced log block
+   * in `webhook_deliveries.rendered_prompt` or logs — only a redacted metadata
+   * placeholder (line count, byte count, truncated flag) is stored in SQLite.
+   */
+  private async attachCiLogsToPrompt(
+    deliveryId: string,
+    basePrompt: string,
+    spec: FrozenCiLogFetchSpec,
+  ): Promise<string> {
+    if (!this.ciPushRouting) {
+      const note =
+        'Note: CI failure logs could not be pre-fetched automatically (CI build watch service is unavailable). Inspect the build directly via the CI API or build URL.';
+      updateWebhookDelivery(this.db, deliveryId, {
+        rendered_prompt: `${basePrompt}\n\n${note}`,
+      });
+      return `${basePrompt}\n\n${note}`;
+    }
+
+    const watch = spec.watchId ? this.ciPushRouting.getWatchById(spec.watchId) : null;
+    const fetchParams: WebhookFailureLogFetchParams =
+      spec.kind === 'forgejo'
+        ? {
+            kind: 'forgejo',
+            watch,
+            repoFullName: spec.repoFullName,
+            runId: spec.runId,
+            buildNumber: spec.buildNumber,
+            sha: spec.sha,
+            repositoryUrl: spec.repositoryUrl,
+            buildKey: spec.buildKey,
+          }
+        : {
+            kind: 'bamboo',
+            watch,
+            buildResultKey: spec.buildResultKey,
+            buildKey: spec.buildKey,
+          };
+
+    const res = await this.ciPushRouting.fetchFailureLogsForWebhook(fetchParams);
+    if (res.ok) {
+      const placeholder = `[CI failure log tail attached at delivery time: ${res.attachment.lineCount} lines, ${res.attachment.byteCount} bytes${res.attachment.truncated ? ', truncated' : ''}]`;
+      updateWebhookDelivery(this.db, deliveryId, {
+        rendered_prompt: `${basePrompt}\n\n${placeholder}`,
+      });
+      return `${basePrompt}\n\n${res.attachment.block}`;
+    }
+
+    const note = `Note: CI failure logs could not be pre-fetched automatically (${res.reason}). Inspect the build directly via the CI API or build URL.`;
+    updateWebhookDelivery(this.db, deliveryId, {
+      rendered_prompt: `${basePrompt}\n\n${note}`,
+    });
+    return `${basePrompt}\n\n${note}`;
   }
 
   /**
@@ -3307,6 +4099,9 @@ export class WebhookService {
         modelId: null,
         prompt: frozen.prompt,
       };
+    }
+    if (frozen.spec.kind !== 'coding') {
+      throw new Error(`Remote dispatch does not support spec kind "${frozen.spec.kind}".`);
     }
     const run = frozen.spec.run;
     const isNewBranch = run.worktree.mode === 'new-branch';
@@ -3791,10 +4586,23 @@ export class WebhookService {
       // delayed by the tree. Without this, `ProjectService` had no way to
       // learn the two rows (the existing chat, and this "Queued" placeholder)
       // name one conversation, and rendered the issue twice.
-      const resumesConversationId =
+      let resumesConversationId =
         hook !== null && hook.conversation_mode === 'per-issue' && row.issue_key !== null
           ? (this.issueConversationFor(hook, row.issue_key, row.agent, null)?.agent_session_id ?? null)
           : null;
+      let queuedSessionId: string | null = null;
+      if (row.routed_to_pushing_session === 1 && row.queued_spec_json) {
+        try {
+          const parsedFrozen = JSON.parse(row.queued_spec_json) as FrozenRun;
+          if (parsedFrozen.spec.kind === 'push-session') {
+            resumesConversationId =
+              parsedFrozen.spec.run.targetAgentSessionId ?? resumesConversationId;
+            queuedSessionId = parsedFrozen.spec.run.targetSessionId;
+          }
+        } catch {
+          /* ignore malformed queued_spec_json */
+        }
+      }
       list.push({
         id: row.id,
         kind: 'webhook',
@@ -3803,7 +4611,7 @@ export class WebhookService {
         title: row.issue_key ?? row.webhook_name,
         webhookId: row.webhook_id,
         webhookName: row.webhook_name,
-        sessionId: null,
+        sessionId: queuedSessionId,
         agent: row.agent,
         agentDisplayName: this.opts.agents.get(row.agent)?.displayName ?? row.agent,
         position,
@@ -4546,6 +5354,10 @@ export class WebhookService {
         spec.type === 'jira' && spec.epicOrchestration
           ? JSON.stringify(spec.epicOrchestration)
           : null,
+      push_session_routing_json:
+        (spec.type === 'bamboo' || spec.type === 'forgejo-actions') && spec.pushSessionRouting
+          ? JSON.stringify(spec.pushSessionRouting)
+          : null,
       cwd: spec.cwd,
       host_id: spec.hostId ?? null,
       agent: spec.agent,
@@ -4608,6 +5420,13 @@ export class WebhookService {
         ? {
             epic_orchestration_json: patch.epicOrchestration
               ? JSON.stringify(patch.epicOrchestration)
+              : null,
+          }
+        : {}),
+      ...(patch.pushSessionRouting !== undefined
+        ? {
+            push_session_routing_json: patch.pushSessionRouting
+              ? JSON.stringify(patch.pushSessionRouting)
               : null,
           }
         : {}),
@@ -5246,6 +6065,9 @@ export class WebhookService {
             filter: filter as BambooWebhookFilter,
             planMap: routeMap as BambooPlanMapEntry[],
             promptTemplateMap: promptTemplateMap as BambooPromptTemplateMapEntry[],
+            ...(parsePushSessionRoutingConfig(row.push_session_routing_json)
+              ? { pushSessionRouting: parsePushSessionRoutingConfig(row.push_session_routing_json)! }
+              : {}),
           }
         : type === 'forgejo-actions'
           ? {
@@ -5253,6 +6075,9 @@ export class WebhookService {
               filter: filter as ForgejoActionsWebhookFilter,
               repoMap: routeMap as ForgejoRepoMapEntry[],
               promptTemplateMap: promptTemplateMap as ForgejoActionsPromptTemplateMapEntry[],
+              ...(parsePushSessionRoutingConfig(row.push_session_routing_json)
+                ? { pushSessionRouting: parsePushSessionRoutingConfig(row.push_session_routing_json)! }
+                : {}),
             }
           : type === 'forgejo-issue'
             ? {
@@ -5364,6 +6189,9 @@ export class WebhookService {
       remoteHostId: row.remote_host_id ?? null,
       remoteRef: row.remote_ref ?? null,
       remoteState: row.status === 'running' ? ((row.remote_state as WebhookDelivery['remoteState']) ?? null) : null,
+      routedToPushingSession: row.routed_to_pushing_session === 1,
+      pushWatchId: row.push_watch_id ?? null,
+      pushRoutingFallbackReason: row.push_routing_fallback_reason ?? null,
     };
   }
 

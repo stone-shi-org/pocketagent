@@ -19,6 +19,7 @@ import {
 import type {
   BambooPlanMapEntry,
   BambooPromptTemplateMapEntry,
+  CiPushSessionRoutingConfig,
   ForgejoActionsPromptTemplateMapEntry,
   ForgejoIssuePromptTemplateMapEntry,
   ForgejoRepoMapEntry,
@@ -308,6 +309,7 @@ export type WebhookUpdatePatchResult =
         promptTemplateMap?: AnyPromptTemplateMap;
         reviewLoop?: JiraReviewLoopConfig | null;
         epicOrchestration?: JiraEpicOrchestrationConfig | null;
+        pushSessionRouting?: CiPushSessionRoutingConfig | null;
       };
     }
   | { ok: false; error: string; code?: string };
@@ -362,6 +364,7 @@ export async function resolveWebhookUpdatePatch(
   let promptTemplateMap: AnyPromptTemplateMap | undefined;
   let reviewLoop: JiraReviewLoopConfig | null | undefined;
   let epicOrchestration: JiraEpicOrchestrationConfig | null | undefined;
+  let pushSessionRouting: CiPushSessionRoutingConfig | null | undefined;
   if (body.config !== undefined) {
     if (body.config.type !== existing.type) {
       return {
@@ -378,6 +381,9 @@ export async function resolveWebhookUpdatePatch(
       const templateDup = checkBambooPromptTemplateMapDuplicates(body.config.promptTemplateMap);
       if (templateDup !== null) return { ok: false, error: templateDup };
       promptTemplateMap = body.config.promptTemplateMap;
+      if ('pushSessionRouting' in body.config) {
+        pushSessionRouting = body.config.pushSessionRouting ?? null;
+      }
     } else if (body.config.type === 'forgejo-actions') {
       const dupProblem = checkRepoMapDuplicates(body.config.repoMap);
       if (dupProblem !== null) return { ok: false, error: dupProblem };
@@ -387,6 +393,9 @@ export async function resolveWebhookUpdatePatch(
       const templateDup = checkForgejoActionsPromptTemplateMapDuplicates(body.config.promptTemplateMap);
       if (templateDup !== null) return { ok: false, error: templateDup };
       promptTemplateMap = body.config.promptTemplateMap;
+      if ('pushSessionRouting' in body.config) {
+        pushSessionRouting = body.config.pushSessionRouting ?? null;
+      }
     } else if (body.config.type === 'forgejo-issue') {
       const dupProblem = checkRepoMapDuplicates(body.config.repoMap);
       if (dupProblem !== null) return { ok: false, error: dupProblem };
@@ -466,6 +475,7 @@ export async function resolveWebhookUpdatePatch(
           promptTemplateMap,
           ...(reviewLoop !== undefined ? { reviewLoop } : {}),
           ...(epicOrchestration !== undefined ? { epicOrchestration } : {}),
+          ...(pushSessionRouting !== undefined ? { pushSessionRouting } : {}),
         }
       : {}),
     ...(body.authMode !== undefined ? { authMode: body.authMode } : {}),
@@ -1290,6 +1300,9 @@ function specFrom(
       filter: body.config.filter,
       planMap: routeMap as BambooPlanMapEntry[],
       promptTemplateMap: promptTemplateMap as BambooPromptTemplateMapEntry[],
+      ...(body.config.pushSessionRouting !== undefined
+        ? { pushSessionRouting: body.config.pushSessionRouting }
+        : {}),
     };
   }
   if (body.config.type === 'forgejo-actions') {
@@ -1299,6 +1312,9 @@ function specFrom(
       filter: body.config.filter,
       repoMap: routeMap as ForgejoRepoMapEntry[],
       promptTemplateMap: promptTemplateMap as ForgejoActionsPromptTemplateMapEntry[],
+      ...(body.config.pushSessionRouting !== undefined
+        ? { pushSessionRouting: body.config.pushSessionRouting }
+        : {}),
     };
   }
   if (body.config.type === 'forgejo-issue') {

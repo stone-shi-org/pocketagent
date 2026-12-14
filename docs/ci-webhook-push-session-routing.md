@@ -47,7 +47,7 @@ Inbound CI Webhook (forgejo-actions / bamboo)
    │                │    ├─ Eligible ──► Fetch & fence failing log tail (best-effort)
    │                │    │               Increment auto-fix attempt counter
    │                │    │               Deliver / resume into pushing session
-   │                │    │               via `RunQueue` / `PromptQueueService`
+   │                │    │               via `RunExecutor.followUp`/`start` & `RunQueue`
    │                │    │               Record `routedToPushingSession = true`
    │                │    │
    │                │    └─ Ineligible ─► Record `pushRoutingFallbackReason`
@@ -76,7 +76,7 @@ export const CiPushSessionRoutingConfig = z.object({
   maxPushAgeMinutes: z.number().int().min(5).max(1440).default(60),
   /** Best-effort: fetch the failing job/step log tail via configured CI connection and embed it in a nonce fence. */
   attachFailureLogs: z.boolean().default(true),
-  /** When the pushing session is busy mid-turn: 'queue' (wait in PromptQueue) or 'fallback' (spawn normal webhook session). */
+  /** When the pushing session is busy mid-turn: 'queue' (wait on WebhookService's RunQueue) or 'fallback' (spawn normal webhook session). */
   whenBusy: z.enum(['queue', 'fallback']).default('fallback'),
 });
 ```
@@ -110,7 +110,7 @@ A pushing session is selected **only** when every check below passes. If any che
 5. **Busy policy (`whenBusy`):**
    - If the session is currently mid-turn (`busy === true`):
      - `whenBusy === 'fallback'` (default) → fall back to normal webhook behavior (which still respects `directoryPolicy: 'queue'`).
-     - `whenBusy === 'queue'` → submit into `PromptQueueService` for that session (still subject to `RunQueue` tree serialization).
+     - `whenBusy === 'queue'` → park on `WebhookService`'s durable `RunQueue` (`webhook_deliveries`, `status = 'queued'`, keyed on `treeRootOf(cwd)`), never in `PromptQueueService` (`session_prompt_queue`), preserving PA-199's invariant that machine prompts go direct via `RunExecutor.followUp`/`start` rather than through the human/MCP prompt queue.
 6. **Permission posture invariant (never silently elevate):**
    - **Never** flip `skipPermissionsEnabled` on an existing session.
    - If the webhook is configured with `skipPermissionsEnabled === true` (unattended auto-fix) and the pushing session has `skipPermissionsEnabled === false`, treat as ineligible and fall back to a fresh webhook session (reason: `"Pushing session requires interactive approvals; falling back to unattended webhook session"`).
@@ -172,7 +172,7 @@ When a delivery is routed to the pushing session:
 ### Phase 3 — Webhook Push-Session Routing & Guardrails
 - **Files:**
   - `apps/server/src/webhooks/push-routing.ts` (new pure/focused module) — eligibility evaluator implementing all 7 guardrails (§4), returning `{ eligible: true, targetSessionId, resumeConversationId, cwd, watchId }` or `{ eligible: false, reason, watchId }`.
-  - `apps/server/src/webhooks/index.ts` — wire `CiBuildWatchService` lookup + `evaluatePushSessionRouting` into `bamboo` and `forgejo-actions` delivery execution; deliver/resume into the pushing session via `RunQueue` + `PromptQueueService` (matching PA-262's resume semantics); persist `routed_to_pushing_session`, `push_watch_id`, `push_routing_fallback_reason`; handle `Recovered` confirmation.
+  - `apps/server/src/webhooks/index.ts` — wire `CiBuildWatchService` lookup + `evaluatePushSessionRouting` into `bamboo` and `forgejo-actions` delivery execution; deliver/resume directly into the pushing session via `RunExecutor.followUp`/`start` and park busy `whenBusy: 'queue'` deliveries via `WebhookService`'s durable `RunQueue` (`parkDelivery`, preserving PA-199's human/MCP-only `PromptQueueService` invariant); persist `routed_to_pushing_session`, `push_watch_id`, `push_routing_fallback_reason`; handle `Recovered` confirmation.
   - `apps/server/src/app.ts` — inject `ci` lookup/log-fetch callbacks into `WebhookService` (same pattern as `setForgejoActionsBuildNudge`).
 - **Tests:** Comprehensive unit & integration tests in `apps/server/tests/webhook-push-routing.test.ts`:
   - Eligible idle live session → routed directly with fenced log tail; `routedToPushingSession: true`.
@@ -181,7 +181,7 @@ When a delivery is routed to the pushing session:
   - Stale push (`> maxPushAgeMinutes`) → falls back.
   - Switched branch or deleted worktree → falls back.
   - Human sent newer prompt after push ("moved on") → falls back.
-  - Busy session: `whenBusy: 'fallback'` falls back; `whenBusy: 'queue'` submits to `PromptQueueService`.
+  - Busy session: `whenBusy: 'fallback'` falls back; `whenBusy: 'queue'` parks on `WebhookService`'s durable `RunQueue` (`webhook_deliveries`, never `session_prompt_queue`) and delivers directly via `RunExecutor.followUp`/`start` once the tree is free.
   - Permission mismatch (`webhook.skipPermissionsEnabled && !session.skipPermissionsEnabled`) → falls back; existing session's `skipPermissionsEnabled` is never mutated.
   - Retry cap (`maxAutoFixAttempts`) reached → falls back to fresh webhook session.
   - `PA-262` regression check: MCP callers remain refused from `POST /api/ci/watches/:id/send-failure`.

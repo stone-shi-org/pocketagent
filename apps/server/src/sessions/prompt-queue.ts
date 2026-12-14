@@ -191,9 +191,14 @@ export class PromptQueueService {
     if (session.startsNewTurnOnPrompt()) {
       this.opts.sessions.setPendingTurnContext(session.id, { origin });
     }
-    return opts?.image && session instanceof StructuredSession
-      ? session.prompt(text, opts.image)
-      : session.prompt(text);
+    const sent =
+      opts?.image && session instanceof StructuredSession
+        ? session.prompt(text, opts.image)
+        : session.prompt(text);
+    if (sent) {
+      this.opts.sessions.recordHumanPromptAt?.(session.id, this.now());
+    }
+    return sent;
   }
 
   private now(): number {

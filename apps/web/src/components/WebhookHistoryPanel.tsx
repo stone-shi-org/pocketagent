@@ -251,6 +251,19 @@ export function WebhookHistoryPanel({
                         skip-queue
                       </span>
                     )}
+
+                    {e.kind === 'delivery' && e.routedToPushingSession && (
+                      <span
+                        className="history-push-routed-tag"
+                        title={
+                          e.pushWatchId
+                            ? `Routed directly to the pushing coding session (watch ${e.pushWatchId})`
+                            : 'Routed directly to the pushing coding session'
+                        }
+                      >
+                        pushing session
+                      </span>
+                    )}
                   </div>
 
                   <div className="history-row-secondary">
@@ -262,6 +275,18 @@ export function WebhookHistoryPanel({
                     )}
                     {e.kind === 'delivery' && e.reason !== null && (
                       <span className="delivery-reason">{e.reason}</span>
+                    )}
+                    {e.kind === 'delivery' && e.pushRoutingFallbackReason !== null && (
+                      <span
+                        className="delivery-fallback-reason"
+                        title={
+                          e.pushWatchId
+                            ? `Push-session routing fallback (watch ${e.pushWatchId})`
+                            : 'Push-session routing fallback'
+                        }
+                      >
+                        Push routing fallback: {e.pushRoutingFallbackReason}
+                      </span>
                     )}
                     {e.kind === 'delivery' && e.error !== null && (
                       <span className="history-row-error">{e.error}</span>

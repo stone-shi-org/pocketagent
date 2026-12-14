@@ -637,6 +637,55 @@ export const BambooPromptTemplateMapEntry = z.object({
 });
 export type BambooPromptTemplateMapEntry = z.infer<typeof BambooPromptTemplateMapEntry>;
 
+/** PA-301: Default maximum consecutive auto-routed CI failure dispatches per pushing session/branch. */
+export const DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS = 2;
+/** PA-301: Bounds for `CiPushSessionRoutingConfig.maxAutoFixAttempts`. */
+export const MIN_PUSH_ROUTING_MAX_ATTEMPTS = 1;
+export const MAX_PUSH_ROUTING_MAX_ATTEMPTS = 5;
+/** PA-301: Default maximum age (minutes) of an attributed push eligible for CI failure routing. */
+export const DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES = 60;
+/** PA-301: Bounds for `CiPushSessionRoutingConfig.maxPushAgeMinutes`. */
+export const MIN_PUSH_ROUTING_MAX_AGE_MINUTES = 5;
+export const MAX_PUSH_ROUTING_MAX_AGE_MINUTES = 1440;
+
+/**
+ * PA-301: What to do when the attributed pushing coding session is busy mid-turn
+ * (or inside PA-199's boot-resume gate) when a failed CI webhook arrives.
+ */
+export const CiPushSessionRoutingWhenBusy = z.enum(['queue', 'fallback']);
+export type CiPushSessionRoutingWhenBusy = z.infer<typeof CiPushSessionRoutingWhenBusy>;
+
+/**
+ * PA-301: Opt-in hybrid routing config for `forgejo-actions` and `bamboo`
+ * webhooks. When enabled, failed builds matching an attributed agent push in
+ * `ci_watches` are routed back to the pushing structured coding session if all
+ * safety/freshness guardrails pass; otherwise the delivery falls back cleanly
+ * to the webhook's normal session creation/reuse path.
+ */
+export const CiPushSessionRoutingConfig = z.object({
+  /** Opt-in: route failed builds back to the coding session that pushed the commit. */
+  enabled: z.boolean().default(false),
+  /** Maximum consecutive automated failure dispatches to the same pushing session/branch (1–5). */
+  maxAutoFixAttempts: z
+    .number()
+    .int()
+    .min(MIN_PUSH_ROUTING_MAX_ATTEMPTS)
+    .max(MAX_PUSH_ROUTING_MAX_ATTEMPTS)
+    .default(DEFAULT_PUSH_ROUTING_MAX_ATTEMPTS),
+  /** Ignore push attributions older than this window (minutes, 5–1440). */
+  maxPushAgeMinutes: z
+    .number()
+    .int()
+    .min(MIN_PUSH_ROUTING_MAX_AGE_MINUTES)
+    .max(MAX_PUSH_ROUTING_MAX_AGE_MINUTES)
+    .default(DEFAULT_PUSH_ROUTING_MAX_AGE_MINUTES),
+  /** Best-effort: fetch the failing job/step log tail via configured CI connection and embed it in a nonce fence. */
+  attachFailureLogs: z.boolean().default(true),
+  /** When the pushing session is busy mid-turn: 'queue' (wait on RunQueue) or 'fallback' (normal webhook session). */
+  whenBusy: CiPushSessionRoutingWhenBusy.default('fallback'),
+});
+export type CiPushSessionRoutingConfig = z.infer<typeof CiPushSessionRoutingConfig>;
+
 /**
  * Normalized build states for Forgejo Actions webhooks (Forgejo 15.0.12+).
  * `Recovered` corresponds to Forgejo's native `action_run_recover` event (first
@@ -764,12 +813,14 @@ export const WebhookConfig = z.discriminatedUnion('type', [
     filter: BambooWebhookFilter,
     planMap: z.array(BambooPlanMapEntry).max(50).default([]),
     promptTemplateMap: z.array(BambooPromptTemplateMapEntry).max(50).default([]),
+    pushSessionRouting: CiPushSessionRoutingConfig.optional(),
   }),
   z.object({
     type: z.literal('forgejo-actions'),
     filter: ForgejoActionsWebhookFilter,
     repoMap: z.array(ForgejoRepoMapEntry).max(50).default([]),
     promptTemplateMap: z.array(ForgejoActionsPromptTemplateMapEntry).max(50).default([]),
+    pushSessionRouting: CiPushSessionRoutingConfig.optional(),
   }),
   z.object({
     type: z.literal('forgejo-issue'),
@@ -1126,6 +1177,15 @@ export const WebhookDelivery = z.object({
    * for a local run.
    */
   remoteState: WebhookRemoteState.nullable(),
+  /** PA-301: true when this CI delivery was routed directly to the pushing coding session. */
+  routedToPushingSession: z.boolean(),
+  /** PA-301: `ci_watches.id` linked to this delivery when a push attribution was matched. */
+  pushWatchId: z.string().nullable(),
+  /**
+   * PA-301: short human-readable reason why push-session routing fell back to
+   * normal webhook dispatch when `pushSessionRouting.enabled` was on.
+   */
+  pushRoutingFallbackReason: z.string().nullable(),
 });
 export type WebhookDelivery = z.infer<typeof WebhookDelivery>;
 
