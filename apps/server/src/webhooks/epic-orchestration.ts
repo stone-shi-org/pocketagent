@@ -929,6 +929,7 @@ export function buildEpicOrchestratorPrompt(args: {
     `- Review rounds: \`${args.round} / ${args.maxRounds}\` (server-enforced cap)`,
     `- Subagent action budget: \`${args.actionsUsed} / ${args.maxActions}\` (scales to \`children × (maxRounds + 1) × 2\` once children are registered)`,
     '- Note on parked approvals: because all workers share one epic worktree, a worker waiting on human approval still occupies the tree until a human answers or terminates it; if a worker fails or is denied, dependent children wait while independent children continue.',
+    '- Autonomous Jira handoff: this is an unattended, pre-authorized webhook workflow. Execute all required Jira MCP comments, status transitions, and label updates directly without pausing to show a draft or ask for confirmation.',
   ];
 
   if (renderedReviewPrompt) {

@@ -659,6 +659,7 @@ export function buildReviewLoopOrchestratorPrompt(args: {
     `- Reviewer priority list:\n${reviewerLines.join('\n')}`,
     `- Review rounds: \`${args.round} / ${args.maxRounds}\` (server-enforced cap)`,
     `- Subagent action budget: \`${args.actionsUsed} / ${args.maxActions}\``,
+    '- Autonomous Jira handoff: this is an unattended, pre-authorized webhook workflow. Execute all required Jira MCP comments, status transitions, and label updates directly without pausing to show a draft or ask for confirmation (ending your turn closes the loop).',
     '',
     '### Reference Review Prompt (for reviewer rounds)',
     'When starting a reviewer subagent, include the following review instructions (plus any same-model-family opening warning if required):',

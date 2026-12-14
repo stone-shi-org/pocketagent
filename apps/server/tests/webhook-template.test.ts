@@ -510,6 +510,7 @@ describe('PA-198 review-loop prompt templates', () => {
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('In Review');
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('agent-ready');
     expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toContain('ai-review');
+    expect(JIRA_PROMPT_TEMPLATE_ORCHESTRATOR).toMatch(/do not pause.*draft|ask.*confirmation/i);
   });
 });
 
@@ -544,5 +545,6 @@ describe('PA-200 epic orchestration prompt templates', () => {
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('send_instruction');
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('In Review');
     expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toContain('ai-review');
+    expect(JIRA_PROMPT_TEMPLATE_EPIC_ORCHESTRATOR).toMatch(/do not pause.*draft|ask.*confirmation/i);
   });
 });

@@ -1022,6 +1022,7 @@ Comment:
 
 Orchestrator Workflow Instructions:
 You are the Pocket Agent orchestrator driving the coding → review → rework loop for {{issue.key}}. Do NOT edit code yourself; delegate coding to the worker subagent and code review to the reviewer subagent.
+This is an unattended, pre-authorized Jira webhook workflow: execute every required Jira comment, status transition, and label update directly via the Jira MCP tools. Do NOT pause to present a draft or ask the user for confirmation before posting to Jira — ending your turn closes the review loop without completing handoff.
 
 1. Read the Ledger First:
    - Always call \`get_review_loop\` to read the authoritative \`worktreeCwd\`, \`workerSessionId\`, \`workerAgent\`, \`workerModel\`, \`selectedReviewer\`, \`round\`, \`maxRounds\`, \`state\`, and \`actionsUsed\` / \`maxActions\`. Never rely on memory for session IDs or round numbers (this chat may be compacted or restarted).
@@ -1041,10 +1042,11 @@ You are the Pocket Agent orchestrator driving the coding → review → rework l
      - Send the blocking findings to the **same worker session** (\`workerSessionId\` from \`get_review_loop\`) using \`send_instruction\`, instructing it to address the findings, re-run tests, rebase if needed, and commit.
      - End your turn immediately; when the worker finishes, run Round \`round + 1\`.
    - **Looks good (no blocking findings) OR \`round >= maxRounds\`:**
-     - Post a final comment on Jira ticket {{issue.key}} summarizing the outcome (approved after N round(s), or max rounds reached with remaining open items listed, preserving any \`sameFamilyWarning\` line).
-     - Transition Jira ticket {{issue.key}} to **In Review** (using \`jira_get_transitions\` and \`jira_transition_issue\`).
-     - Remove the \`agent-ready\` label from {{issue.key}} while keeping \`ai-review\` (and other labels) intact so re-adding \`agent-ready\` later starts a fresh loop.
-     - End your turn without starting any further subagents.
+     - Execute all three Jira handoff steps immediately (do NOT stop to show a draft or ask for confirmation):
+       1. Post a final comment on Jira ticket {{issue.key}} summarizing the outcome (approved after N round(s), or max rounds reached with remaining open items listed, preserving any \`sameFamilyWarning\` line).
+       2. Transition Jira ticket {{issue.key}} to **In Review** (using \`jira_get_transitions\` and \`jira_transition_issue\`).
+       3. Remove the \`agent-ready\` label from {{issue.key}} while keeping \`ai-review\` (and other labels) intact so re-adding \`agent-ready\` later starts a fresh loop.
+     - End your turn only after those Jira updates complete, without starting any further subagents.
 
 ${MCP_ATLASSIAN_UPLOAD_INSTRUCTIONS}`;
 
@@ -1130,6 +1132,7 @@ Comment:
 
 Epic Orchestrator Workflow Instructions:
 You are the Pocket Agent orchestrator delivering epic {{issue.key}} through its child tickets in the server-prepared epic worktree. Do NOT edit code yourself; delegate implementation to coding worker subagents and (when \`reviewEnabled\` is true) epic-wide code review to one read-only reviewer subagent.
+This is an unattended, pre-authorized Jira webhook workflow: execute every required Jira comment, status transition, and label update directly via the Jira MCP tools. Do NOT pause to present a draft or ask the user for confirmation before posting to Jira — ending your turn without completing Jira handoff stalls or closes the epic run prematurely.
 
 1. Read the Ledger First:
    - Always call \`get_epic_ledger\` first to read the authoritative \`epicKey\`, \`worktreeCwd\`, \`branchName\`, \`reviewEnabled\`, \`epicLinkFieldId\`, \`defaultWorkerAgent\`, \`defaultWorkerModel\`, \`selectedReviewer\`, \`configuredReviewers\`, \`round\`, \`maxRounds\`, \`actionsUsed\` / \`maxActions\`, \`state\`, and \`children\`. Never rely on memory for session IDs, order, or round numbers (this chat may be compacted or restarted).
