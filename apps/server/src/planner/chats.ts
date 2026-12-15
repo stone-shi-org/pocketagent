@@ -4323,8 +4323,7 @@ export class PlannerChatService {
       const builtInDisallowed =
         pendingCall.function.name === 'place_stickers' ||
         pendingCall.function.name === 'add_notebook_text_box' ||
-        pendingCall.function.name === 'generate_sticker' ||
-        pendingCall.function.name === 'generate_image'
+        pendingCall.function.name === 'generate_sticker'
           ? ([] as const)
           : undefined;
       const allowed = mcpAllowed ?? builtInDisallowed;
@@ -5694,8 +5693,7 @@ export class PlannerChatService {
       !mcpIdentity &&
       (tool.name === 'place_stickers' ||
         tool.name === 'add_notebook_text_box' ||
-        tool.name === 'generate_sticker' ||
-        tool.name === 'generate_image')
+        tool.name === 'generate_sticker')
     ) {
       return { kind: 'needs_approval', tool, mcpIdentity: null };
     }
@@ -7585,8 +7583,7 @@ function permissionRequestEvent(
       ? [...mcpIdentity.rememberScopes]
       : tool.name === 'place_stickers' ||
           tool.name === 'add_notebook_text_box' ||
-          tool.name === 'generate_sticker' ||
-          tool.name === 'generate_image'
+          tool.name === 'generate_sticker'
         ? []
         : undefined;
   return {

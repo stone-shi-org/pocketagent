@@ -1085,8 +1085,8 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
   });
 
   // -------------------------------------------------------------------------
-  // 9. Integration: Approval-gated `generate_image` Pocket Agent tool -> workspace artifacts/
-  it('gates generate_image with mandatory approval and saves full-res raster image into workspace artifacts/', async () => {
+  // 9. Integration: Standard approval-gated `generate_image` Pocket Agent tool -> workspace artifacts/
+  it('gates generate_image via standard approval gate (asks by default, skips when skip_tool_approvals is on) and saves full-res raster image into workspace artifacts/', async () => {
     const samplePng = makeOpaqueWhiteBackdropPng(128, 72, 30, 120, 220);
     const fakeImageServer = await startLocalServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -1121,7 +1121,21 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
           'call_gen_img_1',
         );
       }
-      return textReply('Here is your mockup:\n\n![Dashboard Mockup](artifact:dashboard-mockup.png)');
+      if (chatCallIdx === 2) {
+        return textReply('Here is your mockup:\n\n![Dashboard Mockup](artifact:dashboard-mockup.png)');
+      }
+      if (chatCallIdx === 3) {
+        return callTool(
+          'generate_image',
+          {
+            prompt: 'Minimalist settings icon mockup',
+            aspectRatio: '1:1',
+            filename: 'settings-mockup',
+          },
+          'call_gen_img_2',
+        );
+      }
+      return textReply('Done:\n\n![Settings](artifact:settings-mockup.png)');
     };
 
     const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-gen-img-')));
@@ -1190,10 +1204,21 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
     });
     expect(chatRes.statusCode).toBe(201);
     const chatId = chatRes.json<{ id: string }>().id;
-    t.app.pocket.db
-      .prepare('UPDATE planner_chats SET skip_tool_approvals = 1 WHERE id = ?')
-      .run(chatId);
 
+    const parseSse = (body: string) =>
+      body
+        .split('\n')
+        .filter((l) => l.startsWith('data: '))
+        .map((l) => {
+          try {
+            return JSON.parse(l.slice(6)) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is Record<string, unknown> => x !== null);
+
+    // 1) Default chat (skip_tool_approvals = 0): asks for approval with preview and standard scopes.
     const turnRes = await t.app.inject({
       method: 'POST',
       url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
@@ -1201,34 +1226,15 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
       payload: { content: 'Render a picture for a minimalist dashboard mockup.' },
     });
     expect(turnRes.statusCode).toBe(200);
-    const events = turnRes.body
-      .split('\n')
-      .filter((l) => l.startsWith('data: '))
-      .map((l) => {
-        try {
-          return JSON.parse(l.slice(6)) as Record<string, unknown>;
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is Record<string, unknown> => x !== null);
+    const events = parseSse(turnRes.body);
 
     const permReq = events.find(
       (e) => e.kind === 'permission_request' && e.toolName === 'generate_image',
     );
     expect(permReq).toBeDefined();
-    expect(permReq!.rememberScopes).toEqual([]);
+    expect(permReq!.rememberScopes).toBeUndefined();
     const inputObj = permReq!.input as Record<string, unknown>;
     expect(inputObj._imageGeneratePreview).toBeDefined();
-
-    // Attempting allow_global MUST be refused
-    const badApprove = await t.app.inject({
-      method: 'POST',
-      url: `/api/planner/chats/${encodeURIComponent(chatId)}/approvals/${encodeURIComponent(String(permReq!.id))}`,
-      headers: authHeaders(t.cookie),
-      payload: { decision: 'allow_global' },
-    });
-    expect(badApprove.statusCode).toBe(400);
 
     // Approve once -> executes generate_image and saves to workspace artifacts/
     const approveRes = await t.app.inject({
@@ -1238,17 +1244,7 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
       payload: { decision: 'allow_once' },
     });
     expect(approveRes.statusCode).toBe(200);
-    const afterEvents = approveRes.body
-      .split('\n')
-      .filter((l) => l.startsWith('data: '))
-      .map((l) => {
-        try {
-          return JSON.parse(l.slice(6)) as Record<string, unknown>;
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is Record<string, unknown> => x !== null);
+    const afterEvents = parseSse(approveRes.body);
     const toolResEvt = afterEvents.find(
       (e) => e.kind === 'tool_result' && e.toolUseId === 'call_gen_img_1',
     );
@@ -1269,5 +1265,29 @@ describe('PA-299 (Ink notebooks 4): text boxes, Iconify/Openclipart download, AI
     const artifactPath = path.join(defaultAgent.path, 'artifacts', 'dashboard-mockup.png');
     expect(fs.existsSync(artifactPath)).toBe(true);
     expect(fs.readFileSync(artifactPath).equals(samplePng)).toBe(true);
+
+    // 2) With skip_tool_approvals enabled: executes directly without pausing for approval.
+    t.app.pocket.db
+      .prepare('UPDATE planner_chats SET skip_tool_approvals = 1 WHERE id = ?')
+      .run(chatId);
+    const skipTurnRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/planner/chats/${encodeURIComponent(chatId)}/messages`,
+      headers: authHeaders(t.cookie),
+      payload: { content: 'Now render a minimalist settings icon mockup.' },
+    });
+    expect(skipTurnRes.statusCode).toBe(200);
+    const skipEvents = parseSse(skipTurnRes.body);
+    expect(
+      skipEvents.find((e) => e.kind === 'permission_request' && e.toolName === 'generate_image'),
+    ).toBeUndefined();
+    const skipToolRes = skipEvents.find(
+      (e) => e.kind === 'tool_result' && e.toolUseId === 'call_gen_img_2',
+    );
+    expect(skipToolRes).toBeDefined();
+    expect(skipToolRes!.isError).toBe(false);
+    const skipArtifactPath = path.join(defaultAgent.path, 'artifacts', 'settings-mockup.png');
+    expect(fs.existsSync(skipArtifactPath)).toBe(true);
+    expect(fs.readFileSync(skipArtifactPath).equals(samplePng)).toBe(true);
   });
 });
