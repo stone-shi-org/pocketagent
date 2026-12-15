@@ -5,40 +5,87 @@ import {
 
 const VALID_CAPABILITIES = new Set<string>(PLANNER_MODEL_CAPABILITIES);
 
+const DEDICATED_GEMINI_IMAGE_MODEL_RE =
+  /(?:^|[-_/])(imagen|nano-banana|image-generation|image)(?:$|[-_/0-9])/;
+const DEDICATED_GEMINI_AUDIO_OUTPUT_MODEL_RE = /(?:^|[-_/])(tts|lyria)(?:$|[-_/0-9])/;
+
+const STT_MODEL_ID_RE =
+  /(?:^|[-_./])(whisper|transcribe|transcription|asr|stt|realtime[-_]eou)(?:$|[-_./0-9])/;
+const TTS_MODEL_ID_RE =
+  /(?:^|[-_./])(tts|kokoro|piper|speech|lyria)(?:$|[-_./0-9])/;
+
+/**
+ * PA-305: Infers specific audio sub-capabilities (`stt` vs `tts`) from a model
+ * ID without falling back to both. Returns `[]` when neither pattern matches.
+ */
+export function inferAudioCapabilitiesFromModelId(modelId: string): ('stt' | 'tts')[] {
+  const bare = modelId.trim().toLowerCase().replace(/^.*\//, '');
+  if (!bare) return [];
+
+  const found: ('stt' | 'tts')[] = [];
+  if (
+    STT_MODEL_ID_RE.test(bare) ||
+    bare.includes('realtime_eou') ||
+    bare.includes('realtime-eou') ||
+    bare.includes('whisper') ||
+    bare.includes('transcribe')
+  ) {
+    found.push('stt');
+  }
+  if (
+    TTS_MODEL_ID_RE.test(bare) ||
+    bare.startsWith('tts-') ||
+    bare.startsWith('gpt-4o-mini-tts') ||
+    bare.includes('kokoro') ||
+    bare.includes('piper')
+  ) {
+    found.push('tts');
+  }
+  return found;
+}
+
 /**
  * Deduplicates and orders capability tags in canonical `PLANNER_MODEL_CAPABILITIES`
  * order so discovery chips and stored badges stay consistent.
+ *
+ * PA-305: Legacy `'audio'` entries are expanded to `'stt'` / `'tts'` using
+ * model-ID heuristics when `modelId` is supplied, falling back to `['stt', 'tts']`.
  */
 export function normalizeCapabilities(
   caps: readonly string[],
+  modelId?: string,
 ): PlannerModelCapability[] {
   const seen = new Set<PlannerModelCapability>();
   for (const raw of caps) {
-    if (VALID_CAPABILITIES.has(raw)) {
+    if (raw === 'audio') {
+      const inferred = modelId ? inferAudioCapabilitiesFromModelId(modelId) : [];
+      if (inferred.length > 0) {
+        for (const cap of inferred) seen.add(cap);
+      } else {
+        seen.add('stt');
+        seen.add('tts');
+      }
+    } else if (VALID_CAPABILITIES.has(raw)) {
       seen.add(raw as PlannerModelCapability);
     }
   }
   return PLANNER_MODEL_CAPABILITIES.filter((cap) => seen.has(cap));
 }
 
-const DEDICATED_GEMINI_IMAGE_MODEL_RE =
-  /(?:^|[-_/])(imagen|nano-banana|image-generation|image)(?:$|[-_/0-9])/;
-const DEDICATED_GEMINI_AUDIO_OUTPUT_MODEL_RE = /(?:^|[-_/])(tts|lyria)(?:$|[-_/0-9])/;
-
 /**
- * PA-253: Derives capability tags for a native Gemini model from its
+ * PA-253 / PA-305: Derives capability tags for a native Gemini model from its
  * `supportedGenerationMethods` array returned by `GET /v1beta/models`.
  *
  * Explicit method mapping:
  * - `generateContent` / `streamGenerateContent` -> `chat` (except for dedicated
  *   image-generation / TTS models such as `nano-banana*`, `gemini-*-image*`,
- *   `imagen-*`, and `*-tts` that use `:generateContent` as their transport)
+ *   `imagen-*`, `*-tts`, and `lyria*` that use `:generateContent` as their transport)
  * - `embedContent` / `batchEmbedContents` / `embedText` / `asyncBatchEmbedContent` -> `embedding`
  * - `bidiGenerateContent` -> `live`
  * - `predict` / `predictLongRunning` / `generateImages` / `generateImage` -> `image`
  *
- * Also adds specialized `image` / `audio` hints from the model ID without
- * falsely tagging embedding-only, live-only, or image-only models as `chat`.
+ * Also adds specialized `image` / `stt` / `tts` hints from the model ID without
+ * falsely tagging embedding-only, live-only, image-only, or TTS-only models as `chat`.
  */
 export function deriveGeminiModelCapabilities(
   supportedGenerationMethods: readonly string[] | undefined,
@@ -80,18 +127,18 @@ export function deriveGeminiModelCapabilities(
     if (isDedicatedImageModel) {
       found.push('image');
     }
-    if (/(?:^|[-_/])(tts|native-audio|audio|speech|lyria)(?:$|[-_/0-9])/.test(bare)) {
-      found.push('audio');
+    for (const audioCap of inferAudioCapabilitiesFromModelId(bare)) {
+      found.push(audioCap);
     }
 
-    return normalizeCapabilities(found);
+    return normalizeCapabilities(found, bare);
   }
 
   return inferCapabilitiesFromModelId(modelId);
 }
 
 /**
- * PA-253: Lightweight model-ID capability heuristic for endpoints whose
+ * PA-253 / PA-305: Lightweight model-ID capability heuristic for endpoints whose
  * `/v1/models` does not return explicit capability metadata (e.g. OmniRoute,
  * OpenAI-compatible gateways, local vLLM/llama.cpp).
  */
@@ -112,7 +159,8 @@ export function inferCapabilitiesFromModelId(modelId: string): PlannerModelCapab
     found.push('embedding');
   }
 
-  if (/(?:^|[-_.])(live|realtime)(?:$|[-_.0-9])/.test(bare)) {
+  // Exclude `realtime_eou` / `realtime-eou` ASR models from the `live` heuristic.
+  if (/(?:^|[-_.])(live|realtime(?![-_.]eou))(?:$|[-_.0-9])/.test(bare)) {
     found.push('live');
   }
 
@@ -125,32 +173,25 @@ export function inferCapabilitiesFromModelId(modelId: string): PlannerModelCapab
     found.push('image');
   }
 
-  if (
-    /(?:^|[-_.])(tts|whisper|kokoro|piper|transcribe|transcription|speech|native-audio|lyria)(?:$|[-_.0-9])/.test(
-      bare,
-    ) ||
-    bare.startsWith('tts-') ||
-    bare.startsWith('gpt-4o-audio') ||
-    bare.startsWith('gpt-4o-mini-tts')
-  ) {
-    found.push('audio');
+  for (const audioCap of inferAudioCapabilitiesFromModelId(bare)) {
+    found.push(audioCap);
   }
 
   if (found.length > 0) {
-    return normalizeCapabilities(found);
+    return normalizeCapabilities(found, bare);
   }
   return ['chat'];
 }
 
 /**
- * PA-253: Extracts capability tags from an OpenAI-compatible `/v1/models` entry
- * when upstream metadata is present, falling back to `inferCapabilitiesFromModelId`.
+ * PA-253 / PA-305: Extracts capability tags from an OpenAI-compatible `/v1/models`
+ * entry when upstream metadata is present, falling back to `inferCapabilitiesFromModelId`.
  */
 export function inferCapabilitiesFromOpenAiModelEntry(
   entry: Record<string, unknown>,
   modelId: string,
 ): PlannerModelCapability[] {
-  const found: PlannerModelCapability[] = [];
+  const found: string[] = [];
 
   // 1. Gemini-style `supportedGenerationMethods` or snake_case `supported_generation_methods`
   const rawMethods = Array.isArray(entry.supportedGenerationMethods)
@@ -179,7 +220,17 @@ export function inferCapabilitiesFromOpenAiModelEntry(
         found.push('live');
       } else if (lower === 'image' || lower === 'image_generation' || lower === 'images') {
         found.push('image');
-      } else if (lower === 'audio' || lower === 'tts' || lower === 'stt' || lower === 'speech') {
+      } else if (
+        lower === 'stt' ||
+        lower === 'asr' ||
+        lower === 'transcribe' ||
+        lower === 'transcription' ||
+        lower === 'audio_transcription'
+      ) {
+        found.push('stt');
+      } else if (lower === 'tts' || lower === 'speech' || lower === 'audio_speech') {
+        found.push('tts');
+      } else if (lower === 'audio') {
         found.push('audio');
       }
     }
@@ -197,12 +248,23 @@ export function inferCapabilitiesFromOpenAiModelEntry(
     if (capObj.image === true || capObj.image_generation === true || capObj.images === true) {
       found.push('image');
     }
-    if (capObj.audio === true || capObj.tts === true || capObj.speech === true) {
+    if (
+      capObj.stt === true ||
+      capObj.asr === true ||
+      capObj.transcribe === true ||
+      capObj.transcription === true
+    ) {
+      found.push('stt');
+    }
+    if (capObj.tts === true || capObj.speech === true) {
+      found.push('tts');
+    }
+    if (capObj.audio === true) {
       found.push('audio');
     }
   }
 
-  // 3. Explicit `mode` or `type` string (LiteLLM / custom gateways)
+  // 3. Explicit `mode` or `type` string (LiteLLM / live-stt / custom gateways)
   for (const field of [entry.mode, entry.type]) {
     if (typeof field !== 'string') continue;
     const lower = field.trim().toLowerCase();
@@ -211,18 +273,21 @@ export function inferCapabilitiesFromOpenAiModelEntry(
     else if (lower === 'realtime' || lower === 'live') found.push('live');
     else if (lower === 'image_generation' || lower === 'image') found.push('image');
     else if (
-      lower === 'audio_speech' ||
       lower === 'audio_transcription' ||
-      lower === 'tts' ||
       lower === 'stt' ||
-      lower === 'audio'
+      lower === 'asr' ||
+      lower === 'transcription'
     ) {
+      found.push('stt');
+    } else if (lower === 'audio_speech' || lower === 'tts' || lower === 'speech') {
+      found.push('tts');
+    } else if (lower === 'audio') {
       found.push('audio');
     }
   }
 
   if (found.length > 0) {
-    return normalizeCapabilities(found);
+    return normalizeCapabilities(found, modelId);
   }
   return inferCapabilitiesFromModelId(modelId);
 }

@@ -700,7 +700,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       providerId: 'prov-gemini',
       modelId: 'gemini-2.5-flash-native-audio-preview',
       label: 'Gemini Live Audio',
-      capabilities: ['live', 'audio'],
+      capabilities: ['live'],
     };
     const legacyOmniModel: PlannerModel = {
       ...sampleModel,
@@ -772,7 +772,8 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(legacyRowEdit).toContain('>Embedding<');
     expect(legacyRowEdit).toContain('>Live<');
     expect(legacyRowEdit).toContain('>Image<');
-    expect(legacyRowEdit).toContain('>Audio<');
+    expect(legacyRowEdit).toContain('>STT<');
+    expect(legacyRowEdit).toContain('>TTS<');
 
     // 3. computeDiscoveredModelSuggestions preserves capability tags and matches id/displayName
     const suggestions = computeDiscoveredModelSuggestions(

@@ -3,6 +3,7 @@ import {
   GEMINI_PROVIDER_DEFAULTS,
   MAX_STICKER_RASTER_BYTES,
   MAX_STICKER_RASTER_DIM_PX,
+  OPENAI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   STICKER_OCCASIONS,
   plannerModelHasCapability,
@@ -384,6 +385,7 @@ export interface StickerImageModelDescriptor {
 
 function effectiveProviderBaseUrl(provider: PlannerProviderRow): string {
   if (provider.baseUrl.trim()) return provider.baseUrl.trim();
+  if (provider.kind === 'openai') return OPENAI_PROVIDER_DEFAULTS.baseUrl;
   if (provider.kind === 'gemini') return GEMINI_PROVIDER_DEFAULTS.baseUrl;
   if (provider.kind === 'opencode-go') return OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl;
   return '';

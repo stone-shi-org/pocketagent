@@ -20,11 +20,12 @@
  * copies or substantial portions of the Software.
  */
 
-import type { PlannerProviderKind } from '@pocketagent/protocol';
+import type { DiscoveredPlannerModel, PlannerProviderKind } from '@pocketagent/protocol';
 import {
   DEEPSEEK_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
 } from '@pocketagent/protocol';
+import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 import type {
   PlannerCacheControl,
   PlannerChatMessage,
@@ -32,6 +33,8 @@ import type {
   PlannerLlmRetryPolicy,
   PlannerLlmStreamEvent,
   PlannerLlmStreamOptions,
+  PlannerLlmTestOptions,
+  PlannerLlmTestResult,
   PlannerLlmToolCall,
   PlannerLlmUsage,
   PlannerUserContentPart,
@@ -851,7 +854,11 @@ export class AnthropicApiPlannerProvider implements PlannerLlmProvider {
     };
     if (this.opts.apiKey) {
       headers['x-api-key'] = this.opts.apiKey;
-      headers.authorization = `Bearer ${this.opts.apiKey}`;
+      // Official Anthropic API uses `x-api-key` for API keys (`Authorization: Bearer`
+      // is reserved for OAuth tokens); proxies/gateways may accept either.
+      if (this.opts.providerKind !== 'anthropic') {
+        headers.authorization = `Bearer ${this.opts.apiKey}`;
+      }
     }
     if (
       chatId &&
@@ -862,7 +869,7 @@ export class AnthropicApiPlannerProvider implements PlannerLlmProvider {
     return headers;
   }
 
-  async listModels(): Promise<string[]> {
+  async listModelsDetailed(): Promise<DiscoveredPlannerModel[]> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
     const urls = this.modelsCandidateUrls();
     let lastError: Error | null = null;
@@ -883,12 +890,25 @@ export class AnthropicApiPlannerProvider implements PlannerLlmProvider {
         }
         const parsed = (await res.json()) as { data?: unknown };
         if (Array.isArray(parsed?.data)) {
-          const ids = parsed.data
-            .map((entry) =>
-              entry && typeof entry === 'object' ? String((entry as { id?: unknown }).id ?? '') : '',
-            )
-            .filter((id) => id.length > 0);
-          if (ids.length > 0) return ids;
+          const models: DiscoveredPlannerModel[] = [];
+          for (const rawEntry of parsed.data) {
+            if (!rawEntry || typeof rawEntry !== 'object') continue;
+            const entry = rawEntry as Record<string, unknown>;
+            const id = String(entry.id ?? '').trim();
+            if (!id) continue;
+            const rawDisplayName =
+              typeof entry.display_name === 'string'
+                ? entry.display_name.trim()
+                : typeof entry.name === 'string'
+                  ? entry.name.trim()
+                  : '';
+            models.push({
+              id,
+              ...(rawDisplayName && rawDisplayName !== id ? { displayName: rawDisplayName } : {}),
+              capabilities: inferCapabilitiesFromModelId(id),
+            });
+          }
+          if (models.length > 0) return models;
         }
       } catch (err) {
         lastError =
@@ -901,10 +921,18 @@ export class AnthropicApiPlannerProvider implements PlannerLlmProvider {
     }
 
     if (this.opts.providerKind === 'opencode-go') {
-      return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => m.id);
+      return OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: inferCapabilitiesFromModelId(m.id),
+      }));
     }
     if (this.opts.providerKind === 'deepseek') {
-      return DEEPSEEK_PROVIDER_DEFAULTS.models.map((m) => m.id);
+      return DEEPSEEK_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: inferCapabilitiesFromModelId(m.id),
+      }));
     }
     throw (
       lastError ??
@@ -912,8 +940,22 @@ export class AnthropicApiPlannerProvider implements PlannerLlmProvider {
     );
   }
 
-  async test(model: string): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  async listModels(): Promise<string[]> {
+    const detailed = await this.listModelsDetailed();
+    return detailed.map((m) => m.id);
+  }
+
+  async test(model: string, opts?: PlannerLlmTestOptions): Promise<PlannerLlmTestResult> {
     const startedAt = Date.now();
+    const explicitCaps = opts?.capabilities ?? null;
+    if (explicitCaps !== null && !explicitCaps.includes('chat')) {
+      const label = explicitCaps.length > 0 ? explicitCaps.join(', ') : 'non-chat';
+      return {
+        ok: false,
+        message: `Models tagged as ${label} cannot be tested over the Anthropic Messages API.`,
+        latencyMs: 0,
+      };
+    }
     try {
       let content: string | null = null;
       for await (const chunk of this.streamComplete(

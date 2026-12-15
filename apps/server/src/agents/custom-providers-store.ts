@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  ANTHROPIC_PROVIDER_DEFAULTS,
   CUSTOM_PROVIDER_LABEL_PREFIX,
   DEEPSEEK_DEFAULTS,
   DEEPSEEK_PROVIDER_DEFAULTS,
@@ -9,7 +10,7 @@ import {
   POCKET_AGENT_LABEL_PREFIX,
   customClaudeProviderId,
   customProviderLabelSlug,
-  isApiKeyProviderKind,
+  isCustomClaudeEligibleProviderKind,
   isCustomClaudeProviderId,
   type CreateCustomClaudeProviderRequest,
   type CustomClaudeProviderKind,
@@ -292,8 +293,7 @@ export class CustomClaudeProviderStore {
       const plannerProvider = readPlannerProvider(this.db, row.provider_id);
       if (
         !plannerProvider ||
-        !isApiKeyProviderKind(plannerProvider.kind) ||
-        plannerProvider.kind === 'gemini' ||
+        !isCustomClaudeEligibleProviderKind(plannerProvider.kind) ||
         !plannerProvider.endpoints.includes('anthropic')
       ) {
         continue;
@@ -476,12 +476,11 @@ export class CustomClaudeProviderStore {
       throw new CustomClaudeProviderError('Selected provider was not found.', 'invalid', 400);
     }
     if (
-      !isApiKeyProviderKind(plannerProvider.kind) ||
-      plannerProvider.kind === 'gemini' ||
+      !isCustomClaudeEligibleProviderKind(plannerProvider.kind) ||
       !plannerProvider.endpoints.includes('anthropic')
     ) {
       throw new CustomClaudeProviderError(
-        `Provider "${plannerProvider.label}" does not have the Anthropic endpoint enabled.`,
+        `Provider "${plannerProvider.label}" does not support the Anthropic endpoint.`,
         'invalid',
         400,
       );
@@ -497,13 +496,15 @@ export class CustomClaudeProviderStore {
         ? providerModels
         : fallbackModels && fallbackModels.length > 0
           ? normalizeModels(fallbackModels)
-          : plannerProvider.kind === 'deepseek'
-            ? [...DEEPSEEK_PROVIDER_DEFAULTS.defaultModels]
-            : plannerProvider.kind === 'opencode-zen'
-              ? [...OPENCODE_ZEN_PROVIDER_DEFAULTS.defaultModels]
-              : plannerProvider.kind === 'opencode-go'
-                ? [...OPENCODE_GO_PROVIDER_DEFAULTS.defaultModels]
-                : [];
+          : plannerProvider.kind === 'anthropic'
+            ? [...ANTHROPIC_PROVIDER_DEFAULTS.defaultModels]
+            : plannerProvider.kind === 'deepseek'
+              ? [...DEEPSEEK_PROVIDER_DEFAULTS.defaultModels]
+              : plannerProvider.kind === 'opencode-zen'
+                ? [...OPENCODE_ZEN_PROVIDER_DEFAULTS.defaultModels]
+                : plannerProvider.kind === 'opencode-go'
+                  ? [...OPENCODE_GO_PROVIDER_DEFAULTS.defaultModels]
+                  : [];
     if (models.length === 0) {
       throw new CustomClaudeProviderError(
         `Provider "${plannerProvider.label}" has no models configured. Add at least one model to the provider first.`,

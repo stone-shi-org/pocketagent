@@ -167,7 +167,7 @@ describe('planner-models (PA-148)', () => {
         modelId: 'gemini-live-audio',
         label: 'Gemini Live',
         supportsEffort: false,
-        capabilities: ['live', 'audio'],
+        capabilities: ['live'],
         createdAt: 1004,
         sortOrder: 4,
       },

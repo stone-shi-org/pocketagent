@@ -65,7 +65,7 @@ describe('PA-253: Protocol schemas & capability helpers', () => {
     expect(GEMINI_PROVIDER_DEFAULTS.baseUrl).toBe('https://generativelanguage.googleapis.com');
     expect(GEMINI_PROVIDER_DEFAULTS.defaultModels).toContain('gemini-2.5-flash-lite');
 
-    expect(PLANNER_MODEL_CAPABILITIES).toEqual(['chat', 'embedding', 'live', 'image', 'audio']);
+    expect(PLANNER_MODEL_CAPABILITIES).toEqual(['chat', 'image', 'embedding', 'live', 'stt', 'tts']);
     expect(PlannerModelCapability.parse('embedding')).toBe('embedding');
 
     // Legacy null/undefined defaults to ['chat']
@@ -468,7 +468,7 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
       {
         id: 'gemini-2.5-flash-native-audio-preview',
         displayName: 'Gemini 2.5 Flash Live Audio',
-        capabilities: ['live', 'audio'],
+        capabilities: ['live'],
         contextWindow: 131_072,
         maxOutputTokens: 8_192,
       },
@@ -568,13 +568,19 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
     });
   });
 
-  it('tests chat models via streamGenerateContent, embedding-only models via embedContent, and explains live-only models without REST', async () => {
+  it('tests chat models via streamGenerateContent, embedding-only models via embedContent, and live models via v1alpha auth_tokens', async () => {
     const seenUrls: string[] = [];
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       seenUrls.push(url);
       if (url.includes(':embedContent')) {
         return new Response(JSON.stringify({ embedding: { values: [0.1, 0.2, 0.3, 0.4] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1alpha/auth_tokens')) {
+        return new Response(JSON.stringify({ name: 'auth_tokens/test-ephemeral-token-123' }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -603,12 +609,13 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
     expect(embRes.message).toContain('4-dimension embedding');
 
     const liveRes = await client.test('gemini-2.5-flash-native-audio-preview', { capabilities: ['live'] });
-    expect(liveRes.ok).toBe(false);
-    expect(liveRes.message).toMatch(/WebSocket|bidiGenerateContent|REST/i);
+    expect(liveRes.ok).toBe(true);
+    expect(liveRes.message).toMatch(/ephemeral token/i);
 
     expect(seenUrls).toEqual([
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent',
+      'https://generativelanguage.googleapis.com/v1alpha/auth_tokens',
     ]);
   });
 
@@ -710,7 +717,7 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
     expect(deriveGeminiModelCapabilities(['generateContent'], 'nano-banana-pro-preview')).toEqual(['image']);
     expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-2.5-flash-image')).toEqual(['image']);
     expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-3-pro-image-preview')).toEqual(['image']);
-    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-2.5-flash-preview-tts')).toEqual(['audio']);
+    expect(deriveGeminiModelCapabilities(['generateContent'], 'gemini-2.5-flash-preview-tts')).toEqual(['tts']);
 
     expect(inferCapabilitiesFromModelId('BAAI/bge-large-en-v1.5')).toEqual(['embedding']);
     expect(inferCapabilitiesFromModelId('openai/text-embedding-3-small')).toEqual(['embedding']);
@@ -722,8 +729,8 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
     expect(inferCapabilitiesFromModelId('qwen-image-2.1')).toEqual(['image']);
     expect(inferCapabilitiesFromModelId('z-image-turbo')).toEqual(['image']);
     expect(inferCapabilitiesFromModelId('flux.2-klein-4b')).toEqual(['image']);
-    expect(inferCapabilitiesFromModelId('openai/whisper-1')).toEqual(['audio']);
-    expect(inferCapabilitiesFromModelId('openai/tts-1')).toEqual(['audio']);
+    expect(inferCapabilitiesFromModelId('openai/whisper-1')).toEqual(['stt']);
+    expect(inferCapabilitiesFromModelId('openai/tts-1')).toEqual(['tts']);
     expect(inferCapabilitiesFromModelId('ds/deepseek-flash-none')).toEqual(['chat']);
 
     expect(

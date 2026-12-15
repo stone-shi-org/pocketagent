@@ -4,6 +4,8 @@ import type {
   PlannerProviderKind,
 } from '@pocketagent/protocol';
 import { OPENCODE_GO_PROVIDER_DEFAULTS } from '@pocketagent/protocol';
+import { pcm16ToWav } from '../voice/live-stt-client.js';
+import { getTestUtterancePcm16 } from '../voice/fixtures/test-utterance.js';
 import { isContextOverflowMessage, isQuotaMessage, isRetryableStatus, retryAfterMs } from './llm-errors.js';
 import {
   inferCapabilitiesFromModelId,
@@ -294,12 +296,24 @@ export interface PlannerLlmClientOptions {
 export interface PlannerLlmTestOptions {
   /** PA-253: explicit model capability tags from `planner_models.capabilities` (`null` = legacy `['chat']`). */
   capabilities?: readonly PlannerModelCapability[] | null;
+  /** PA-305: optional audio sample rate in Hz (e.g. from `planner_models.sample_rate_hz`). */
+  sampleRateHz?: number | null;
+}
+
+export interface PlannerLlmTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+  audioBase64?: string;
+  sampleRateHz?: number;
+  audioMimeType?: string;
 }
 
 /**
  * PA-148: the contract every Pocket Agent LLM provider implementation
  * (`openai-compatible` in phase 1, OAuth providers in later phases, native
- * `gemini` in PA-253) satisfies. Emits the existing `text_delta` /
+ * `gemini` in PA-253, `live-stt`/`openai`/`anthropic`/`audio-openai`/`image-openai`
+ * in PA-305) satisfies. Emits the existing `text_delta` /
  * `thinking_delta` / `retry` / `done` stream events and throws
  * `PlannerLlmError` on failure.
  */
@@ -314,10 +328,7 @@ export interface PlannerLlmProvider {
     signal?: AbortSignal,
     options?: PlannerLlmStreamOptions,
   ): AsyncGenerator<PlannerLlmStreamEvent>;
-  test(
-    model: string,
-    opts?: PlannerLlmTestOptions,
-  ): Promise<{ ok: boolean; message: string; latencyMs: number }>;
+  test(model: string, opts?: PlannerLlmTestOptions): Promise<PlannerLlmTestResult>;
 }
 
 /** PA-29: bounds `embed()`'s round trip. Unlike `streamComplete` (which may
@@ -366,7 +377,10 @@ export class PlannerLlmClient implements PlannerLlmProvider {
 
   async listModelsDetailed(): Promise<DiscoveredPlannerModel[]> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
-    const url = joinUrl(this.opts.baseUrl, '/models');
+    const url =
+      this.opts.providerKind === 'audio-openai' || this.opts.providerKind === 'image-openai'
+        ? joinOpenAiV1Url(this.opts.baseUrl, '/models')
+        : joinUrl(this.opts.baseUrl, '/models');
 
     const opencodeGoFallback = (): DiscoveredPlannerModel[] =>
       OPENCODE_GO_PROVIDER_DEFAULTS.models.map((m) => ({
@@ -444,12 +458,32 @@ export class PlannerLlmClient implements PlannerLlmProvider {
         typeof rawMaxOut === 'number' && Number.isInteger(rawMaxOut) && rawMaxOut > 0
           ? rawMaxOut
           : undefined;
+      const rawSampleRate = entry.sample_rate ?? entry.sampleRate;
+      const sampleRateHz =
+        typeof rawSampleRate === 'number' && Number.isInteger(rawSampleRate) && rawSampleRate > 0
+          ? rawSampleRate
+          : undefined;
+      let capabilities = inferCapabilitiesFromOpenAiModelEntry(entry, id);
+      const hasExplicitMeta =
+        entry.capabilities !== undefined ||
+        entry.mode !== undefined ||
+        entry.type !== undefined ||
+        entry.supportedGenerationMethods !== undefined ||
+        entry.supported_generation_methods !== undefined;
+      if (!hasExplicitMeta && capabilities.length === 1 && capabilities[0] === 'chat') {
+        if (this.opts.providerKind === 'image-openai') {
+          capabilities = ['image'];
+        } else if (this.opts.providerKind === 'audio-openai') {
+          capabilities = ['stt', 'tts'];
+        }
+      }
       out.push({
         id,
         ...(rawDisplayName && rawDisplayName !== id ? { displayName: rawDisplayName } : {}),
-        capabilities: inferCapabilitiesFromOpenAiModelEntry(entry, id),
+        capabilities,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(sampleRateHz !== undefined ? { sampleRateHz } : {}),
       });
     }
     return out;
@@ -474,10 +508,11 @@ export class PlannerLlmClient implements PlannerLlmProvider {
     model: string,
   ): Promise<{ label: string }> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
-    const url = joinUrl(this.opts.baseUrl, '/images/generations');
+    const url = joinOpenAiV1Url(this.opts.baseUrl, '/images/generations');
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+      ...this.opts.extraHeaders,
     };
     const prompt = 'A small solid blue circle on a plain white background.';
 
@@ -542,6 +577,161 @@ export class PlannerLlmClient implements PlannerLlmProvider {
   }
 
   /**
+   * PA-305: Minimal speech-to-text test against `POST /v1/audio/transcriptions`
+   * using the embedded test utterance WAV sample.
+   */
+  private async testStt(model: string): Promise<{ transcript: string }> {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const url = joinOpenAiV1Url(this.opts.baseUrl, '/audio/transcriptions');
+    const wav = pcm16ToWav(getTestUtterancePcm16());
+    const form = new FormData();
+    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'utterance.wav');
+    form.append('model', model);
+    form.append('response_format', 'json');
+
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+          ...this.opts.extraHeaders,
+        },
+        body: form,
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (err) {
+      throw new PlannerLlmError(`Could not reach the transcription endpoint: ${(err as Error).message}`);
+    }
+
+    const bodyText = await res.text().catch(() => '');
+    if (!res.ok) {
+      throw new PlannerLlmError(
+        `Transcription endpoint returned ${res.status}: ${bodyText.slice(0, 500)}`,
+        res.status,
+      );
+    }
+
+    try {
+      const parsed = bodyText ? (JSON.parse(bodyText) as { text?: unknown }) : {};
+      if (typeof parsed.text === 'string') {
+        return { transcript: parsed.text };
+      }
+      throw new PlannerLlmError('Transcription endpoint response was missing a "text" field.');
+    } catch (err) {
+      if (err instanceof PlannerLlmError) throw err;
+      const trimmed = bodyText.trim();
+      if (trimmed.length > 0) return { transcript: trimmed };
+      throw new PlannerLlmError('Transcription endpoint returned an unreadable response.');
+    }
+  }
+
+  /**
+   * PA-305: Minimal text-to-speech test against `POST /v1/audio/speech`.
+   * Requests 24 kHz mono PCM16 (`response_format: 'pcm'`) so the client can
+   * play back the test phrase directly, falling back to `mp3` if the server
+   * rejects `pcm` with 400/422.
+   */
+  private async testTts(
+    model: string,
+    sampleRateHzHint?: number | null,
+  ): Promise<{
+    message: string;
+    audioBase64: string;
+    sampleRateHz?: number;
+    audioMimeType: string;
+  }> {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const url = joinOpenAiV1Url(this.opts.baseUrl, '/audio/speech');
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+      ...this.opts.extraHeaders,
+    };
+    const input = 'This is a test of the speech synthesis service in Pocket Agent.';
+
+    const callSpeech = async (responseFormat: 'pcm' | 'mp3'): Promise<Response> => {
+      try {
+        return await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            input,
+            voice: 'alloy',
+            response_format: responseFormat,
+          }),
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch (err) {
+        throw new PlannerLlmError(
+          `Could not reach the speech synthesis endpoint: ${(err as Error).message}`,
+        );
+      }
+    };
+
+    let format: 'pcm' | 'mp3' = 'pcm';
+    let res = await callSpeech('pcm');
+    if (res.status === 400 || res.status === 422) {
+      const retryRes = await callSpeech('mp3');
+      if (retryRes.ok) {
+        res = retryRes;
+        format = 'mp3';
+      }
+    }
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new PlannerLlmError(
+        `Speech synthesis endpoint returned ${res.status}: ${body.slice(0, 500)}`,
+        res.status,
+      );
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength === 0) {
+      throw new PlannerLlmError('Speech synthesis endpoint returned empty audio.');
+    }
+
+    const rawContentType = (res.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const isPcm =
+      format === 'pcm' &&
+      !rawContentType.includes('mpeg') &&
+      !rawContentType.includes('mp3') &&
+      !rawContentType.includes('wav') &&
+      !rawContentType.includes('ogg') &&
+      !rawContentType.includes('flac');
+    const kb = Math.max(1, Math.round(buf.byteLength / 1024));
+
+    if (isPcm) {
+      const headerRateRaw = res.headers.get('x-sample-rate') ?? res.headers.get('x-audio-sample-rate');
+      const headerRate = headerRateRaw ? Number(headerRateRaw) : NaN;
+      const sampleRateHz =
+        typeof sampleRateHzHint === 'number' && Number.isInteger(sampleRateHzHint) && sampleRateHzHint > 0
+          ? sampleRateHzHint
+          : Number.isInteger(headerRate) && headerRate > 0
+            ? headerRate
+            : model.toLowerCase().includes('piper')
+              ? 22050
+              : 24000;
+      const durationSec = buf.byteLength / (sampleRateHz * 2);
+      return {
+        message: `Synthesized test speech (${durationSec.toFixed(1)}s, ${sampleRateHz} Hz PCM, ${kb} KB).`,
+        audioBase64: buf.toString('base64'),
+        sampleRateHz,
+        audioMimeType: 'audio/pcm',
+      };
+    }
+
+    const audioMimeType = rawContentType || 'audio/mpeg';
+    return {
+      message: `Synthesized test speech (${audioMimeType}, ${kb} KB).`,
+      audioBase64: buf.toString('base64'),
+      audioMimeType,
+    };
+  }
+
+  /**
    * Round-trips one minimal prompt through `model` to confirm the provider
    * endpoint and model id actually work. Swallows `PlannerLlmError` into
    * `ok: false` so the caller can return a structured verdict.
@@ -549,9 +739,19 @@ export class PlannerLlmClient implements PlannerLlmProvider {
   async test(
     model: string,
     opts?: PlannerLlmTestOptions,
-  ): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  ): Promise<PlannerLlmTestResult> {
     const startedAt = Date.now();
-    const explicitCaps: readonly PlannerModelCapability[] | null = opts?.capabilities ?? null;
+    let explicitCaps: readonly PlannerModelCapability[] | null = opts?.capabilities ?? null;
+    if (explicitCaps === null) {
+      if (this.opts.providerKind === 'image-openai') {
+        explicitCaps = ['image'];
+      } else if (this.opts.providerKind === 'audio-openai') {
+        const inferred = inferCapabilitiesFromModelId(model).filter(
+          (c): c is PlannerModelCapability => c === 'stt' || c === 'tts',
+        );
+        explicitCaps = inferred.length > 0 ? inferred : ['stt'];
+      }
+    }
 
     if (explicitCaps !== null && !explicitCaps.includes('chat')) {
       if (explicitCaps.includes('embedding')) {
@@ -581,10 +781,40 @@ export class PlannerLlmClient implements PlannerLlmProvider {
           return { ok: false, message, latencyMs: Date.now() - startedAt };
         }
       }
+      if (explicitCaps.includes('stt')) {
+        try {
+          const { transcript } = await this.testStt(model);
+          const trimmed = transcript.trim();
+          return {
+            ok: true,
+            message: trimmed ? `Transcribed: "${trimmed.slice(0, 180)}"` : '(empty transcript)',
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
+      }
+      if (explicitCaps.includes('tts')) {
+        try {
+          const tts = await this.testTts(model, opts?.sampleRateHz);
+          return {
+            ok: true,
+            message: tts.message,
+            latencyMs: Date.now() - startedAt,
+            audioBase64: tts.audioBase64,
+            ...(tts.sampleRateHz !== undefined ? { sampleRateHz: tts.sampleRateHz } : {}),
+            audioMimeType: tts.audioMimeType,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
+      }
       const label = explicitCaps.length > 0 ? explicitCaps.join(', ') : 'non-chat';
       return {
         ok: false,
-        message: `Models tagged as ${label} cannot be tested over chat, embedding, or image REST endpoints.`,
+        message: `Models tagged as ${label} cannot be tested over chat, embedding, image, STT, or TTS REST endpoints.`,
         latencyMs: 0,
       };
     }
@@ -1053,4 +1283,12 @@ export class PlannerLlmClient implements PlannerLlmProvider {
 
 function joinUrl(base: string, suffix: string): string {
   return base.replace(/\/+$/, '') + suffix;
+}
+
+function joinOpenAiV1Url(base: string, suffix: string): string {
+  const clean = base.replace(/\/+$/, '');
+  if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) {
+    return `${clean}${suffix}`;
+  }
+  return `${clean}/v1${suffix}`;
 }

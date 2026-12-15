@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  ANTHROPIC_PROVIDER_DEFAULTS,
   DEEPSEEK_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   defaultEndpointsForProviderKind,
-  isApiKeyProviderKind,
+  isCustomClaudeEligibleProviderKind,
   type CustomClaudeProviderSummary,
   type PlannerModel,
   type PlannerProvider,
@@ -43,6 +44,9 @@ function modelsForPlannerProvider(
       modelId: m.modelId,
       label: m.label && m.label !== m.modelId ? `${m.label} (${m.modelId})` : m.modelId,
     }));
+  }
+  if (provider.kind === 'anthropic') {
+    return ANTHROPIC_PROVIDER_DEFAULTS.defaultModels.map((id) => ({ modelId: id, label: id }));
   }
   if (provider.kind === 'deepseek') {
     return DEEPSEEK_PROVIDER_DEFAULTS.defaultModels.map((id) => ({ modelId: id, label: id }));
@@ -110,7 +114,7 @@ export function CustomClaudeProvidersSection({ onApiError }: Props): JSX.Element
   }, [load]);
 
   const anthropicProviders = plannerProviders.filter((p) => {
-    if (!isApiKeyProviderKind(p.kind) || p.kind === 'gemini') return false;
+    if (!isCustomClaudeEligibleProviderKind(p.kind)) return false;
     const endpoints = p.endpoints?.length
       ? p.endpoints
       : defaultEndpointsForProviderKind(p.kind);

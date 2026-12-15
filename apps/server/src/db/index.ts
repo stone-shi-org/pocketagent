@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { SessionStatus } from '@pocketagent/protocol';
 import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
+import { normalizeCapabilities } from '../planner/model-capabilities.js';
 
 export type Db = Database.Database;
 
@@ -782,7 +783,7 @@ export const PLANNER_PROVIDERS_DDL = `
   CREATE TABLE IF NOT EXISTS planner_providers (
     id                TEXT PRIMARY KEY,
     label             TEXT NOT NULL,
-    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
     base_url          TEXT NOT NULL,
     endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
     secret_ciphertext TEXT,
@@ -2924,9 +2925,18 @@ function migratePlannerProvidersSchema(db: Db): void {
     ),
   );
   const hasEndpointsJson = providerCols.has('endpoints_json');
+  const requiredProviderKinds = [
+    "'openai'",
+    "'anthropic'",
+    "'gemini'",
+    "'live-stt'",
+    "'audio-openai'",
+    "'image-openai'",
+  ];
   if (
     existingProviderTable?.sql &&
-    (!existingProviderTable.sql.includes("'gemini'") || !hasEndpointsJson)
+    (!hasEndpointsJson ||
+      requiredProviderKinds.some((k) => !existingProviderTable.sql!.includes(k)))
   ) {
     db.pragma('foreign_keys = OFF');
     try {
@@ -2935,14 +2945,14 @@ function migratePlannerProvidersSchema(db: Db): void {
           ? 'endpoints_json'
           : `CASE
                WHEN kind IN ('deepseek', 'opencode-zen', 'opencode-go') THEN '["openai","anthropic"]'
-               WHEN kind = 'claude-oauth' THEN '["anthropic"]'
+               WHEN kind IN ('anthropic', 'claude-oauth') THEN '["anthropic"]'
                ELSE '["openai"]'
              END`;
         db.exec(`
           CREATE TABLE planner_providers_new (
             id                TEXT PRIMARY KEY,
             label             TEXT NOT NULL,
-            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
             base_url          TEXT NOT NULL,
             endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
             secret_ciphertext TEXT,
@@ -3017,20 +3027,21 @@ function migratePlannerProvidersSchema(db: Db): void {
         price_cache_write REAL,
         supports_images   INTEGER,
         supports_pdf      INTEGER,
-        capabilities_json TEXT
+        capabilities_json TEXT,
+        sample_rate_hz    INTEGER
       );
 
       INSERT INTO planner_models_new (
         id, provider_id, model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf, capabilities_json
+        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz
       )
       SELECT
         id, 'default', model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf, capabilities_json
+        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz
       FROM planner_models;
 
       DROP TABLE planner_models;
@@ -3042,6 +3053,41 @@ function migratePlannerProvidersSchema(db: Db): void {
     remapLegacyPlannerModelReferences(db);
   });
 
+  tx();
+}
+
+/**
+ * PA-305: Migrates any legacy `'audio'` entries in `planner_models.capabilities_json`
+ * to explicit `'stt'` and/or `'tts'` capability tags using model-ID heuristics
+ * (falling back to `['stt', 'tts']` when neither pattern matches). Idempotent.
+ */
+function migrateLegacyAudioModelCapabilities(db: Db): void {
+  const rows = db
+    .prepare(
+      `SELECT id, model_id, capabilities_json
+         FROM planner_models
+        WHERE capabilities_json IS NOT NULL
+          AND capabilities_json LIKE '%"audio"%'`,
+    )
+    .all() as { id: string; model_id: string; capabilities_json: string }[];
+  if (rows.length === 0) return;
+
+  const updateStmt = db.prepare('UPDATE planner_models SET capabilities_json = ? WHERE id = ?');
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.capabilities_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsed)) continue;
+      const strCaps = parsed.filter((item): item is string => typeof item === 'string');
+      if (!strCaps.includes('audio')) continue;
+      const migrated = normalizeCapabilities(strCaps, row.model_id);
+      updateStmt.run(JSON.stringify(migrated), row.id);
+    }
+  });
   tx();
 }
 
@@ -3376,15 +3422,21 @@ export function openDatabase(databasePath: string): Db {
   if (plannerModelColumns.size > 0 && !plannerModelColumns.has('capabilities_json')) {
     db.exec('ALTER TABLE planner_models ADD COLUMN capabilities_json TEXT');
   }
+  // PA-305: optional audio sample rate in Hz (e.g. discovered from live-stt GET /v1/models).
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('sample_rate_hz')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN sample_rate_hz INTEGER');
+  }
   for (const column of ['price_input', 'price_output', 'price_cache_read', 'price_cache_write']) {
     if (plannerModelColumns.size > 0 && !plannerModelColumns.has(column)) {
       db.exec(`ALTER TABLE planner_models ADD COLUMN ${column} REAL`);
     }
   }
-  // PA-148: ensure `planner_providers` exists and `planner_models` has `provider_id`
-  // with `ON DELETE CASCADE`, attaching existing models to `'default'` and
-  // remapping bare model_id references to row ids.
+  // PA-148 / PA-253 / PA-305: ensure `planner_providers` exists with widened kind CHECK
+  // and `planner_models` has `provider_id` with `ON DELETE CASCADE`, attaching existing
+  // models to `'default'` and remapping bare model_id references to row ids.
   migratePlannerProvidersSchema(db);
+  // PA-305: migrate legacy `'audio'` capabilities to `'stt'`/`'tts'` losslessly.
+  migrateLegacyAudioModelCapabilities(db);
   const customClaudeProviderColumns = new Set(
     (db.prepare('PRAGMA table_info(custom_claude_providers)').all() as { name: string }[]).map(
       (column) => column.name,

@@ -150,6 +150,9 @@ export interface NotesInkRecognitionServiceOptions {
 function effectiveProviderBaseUrl(provider: PlannerProviderRow): string {
   if (provider.baseUrl && provider.baseUrl.trim()) return provider.baseUrl.trim();
   switch (provider.kind) {
+    case 'openai':
+      return 'https://api.openai.com/v1';
+    case 'anthropic':
     case 'claude-oauth':
       return 'https://api.anthropic.com';
     case 'codex-oauth':

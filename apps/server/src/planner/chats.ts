@@ -88,6 +88,7 @@ import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
 import { AntigravityOAuthPlannerProvider } from './antigravity-oauth.js';
 import { GeminiApiPlannerProvider } from './gemini-api.js';
+import { LiveSttPlannerProvider } from './live-stt-provider.js';
 import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 import {
   AnthropicApiPlannerProvider,
@@ -172,6 +173,7 @@ import {
   type PlannerLlmCompletion,
   type PlannerLlmProvider,
   type PlannerLlmRetryPolicy,
+  type PlannerLlmTestResult,
   type PlannerLlmToolCall,
   type PlannerLlmUsage,
   type PlannerReasoningItem,
@@ -3593,6 +3595,13 @@ export class PlannerChatService {
         : this.opts.llmRetry
           ? { retry: this.opts.llmRetry }
           : {};
+    if (provider.kind === 'live-stt') {
+      return new LiveSttPlannerProvider({
+        baseUrl: provider.baseUrl,
+        apiKey,
+        ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
+      });
+    }
     if (provider.kind === 'gemini') {
       return new GeminiApiPlannerProvider({
         baseUrl: provider.baseUrl,
@@ -3601,8 +3610,6 @@ export class PlannerChatService {
         ...retryOpt,
       });
     }
-    const hasOpenai = provider.endpoints.includes('openai');
-    const hasAnthropic = provider.endpoints.includes('anthropic');
     const anthropicClient = new AnthropicApiPlannerProvider({
       baseUrl: provider.baseUrl,
       anthropicBaseUrl: resolveAnthropicBaseUrlForProvider(provider),
@@ -3611,7 +3618,7 @@ export class PlannerChatService {
       ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
       ...retryOpt,
     });
-    if (!hasOpenai && hasAnthropic) {
+    if (provider.kind === 'anthropic') {
       return anthropicClient;
     }
     const openaiClient = new PlannerLlmClient({
@@ -3623,6 +3630,18 @@ export class PlannerChatService {
       // report the first one, or a 503 reads as a 14-second hang.
       ...retryOpt,
     });
+    if (
+      provider.kind === 'openai' ||
+      provider.kind === 'audio-openai' ||
+      provider.kind === 'image-openai'
+    ) {
+      return openaiClient;
+    }
+    const hasOpenai = provider.endpoints.includes('openai');
+    const hasAnthropic = provider.endpoints.includes('anthropic');
+    if (!hasOpenai && hasAnthropic) {
+      return anthropicClient;
+    }
     if (hasAnthropic && (provider.kind === 'opencode-zen' || provider.kind === 'opencode-go')) {
       return {
         listModels: () => openaiClient.listModels(),
@@ -3633,7 +3652,7 @@ export class PlannerChatService {
             : openaiClient.streamComplete(model, messages, tools, signal, options),
         test: (model, testOpts) =>
           isOpencodeAnthropicOnlyModel(model)
-            ? anthropicClient.test(model)
+            ? anthropicClient.test(model, testOpts)
             : openaiClient.test(model, testOpts),
       };
     }
@@ -3980,7 +3999,7 @@ export class PlannerChatService {
    * outcome of clicking this button (a typo'd model id, a rate limit), not a
    * server error, so the route can always answer 200 with a verdict.
    */
-  async testModel(modelOrId: string | PlannerModelRow): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  async testModel(modelOrId: string | PlannerModelRow): Promise<PlannerLlmTestResult> {
     const resolved =
       typeof modelOrId === 'string'
         ? resolvePlannerModel(this.opts.db, modelOrId)
@@ -3992,6 +4011,7 @@ export class PlannerChatService {
     const client = this.clientForProvider(resolved.provider, { retry: false });
     const result = await client.test(resolved.modelId, {
       capabilities: resolved.row?.capabilities ?? null,
+      sampleRateHz: resolved.row?.sampleRateHz ?? null,
     });
     if (resolved.provider) {
       recordPlannerProviderTestResult(this.opts.db, resolved.provider.id, {
@@ -5057,6 +5077,7 @@ export class PlannerChatService {
     // never change what we think the prompt weighs.
     const usesAnthropicOnly =
       resolved.provider.kind === 'claude-oauth' ||
+      resolved.provider.kind === 'anthropic' ||
       (!resolved.provider.endpoints.includes('openai') &&
         resolved.provider.endpoints.includes('anthropic'));
     const cacheControl =

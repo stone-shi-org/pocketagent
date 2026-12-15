@@ -24,7 +24,9 @@ import {
   type PlannerLlmStreamEvent,
   type PlannerLlmStreamOptions,
   type PlannerLlmTestOptions,
+  type PlannerLlmTestResult,
 } from './llm-client.js';
+import { buildGeminiLiveTokenRequest } from './gemini-live.js';
 import {
   GeminiSseParser,
   buildGeminiContents,
@@ -37,6 +39,7 @@ import { deriveGeminiModelCapabilities } from './model-capabilities.js';
 
 const MAX_MODEL_LIST_PAGES = 20;
 const EMBED_TEST_TIMEOUT_MS = 10_000;
+const LIVE_TOKEN_TEST_TIMEOUT_MS = 15_000;
 const IMAGE_TEST_TIMEOUT_MS = 60_000;
 const LIST_MODELS_TIMEOUT_MS = 15_000;
 
@@ -58,8 +61,20 @@ export function geminiV1BetaUrl(baseUrl: string, pathSuffix: string): string {
   let base = (baseUrl.trim() || GEMINI_PROVIDER_DEFAULTS.baseUrl).replace(/\/+$/, '');
   if (base.endsWith('/v1beta')) {
     base = base.slice(0, -'/v1beta'.length);
+  } else if (base.endsWith('/v1alpha')) {
+    base = base.slice(0, -'/v1alpha'.length);
   }
   return `${base}/v1beta${pathSuffix}`;
+}
+
+export function geminiV1AlphaUrl(baseUrl: string, pathSuffix: string): string {
+  let base = (baseUrl.trim() || GEMINI_PROVIDER_DEFAULTS.baseUrl).replace(/\/+$/, '');
+  if (base.endsWith('/v1beta')) {
+    base = base.slice(0, -'/v1beta'.length);
+  } else if (base.endsWith('/v1alpha')) {
+    base = base.slice(0, -'/v1alpha'.length);
+  }
+  return `${base}/v1alpha${pathSuffix}`;
 }
 
 export type GeminiEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high';
@@ -592,10 +607,62 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
     throw new PlannerLlmError('Gemini image model returned no inline image data.');
   }
 
+  /**
+   * PA-305: Verifies a `live`-tagged Gemini model by minting a single-use
+   * ephemeral token against `POST <baseUrl>/v1alpha/auth_tokens` (the exact
+   * pre-flight step Gemini Live uses before opening its WebSocket).
+   */
+  async testLiveModel(model: string, signal?: AbortSignal): Promise<{ tokenName: string }> {
+    if (!this.opts.apiKey || !this.opts.apiKey.trim()) {
+      throw new PlannerLlmError('Gemini API key is required to verify Gemini Live ephemeral token minting.');
+    }
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const bareModel = stripGeminiModelPrefix(model);
+    const url = geminiV1AlphaUrl(this.opts.baseUrl, '/auth_tokens');
+    const body = buildGeminiLiveTokenRequest({
+      model: bareModel,
+      voice: null,
+      systemInstruction: 'Connection test.',
+      functionDeclarations: [],
+      now: Date.now(),
+    });
+
+    let res: Response;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: this.authHeaders({
+          'content-type': 'application/json',
+          accept: 'application/json',
+        }),
+        body: JSON.stringify(body),
+        signal: signal ?? AbortSignal.timeout(LIVE_TOKEN_TEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new PlannerLlmError(`Could not reach the Gemini Live token endpoint: ${(err as Error).message}`);
+    }
+
+    const bodyText = await res.text().catch(() => '');
+    if (!res.ok) {
+      throw new PlannerLlmError(formatGeminiApiErrorMessage(res.status, bodyText, res.headers), res.status);
+    }
+
+    let name: unknown;
+    try {
+      name = (JSON.parse(bodyText) as { name?: unknown })?.name;
+    } catch {
+      name = undefined;
+    }
+    if (typeof name !== 'string' || !name.startsWith('auth_tokens/')) {
+      throw new PlannerLlmError('Gemini Live token endpoint answered without an ephemeral token.');
+    }
+    return { tokenName: name };
+  }
+
   async test(
     model: string,
     opts?: PlannerLlmTestOptions,
-  ): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  ): Promise<PlannerLlmTestResult> {
     const startedAt = Date.now();
     const explicitCaps: readonly PlannerModelCapability[] | null = opts?.capabilities ?? null;
 
@@ -628,17 +695,22 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
         }
       }
       if (explicitCaps.includes('live')) {
-        return {
-          ok: false,
-          message:
-            'Live-only models use WebSocket bidiGenerateContent and cannot be tested over REST.',
-          latencyMs: 0,
-        };
+        try {
+          await this.testLiveModel(model);
+          return {
+            ok: true,
+            message: 'Verified Gemini Live ephemeral token minting.',
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
       }
       const label = explicitCaps.length > 0 ? explicitCaps.join(', ') : 'non-chat';
       return {
         ok: false,
-        message: `Models tagged as ${label} cannot be tested over chat, embedding, or image REST endpoints.`,
+        message: `Models tagged as ${label} cannot be tested over chat, embedding, image, or live endpoints.`,
         latencyMs: 0,
       };
     }

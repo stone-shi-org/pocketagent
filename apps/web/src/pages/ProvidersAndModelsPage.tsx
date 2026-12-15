@@ -68,10 +68,11 @@ const DEBOUNCE_MS = 500;
 
 const CAPABILITY_LABELS: Readonly<Record<PlannerModelCapability, string>> = {
   chat: 'Chat',
+  image: 'Image',
   embedding: 'Embedding',
   live: 'Live',
-  image: 'Image',
-  audio: 'Audio',
+  stt: 'STT',
+  tts: 'TTS',
 };
 
 const ANTIGRAVITY_SUGGESTED_MODELS: readonly string[] = [

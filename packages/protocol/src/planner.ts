@@ -230,20 +230,22 @@ export const UpdatePlannerWorkspaceRequest = z.object({
 export type UpdatePlannerWorkspaceRequest = z.infer<typeof UpdatePlannerWorkspaceRequest>;
 
 /**
- * PA-148 / PA-149 / PA-150 / PA-151: the kind of a Pocket Agent LLM provider.
- * Phase 1 supports `openai-compatible`; Phase 2 (PA-149) adds `claude-oauth`
- * (Anthropic Messages API using a Claude subscription setup-token or PKCE OAuth
- * credential); Phase 3 (PA-150) adds `codex-oauth` (ChatGPT Codex Responses API
- * using a ChatGPT subscription OAuth token or read-only `~/.codex/auth.json`);
- * Phase 4 (PA-151) adds `antigravity-oauth` (Google Code Assist API reusing the
- * signed-in `agy` CLI login or a separate Google OAuth credential).
+ * PA-148 / PA-149 / PA-150 / PA-151 / PA-253 / PA-305: the kind of a Pocket Agent
+ * provider. Supports OpenAI-compatible gateways, official OpenAI & Anthropic APIs,
+ * DeepSeek, OpenCode Zen/Go, native Gemini REST API, dedicated audio/image servers
+ * (`live-stt`, `audio-openai`, `image-openai`), and subscription OAuth providers.
  */
 export const PlannerProviderKind = z.enum([
   'openai-compatible',
+  'openai',
+  'anthropic',
   'deepseek',
   'opencode-zen',
   'opencode-go',
   'gemini',
+  'live-stt',
+  'audio-openai',
+  'image-openai',
   'claude-oauth',
   'codex-oauth',
   'antigravity-oauth',
@@ -259,18 +261,70 @@ export const PlannerProviderEndpoint = z.enum(['openai', 'anthropic']);
 export type PlannerProviderEndpoint = z.infer<typeof PlannerProviderEndpoint>;
 
 /**
- * PA-154: whether a provider kind authenticates via an API key (or no key for
- * local servers) rather than a subscription OAuth / CLI token.
+ * PA-154 / PA-305: whether a provider kind authenticates via an API key (or no
+ * key for local/self-hosted servers) rather than a subscription OAuth / CLI token.
  */
 export function isApiKeyProviderKind(
   kind: PlannerProviderKind | string | null | undefined,
-): kind is 'openai-compatible' | 'deepseek' | 'opencode-zen' | 'opencode-go' | 'gemini' {
+): kind is
+  | 'openai-compatible'
+  | 'openai'
+  | 'anthropic'
+  | 'deepseek'
+  | 'opencode-zen'
+  | 'opencode-go'
+  | 'gemini'
+  | 'live-stt'
+  | 'audio-openai'
+  | 'image-openai' {
   return (
     kind === 'openai-compatible' ||
+    kind === 'openai' ||
+    kind === 'anthropic' ||
     kind === 'deepseek' ||
     kind === 'opencode-zen' ||
     kind === 'opencode-go' ||
-    kind === 'gemini'
+    kind === 'gemini' ||
+    kind === 'live-stt' ||
+    kind === 'audio-openai' ||
+    kind === 'image-openai'
+  );
+}
+
+/**
+ * PA-305: whether a provider kind is a dedicated audio (STT/TTS) server
+ * (`live-stt` or `audio-openai`).
+ */
+export function isAudioProviderKind(
+  kind: PlannerProviderKind | string | null | undefined,
+): kind is 'live-stt' | 'audio-openai' {
+  return kind === 'live-stt' || kind === 'audio-openai';
+}
+
+/**
+ * PA-305: whether a provider kind is a dedicated image-generation server
+ * (`image-openai`).
+ */
+export function isImageProviderKind(
+  kind: PlannerProviderKind | string | null | undefined,
+): kind is 'image-openai' {
+  return kind === 'image-openai';
+}
+
+/**
+ * PA-305: whether a provider kind can be linked as a Custom Claude Code
+ * provider (when its `anthropic` endpoint is enabled). Excludes native
+ * `gemini`, `openai`, dedicated audio/image kinds, and subscription OAuth kinds.
+ */
+export function isCustomClaudeEligibleProviderKind(
+  kind: PlannerProviderKind | string | null | undefined,
+): kind is 'anthropic' | 'openai-compatible' | 'deepseek' | 'opencode-zen' | 'opencode-go' {
+  return (
+    kind === 'anthropic' ||
+    kind === 'openai-compatible' ||
+    kind === 'deepseek' ||
+    kind === 'opencode-zen' ||
+    kind === 'opencode-go'
   );
 }
 
@@ -320,11 +374,12 @@ export const AutocompleteDetectionReason = z.enum([
 export type AutocompleteDetectionReason = z.infer<typeof AutocompleteDetectionReason>;
 
 /**
- * PA-154: default enabled wire-protocol endpoints for each provider kind.
+ * PA-154 / PA-305: default enabled wire-protocol endpoints for each provider kind.
  * - `deepseek`, `opencode-zen`, `opencode-go`: support both OpenAI Chat Completions
  *   and Anthropic Messages API out of the box.
- * - `claude-oauth`: Anthropic Messages API only.
- * - `openai-compatible` and other subscription kinds: default to `['openai']`.
+ * - `anthropic`, `claude-oauth`: Anthropic Messages API only.
+ * - `openai`, `openai-compatible`, `gemini`, `live-stt`, `audio-openai`,
+ *   `image-openai`, and other subscription kinds: default to `['openai']`.
  */
 export function defaultEndpointsForProviderKind(
   kind: PlannerProviderKind,
@@ -332,11 +387,65 @@ export function defaultEndpointsForProviderKind(
   if (kind === 'deepseek' || kind === 'opencode-zen' || kind === 'opencode-go') {
     return ['openai', 'anthropic'];
   }
-  if (kind === 'claude-oauth') {
+  if (kind === 'anthropic' || kind === 'claude-oauth') {
     return ['anthropic'];
   }
   return ['openai'];
 }
+
+/**
+ * PA-305: Default settings and curated initial model suggestions for the
+ * official OpenAI API (`kind: 'openai'`).
+ */
+export const OPENAI_PROVIDER_DEFAULTS = {
+  label: 'OpenAI',
+  baseUrl: 'https://api.openai.com/v1',
+  endpoints: ['openai'] as const,
+  defaultModels: [
+    'gpt-5.4',
+    'gpt-5.4-mini',
+    'gpt-4o',
+    'gpt-4o-mini',
+    'text-embedding-3-small',
+    'text-embedding-3-large',
+    'gpt-image-1',
+    'gpt-4o-mini-transcribe',
+    'gpt-4o-mini-tts',
+  ] as const,
+  models: [
+    { id: 'gpt-5.4', label: 'GPT-5.4', capabilities: ['chat'] as const },
+    { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', capabilities: ['chat'] as const },
+    { id: 'gpt-4o', label: 'GPT-4o', capabilities: ['chat'] as const },
+    { id: 'gpt-4o-mini', label: 'GPT-4o Mini', capabilities: ['chat'] as const },
+    { id: 'text-embedding-3-small', label: 'Text Embedding 3 Small', capabilities: ['embedding'] as const },
+    { id: 'text-embedding-3-large', label: 'Text Embedding 3 Large', capabilities: ['embedding'] as const },
+    { id: 'gpt-image-1', label: 'GPT Image 1', capabilities: ['image'] as const },
+    { id: 'gpt-4o-mini-transcribe', label: 'GPT-4o Mini Transcribe', capabilities: ['stt'] as const },
+    { id: 'gpt-4o-mini-tts', label: 'GPT-4o Mini TTS', capabilities: ['tts'] as const },
+  ] as const,
+} as const;
+
+/**
+ * PA-305: Default settings and curated initial model suggestions for the
+ * official Anthropic API (`kind: 'anthropic'`).
+ */
+export const ANTHROPIC_PROVIDER_DEFAULTS = {
+  label: 'Anthropic',
+  baseUrl: 'https://api.anthropic.com',
+  endpoints: ['anthropic'] as const,
+  defaultModels: [
+    'claude-sonnet-4-6',
+    'claude-opus-4-6',
+    'claude-haiku-4-5-20251001',
+    'claude-sonnet-4-5-20250929',
+  ] as const,
+  models: [
+    { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', capabilities: ['chat'] as const },
+    { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', capabilities: ['chat'] as const },
+    { id: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5', capabilities: ['chat'] as const },
+    { id: 'claude-sonnet-4-5-20250929', label: 'Claude Sonnet 4.5', capabilities: ['chat'] as const },
+  ] as const,
+} as const;
 
 export const DEEPSEEK_PROVIDER_DEFAULTS = {
   label: 'DeepSeek',
@@ -440,12 +549,58 @@ export const GEMINI_PROVIDER_DEFAULTS = {
 } as const;
 
 /**
- * PA-253: Explicit capability tags for catalogued models across all providers.
+ * PA-253 / PA-305: Explicit capability tags for catalogued models across all providers.
  * Auto-populated from discovery metadata or ID hints and editable per model.
  */
-export const PLANNER_MODEL_CAPABILITIES = ['chat', 'embedding', 'live', 'image', 'audio'] as const;
+export const PLANNER_MODEL_CAPABILITIES = ['chat', 'image', 'embedding', 'live', 'stt', 'tts'] as const;
 export const PlannerModelCapability = z.enum(PLANNER_MODEL_CAPABILITIES);
 export type PlannerModelCapability = z.infer<typeof PlannerModelCapability>;
+
+const PLANNER_MODEL_CAPABILITY_SET = new Set<string>(PLANNER_MODEL_CAPABILITIES);
+
+/**
+ * PA-305: Normalizes a raw capability list into deduplicated canonical
+ * `PLANNER_MODEL_CAPABILITIES` order, expanding legacy `'audio'` entries into
+ * `'stt'` and `'tts'` for backward compatibility.
+ */
+export function normalizePlannerModelCapabilities(
+  caps: readonly string[],
+): PlannerModelCapability[] {
+  const seen = new Set<PlannerModelCapability>();
+  for (const raw of caps) {
+    if (raw === 'audio') {
+      seen.add('stt');
+      seen.add('tts');
+    } else if (PLANNER_MODEL_CAPABILITY_SET.has(raw)) {
+      seen.add(raw as PlannerModelCapability);
+    }
+  }
+  return PLANNER_MODEL_CAPABILITIES.filter((cap) => seen.has(cap));
+}
+
+/**
+ * PA-305: Zod array schema for model capabilities that transparently accepts
+ * legacy `'audio'` inputs and normalizes them to `['stt', 'tts']` in canonical
+ * order while still rejecting unrecognized capability names.
+ */
+export const PlannerModelCapabilityList = z.preprocess((val) => {
+  if (!Array.isArray(val)) return val;
+  const expanded: unknown[] = [];
+  for (const item of val) {
+    if (item === 'audio') {
+      expanded.push('stt', 'tts');
+    } else {
+      expanded.push(item);
+    }
+  }
+  const allValid = expanded.every(
+    (item): item is PlannerModelCapability =>
+      typeof item === 'string' && PLANNER_MODEL_CAPABILITY_SET.has(item),
+  );
+  if (!allValid) return expanded;
+  return normalizePlannerModelCapabilities(expanded);
+}, z.array(PlannerModelCapability));
+export type PlannerModelCapabilityList = z.infer<typeof PlannerModelCapabilityList>;
 
 /**
  * PA-253: Effective capabilities of a `PlannerModel` row. Legacy rows with
@@ -555,11 +710,17 @@ export const CreatePlannerProviderRequest = z
   })
   .superRefine((val, ctx) => {
     const kind = val.kind ?? 'openai-compatible';
-    if (kind === 'openai-compatible' && (!val.baseUrl || !val.baseUrl.trim())) {
+    if (
+      (kind === 'openai-compatible' ||
+        kind === 'live-stt' ||
+        kind === 'audio-openai' ||
+        kind === 'image-openai') &&
+      (!val.baseUrl || !val.baseUrl.trim())
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['baseUrl'],
-        message: 'Base URL is required for OpenAI-compatible providers.',
+        message: `Base URL is required for ${kind} providers.`,
       });
     }
   });
@@ -719,12 +880,17 @@ export const PlannerModel = z.object({
    */
   supportsPdf: z.boolean().nullable().optional(),
   /**
-   * PA-253: model capability tags (`chat`, `embedding`, `live`, `image`, `audio`).
+   * PA-253 / PA-305: model capability tags (`chat`, `image`, `embedding`, `live`, `stt`, `tts`).
    * `null` / omitted = legacy default, treated as `['chat']` everywhere so
    * existing models keep working unchanged while non-chat models (such as
-   * embedding or live-only models) can be catalogued without cluttering chat pickers.
+   * embedding, live, image, STT, or TTS models) can be catalogued without cluttering chat pickers.
    */
-  capabilities: z.array(PlannerModelCapability).nullable().optional(),
+  capabilities: PlannerModelCapabilityList.nullable().optional(),
+  /**
+   * PA-305: optional audio sample rate in Hz (e.g. 24000 or 22050) captured from
+   * `live-stt` `GET /v1/models` discovery metadata for TTS/ASR models.
+   */
+  sampleRateHz: z.number().int().positive().nullable().optional(),
 });
 export type PlannerModel = z.infer<typeof PlannerModel>;
 
@@ -772,7 +938,8 @@ export const PlannerModelOptionalFields = {
   cacheWritePricePerMTok: PRICE_PER_MTOK.optional(),
   supportsImages: z.boolean().nullable().optional(),
   supportsPdf: z.boolean().nullable().optional(),
-  capabilities: z.array(PlannerModelCapability).nullable().optional(),
+  capabilities: PlannerModelCapabilityList.nullable().optional(),
+  sampleRateHz: z.number().int().positive().max(384_000).nullable().optional(),
 };
 
 export const PlannerModelListResponse = z.object({
@@ -830,9 +997,11 @@ export type ReorderPlannerModelsRequest = z.infer<typeof ReorderPlannerModelsReq
 export const DiscoveredPlannerModel = z.object({
   id: z.string(),
   displayName: z.string().optional(),
-  capabilities: z.array(PlannerModelCapability).optional(),
+  capabilities: PlannerModelCapabilityList.optional(),
   contextWindow: z.number().int().positive().optional(),
   maxOutputTokens: z.number().int().positive().optional(),
+  /** PA-305: optional audio sample rate in Hz (e.g. discovered from `live-stt` `GET /v1/models`). */
+  sampleRateHz: z.number().int().positive().optional(),
 });
 export type DiscoveredPlannerModel = z.infer<typeof DiscoveredPlannerModel>;
 
@@ -854,6 +1023,12 @@ export const TestPlannerModelResponse = z.object({
   ok: z.boolean(),
   message: z.string(),
   latencyMs: z.number().int(),
+  /** PA-305: Optional base64-encoded PCM16 (or audio) preview returned when testing a `tts` model. */
+  audioBase64: z.string().optional(),
+  /** PA-305: Sample rate in Hz for `audioBase64` (e.g. 24000 for Kokoro/OpenAI PCM, 22050 for Piper). */
+  sampleRateHz: z.number().int().positive().optional(),
+  /** PA-305: MIME / encoding hint for `audioBase64` (e.g. `'audio/pcm'`, `'audio/mpeg'`, `'audio/wav'`). */
+  audioMimeType: z.string().optional(),
 });
 export type TestPlannerModelResponse = z.infer<typeof TestPlannerModelResponse>;
 
@@ -1020,6 +1195,27 @@ export const PlannerSettingsDto = z.object({
    */
   stickerImageModelId: z.string().nullable().optional(),
   /**
+   * PA-305: catalogued embedding model (`PlannerModel.id`, capability `embedding`)
+   * shared across Pocket Agent Memory and Notes/Document workspace embeddings.
+   * Distinct from legacy raw `embeddingModelId` until PA-306 migrates callers.
+   */
+  embeddingModelRowId: z.string().nullable().optional(),
+  /**
+   * PA-305: catalogued speech-to-text model (`PlannerModel.id`, capability `stt`)
+   * used for voice dictation, live-listen transcription, and Page Watch audio.
+   */
+  voiceSttModelId: z.string().nullable().optional(),
+  /**
+   * PA-305: catalogued text-to-speech model (`PlannerModel.id`, capability `tts`)
+   * used for spoken replies in voice mode.
+   */
+  voiceTtsModelId: z.string().nullable().optional(),
+  /**
+   * PA-305: catalogued Gemini Live model (`PlannerModel.id`, capability `live`
+   * on a `gemini` provider) used for Gemini Live WebSocket voice sessions.
+   */
+  geminiLiveModelId: z.string().nullable().optional(),
+  /**
    * PA-244: the model (`PlannerModel.id`) used for model-backed inline prompt
    * continuation (`POST /api/complete`) when phases 1-2 (history, frecency,
    * n-gram, vocabulary) have nothing to show. Must belong to a non-subscription
@@ -1132,6 +1328,14 @@ export const UpdatePlannerSettingsRequest = z.object({
   handwritingModelId: z.string().max(200).nullable().optional(),
   /** PA-299: see `PlannerSettingsDto.stickerImageModelId`. Must be a model with the `image` capability. */
   stickerImageModelId: z.string().max(200).nullable().optional(),
+  /** PA-305: see `PlannerSettingsDto.embeddingModelRowId`. Must be a model with the `embedding` capability. */
+  embeddingModelRowId: z.string().max(200).nullable().optional(),
+  /** PA-305: see `PlannerSettingsDto.voiceSttModelId`. Must be a model with the `stt` capability. */
+  voiceSttModelId: z.string().max(200).nullable().optional(),
+  /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
+  voiceTtsModelId: z.string().max(200).nullable().optional(),
+  /** PA-305: see `PlannerSettingsDto.geminiLiveModelId`. Must be a model with the `live` capability on a `gemini` provider. */
+  geminiLiveModelId: z.string().max(200).nullable().optional(),
   /** PA-244: see `PlannerSettingsDto.autocompleteModelId`. `null` (or `''`)
       disables model-backed inline completion. Subscription providers are
       refused with 400. */

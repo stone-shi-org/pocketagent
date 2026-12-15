@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { openSseStream, type SseStream } from './sse.js';
 import {
+  ANTHROPIC_PROVIDER_DEFAULTS,
   CALL_MCP_TOOL_NAME,
   ClaudeOAuthExchangeRequest,
   CodexDeviceCodeExchangeRequest,
@@ -18,6 +19,7 @@ import {
   GeminiLiveTokenRequest,
   GeminiLiveToolCallsRequest,
   GeminiLiveTranscriptRequest,
+  OPENAI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   UpdateGeminiLiveSettingsRequest,
@@ -157,6 +159,7 @@ import {
   ensureDefaultPlannerProvider,
   insertPlannerModel,
   insertPlannerProvider,
+  isFixedEndpointProviderKind,
   nextPlannerModelSortOrder,
   nextPlannerProviderSortOrder,
   readDisabledSkillNames,
@@ -207,6 +210,10 @@ import {
   writePlannerTitleModelId,
   writePlannerHandwritingModelId,
   writePlannerStickerImageModelId,
+  writePlannerEmbeddingModelRowId,
+  writePlannerVoiceSttModelId,
+  writePlannerVoiceTtsModelId,
+  writePlannerGeminiLiveModelId,
   writePlannerAutocompleteModelId,
   writePlannerAutocompleteModelLatencyMs,
   writePlannerAutocompleteRequestType,
@@ -656,27 +663,30 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       const kind = parsed.data.kind ?? 'openai-compatible';
       const baseUrl =
         (parsed.data.baseUrl ?? '').trim() ||
-        (kind === 'deepseek'
-          ? DEEPSEEK_PROVIDER_DEFAULTS.baseUrl
-          : kind === 'opencode-zen'
-            ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
-            : kind === 'opencode-go'
-              ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-              : kind === 'gemini'
-                ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-                : kind === 'claude-oauth'
-                  ? DEFAULT_CLAUDE_OAUTH_BASE_URL
-                  : kind === 'codex-oauth'
-                    ? DEFAULT_CODEX_OAUTH_BASE_URL
-                    : kind === 'antigravity-oauth'
-                      ? DEFAULT_ANTIGRAVITY_OAUTH_BASE_URL
-                      : '');
-      const endpoints =
-        kind === 'gemini'
-          ? defaultEndpointsForProviderKind('gemini')
-          : parsed.data.endpoints && parsed.data.endpoints.length > 0
-            ? parsed.data.endpoints
-            : defaultEndpointsForProviderKind(kind);
+        (kind === 'openai'
+          ? OPENAI_PROVIDER_DEFAULTS.baseUrl
+          : kind === 'anthropic'
+            ? ANTHROPIC_PROVIDER_DEFAULTS.baseUrl
+            : kind === 'deepseek'
+              ? DEEPSEEK_PROVIDER_DEFAULTS.baseUrl
+              : kind === 'opencode-zen'
+                ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
+                : kind === 'opencode-go'
+                  ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
+                  : kind === 'gemini'
+                    ? GEMINI_PROVIDER_DEFAULTS.baseUrl
+                    : kind === 'claude-oauth'
+                      ? DEFAULT_CLAUDE_OAUTH_BASE_URL
+                      : kind === 'codex-oauth'
+                        ? DEFAULT_CODEX_OAUTH_BASE_URL
+                        : kind === 'antigravity-oauth'
+                          ? DEFAULT_ANTIGRAVITY_OAUTH_BASE_URL
+                          : '');
+      const endpoints = isFixedEndpointProviderKind(kind)
+        ? defaultEndpointsForProviderKind(kind)
+        : parsed.data.endpoints && parsed.data.endpoints.length > 0
+          ? parsed.data.endpoints
+          : defaultEndpointsForProviderKind(kind);
       let secretCiphertext: string | null = null;
       let lastTestedAt: number | null = null;
 
@@ -857,7 +867,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       let updated = updatePlannerProvider(db, id, {
         ...(parsed.data.label !== undefined ? { label: parsed.data.label.trim() } : {}),
         ...(parsed.data.baseUrl !== undefined ? { baseUrl: parsed.data.baseUrl.trim() } : {}),
-        ...(parsed.data.endpoints !== undefined && existing.kind !== 'gemini'
+        ...(parsed.data.endpoints !== undefined && !isFixedEndpointProviderKind(existing.kind)
           ? { endpoints: parsed.data.endpoints }
           : {}),
         ...(parsed.data.allowUnattended !== undefined
@@ -1214,6 +1224,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       supportsImages: parsed.data.supportsImages ?? null,
       supportsPdf: parsed.data.supportsPdf ?? null,
       capabilities: parsed.data.capabilities ?? null,
+      sampleRateHz: parsed.data.sampleRateHz ?? null,
       sortOrder: nextPlannerModelSortOrder(db),
       createdAt: Date.now(),
     };
@@ -1388,6 +1399,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       titleModelId,
       handwritingModelId,
       stickerImageModelId,
+      embeddingModelRowId,
+      voiceSttModelId,
+      voiceTtsModelId,
+      geminiLiveModelId,
       autocompleteModelId,
       autocompleteRequestType,
       autocompleteLogText,
@@ -1460,6 +1475,73 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         );
       }
     }
+    // PA-305: unified embedding model pointer (single shared picker for Memory + Notes embeddings).
+    const embeddingModelRowRef =
+      embeddingModelRowId === undefined ? undefined : embeddingModelRowId?.trim() || null;
+    if (embeddingModelRowRef) {
+      const embModel = readPlannerModelById(db, embeddingModelRowRef);
+      if (!embModel) {
+        return badRequest(reply, 'Embedding model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(embModel, 'embedding')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `embedding` capability. Choose an embedding model.',
+        );
+      }
+    }
+    // PA-305: voice STT model pointer (`stt` capability).
+    const voiceSttModelRef =
+      voiceSttModelId === undefined ? undefined : voiceSttModelId?.trim() || null;
+    if (voiceSttModelRef) {
+      const sttModel = readPlannerModelById(db, voiceSttModelRef);
+      if (!sttModel) {
+        return badRequest(reply, 'Voice STT model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(sttModel, 'stt')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `stt` capability. Choose a speech-to-text model.',
+        );
+      }
+    }
+    // PA-305: voice TTS model pointer (`tts` capability).
+    const voiceTtsModelRef =
+      voiceTtsModelId === undefined ? undefined : voiceTtsModelId?.trim() || null;
+    if (voiceTtsModelRef) {
+      const ttsModel = readPlannerModelById(db, voiceTtsModelRef);
+      if (!ttsModel) {
+        return badRequest(reply, 'Voice TTS model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(ttsModel, 'tts')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `tts` capability. Choose a text-to-speech model.',
+        );
+      }
+    }
+    // PA-305: Gemini Live model pointer (`live` capability on a `gemini` provider).
+    const geminiLiveModelRef =
+      geminiLiveModelId === undefined ? undefined : geminiLiveModelId?.trim() || null;
+    if (geminiLiveModelRef) {
+      const liveModel = readPlannerModelById(db, geminiLiveModelRef);
+      if (!liveModel) {
+        return badRequest(reply, 'Gemini Live model not found. Pick one from Providers and Models.');
+      }
+      if (!plannerModelHasCapability(liveModel, 'live')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `live` capability. Choose a Gemini Live model.',
+        );
+      }
+      const liveProvider = readPlannerProvider(db, liveModel.providerId);
+      if (!liveProvider || liveProvider.kind !== 'gemini') {
+        return badRequest(
+          reply,
+          'Gemini Live model must belong to a Gemini (Google AI Studio) provider.',
+        );
+      }
+    }
     // PA-244: autocomplete model must be a catalogued model on a non-subscription
     // provider (subscription OAuth providers have 1-2s latency, burn usage windows,
     // and carry ToS risk).
@@ -1503,10 +1585,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       writePlannerEmbeddingApiKey(db, embeddingApiKey.length > 0 ? embeddingApiKey : null);
     }
     if (embeddingModelId !== undefined) writePlannerEmbeddingModelId(db, embeddingModelId);
+    if (embeddingModelRowRef !== undefined) writePlannerEmbeddingModelRowId(db, embeddingModelRowRef);
     if (
       embeddingBaseUrl !== undefined ||
       embeddingApiKey !== undefined ||
-      embeddingModelId !== undefined
+      embeddingModelId !== undefined ||
+      embeddingModelRowRef !== undefined
     ) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
     }
@@ -1549,6 +1633,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (titleModelRef !== undefined) writePlannerTitleModelId(db, titleModelRef);
     if (handwritingModelRef !== undefined) writePlannerHandwritingModelId(db, handwritingModelRef);
     if (stickerImageModelRef !== undefined) writePlannerStickerImageModelId(db, stickerImageModelRef);
+    if (voiceSttModelRef !== undefined) writePlannerVoiceSttModelId(db, voiceSttModelRef);
+    if (voiceTtsModelRef !== undefined) writePlannerVoiceTtsModelId(db, voiceTtsModelRef);
+    if (geminiLiveModelRef !== undefined) writePlannerGeminiLiveModelId(db, geminiLiveModelRef);
     if (autocompleteModelRef !== undefined) {
       writePlannerAutocompleteModelId(db, autocompleteModelRef);
       if (autocompleteModelRef !== prevAutocompleteModelId) {
