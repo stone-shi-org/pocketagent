@@ -24,6 +24,7 @@ export const WINDOWS_SERVER_TESTS: readonly string[] = [
   'tests/fs-safe.test.ts',
   'tests/windows-acl.test.ts',
   'tests/windows-task.test.ts',
+  'tests/deploy-scripts.test.ts',
   'tests/windows-console.test.ts',
   'tests/path-identity.test.ts',
   'tests/process-tree.test.ts',
