@@ -522,7 +522,7 @@ export class PlannerLlmClient implements PlannerLlmProvider {
           method: 'POST',
           headers,
           body: JSON.stringify(bodyObj),
-          signal: AbortSignal.timeout(60_000),
+          signal: AbortSignal.timeout(180_000),
         });
       } catch (err) {
         throw new PlannerLlmError(`Could not reach the image generation endpoint: ${(err as Error).message}`);

@@ -445,4 +445,115 @@ describe('Ideogram native provider & edit_image across Ideogram, Gemini, and Ope
     expect(fs.existsSync(saved2)).toBe(true);
     expect(fs.readFileSync(saved2).equals(EDITED_PNG)).toBe(true);
   });
+
+  it('sends repeatable image[] fields on OpenAI-compatible /v1/images/edits when referenceImages are provided', async () => {
+    const capturedForms: Array<{
+      url: string;
+      auth: string | null;
+      model: FormDataEntryValue | null;
+      singleImage: FormDataEntryValue[];
+      arrayImages: FormDataEntryValue[];
+      masks: FormDataEntryValue[];
+    }> = [];
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      const form = init?.body as FormData;
+      capturedForms.push({
+        url,
+        auth: headers.get('authorization'),
+        model: form.get('model'),
+        singleImage: form.getAll('image'),
+        arrayImages: form.getAll('image[]'),
+        masks: form.getAll('mask'),
+      });
+      return new Response(
+        JSON.stringify({ data: [{ b64_json: EDITED_PNG.toString('base64') }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-sd-edit-img-')));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const t = await createTestApp(
+      {
+        POCKETAGENT_DATA_DIR: dataDir,
+        POCKETAGENT_SETTINGS_ENC_KEY: crypto.randomBytes(32).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      fetchImpl,
+    );
+    cleanups.push(t.cleanup);
+
+    const pRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(t.cookie),
+      payload: {
+        label: 'Local Strata Image',
+        kind: 'image-openai',
+        baseUrl: 'https://image.local.shifamily.com/v1',
+        apiKey: 'strata-test-key',
+      },
+    });
+    expect(pRes.statusCode, pRes.body).toBe(201);
+    const pId = pRes.json<{ id: string }>().id;
+
+    const mRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: { providerId: pId, modelId: 'ideogram-4.6', label: 'Ideogram 4.6 Local', capabilities: ['image'] },
+    });
+    expect(mRes.statusCode, mRes.body).toBe(201);
+    const mId = mRes.json<{ id: string }>().id;
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { stickerImageModelId: mId },
+    });
+
+    // Single-image edit: uses legacy `image` field.
+    const single = await t.context.clipartGenerate.editRawImage({
+      prompt: 'Change title to SOLD OUT',
+      imageBytes: SAMPLE_PNG,
+      imageMimeType: 'image/png',
+      imageFileName: 'poster.png',
+    });
+    expect(single.bytes.equals(EDITED_PNG)).toBe(true);
+
+    // Multi-reference edit: uses repeatable `image[]` fields (primary + refs) + optional mask.
+    const multi = await t.context.clipartGenerate.editRawImage({
+      prompt: 'Apply the logo and palette from the reference images',
+      imageBytes: SAMPLE_PNG,
+      imageMimeType: 'image/png',
+      imageFileName: 'poster.png',
+      maskBytes: SAMPLE_PNG,
+      maskMimeType: 'image/png',
+      maskFileName: 'mask.png',
+      referenceImages: [
+        { bytes: SAMPLE_PNG, mimeType: 'image/png', fileName: 'logo.png' },
+        { bytes: SAMPLE_PNG, mimeType: 'image/png', fileName: 'palette.png' },
+      ],
+    });
+    expect(multi.bytes.equals(EDITED_PNG)).toBe(true);
+
+    expect(capturedForms).toHaveLength(2);
+    expect(capturedForms[0]!.url).toBe('https://image.local.shifamily.com/v1/images/edits');
+    expect(capturedForms[0]!.auth).toBe('Bearer strata-test-key');
+    expect(capturedForms[0]!.model).toBe('ideogram-4.6');
+    expect(capturedForms[0]!.singleImage).toHaveLength(1);
+    expect(capturedForms[0]!.arrayImages).toHaveLength(0);
+
+    expect(capturedForms[1]!.url).toBe('https://image.local.shifamily.com/v1/images/edits');
+    expect(capturedForms[1]!.model).toBe('ideogram-4.6');
+    expect(capturedForms[1]!.singleImage).toHaveLength(0);
+    expect(capturedForms[1]!.arrayImages).toHaveLength(3);
+    expect(capturedForms[1]!.masks).toHaveLength(1);
+  });
 });

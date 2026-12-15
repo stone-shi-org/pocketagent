@@ -25,7 +25,7 @@ import {
   type PlannerLlmTestResult,
 } from './llm-client.js';
 
-const IDEOGRAM_TIMEOUT_MS = 90_000;
+const IDEOGRAM_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export interface IdeogramPlannerProviderOptions {

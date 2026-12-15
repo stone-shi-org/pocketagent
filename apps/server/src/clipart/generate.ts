@@ -43,7 +43,9 @@ import { inferStickerMetadataFromKeywords, type FetchLike } from './remote-sourc
  *    OpenAI-compatible, etc.) sanitized through `sanitizeSvg` on ingest.
  */
 
-const IMAGE_GEN_TIMEOUT_MS = 60_000;
+// 3 minutes so self-hosted GPU proxies (e.g. unloading a local LLM and
+// cold-loading diffusion weights on sd-server) do not time out mid-render.
+const IMAGE_GEN_TIMEOUT_MS = 180_000;
 const SVG_GEN_TIMEOUT_MS = 45_000;
 export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
 export const GENERATED_IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '4:3', '3:4', '9:16'] as const;
@@ -1044,11 +1046,30 @@ export class ClipartGenerateService {
       if (includeResponseFormat) {
         form.append('response_format', 'b64_json');
       }
-      form.append(
-        'image',
-        new Blob([new Uint8Array(opts.imageBytes)], { type: opts.imageMimeType }),
-        opts.imageFileName,
-      );
+      const refs = (opts.referenceImages ?? []).slice(0, 10);
+      if (refs.length > 0) {
+        // Both OpenAI gpt-image-1 and stable-diffusion.cpp's sd-server accept
+        // repeatable `image[]` fields for multi-reference editing, with the
+        // first entry serving as the primary / init image.
+        form.append(
+          'image[]',
+          new Blob([new Uint8Array(opts.imageBytes)], { type: opts.imageMimeType }),
+          opts.imageFileName,
+        );
+        for (const ref of refs) {
+          form.append(
+            'image[]',
+            new Blob([new Uint8Array(ref.bytes)], { type: ref.mimeType }),
+            ref.fileName,
+          );
+        }
+      } else {
+        form.append(
+          'image',
+          new Blob([new Uint8Array(opts.imageBytes)], { type: opts.imageMimeType }),
+          opts.imageFileName,
+        );
+      }
       if (opts.maskBytes && opts.maskBytes.byteLength > 0) {
         form.append(
           'mask',
