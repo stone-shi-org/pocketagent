@@ -56,6 +56,7 @@ import {
   jiraTemplateVariables,
   RETRYABLE_DELIVERY_STATUSES,
   parsePocketAgentId,
+  plannerModelHasCapability,
   pocketAgentId,
   renderBambooTemplate,
   renderForgejoActionsTemplate,
@@ -4703,7 +4704,9 @@ export class WebhookService {
         let defaultModel: string | null = null;
 
         if (pocketId) {
-          const pModels = readPlannerModels(this.db);
+          const pModels = readPlannerModels(this.db).filter((m) =>
+            plannerModelHasCapability(m, 'chat'),
+          );
           availableModels = pModels.map((m) => ({
             value: m.id,
             displayName: m.label,

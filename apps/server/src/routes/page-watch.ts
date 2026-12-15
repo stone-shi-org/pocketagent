@@ -358,7 +358,10 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const startedAt = performance.now();
-    const transcribed = await transcribeVoiceAudioInput(config, { audio: parsed.data.audio });
+    const transcribed = await transcribeVoiceAudioInput(
+      { db: app.pocket.db, settingsEncKey: config.settingsEncKey, config },
+      { audio: parsed.data.audio },
+    );
     if (!transcribed.ok) {
       return reply.code(transcribed.statusCode).send({
         error: { code: transcribed.code, message: transcribed.message },

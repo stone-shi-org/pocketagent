@@ -1,13 +1,31 @@
+import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   DEFAULT_GEMINI_LIVE_IDLE_MINUTES,
   DEFAULT_GEMINI_LIVE_MODEL,
+  effectivePlannerModelCapabilities,
+  plannerModelHasCapability,
   type GeminiLiveSettingsDto,
   type UpdateGeminiLiveSettingsRequest,
 } from '@pocketagent/protocol';
+import { safeTokenEqual } from '@pocketagent/node-kit';
 import type { Db } from '../db/index.js';
 import { readSetting, writeSetting } from '../db/index.js';
 import { SETTINGS_ENC_KEY_VAR, decryptSecret, encryptSecret } from '../crypto/secret-box.js';
+import {
+  PLANNER_GEMINI_LIVE_MODEL_ID_KEY,
+  decryptPlannerProviderSecret,
+  insertPlannerModel,
+  insertPlannerProvider,
+  nextPlannerModelSortOrder,
+  nextPlannerProviderSortOrder,
+  readPlannerModelById,
+  readPlannerModels,
+  readPlannerProvider,
+  readPlannerProviders,
+  updatePlannerModel,
+  writePlannerGeminiLiveModelId,
+} from './store.js';
 
 /**
  * PA-96: the Gemini Live half of the server — the encrypted API key, the
@@ -27,8 +45,221 @@ const GEMINI_API_KEY_KEY = 'planner_gemini_api_key_enc';
 const GEMINI_LIVE_MODEL_KEY = 'planner_gemini_live_model';
 const GEMINI_LIVE_VOICE_KEY = 'planner_gemini_live_voice';
 const GEMINI_LIVE_IDLE_MINUTES_KEY = 'planner_gemini_live_idle_minutes';
+export const PLANNER_GEMINI_LIVE_MIGRATED_KEY = 'planner_gemini_live_migrated';
 
 export const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com';
+
+function stripModelsPrefix(model: string): string {
+  return model.trim().replace(/^models\//, '');
+}
+
+function resolveGeminiAuthTokensUrl(baseUrl: string): string {
+  let clean = (baseUrl.trim() || GEMINI_API_BASE_URL).replace(/\/+$/, '');
+  if (clean.endsWith('/v1beta')) {
+    clean = clean.slice(0, -'/v1beta'.length);
+  } else if (clean.endsWith('/v1alpha')) {
+    clean = clean.slice(0, -'/v1alpha'.length);
+  }
+  return `${clean}/v1alpha/auth_tokens`;
+}
+
+export interface ResolvedGeminiLiveTarget {
+  /** `'catalog'` when resolved from `geminiLiveModelId`, `'legacy'` when using legacy settings. */
+  source: 'catalog' | 'legacy';
+  providerId: string | null;
+  providerLabel: string | null;
+  modelRowId: string | null;
+  baseUrl: string;
+  /** Bare Gemini model ID without the `models/` prefix. */
+  model: string;
+  hasApiKey: boolean;
+  apiKey: string | null;
+  keyUnreadable: boolean;
+  keyError: string | null;
+}
+
+/**
+ * PA-306: Resolves the Gemini Live API key, base URL, and model ID from the
+ * assigned `geminiLiveModelId` (`planner_models` row with `live` capability on
+ * a `gemini` provider), falling back to legacy `planner_gemini_api_key_enc` /
+ * `planner_gemini_live_model` settings when unassigned.
+ */
+export function resolveGeminiLiveTarget(
+  db: Db,
+  encKey: Buffer | undefined,
+  logger?: Pick<FastifyBaseLogger, 'error'>,
+): ResolvedGeminiLiveTarget {
+  const rowId = readSetting(db, PLANNER_GEMINI_LIVE_MODEL_ID_KEY)?.trim() || null;
+  if (rowId) {
+    const modelRow = readPlannerModelById(db, rowId);
+    if (modelRow && plannerModelHasCapability(modelRow, 'live')) {
+      const provider = readPlannerProvider(db, modelRow.providerId);
+      if (provider && provider.kind === 'gemini') {
+        const hasApiKey = Boolean(provider.secretCiphertext && provider.secretCiphertext.length > 0);
+        const { apiKey, error } = decryptPlannerProviderSecret(provider, encKey);
+        if (hasApiKey && apiKey === null && error) {
+          logger?.error(error);
+        }
+        return {
+          source: 'catalog',
+          providerId: provider.id,
+          providerLabel: provider.label,
+          modelRowId: modelRow.id,
+          baseUrl: provider.baseUrl.trim() || GEMINI_API_BASE_URL,
+          model: stripModelsPrefix(modelRow.modelId),
+          hasApiKey,
+          apiKey,
+          keyUnreadable: hasApiKey && apiKey === null,
+          keyError: error,
+        };
+      }
+    }
+  }
+
+  const ciphertext = readSetting(db, GEMINI_API_KEY_KEY) ?? '';
+  const hasApiKey = ciphertext.length > 0;
+  let apiKey: string | null = null;
+  let keyError: string | null = null;
+  if (hasApiKey) {
+    if (encKey === undefined) {
+      keyError = `Set ${SETTINGS_ENC_KEY_VAR} to decrypt the stored Gemini API key.`;
+    } else {
+      try {
+        apiKey = decryptSecret(ciphertext, encKey);
+      } catch {
+        keyError =
+          `Could not decrypt the stored Gemini API key with the configured ${SETTINGS_ENC_KEY_VAR}. ` +
+          'Re-enter it in Settings to repair it.';
+        logger?.error(keyError);
+      }
+    }
+  }
+
+  return {
+    source: 'legacy',
+    providerId: null,
+    providerLabel: null,
+    modelRowId: null,
+    baseUrl: GEMINI_API_BASE_URL,
+    model: stripModelsPrefix(readSetting(db, GEMINI_LIVE_MODEL_KEY) || DEFAULT_GEMINI_LIVE_MODEL),
+    hasApiKey,
+    apiKey,
+    keyUnreadable: hasApiKey && apiKey === null,
+    keyError,
+  };
+}
+
+/**
+ * PA-306: One-time boot migration of legacy `planner_gemini_api_key_enc` into
+ * the Provider + Model catalog:
+ * - If an existing `gemini` provider already carries the same API key, attach
+ *   the live model row to that provider (no duplicate key).
+ * - Otherwise create a `"Gemini Live (migrated)"` `gemini` provider carrying
+ *   the existing encrypted ciphertext directly, add the `live` model row, and
+ *   assign `geminiLiveModelId`.
+ */
+export function migrateLegacyGeminiLiveSettings(
+  db: Db,
+  encKey: Buffer | undefined,
+  logger?: Pick<FastifyBaseLogger, 'info' | 'warn'>,
+): boolean {
+  if (readSetting(db, PLANNER_GEMINI_LIVE_MIGRATED_KEY) !== null) return false;
+  if (readSetting(db, PLANNER_GEMINI_LIVE_MODEL_ID_KEY)?.trim()) return false;
+
+  const legacyCiphertext = (readSetting(db, GEMINI_API_KEY_KEY) ?? '').trim();
+  if (!legacyCiphertext) return false;
+
+  const legacyModelId = stripModelsPrefix(
+    readSetting(db, GEMINI_LIVE_MODEL_KEY) || DEFAULT_GEMINI_LIVE_MODEL,
+  );
+  const existingGeminiProviders = readPlannerProviders(db).filter((p) => p.kind === 'gemini');
+
+  let matchedProvider = existingGeminiProviders.find(
+    (p) => p.secretCiphertext === legacyCiphertext,
+  );
+
+  if (!matchedProvider && existingGeminiProviders.some((p) => p.secretCiphertext)) {
+    if (encKey === undefined) {
+      logger?.warn(
+        `${GEMINI_API_KEY_KEY} is set alongside existing Gemini providers, but ${SETTINGS_ENC_KEY_VAR} is not configured; ` +
+          'deferring Gemini Live migration until a key is set to avoid duplicating providers.',
+      );
+      return false;
+    }
+    let legacyPlaintext: string | null = null;
+    try {
+      legacyPlaintext = decryptSecret(legacyCiphertext, encKey);
+    } catch {
+      legacyPlaintext = null;
+    }
+    if (legacyPlaintext !== null) {
+      for (const provider of existingGeminiProviders) {
+        if (!provider.secretCiphertext) continue;
+        try {
+          const provPlaintext = decryptSecret(provider.secretCiphertext, encKey);
+          if (safeTokenEqual(provPlaintext, legacyPlaintext)) {
+            matchedProvider = provider;
+            break;
+          }
+        } catch {
+          // Skip unreadable sibling provider.
+        }
+      }
+    }
+  }
+
+  const now = Date.now();
+  const targetProvider =
+    matchedProvider ??
+    insertPlannerProvider(db, {
+      id: crypto.randomUUID(),
+      label: 'Gemini Live (migrated)',
+      kind: 'gemini',
+      baseUrl: GEMINI_API_BASE_URL,
+      endpoints: ['openai'],
+      secretCiphertext: legacyCiphertext,
+      allowUnattended: false,
+      sortOrder: nextPlannerProviderSortOrder(db),
+      createdAt: now,
+    });
+
+  const existingModels = readPlannerModels(db, targetProvider.id);
+  let liveModel = existingModels.find((m) => stripModelsPrefix(m.modelId) === legacyModelId);
+  if (liveModel) {
+    if (!plannerModelHasCapability(liveModel, 'live')) {
+      const nextCaps = [...effectivePlannerModelCapabilities(liveModel.capabilities), 'live'] as const;
+      liveModel =
+        updatePlannerModel(db, liveModel.id, { capabilities: [...nextCaps] }) ?? liveModel;
+    }
+  } else {
+    liveModel = insertPlannerModel(db, {
+      id: crypto.randomUUID(),
+      providerId: targetProvider.id,
+      modelId: legacyModelId,
+      label: legacyModelId,
+      supportsEffort: false,
+      defaultEffort: null,
+      capabilities: ['live'],
+      sortOrder: nextPlannerModelSortOrder(db),
+      createdAt: now,
+    });
+  }
+
+  writePlannerGeminiLiveModelId(db, liveModel.id);
+  writeSetting(db, GEMINI_API_KEY_KEY, '');
+  writeSetting(db, PLANNER_GEMINI_LIVE_MIGRATED_KEY, String(now));
+
+  logger?.info(
+    {
+      providerId: targetProvider.id,
+      reusedProvider: Boolean(matchedProvider),
+      modelRowId: liveModel.id,
+      modelId: liveModel.modelId,
+    },
+    'migrated legacy Gemini Live settings into provider catalog',
+  );
+  return true;
+}
 /**
  * The *constrained* endpoint: the only one an ephemeral token opens, and the
  * one that enforces the token's locked setup. Ephemeral tokens exist only in
@@ -166,7 +397,8 @@ export class GeminiLiveService {
 
   constructor(private readonly opts: GeminiLiveServiceOptions) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
-    if (this.hasStoredKey() && opts.encKey === undefined) {
+    const target = resolveGeminiLiveTarget(opts.db, opts.encKey);
+    if (target.hasApiKey && opts.encKey === undefined) {
       opts.logger.warn(
         `${SETTINGS_ENC_KEY_VAR} is not set, so the stored Gemini API key cannot be used. ` +
           'Gemini Live stays unavailable until the key that encrypted it is configured.',
@@ -179,14 +411,14 @@ export class GeminiLiveService {
   }
 
   settings(): GeminiLiveSettingsDto {
-    const hasApiKey = this.hasStoredKey();
-    const decrypts = hasApiKey && this.revealKey() !== null;
+    const target = resolveGeminiLiveTarget(this.opts.db, this.opts.encKey, this.opts.logger);
+    const available = target.apiKey !== null && target.apiKey.length > 0;
     return {
       encryptionAvailable: this.encryptionAvailable,
-      hasApiKey,
-      keyUnreadable: hasApiKey && !decrypts,
-      available: decrypts,
-      model: this.model(),
+      hasApiKey: target.hasApiKey,
+      keyUnreadable: target.keyUnreadable,
+      available,
+      model: target.model,
       voice: readSetting(this.opts.db, GEMINI_LIVE_VOICE_KEY) || null,
       idleMinutes: this.idleMinutes(),
     };
@@ -194,7 +426,8 @@ export class GeminiLiveService {
 
   /** Whether a token could be minted right now. */
   isAvailable(): boolean {
-    return this.revealKey() !== null;
+    const target = resolveGeminiLiveTarget(this.opts.db, this.opts.encKey, this.opts.logger);
+    return target.apiKey !== null && target.apiKey.length > 0;
   }
 
   update(req: UpdateGeminiLiveSettingsRequest): GeminiLiveSettingsDto {
@@ -221,7 +454,7 @@ export class GeminiLiveService {
   }
 
   model(): string {
-    return readSetting(this.opts.db, GEMINI_LIVE_MODEL_KEY) || DEFAULT_GEMINI_LIVE_MODEL;
+    return resolveGeminiLiveTarget(this.opts.db, this.opts.encKey).model;
   }
 
   idleMinutes(): number {
@@ -235,24 +468,26 @@ export class GeminiLiveService {
    * instruction and tool list from the chat's real context.
    */
   async mintToken(input: Omit<GeminiLiveTokenInput, 'model' | 'voice' | 'now'>): Promise<MintedGeminiToken> {
-    const apiKey = this.revealKey();
-    if (apiKey === null) {
+    const target = resolveGeminiLiveTarget(this.opts.db, this.opts.encKey, this.opts.logger);
+    if (target.apiKey === null || target.apiKey.length === 0) {
       throw new GeminiLiveError(
-        this.hasStoredKey()
+        target.keyUnreadable
           ? 'The stored Gemini API key cannot be decrypted. Re-enter it in Settings.'
-          : 'Gemini Live is not configured. Add a Gemini API key in Settings.',
+          : target.source === 'catalog'
+            ? 'The assigned Gemini provider has no API key configured. Add an API key in Settings → Providers & Models.'
+            : 'Gemini Live is not configured. Add a Gemini API key in Settings.',
         'not_configured',
         409,
       );
     }
     const now = Date.now();
-    const settings = this.settings();
-    const body = buildGeminiLiveTokenRequest({ ...input, model: settings.model, voice: settings.voice, now });
+    const voice = readSetting(this.opts.db, GEMINI_LIVE_VOICE_KEY) || null;
+    const body = buildGeminiLiveTokenRequest({ ...input, model: target.model, voice, now });
     let res: Response;
     try {
-      res = await this.fetchImpl(`${GEMINI_API_BASE_URL}/v1alpha/auth_tokens`, {
+      res = await this.fetchImpl(resolveGeminiAuthTokensUrl(target.baseUrl), {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': target.apiKey },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       });
@@ -276,31 +511,10 @@ export class GeminiLiveService {
     }
     return {
       token: name,
-      model: normalizeGeminiModel(settings.model),
+      model: normalizeGeminiModel(target.model),
       expiresAt: now + GEMINI_TOKEN_TTL_MS,
       newSessionExpiresAt: now + GEMINI_TOKEN_NEW_SESSION_TTL_MS,
     };
-  }
-
-  private hasStoredKey(): boolean {
-    return (readSetting(this.opts.db, GEMINI_API_KEY_KEY) ?? '').length > 0;
-  }
-
-  /** Internal only — never reachable through a route. `null` when there is no
-      key or it will not decrypt, rather than throwing, so a rotated
-      encryption key degrades the feature instead of failing requests. */
-  private revealKey(): string | null {
-    const ciphertext = readSetting(this.opts.db, GEMINI_API_KEY_KEY);
-    if (!ciphertext || this.opts.encKey === undefined) return null;
-    try {
-      return decryptSecret(ciphertext, this.opts.encKey);
-    } catch {
-      this.opts.logger.error(
-        `Could not decrypt the stored Gemini API key with the configured ${SETTINGS_ENC_KEY_VAR}. ` +
-          'Re-enter it in Settings to repair it.',
-      );
-      return null;
-    }
   }
 }
 

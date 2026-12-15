@@ -39,6 +39,8 @@ import { deriveGeminiModelCapabilities } from './model-capabilities.js';
 
 const MAX_MODEL_LIST_PAGES = 20;
 const EMBED_TEST_TIMEOUT_MS = 10_000;
+const EMBED_BATCH_TIMEOUT_MS = 30_000;
+const GEMINI_BATCH_EMBED_MAX_REQUESTS = 100;
 const LIVE_TOKEN_TEST_TIMEOUT_MS = 15_000;
 const IMAGE_TEST_TIMEOUT_MS = 60_000;
 const LIST_MODELS_TIMEOUT_MS = 15_000;
@@ -479,6 +481,99 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
       throw new PlannerLlmError('Gemini embedding endpoint returned a malformed embedding.');
     }
     return { embedding: values as number[] };
+  }
+
+  /**
+   * PA-306: Batch-capable native Gemini embeddings for Memory and Notes/Document
+   * semantic search (`:embedContent` for single input, `:batchEmbedContents` for
+   * multiple inputs, chunked to Google's 100-request batch cap).
+   */
+  async embed(
+    model: string,
+    input: string[],
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<{ embeddings: number[][] }> {
+    if (input.length === 0) {
+      return { embeddings: [] };
+    }
+    const timeoutMs =
+      typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : EMBED_BATCH_TIMEOUT_MS;
+    const signal = opts?.signal ?? AbortSignal.timeout(timeoutMs);
+
+    if (input.length === 1) {
+      const { embedding } = await this.embedText(model, input[0]!, signal);
+      return { embeddings: [embedding] };
+    }
+
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const bareModel = stripGeminiModelPrefix(model);
+    const modelResource = `models/${bareModel}`;
+    const url = geminiV1BetaUrl(
+      this.opts.baseUrl,
+      `/models/${encodeURIComponent(bareModel)}:batchEmbedContents`,
+    );
+
+    const allEmbeddings: number[][] = [];
+    for (let offset = 0; offset < input.length; offset += GEMINI_BATCH_EMBED_MAX_REQUESTS) {
+      const slice = input.slice(offset, offset + GEMINI_BATCH_EMBED_MAX_REQUESTS);
+      const sliceSignal = opts?.signal ?? AbortSignal.timeout(timeoutMs);
+      let res: Response;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: this.authHeaders({
+            'content-type': 'application/json',
+            accept: 'application/json',
+          }),
+          body: JSON.stringify({
+            requests: slice.map((text) => ({
+              model: modelResource,
+              content: {
+                parts: [{ text }],
+              },
+            })),
+          }),
+          signal: sliceSignal,
+        });
+      } catch (err) {
+        throw new PlannerLlmError(`Could not reach the Gemini batch embedding endpoint: ${(err as Error).message}`);
+      }
+
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        throw new PlannerLlmError(formatGeminiApiErrorMessage(res.status, bodyText, res.headers), res.status);
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = await res.json();
+      } catch (err) {
+        throw new PlannerLlmError(
+          `Gemini batch embedding endpoint response was not valid JSON: ${(err as Error).message}`,
+        );
+      }
+
+      const rawEmbeddings = (parsed as { embeddings?: unknown })?.embeddings;
+      if (!Array.isArray(rawEmbeddings)) {
+        throw new PlannerLlmError('Gemini batch embedding endpoint response had no "embeddings" array.');
+      }
+      if (rawEmbeddings.length !== slice.length) {
+        throw new PlannerLlmError(
+          `Gemini batch embedding endpoint returned ${rawEmbeddings.length} embeddings for ${slice.length} inputs.`,
+        );
+      }
+      for (const entry of rawEmbeddings) {
+        const values = (entry as { values?: unknown } | null)?.values;
+        if (!Array.isArray(values) || !values.every((v) => typeof v === 'number')) {
+          throw new PlannerLlmError('Gemini batch embedding endpoint returned a malformed embedding.');
+        }
+        allEmbeddings.push(values as number[]);
+      }
+    }
+
+    return { embeddings: allEmbeddings };
   }
 
   /**

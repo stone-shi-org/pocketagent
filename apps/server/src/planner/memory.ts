@@ -127,24 +127,18 @@ export interface PlannerMemoryServiceOptions {
   /** Injectable for tests, so eviction/scoring behaviour is checkable without waiting on the real clock. */
   now?: () => number;
   /**
-   * PA-29: the embedding provider, resolved by whoever constructs this
-   * service (`apps/server/src/app.ts`, from `readPlannerSettings`) — `null`
-   * or omitted when `embeddingBaseUrl`/`embeddingModelId` aren't both set,
-   * which is the expected, common steady state, not an error condition
-   * (exactly like an unconfigured chat LLM endpoint elsewhere in this
-   * codebase). Every embedding-touching code path below (`save`, `search`)
-   * must no-op cleanly — never throw — when this is absent. Resolved once at
-   * construction rather than re-read live on every call (contrast
-   * `PlannerChatService.llmClient`, which re-reads chat settings on every
-   * turn): changing the embedding settings therefore only takes effect for
-   * this service after a restart, a known limitation traded for not having
-   * to thread a `Db` lookup through every `save`/`search` call — the
-   * settings page's own "Test embeddings" button (`routes/planner.ts`)
-   * builds its own client straight from current settings, independent of
-   * this, so testing a change is never blocked on a restart, only *using*
-   * it in a real turn is.
+   * Static embedding client/model snapshot (primarily for unit tests). When
+   * `resolveEmbed` is also supplied, `resolveEmbed` takes precedence so
+   * Settings changes take effect immediately without a server restart.
    */
   embed?: PlannerMemoryEmbedConfig | null;
+  /**
+   * PA-306: Live embedding resolver (`resolveEmbeddingTarget` + `createEmbeddingClient`)
+   * evaluated on every `save()` and `search()` so switching the assigned
+   * embedding model (including native Gemini `gemini-embedding-001`) takes
+   * effect immediately with zero downtime.
+   */
+  resolveEmbed?: () => PlannerMemoryEmbedConfig | null;
   logger?: { warn: (obj: unknown, msg?: string) => void };
 }
 
@@ -153,6 +147,13 @@ export class PlannerMemoryService {
 
   constructor(private readonly opts: PlannerMemoryServiceOptions) {
     this.db = opts.db;
+  }
+
+  private getEmbedConfig(): PlannerMemoryEmbedConfig | null {
+    if (this.opts.resolveEmbed) {
+      return this.opts.resolveEmbed();
+    }
+    return this.opts.embed ?? null;
   }
 
   private now(): number {
@@ -205,7 +206,7 @@ export class PlannerMemoryService {
    * already durably saved by the time this runs).
    */
   private async embedIfConfigured(memoryId: string, content: string): Promise<void> {
-    const embed = this.opts.embed;
+    const embed = this.getEmbedConfig();
     if (!embed) return;
     try {
       const { embeddings } = await embed.client.embed(embed.modelId, [content]);
@@ -270,10 +271,11 @@ export class PlannerMemoryService {
     const candidateLimit = Math.max(limit * 6, 30);
     const hits = searchPlannerMemoriesFts(this.db, workspaceId, queryText, opts.tier, candidateLimit);
     const now = this.now();
-    const queryVector = await this.embedQueryIfConfigured(queryText);
+    const embed = this.getEmbedConfig();
+    const queryVector = await this.embedQueryIfConfigured(queryText, embed);
 
     const ranked = hits
-      .map((hit) => ({ memory: hit.memory, score: this.relevanceFor(hit, queryVector, now) }))
+      .map((hit) => ({ memory: hit.memory, score: this.relevanceFor(hit, queryVector, embed, now) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
 
@@ -287,8 +289,10 @@ export class PlannerMemoryService {
       query itself fails — either way, `relevanceFor` treats every candidate
       as lexical-only, which is exactly this method's pre-existing behaviour
       before this feature. */
-  private async embedQueryIfConfigured(queryText: string): Promise<number[] | null> {
-    const embed = this.opts.embed;
+  private async embedQueryIfConfigured(
+    queryText: string,
+    embed: PlannerMemoryEmbedConfig | null,
+  ): Promise<number[] | null> {
     if (!embed) return null;
     try {
       const { embeddings } = await embed.client.embed(embed.modelId, [queryText]);
@@ -327,11 +331,11 @@ export class PlannerMemoryService {
   private relevanceFor(
     hit: PlannerMemoryFtsHit,
     queryVector: number[] | null,
+    embed: PlannerMemoryEmbedConfig | null,
     now: number,
   ): number {
     const importanceRecency = score(hit.memory, now);
     const textual = -hit.bm25;
-    const embed = this.opts.embed;
     if (queryVector && embed && hit.embedding && hit.embeddingModel === embed.modelId) {
       const cosine = cosineSimilarity(queryVector, decodeEmbedding(hit.embedding));
       const normalizedBm25 = textual / (1 + Math.abs(textual));

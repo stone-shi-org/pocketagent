@@ -331,5 +331,62 @@ describe('json-transfer', () => {
     const res3 = parseExportEnvelope(claudeProv, 'providers-and-models');
     expect(res3.ok).toBe(true);
   });
+
+  it('validates PA-306 providers-and-models exports with new provider kinds, stt/tts capabilities, sampleRateHz, and usage assignments', () => {
+    const bundle = {
+      providers: [
+        {
+          label: 'Google AI Studio',
+          kind: 'gemini',
+          baseUrl: 'https://generativelanguage.googleapis.com',
+          models: [
+            { modelId: 'gemini-embedding-001', label: 'Gemini Embedding 001', capabilities: ['embedding'] },
+            { modelId: 'gemini-2.5-flash-native-audio-preview', label: 'Gemini Live', capabilities: ['live'] },
+          ],
+        },
+        {
+          label: 'Local Live-STT',
+          kind: 'live-stt',
+          baseUrl: 'http://127.0.0.1:8000',
+          models: [
+            { modelId: 'parakeet', label: 'Parakeet', capabilities: ['stt'] },
+            { modelId: 'kokoro', label: 'Kokoro', capabilities: ['tts'], sampleRateHz: 24000 },
+          ],
+        },
+        {
+          label: 'Legacy Audio Server',
+          kind: 'audio-openai',
+          baseUrl: 'http://127.0.0.1:8080/v1',
+          models: [{ modelId: 'whisper-1', label: 'Whisper', capabilities: ['audio'] }],
+        },
+      ],
+      usage: {
+        embedding: { providerLabel: 'Google AI Studio', modelId: 'gemini-embedding-001' },
+        geminiLive: { providerLabel: 'Google AI Studio', modelId: 'gemini-2.5-flash-native-audio-preview' },
+        voiceStt: { providerLabel: 'Local Live-STT', modelId: 'parakeet' },
+        voiceTts: { providerLabel: 'Local Live-STT', modelId: 'kokoro' },
+      },
+      codeAgents: [],
+    };
+
+    const envelope = createExportEnvelope('providers-and-models', bundle, 'pa-306');
+    const parseRes = parseExportEnvelope(envelope, 'providers-and-models');
+    expect(parseRes.ok).toBe(true);
+    if (parseRes.ok) {
+      const data = parseRes.data as {
+        providers: Array<{ kind: string; models: Array<{ capabilities?: string[] | null; sampleRateHz?: number | null }> }>;
+        usage?: { embedding?: { modelId: string }; voiceStt?: { modelId: string }; voiceTts?: { modelId: string }; geminiLive?: { modelId: string } };
+      };
+      expect(data.providers).toHaveLength(3);
+      expect(data.providers[1]!.kind).toBe('live-stt');
+      expect(data.providers[1]!.models[1]!.sampleRateHz).toBe(24000);
+      // Legacy 'audio' normalizes to ['stt', 'tts']
+      expect(data.providers[2]!.models[0]!.capabilities).toEqual(['stt', 'tts']);
+      expect(data.usage?.embedding?.modelId).toBe('gemini-embedding-001');
+      expect(data.usage?.voiceStt?.modelId).toBe('parakeet');
+      expect(data.usage?.voiceTts?.modelId).toBe('kokoro');
+      expect(data.usage?.geminiLive?.modelId).toBe('gemini-2.5-flash-native-audio-preview');
+    }
+  });
 });
 

@@ -154,7 +154,16 @@ export interface LiveSttClient {
   listModels(): Promise<LiveSttModelEntry[]>;
 }
 
-export function createLiveSttClient(rawBaseUrl: string, fetchImpl: typeof fetch = fetch): LiveSttClient {
+export interface LiveSttClientOptions {
+  apiKey?: string | null;
+  sampleRateHz?: number | null;
+}
+
+export function createLiveSttClient(
+  rawBaseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  opts?: LiveSttClientOptions,
+): LiveSttClient {
   // Stripped here, not by the caller: `liveSttUrl` used to be boot-only
   // (`config/index.ts`'s `loadConfig` normalized it once via `new URL(...)`),
   // but is now a live `SETTINGS_FIELDS` entry (PA-20) whose `nullableStr`
@@ -162,8 +171,17 @@ export function createLiveSttClient(rawBaseUrl: string, fetchImpl: typeof fetch 
   // set via the Settings UI would otherwise reach here with a trailing
   // slash intact, producing a double slash against `/v1/audio/...` that
   // this codebase has no evidence live-stt's simple route dispatch
-  // tolerates. Doing it here covers both origins uniformly.
-  const baseUrl = rawBaseUrl.replace(/\/$/, '');
+  // tolerates. Also strips a trailing `/v1` so provider URLs entered with or
+  // without `/v1` never double `/v1/v1`.
+  let baseUrl = rawBaseUrl.trim().replace(/\/+$/, '');
+  if (baseUrl.endsWith('/v1')) {
+    baseUrl = baseUrl.slice(0, -'/v1'.length);
+  }
+  const apiKey = opts?.apiKey?.trim() || null;
+  const authHeaders = (extra?: Record<string, string>): Record<string, string> => ({
+    ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+    ...extra,
+  });
   return {
     async transcribe(pcm16: Buffer, model?: string | null): Promise<TranscriptionResult> {
       const wav = pcm16ToWav(pcm16);
@@ -182,8 +200,10 @@ export function createLiveSttClient(rawBaseUrl: string, fetchImpl: typeof fetch 
 
       let response: Response;
       try {
+        const headers = authHeaders();
         response = await fetchImpl(`${baseUrl}/v1/audio/transcriptions`, {
           method: 'POST',
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
           body: form,
         });
       } catch (err) {
@@ -253,7 +273,7 @@ export function createLiveSttClient(rawBaseUrl: string, fetchImpl: typeof fetch 
       try {
         response = await fetchImpl(`${baseUrl}/v1/audio/speech`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: authHeaders({ 'content-type': 'application/json' }),
           body: JSON.stringify(payload),
         });
       } catch (err) {
@@ -275,14 +295,30 @@ export function createLiveSttClient(rawBaseUrl: string, fetchImpl: typeof fetch 
       }
 
       const arrayBuffer = await response.arrayBuffer();
-      const sampleRateHz = model?.toLowerCase().includes('piper') ? 22050 : TTS_SAMPLE_RATE_HZ;
+      const headerRateRaw =
+        response.headers.get('x-sample-rate') ?? response.headers.get('x-audio-sample-rate');
+      const headerRate = headerRateRaw ? Number(headerRateRaw) : NaN;
+      const sampleRateHz =
+        typeof opts?.sampleRateHz === 'number' &&
+        Number.isInteger(opts.sampleRateHz) &&
+        opts.sampleRateHz > 0
+          ? opts.sampleRateHz
+          : Number.isInteger(headerRate) && headerRate > 0
+            ? headerRate
+            : model?.toLowerCase().includes('piper')
+              ? 22050
+              : TTS_SAMPLE_RATE_HZ;
       return { pcm: Buffer.from(arrayBuffer), sampleRateHz };
     },
 
     async listModels(): Promise<LiveSttModelEntry[]> {
       let response: Response;
       try {
-        response = await fetchImpl(`${baseUrl}/v1/models`);
+        const headers = authHeaders();
+        response = await fetchImpl(
+          `${baseUrl}/v1/models`,
+          Object.keys(headers).length > 0 ? { headers } : undefined,
+        );
       } catch {
         return [];
       }

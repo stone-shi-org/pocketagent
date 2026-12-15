@@ -29,7 +29,11 @@ import {
   PromptImage,
   defaultEndpointsForProviderKind,
   isApiKeyProviderKind,
+  isAudioProviderKind,
+  isFixedEndpointProviderKind,
+  isImageProviderKind,
 } from '@pocketagent/protocol';
+export { isFixedEndpointProviderKind } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import {
   PLANNER_PROVIDERS_KEY_MIGRATED_KEY,
@@ -437,17 +441,6 @@ function toProviderKind(raw: string | null | undefined): PlannerProviderKind {
   if (raw === 'codex-oauth') return 'codex-oauth';
   if (raw === 'antigravity-oauth') return 'antigravity-oauth';
   return 'openai-compatible';
-}
-
-export function isFixedEndpointProviderKind(kind: PlannerProviderKind): boolean {
-  return (
-    kind === 'openai' ||
-    kind === 'anthropic' ||
-    kind === 'gemini' ||
-    kind === 'live-stt' ||
-    kind === 'audio-openai' ||
-    kind === 'image-openai'
-  );
 }
 
 function parseProviderEndpoints(
@@ -938,7 +931,12 @@ export function readPlannerProvider(db: Db, id: string): PlannerProviderRow | nu
 }
 
 export function readDefaultOrFirstPlannerProvider(db: Db): PlannerProviderRow | null {
-  return readPlannerProvider(db, DEFAULT_PLANNER_PROVIDER_ID) ?? readPlannerProviders(db)[0] ?? null;
+  const explicitDefault = readPlannerProvider(db, DEFAULT_PLANNER_PROVIDER_ID);
+  if (explicitDefault) return explicitDefault;
+  const providers = readPlannerProviders(db);
+  return (
+    providers.find((p) => !isAudioProviderKind(p.kind) && !isImageProviderKind(p.kind)) ?? null
+  );
 }
 
 export function nextPlannerProviderSortOrder(db: Db): number {
@@ -1976,6 +1974,16 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
   const defaultProvider = readDefaultOrFirstPlannerProvider(db);
   const legacyBaseUrl = readSetting(db, PLANNER_LLM_BASE_URL_KEY) || null;
   const legacyHasKey = (readSetting(db, PLANNER_LLM_API_KEY_KEY) ?? '').length > 0;
+  const embeddingModelRowId = readSetting(db, PLANNER_EMBEDDING_MODEL_ROW_ID_KEY) || null;
+  const assignedEmbeddingModel = embeddingModelRowId
+    ? readPlannerModelById(db, embeddingModelRowId)
+    : null;
+  const assignedEmbeddingProvider = assignedEmbeddingModel
+    ? readPlannerProvider(db, assignedEmbeddingModel.providerId)
+    : null;
+  const legacyEmbeddingBaseUrl = readSetting(db, PLANNER_EMBEDDING_BASE_URL_KEY) || null;
+  const legacyEmbeddingHasKey = (readSetting(db, PLANNER_EMBEDDING_API_KEY_KEY) ?? '').length > 0;
+  const legacyEmbeddingModelId = readSetting(db, PLANNER_EMBEDDING_MODEL_ID_KEY) || null;
   return {
     baseUrl: defaultProvider ? defaultProvider.baseUrl || null : legacyBaseUrl,
     hasApiKey: defaultProvider
@@ -1983,9 +1991,15 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
       : legacyHasKey,
     yoloEnabled: readSetting(db, PLANNER_YOLO_ENABLED_KEY) === '1',
     lastModelId: readSetting(db, PLANNER_LAST_MODEL_ID_KEY) || null,
-    embeddingBaseUrl: readSetting(db, PLANNER_EMBEDDING_BASE_URL_KEY) || null,
-    embeddingHasApiKey: (readSetting(db, PLANNER_EMBEDDING_API_KEY_KEY) ?? '').length > 0,
-    embeddingModelId: readSetting(db, PLANNER_EMBEDDING_MODEL_ID_KEY) || null,
+    embeddingBaseUrl: assignedEmbeddingProvider
+      ? assignedEmbeddingProvider.baseUrl || null
+      : legacyEmbeddingBaseUrl,
+    embeddingHasApiKey: assignedEmbeddingProvider
+      ? (assignedEmbeddingProvider.secretCiphertext !== null &&
+          assignedEmbeddingProvider.secretCiphertext.length > 0) ||
+        legacyEmbeddingHasKey
+      : legacyEmbeddingHasKey,
+    embeddingModelId: assignedEmbeddingModel ? assignedEmbeddingModel.modelId : legacyEmbeddingModelId,
     webSearchEnabled: readSetting(db, PLANNER_WEB_SEARCH_ENABLED_KEY) === '1',
     webSearchBaseUrl: readSetting(db, PLANNER_WEB_SEARCH_BASE_URL_KEY) || null,
     webSearchHasApiKey: (readSetting(db, PLANNER_WEB_SEARCH_API_KEY_KEY) ?? '').length > 0,

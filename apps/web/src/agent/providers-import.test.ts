@@ -199,6 +199,65 @@ describe('ProvidersImporter', () => {
     ]);
     expect(imp.report).toMatchObject({ providersCreated: 1, modelsCreated: 2, warnings: [] });
   });
+
+  it('imports live-stt / audio-openai providers without endpoints and resolves usage refs via findModelRowId (PA-306)', async () => {
+    const createdProviders: unknown[] = [];
+    const { api: baseApi } = fakeApi();
+    const api: ProvidersImportApi = {
+      ...baseApi,
+      createPlannerProvider: async (b) => {
+        createdProviders.push(b);
+        return {
+          id: 'p-live',
+          label: b.label,
+          kind: b.kind ?? 'live-stt',
+          baseUrl: b.baseUrl ?? '',
+          hasApiKey: false,
+          keyUnreadable: false,
+          allowUnattended: false,
+          sortOrder: 0,
+          createdAt: 0,
+          lastTestedAt: null,
+          lastError: null,
+        };
+      },
+      createPlannerModel: async (b) => ({
+        id: `m-${b.modelId}`,
+        providerId: b.providerId ?? 'p-live',
+        modelId: b.modelId,
+        label: b.label,
+        sortOrder: 0,
+        createdAt: 0,
+        supportsEffort: false,
+        defaultEffort: null,
+        capabilities: b.capabilities ?? null,
+        sampleRateHz: b.sampleRateHz ?? null,
+      }),
+    };
+    const imp = new ProvidersImporter(api, [], [], []);
+    await imp.importProvider({
+      label: 'Local Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://127.0.0.1:8000',
+      allowUnattended: false,
+      endpoints: ['openai'],
+      models: [
+        { modelId: 'parakeet', label: 'Parakeet', capabilities: ['stt'] },
+        { modelId: 'kokoro', label: 'Kokoro', capabilities: ['tts'], sampleRateHz: 24000 },
+      ],
+    });
+    expect(createdProviders).toEqual([
+      {
+        label: 'Local Live-STT',
+        kind: 'live-stt',
+        baseUrl: 'http://127.0.0.1:8000',
+        allowUnattended: false,
+      },
+    ]);
+    expect(imp.findModelRowId({ providerLabel: 'Local Live-STT', modelId: 'parakeet' })).toBe('m-parakeet');
+    expect(imp.findModelRowId({ providerLabel: 'Local Live-STT', modelId: 'kokoro' })).toBe('m-kokoro');
+    expect(imp.findModelRowId({ providerLabel: 'Local Live-STT', modelId: 'missing' })).toBeNull();
+  });
 });
 
 describe('helpers', () => {

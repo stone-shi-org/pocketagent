@@ -119,7 +119,11 @@ import {
 } from './usage/index.js';
 import { CronService } from './cron/index.js';
 import { DurableTurnsService } from './runs/durable-turns.js';
-import { createLiveSttClient } from './voice/live-stt-client.js';
+import {
+  createVoiceProviderClient,
+  migrateLegacyVoiceSettings,
+  resolveVoiceTtsTarget,
+} from './voice/voice-provider-client.js';
 import { VoiceTtsService } from './voice/tts-service.js';
 import { authRoutes } from './routes/auth.js';
 import { cronRoutes } from './routes/cron.js';
@@ -148,7 +152,12 @@ import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
 import { HolderService, type HolderServiceOptions } from './holder/index.js';
-import { GeminiLiveService } from './planner/gemini-live.js';
+import { GeminiLiveService, migrateLegacyGeminiLiveSettings } from './planner/gemini-live.js';
+import {
+  createEmbeddingClient,
+  migrateLegacyEmbeddingSettings,
+  resolveEmbeddingTarget,
+} from './planner/embeddings.js';
 import { TelegramBotStore } from './telegram/bots-store.js';
 import { TelegramLinksStore } from './telegram/links-store.js';
 import { TelegramBridge } from './telegram/bridge.js';
@@ -161,8 +170,6 @@ import { PlannerWorkspaceRegistry } from './planner/workspaces.js';
 import {
   createPlannerWorkspaceStore,
   migrateLegacyPlannerSettings,
-  readPlannerSettings,
-  revealPlannerEmbeddingApiKey,
 } from './planner/store.js';
 import { PlannerChatService } from './planner/chats.js';
 import { DocWorkspaceService, type DocWorkspaceServiceOptions } from './doc-workspaces/index.js';
@@ -183,12 +190,11 @@ import { ClipartService } from './clipart/index.js';
 import { ClipartRemoteService, type ClipartRemoteServiceOptions } from './clipart/remote-sources.js';
 import { clipartRoutes } from './routes/clipart.js';
 import type { HealthResponse, QueuedRunSummary } from '@pocketagent/protocol';
-import { PlannerMemoryService, type PlannerMemoryEmbedConfig } from './planner/memory.js';
+import { PlannerMemoryService } from './planner/memory.js';
 import { SkillRegistryService, resolvePlannerSkillsRoot, seedDefaultSkills } from './planner/skills.js';
 import { PageWatchService } from './page-watch/service.js';
 import { pageWatchRoutes } from './routes/page-watch.js';
 import { McpRegistryService } from './planner/mcp/registry-service.js';
-import { PlannerLlmClient } from './planner/llm-client.js';
 import { MemoryConsolidationService } from './planner/memory-consolidation.js';
 import type { PocketContext } from './types.js';
 import { PromptQueueService } from './sessions/prompt-queue.js';
@@ -758,6 +764,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // `default` row in `planner_providers`, deferring the key encryption if
   // `POCKETAGENT_SETTINGS_ENC_KEY` is not yet set (PA-28 deferral rule).
   migrateLegacyPlannerSettings(db, config.settingsEncKey, app.log);
+  // PA-306: zero-downtime boot migrations for legacy Embeddings, Gemini Live,
+  // and Live-STT settings into the Provider + Model catalog & usage pointers.
+  migrateLegacyEmbeddingSettings(db, config.settingsEncKey, app.log);
+  migrateLegacyGeminiLiveSettings(db, config.settingsEncKey, app.log);
+  migrateLegacyVoiceSettings(db, config, app.log);
 
   const backend = createBackend({
     id: config.backend,
@@ -885,31 +896,25 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     );
   }
 
-  // PA-29: the memory system. Constructed before `plannerChats` because that
-  // service's turn loop (rolling-window fold, pre-turn ranking) and its
-  // `memory_save`/`memory_search` tools both need it.
-  //
-  // The embedding provider is resolved once, here, from whatever is
-  // configured at boot — see `PlannerMemoryServiceOptions.embed`'s own doc
-  // comment for why this is a construction-time snapshot rather than a live
-  // read like the chat LLM endpoint's own settings, and for the restart
-  // caveat that trade-off implies. `null` (both settings unconfigured, or
-  // only one of the two) leaves every embedding-touching path a no-op, the
-  // same "unconfigured is a normal steady state" posture the chat LLM
-  // endpoint itself already has when nothing has been set yet.
-  const plannerSettingsAtBoot = readPlannerSettings(db);
-  const embeddingConfig: PlannerMemoryEmbedConfig | null =
-    plannerSettingsAtBoot.embeddingBaseUrl && plannerSettingsAtBoot.embeddingModelId
-      ? {
-          client: new PlannerLlmClient({
-            baseUrl: plannerSettingsAtBoot.embeddingBaseUrl,
-            apiKey: revealPlannerEmbeddingApiKey(db),
-            ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
-          }),
-          modelId: plannerSettingsAtBoot.embeddingModelId,
-        }
-      : null;
-  const plannerMemory = new PlannerMemoryService({ db, embed: embeddingConfig, logger: app.log });
+  // PA-29 / PA-306: the memory system. Constructed before `plannerChats`
+  // because that service's turn loop (rolling-window fold, pre-turn ranking)
+  // and its `memory_save`/`memory_search` tools both need it. Resolves the
+  // unified embedding target live on every save/search so switching models
+  // (including native Gemini `gemini-embedding-001`) takes effect immediately.
+  const plannerMemory = new PlannerMemoryService({
+    db,
+    resolveEmbed: () => {
+      const target = resolveEmbeddingTarget(db, config.settingsEncKey);
+      if (!target) return null;
+      return {
+        client: createEmbeddingClient(target, {
+          ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
+        }),
+        modelId: target.modelId,
+      };
+    },
+    logger: app.log,
+  });
 
   // PA-37: MCP registries. Constructed before `plannerChats` for the same
   // reason `plannerMemory` is — the turn loop's tool catalog
@@ -957,6 +962,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     enableWatchers: options.enableDocWorkspaceWatchers ?? true,
     ...(options.docWorkspaceWatcherOptions ? { watcherOptions: options.docWorkspaceWatcherOptions } : {}),
     ...(options.plannerLlmFetch ? { llmFetch: options.plannerLlmFetch } : {}),
+    ...(config.settingsEncKey ? { settingsEncKey: config.settingsEncKey } : {}),
   });
 
   const notesVaults = new NotesVaultService({
@@ -1297,20 +1303,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
   plannerChats.setPageWatchChatChecker((chatId) => pageWatch.isWatchChat(chatId));
 
-  // PA-20 Phase 3: one instance, shared across every session — it looks up
-  // `sessions.isVoiceModeEnabled` live rather than caching it, so a toggle
-  // takes effect on the very next event with no extra wiring. The client
-  // getter is the same shape as `getCodeServerBaseUrl` above: `liveSttUrl`
-  // is a live `SETTINGS_FIELDS` entry (per user feedback that this belongs
-  // in Settings, not `POCKETAGENT_LIVE_STT_URL`), so re-reading
-  // `config.liveSttUrl` on every call — rather than resolving it once here
-  // — is what makes a `PATCH /api/settings` take effect immediately. `null`
-  // when unset means every call is a no-op — see `VoiceTtsService.isConfigured()`.
+  // PA-20 Phase 3 / PA-306: one instance, shared across every session — reads
+  // `sessions.isVoiceModeEnabled` and resolves the assigned `voiceTtsModelId`
+  // (falling back to legacy `liveSttUrl`) live on every turn/sentence so both
+  // `live-stt` and OpenAI-compatible audio providers work without restart.
   const voiceTts = new VoiceTtsService(
-    () => (config.liveSttUrl ? createLiveSttClient(config.liveSttUrl) : null),
+    () => {
+      const target = resolveVoiceTtsTarget(db, config.settingsEncKey, config);
+      return target ? createVoiceProviderClient(target) : null;
+    },
     (sessionId) => sessions.isVoiceModeEnabled(sessionId),
     app.log,
-    () => config.liveSttTtsModel,
   );
   sessions.setVoiceTts(voiceTts);
 

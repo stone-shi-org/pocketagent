@@ -813,8 +813,49 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
         exportPlannerProviderPayload(p, currentModels, { allowSubscription: true }),
       );
 
+      const providerLabelById = new Map(currentProviders.map((p) => [p.id, p.label]));
+      const usageRefFor = (rowId: string | null | undefined) => {
+        if (!rowId) return undefined;
+        const model = currentModels.find((m) => m.id === rowId);
+        if (!model) return undefined;
+        const providerLabel = providerLabelById.get(model.providerId);
+        return {
+          ...(providerLabel ? { providerLabel } : {}),
+          modelId: model.modelId,
+        };
+      };
+      const usageEntries = plannerSettings
+        ? {
+            ...(usageRefFor(plannerSettings.embeddingModelRowId)
+              ? { embedding: usageRefFor(plannerSettings.embeddingModelRowId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.voiceSttModelId)
+              ? { voiceStt: usageRefFor(plannerSettings.voiceSttModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.voiceTtsModelId)
+              ? { voiceTts: usageRefFor(plannerSettings.voiceTtsModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.geminiLiveModelId)
+              ? { geminiLive: usageRefFor(plannerSettings.geminiLiveModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.titleModelId)
+              ? { title: usageRefFor(plannerSettings.titleModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.handwritingModelId)
+              ? { handwriting: usageRefFor(plannerSettings.handwritingModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.stickerImageModelId)
+              ? { stickerImage: usageRefFor(plannerSettings.stickerImageModelId) }
+              : {}),
+            ...(usageRefFor(plannerSettings.autocompleteModelId)
+              ? { autocomplete: usageRefFor(plannerSettings.autocompleteModelId) }
+              : {}),
+          }
+        : {};
+      const usageData = Object.keys(usageEntries).length > 0 ? usageEntries : undefined;
+
       const embeddingsData =
-        plannerSettings?.embeddingBaseUrl || plannerSettings?.embeddingModelId
+        !usageData?.embedding && (plannerSettings?.embeddingBaseUrl || plannerSettings?.embeddingModelId)
           ? {
               baseUrl: plannerSettings.embeddingBaseUrl || null,
               modelId: plannerSettings.embeddingModelId || null,
@@ -823,9 +864,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
 
       const voiceData = runtimeSettings
         ? {
-            liveSttUrl: runtimeSettings.liveSttUrl || undefined,
-            liveSttModel: runtimeSettings.liveSttModel || undefined,
-            liveSttTtsModel: runtimeSettings.liveSttTtsModel || undefined,
+            ...(!usageData?.voiceStt && !usageData?.voiceTts
+              ? {
+                  liveSttUrl: runtimeSettings.liveSttUrl || undefined,
+                  liveSttModel: runtimeSettings.liveSttModel || undefined,
+                  liveSttTtsModel: runtimeSettings.liveSttTtsModel || undefined,
+                }
+              : {}),
             voiceTurnSensitivity: runtimeSettings.voiceTurnSensitivity,
             voiceTurnSilenceMs: runtimeSettings.voiceTurnSilenceMs,
             voiceSpokenSummaryEnabled: runtimeSettings.voiceSpokenSummaryEnabled,
@@ -844,6 +889,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
 
       const payload: ProvidersAndModelsExportData = {
         providers: exportedProviders,
+        ...(usageData ? { usage: usageData } : {}),
         ...(embeddingsData ? { embeddings: embeddingsData } : {}),
         ...(voiceData ? { voice: voiceData } : {}),
         codeAgents: codeAgentsData,
@@ -900,8 +946,56 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             // 1. Providers and models, then code agents (which hang off a provider).
             for (const prov of bundle.providers ?? []) await importer.importProvider(prov);
 
-            // 2. Embeddings
-            if (bundle.embeddings && (bundle.embeddings.baseUrl || bundle.embeddings.modelId)) {
+            // 1b. PA-306: Usage assignments (resolved against imported/existing catalog rows).
+            if (bundle.usage) {
+              const usage = bundle.usage;
+              const usagePatch: Record<string, string | null> = {};
+              const mapUsage = (
+                ref: { providerLabel?: string; modelId: string } | null | undefined,
+                field: string,
+              ) => {
+                if (ref === undefined) return;
+                if (ref === null) {
+                  usagePatch[field] = null;
+                  return;
+                }
+                const rowId = importer.findModelRowId(ref);
+                if (rowId) {
+                  usagePatch[field] = rowId;
+                } else {
+                  importer.report.warnings.push(
+                    `Usage (${field}): model "${ref.modelId}" was not found after import.`,
+                  );
+                }
+              };
+              mapUsage(usage.embedding, 'embeddingModelRowId');
+              mapUsage(usage.voiceStt, 'voiceSttModelId');
+              mapUsage(usage.voiceTts, 'voiceTtsModelId');
+              mapUsage(usage.geminiLive, 'geminiLiveModelId');
+              mapUsage(usage.title, 'titleModelId');
+              mapUsage(usage.handwriting, 'handwritingModelId');
+              mapUsage(usage.stickerImage, 'stickerImageModelId');
+              mapUsage(usage.autocomplete, 'autocompleteModelId');
+              if (Object.keys(usagePatch).length > 0) {
+                const appliedUsage = await attempt('Usage assignments', async () => {
+                  await api.updatePlannerSettings(usagePatch);
+                });
+                if (appliedUsage) {
+                  if ('embeddingModelRowId' in usagePatch) importedEmbeddings = true;
+                  if ('voiceSttModelId' in usagePatch || 'voiceTtsModelId' in usagePatch) {
+                    importedVoice = true;
+                  }
+                  if ('geminiLiveModelId' in usagePatch) importedGeminiLive = true;
+                }
+              }
+            }
+
+            // 2. Legacy Embeddings fallback (for older exports without `usage.embedding`)
+            if (
+              !bundle.usage?.embedding &&
+              bundle.embeddings &&
+              (bundle.embeddings.baseUrl || bundle.embeddings.modelId)
+            ) {
               const embeddings = bundle.embeddings;
               importedEmbeddings = await attempt('Embeddings', async () => {
                 await api.updatePlannerSettings({
@@ -911,19 +1005,28 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               });
             }
 
-            // 3. Voice (TTS / STT)
+            // 3. Voice (TTS / STT & tuning)
             if (bundle.voice) {
               const voice = bundle.voice;
-              importedVoice = await attempt('Voice', async () => {
-                await api.updateSettings({
-                  ...(voice.liveSttUrl !== undefined ? { liveSttUrl: voice.liveSttUrl } : {}),
-                  ...(voice.liveSttModel !== undefined ? { liveSttModel: voice.liveSttModel } : {}),
-                  ...(voice.liveSttTtsModel !== undefined ? { liveSttTtsModel: voice.liveSttTtsModel } : {}),
-                  ...(voice.voiceTurnSensitivity !== undefined ? { voiceTurnSensitivity: voice.voiceTurnSensitivity } : {}),
-                  ...(voice.voiceTurnSilenceMs !== undefined ? { voiceTurnSilenceMs: voice.voiceTurnSilenceMs } : {}),
-                  ...(voice.voiceSpokenSummaryEnabled !== undefined ? { voiceSpokenSummaryEnabled: voice.voiceSpokenSummaryEnabled } : {}),
+              const voicePatch: Record<string, unknown> = {
+                ...(!bundle.usage?.voiceStt && !bundle.usage?.voiceTts && voice.liveSttUrl !== undefined
+                  ? { liveSttUrl: voice.liveSttUrl }
+                  : {}),
+                ...(!bundle.usage?.voiceStt && voice.liveSttModel !== undefined
+                  ? { liveSttModel: voice.liveSttModel }
+                  : {}),
+                ...(!bundle.usage?.voiceTts && voice.liveSttTtsModel !== undefined
+                  ? { liveSttTtsModel: voice.liveSttTtsModel }
+                  : {}),
+                ...(voice.voiceTurnSensitivity !== undefined ? { voiceTurnSensitivity: voice.voiceTurnSensitivity } : {}),
+                ...(voice.voiceTurnSilenceMs !== undefined ? { voiceTurnSilenceMs: voice.voiceTurnSilenceMs } : {}),
+                ...(voice.voiceSpokenSummaryEnabled !== undefined ? { voiceSpokenSummaryEnabled: voice.voiceSpokenSummaryEnabled } : {}),
+              };
+              if (Object.keys(voicePatch).length > 0) {
+                importedVoice = await attempt('Voice', async () => {
+                  await api.updateSettings(voicePatch);
                 });
-              });
+              }
             }
 
             // 4. Code agents (Custom Claude providers)
@@ -934,7 +1037,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             if (live && (live.model || live.voice !== undefined || live.idleMinutes !== undefined)) {
               importedGeminiLive = await attempt('Gemini Live', async () => {
                 await api.updateGeminiLiveSettings({
-                  ...(live.model ? { model: live.model } : {}),
+                  ...(!bundle.usage?.geminiLive && live.model ? { model: live.model } : {}),
                   ...(live.voice !== undefined ? { voice: live.voice } : {}),
                   ...(live.idleMinutes !== undefined ? { idleMinutes: live.idleMinutes } : {}),
                 });

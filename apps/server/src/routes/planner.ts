@@ -121,7 +121,8 @@ import {
   startCodexDeviceFlow,
 } from '../planner/codex-oauth.js';
 import { GEMINI_LIVE_WS_URL, GeminiLiveError } from '../planner/gemini-live.js';
-import { PlannerLlmClient, PlannerLlmError } from '../planner/llm-client.js';
+import { PlannerLlmError } from '../planner/llm-client.js';
+import { createEmbeddingClient, resolveEmbeddingTarget } from '../planner/embeddings.js';
 import {
   GET_EPIC_LEDGER_TOOL_NAME,
   GET_REVIEW_LOOP_TOOL_NAME,
@@ -137,7 +138,10 @@ import { AttachmentError } from '../attachments/index.js';
 import { ARTIFACT_CSP } from '../security-headers.js';
 import { isContained, WorkspaceError } from '../workspaces/index.js';
 import { treeRootOf } from '../git/worktree-paths.js';
-import { createLiveSttClient } from '../voice/live-stt-client.js';
+import {
+  createVoiceProviderClient,
+  resolveVoiceTtsTarget,
+} from '../voice/voice-provider-client.js';
 import { SpokenTextPipeline } from '../voice/spoken-text-pipeline.js';
 import { TurnTtsPump } from '../voice/turn-tts-pump.js';
 import type { Config } from '../config/index.js';
@@ -346,6 +350,7 @@ async function streamPlannerEvents(
   options?: {
     voiceMode?: boolean;
     config?: Config;
+    db?: Db;
     ttsTimeoutMs?: number;
   },
 ): Promise<void> {
@@ -363,14 +368,31 @@ async function streamPlannerEvents(
   // writer would change behaviour this path has shipped and been tested with.
   const stream = openSseStream(request, reply);
 
-  const liveSttUrl = options?.config?.liveSttUrl;
-  const useTts = Boolean(options?.voiceMode && liveSttUrl);
+  const ttsTarget = options?.voiceMode
+    ? options.db
+      ? resolveVoiceTtsTarget(options.db, options.config?.settingsEncKey, options.config)
+      : options.config?.liveSttUrl
+        ? {
+            source: 'legacy' as const,
+            providerId: null,
+            providerKind: 'live-stt' as const,
+            providerLabel: null,
+            modelRowId: null,
+            baseUrl: options.config.liveSttUrl,
+            modelId: options.config.liveSttTtsModel ?? null,
+            apiKey: null,
+            keyError: null,
+            sampleRateHz: null,
+          }
+        : null
+    : null;
+  const useTts = Boolean(options?.voiceMode && ttsTarget);
   let pipeline: SpokenTextPipeline | null = null;
   let pump: TurnTtsPump | null = null;
   let pumpFinishPromise: Promise<void> | null = null;
 
-  if (useTts && liveSttUrl) {
-    const client = createLiveSttClient(liveSttUrl);
+  if (useTts && ttsTarget) {
+    const client = createVoiceProviderClient(ttsTarget);
     pipeline = new SpokenTextPipeline();
     let resolveFinish: () => void = () => {};
     pumpFinishPromise = new Promise<void>((resolve) => {
@@ -378,7 +400,7 @@ async function streamPlannerEvents(
     });
     pump = new TurnTtsPump(
       crypto.randomUUID(),
-      (sentence) => client.synthesize(sentence, options.config?.liveSttTtsModel),
+      (sentence) => client.synthesize(sentence),
       (chunk) => {
         if (!chunk.done) {
           // A chunk that misses the stream is the one TTS failure with no
@@ -900,6 +922,11 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
             writePlannerAutocompleteModelLatencyMs(db, null);
           }
         }
+        const activeEmbId = readPlannerSettings(db).embeddingModelRowId;
+        const activeEmbModel = activeEmbId ? readPlannerModelById(db, activeEmbId) : null;
+        if (activeEmbModel && activeEmbModel.providerId === id) {
+          app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+        }
       }
       auditConfigChange(request, 'planner provider updated', {
         provider: id,
@@ -1159,9 +1186,14 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
 
   app.delete('/api/planner/providers/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const prevEmbId = readPlannerSettings(app.pocket.db).embeddingModelRowId;
+    const prevEmbModel = prevEmbId ? readPlannerModelById(app.pocket.db, prevEmbId) : null;
     const removed = deletePlannerProvider(app.pocket.db, id);
     if (!removed) return notFound(reply, 'Provider not found.');
     app.pocket.promptAutocomplete.invalidateProvider(id);
+    if (prevEmbModel && prevEmbModel.providerId === id) {
+      app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+    }
     auditConfigChange(request, 'planner provider deleted', { provider: id });
     return reply.code(204).send();
   });
@@ -1247,6 +1279,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const updated = updatePlannerModel(app.pocket.db, id, parsed.data);
     if (!updated) return notFound(reply, 'Model not found.');
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
+    if (
+      parsed.data.capabilities !== undefined &&
+      readPlannerSettings(app.pocket.db).embeddingModelRowId === id
+    ) {
+      app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+    }
     auditConfigChange(request, 'planner model updated in the catalog', {
       model: id,
       fields: Object.keys(parsed.data),
@@ -1263,11 +1301,15 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/api/planner/models', async (request, reply) => {
     const { providerId } = (request.query ?? {}) as { providerId?: string };
     const scopedProvider = providerId && providerId.length > 0 ? providerId : undefined;
+    const prevEmbId = readPlannerSettings(app.pocket.db).embeddingModelRowId;
     const removed = deleteAllPlannerModels(app.pocket.db, scopedProvider);
     if (scopedProvider) {
       app.pocket.promptAutocomplete.invalidateProvider(scopedProvider);
     } else {
       app.pocket.promptAutocomplete.invalidateAll();
+    }
+    if (prevEmbId && readPlannerSettings(app.pocket.db).embeddingModelRowId !== prevEmbId) {
+      app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
     }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     app.log.info({ removed, providerId: providerId ?? null }, 'planner model catalog emptied');
@@ -1277,10 +1319,14 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/api/planner/models/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
     const existingModel = readPlannerModelById(app.pocket.db, id);
+    const prevEmbId = readPlannerSettings(app.pocket.db).embeddingModelRowId;
     const removed = deletePlannerModel(app.pocket.db, id);
     if (!removed) return notFound(reply, 'Model not found.');
     if (existingModel) {
       app.pocket.promptAutocomplete.invalidateProvider(existingModel.providerId);
+    }
+    if (prevEmbId === id) {
+      app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
     }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     return reply.code(204).send();
@@ -1688,25 +1734,23 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
    * common outcome, not a server error.
    */
   app.post('/api/planner/settings/embeddings/test', async (_request, reply) => {
-    const { db } = app.pocket;
-    const settings = readPlannerSettings(db);
+    const { db, config } = app.pocket;
+    const target = resolveEmbeddingTarget(db, config.settingsEncKey);
     const startedAt = Date.now();
-    if (!settings.embeddingBaseUrl || !settings.embeddingModelId) {
+    if (!target) {
       const response: TestPlannerEmbeddingResponse = {
         ok: false,
-        message: 'Embeddings are not configured yet — set a base URL and a model id first.',
+        message: 'Embeddings are not configured yet — assign an embedding model or set a base URL and model id first.',
         dims: 0,
         latencyMs: 0,
       };
       return noStore(reply).send(response);
     }
-    const client = new PlannerLlmClient({
-      baseUrl: settings.embeddingBaseUrl,
-      apiKey: revealPlannerEmbeddingApiKey(db),
+    const client = createEmbeddingClient(target, {
       ...(app.pocket.plannerLlmFetch ? { fetchImpl: app.pocket.plannerLlmFetch } : {}),
     });
     try {
-      const { embeddings } = await client.embed(settings.embeddingModelId, ['ok']);
+      const { embeddings } = await client.embed(target.modelId, ['ok']);
       const dims = embeddings[0]?.length ?? 0;
       const response: TestPlannerEmbeddingResponse = {
         ok: true,
@@ -2462,6 +2506,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     await streamPlannerEvents(request, reply, generator, {
       voiceMode: parsed.data.voiceMode,
       config: app.pocket.config,
+      db: app.pocket.db,
     });
   });
 

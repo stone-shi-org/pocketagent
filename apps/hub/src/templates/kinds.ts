@@ -1,7 +1,9 @@
 import {
+  isFixedEndpointProviderKind,
   isMcpRegistryBundle,
   mcpRegistriesFromPayload,
   type HubTemplatePayload,
+  type PlannerProviderUsageAssignments,
   type ProvisioningItem,
 } from '@pocketagent/protocol';
 
@@ -412,6 +414,7 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
     case 'planner-provider': {
       const p = spec.payload;
       const trimmedApiKey = secrets.apiKey?.trim();
+      const sendEndpoints = Boolean(p.endpoints && !isFixedEndpointProviderKind(p.kind));
       // A blank optional key is *omitted* rather than sent as an empty string:
       // the backend treats an omitted or blank `apiKey` on PATCH as "keep the
       // stored key" (`clearApiKey: true` is required to wipe it), so a template
@@ -421,17 +424,33 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
         label: p.label,
         kind: p.kind,
         baseUrl: p.baseUrl,
-        ...(p.endpoints && p.kind !== 'gemini' ? { endpoints: p.endpoints } : {}),
+        ...(sendEndpoints ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
       };
       const updateBody: Record<string, unknown> = {
         label: p.label,
         baseUrl: p.baseUrl,
-        ...(p.endpoints && p.kind !== 'gemini' ? { endpoints: p.endpoints } : {}),
+        ...(sendEndpoints ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
       };
+      const usageEntries = p.usageAssignments
+        ? (
+            [
+              ['embeddingModelId', 'embeddingModelRowId'],
+              ['voiceSttModelId', 'voiceSttModelId'],
+              ['voiceTtsModelId', 'voiceTtsModelId'],
+              ['geminiLiveModelId', 'geminiLiveModelId'],
+              ['titleModelId', 'titleModelId'],
+              ['handwritingModelId', 'handwritingModelId'],
+              ['stickerImageModelId', 'stickerImageModelId'],
+              ['autocompleteModelId', 'autocompleteModelId'],
+            ] as ReadonlyArray<readonly [keyof PlannerProviderUsageAssignments, string]>
+          ).filter(([key]) => p.usageAssignments?.[key] !== undefined)
+        : [];
+      const hasUsageAssignments = usageEntries.length > 0;
+
       return {
         collectionPath: '/api/planner/providers',
         existingIds: (b) => idsFrom(b, 'providers'),
@@ -469,13 +488,191 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
                   call: {
                     method: 'POST' as const,
                     path: '/api/planner/models',
-                    // PA-122 / PA-148: every optional model setting the template
-                    // carries, tagged with this provider's remote id.
+                    // PA-122 / PA-148 / PA-306: every optional model setting the template
+                    // carries (including `capabilities` and `sampleRateHz`), tagged with
+                    // this provider's remote id.
                     body: { ...model, providerId: remoteId },
                   },
                 })),
               ],
         singletonRemoteId: null,
+        ...(hasUsageAssignments
+          ? {
+              executeWrite: async (outcome, existingRemoteId, call, hostLabel) => {
+                const items: ProvisioningItem[] = [];
+                let providerId = existingRemoteId;
+                const readErr = (res: BackendCallResult): string => {
+                  const why = (res.body as { error?: { message?: unknown } } | null)?.error?.message;
+                  return typeof why === 'string' && why.length > 0 ? why : `HTTP ${res.status}`;
+                };
+
+                if (outcome === 'provisioned') {
+                  const created = await call({
+                    method: 'POST',
+                    path: '/api/planner/providers',
+                    body: createBody,
+                  });
+                  if (created.transportError !== null) {
+                    return {
+                      ok: false,
+                      error: `Could not reach ${hostLabel}: ${created.transportError}`,
+                      remoteId: null,
+                      items,
+                    };
+                  }
+                  if (!created.ok) {
+                    return {
+                      ok: false,
+                      error: `${hostLabel} refused to create it: ${readErr(created)}`,
+                      remoteId: null,
+                      items,
+                    };
+                  }
+                  const createdId = (created.body as { id?: unknown } | null)?.id;
+                  if (typeof createdId !== 'string') {
+                    return {
+                      ok: false,
+                      error: `${hostLabel} created it but answered without an id, so this Hub cannot track it.`,
+                      remoteId: null,
+                      items,
+                    };
+                  }
+                  providerId = createdId;
+                } else if (providerId !== null) {
+                  const updated = await call({
+                    method: 'PATCH',
+                    path: `/api/planner/providers/${encodeURIComponent(providerId)}`,
+                    body: updateBody,
+                  });
+                  if (updated.transportError !== null) {
+                    return {
+                      ok: false,
+                      error: `Could not reach ${hostLabel}: ${updated.transportError}`,
+                      remoteId: providerId,
+                      items,
+                    };
+                  }
+                  if (!updated.ok) {
+                    return {
+                      ok: false,
+                      error: `${hostLabel} refused the settings: ${readErr(updated)}`,
+                      remoteId: providerId,
+                      items,
+                    };
+                  }
+                }
+
+                if (providerId === null) {
+                  return {
+                    ok: false,
+                    error: `No provider id available on ${hostLabel}.`,
+                    remoteId: null,
+                    items,
+                  };
+                }
+
+                const modelIdToRowId = new Map<string, string>();
+                if (p.models.length > 0) {
+                  const cleared = await call({
+                    method: 'DELETE',
+                    path: `/api/planner/models?providerId=${encodeURIComponent(providerId)}`,
+                  });
+                  if (cleared.transportError !== null || !cleared.ok) {
+                    const why = cleared.transportError ?? readErr(cleared);
+                    return {
+                      ok: false,
+                      error: `${hostLabel} refused "clear the model catalog": ${why}`,
+                      remoteId: providerId,
+                      items,
+                    };
+                  }
+                  items.push({ label: 'clear the model catalog', ok: true, message: 'applied' });
+
+                  for (const model of p.models) {
+                    const added = await call({
+                      method: 'POST',
+                      path: '/api/planner/models',
+                      body: { ...model, providerId },
+                    });
+                    if (added.transportError !== null || !added.ok) {
+                      const why = added.transportError ?? readErr(added);
+                      return {
+                        ok: false,
+                        error: `${hostLabel} refused "add model ${model.modelId}": ${why}`,
+                        remoteId: providerId,
+                        items,
+                      };
+                    }
+                    const rowId = (added.body as { id?: unknown } | null)?.id;
+                    if (typeof rowId === 'string') {
+                      modelIdToRowId.set(model.modelId, rowId);
+                    }
+                    items.push({ label: `add model ${model.modelId}`, ok: true, message: 'applied' });
+                  }
+                } else {
+                  const listed = await call({
+                    method: 'GET',
+                    path: `/api/planner/models?providerId=${encodeURIComponent(providerId)}`,
+                  });
+                  if (listed.ok) {
+                    const list = (listed.body as { models?: unknown } | null)?.models;
+                    if (Array.isArray(list)) {
+                      for (const item of list) {
+                        const row = item as { id?: unknown; modelId?: unknown } | null;
+                        if (typeof row?.id === 'string' && typeof row?.modelId === 'string') {
+                          modelIdToRowId.set(row.modelId, row.id);
+                        }
+                      }
+                    }
+                  }
+                }
+
+                const settingsPatch: Record<string, string | null> = {};
+                for (const [templateKey, settingsKey] of usageEntries) {
+                  const targetModelId = p.usageAssignments?.[templateKey];
+                  if (targetModelId === undefined) continue;
+                  if (targetModelId === null) {
+                    settingsPatch[settingsKey] = null;
+                    continue;
+                  }
+                  const rowId = modelIdToRowId.get(targetModelId);
+                  if (rowId) {
+                    settingsPatch[settingsKey] = rowId;
+                  } else {
+                    items.push({
+                      label: `assign ${settingsKey}`,
+                      ok: false,
+                      message: `Model "${targetModelId}" was not found on provider "${p.label}".`,
+                    });
+                  }
+                }
+
+                if (Object.keys(settingsPatch).length > 0) {
+                  const applied = await call({
+                    method: 'PATCH',
+                    path: '/api/planner/settings',
+                    body: settingsPatch,
+                  });
+                  if (applied.transportError !== null || !applied.ok) {
+                    const why = applied.transportError ?? readErr(applied);
+                    items.push({
+                      label: 'apply usage assignments',
+                      ok: false,
+                      message: why,
+                    });
+                  } else {
+                    items.push({
+                      label: 'apply usage assignments',
+                      ok: true,
+                      message: 'applied',
+                    });
+                  }
+                }
+
+                return { ok: true, remoteId: providerId, items };
+              },
+            }
+          : {}),
       };
     }
   }

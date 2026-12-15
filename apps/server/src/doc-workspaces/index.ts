@@ -68,13 +68,15 @@ import {
 } from '../attachments/extract.js';
 import type { ExtractKind, ExtractTruncatedReason, ExtractWorkerMessage } from '../attachments/extract-worker.js';
 import { computeDocxVersionRedline, extractDocxRedline } from '../docs/docx-engine.js';
-import { PlannerLlmClient } from '../planner/llm-client.js';
+import {
+  createEmbeddingClient,
+  resolveEmbeddingTarget,
+  type EmbeddingClient,
+} from '../planner/embeddings.js';
 import { cosineSimilarity, normalizeBm25 } from '../planner/memory.js';
 import {
   buildFtsMatchQuery,
   encodeEmbedding,
-  readPlannerSettings,
-  revealPlannerEmbeddingApiKey,
 } from '../planner/store.js';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
@@ -766,6 +768,8 @@ export interface DocWorkspaceServiceOptions {
   versionBudgetBytes?: number;
   /** Optional custom fetch implementation for embedding requests (injected in tests). */
   llmFetch?: typeof fetch;
+  /** PA-306: Encryption key for decrypting catalogued embedding provider credentials. */
+  settingsEncKey?: Buffer;
   /** Per-batch embedding timeout in milliseconds (default 45_000). */
   embeddingTimeoutMs?: number;
   /** Backoff delays (ms) for retrying transient batch embedding failures. */
@@ -846,6 +850,7 @@ export class DocWorkspaceService {
   private readonly retentionDays: number;
   private readonly versionBudgetBytes: number;
   private readonly llmFetch?: typeof fetch;
+  private readonly settingsEncKey?: Buffer;
   private readonly embeddingTimeoutMs: number;
   private readonly embeddingRetryDelaysMs: readonly number[];
   private maxWalkEntries: number;
@@ -908,6 +913,7 @@ export class DocWorkspaceService {
     this.retentionDays = opts.retentionDays ?? DEFAULT_VERSION_RETENTION_DAYS;
     this.versionBudgetBytes = opts.versionBudgetBytes ?? DEFAULT_VERSION_BUDGET_BYTES;
     this.llmFetch = opts.llmFetch;
+    this.settingsEncKey = opts.settingsEncKey;
     this.embeddingTimeoutMs = opts.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
     this.embeddingRetryDelaysMs =
       opts.embeddingRetryDelaysMs ?? (opts.llmFetch ? [] : DEFAULT_EMBEDDING_RETRY_DELAYS_MS);
@@ -7620,14 +7626,14 @@ export class DocWorkspaceService {
   // ---- Phase 3: Document Search (FTS5 + Embeddings) -------------------------
 
   private resolveEmbeddingClient(): {
-    client: PlannerLlmClient;
+    client: EmbeddingClient;
     baseUrl: string;
     modelId: string;
     batchTimeoutMs: number;
     queryTimeoutMs: number;
   } | null {
-    const settings = readPlannerSettings(this.db);
-    if (!settings.embeddingBaseUrl || !settings.embeddingModelId) {
+    const target = resolveEmbeddingTarget(this.db, this.settingsEncKey);
+    if (!target) {
       return null;
     }
     const baseFetch = this.llmFetch;
@@ -7653,13 +7659,11 @@ export class DocWorkspaceService {
       : undefined;
 
     return {
-      client: new PlannerLlmClient({
-        baseUrl: settings.embeddingBaseUrl,
-        apiKey: revealPlannerEmbeddingApiKey(this.db),
+      client: createEmbeddingClient(target, {
         ...(wrappedFetch ? { fetchImpl: wrappedFetch } : {}),
       }),
-      baseUrl: settings.embeddingBaseUrl,
-      modelId: settings.embeddingModelId,
+      baseUrl: target.baseUrl,
+      modelId: target.modelId,
       batchTimeoutMs: this.embeddingTimeoutMs,
       queryTimeoutMs: Math.min(this.embeddingTimeoutMs, DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS),
     };
@@ -7675,10 +7679,10 @@ export class DocWorkspaceService {
         return r ? indexModeFromInt(r.index_enabled) : 'off';
       })();
 
-    const settings = readPlannerSettings(this.db);
-    const embeddingBaseUrl = settings.embeddingBaseUrl ?? '';
-    const embeddingModelId = settings.embeddingModelId ?? '';
-    const embeddingConfigured = Boolean(embeddingBaseUrl && embeddingModelId);
+    const target = resolveEmbeddingTarget(this.db, this.settingsEncKey);
+    const embeddingBaseUrl = target?.baseUrl ?? '';
+    const embeddingModelId = target?.modelId ?? '';
+    const embeddingConfigured = Boolean(target && !target.keyError);
 
     const totalRow = this.db
       .prepare('SELECT COUNT(*) AS cnt FROM doc_chunks WHERE workspace_id = ?')
@@ -7742,7 +7746,9 @@ export class DocWorkspaceService {
         embeddingBaseUrl,
         embeddingModelId,
         degradedError:
-          'No embedding provider is configured in Settings → Provider and Model. Using keyword search only.',
+          target?.keyError
+            ? `${target.keyError} Using keyword search only.`
+            : 'No embedding provider is configured in Settings → Provider and Model. Using keyword search only.',
       };
     }
 

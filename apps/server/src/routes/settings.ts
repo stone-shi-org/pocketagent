@@ -23,6 +23,19 @@ import {
   readWebhookDispatchSkipApprovals,
   writeWebhookDispatchSkipApprovals,
 } from '../webhooks/routing-store.js';
+import {
+  PLANNER_VOICE_STT_MODEL_ID_KEY,
+  PLANNER_VOICE_TTS_MODEL_ID_KEY,
+  readPlannerModelById,
+  readPlannerProvider,
+  writePlannerVoiceSttModelId,
+  writePlannerVoiceTtsModelId,
+} from '../planner/store.js';
+import { readSetting } from '../db/index.js';
+import {
+  resolveVoiceSttTarget,
+  resolveVoiceTtsTarget,
+} from '../voice/voice-provider-client.js';
 import { auditConfigChange } from './shared.js';
 
 /**
@@ -43,6 +56,18 @@ function buildSettingsResponse(context: PocketContext): SettingsResponse {
     sessions.getGlobalSkipPermissions(),
     readWebhookDispatchSkipApprovals(db),
   );
+  const settings = snapshot.settings as SettingsResponse['settings'];
+  // PA-306: When voice is configured via catalogued `voiceSttModelId` / `voiceTtsModelId`
+  // rather than legacy `liveSttUrl`, project the resolved provider baseUrl so pre-PA-307
+  // UIs gating mic buttons on `settings.liveSttUrl !== ''` enable voice seamlessly.
+  if (!settings.liveSttUrl) {
+    const voiceTarget =
+      resolveVoiceSttTarget(db, config.settingsEncKey, config) ??
+      resolveVoiceTtsTarget(db, config.settingsEncKey, config);
+    if (voiceTarget) {
+      settings.liveSttUrl = voiceTarget.baseUrl;
+    }
+  }
   return {
     fixed: {
       host: config.host,
@@ -53,7 +78,7 @@ function buildSettingsResponse(context: PocketContext): SettingsResponse {
       codeServerProxyEnabled: config.codeServerTarget !== null,
       holderSocketConfigured: Boolean(config.holderSocket),
     },
-    settings: snapshot.settings as SettingsResponse['settings'],
+    settings,
     restartRequiredKeys: snapshot.restartRequiredKeys,
   };
 }
@@ -209,6 +234,23 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
       // after Fastify's own construction, so this is the one field that needs
       // an explicit push alongside the generic mutate-and-persist above.
       if (field.key === 'logLevel') app.log.level = value as string;
+      // PA-306: If a legacy caller explicitly clears `liveSttUrl` to `''`, also
+      // unassign any `live-stt` catalog pointers so clearing voice via the
+      // legacy settings endpoint disables voice cleanly.
+      if (field.key === 'liveSttUrl' && value === null) {
+        for (const [settingKey, clearFn] of [
+          [PLANNER_VOICE_STT_MODEL_ID_KEY, writePlannerVoiceSttModelId],
+          [PLANNER_VOICE_TTS_MODEL_ID_KEY, writePlannerVoiceTtsModelId],
+        ] as const) {
+          const rowId = readSetting(db, settingKey)?.trim();
+          if (!rowId) continue;
+          const model = readPlannerModelById(db, rowId);
+          const provider = model ? readPlannerProvider(db, model.providerId) : null;
+          if (provider?.kind === 'live-stt') {
+            clearFn(db, null);
+          }
+        }
+      }
       if (field.key === 'shell' && resolveExecutable(value as string) === null) {
         request.log.warn(
           { shell: value },

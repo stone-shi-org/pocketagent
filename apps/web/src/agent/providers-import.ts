@@ -1,5 +1,7 @@
 import {
   defaultEndpointsForProviderKind,
+  isCustomClaudeEligibleProviderKind,
+  isFixedEndpointProviderKind,
   type ClaudeProviderTemplatePayload,
   type CreateCustomClaudeProviderRequest,
   type CreatePlannerModelRequest,
@@ -10,6 +12,7 @@ import {
   type PlannerProviderEndpoint,
   type PlannerProviderTemplateModel,
   type PlannerProviderTemplatePayload,
+  type PlannerUsageModelRef,
   type UpdateCustomClaudeProviderRequest,
   type UpdatePlannerModelRequest,
   type UpdatePlannerProviderRequest,
@@ -142,7 +145,9 @@ export class ProvidersImporter {
     try {
       if (existing) {
         const endpoints =
-          kind !== 'gemini' && existing.kind !== 'gemini' && imported.endpoints
+          !isFixedEndpointProviderKind(kind) &&
+          !isFixedEndpointProviderKind(existing.kind) &&
+          imported.endpoints
             ? union(endpointsOf(existing), imported.endpoints)
             : undefined;
         target = await this.api.updatePlannerProvider(existing.id, {
@@ -159,7 +164,7 @@ export class ProvidersImporter {
           kind,
           ...(imported.baseUrl.trim() ? { baseUrl: imported.baseUrl } : {}),
           allowUnattended: imported.allowUnattended,
-          ...(kind !== 'gemini' && imported.endpoints !== undefined
+          ...(!isFixedEndpointProviderKind(kind) && imported.endpoints !== undefined
             ? { endpoints: imported.endpoints }
             : {}),
         });
@@ -205,10 +210,25 @@ export class ProvidersImporter {
     }
   }
 
+  /** PA-306: Resolves an exported usage model reference to its local `PlannerModel.id` row UUID. */
+  findModelRowId(ref: PlannerUsageModelRef): string | null {
+    if (ref.providerLabel) {
+      const provider = this.providers.find((p) => p.label === ref.providerLabel);
+      if (provider) {
+        const scoped = this.models.find(
+          (m) => m.providerId === provider.id && m.modelId === ref.modelId,
+        );
+        if (scoped) return scoped.id;
+      }
+    }
+    const fallback = this.models.find((m) => m.modelId === ref.modelId);
+    return fallback?.id ?? null;
+  }
+
   private matchAnthropicProvider(agent: ClaudeProviderTemplatePayload): PlannerProvider | undefined {
     const url = trimSlashes(agent.baseUrl);
     const anthropic = this.providers.filter(
-      (p) => p.kind !== 'gemini' && endpointsOf(p).includes('anthropic'),
+      (p) => isCustomClaudeEligibleProviderKind(p.kind) && endpointsOf(p).includes('anthropic'),
     );
     return (
       anthropic.find((p) => anthropicBaseUrlOf(p) === url) ??

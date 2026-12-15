@@ -286,22 +286,53 @@ export const PlannerProviderTemplateModel = z.object({
 export type PlannerProviderTemplateModel = z.infer<typeof PlannerProviderTemplateModel>;
 
 /**
- * PA-148: one OpenAI-compatible Pocket Agent LLM provider and its models.
+ * PA-306: Portable reference to a catalogued model by upstream `modelId`
+ * (optionally disambiguated by `providerLabel` in multi-provider exports).
+ */
+export const PlannerUsageModelRef = z.object({
+  providerLabel: z.string().min(1).max(128).optional(),
+  modelId: MODEL_ID,
+});
+export type PlannerUsageModelRef = z.infer<typeof PlannerUsageModelRef>;
+
+/**
+ * PA-306: Optional feature usage assignments attached to a `planner-provider`
+ * template. Each field names the upstream `modelId` (from this provider's
+ * `models` list) to assign to that role when provisioned onto a host, or `null`
+ * to explicitly clear the role.
+ */
+export const PlannerProviderUsageAssignments = z.object({
+  embeddingModelId: MODEL_ID.nullable().optional(),
+  voiceSttModelId: MODEL_ID.nullable().optional(),
+  voiceTtsModelId: MODEL_ID.nullable().optional(),
+  geminiLiveModelId: MODEL_ID.nullable().optional(),
+  titleModelId: MODEL_ID.nullable().optional(),
+  handwritingModelId: MODEL_ID.nullable().optional(),
+  stickerImageModelId: MODEL_ID.nullable().optional(),
+  autocompleteModelId: MODEL_ID.nullable().optional(),
+});
+export type PlannerProviderUsageAssignments = z.infer<typeof PlannerProviderUsageAssignments>;
+
+/**
+ * PA-148 / PA-306: one Pocket Agent provider and its models.
  *
  * Replaces PA-70's singleton `planner-endpoint` kind with an additive
  * resource: instantiating it creates a `planner_providers` row and its
- * attached `planner_models` rows on the receiving host, and records the
- * provider's remote id in `hub_provisionings` so re-provisioning requires
- * explicit overwrite confirmation just like every other additive template.
+ * attached `planner_models` rows on the receiving host, optionally wires
+ * `usageAssignments`, and records the provider's remote id in
+ * `hub_provisionings` so re-provisioning requires explicit overwrite
+ * confirmation just like every other additive template.
  */
 export const PlannerProviderTemplatePayload = z.object({
   label: z.string().min(1).max(128),
-  /** PA-147 / PA-154 / PA-155: API-key providers and subscription providers. */
+  /** PA-147 / PA-154 / PA-155 / PA-305: API-key, audio/image, and subscription providers. */
   kind: PlannerProviderKind.optional().default('openai-compatible'),
   baseUrl: BASE_URL,
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   allowUnattended: z.boolean().optional().default(false),
   models: z.array(PlannerProviderTemplateModel).max(50),
+  /** PA-306: optional per-role usage assignments referencing models in this provider. */
+  usageAssignments: PlannerProviderUsageAssignments.optional(),
 });
 export type PlannerProviderTemplatePayload = z.infer<typeof PlannerProviderTemplatePayload>;
 

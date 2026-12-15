@@ -10,6 +10,7 @@ import {
   McpRegistryTemplatePayload,
   PlannerEndpointTemplatePayload,
   PlannerProviderTemplatePayload,
+  PlannerUsageModelRef,
   SkillTemplatePayload,
   parseTemplatePayload,
 } from './hub-templates.js';
@@ -145,9 +146,23 @@ export const ProvidersAndModelsGeminiLiveExportData = z.object({
 });
 export type ProvidersAndModelsGeminiLiveExportData = z.infer<typeof ProvidersAndModelsGeminiLiveExportData>;
 
-/** PA-155: Unified export for all providers, models, voice, embeddings, and code agents */
+/** PA-306: Portable feature usage assignments referencing catalogued models by provider label + modelId. */
+export const ProvidersAndModelsUsageExportData = z.object({
+  embedding: PlannerUsageModelRef.nullable().optional(),
+  voiceStt: PlannerUsageModelRef.nullable().optional(),
+  voiceTts: PlannerUsageModelRef.nullable().optional(),
+  geminiLive: PlannerUsageModelRef.nullable().optional(),
+  title: PlannerUsageModelRef.nullable().optional(),
+  handwriting: PlannerUsageModelRef.nullable().optional(),
+  stickerImage: PlannerUsageModelRef.nullable().optional(),
+  autocomplete: PlannerUsageModelRef.nullable().optional(),
+});
+export type ProvidersAndModelsUsageExportData = z.infer<typeof ProvidersAndModelsUsageExportData>;
+
+/** PA-155 / PA-306: Unified export for all providers, models, usage assignments, voice, embeddings, and code agents */
 export const ProvidersAndModelsExportData = z.object({
   providers: z.array(PlannerProviderTemplatePayload).optional().default([]),
+  usage: ProvidersAndModelsUsageExportData.optional(),
   embeddings: ProvidersAndModelsEmbeddingsExportData.optional(),
   voice: ProvidersAndModelsVoiceExportData.optional(),
   codeAgents: z.array(ClaudeProviderTemplatePayload).optional().default([]),

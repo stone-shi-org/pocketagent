@@ -6,28 +6,70 @@ import {
   VoiceTestTtsRequest,
 } from '@pocketagent/protocol';
 import type { Config } from '../config/index.js';
+import type { Db } from '../db/index.js';
 import { createLiveSttClient, LiveSttError, type TranscriptionResult } from '../voice/live-stt-client.js';
+import {
+  createVoiceProviderClient,
+  resolveVoiceSttTarget,
+  resolveVoiceTtsTarget,
+} from '../voice/voice-provider-client.js';
 import { getTestUtterancePcm16 } from '../voice/fixtures/test-utterance.js';
 
 export type TranscribeAudioOutcome =
   | { ok: true; result: TranscriptionResult; pcmBytes: number; durationMs: number }
   | { ok: false; statusCode: number; code: string; message: string };
 
+export type VoiceTranscribeContext =
+  | {
+      db: Db;
+      settingsEncKey?: Buffer;
+      config?: Pick<Config, 'liveSttUrl' | 'liveSttModel'>;
+    }
+  | Pick<Config, 'liveSttUrl' | 'liveSttModel'>;
+
+function resolveTranscribeClient(
+  ctx: VoiceTranscribeContext,
+  fetchImpl?: typeof fetch,
+) {
+  if ('db' in ctx) {
+    const target = resolveVoiceSttTarget(ctx.db, ctx.settingsEncKey, ctx.config);
+    return target ? createVoiceProviderClient(target, fetchImpl) : null;
+  }
+  return ctx.liveSttUrl
+    ? createVoiceProviderClient(
+        {
+          source: 'legacy',
+          providerId: null,
+          providerKind: 'live-stt',
+          providerLabel: null,
+          modelRowId: null,
+          baseUrl: ctx.liveSttUrl,
+          modelId: ctx.liveSttModel ?? null,
+          apiKey: null,
+          keyError: null,
+          sampleRateHz: null,
+        },
+        fetchImpl,
+      )
+    : null;
+}
+
 /**
- * Shared live-stt transcription core reused by `/api/voice/transcribe`,
+ * Shared STT transcription core reused by `/api/voice/transcribe`,
  * `/api/sessions/:id/voice/transcribe`, `/api/planner/chats/:id/voice/transcribe`,
  * and PA-216's `POST /api/page-watch/:id/audio`.
  *
- * `liveSttUrl` is read fresh from `config` on every call so live Settings
- * updates take effect without a restart. Decoded PCM16 bytes live only in
- * memory for the duration of the `live-stt` request — never stored or logged.
+ * Resolves the assigned `voiceSttModelId` (falling back to legacy `liveSttUrl`)
+ * fresh on every call so live Settings updates take effect without a restart.
+ * Decoded PCM16 bytes live only in memory for the duration of the request —
+ * never stored or logged.
  */
 export async function transcribeVoiceAudioInput(
-  config: Pick<Config, 'liveSttUrl' | 'liveSttModel'>,
+  ctx: VoiceTranscribeContext,
   rawBody: unknown,
   fetchImpl?: typeof fetch,
 ): Promise<TranscribeAudioOutcome> {
-  const client = config.liveSttUrl ? createLiveSttClient(config.liveSttUrl, fetchImpl) : null;
+  const client = resolveTranscribeClient(ctx, fetchImpl);
   if (!client) {
     return {
       ok: false,
@@ -57,7 +99,7 @@ export async function transcribeVoiceAudioInput(
   }
 
   try {
-    const result = await client.transcribe(pcm16, config.liveSttModel);
+    const result = await client.transcribe(pcm16);
     return {
       ok: true,
       result,
@@ -91,7 +133,7 @@ export async function transcribeVoiceAudioInput(
  * `onSend` — the same path a typed message already uses.
  */
 export const voiceRoutes: FastifyPluginAsync = async (app) => {
-  const { sessions, config, plannerChats } = app.pocket;
+  const { db, sessions, config, plannerChats } = app.pocket;
 
   const transcribeAudioBody = async (
     request: FastifyRequest,
@@ -99,7 +141,10 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
   ) => {
     // PA-85: `words`/`durationSec` are forwarded verbatim rather than judged
     // here for interactive push-to-talk / live-listen.
-    const outcome = await transcribeVoiceAudioInput(config, request.body);
+    const outcome = await transcribeVoiceAudioInput(
+      { db, settingsEncKey: config.settingsEncKey, config },
+      request.body,
+    );
     if (!outcome.ok) {
       return reply.code(outcome.statusCode).send({
         error: { code: outcome.code, message: outcome.message },
@@ -116,8 +161,8 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
     request: FastifyRequest<{ Params: { id: string } }>,
     reply: FastifyReply,
   ) => {
-    const client = config.liveSttUrl ? createLiveSttClient(config.liveSttUrl) : null;
-    if (!client) {
+    const sttTarget = resolveVoiceSttTarget(db, config.settingsEncKey, config);
+    if (!sttTarget) {
       return reply.code(503).send({
         error: { code: 'voice_disabled', message: 'Voice input is not configured on this server.' },
       });
@@ -145,14 +190,16 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
   /**
    * PA-81: Query models available on live-stt (covers ASR and TTS).
    */
-  app.get('/api/voice/models', async (request, reply) => {
-    const rawUrl = config.liveSttUrl;
-    if (!rawUrl) {
+  app.get('/api/voice/models', async (_request, reply) => {
+    const target =
+      resolveVoiceSttTarget(db, config.settingsEncKey, config) ??
+      resolveVoiceTtsTarget(db, config.settingsEncKey, config);
+    if (!target) {
       return reply.code(503).send({
         error: { code: 'voice_disabled', message: 'Voice service is not configured on this server.' },
       });
     }
-    const client = createLiveSttClient(rawUrl);
+    const client = createVoiceProviderClient(target);
     try {
       const models = await client.listModels();
       return reply.send({ models });
@@ -167,7 +214,7 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
-   * PA-81: Test STT transcription against live-stt using an embedded audio sample.
+   * PA-81: Test STT transcription against the assigned STT provider (or explicit URL override).
    */
   app.post('/api/voice/test-stt', async (request, reply) => {
     const parsed = VoiceTestSttRequest.safeParse(request.body ?? {});
@@ -177,20 +224,31 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const rawUrl = parsed.data.liveSttUrl?.trim() || config.liveSttUrl;
-    if (!rawUrl) {
-      return reply.code(400).send({
-        error: { code: 'voice_disabled', message: 'Voice service URL is not configured.' },
-      });
-    }
-
-    const client = createLiveSttClient(rawUrl);
-    const model = parsed.data.model !== undefined ? parsed.data.model.trim() : (config.liveSttModel ?? undefined);
+    const overrideUrl = parsed.data.liveSttUrl?.trim() || '';
+    const explicitModel = parsed.data.model !== undefined ? parsed.data.model.trim() : undefined;
     const pcm16 = getTestUtterancePcm16();
 
     const start = performance.now();
     try {
-      const { text: transcript } = await client.transcribe(pcm16, model || undefined);
+      let transcript: string;
+      if (overrideUrl) {
+        const client = createLiveSttClient(overrideUrl);
+        const res = await client.transcribe(pcm16, explicitModel || config.liveSttModel || undefined);
+        transcript = res.text;
+      } else {
+        const target = resolveVoiceSttTarget(db, config.settingsEncKey, config);
+        if (!target) {
+          return reply.code(400).send({
+            error: { code: 'voice_disabled', message: 'Voice service URL is not configured.' },
+          });
+        }
+        const client = createVoiceProviderClient(target);
+        const res = await client.transcribe(
+          pcm16,
+          explicitModel !== undefined ? (explicitModel || null) : undefined,
+        );
+        transcript = res.text;
+      }
       const durationMs = Math.round(performance.now() - start);
       return reply.send({ ok: true, transcript, durationMs });
     } catch (err) {
@@ -204,7 +262,7 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
-   * PA-81: Test TTS speech synthesis against live-stt and return PCM16 audio.
+   * PA-81: Test TTS speech synthesis against the assigned TTS provider (or explicit URL override).
    */
   app.post('/api/voice/test-tts', async (request, reply) => {
     const parsed = VoiceTestTtsRequest.safeParse(request.body ?? {});
@@ -214,20 +272,29 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const rawUrl = parsed.data.liveSttUrl?.trim() || config.liveSttUrl;
-    if (!rawUrl) {
-      return reply.code(400).send({
-        error: { code: 'voice_disabled', message: 'Voice service URL is not configured.' },
-      });
-    }
-
-    const client = createLiveSttClient(rawUrl);
-    const model = parsed.data.model !== undefined ? parsed.data.model.trim() : (config.liveSttTtsModel ?? undefined);
+    const overrideUrl = parsed.data.liveSttUrl?.trim() || '';
+    const explicitModel = parsed.data.model !== undefined ? parsed.data.model.trim() : undefined;
     const text = parsed.data.text?.trim() || 'This is a test of the speech synthesis service in Pocket Agent.';
 
     const start = performance.now();
     try {
-      const speech = await client.synthesize(text, model || undefined);
+      let speech: { pcm: Buffer; sampleRateHz: number };
+      if (overrideUrl) {
+        const client = createLiveSttClient(overrideUrl);
+        speech = await client.synthesize(text, explicitModel || config.liveSttTtsModel || undefined);
+      } else {
+        const target = resolveVoiceTtsTarget(db, config.settingsEncKey, config);
+        if (!target) {
+          return reply.code(400).send({
+            error: { code: 'voice_disabled', message: 'Voice service URL is not configured.' },
+          });
+        }
+        const client = createVoiceProviderClient(target);
+        speech = await client.synthesize(
+          text,
+          explicitModel !== undefined ? (explicitModel || null) : undefined,
+        );
+      }
       const durationMs = Math.round(performance.now() - start);
       return reply.send({
         ok: true,

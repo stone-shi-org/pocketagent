@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   PAGE_WATCH_NO_QUESTION_SENTINEL,
+  plannerModelHasCapability,
   sanitizeUntrustedText,
   type CreatePageWatchRequest,
   type ExtractedPageQuestion,
@@ -24,6 +25,7 @@ import type { PlannerChatService } from '../planner/chats.js';
 import { readPlannerModels } from '../planner/store.js';
 import type { SkillRegistryService } from '../planner/skills.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
+import { resolveVoiceSttTarget } from '../voice/voice-provider-client.js';
 import {
   MAX_RECENT_SPEECH_LINES,
   buildAnswerPrompt,
@@ -56,7 +58,7 @@ export class PageWatchError extends Error {
 
 export interface PageWatchServiceOptions {
   db: Db;
-  config?: Pick<Config, 'liveSttUrl'>;
+  config?: Partial<Pick<Config, 'liveSttUrl' | 'liveSttModel' | 'settingsEncKey'>>;
   plannerWorkspaces: PlannerWorkspaceRegistry;
   plannerChats: PlannerChatService;
   skills: SkillRegistryService;
@@ -145,7 +147,9 @@ export class PageWatchService {
       agents: workspaces.map((w) => ({ id: w.id, name: w.name })),
       presets: await listPresetsForWorkspace(this.opts.skills, defaultWs?.id ?? null),
       activeWatches: this.listWatches('active'),
-      voiceEnabled: Boolean(this.opts.config?.liveSttUrl),
+      voiceEnabled: Boolean(
+        resolveVoiceSttTarget(this.opts.db, this.opts.config?.settingsEncKey, this.opts.config),
+      ),
     };
   }
 
@@ -179,7 +183,10 @@ export class PageWatchService {
     // Safe title derived only from trusted preset name (never raw untrusted page text).
     // Deliberately never passes `skipToolApprovals`.
     const effectiveModelId =
-      req.modelId ?? workspace.defaultModelId ?? readPlannerModels(this.opts.db)[0]?.id ?? undefined;
+      req.modelId ??
+      workspace.defaultModelId ??
+      readPlannerModels(this.opts.db).find((m) => plannerModelHasCapability(m, 'chat'))?.id ??
+      undefined;
     const title = `Page Watch · ${preset.name}`;
     const chat = this.opts.plannerChats.create({
       workspaceId: workspace.id,

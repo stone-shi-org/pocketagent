@@ -1,0 +1,561 @@
+import crypto from 'node:crypto';
+import type { FastifyBaseLogger } from 'fastify';
+import {
+  OPENAI_PROVIDER_DEFAULTS,
+  plannerModelHasCapability,
+  type PlannerProviderKind,
+} from '@pocketagent/protocol';
+import type { Config } from '../config/index.js';
+import type { Db } from '../db/index.js';
+import { readSetting, writeSetting } from '../db/index.js';
+import {
+  PLANNER_VOICE_STT_MODEL_ID_KEY,
+  PLANNER_VOICE_TTS_MODEL_ID_KEY,
+  decryptPlannerProviderSecret,
+  insertPlannerModel,
+  insertPlannerProvider,
+  nextPlannerModelSortOrder,
+  nextPlannerProviderSortOrder,
+  readPlannerModelById,
+  readPlannerProvider,
+  writePlannerVoiceSttModelId,
+  writePlannerVoiceTtsModelId,
+} from '../planner/store.js';
+import {
+  LiveSttError,
+  createLiveSttClient,
+  pcm16ToWav,
+  type LiveSttModelEntry,
+  type LiveSttWord,
+  type SynthesizedSpeech,
+  type TranscriptionResult,
+} from './live-stt-client.js';
+
+/**
+ * PA-306: Flag marking that legacy `live_stt_url` / `POCKETAGENT_LIVE_STT_URL`
+ * settings have been migrated into a registered `"Live-STT"` provider + STT/TTS
+ * model rows.
+ */
+export const PLANNER_VOICE_MIGRATED_KEY = 'planner_voice_migrated';
+
+/**
+ * Sentinel model IDs created by `migrateLegacyVoiceSettings` when the operator
+ * configured `live_stt_url` without explicit `live_stt_model` /
+ * `live_stt_tts_model` overrides. Omitted on the wire to `live-stt` so the
+ * server uses its own configured default model.
+ */
+export const LIVE_STT_DEFAULT_STT_MODEL_ID = 'default-stt';
+export const LIVE_STT_DEFAULT_TTS_MODEL_ID = 'default-tts';
+
+const OPENAI_TTS_DEFAULT_VOICE = 'alloy';
+const OPENAI_TTS_DEFAULT_SAMPLE_RATE_HZ = 24000;
+
+export interface ResolvedVoiceTarget {
+  /** `'catalog'` when resolved from `voiceSttModelId` / `voiceTtsModelId`, `'legacy'` for pre-migration fallback. */
+  source: 'catalog' | 'legacy';
+  providerId: string | null;
+  providerKind: PlannerProviderKind;
+  providerLabel: string | null;
+  modelRowId: string | null;
+  baseUrl: string;
+  /** Upstream model ID to send on the wire, or `null` to let `live-stt` pick its default. */
+  modelId: string | null;
+  apiKey: string | null;
+  keyError: string | null;
+  sampleRateHz: number | null;
+}
+
+export interface VoiceSttClient {
+  transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult>;
+}
+
+export interface VoiceTtsClient {
+  synthesize(text: string, modelOverride?: string | null): Promise<SynthesizedSpeech>;
+}
+
+export interface VoiceProviderClient extends VoiceSttClient, VoiceTtsClient {
+  readonly providerKind: PlannerProviderKind;
+  readonly baseUrl: string;
+  readonly defaultModelId: string | null;
+  readonly sampleRateHz: number | null;
+  listModels(): Promise<LiveSttModelEntry[]>;
+}
+
+export type LegacyVoiceConfig = Partial<
+  Pick<Config, 'liveSttUrl' | 'liveSttModel' | 'liveSttTtsModel'>
+>;
+
+function defaultBaseUrlForVoiceProvider(kind: PlannerProviderKind): string {
+  if (kind === 'openai') return OPENAI_PROVIDER_DEFAULTS.baseUrl;
+  return '';
+}
+
+function joinOpenAiAudioUrl(baseUrl: string, suffix: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) {
+    return `${clean}${suffix}`;
+  }
+  return `${clean}/v1${suffix}`;
+}
+
+function normalizeLiveSttWireModel(model: string | null | undefined): string | undefined {
+  const trimmed = model?.trim() ?? '';
+  if (
+    !trimmed ||
+    trimmed === 'default' ||
+    trimmed === LIVE_STT_DEFAULT_STT_MODEL_ID ||
+    trimmed === LIVE_STT_DEFAULT_TTS_MODEL_ID
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function parseOpenAiAudioError(status: number, bodyText: string): LiveSttError {
+  let message = `Voice service returned ${status}`;
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+      message = parsed.error.trim();
+    } else if (
+      parsed?.error &&
+      typeof parsed.error === 'object' &&
+      typeof (parsed.error as { message?: unknown }).message === 'string' &&
+      (parsed.error as { message: string }).message.trim()
+    ) {
+      message = (parsed.error as { message: string }).message.trim();
+    } else if (bodyText.trim()) {
+      message = `Voice service returned ${status}: ${bodyText.trim().slice(0, 300)}`;
+    }
+  } catch {
+    if (bodyText.trim()) {
+      message = `Voice service returned ${status}: ${bodyText.trim().slice(0, 300)}`;
+    }
+  }
+  return new LiveSttError(message, status === 503 || status === 429);
+}
+
+/**
+ * PA-306: Resolves the active Speech-to-Text (STT) provider and model from
+ * `voiceSttModelId` (`planner_models` row with `stt` capability), falling back
+ * to legacy `liveSttUrl` / `live_stt_url` settings when unassigned.
+ */
+export function resolveVoiceSttTarget(
+  db: Db,
+  settingsEncKey: Buffer | undefined,
+  legacyConfig?: LegacyVoiceConfig,
+): ResolvedVoiceTarget | null {
+  const rowId = readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY)?.trim() || null;
+  if (rowId) {
+    const model = readPlannerModelById(db, rowId);
+    if (model && plannerModelHasCapability(model, 'stt')) {
+      const provider = readPlannerProvider(db, model.providerId);
+      if (provider) {
+        const baseUrl = provider.baseUrl.trim() || defaultBaseUrlForVoiceProvider(provider.kind);
+        if (baseUrl.length > 0) {
+          const { apiKey, error } = decryptPlannerProviderSecret(provider, settingsEncKey);
+          return {
+            source: 'catalog',
+            providerId: provider.id,
+            providerKind: provider.kind,
+            providerLabel: provider.label,
+            modelRowId: model.id,
+            baseUrl,
+            modelId: model.modelId,
+            apiKey,
+            keyError: error,
+            sampleRateHz: model.sampleRateHz,
+          };
+        }
+      }
+    }
+  }
+
+  const legacyUrl =
+    legacyConfig?.liveSttUrl?.trim() ||
+    (legacyConfig?.liveSttUrl === undefined ? (readSetting(db, 'live_stt_url')?.trim() ?? '') : '');
+  if (legacyUrl) {
+    const legacyModel =
+      legacyConfig?.liveSttModel?.trim() ||
+      (legacyConfig?.liveSttModel === undefined
+        ? (readSetting(db, 'live_stt_model')?.trim() ?? '')
+        : '') ||
+      null;
+    return {
+      source: 'legacy',
+      providerId: null,
+      providerKind: 'live-stt',
+      providerLabel: null,
+      modelRowId: null,
+      baseUrl: legacyUrl,
+      modelId: legacyModel,
+      apiKey: null,
+      keyError: null,
+      sampleRateHz: null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * PA-306: Resolves the active Text-to-Speech (TTS) provider and model from
+ * `voiceTtsModelId` (`planner_models` row with `tts` capability), falling back
+ * to legacy `liveSttUrl` / `live_stt_url` settings when unassigned.
+ */
+export function resolveVoiceTtsTarget(
+  db: Db,
+  settingsEncKey: Buffer | undefined,
+  legacyConfig?: LegacyVoiceConfig,
+): ResolvedVoiceTarget | null {
+  const rowId = readSetting(db, PLANNER_VOICE_TTS_MODEL_ID_KEY)?.trim() || null;
+  if (rowId) {
+    const model = readPlannerModelById(db, rowId);
+    if (model && plannerModelHasCapability(model, 'tts')) {
+      const provider = readPlannerProvider(db, model.providerId);
+      if (provider) {
+        const baseUrl = provider.baseUrl.trim() || defaultBaseUrlForVoiceProvider(provider.kind);
+        if (baseUrl.length > 0) {
+          const { apiKey, error } = decryptPlannerProviderSecret(provider, settingsEncKey);
+          return {
+            source: 'catalog',
+            providerId: provider.id,
+            providerKind: provider.kind,
+            providerLabel: provider.label,
+            modelRowId: model.id,
+            baseUrl,
+            modelId: model.modelId,
+            apiKey,
+            keyError: error,
+            sampleRateHz: model.sampleRateHz,
+          };
+        }
+      }
+    }
+  }
+
+  const legacyUrl =
+    legacyConfig?.liveSttUrl?.trim() ||
+    (legacyConfig?.liveSttUrl === undefined ? (readSetting(db, 'live_stt_url')?.trim() ?? '') : '');
+  if (legacyUrl) {
+    const legacyModel =
+      legacyConfig?.liveSttTtsModel?.trim() ||
+      (legacyConfig?.liveSttTtsModel === undefined
+        ? (readSetting(db, 'live_stt_tts_model')?.trim() ?? '')
+        : '') ||
+      null;
+    return {
+      source: 'legacy',
+      providerId: null,
+      providerKind: 'live-stt',
+      providerLabel: null,
+      modelRowId: null,
+      baseUrl: legacyUrl,
+      modelId: legacyModel,
+      apiKey: null,
+      keyError: null,
+      sampleRateHz: null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * PA-306: Unified VoiceProviderClient bridging both:
+ * - `live-stt` providers via `createLiveSttClient` (preserving `verbose_json`
+ *   word confidences for PA-85, model-specific PCM sample rates, and retryable
+ *   503 mapping).
+ * - OpenAI / `audio-openai` / `openai-compatible` providers via
+ *   `/v1/audio/transcriptions` and `/v1/audio/speech` with optional
+ *   `Authorization: Bearer` header.
+ */
+export function createVoiceProviderClient(
+  target: ResolvedVoiceTarget,
+  fetchImpl: typeof fetch = fetch,
+): VoiceProviderClient {
+  if (target.keyError) {
+    const errMsg = target.keyError;
+    return {
+      providerKind: target.providerKind,
+      baseUrl: target.baseUrl,
+      defaultModelId: target.modelId,
+      sampleRateHz: target.sampleRateHz,
+      async transcribe(): Promise<TranscriptionResult> {
+        throw new LiveSttError(errMsg, false);
+      },
+      async synthesize(): Promise<SynthesizedSpeech> {
+        throw new LiveSttError(errMsg, false);
+      },
+      async listModels(): Promise<LiveSttModelEntry[]> {
+        return [];
+      },
+    };
+  }
+
+  if (target.providerKind === 'live-stt') {
+    const defaultClient = createLiveSttClient(target.baseUrl, fetchImpl, {
+      apiKey: target.apiKey,
+      sampleRateHz: target.sampleRateHz,
+    });
+    const overrideClient = createLiveSttClient(target.baseUrl, fetchImpl, {
+      apiKey: target.apiKey,
+    });
+
+    return {
+      providerKind: target.providerKind,
+      baseUrl: target.baseUrl,
+      defaultModelId: target.modelId,
+      sampleRateHz: target.sampleRateHz,
+      async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+        const effectiveRaw = modelOverride !== undefined ? modelOverride : target.modelId;
+        const wireModel = normalizeLiveSttWireModel(effectiveRaw);
+        return defaultClient.transcribe(pcm16, wireModel);
+      },
+      async synthesize(text: string, modelOverride?: string | null): Promise<SynthesizedSpeech> {
+        const isExplicitOverride =
+          modelOverride !== undefined &&
+          modelOverride !== null &&
+          modelOverride.trim().length > 0 &&
+          modelOverride.trim() !== (target.modelId ?? '');
+        const effectiveRaw = modelOverride !== undefined ? modelOverride : target.modelId;
+        const wireModel = normalizeLiveSttWireModel(effectiveRaw);
+        const client = isExplicitOverride ? overrideClient : defaultClient;
+        return client.synthesize(text, wireModel);
+      },
+      listModels: () => defaultClient.listModels(),
+    };
+  }
+
+  // OpenAI / audio-openai / openai-compatible audio endpoints
+  const apiKey = target.apiKey?.trim() || null;
+  const authHeaders = (extra?: Record<string, string>): Record<string, string> => ({
+    ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+    ...extra,
+  });
+
+  return {
+    providerKind: target.providerKind,
+    baseUrl: target.baseUrl,
+    defaultModelId: target.modelId,
+    sampleRateHz: target.sampleRateHz,
+
+    async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+      const wav = pcm16ToWav(pcm16);
+      const effectiveModel = (modelOverride !== undefined ? modelOverride : target.modelId)?.trim() || '';
+      const form = new FormData();
+      form.append('file', new Blob([wav], { type: 'audio/wav' }), 'utterance.wav');
+      if (effectiveModel) {
+        form.append('model', effectiveModel);
+      }
+      form.append('response_format', 'json');
+
+      const url = joinOpenAiAudioUrl(target.baseUrl, '/audio/transcriptions');
+      let response: Response;
+      try {
+        const headers = authHeaders();
+        response = await fetchImpl(url, {
+          method: 'POST',
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          body: form,
+        });
+      } catch (err) {
+        throw new LiveSttError(
+          `Could not reach the voice service: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw parseOpenAiAudioError(response.status, rawText);
+      }
+
+      let body: unknown;
+      try {
+        body = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        const trimmed = rawText.trim();
+        if (trimmed.length > 0) {
+          return { text: trimmed };
+        }
+        throw new LiveSttError('The voice service returned an unreadable response.', false);
+      }
+
+      const transcript = (body as { text?: unknown }).text;
+      if (typeof transcript !== 'string') {
+        throw new LiveSttError('The voice service response was missing a transcript.', false);
+      }
+
+      const rawWords = (body as { words?: unknown }).words;
+      const words = Array.isArray(rawWords)
+        ? rawWords.flatMap((entry): LiveSttWord[] => {
+            if (!entry || typeof entry !== 'object') return [];
+            const w = entry as { word?: unknown; start?: unknown; end?: unknown; confidence?: unknown };
+            if (typeof w.word !== 'string') return [];
+            return [
+              {
+                word: w.word,
+                ...(typeof w.start === 'number' ? { start: w.start } : {}),
+                ...(typeof w.end === 'number' ? { end: w.end } : {}),
+                ...(typeof w.confidence === 'number' ? { confidence: w.confidence } : {}),
+              },
+            ];
+          })
+        : undefined;
+      const rawDuration = (body as { duration?: unknown }).duration;
+      const durationSec = typeof rawDuration === 'number' ? rawDuration : undefined;
+
+      return {
+        text: transcript,
+        ...(words ? { words } : {}),
+        ...(durationSec !== undefined ? { durationSec } : {}),
+      };
+    },
+
+    async synthesize(text: string, modelOverride?: string | null): Promise<SynthesizedSpeech> {
+      const effectiveModel = (modelOverride !== undefined ? modelOverride : target.modelId)?.trim() || '';
+      const payload: Record<string, unknown> = {
+        input: text,
+        voice: OPENAI_TTS_DEFAULT_VOICE,
+        response_format: 'pcm',
+      };
+      if (effectiveModel) {
+        payload.model = effectiveModel;
+      }
+
+      const url = joinOpenAiAudioUrl(target.baseUrl, '/audio/speech');
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method: 'POST',
+          headers: authHeaders({ 'content-type': 'application/json' }),
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        throw new LiveSttError(
+          `Could not reach the voice service: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
+
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => '');
+        throw parseOpenAiAudioError(response.status, bodyText);
+      }
+
+      const pcm = Buffer.from(await response.arrayBuffer());
+      const isExplicitOverride =
+        modelOverride !== undefined &&
+        modelOverride !== null &&
+        modelOverride.trim().length > 0 &&
+        modelOverride.trim() !== (target.modelId ?? '');
+      const headerRateRaw =
+        response.headers.get('x-sample-rate') ?? response.headers.get('x-audio-sample-rate');
+      const headerRate = headerRateRaw ? Number(headerRateRaw) : NaN;
+      const sampleRateHz =
+        !isExplicitOverride &&
+        typeof target.sampleRateHz === 'number' &&
+        Number.isInteger(target.sampleRateHz) &&
+        target.sampleRateHz > 0
+          ? target.sampleRateHz
+          : Number.isInteger(headerRate) && headerRate > 0
+            ? headerRate
+            : effectiveModel.toLowerCase().includes('piper')
+              ? 22050
+              : OPENAI_TTS_DEFAULT_SAMPLE_RATE_HZ;
+      return { pcm, sampleRateHz };
+    },
+
+    async listModels(): Promise<LiveSttModelEntry[]> {
+      return [];
+    },
+  };
+}
+
+/**
+ * PA-306: One-time boot migration of legacy `live_stt_url` / `POCKETAGENT_LIVE_STT_URL`
+ * into a registered `"Live-STT"` (`kind: 'live-stt'`) provider + STT and TTS
+ * `planner_models` rows linked via `voiceSttModelId` and `voiceTtsModelId`.
+ */
+export function migrateLegacyVoiceSettings(
+  db: Db,
+  config: Pick<Config, 'liveSttUrl' | 'liveSttModel' | 'liveSttTtsModel'>,
+  logger?: Pick<FastifyBaseLogger, 'info' | 'warn'>,
+): boolean {
+  if (readSetting(db, PLANNER_VOICE_MIGRATED_KEY) !== null) return false;
+  if (
+    readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY)?.trim() ||
+    readSetting(db, PLANNER_VOICE_TTS_MODEL_ID_KEY)?.trim()
+  ) {
+    return false;
+  }
+
+  const legacyUrl = (config.liveSttUrl ?? readSetting(db, 'live_stt_url') ?? '').trim().replace(/\/+$/, '');
+  if (!legacyUrl) return false;
+
+  const legacySttModel = (config.liveSttModel ?? readSetting(db, 'live_stt_model') ?? '').trim();
+  const legacyTtsModel = (config.liveSttTtsModel ?? readSetting(db, 'live_stt_tts_model') ?? '').trim();
+  const now = Date.now();
+
+  const provider = insertPlannerProvider(db, {
+    id: crypto.randomUUID(),
+    label: 'Live-STT',
+    kind: 'live-stt',
+    baseUrl: legacyUrl,
+    endpoints: ['openai'],
+    secretCiphertext: null,
+    allowUnattended: false,
+    sortOrder: nextPlannerProviderSortOrder(db),
+    createdAt: now,
+  });
+
+  const sttModel = insertPlannerModel(db, {
+    id: crypto.randomUUID(),
+    providerId: provider.id,
+    modelId: legacySttModel || LIVE_STT_DEFAULT_STT_MODEL_ID,
+    label: legacySttModel || 'Live-STT Default (STT)',
+    supportsEffort: false,
+    defaultEffort: null,
+    capabilities: ['stt'],
+    sortOrder: nextPlannerModelSortOrder(db),
+    createdAt: now,
+  });
+
+  const ttsSampleRateHz = legacyTtsModel.toLowerCase().includes('piper') ? 22050 : 24000;
+  const ttsModel = insertPlannerModel(db, {
+    id: crypto.randomUUID(),
+    providerId: provider.id,
+    modelId: legacyTtsModel || LIVE_STT_DEFAULT_TTS_MODEL_ID,
+    label: legacyTtsModel || 'Live-STT Default (TTS)',
+    supportsEffort: false,
+    defaultEffort: null,
+    capabilities: ['tts'],
+    sampleRateHz: ttsSampleRateHz,
+    sortOrder: nextPlannerModelSortOrder(db),
+    createdAt: now,
+  });
+
+  writePlannerVoiceSttModelId(db, sttModel.id);
+  writePlannerVoiceTtsModelId(db, ttsModel.id);
+
+  // Clear legacy settings keys (as empty strings so `seedSettingsFromEnvIfNeeded`
+  // will never re-seed from `.env` on subsequent boots) and sync live `config`.
+  writeSetting(db, 'live_stt_url', '');
+  writeSetting(db, 'live_stt_model', '');
+  writeSetting(db, 'live_stt_tts_model', '');
+  config.liveSttUrl = null;
+  config.liveSttModel = null;
+  config.liveSttTtsModel = null;
+  writeSetting(db, PLANNER_VOICE_MIGRATED_KEY, String(now));
+
+  logger?.info(
+    {
+      providerId: provider.id,
+      sttModelRowId: sttModel.id,
+      ttsModelRowId: ttsModel.id,
+    },
+    'migrated legacy live-stt settings into provider catalog',
+  );
+  return true;
+}

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { AgentEvent } from '@pocketagent/protocol';
 import type { StructuredLikeSession } from '../sessions/manager.js';
-import type { LiveSttClient } from './live-stt-client.js';
+import type { VoiceTtsClient } from './voice-provider-client.js';
 import { SpokenTextPipeline } from './spoken-text-pipeline.js';
 import { TurnTtsPump } from './turn-tts-pump.js';
 
@@ -88,7 +88,7 @@ export class VoiceTtsService extends EventEmitter {
   private readonly mutedUntilNextTurn = new Set<string>();
 
   constructor(
-    private readonly getClient: () => LiveSttClient | null,
+    private readonly getClient: () => VoiceTtsClient | null,
     private readonly isVoiceModeEnabled: (sessionId: string) => boolean,
     private readonly logger?: { warn: (obj: unknown, msg: string) => void },
     private readonly getModel?: () => string | null,
@@ -210,7 +210,7 @@ export class VoiceTtsService extends EventEmitter {
         // is not" degradation any other synthesis failure gets.
         (text) => {
           const client = this.getClient();
-          if (!client) throw new Error('live-stt is no longer configured');
+          if (!client) throw new Error('voice TTS is no longer configured');
           const model = this.getModel?.();
           return model ? client.synthesize(text, model) : client.synthesize(text);
         },

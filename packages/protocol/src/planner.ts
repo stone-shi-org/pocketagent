@@ -394,6 +394,24 @@ export function defaultEndpointsForProviderKind(
 }
 
 /**
+ * PA-305 / PA-306: provider kinds whose wire-protocol endpoints are fixed by
+ * kind rather than operator-selectable (`openai`, `anthropic`, `gemini`,
+ * `live-stt`, `audio-openai`, `image-openai`).
+ */
+export function isFixedEndpointProviderKind(
+  kind: PlannerProviderKind | string | null | undefined,
+): boolean {
+  return (
+    kind === 'openai' ||
+    kind === 'anthropic' ||
+    kind === 'gemini' ||
+    kind === 'live-stt' ||
+    kind === 'audio-openai' ||
+    kind === 'image-openai'
+  );
+}
+
+/**
  * PA-305: Default settings and curated initial model suggestions for the
  * official OpenAI API (`kind: 'openai'`).
  */
