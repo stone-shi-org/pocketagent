@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  GEMINI_PROVIDER_DEFAULTS,
+  isAudioProviderKind,
+  isImageProviderKind,
   isSingletonKind,
   parseTemplatePayload,
   type HubHostEntry,
   type HubTemplate,
   type HubTemplateKind,
   type PlannerProviderKind,
+  type PlannerProviderUsageAssignments,
   type ProvisioningResult,
 } from '@pocketagent/protocol';
+import { providerKindDefaults } from '../components/ProviderCatalogHelpers.js';
 import { ApiError } from '../api/client.js';
 import {
   createHubTemplate,
@@ -972,33 +975,89 @@ function KindFields({
         </SectionCard>
       );
 
-    case 'planner-provider':
+    case 'planner-provider': {
+      const providerKind = draft.plannerProviderKind ?? 'openai-compatible';
+      const kindDefaults = providerKindDefaults(providerKind);
+      const parsedModelIds = draft.models
+        .split('\n')
+        .map((line) => (line.split('|')[0] ?? '').trim())
+        .filter((id) => id.length > 0);
+      const usage = draft.usageAssignments ?? {};
+      const setUsage = (
+        key: keyof PlannerProviderUsageAssignments,
+        value: string,
+      ): void => {
+        const next: PlannerProviderUsageAssignments = { ...usage };
+        if (value === '') {
+          delete next[key];
+        } else {
+          next[key] = value;
+        }
+        set('usageAssignments', Object.keys(next).length > 0 ? next : undefined);
+      };
+      const isAudio = isAudioProviderKind(providerKind);
+      const isImage = isImageProviderKind(providerKind);
+      const usageRoles: { key: keyof PlannerProviderUsageAssignments; label: string }[] = isAudio
+        ? [
+            { key: 'voiceSttModelId', label: 'Voice input (STT)' },
+            { key: 'voiceTtsModelId', label: 'Voice talk-back (TTS)' },
+          ]
+        : isImage
+          ? [{ key: 'stickerImageModelId', label: 'Image generation' }]
+          : [
+              { key: 'titleModelId', label: 'Chat titles' },
+              { key: 'autocompleteModelId', label: 'Prompt autocomplete' },
+              { key: 'handwritingModelId', label: 'Handwriting recognition' },
+              { key: 'stickerImageModelId', label: 'Image generation' },
+              { key: 'embeddingModelId', label: 'Embeddings' },
+              ...(providerKind === 'gemini'
+                ? [{ key: 'geminiLiveModelId' as const, label: 'Realtime Voice (Gemini Live)' }]
+                : []),
+              ...(providerKind === 'openai' || providerKind === 'openai-compatible'
+                ? [
+                    { key: 'voiceSttModelId' as const, label: 'Voice input (STT)' },
+                    { key: 'voiceTtsModelId' as const, label: 'Voice talk-back (TTS)' },
+                  ]
+                : []),
+            ];
+
       return (
         <SectionCard
           title="Pocket Agent provider"
           icon="shield"
-          desc="A Pocket Agent LLM provider (OpenAI-compatible, DeepSeek, OpenCode, or Gemini) and its model catalog."
+          desc="A Pocket Agent provider (LLM, Embeddings, Voice STT/TTS, or Image), its model catalog, and optional feature usage assignments."
         >
           <SelectRow
             label="Kind"
-            value={draft.plannerProviderKind ?? 'openai-compatible'}
+            value={providerKind}
             busy={busy}
             options={[
-              { value: 'openai-compatible', label: 'API endpoint (OpenAI / Anthropic compatible)' },
+              { value: 'openai', label: 'OpenAI' },
+              { value: 'anthropic', label: 'Anthropic' },
+              { value: 'gemini', label: 'Gemini (Google AI Studio)' },
+              { value: 'openai-compatible', label: 'OpenAI / Anthropic Compatible' },
               { value: 'deepseek', label: 'DeepSeek' },
               { value: 'opencode-zen', label: 'OpenCode Zen' },
               { value: 'opencode-go', label: 'OpenCode Go' },
-              { value: 'gemini', label: 'Gemini (Google AI Studio)' },
+              { value: 'live-stt', label: 'Live-STT (Self-hosted)' },
+              { value: 'audio-openai', label: 'Audio STT / TTS (OpenAI-compatible)' },
+              { value: 'image-openai', label: 'Image Generation (OpenAI-compatible)' },
             ]}
-            onChange={(v) => set('plannerProviderKind', v as PlannerProviderKind)}
+            onChange={(v) => {
+              const nextKind = v as PlannerProviderKind;
+              const prevDefaults = providerKindDefaults(providerKind);
+              const nextDefaults = providerKindDefaults(nextKind);
+              set('plannerProviderKind', nextKind);
+              if (!draft.baseUrl.trim() || draft.baseUrl.trim() === prevDefaults.baseUrl) {
+                set('baseUrl', nextDefaults.baseUrl);
+              }
+            }}
           />
           <TextRow
             label="Provider label"
             value={draft.name}
             busy={busy}
-            placeholder={
-              draft.plannerProviderKind === 'gemini' ? GEMINI_PROVIDER_DEFAULTS.label : 'OpenRouter'
-            }
+            placeholder={kindDefaults.labelPlaceholder}
             onChange={(v) => set('name', v)}
           />
           <TextRow
@@ -1006,11 +1065,7 @@ function KindFields({
             value={draft.baseUrl}
             busy={busy}
             mono
-            placeholder={
-              draft.plannerProviderKind === 'gemini'
-                ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-                : 'https://openrouter.ai/api/v1'
-            }
+            placeholder={kindDefaults.baseUrlPlaceholder}
             onChange={(v) => set('baseUrl', v)}
           />
           <TextRow
@@ -1020,18 +1075,55 @@ function KindFields({
             multiline
             rows={4}
             mono
-            placeholder={'gpt-4.1-mini | Fast\ngpt-4.1'}
+            placeholder={
+              isAudio
+                ? 'whisper-large-v3-turbo-q8_0 | Whisper\nkokoro-82m-v1 | Kokoro TTS'
+                : isImage
+                  ? 'gpt-image-1 | GPT Image 1'
+                  : 'gpt-4.1-mini | Fast\ngpt-4.1'
+            }
             help="One per line, as `model-id` or `model-id | label`. The label defaults to the id."
             onChange={(v) => set('models', v)}
           />
+          {parsedModelIds.length > 0 && (
+            <div className="settings-row settings-row-stacked" data-testid="hub-template-usage-assignments">
+              <div className="settings-row-info">
+                <label className="settings-row-label">Feature usage assignments (optional)</label>
+                <p className="transport-hint">
+                  Optionally wire models from this provider to host feature roles when provisioned.
+                </p>
+              </div>
+              {usageRoles.map((role) => {
+                const currentValue = usage[role.key] ?? '';
+                const options = [
+                  { value: '', label: 'Leave unchanged' },
+                  ...parsedModelIds.map((id) => ({ value: id, label: id })),
+                  ...(currentValue && !parsedModelIds.includes(currentValue)
+                    ? [{ value: currentValue, label: `${currentValue} (not in models list)` }]
+                    : []),
+                ];
+                return (
+                  <SelectRow
+                    key={role.key}
+                    label={role.label}
+                    value={currentValue}
+                    busy={busy}
+                    options={options}
+                    onChange={(v) => setUsage(role.key, v)}
+                  />
+                );
+              })}
+            </div>
+          )}
           <BoolRow
             label="Allow unattended use"
             checked={draft.allowUnattended}
             busy={busy}
-            help="Off by default. Carried on the provider for phase 2 unattended gating."
+            help="Off by default. Carried on the provider for unattended gating."
             onChange={(v) => set('allowUnattended', v)}
           />
         </SectionCard>
       );
+    }
   }
 }

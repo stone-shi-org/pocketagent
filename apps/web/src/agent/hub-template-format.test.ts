@@ -101,4 +101,54 @@ describe('hub-template-format MCP bundle support', () => {
     const validated = validateDraft('mcp-registry', draft);
     expect(validated.ok).toBe(true);
   });
+
+  it('PA-307: preserves new provider kinds and usageAssignments when round-tripping planner-provider drafts', () => {
+    const spec: HubTemplatePayload = {
+      kind: 'planner-provider',
+      payload: {
+        label: 'Local Live-STT',
+        kind: 'live-stt',
+        baseUrl: 'http://10.0.0.5:8000',
+        allowUnattended: false,
+        models: [
+          {
+            modelId: 'realtime_eou_120m-v1',
+            label: 'Parakeet EOU',
+            capabilities: ['stt'],
+          },
+          {
+            modelId: 'kokoro-82m-v1',
+            label: 'Kokoro TTS',
+            capabilities: ['tts'],
+            sampleRateHz: 24000,
+          },
+        ],
+        usageAssignments: {
+          voiceSttModelId: 'realtime_eou_120m-v1',
+          voiceTtsModelId: 'kokoro-82m-v1',
+        },
+      },
+    };
+
+    const draft = draftFrom(spec);
+    expect(draft.plannerProviderKind).toBe('live-stt');
+    expect(draft.usageAssignments).toEqual({
+      voiceSttModelId: 'realtime_eou_120m-v1',
+      voiceTtsModelId: 'kokoro-82m-v1',
+    });
+
+    const payload = payloadFrom('planner-provider', draft);
+    expect(payload).toMatchObject({
+      label: 'Local Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://10.0.0.5:8000',
+      usageAssignments: {
+        voiceSttModelId: 'realtime_eou_120m-v1',
+        voiceTtsModelId: 'kokoro-82m-v1',
+      },
+    });
+
+    const validated = validateDraft('planner-provider', draft);
+    expect(validated.ok).toBe(true);
+  });
 });

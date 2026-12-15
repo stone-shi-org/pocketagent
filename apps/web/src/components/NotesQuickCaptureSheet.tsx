@@ -46,6 +46,7 @@ import { Icon } from './Icon.js';
 import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { MicPicker } from './MicPicker.js';
 import { formatElapsed } from './PromptBox.js';
+import { isVoiceInputAvailable } from '../agent/feature-availability.js';
 
 const CAPTURE_WAVE_BARS = [0.3, 0.55, 0.8, 1.0, 0.85, 0.6, 0.4, 0.75, 0.95, 0.65, 0.45, 0.3];
 
@@ -168,14 +169,13 @@ export function NotesQuickCaptureSheet({
     }
   }, [vaults, vaultId, initialPref.vaultId, initialVaultId]);
 
-  // Query runtime settings to gate the push-to-talk mic button on `liveSttUrl`,
-  // matching `AgentPane` and `PlannerChatPane`.
+  // PA-307: gate the push-to-talk mic button on `voiceSttModelId` (falling back
+  // to legacy `liveSttUrl` on older backends), matching `AgentPane` and `PlannerChatPane`.
   useEffect(() => {
     let cancelled = false;
-    api
-      .getSettings()
-      .then((res) => {
-        if (!cancelled) setVoiceEnabled(res.settings.liveSttUrl !== '');
+    Promise.all([api.getSettings(), api.getPlannerSettings().catch(() => null)])
+      .then(([res, plannerSettings]) => {
+        if (!cancelled) setVoiceEnabled(isVoiceInputAvailable(plannerSettings, res.settings));
       })
       .catch(() => {
         if (!cancelled) setVoiceEnabled(false);

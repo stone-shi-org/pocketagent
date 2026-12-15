@@ -9,16 +9,28 @@ import {
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
 import {
+  AddProviderForm,
   AutocompleteModelSection,
+  EmbeddingsUsageSection,
+  GeminiLiveUsageSection,
+  HandwritingModelUsageSection,
+  ImageGenerationUsageSection,
+  ModelLabelEditor,
+  PlannerModelRow,
+  PlannerProviderSection,
+  ProviderFilterPills,
+  ProvidersAndModelsPage,
+  TitleModelUsageSection,
+  VoiceUsageSection,
   autocompleteModeSummary,
   autocompleteModelDisclosure,
   autocompleteSourceLabel,
   computeDiscoveredModelSuggestions,
   computeModelSuggestions,
-  ModelLabelEditor,
-  PlannerModelRow,
-  PlannerProviderSection,
-  ProvidersAndModelsPage,
+  defaultCapabilitiesForNewModel,
+  inferAudioRoleFromModelId,
+  providerKindRequiresBaseUrl,
+  providerMatchesFilter,
   resolveAutocompleteModelLatencyMs,
 } from './ProvidersAndModelsPage.js';
 
@@ -57,19 +69,38 @@ const sampleModel: PlannerModel = {
 };
 
 describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
-  it('renders LLM providers, Embeddings, TTS / STT, and Gemini Live sections under one settings page', () => {
+  it('renders Providers & Models Catalog on the left and grouped Feature Usage Assignments on the right with zero duplicate URL/key/text-model inputs', () => {
     const html = renderToStaticMarkup(
       <ProvidersAndModelsPage onApiError={vi.fn()} onBack={vi.fn()} />,
     );
 
     expect(html).toContain('<h2>Providers and Models</h2>');
-    expect(html).toContain('<h3>Pocket Agent Providers</h3>');
+    expect(html).toContain('<h3>Providers &amp; Models Catalog</h3>');
+    expect(html).toContain('data-testid="providers-catalog-column"');
+    expect(html).toContain('data-testid="feature-usage-column"');
+    expect(html).toContain('Text &amp; Chat');
+    expect(html).toContain('<h3>Chat titles</h3>');
     expect(html).toContain('<h3>Autocomplete model</h3>');
+    expect(html).toContain('<h3>Handwriting recognition</h3>');
+    expect(html).toContain('<h3>Image generation (Stickers &amp; generate_image)</h3>');
     expect(html).toContain('<h3>Embeddings</h3>');
-    expect(html).toContain('<h3>TTS / STT</h3>');
-    expect(html).toContain('<h3>Gemini Live</h3>');
+    expect(html).toContain('Voice &amp; Realtime');
+    expect(html).toContain('<h3>Voice Input &amp; Talk-Back</h3>');
+    expect(html).toContain('<h3>Realtime Voice (Gemini Live)</h3>');
     expect(html).toContain('title="Export all providers, models, embeddings, voice, and code agents to JSON"');
     expect(html).toContain('title="Import providers and models from JSON"');
+
+    // Acceptance criterion: zero raw URLs, API key fields, or free-text model ID inputs in the Usage Assignments column
+    const usageColStart = html.indexOf('data-testid="feature-usage-column"');
+    expect(usageColStart).toBeGreaterThan(-1);
+    const usageHtml = html.slice(usageColStart);
+    expect(usageHtml).not.toContain('type="password"');
+    expect(usageHtml).not.toContain('planner-embedding-base-url');
+    expect(usageHtml).not.toContain('planner-embedding-api-key');
+    expect(usageHtml).not.toContain('planner-embedding-model-id');
+    expect(usageHtml).not.toContain('Live STT URL');
+    expect(usageHtml).not.toContain('planner-gemini-api-key');
+    expect(usageHtml).not.toContain('planner-gemini-model');
   });
 
   it('exposes ModelLabelEditor and computeModelSuggestions', () => {
@@ -1006,6 +1037,693 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     );
     expect(apiKeyHtml).not.toContain('topbar-badge--warn');
     expect(apiKeyHtml).not.toContain('warn-callout');
+  });
+
+  it('PA-307: AddProviderForm organizes all 13 kinds into optgroups and tailors fields per kind', () => {
+    const baseFormProps = {
+      label: 'Test Provider',
+      baseUrl: '',
+      apiKey: '',
+      endpoints: ['openai' as const],
+      setupToken: '',
+      codexAuthMode: 'device-code' as const,
+      antigravityAuthMode: 'oauth' as const,
+      hasLocalAgyAuth: false,
+      busy: false,
+      onChangeKind: vi.fn(),
+      onChangeLabel: vi.fn(),
+      onChangeBaseUrl: vi.fn(),
+      onChangeApiKey: vi.fn(),
+      onChangeEndpoints: vi.fn(),
+      onChangeSetupToken: vi.fn(),
+      onChangeCodexAuthMode: vi.fn(),
+      onChangeAntigravityAuthMode: vi.fn(),
+      onSubmit: vi.fn(),
+    };
+
+    // Compatible API shows all 5 optgroups and OpenAI/Anthropic endpoints checkboxes
+    const compatHtml = renderToStaticMarkup(
+      <AddProviderForm {...baseFormProps} kind="openai-compatible" />,
+    );
+    expect(compatHtml).toContain('<optgroup label="Official APIs">');
+    expect(compatHtml).toContain('<optgroup label="Compatible &amp; Preset APIs">');
+    expect(compatHtml).toContain('<optgroup label="Subscriptions">');
+    expect(compatHtml).toContain('<optgroup label="Audio &amp; Voice">');
+    expect(compatHtml).toContain('<optgroup label="Image">');
+    expect(compatHtml).toContain('value="openai"');
+    expect(compatHtml).toContain('value="anthropic"');
+    expect(compatHtml).toContain('value="gemini"');
+    expect(compatHtml).toContain('value="live-stt"');
+    expect(compatHtml).toContain('value="audio-openai"');
+    expect(compatHtml).toContain('value="image-openai"');
+    expect(compatHtml).toContain('/v1/chat/completions');
+    expect(compatHtml).toContain('/v1/messages');
+    // Missing required baseUrl disables Create provider
+    expect(compatHtml).toMatch(/<button[^>]*disabled=""[^>]*>Create provider<\/button>/);
+
+    // Official APIs (openai, anthropic, gemini) hide endpoints and allow create with default base URL
+    for (const officialKind of ['openai', 'anthropic', 'gemini'] as const) {
+      const html = renderToStaticMarkup(
+        <AddProviderForm {...baseFormProps} kind={officialKind} />,
+      );
+      expect(html).not.toContain('/v1/chat/completions');
+      expect(html).not.toContain('/v1/messages');
+      expect(html).toContain('Base URL (optional override)');
+      expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Create provider<\/button>/);
+    }
+
+    // Single-purpose providers (live-stt, audio-openai, image-openai) hide endpoints and require baseUrl
+    for (const spKind of ['live-stt', 'audio-openai', 'image-openai'] as const) {
+      const emptyUrlHtml = renderToStaticMarkup(
+        <AddProviderForm {...baseFormProps} kind={spKind} baseUrl="" />,
+      );
+      expect(emptyUrlHtml).not.toContain('/v1/chat/completions');
+      expect(emptyUrlHtml).not.toContain('/v1/messages');
+      expect(emptyUrlHtml).toMatch(/<button[^>]*disabled=""[^>]*>Create provider<\/button>/);
+      expect(providerKindRequiresBaseUrl(spKind)).toBe(true);
+
+      const withUrlHtml = renderToStaticMarkup(
+        <AddProviderForm {...baseFormProps} kind={spKind} baseUrl="http://127.0.0.1:8000" />,
+      );
+      expect(withUrlHtml).not.toMatch(/<button[^>]*disabled=""[^>]*>Create provider<\/button>/);
+    }
+  });
+
+  it('PA-307: filters providers cleanly across All, LLM, Image, Voice, and Subscriptions pills', () => {
+    const geminiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-gem',
+      label: 'Gemini',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+    };
+    const liveSttProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-stt',
+      label: 'Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://10.0.0.5:8000',
+    };
+    const imageProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-img',
+      label: 'FLUX Local',
+      kind: 'image-openai',
+      baseUrl: 'http://10.0.0.6:7860/v1',
+    };
+    const claudeSubProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-sub',
+      label: 'Claude Sub',
+      kind: 'claude-oauth',
+      baseUrl: 'https://api.anthropic.com',
+    };
+
+    const gemModels: PlannerModel[] = [
+      { ...sampleModel, id: 'gm1', providerId: 'p-gem', modelId: 'gemini-2.5-flash', capabilities: ['chat'] },
+      { ...sampleModel, id: 'gm2', providerId: 'p-gem', modelId: 'imagen-3', capabilities: ['image'] },
+      { ...sampleModel, id: 'gm3', providerId: 'p-gem', modelId: 'gemini-live', capabilities: ['live'] },
+    ];
+    const sttModels: PlannerModel[] = [
+      { ...sampleModel, id: 'sm1', providerId: 'p-stt', modelId: 'whisper-v3', capabilities: ['stt'] },
+    ];
+    const imgModels: PlannerModel[] = [
+      { ...sampleModel, id: 'im1', providerId: 'p-img', modelId: 'flux-dev', capabilities: ['image'] },
+    ];
+    const subModels: PlannerModel[] = [
+      { ...sampleModel, id: 'cm1', providerId: 'p-sub', modelId: 'claude-sonnet-4-6', capabilities: ['chat'] },
+    ];
+
+    expect(providerMatchesFilter(geminiProv, gemModels, 'llm')).toBe(true);
+    expect(providerMatchesFilter(geminiProv, gemModels, 'image')).toBe(true);
+    expect(providerMatchesFilter(geminiProv, gemModels, 'voice')).toBe(true);
+    expect(providerMatchesFilter(geminiProv, gemModels, 'subscriptions')).toBe(false);
+
+    expect(providerMatchesFilter(liveSttProv, sttModels, 'voice')).toBe(true);
+    expect(providerMatchesFilter(liveSttProv, sttModels, 'llm')).toBe(false);
+    expect(providerMatchesFilter(liveSttProv, sttModels, 'image')).toBe(false);
+
+    expect(providerMatchesFilter(imageProv, imgModels, 'image')).toBe(true);
+    expect(providerMatchesFilter(imageProv, imgModels, 'llm')).toBe(false);
+
+    expect(providerMatchesFilter(claudeSubProv, subModels, 'subscriptions')).toBe(true);
+    expect(providerMatchesFilter(claudeSubProv, subModels, 'llm')).toBe(false);
+
+    const pillsHtml = renderToStaticMarkup(
+      <ProviderFilterPills
+        providers={[
+          { provider: geminiProv, providerModels: gemModels },
+          { provider: liveSttProv, providerModels: sttModels },
+          { provider: imageProv, providerModels: imgModels },
+          { provider: claudeSubProv, providerModels: subModels },
+        ]}
+        activeFilter="voice"
+        onChange={vi.fn()}
+      />,
+    );
+    expect(pillsHtml).toContain('data-testid="provider-filter-pills"');
+    expect(pillsHtml).toContain('>All<');
+    expect(pillsHtml).toContain('>LLM<');
+    expect(pillsHtml).toContain('>Image<');
+    expect(pillsHtml).toContain('>Voice<');
+    expect(pillsHtml).toContain('>Subscriptions<');
+    expect(pillsHtml).toContain('class="planner-filter-pill active" aria-pressed="true" data-filter="voice"');
+  });
+
+  it('PA-307: tailors single-purpose provider cards and model edit forms (hides LLM fields, defaults capabilities, exposes sampleRateHz)', () => {
+    const stubApi = {} as ApiClient;
+    const liveSttProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-live-stt',
+      label: 'Local Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://10.0.0.5:8000',
+      hasApiKey: false,
+    };
+    const imageProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-img',
+      label: 'Local Image Server',
+      kind: 'image-openai',
+      baseUrl: 'http://10.0.0.6:7860/v1',
+      hasApiKey: false,
+    };
+    const ttsModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-kokoro',
+      providerId: 'p-live-stt',
+      modelId: 'kokoro-82m-v1',
+      label: 'Kokoro TTS',
+      capabilities: ['tts'],
+      sampleRateHz: 24000,
+    };
+    const imgModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-flux',
+      providerId: 'p-img',
+      modelId: 'flux-dev',
+      label: 'FLUX Dev',
+      capabilities: ['image'],
+    };
+
+    const sttSectionHtml = renderToStaticMarkup(
+      <PlannerProviderSection
+        api={stubApi}
+        provider={liveSttProv}
+        hasLocalAgyAuth={false}
+        models={[ttsModel]}
+        busy={false}
+        testingAll={false}
+        testResults={{}}
+        onSaveProvider={vi.fn()}
+        onReload={vi.fn(async () => {})}
+        onDeleteProvider={vi.fn()}
+        onExportProvider={vi.fn()}
+        onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+        onAddModel={vi.fn()}
+        onSetModelLimit={vi.fn()}
+        onRemoveModel={vi.fn()}
+        onDeleteAllModels={vi.fn()}
+        onTestModel={vi.fn()}
+        onTestAllModels={vi.fn()}
+        onApiError={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(sttSectionHtml).not.toContain('/v1/chat/completions');
+    expect(sttSectionHtml).not.toContain('/v1/messages');
+    expect(sttSectionHtml).not.toContain('Reasoning effort');
+    expect(sttSectionHtml).toContain('aria-label="Audio capability"');
+    expect(sttSectionHtml).toContain('STT (Speech-to-Text)');
+    expect(sttSectionHtml).toContain('TTS (Text-to-Speech)');
+
+    const imgSectionHtml = renderToStaticMarkup(
+      <PlannerProviderSection
+        api={stubApi}
+        provider={imageProv}
+        hasLocalAgyAuth={false}
+        models={[imgModel]}
+        busy={false}
+        testingAll={false}
+        testResults={{}}
+        onSaveProvider={vi.fn()}
+        onReload={vi.fn(async () => {})}
+        onDeleteProvider={vi.fn()}
+        onExportProvider={vi.fn()}
+        onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+        onAddModel={vi.fn()}
+        onSetModelLimit={vi.fn()}
+        onRemoveModel={vi.fn()}
+        onDeleteAllModels={vi.fn()}
+        onTestModel={vi.fn()}
+        onTestAllModels={vi.fn()}
+        onApiError={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(imgSectionHtml).not.toContain('/v1/chat/completions');
+    expect(imgSectionHtml).not.toContain('Reasoning effort');
+    expect(imgSectionHtml).not.toContain('Audio capability');
+
+    // Editing a single-purpose TTS model hides LLM-only fields and shows Sample rate (Hz)
+    const ttsEditHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={ttsModel}
+        providerKind="live-stt"
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(ttsEditHtml).not.toContain('Reasoning effort');
+    expect(ttsEditHtml).not.toContain('per 1M tokens');
+    expect(ttsEditHtml).not.toContain('>Context<');
+    expect(ttsEditHtml).toContain('Sample rate (Hz)');
+    expect(ttsEditHtml).toContain('value="24000"');
+    expect(ttsEditHtml).toContain('>STT<');
+    expect(ttsEditHtml).toContain('>TTS<');
+
+    // Editing an image-openai model hides LLM-only fields and Sample rate
+    const imgEditHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={imgModel}
+        providerKind="image-openai"
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(imgEditHtml).not.toContain('Reasoning effort');
+    expect(imgEditHtml).not.toContain('per 1M tokens');
+    expect(imgEditHtml).not.toContain('Sample rate (Hz)');
+    expect(imgEditHtml).toContain('>Image<');
+
+    // Default capability helpers for manual adds
+    expect(defaultCapabilitiesForNewModel('image-openai', 'flux-dev')).toEqual(['image']);
+    expect(defaultCapabilitiesForNewModel('live-stt', 'kokoro-82m-v1')).toEqual(['tts']);
+    expect(defaultCapabilitiesForNewModel('live-stt', 'whisper-large-v3')).toEqual(['stt']);
+    expect(defaultCapabilitiesForNewModel('audio-openai', 'custom-model', 'both')).toEqual(['stt', 'tts']);
+    expect(inferAudioRoleFromModelId('parakeet_realtime_eou_120m')).toBe('stt');
+    expect(inferAudioRoleFromModelId('piper-en-us')).toBe('tts');
+  });
+
+  it('PA-307: enforces capability filtering and empty-state guidance across every Feature Usage picker', () => {
+    const geminiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-gem',
+      label: 'Gemini (Google AI Studio)',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      hasApiKey: true,
+    };
+    const openaiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-oai',
+      label: 'OpenAI',
+      kind: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      hasApiKey: true,
+    };
+    const liveSttProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-live-stt',
+      label: 'Local Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://10.0.0.5:8000',
+      hasApiKey: false,
+    };
+    const audioOpenAiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-audio-oai',
+      label: 'Audio Gateway',
+      kind: 'audio-openai',
+      baseUrl: 'http://10.0.0.6:8000/v1',
+      hasApiKey: true,
+    };
+    const allProviders = [geminiProv, openaiProv, liveSttProv, audioOpenAiProv];
+
+    const chatVisionModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-chat-vision',
+      providerId: 'p-gem',
+      modelId: 'gemini-2.5-flash',
+      label: 'Gemini 2.5 Flash',
+      capabilities: ['chat'],
+      supportsImages: true,
+    };
+    const chatTextOnlyModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-chat-text',
+      providerId: 'p-oai',
+      modelId: 'deepseek-chat',
+      label: 'DeepSeek Text Only',
+      capabilities: ['chat'],
+      supportsImages: false,
+    };
+    const imageModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-image',
+      providerId: 'p-gem',
+      modelId: 'imagen-3.0',
+      label: 'Imagen 3',
+      capabilities: ['image'],
+    };
+    const embGemModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-emb-gem',
+      providerId: 'p-gem',
+      modelId: 'gemini-embedding-001',
+      label: 'Gemini Embedding',
+      capabilities: ['embedding'],
+    };
+    const embOaiModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-emb-oai',
+      providerId: 'p-oai',
+      modelId: 'text-embedding-3-small',
+      label: 'OpenAI Embedding',
+      capabilities: ['embedding'],
+    };
+    const sttLiveModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-stt-live',
+      providerId: 'p-live-stt',
+      modelId: 'realtime_eou_120m-v1',
+      label: 'Live-STT EOU',
+      capabilities: ['stt'],
+    };
+    const sttOaiModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-stt-oai',
+      providerId: 'p-audio-oai',
+      modelId: 'whisper-1',
+      label: 'Whisper Audio Gateway',
+      capabilities: ['stt'],
+    };
+    const ttsLiveModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-tts-live',
+      providerId: 'p-live-stt',
+      modelId: 'kokoro-82m-v1',
+      label: 'Kokoro TTS',
+      capabilities: ['tts'],
+    };
+    const liveGemModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-live-gem',
+      providerId: 'p-gem',
+      modelId: 'gemini-2.5-flash-native-audio-preview',
+      label: 'Gemini Live Native',
+      capabilities: ['live'],
+    };
+    const liveNonGemModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-live-oai',
+      providerId: 'p-oai',
+      modelId: 'gpt-4o-realtime-preview',
+      label: 'OpenAI Realtime',
+      capabilities: ['live'],
+    };
+    const allModels = [
+      chatVisionModel,
+      chatTextOnlyModel,
+      imageModel,
+      embGemModel,
+      embOaiModel,
+      sttLiveModel,
+      sttOaiModel,
+      ttsLiveModel,
+      liveGemModel,
+      liveNonGemModel,
+    ];
+
+    // 1. Chat titles -> only chat models
+    const titleHtml = renderToStaticMarkup(
+      <TitleModelUsageSection
+        titleModelId={null}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(titleHtml).toContain('Gemini 2.5 Flash');
+    expect(titleHtml).toContain('DeepSeek Text Only');
+    expect(titleHtml).not.toContain('Imagen 3');
+    expect(titleHtml).not.toContain('Gemini Embedding');
+    expect(titleHtml).not.toContain('Live-STT EOU');
+    expect(titleHtml).not.toContain('Kokoro TTS');
+    expect(titleHtml).not.toContain('Gemini Live Native');
+
+    // 2. Handwriting -> chat + vision only
+    const hwHtml = renderToStaticMarkup(
+      <HandwritingModelUsageSection
+        handwritingModelId={null}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(hwHtml).toContain('Gemini 2.5 Flash');
+    expect(hwHtml).not.toContain('DeepSeek Text Only');
+    expect(hwHtml).not.toContain('Imagen 3');
+
+    // 3. Image generation -> image only
+    const imgHtml = renderToStaticMarkup(
+      <ImageGenerationUsageSection
+        stickerImageModelId={null}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(imgHtml).toContain('Imagen 3');
+    expect(imgHtml).not.toContain('Gemini 2.5 Flash');
+    expect(imgHtml).not.toContain('Gemini Embedding');
+
+    // 4. Embeddings -> embedding only, grouped by provider (Gemini + OpenAI)
+    const embHtml = renderToStaticMarkup(
+      <EmbeddingsUsageSection
+        embeddingModelRowId="m-emb-gem"
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+        onTest={vi.fn()}
+      />,
+    );
+    expect(embHtml).toContain('Gemini Embedding');
+    expect(embHtml).toContain('OpenAI Embedding');
+    expect(embHtml).not.toContain('Gemini 2.5 Flash');
+    expect(embHtml).not.toContain('Imagen 3');
+    expect(embHtml).toContain('Shared across Pocket Agent Memory and Notes / Document workspaces');
+    expect(embHtml).not.toContain('type="password"');
+
+    // Empty-state guidance for Embeddings
+    const embEmptyHtml = renderToStaticMarkup(
+      <EmbeddingsUsageSection
+        embeddingModelRowId={null}
+        models={[chatVisionModel]}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(embEmptyHtml).toContain('data-testid="embedding-model-empty-hint"');
+    expect(embEmptyHtml).toContain('embedding');
+    expect(embEmptyHtml).toContain('add one under a provider on the left');
+
+    // 5. Voice Input & Talk-Back -> STT picker only stt, TTS picker only tts, live-stt indicator
+    const baseRuntimeSettings = {
+      liveSttUrl: '',
+      liveSttModel: '',
+      liveSttTtsModel: '',
+      voiceTurnSensitivity: 5,
+      voiceTurnSilenceMs: 1200,
+      voiceSpokenSummaryEnabled: true,
+    } as Parameters<typeof VoiceUsageSection>[0]['runtimeSettings'];
+
+    const voiceLiveSttHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId="m-stt-live"
+        voiceTtsModelId="m-tts-live"
+        models={allModels}
+        providers={allProviders}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(voiceLiveSttHtml).toContain('Live-STT EOU');
+    expect(voiceLiveSttHtml).toContain('Whisper Audio Gateway');
+    expect(voiceLiveSttHtml).toContain('Kokoro TTS');
+    expect(voiceLiveSttHtml).not.toContain('Gemini 2.5 Flash');
+    expect(voiceLiveSttHtml).toContain('data-testid="voice-live-stt-indicator"');
+    expect(voiceLiveSttHtml).toContain('word-confidence filtering enabled');
+    expect(voiceLiveSttHtml).toContain('Live-listen sensitivity');
+    expect(voiceLiveSttHtml).toContain('Spoken summary for talk-back');
+
+    // Switching STT to audio-openai replaces live-stt indicator with standard transcription note
+    const voiceAudioOaiHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId="m-stt-oai"
+        voiceTtsModelId={null}
+        models={allModels}
+        providers={allProviders}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(voiceAudioOaiHtml).not.toContain('data-testid="voice-live-stt-indicator"');
+    expect(voiceAudioOaiHtml).toContain('data-testid="voice-stt-provider-note"');
+
+    // Empty-state guidance for Voice STT & TTS
+    const voiceEmptyHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId={null}
+        voiceTtsModelId={null}
+        models={[chatVisionModel]}
+        providers={allProviders}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(voiceEmptyHtml).toContain('data-testid="voice-stt-empty-hint"');
+    expect(voiceEmptyHtml).toContain('data-testid="voice-tts-empty-hint"');
+
+    // 6. Realtime Voice (Gemini Live) -> ONLY live models on gemini providers
+    const liveHtml = renderToStaticMarkup(
+      <GeminiLiveUsageSection
+        geminiLiveModelId="m-live-gem"
+        geminiLiveSettings={{
+          encryptionAvailable: true,
+          hasApiKey: true,
+          keyUnreadable: false,
+          available: true,
+          model: 'gemini-2.5-flash-native-audio-preview',
+          voice: 'Puck',
+          idleMinutes: 5,
+        }}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChangeModel={vi.fn()}
+        onSaveLiveSettings={vi.fn()}
+      />,
+    );
+    expect(liveHtml).toContain('Gemini Live Native');
+    expect(liveHtml).not.toContain('OpenAI Realtime');
+    expect(liveHtml).not.toContain('Gemini 2.5 Flash');
+    expect(liveHtml).toContain('Ready via Gemini (Google AI Studio)');
+    expect(liveHtml).toContain('value="Puck"');
+    expect(liveHtml).toContain('value="5"');
+    expect(liveHtml).not.toContain('type="password"');
+
+    // Empty-state guidance when no live models exist on a gemini provider
+    const liveEmptyHtml = renderToStaticMarkup(
+      <GeminiLiveUsageSection
+        geminiLiveModelId={null}
+        geminiLiveSettings={null}
+        models={[liveNonGemModel, chatVisionModel]}
+        providers={allProviders}
+        disabled={false}
+        onChangeModel={vi.fn()}
+        onSaveLiveSettings={vi.fn()}
+      />,
+    );
+    expect(liveEmptyHtml).toContain('data-testid="gemini-live-empty-hint"');
+    expect(liveEmptyHtml).toContain('Gemini (Google AI Studio)');
+  });
+
+  it('PA-307: renders inline Play audio / Stop controls on PlannerModelRow when a TTS test returns audioBase64', () => {
+    const ttsModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-tts-1',
+      modelId: 'kokoro-82m-v1',
+      label: 'Kokoro TTS',
+      capabilities: ['tts'],
+    };
+
+    const withAudioHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={ttsModel}
+        providerKind="live-stt"
+        busy={false}
+        testResult={{
+          ok: true,
+          message: 'Synthesized test speech (1.4s, 24000 Hz PCM, 67 KB).',
+          latencyMs: 120,
+          audioBase64: 'AAAA',
+          sampleRateHz: 24000,
+          audioMimeType: 'audio/pcm',
+        }}
+        playingAudio={false}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onPlayTestAudio={vi.fn()}
+        onStopTestAudio={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(withAudioHtml).toContain('data-testid="play-tts-audio-m-tts-1"');
+    expect(withAudioHtml).toContain('>Play audio<');
+
+    const playingHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={ttsModel}
+        providerKind="live-stt"
+        busy={false}
+        testResult={{
+          ok: true,
+          message: 'Synthesized test speech (1.4s, 24000 Hz PCM, 67 KB).',
+          latencyMs: 120,
+          audioBase64: 'AAAA',
+          sampleRateHz: 24000,
+          audioMimeType: 'audio/pcm',
+        }}
+        playingAudio={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onPlayTestAudio={vi.fn()}
+        onStopTestAudio={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(playingHtml).toContain('planner-tts-play-btn active');
+    expect(playingHtml).toContain('>Stop<');
+
+    // Non-audio test result has no Play audio button
+    const noAudioHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={sampleModel}
+        busy={false}
+        testResult={{ ok: true, message: 'OK', latencyMs: 85 }}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(noAudioHtml).not.toContain('play-tts-audio');
   });
 });
 

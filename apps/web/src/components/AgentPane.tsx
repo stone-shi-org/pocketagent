@@ -39,6 +39,7 @@ import {
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
 import { describeSessionHolderMode } from '../agent/session-holder-mode.js';
 import { resolveResumeModelState } from '../agent/resume-model.js';
+import { isVoiceInputAvailable } from '../agent/feature-availability.js';
 import {
   buildEffectiveNotePromptContext,
   buildEffectiveSelectionAnchor,
@@ -2108,31 +2109,18 @@ export function AgentPane({
    * choose — the process is already running as some agent — so this would be a
    * request per chat opened, for a control that is not on screen.
    */
-  // PA-20: same "fetch once, fail silently" shape as the agents-roster effect
-  // just below — a mic button that never appears because this request failed
-  // is not worth a notice for a control the user has not tried to use yet,
-  // and the composer works exactly as it did before this feature existed.
-  // `liveSttUrl` lives in `settings` (not `fixed`) because it's an editable,
-  // live `SETTINGS_FIELDS` entry now, not a boot-only fact — `''` is its
-  // "unset" wire value, the same convention `codeServerUrl` uses. This is
-  // still only fetched once per page mount, so a Settings-page edit made
-  // while this chat is already open needs a reload to be reflected here —
-  // an accepted limitation, not a bug: making it reactive would need a
-  // settings-changed push this feature doesn't otherwise need.
+  // PA-20 / PA-307: check voice STT availability from `PlannerSettingsDto.voiceSttModelId`
+  // (falling back to legacy `RuntimeSettings.liveSttUrl` on older backends) and load
+  // live-listen VAD knobs once per mount.
   useEffect(() => {
     let cancelled = false;
-    void api
-      .getSettings()
-      .then((res) => {
+    void Promise.all([
+      api.getSettings(),
+      api.getPlannerSettings().catch(() => null),
+    ])
+      .then(([res, plannerSettings]) => {
         if (cancelled) return;
-        setVoiceEnabled(res.settings.liveSttUrl !== '');
-        // PA-83 #1: read fresh by `syncLiveListen` the next time it actually
-        // constructs a `LiveListenController` (see `vadOptionsRef`'s own doc
-        // comment above) — if live-listen is already on by the time this
-        // resolves, the *current* controller keeps whatever it was built
-        // with; toggling live-listen off and on again picks up the change,
-        // same as every other "fetched once per mount" limitation this
-        // effect's own top-of-file comment already documents for `liveSttUrl`.
+        setVoiceEnabled(isVoiceInputAvailable(plannerSettings, res.settings));
         vadOptionsRef.current = vadOptionsForSensitivity(
           res.settings.voiceTurnSensitivity,
           res.settings.voiceTurnSilenceMs,
@@ -2142,7 +2130,7 @@ export function AgentPane({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [api]);
 
   useEffect(() => {
     if (!canResume) return;

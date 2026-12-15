@@ -1,19 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ANTHROPIC_PROVIDER_DEFAULTS,
   ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
   CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
   DEEPSEEK_PROVIDER_DEFAULTS,
   GEMINI_PROVIDER_DEFAULTS,
+  OPENAI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   PLANNER_MODEL_CAPABILITIES,
   defaultEndpointsForProviderKind,
   effectivePlannerModelCapabilities,
+  isAudioProviderKind,
+  isFixedEndpointProviderKind,
+  isImageProviderKind,
   isSubscriptionProviderKind,
   parseTemplatePayload,
   plannerModelHasCapability,
-  plannerModelSupportsImages,
   type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
@@ -26,6 +30,7 @@ import {
   type CodexDeviceCodeStartResponse,
   type DiscoverPlannerModelsResponse,
   type DiscoveredPlannerModel,
+  type GeminiLiveSettingsDto,
   type PlannerModel,
   type PlannerModelCapability,
   type PlannerProvider,
@@ -37,12 +42,12 @@ import {
   type SettingsResponse,
   type TestPlannerEmbeddingResponse,
   type TestPlannerModelResponse,
+  type UpdateGeminiLiveSettingsRequest,
   type UpdatePlannerModelRequest,
   type UpdateSettingsRequest,
 } from '@pocketagent/protocol';
 import { ApiError, type ApiClient } from '../api/client.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
-import { GeminiLiveSettingsSection } from '../components/GeminiLiveSettingsSection.js';
 import { Icon } from '../components/Icon.js';
 import { TopbarDisclosureBadge } from '../components/TopbarDisclosureBadge.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
@@ -52,8 +57,11 @@ import {
   setCachedAutocompleteModelId,
 } from '../agent/prompt-autocomplete.js';
 import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
-import { TtsPlaybackQueue } from '../audio/playback.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
+import {
+  playTestModelAudio,
+  type TestAudioPlaybackHandle,
+} from '../agent/feature-availability.js';
 import {
   exportClaudeProviderPayload,
   exportPlannerProviderPayload,
@@ -61,6 +69,55 @@ import {
 import { exportToJsonFile } from '../agent/json-transfer.js';
 import { useJsonImport } from '../hooks/useJsonImport.js';
 import { ProvidersImporter, describeImportReport } from '../agent/providers-import.js';
+import {
+  PROVIDER_FILTER_OPTIONS,
+  PROVIDER_KIND_GROUPS,
+  defaultCapabilitiesForNewModel,
+  inferAudioRoleFromModelId,
+  isSinglePurposeProviderKind,
+  providerKindDefaults,
+  providerKindRequiresBaseUrl,
+  providerMatchesFilter,
+  type AudioModelRole,
+  type ProviderFilterCategory,
+} from '../components/ProviderCatalogHelpers.js';
+import {
+  EmbeddingsUsageSection,
+  GeminiLiveUsageSection,
+  HandwritingModelUsageSection,
+  ImageGenerationUsageSection,
+  TitleModelUsageSection,
+  VoiceUsageSection,
+  embeddingModelDisclosure,
+  geminiLiveModelDisclosure,
+  handwritingModelDisclosure,
+  stickerImageModelDisclosure,
+  titleModelDisclosure,
+} from '../components/ProviderUsageSections.js';
+
+export {
+  PROVIDER_FILTER_OPTIONS,
+  PROVIDER_KIND_GROUPS,
+  defaultCapabilitiesForNewModel,
+  inferAudioRoleFromModelId,
+  isSinglePurposeProviderKind,
+  providerKindDefaults,
+  providerKindRequiresBaseUrl,
+  providerMatchesFilter,
+  type AudioModelRole,
+  type ProviderFilterCategory,
+  EmbeddingsUsageSection,
+  GeminiLiveUsageSection,
+  HandwritingModelUsageSection,
+  ImageGenerationUsageSection,
+  TitleModelUsageSection,
+  VoiceUsageSection,
+  embeddingModelDisclosure,
+  geminiLiveModelDisclosure,
+  handwritingModelDisclosure,
+  stickerImageModelDisclosure,
+  titleModelDisclosure,
+};
 
 type RuntimeSettings = SettingsResponse['settings'];
 
@@ -117,7 +174,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const [pendingRuntime, setPendingRuntime] = useState<Set<string>>(new Set());
   const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
-  // Add new provider state
+  // Provider catalog filter & add-provider state
+  const [providerFilter, setProviderFilter] = useState<ProviderFilterCategory>('all');
   const [addingProvider, setAddingProvider] = useState(false);
   const [newProviderKind, setNewProviderKind] = useState<PlannerProviderKind>('openai-compatible');
   const [newProviderLabel, setNewProviderLabel] = useState('');
@@ -133,6 +191,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const [confirmingDeleteAllForProvider, setConfirmingDeleteAllForProvider] = useState<PlannerProvider | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestPlannerModelResponse | 'testing'>>({});
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [playingModelId, setPlayingModelId] = useState<string | null>(null);
+  const activeAudioHandleRef = useRef<TestAudioPlaybackHandle | null>(null);
   const [probingAutocomplete, setProbingAutocomplete] = useState(false);
   const autocompleteProbeAbortRef = useRef<AbortController | null>(null);
   const autocompleteProbeSeqRef = useRef(0);
@@ -144,33 +204,22 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const [confirmingClearAutocompleteMetrics, setConfirmingClearAutocompleteMetrics] = useState(false);
   const [clearingAutocompleteMetrics, setClearingAutocompleteMetrics] = useState(false);
 
-  // Embeddings state (PA-29, PA-132)
-  const [embeddingBaseUrlInput, setEmbeddingBaseUrlInput] = useState('');
-  const [embeddingApiKeyInput, setEmbeddingApiKeyInput] = useState('');
-  const [revealedEmbeddingApiKey, setRevealedEmbeddingApiKey] = useState<string | null>(null);
-  const [embeddingModelIdInput, setEmbeddingModelIdInput] = useState('');
+  // Embeddings test & Gemini Live usage state (PA-307)
   const [testingEmbeddings, setTestingEmbeddings] = useState(false);
   const [embeddingTestResult, setEmbeddingTestResult] = useState<TestPlannerEmbeddingResponse | null>(null);
-
-  // Voice (STT / TTS) state
-  const [voiceModels, setVoiceModels] = useState<{ asr: string[]; tts: string[] }>({ asr: [], tts: [] });
-  const [testingStt, setTestingStt] = useState(false);
-  const [sttResult, setSttResult] = useState<{ ok: boolean; message: string; durationMs?: number } | null>(null);
-  const [testingTts, setTestingTts] = useState(false);
-  const [playingTts, setPlayingTts] = useState(false);
-  const [ttsResult, setTtsResult] = useState<{ ok: boolean; message: string; durationMs?: number } | null>(null);
-  const ttsPlaybackRef = useRef<TtsPlaybackQueue | null>(null);
+  const [geminiLiveSettings, setGeminiLiveSettings] = useState<GeminiLiveSettingsDto | null>(null);
 
   const load = useCallback(async () => {
     try {
       // Flush any buffered client autocomplete metrics before reading the 7-day table.
       await flushAutocompleteMetrics(hostId).catch(() => false);
-      const [pr, mo, se, rt, acStats] = await Promise.all([
+      const [pr, mo, se, rt, acStats, liveSettings] = await Promise.all([
         api.listPlannerProviders(),
         api.listPlannerModels(),
         api.getPlannerSettings(),
         api.getSettings(),
         api.getAutocompleteStats(7).catch(() => null),
+        api.getGeminiLiveSettings().catch(() => null),
       ]);
       setProviders(pr.providers);
       setHasLocalAgyAuth(Boolean(pr.hasLocalAgyAuth));
@@ -180,9 +229,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setCachedAutocompleteLogText(hostId, Boolean(se.autocompleteLogText));
       setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
       setAutocompleteStats(acStats);
-      setEmbeddingBaseUrlInput(se.embeddingBaseUrl ?? '');
-      setEmbeddingModelIdInput(se.embeddingModelId ?? '');
-      setRevealedEmbeddingApiKey(null);
+      setGeminiLiveSettings(liveSettings);
       setEmbeddingTestResult(null);
       setRuntimeData(rt);
       setError(null);
@@ -220,30 +267,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   }, [active, api, hostId]);
 
   useEffect(() => {
-    if (!runtimeData?.settings.liveSttUrl) {
-      setVoiceModels({ asr: [], tts: [] });
-      return;
-    }
-    let cancelled = false;
-    api
-      .listVoiceModels()
-      .then((res) => {
-        if (cancelled) return;
-        const asr = res.models.filter((m) => m.type === 'asr').map((m) => m.id);
-        const tts = res.models.filter((m) => m.type === 'tts').map((m) => m.id);
-        setVoiceModels({ asr, tts });
-      })
-      .catch(() => {
-        // Fallback gracefully if live-stt is unreachable
-      });
     return () => {
-      cancelled = true;
-    };
-  }, [api, runtimeData?.settings.liveSttUrl]);
-
-  useEffect(() => {
-    return () => {
-      ttsPlaybackRef.current?.stop();
+      activeAudioHandleRef.current?.stop();
     };
   }, []);
 
@@ -318,52 +343,33 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     [saveRuntime],
   );
 
-  const runTestStt = async (): Promise<void> => {
-    if (!runtimeData?.settings.liveSttUrl) return;
-    setTestingStt(true);
-    setSttResult(null);
-    try {
-      const res = await api.testVoiceStt({
-        liveSttUrl: runtimeData.settings.liveSttUrl,
-        model: runtimeData.settings.liveSttModel || undefined,
-      });
-      setSttResult({ ok: true, message: res.transcript, durationMs: res.durationMs });
-    } catch (err) {
-      setSttResult({
-        ok: false,
-        message: err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'STT test failed',
-      });
-    } finally {
-      setTestingStt(false);
-    }
-  };
+  const stopTestAudio = useCallback((): void => {
+    activeAudioHandleRef.current?.stop();
+    activeAudioHandleRef.current = null;
+    setPlayingModelId(null);
+  }, []);
 
-  const runTestTts = async (): Promise<void> => {
-    if (!runtimeData?.settings.liveSttUrl) return;
-    void unlockAudioContext();
-    setTestingTts(true);
-    setTtsResult(null);
-    try {
-      const res = await api.testVoiceTts({
-        liveSttUrl: runtimeData.settings.liveSttUrl,
-        model: runtimeData.settings.liveSttTtsModel || undefined,
-      });
-      setTtsResult({
-        ok: true,
-        message: `Playing audio (${res.sampleRateHz}Hz)`,
-        durationMs: res.durationMs,
-      });
-      ttsPlaybackRef.current?.stop();
-      const queue = new TtsPlaybackQueue((playing) => setPlayingTts(playing));
-      ttsPlaybackRef.current = queue;
-      queue.enqueue(res.audio, res.sampleRateHz);
-    } catch (err) {
-      setTtsResult({
-        ok: false,
-        message: err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'TTS test failed',
-      });
-    } finally {
-      setTestingTts(false);
+  const playModelTestAudio = useCallback((modelId: string, result: TestPlannerModelResponse): void => {
+    if (!result.audioBase64) return;
+    activeAudioHandleRef.current?.stop();
+    activeAudioHandleRef.current = playTestModelAudio(result, (playing) => {
+      setPlayingModelId((current) => (playing ? modelId : current === modelId ? null : current));
+    });
+  }, []);
+
+  const handleSelectNewProviderKind = (nextKind: PlannerProviderKind): void => {
+    const prevDefaults = providerKindDefaults(newProviderKind);
+    const nextDefaults = providerKindDefaults(nextKind);
+    setNewProviderKind(nextKind);
+    setNewProviderEndpoints(defaultEndpointsForProviderKind(nextKind));
+    if (!newProviderLabel.trim() || newProviderLabel.trim() === prevDefaults.label) {
+      setNewProviderLabel(nextDefaults.label);
+    }
+    if (!newProviderBaseUrl.trim() || newProviderBaseUrl.trim() === prevDefaults.baseUrl) {
+      setNewProviderBaseUrl(nextDefaults.baseUrl);
+    }
+    if (nextKind === 'antigravity-oauth') {
+      setNewProviderAntigravityAuthMode(hasLocalAgyAuth ? 'cli-import' : 'oauth');
     }
   };
 
@@ -376,8 +382,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setError('Provider label is required.');
       return;
     }
-    if (newProviderKind === 'openai-compatible' && !baseUrl) {
-      setError('Base URL is required for API endpoint providers.');
+    if (providerKindRequiresBaseUrl(newProviderKind) && !baseUrl) {
+      setError(`Base URL is required for ${newProviderKind} providers.`);
       return;
     }
     void withBusy(async () => {
@@ -402,10 +408,10 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
           authMode: hasLocalAgyAuth ? newProviderAntigravityAuthMode : 'oauth',
           ...(baseUrl.length > 0 ? { baseUrl } : {}),
         });
-      } else if (newProviderKind === 'gemini') {
+      } else if (isFixedEndpointProviderKind(newProviderKind)) {
         await api.createPlannerProvider({
           label,
-          kind: 'gemini',
+          kind: newProviderKind,
           ...(baseUrl.length > 0 ? { baseUrl } : {}),
           ...(apiKey.length > 0 ? { apiKey } : {}),
         });
@@ -441,35 +447,33 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     });
   };
 
-  /**
-   * PA-29 / PA-132: the embedding provider's own settings — deliberately a separate
-   * base URL/API key/model from the chat endpoint.
-   */
-  const saveEmbeddingEndpoint = (): void => {
-    void withBusy(() =>
-      api.updatePlannerSettings({ embeddingBaseUrl: embeddingBaseUrlInput.trim() || null }),
-    );
+  /** PA-307: unified Embeddings model assignment (`embeddingModelRowId`). */
+  const saveEmbeddingModelRow = (value: string): void => {
+    setEmbeddingTestResult(null);
+    void withBusy(() => api.updatePlannerSettings({ embeddingModelRowId: value || null }));
   };
 
-  const saveEmbeddingApiKey = (): void => {
+  /** PA-307: Voice input (STT) model assignment (`voiceSttModelId`). */
+  const saveVoiceSttModel = (value: string): void => {
+    void withBusy(() => api.updatePlannerSettings({ voiceSttModelId: value || null }));
+  };
+
+  /** PA-307: Voice talk-back (TTS) model assignment (`voiceTtsModelId`). */
+  const saveVoiceTtsModel = (value: string): void => {
+    void withBusy(() => api.updatePlannerSettings({ voiceTtsModelId: value || null }));
+  };
+
+  /** PA-307: Realtime Voice (Gemini Live) model assignment (`geminiLiveModelId`). */
+  const saveGeminiLiveModel = (value: string): void => {
+    void withBusy(() => api.updatePlannerSettings({ geminiLiveModelId: value || null }));
+  };
+
+  /** PA-307: Gemini Live behavior knobs (prebuilt voice name & idle auto-off). */
+  const saveGeminiLiveSettings = (patch: UpdateGeminiLiveSettingsRequest): void => {
     void withBusy(async () => {
-      await api.updatePlannerSettings({ embeddingApiKey: embeddingApiKeyInput });
-      setEmbeddingApiKeyInput('');
-      setRevealedEmbeddingApiKey(null);
+      const updated = await api.updateGeminiLiveSettings(patch);
+      setGeminiLiveSettings(updated);
     });
-  };
-
-  const revealEmbeddingKey = (): void => {
-    void withBusy(async () => {
-      const { apiKey } = await api.revealPlannerEmbeddingApiKey();
-      setRevealedEmbeddingApiKey(apiKey);
-    });
-  };
-
-  const saveEmbeddingModelId = (): void => {
-    void withBusy(() =>
-      api.updatePlannerSettings({ embeddingModelId: embeddingModelIdInput.trim() || null }),
-    );
   };
 
   /** PA-165: see `PlannerSettingsDto.titleModelId`. Saved on change, like
@@ -659,7 +663,12 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     });
   };
 
-  const runModelTest = async (id: string): Promise<void> => {
+  const runModelTest = async (id: string, opts?: { autoPlayAudio?: boolean }): Promise<void> => {
+    const autoPlayAudio = opts?.autoPlayAudio ?? true;
+    const targetModel = (models ?? []).find((m) => m.id === id);
+    if (autoPlayAudio && targetModel && plannerModelHasCapability(targetModel, 'tts')) {
+      void unlockAudioContext();
+    }
     setTestResults((prev) => ({ ...prev, [id]: 'testing' }));
     try {
       const result = await api.testPlannerModel(id);
@@ -670,6 +679,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             ? { ...prev, autocompleteModelLatencyMs: result.latencyMs }
             : prev,
         );
+        if (autoPlayAudio && result.audioBase64) {
+          playModelTestAudio(id, result);
+        }
       }
     } catch (err) {
       onApiError(err);
@@ -685,13 +697,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   };
 
   const testModel = (id: string): void => {
-    void runModelTest(id);
+    void runModelTest(id, { autoPlayAudio: true });
   };
 
   const testAllProviderModels = (providerId: string, providerModels: PlannerModel[]): void => {
     if (providerModels.length === 0) return;
     setTestingProviderId(providerId);
-    void Promise.all(providerModels.map((m) => runModelTest(m.id))).finally(() =>
+    void Promise.all(providerModels.map((m) => runModelTest(m.id, { autoPlayAudio: false }))).finally(() =>
       setTestingProviderId(null),
     );
   };
@@ -1087,14 +1099,16 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
 
   const runtimeBusy = (key: string): boolean => pendingRuntime.has(key);
   const runtimeSettings = runtimeData?.settings;
-  const newProviderDisclosure =
-    newProviderKind === 'claude-oauth'
-      ? CLAUDE_OAUTH_PROVIDER_DISCLOSURE
-      : newProviderKind === 'codex-oauth'
-        ? CODEX_OAUTH_PROVIDER_DISCLOSURE
-        : newProviderKind === 'antigravity-oauth'
-          ? ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE
-          : null;
+
+  const providersWithModels = (providers ?? []).map((provider, idx) => ({
+    provider,
+    providerModels: (models ?? []).filter(
+      (m) => m.providerId === provider.id || (!m.providerId && idx === 0),
+    ),
+  }));
+  const filteredProviders = providersWithModels.filter(({ provider, providerModels }) =>
+    providerMatchesFilter(provider, providerModels, providerFilter),
+  );
 
   return (
     <div className="planner-page">
@@ -1103,7 +1117,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
         <div>
           <h2>Providers and Models</h2>
           <p className="planner-sub">
-            Pocket Agent LLM providers and model catalogs, embeddings, TTS/STT voice pipeline, and Gemini Live.
+            Manage your provider credentials and model catalog on the left, then assign models to
+            each feature on the right.
           </p>
         </div>
         <div className="planner-head-actions">
@@ -1147,10 +1162,10 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       )}
 
       <div className="planner-grid">
-        <div className="planner-col">
+        <div className="planner-col" data-testid="providers-catalog-column">
           <div className="planner-section">
             <div className="planner-section-header">
-              <h3>Pocket Agent Providers</h3>
+              <h3>Providers &amp; Models Catalog</h3>
               <div className="planner-section-actions">
                 <button
                   type="button"
@@ -1163,747 +1178,251 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               </div>
             </div>
             <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              Configure one or more OpenAI-compatible LLM providers (for example a local vLLM and
-              OpenRouter side by side), a native Gemini (Google AI Studio) API-key provider, a Claude
-              subscription provider (setup-token / OAuth), a Codex (ChatGPT) subscription provider
-              (device-code / <code>~/.codex/auth.json</code>), or an Antigravity (Google)
-              subscription provider (signed-in <code>agy</code> CLI / Google OAuth). Each provider
-              has its own encrypted credential and model catalog.
+              Add official APIs (OpenAI, Anthropic, Gemini), compatible gateways, subscriptions, or
+              dedicated audio and image servers. Each provider owns its encrypted credential and
+              model catalog.
             </p>
 
             {(addingProvider || (providers !== null && providers.length === 0)) && (
-              <div className="planner-provider-add-form" style={{ marginBottom: 16 }}>
-                <div className="planner-section-header" style={{ marginBottom: 8 }}>
-                  <h4>New provider</h4>
-                  {newProviderDisclosure && (
-                    <TopbarDisclosureBadge
-                      variant="warn"
-                      icon="info"
-                      label="Subscription"
-                      tooltip={newProviderDisclosure}
-                      keepLabel
-                    />
-                  )}
-                </div>
-                <div className="planner-field">
-                  <label htmlFor="new-provider-kind">Kind</label>
-                  <select
-                    id="new-provider-kind"
-                    value={newProviderKind}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const nextKind = e.target.value as PlannerProviderKind;
-                      setNewProviderKind(nextKind);
-                      setNewProviderEndpoints(defaultEndpointsForProviderKind(nextKind));
-                      if (nextKind === 'deepseek') {
-                        if (!newProviderLabel.trim()) {
-                          setNewProviderLabel('DeepSeek');
-                        }
-                        setNewProviderBaseUrl(DEEPSEEK_PROVIDER_DEFAULTS.baseUrl);
-                      } else if (nextKind === 'opencode-zen') {
-                        if (!newProviderLabel.trim()) {
-                          setNewProviderLabel('OpenCode Zen');
-                        }
-                        setNewProviderBaseUrl(OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl);
-                      } else if (nextKind === 'opencode-go') {
-                        if (!newProviderLabel.trim()) {
-                          setNewProviderLabel('OpenCode Go');
-                        }
-                        setNewProviderBaseUrl(OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl);
-                      } else if (nextKind === 'gemini') {
-                        if (!newProviderLabel.trim()) {
-                          setNewProviderLabel(GEMINI_PROVIDER_DEFAULTS.label);
-                        }
-                        setNewProviderBaseUrl(GEMINI_PROVIDER_DEFAULTS.baseUrl);
-                      } else if (nextKind === 'claude-oauth' && !newProviderLabel.trim()) {
-                        setNewProviderLabel('Claude Subscription');
-                      } else if (nextKind === 'codex-oauth' && !newProviderLabel.trim()) {
-                        setNewProviderLabel('Codex Subscription');
-                      } else if (nextKind === 'antigravity-oauth') {
-                        if (!newProviderLabel.trim()) {
-                          setNewProviderLabel('Antigravity Subscription');
-                        }
-                        setNewProviderAntigravityAuthMode(hasLocalAgyAuth ? 'cli-import' : 'oauth');
-                      }
-                    }}
-                  >
-                    <option value="openai-compatible">API endpoint (OpenAI / Anthropic compatible)</option>
-                    <option value="deepseek">DeepSeek (OpenAI + Anthropic)</option>
-                    <option value="opencode-zen">OpenCode Zen (OpenAI + Anthropic)</option>
-                    <option value="opencode-go">OpenCode Go (OpenAI + Anthropic)</option>
-                    <option value="gemini">Gemini (Google AI Studio)</option>
-                    <option value="claude-oauth">Claude subscription (setup-token / OAuth)</option>
-                    <option value="codex-oauth">Codex (ChatGPT) subscription (device-code / ~/.codex/auth.json)</option>
-                    <option value="antigravity-oauth">Antigravity (Google) subscription (signed-in agy CLI / Google OAuth)</option>
-                  </select>
-                </div>
-                <div className="planner-field" style={{ marginTop: 8 }}>
-                  <label htmlFor="new-provider-label">Label</label>
-                  <input
-                    id="new-provider-label"
-                    type="text"
-                    placeholder={
-                      newProviderKind === 'deepseek'
-                        ? 'e.g. DeepSeek'
-                        : newProviderKind === 'opencode-zen'
-                          ? 'e.g. OpenCode Zen'
-                          : newProviderKind === 'opencode-go'
-                            ? 'e.g. OpenCode Go'
-                            : newProviderKind === 'gemini'
-                              ? `e.g. ${GEMINI_PROVIDER_DEFAULTS.label}`
-                              : newProviderKind === 'claude-oauth'
-                                ? 'e.g. Claude Subscription'
-                                : newProviderKind === 'codex-oauth'
-                                  ? 'e.g. Codex Subscription'
-                                  : newProviderKind === 'antigravity-oauth'
-                                    ? 'e.g. Antigravity Subscription'
-                                    : 'e.g. OpenRouter, OmniRoute, Anthropic API, Local vLLM'
-                    }
-                    value={newProviderLabel}
-                    disabled={busy}
-                    onChange={(e) => setNewProviderLabel(e.target.value)}
-                  />
-                </div>
-                {newProviderKind === 'claude-oauth' ? (
-                  <div className="planner-field" style={{ marginTop: 8 }}>
-                    <label htmlFor="new-provider-setup-token">
-                      Setup token from <code>claude setup-token</code> (recommended, optional on create)
-                    </label>
-                    <input
-                      id="new-provider-setup-token"
-                      type="password"
-                      autoComplete="off"
-                      placeholder="Paste token from claude setup-token (validated live before saving, or leave blank to use OAuth)"
-                      value={newProviderSetupToken}
-                      disabled={busy}
-                      onChange={(e) => setNewProviderSetupToken(e.target.value)}
-                    />
-                    <span className="planner-row-meta">
-                      Run <code>claude setup-token</code> in a terminal to mint an inference-only token
-                      (~1 year, no refresh token, no conflict with the <code>claude</code> CLI&apos;s own
-                      login). Or leave blank and sign in via OAuth after creating the provider.
-                    </span>
-                  </div>
-                ) : newProviderKind === 'codex-oauth' ? (
-                  <div className="planner-field" style={{ marginTop: 8 }}>
-                    <label htmlFor="new-provider-codex-auth-mode">Credential source</label>
-                    <select
-                      id="new-provider-codex-auth-mode"
-                      value={newProviderCodexAuthMode}
-                      disabled={busy}
-                      onChange={(e) =>
-                        setNewProviderCodexAuthMode(e.target.value as 'device-code' | 'cli-readonly')
-                      }
-                    >
-                      <option value="device-code">
-                        Device-code login (sign in at auth.openai.com/codex/device after creating)
-                      </option>
-                      <option value="cli-readonly">
-                        Read ~/.codex/auth.json read-only (re-read on every request, never modified)
-                      </option>
-                    </select>
-                    <span className="planner-row-meta">
-                      Device-code login stores encrypted credentials in PocketAgent and rotates refresh
-                      tokens automatically (~5 minutes before expiry). Read-only CLI mode reads{' '}
-                      <code>~/.codex/auth.json</code> on every request without ever writing or refreshing
-                      that file.
-                    </span>
-                  </div>
-                ) : newProviderKind === 'antigravity-oauth' ? (
-                  <div className="planner-field" style={{ marginTop: 8 }}>
-                    <label htmlFor="new-provider-antigravity-auth-mode">Credential source</label>
-                    <select
-                      id="new-provider-antigravity-auth-mode"
-                      value={hasLocalAgyAuth ? newProviderAntigravityAuthMode : 'oauth'}
-                      disabled={busy}
-                      onChange={(e) =>
-                        setNewProviderAntigravityAuthMode(e.target.value as 'cli-import' | 'oauth')
-                      }
-                    >
-                      {hasLocalAgyAuth && (
-                        <option value="cli-import">
-                          Use the signed-in Antigravity CLI (~/.gemini/antigravity-cli/antigravity-oauth-token)
-                        </option>
-                      )}
-                      <option value="oauth">
-                        Sign in with Google OAuth (paste loopback redirect URL after creating)
-                      </option>
-                    </select>
-                    <span className="planner-row-meta">
-                      {hasLocalAgyAuth
-                        ? 'Reuses the signed-in agy CLI refresh token on this host (strictly read-only — never modifies the CLI token file) and refreshes PocketAgent’s own encrypted access token.'
-                        : 'No local ~/.gemini/antigravity-cli/antigravity-oauth-token found on this host — sign in with Google OAuth after creating the provider.'}
-                    </span>
-                  </div>
-                ) : (
-                  <>
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label htmlFor="new-provider-base-url">Base URL</label>
-                      <input
-                        id="new-provider-base-url"
-                        type="text"
-                        placeholder={
-                          newProviderKind === 'deepseek'
-                            ? DEEPSEEK_PROVIDER_DEFAULTS.baseUrl
-                            : newProviderKind === 'opencode-zen'
-                              ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
-                              : newProviderKind === 'opencode-go'
-                                ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-                                : newProviderKind === 'gemini'
-                                  ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-                                  : newProviderEndpoints.includes('anthropic') &&
-                                      !newProviderEndpoints.includes('openai')
-                                    ? 'https://api.anthropic.com'
-                                    : 'https://openrouter.ai/api/v1'
-                        }
-                        value={newProviderBaseUrl}
-                        disabled={busy}
-                        onChange={(e) => setNewProviderBaseUrl(e.target.value)}
-                      />
-                    </div>
-                    {newProviderKind !== 'gemini' && (
-                      <div className="planner-field" style={{ marginTop: 8 }}>
-                        <label>Endpoints</label>
-                        <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
-                          <label className="planner-inline-checkbox">
-                            <input
-                              type="checkbox"
-                              checked={newProviderEndpoints.includes('openai')}
-                              disabled={busy}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setNewProviderEndpoints((prev) => {
-                                  if (checked) {
-                                    return prev.includes('openai') ? prev : ['openai', ...prev];
-                                  }
-                                  const next = prev.filter((ep) => ep !== 'openai');
-                                  return next.length > 0 ? next : prev;
-                                });
-                              }}
-                            />
-                            <span>OpenAI (<code>/v1/chat/completions</code>)</span>
-                          </label>
-                          <label className="planner-inline-checkbox">
-                            <input
-                              type="checkbox"
-                              checked={newProviderEndpoints.includes('anthropic')}
-                              disabled={busy}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setNewProviderEndpoints((prev) => {
-                                  if (checked) {
-                                    return prev.includes('anthropic') ? prev : [...prev, 'anthropic'];
-                                  }
-                                  const next = prev.filter((ep) => ep !== 'anthropic');
-                                  return next.length > 0 ? next : prev;
-                                });
-                              }}
-                            />
-                            <span>Anthropic (<code>/v1/messages</code>)</span>
-                          </label>
-                        </div>
-                        <span className="planner-row-meta">
-                          Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
-                          checked are also selectable in Custom Claude.
-                        </span>
-                      </div>
-                    )}
-                    <div className="planner-field" style={{ marginTop: 8 }}>
-                      <label htmlFor="new-provider-api-key">API key (optional, write-only)</label>
-                      <input
-                        id="new-provider-api-key"
-                        type="password"
-                        autoComplete="off"
-                        placeholder={newProviderKind === 'gemini' ? 'AIza…' : 'sk-…'}
-                        value={newProviderApiKey}
-                        disabled={busy}
-                        onChange={(e) => setNewProviderApiKey(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-                <div className="planner-inline" style={{ marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="planner-btn"
-                    disabled={
-                      busy ||
-                      !newProviderLabel.trim() ||
-                      (newProviderKind === 'openai-compatible' && !newProviderBaseUrl.trim())
-                    }
-                    onClick={createProvider}
-                  >
-                    Create provider
-                  </button>
-                </div>
-              </div>
+              <AddProviderForm
+                kind={newProviderKind}
+                label={newProviderLabel}
+                baseUrl={newProviderBaseUrl}
+                apiKey={newProviderApiKey}
+                endpoints={newProviderEndpoints}
+                setupToken={newProviderSetupToken}
+                codexAuthMode={newProviderCodexAuthMode}
+                antigravityAuthMode={newProviderAntigravityAuthMode}
+                hasLocalAgyAuth={hasLocalAgyAuth}
+                busy={busy}
+                onChangeKind={handleSelectNewProviderKind}
+                onChangeLabel={setNewProviderLabel}
+                onChangeBaseUrl={setNewProviderBaseUrl}
+                onChangeApiKey={setNewProviderApiKey}
+                onChangeEndpoints={setNewProviderEndpoints}
+                onChangeSetupToken={setNewProviderSetupToken}
+                onChangeCodexAuthMode={setNewProviderCodexAuthMode}
+                onChangeAntigravityAuthMode={setNewProviderAntigravityAuthMode}
+                onSubmit={createProvider}
+              />
+            )}
+
+            {providers !== null && providers.length > 1 && (
+              <ProviderFilterPills
+                providers={providersWithModels}
+                activeFilter={providerFilter}
+                onChange={setProviderFilter}
+              />
             )}
           </div>
 
-          {providers?.map((provider, idx) => {
-            const providerModels = (models ?? []).filter(
-              (m) => m.providerId === provider.id || (!m.providerId && idx === 0),
-            );
-            return (
-              <PlannerProviderSection
-                key={provider.id}
-                api={api}
-                provider={provider}
-                hasLocalAgyAuth={hasLocalAgyAuth}
-                models={providerModels}
-                busy={busy}
-                testingAll={testingProviderId === provider.id}
-                testResults={testResults}
-                isDragging={draggingProviderId === provider.id}
-                isDragOver={dragOverProviderId === provider.id}
-                onDragStartProvider={(e) => {
-                  e.dataTransfer.setData('text/plain', provider.id);
-                  e.dataTransfer.setData('application/x-pocketagent-provider-id', provider.id);
-                  e.dataTransfer.effectAllowed = 'move';
-                  setDraggingProviderId(provider.id);
-                }}
-                onDragOverProvider={(e) => {
-                  if (Array.from(e.dataTransfer.types).includes('application/x-pocketagent-provider-id')) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = 'move';
-                    if (dragOverProviderId !== provider.id) {
-                      setDragOverProviderId(provider.id);
-                    }
-                  }
-                }}
-                onDragLeaveProvider={() => {
-                  if (dragOverProviderId === provider.id) {
-                    setDragOverProviderId(null);
-                  }
-                }}
-                onDropProvider={(e) => {
+          {providers !== null && providers.length > 0 && filteredProviders.length === 0 && (
+            <div className="planner-section" data-testid="provider-filter-empty">
+              <p className="planner-row-meta" style={{ marginBottom: 8 }}>
+                No providers match the selected filter.
+              </p>
+              <button
+                type="button"
+                className="planner-btn"
+                onClick={() => setProviderFilter('all')}
+              >
+                Show all providers
+              </button>
+            </div>
+          )}
+
+          {filteredProviders.map(({ provider, providerModels }) => (
+            <PlannerProviderSection
+              key={provider.id}
+              api={api}
+              provider={provider}
+              hasLocalAgyAuth={hasLocalAgyAuth}
+              models={providerModels}
+              busy={busy}
+              testingAll={testingProviderId === provider.id}
+              testResults={testResults}
+              playingModelId={playingModelId}
+              isDragging={draggingProviderId === provider.id}
+              isDragOver={dragOverProviderId === provider.id}
+              onDragStartProvider={(e) => {
+                e.dataTransfer.setData('text/plain', provider.id);
+                e.dataTransfer.setData('application/x-pocketagent-provider-id', provider.id);
+                e.dataTransfer.effectAllowed = 'move';
+                setDraggingProviderId(provider.id);
+              }}
+              onDragOverProvider={(e) => {
+                if (Array.from(e.dataTransfer.types).includes('application/x-pocketagent-provider-id')) {
                   e.preventDefault();
-                  const sourceProviderId = e.dataTransfer.getData('application/x-pocketagent-provider-id');
-                  setDraggingProviderId(null);
-                  setDragOverProviderId(null);
-                  if (!sourceProviderId || sourceProviderId === provider.id) return;
-                  const currentProviders = providers ?? [];
-                  const sourceIdx = currentProviders.findIndex((p) => p.id === sourceProviderId);
-                  const targetIdx = currentProviders.findIndex((p) => p.id === provider.id);
-                  if (sourceIdx === -1 || targetIdx === -1) return;
-                  const next = [...currentProviders];
-                  const [moved] = next.splice(sourceIdx, 1);
-                  if (!moved) return;
-                  next.splice(targetIdx, 0, moved);
-                  handleReorderProviders(next.map((p) => p.id));
-                }}
-                onDragEndProvider={() => {
-                  setDraggingProviderId(null);
-                  setDragOverProviderId(null);
-                }}
-                onMoveProviderUp={() => handleMoveProvider(provider.id, 'up')}
-                onMoveProviderDown={() => handleMoveProvider(provider.id, 'down')}
-                onReorderModels={handleReorderModels}
-                onSaveProvider={(patch) =>
-                  withBusy(() => api.updatePlannerProvider(provider.id, patch))
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverProviderId !== provider.id) {
+                    setDragOverProviderId(provider.id);
+                  }
                 }
-                onReload={load}
-                onDeleteProvider={() => setConfirmingDeleteProvider(provider)}
-                onExportProvider={() => handleExportProvider(provider)}
-                onDiscoverModels={() => api.discoverPlannerProviderModels(provider.id)}
-                onAddModel={(input) =>
-                  withBusy(() =>
-                    api.createPlannerModel({
-                      providerId: provider.id,
-                      modelId: input.modelId,
-                      label: input.label,
-                      supportsEffort: input.supportsEffort,
-                      ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
-                      ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
-                      ...(input.maxOutputTokens !== undefined
-                        ? { maxOutputTokens: input.maxOutputTokens }
-                        : {}),
-                    }),
-                  )
+              }}
+              onDragLeaveProvider={() => {
+                if (dragOverProviderId === provider.id) {
+                  setDragOverProviderId(null);
                 }
-                onSetModelLimit={setModelLimit}
-                onRemoveModel={removeModel}
-                onDeleteAllModels={() => setConfirmingDeleteAllForProvider(provider)}
-                onTestModel={testModel}
-                onTestAllModels={() => testAllProviderModels(provider.id, providerModels)}
-                onApiError={onApiError}
-                onError={setError}
-              />
-            );
-          })}
+              }}
+              onDropProvider={(e) => {
+                e.preventDefault();
+                const sourceProviderId = e.dataTransfer.getData('application/x-pocketagent-provider-id');
+                setDraggingProviderId(null);
+                setDragOverProviderId(null);
+                if (!sourceProviderId || sourceProviderId === provider.id) return;
+                const currentProviders = providers ?? [];
+                const sourceIdx = currentProviders.findIndex((p) => p.id === sourceProviderId);
+                const targetIdx = currentProviders.findIndex((p) => p.id === provider.id);
+                if (sourceIdx === -1 || targetIdx === -1) return;
+                const next = [...currentProviders];
+                const [moved] = next.splice(sourceIdx, 1);
+                if (!moved) return;
+                next.splice(targetIdx, 0, moved);
+                handleReorderProviders(next.map((p) => p.id));
+              }}
+              onDragEndProvider={() => {
+                setDraggingProviderId(null);
+                setDragOverProviderId(null);
+              }}
+              onMoveProviderUp={() => handleMoveProvider(provider.id, 'up')}
+              onMoveProviderDown={() => handleMoveProvider(provider.id, 'down')}
+              onReorderModels={handleReorderModels}
+              onSaveProvider={(patch) =>
+                withBusy(() => api.updatePlannerProvider(provider.id, patch))
+              }
+              onReload={load}
+              onDeleteProvider={() => setConfirmingDeleteProvider(provider)}
+              onExportProvider={() => handleExportProvider(provider)}
+              onDiscoverModels={() => api.discoverPlannerProviderModels(provider.id)}
+              onAddModel={(input) =>
+                withBusy(() =>
+                  api.createPlannerModel({
+                    providerId: provider.id,
+                    modelId: input.modelId,
+                    label: input.label,
+                    supportsEffort: input.supportsEffort,
+                    ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
+                    ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+                    ...(input.maxOutputTokens !== undefined
+                      ? { maxOutputTokens: input.maxOutputTokens }
+                      : {}),
+                    ...(input.sampleRateHz !== undefined ? { sampleRateHz: input.sampleRateHz } : {}),
+                  }),
+                )
+              }
+              onSetModelLimit={setModelLimit}
+              onRemoveModel={removeModel}
+              onDeleteAllModels={() => setConfirmingDeleteAllForProvider(provider)}
+              onTestModel={testModel}
+              onTestAllModels={() => testAllProviderModels(provider.id, providerModels)}
+              onPlayTestAudio={playModelTestAudio}
+              onStopTestAudio={stopTestAudio}
+              onApiError={onApiError}
+              onError={setError}
+            />
+          ))}
         </div>
 
-        <div className="planner-col">
-          <div className="planner-section">
-            <h3>Chat titles</h3>
-            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              A new Pocket Agent chat is titled from its first line right away, then a model writes a
-              short title in the background. A small, fast model is all this needs. Renaming a chat
-              yourself always wins.
-            </p>
-            <div className="planner-field">
-              <label htmlFor="planner-title-model">Title model</label>
-              <select
-                id="planner-title-model"
-                value={plannerSettings?.titleModelId ?? ''}
-                disabled={busy || !plannerSettings}
-                onChange={(e) => saveTitleModel(e.target.value)}
-              >
-                <option value="">Same as the chat</option>
-                {(providers ?? []).map((provider) => {
-                  const providerModels = (models ?? []).filter(
-                    (m) =>
-                      m.providerId === provider.id &&
-                      (plannerModelHasCapability(m, 'chat') || m.id === plannerSettings?.titleModelId),
-                  );
-                  if (providerModels.length === 0) return null;
-                  return (
-                    <optgroup key={provider.id} label={provider.label}>
-                      {providerModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  );
-                })}
-              </select>
-            </div>
-            {titleModelDisclosure(plannerSettings?.titleModelId ?? null, models, providers) && (
-              <p className="planner-row-meta" style={{ marginTop: 8 }}>
-                {titleModelDisclosure(plannerSettings?.titleModelId ?? null, models, providers)}
-              </p>
-            )}
+        <div className="planner-col" data-testid="feature-usage-column">
+          <div className="planner-usage-group" data-testid="usage-group-text-chat">
+            <h4 className="planner-usage-group-title">Text &amp; Chat</h4>
+            <TitleModelUsageSection
+              titleModelId={plannerSettings?.titleModelId ?? null}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              onChange={saveTitleModel}
+            />
+
+            <AutocompleteModelSection
+              autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
+              requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
+              contextLevel={plannerSettings?.autocompleteContextLevel ?? 'basic'}
+              effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
+              detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
+              probing={probingAutocomplete}
+              latencyMs={resolveAutocompleteModelLatencyMs(
+                plannerSettings?.autocompleteModelId ?? null,
+                plannerSettings?.autocompleteModelLatencyMs ?? null,
+                testResults,
+              )}
+              logText={Boolean(plannerSettings?.autocompleteLogText)}
+              stats={autocompleteStats}
+              downloadingEvents={downloadingAutocompleteEvents}
+              clearingMetrics={clearingAutocompleteMetrics}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              onChange={saveAutocompleteModel}
+              onChangeRequestType={saveAutocompleteRequestType}
+              onChangeContextLevel={saveAutocompleteContextLevel}
+              onToggleLogText={saveAutocompleteLogText}
+              onDownloadEvents={downloadAutocompleteEvents}
+              onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
+            />
+
+            <HandwritingModelUsageSection
+              handwritingModelId={plannerSettings?.handwritingModelId ?? null}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              onChange={saveHandwritingModel}
+            />
           </div>
 
-          <div className="planner-section" data-testid="handwriting-model-section">
-            <h3>Handwriting recognition</h3>
-            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              Image-capable model used to transcribe handwritten ink notebook strokes into searchable
-              Markdown (Claude recommended; English + Chinese supported). Recognition stays strictly
-              off per vault until explicitly enabled in Vault Settings.
-            </p>
-            <div className="planner-field">
-              <label htmlFor="planner-handwriting-model">Handwriting model</label>
-              <select
-                id="planner-handwriting-model"
-                data-testid="planner-handwriting-model"
-                value={plannerSettings?.handwritingModelId ?? ''}
-                disabled={busy || !plannerSettings}
-                onChange={(e) => saveHandwritingModel(e.target.value)}
-              >
-                <option value="">Not set (disabled)</option>
-                {(providers ?? []).map((provider) => {
-                  const providerModels = (models ?? []).filter(
-                    (m) =>
-                      m.providerId === provider.id &&
-                      ((plannerModelHasCapability(m, 'chat') &&
-                        plannerModelSupportsImages(m.modelId, m.supportsImages)) ||
-                        m.id === plannerSettings?.handwritingModelId),
-                  );
-                  if (providerModels.length === 0) return null;
-                  return (
-                    <optgroup key={provider.id} label={provider.label}>
-                      {providerModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  );
-                })}
-              </select>
-            </div>
-            {handwritingModelDisclosure(plannerSettings?.handwritingModelId ?? null, models, providers) && (
-              <p className="planner-row-meta" style={{ marginTop: 8 }} data-testid="handwriting-model-disclosure">
-                {handwritingModelDisclosure(plannerSettings?.handwritingModelId ?? null, models, providers)}
-              </p>
-            )}
+          <div className="planner-usage-group" data-testid="usage-group-image">
+            <h4 className="planner-usage-group-title">Image</h4>
+            <ImageGenerationUsageSection
+              stickerImageModelId={plannerSettings?.stickerImageModelId ?? null}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              onChange={saveStickerImageModel}
+            />
           </div>
 
-          <div className="planner-section" data-testid="sticker-image-model-section">
-            <h3>Image generation (Stickers &amp; Chat)</h3>
-            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              Image-generation model (<code>image</code> capability tag) used by the sticker tray
-              &ldquo;Generate&rdquo; tab (Image PNG mode) and the approval-gated{' '}
-              <code>generate_sticker</code> and <code>generate_image</code> Pocket Agent tools.
-              Costs depend on the selected provider&apos;s per-image API pricing. When unset, the
-              sticker tray can still generate Vector (SVG) stickers via any configured chat model.
-            </p>
-            <div className="planner-field">
-              <label htmlFor="planner-sticker-image-model">Image generation model</label>
-              <select
-                id="planner-sticker-image-model"
-                data-testid="planner-sticker-image-model"
-                value={plannerSettings?.stickerImageModelId ?? ''}
-                disabled={busy || !plannerSettings}
-                onChange={(e) => saveStickerImageModel(e.target.value)}
-              >
-                <option value="">Not set (disabled)</option>
-                {(providers ?? []).map((provider) => {
-                  const providerModels = (models ?? []).filter(
-                    (m) =>
-                      m.providerId === provider.id &&
-                      (plannerModelHasCapability(m, 'image') ||
-                        m.id === plannerSettings?.stickerImageModelId),
-                  );
-                  if (providerModels.length === 0) return null;
-                  return (
-                    <optgroup key={provider.id} label={provider.label}>
-                      {providerModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  );
-                })}
-              </select>
-            </div>
-            {stickerImageModelDisclosure(plannerSettings?.stickerImageModelId ?? null, models, providers) && (
-              <p className="planner-row-meta" style={{ marginTop: 8 }} data-testid="sticker-image-model-disclosure">
-                {stickerImageModelDisclosure(plannerSettings?.stickerImageModelId ?? null, models, providers)}
-              </p>
-            )}
+          <div className="planner-usage-group" data-testid="usage-group-embeddings">
+            <h4 className="planner-usage-group-title">Embeddings</h4>
+            <EmbeddingsUsageSection
+              embeddingModelRowId={plannerSettings?.embeddingModelRowId ?? null}
+              legacyBaseUrl={plannerSettings?.embeddingBaseUrl ?? null}
+              legacyModelId={plannerSettings?.embeddingModelId ?? null}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              testing={testingEmbeddings}
+              testResult={embeddingTestResult}
+              onChange={saveEmbeddingModelRow}
+              onTest={testEmbeddings}
+            />
           </div>
 
-          <AutocompleteModelSection
-            autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
-            requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
-            contextLevel={plannerSettings?.autocompleteContextLevel ?? 'basic'}
-            effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
-            detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
-            probing={probingAutocomplete}
-            latencyMs={resolveAutocompleteModelLatencyMs(
-              plannerSettings?.autocompleteModelId ?? null,
-              plannerSettings?.autocompleteModelLatencyMs ?? null,
-              testResults,
-            )}
-            logText={Boolean(plannerSettings?.autocompleteLogText)}
-            stats={autocompleteStats}
-            downloadingEvents={downloadingAutocompleteEvents}
-            clearingMetrics={clearingAutocompleteMetrics}
-            models={models}
-            providers={providers}
-            disabled={busy || !plannerSettings}
-            onChange={saveAutocompleteModel}
-            onChangeRequestType={saveAutocompleteRequestType}
-            onChangeContextLevel={saveAutocompleteContextLevel}
-            onToggleLogText={saveAutocompleteLogText}
-            onDownloadEvents={downloadAutocompleteEvents}
-            onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
-          />
+          <div className="planner-usage-group" data-testid="usage-group-voice">
+            <h4 className="planner-usage-group-title">Voice &amp; Realtime</h4>
+            <VoiceUsageSection
+              voiceSttModelId={plannerSettings?.voiceSttModelId ?? null}
+              voiceTtsModelId={plannerSettings?.voiceTtsModelId ?? null}
+              models={models}
+              providers={providers}
+              runtimeSettings={runtimeSettings}
+              disabled={busy || !plannerSettings}
+              runtimeBusy={runtimeBusy}
+              onChangeStt={saveVoiceSttModel}
+              onChangeTts={saveVoiceTtsModel}
+              onSaveRuntimeDebounced={saveRuntimeDebounced}
+              onSaveRuntimeNow={saveRuntimeNow}
+            />
 
-          <div className="planner-section">
-            <h3>Embeddings</h3>
-            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              A separate provider from the chat endpoint — its own base URL, API key, and
-              model, since an embedding service is often deployed somewhere else entirely. Optional:
-              the memory system works lexically without this; configuring it adds semantic ranking
-              on top.
-            </p>
-            <div className="planner-field">
-              <label htmlFor="planner-embedding-base-url">Base URL (OpenAI-compatible)</label>
-              <input
-                id="planner-embedding-base-url"
-                type="text"
-                placeholder="https://api.openai.com/v1"
-                value={embeddingBaseUrlInput}
-                onChange={(e) => setEmbeddingBaseUrlInput(e.target.value)}
-              />
-            </div>
-            <div className="planner-inline">
-              <button type="button" className="planner-btn" disabled={busy} onClick={saveEmbeddingEndpoint}>
-                Save endpoint
-              </button>
-              <span className="planner-row-meta">
-                {plannerSettings?.embeddingBaseUrl ? 'Configured' : 'Not configured'}
-              </span>
-            </div>
-
-            <div className="planner-field" style={{ marginTop: 12 }}>
-              <label htmlFor="planner-embedding-api-key">API key</label>
-              <input
-                id="planner-embedding-api-key"
-                type="password"
-                placeholder={plannerSettings?.embeddingHasApiKey ? '••••••••  (leave blank to keep)' : 'sk-…'}
-                value={embeddingApiKeyInput}
-                onChange={(e) => setEmbeddingApiKeyInput(e.target.value)}
-              />
-            </div>
-            <div className="planner-inline">
-              <button type="button" className="planner-btn" disabled={busy} onClick={saveEmbeddingApiKey}>
-                Save key
-              </button>
-              <button
-                type="button"
-                className="planner-btn"
-                disabled={busy || !plannerSettings?.embeddingHasApiKey}
-                onClick={revealEmbeddingKey}
-              >
-                Reveal
-              </button>
-              <span className="planner-row-meta">
-                {plannerSettings?.embeddingHasApiKey ? 'A key is configured' : 'No key configured'}
-              </span>
-            </div>
-            {revealedEmbeddingApiKey && (
-              <p className="planner-row-meta" style={{ marginTop: 6, wordBreak: 'break-all' }}>
-                {revealedEmbeddingApiKey}
-              </p>
-            )}
-
-            <div className="planner-field" style={{ marginTop: 12 }}>
-              <label htmlFor="planner-embedding-model-id">Model id</label>
-              <input
-                id="planner-embedding-model-id"
-                type="text"
-                placeholder="text-embedding-3-small"
-                value={embeddingModelIdInput}
-                onChange={(e) => setEmbeddingModelIdInput(e.target.value)}
-              />
-            </div>
-            <div className="planner-inline">
-              <button type="button" className="planner-btn" disabled={busy} onClick={saveEmbeddingModelId}>
-                Save model
-              </button>
-              <button
-                type="button"
-                className="planner-btn"
-                disabled={testingEmbeddings || !plannerSettings?.embeddingBaseUrl || !plannerSettings?.embeddingModelId}
-                onClick={testEmbeddings}
-              >
-                {testingEmbeddings ? 'Testing…' : 'Test embeddings'}
-              </button>
-            </div>
-            {embeddingTestResult && (
-              <p className={embeddingTestResult.ok ? 'planner-test-ok' : 'planner-test-fail'}>
-                {embeddingTestResult.ok
-                  ? `OK (${embeddingTestResult.latencyMs}ms, ${embeddingTestResult.dims} dims): ${embeddingTestResult.message}`
-                  : `Failed: ${embeddingTestResult.message}`}
-              </p>
-            )}
+            <GeminiLiveUsageSection
+              geminiLiveModelId={plannerSettings?.geminiLiveModelId ?? null}
+              geminiLiveSettings={geminiLiveSettings}
+              models={models}
+              providers={providers}
+              disabled={busy || !plannerSettings}
+              onChangeModel={saveGeminiLiveModel}
+              onSaveLiveSettings={saveGeminiLiveSettings}
+            />
           </div>
-
-          <div className="planner-section">
-            <h3>TTS / STT</h3>
-            <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-              Self-hosted live-stt service used for push-to-talk transcription, live-listen voice turns,
-              and spoken-summary talk-back across sessions and Pocket Agents.
-            </p>
-            {!runtimeSettings ? (
-              <div className="spinner">Loading…</div>
-            ) : (
-              <div>
-                <TextRow
-                  label="Live STT URL"
-                  help="Base URL of the self-hosted live-stt service's HTTP admin port (PA-20). Reachable only from this server, never the browser. Blank hides the voice-input mic button entirely."
-                  placeholder="http://10.100.0.50:8000"
-                  value={runtimeSettings.liveSttUrl}
-                  busy={runtimeBusy('liveSttUrl')}
-                  onChange={(v) => saveRuntimeDebounced('liveSttUrl', v)}
-                />
-                <TextRow
-                  label="STT Model"
-                  help="Model name for Speech-to-Text (e.g. whisper-large-v3-turbo-q8_0, realtime_eou_120m-v1). Blank uses live-stt's configured default model."
-                  placeholder="realtime_eou_120m-v1 (default)"
-                  value={runtimeSettings.liveSttModel}
-                  busy={runtimeBusy('liveSttModel')}
-                  listId="stt-models-list"
-                  onChange={(v) => saveRuntimeDebounced('liveSttModel', v)}
-                >
-                  <datalist id="stt-models-list">
-                    {voiceModels.asr.map((id) => (
-                      <option key={id} value={id} />
-                    ))}
-                  </datalist>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                    <button
-                      type="button"
-                      className="planner-btn"
-                      disabled={testingStt || !runtimeSettings.liveSttUrl}
-                      onClick={() => void runTestStt()}
-                    >
-                      {testingStt ? 'Testing STT…' : 'Test STT'}
-                    </button>
-                    {sttResult && (
-                      <span
-                        className={sttResult.ok ? 'planner-test-ok' : 'planner-test-fail'}
-                        style={{ fontSize: '13px' }}
-                      >
-                        {sttResult.ok
-                          ? `✓ (${sttResult.durationMs}ms): "${sttResult.message}"`
-                          : `✗ ${sttResult.message}`}
-                      </span>
-                    )}
-                  </div>
-                </TextRow>
-                <TextRow
-                  label="TTS Model"
-                  help="Model name for Text-to-Speech (e.g. kokoro-82m-v1, piper-en-us). Blank uses live-stt's configured default model."
-                  placeholder="kokoro-82m-v1 (default)"
-                  value={runtimeSettings.liveSttTtsModel}
-                  busy={runtimeBusy('liveSttTtsModel')}
-                  listId="tts-models-list"
-                  onChange={(v) => saveRuntimeDebounced('liveSttTtsModel', v)}
-                >
-                  <datalist id="tts-models-list">
-                    {voiceModels.tts.map((id) => (
-                      <option key={id} value={id} />
-                    ))}
-                  </datalist>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                    <button
-                      type="button"
-                      className="planner-btn"
-                      disabled={testingTts || playingTts || !runtimeSettings.liveSttUrl}
-                      onClick={() => void runTestTts()}
-                    >
-                      {testingTts ? 'Testing TTS…' : playingTts ? 'Playing…' : 'Test TTS'}
-                    </button>
-                    {ttsResult && (
-                      <span
-                        className={ttsResult.ok ? 'planner-test-ok' : 'planner-test-fail'}
-                        style={{ fontSize: '13px' }}
-                      >
-                        {ttsResult.ok
-                          ? `✓ (${ttsResult.durationMs}ms): ${ttsResult.message}`
-                          : `✗ ${ttsResult.message}`}
-                      </span>
-                    )}
-                  </div>
-                </TextRow>
-                <NumberRow
-                  label="Live-listen sensitivity"
-                  help="1 (least sensitive — needs louder, clearer speech) to 10 (most sensitive — picks up quieter speech). 5 is the original, unconfigurable default."
-                  value={runtimeSettings.voiceTurnSensitivity}
-                  min={1}
-                  max={10}
-                  busy={runtimeBusy('voiceTurnSensitivity')}
-                  onChange={(v) => saveRuntimeDebounced('voiceTurnSensitivity', v)}
-                />
-                <NumberRow
-                  label="Live-listen silence before turn ends"
-                  unit="ms"
-                  help="How long the mic must stay quiet before live-listen mode treats what you said as finished and sends it. Lower ends a turn sooner but risks cutting off a mid-sentence pause."
-                  value={runtimeSettings.voiceTurnSilenceMs}
-                  min={200}
-                  max={3000}
-                  busy={runtimeBusy('voiceTurnSilenceMs')}
-                  onChange={(v) => saveRuntimeDebounced('voiceTurnSilenceMs', v)}
-                />
-                <BoolRow
-                  label="Spoken summary for talk-back"
-                  help="Asks the agent to open a voice turn with a short, spoken-friendly summary that talk-back reads instead of the written reply. Code blocks, file paths and URLs are left out of speech either way — turning this off only stops the request being added to your prompt."
-                  checked={runtimeSettings.voiceSpokenSummaryEnabled}
-                  busy={runtimeBusy('voiceSpokenSummaryEnabled')}
-                  onChange={(v) => saveRuntimeNow('voiceSpokenSummaryEnabled', v)}
-                />
-              </div>
-            )}
-          </div>
-
-          <GeminiLiveSettingsSection onApiError={onApiError} />
         </div>
       </div>
 
@@ -1943,6 +1462,315 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   );
 }
 
+export interface AddProviderFormProps {
+  kind: PlannerProviderKind;
+  label: string;
+  baseUrl: string;
+  apiKey: string;
+  endpoints: PlannerProviderEndpoint[];
+  setupToken: string;
+  codexAuthMode: 'device-code' | 'cli-readonly';
+  antigravityAuthMode: 'cli-import' | 'oauth';
+  hasLocalAgyAuth: boolean;
+  busy: boolean;
+  onChangeKind: (kind: PlannerProviderKind) => void;
+  onChangeLabel: (label: string) => void;
+  onChangeBaseUrl: (baseUrl: string) => void;
+  onChangeApiKey: (apiKey: string) => void;
+  onChangeEndpoints: (endpoints: PlannerProviderEndpoint[]) => void;
+  onChangeSetupToken: (token: string) => void;
+  onChangeCodexAuthMode: (mode: 'device-code' | 'cli-readonly') => void;
+  onChangeAntigravityAuthMode: (mode: 'cli-import' | 'oauth') => void;
+  onSubmit: () => void;
+}
+
+/**
+ * PA-307: Categorized Add Provider form with per-kind tailored fields.
+ * Single-purpose and official fixed-endpoint kinds hide OpenAI/Anthropic
+ * wire-protocol checkboxes.
+ */
+export function AddProviderForm({
+  kind,
+  label,
+  baseUrl,
+  apiKey,
+  endpoints,
+  setupToken,
+  codexAuthMode,
+  antigravityAuthMode,
+  hasLocalAgyAuth,
+  busy,
+  onChangeKind,
+  onChangeLabel,
+  onChangeBaseUrl,
+  onChangeApiKey,
+  onChangeEndpoints,
+  onChangeSetupToken,
+  onChangeCodexAuthMode,
+  onChangeAntigravityAuthMode,
+  onSubmit,
+}: AddProviderFormProps): JSX.Element {
+  const defaults = providerKindDefaults(kind);
+  const showEndpointToggles = !isSubscriptionProviderKind(kind) && !isFixedEndpointProviderKind(kind);
+  const requiresBaseUrl = providerKindRequiresBaseUrl(kind);
+  const disclosure =
+    kind === 'claude-oauth'
+      ? CLAUDE_OAUTH_PROVIDER_DISCLOSURE
+      : kind === 'codex-oauth'
+        ? CODEX_OAUTH_PROVIDER_DISCLOSURE
+        : kind === 'antigravity-oauth'
+          ? ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE
+          : null;
+
+  const baseUrlPlaceholder =
+    kind === 'openai-compatible' && endpoints.includes('anthropic') && !endpoints.includes('openai')
+      ? 'https://api.anthropic.com'
+      : defaults.baseUrlPlaceholder;
+
+  return (
+    <div className="planner-provider-add-form" data-testid="add-provider-form" style={{ marginBottom: 16 }}>
+      <div className="planner-section-header" style={{ marginBottom: 8 }}>
+        <h4>New provider</h4>
+        {disclosure && (
+          <TopbarDisclosureBadge
+            variant="warn"
+            icon="info"
+            label="Subscription"
+            tooltip={disclosure}
+            keepLabel
+          />
+        )}
+      </div>
+
+      <div className="planner-field">
+        <label htmlFor="new-provider-kind">Kind</label>
+        <select
+          id="new-provider-kind"
+          value={kind}
+          disabled={busy}
+          onChange={(e) => onChangeKind(e.target.value as PlannerProviderKind)}
+        >
+          {PROVIDER_KIND_GROUPS.map((group) => (
+            <optgroup key={group.label} label={group.label}>
+              {group.options.map((opt) => (
+                <option key={opt.kind} value={opt.kind}>
+                  {opt.label}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+        {defaults.helperText && <span className="planner-row-meta">{defaults.helperText}</span>}
+      </div>
+
+      <div className="planner-field" style={{ marginTop: 8 }}>
+        <label htmlFor="new-provider-label">Label</label>
+        <input
+          id="new-provider-label"
+          type="text"
+          placeholder={defaults.labelPlaceholder}
+          value={label}
+          disabled={busy}
+          onChange={(e) => onChangeLabel(e.target.value)}
+        />
+      </div>
+
+      {kind === 'claude-oauth' ? (
+        <div className="planner-field" style={{ marginTop: 8 }}>
+          <label htmlFor="new-provider-setup-token">
+            Setup token from <code>claude setup-token</code> (recommended, optional on create)
+          </label>
+          <input
+            id="new-provider-setup-token"
+            type="password"
+            autoComplete="off"
+            placeholder="Paste token from claude setup-token (validated live before saving, or leave blank to use OAuth)"
+            value={setupToken}
+            disabled={busy}
+            onChange={(e) => onChangeSetupToken(e.target.value)}
+          />
+          <span className="planner-row-meta">
+            Run <code>claude setup-token</code> in a terminal to mint an inference-only token
+            (~1 year, no refresh token, no conflict with the <code>claude</code> CLI&apos;s own
+            login). Or leave blank and sign in via OAuth after creating the provider.
+          </span>
+        </div>
+      ) : kind === 'codex-oauth' ? (
+        <div className="planner-field" style={{ marginTop: 8 }}>
+          <label htmlFor="new-provider-codex-auth-mode">Credential source</label>
+          <select
+            id="new-provider-codex-auth-mode"
+            value={codexAuthMode}
+            disabled={busy}
+            onChange={(e) => onChangeCodexAuthMode(e.target.value as 'device-code' | 'cli-readonly')}
+          >
+            <option value="device-code">
+              Device-code login (sign in at auth.openai.com/codex/device after creating)
+            </option>
+            <option value="cli-readonly">
+              Read ~/.codex/auth.json read-only (re-read on every request, never modified)
+            </option>
+          </select>
+          <span className="planner-row-meta">
+            Device-code login stores encrypted credentials in PocketAgent and rotates refresh
+            tokens automatically (~5 minutes before expiry). Read-only CLI mode reads{' '}
+            <code>~/.codex/auth.json</code> on every request without ever writing or refreshing
+            that file.
+          </span>
+        </div>
+      ) : kind === 'antigravity-oauth' ? (
+        <div className="planner-field" style={{ marginTop: 8 }}>
+          <label htmlFor="new-provider-antigravity-auth-mode">Credential source</label>
+          <select
+            id="new-provider-antigravity-auth-mode"
+            value={hasLocalAgyAuth ? antigravityAuthMode : 'oauth'}
+            disabled={busy}
+            onChange={(e) => onChangeAntigravityAuthMode(e.target.value as 'cli-import' | 'oauth')}
+          >
+            {hasLocalAgyAuth && (
+              <option value="cli-import">
+                Use the signed-in Antigravity CLI (~/.gemini/antigravity-cli/antigravity-oauth-token)
+              </option>
+            )}
+            <option value="oauth">
+              Sign in with Google OAuth (paste loopback redirect URL after creating)
+            </option>
+          </select>
+          <span className="planner-row-meta">
+            {hasLocalAgyAuth
+              ? 'Reuses the signed-in agy CLI refresh token on this host (strictly read-only — never modifies the CLI token file) and refreshes PocketAgent’s own encrypted access token.'
+              : 'No local ~/.gemini/antigravity-cli/antigravity-oauth-token found on this host — sign in with Google OAuth after creating the provider.'}
+          </span>
+        </div>
+      ) : (
+        <>
+          <div className="planner-field" style={{ marginTop: 8 }}>
+            <label htmlFor="new-provider-base-url">
+              Base URL{requiresBaseUrl ? '' : ' (optional override)'}
+            </label>
+            <input
+              id="new-provider-base-url"
+              type="text"
+              placeholder={baseUrlPlaceholder}
+              value={baseUrl}
+              disabled={busy}
+              onChange={(e) => onChangeBaseUrl(e.target.value)}
+            />
+          </div>
+
+          {showEndpointToggles && (
+            <div className="planner-field" style={{ marginTop: 8 }}>
+              <label>Endpoints</label>
+              <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
+                <label className="planner-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={endpoints.includes('openai')}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      const next: PlannerProviderEndpoint[] = checked
+                        ? endpoints.includes('openai')
+                          ? endpoints
+                          : ['openai', ...endpoints]
+                        : endpoints.filter((ep) => ep !== 'openai');
+                      if (next.length > 0) onChangeEndpoints(next);
+                    }}
+                  />
+                  <span>OpenAI (<code>/v1/chat/completions</code>)</span>
+                </label>
+                <label className="planner-inline-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={endpoints.includes('anthropic')}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      const next: PlannerProviderEndpoint[] = checked
+                        ? endpoints.includes('anthropic')
+                          ? endpoints
+                          : [...endpoints, 'anthropic']
+                        : endpoints.filter((ep) => ep !== 'anthropic');
+                      if (next.length > 0) onChangeEndpoints(next);
+                    }}
+                  />
+                  <span>Anthropic (<code>/v1/messages</code>)</span>
+                </label>
+              </div>
+              <span className="planner-row-meta">
+                Pocket Agent uses OpenAI unless only Anthropic is checked. Providers with Anthropic
+                checked are also selectable in Custom Claude.
+              </span>
+            </div>
+          )}
+
+          <div className="planner-field" style={{ marginTop: 8 }}>
+            <label htmlFor="new-provider-api-key">{defaults.apiKeyLabel}</label>
+            <input
+              id="new-provider-api-key"
+              type="password"
+              autoComplete="off"
+              placeholder={defaults.apiKeyPlaceholder}
+              value={apiKey}
+              disabled={busy}
+              onChange={(e) => onChangeApiKey(e.target.value)}
+            />
+          </div>
+        </>
+      )}
+
+      <div className="planner-inline" style={{ marginTop: 10 }}>
+        <button
+          type="button"
+          className="planner-btn"
+          disabled={busy || !label.trim() || (requiresBaseUrl && !baseUrl.trim())}
+          onClick={onSubmit}
+        >
+          Create provider
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ProviderFilterPills({
+  providers,
+  activeFilter,
+  onChange,
+}: {
+  providers: readonly { provider: PlannerProvider; providerModels: readonly PlannerModel[] }[];
+  activeFilter: ProviderFilterCategory;
+  onChange: (filter: ProviderFilterCategory) => void;
+}): JSX.Element {
+  return (
+    <div
+      className="planner-filter-pills"
+      role="group"
+      aria-label="Filter providers by category"
+      data-testid="provider-filter-pills"
+    >
+      {PROVIDER_FILTER_OPTIONS.map((opt) => {
+        const count = providers.filter(({ provider, providerModels }) =>
+          providerMatchesFilter(provider, providerModels, opt.id),
+        ).length;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            className={`planner-filter-pill${activeFilter === opt.id ? ' active' : ''}`}
+            aria-pressed={activeFilter === opt.id}
+            data-filter={opt.id}
+            onClick={() => onChange(opt.id)}
+          >
+            <span>{opt.label}</span>
+            <span className="planner-filter-pill-count">{count}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface PlannerProviderSectionProps {
   api: ApiClient;
   provider: PlannerProvider;
@@ -1951,6 +1779,7 @@ export interface PlannerProviderSectionProps {
   busy: boolean;
   testingAll: boolean;
   testResults: Record<string, TestPlannerModelResponse | 'testing'>;
+  playingModelId?: string | null;
   initialExpanded?: boolean;
   initialModelsExpanded?: boolean;
   isDragging?: boolean;
@@ -1984,12 +1813,15 @@ export interface PlannerProviderSectionProps {
     capabilities?: PlannerModelCapability[] | null;
     contextWindow?: number | null;
     maxOutputTokens?: number | null;
+    sampleRateHz?: number | null;
   }) => void;
   onSetModelLimit: (id: string, patch: UpdatePlannerModelRequest) => void;
   onRemoveModel: (id: string) => void;
   onDeleteAllModels: () => void;
   onTestModel: (id: string) => void;
   onTestAllModels: () => void;
+  onPlayTestAudio?: (modelId: string, result: TestPlannerModelResponse) => void;
+  onStopTestAudio?: () => void;
   onApiError: (error: unknown) => void;
   onError: (message: string | null) => void;
 }
@@ -2002,6 +1834,7 @@ export function PlannerProviderSection({
   busy,
   testingAll,
   testResults,
+  playingModelId = null,
   initialExpanded = true,
   initialModelsExpanded = true,
   isDragging = false,
@@ -2025,6 +1858,8 @@ export function PlannerProviderSection({
   onDeleteAllModels,
   onTestModel,
   onTestAllModels,
+  onPlayTestAudio,
+  onStopTestAudio,
   onApiError,
   onError,
 }: PlannerProviderSectionProps): JSX.Element {
@@ -2046,8 +1881,11 @@ export function PlannerProviderSection({
   const isClaudeOAuth = provider.kind === 'claude-oauth';
   const isCodexOAuth = provider.kind === 'codex-oauth';
   const isAntigravityOAuth = provider.kind === 'antigravity-oauth';
-  const isGemini = provider.kind === 'gemini';
   const isSubscriptionOAuth = isClaudeOAuth || isCodexOAuth || isAntigravityOAuth;
+  const isFixedEndpoint = isFixedEndpointProviderKind(provider.kind);
+  const isSinglePurpose = isSinglePurposeProviderKind(provider.kind);
+  const isAudioProvider = isAudioProviderKind(provider.kind);
+  const kindDefaults = providerKindDefaults(provider.kind);
   const [providerExpanded, setProviderExpanded] = useState(initialExpanded);
   const [modelsExpanded, setModelsExpanded] = useState(initialModelsExpanded);
   const [labelInput, setLabelInput] = useState(provider.label);
@@ -2078,7 +1916,8 @@ export function PlannerProviderSection({
   const [loadingUsage, setLoadingUsage] = useState(false);
   const [newModelId, setNewModelId] = useState('');
   const [newModelLabel, setNewModelLabel] = useState('');
-  const [newModelSupportsEffort, setNewModelSupportsEffort] = useState(true);
+  const [newModelSupportsEffort, setNewModelSupportsEffort] = useState(!isSinglePurpose);
+  const [newModelAudioRole, setNewModelAudioRole] = useState<AudioModelRole>('stt');
   const [selectedDiscovered, setSelectedDiscovered] = useState<DiscoveredPlannerModel | null>(null);
   const [suggestionsOpen, setSuggestionsOpen] = useState(true);
   const newModelLabelInputRef = useRef<HTMLInputElement | null>(null);
@@ -2086,6 +1925,20 @@ export function PlannerProviderSection({
   const [discoverMessage, setDiscoverMessage] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredPlannerModel[]>(() => {
     if (isAntigravityOAuth) return ANTIGRAVITY_SUGGESTED_MODELS.map((id) => ({ id }));
+    if (provider.kind === 'openai') {
+      return OPENAI_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: [...m.capabilities],
+      }));
+    }
+    if (provider.kind === 'anthropic') {
+      return ANTHROPIC_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: [...m.capabilities],
+      }));
+    }
     if (provider.kind === 'gemini') {
       return GEMINI_PROVIDER_DEFAULTS.models.map((m) => ({
         id: m.id,
@@ -2149,7 +2002,7 @@ export function PlannerProviderSection({
       label: trimmedLabel,
       ...(trimmedBaseUrl.length > 0 ? { baseUrl: trimmedBaseUrl } : {}),
       ...(!isSubscriptionOAuth && trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
-      ...(!isSubscriptionOAuth && !isGemini && endpointsInput.length > 0
+      ...(!isSubscriptionOAuth && !isFixedEndpoint && endpointsInput.length > 0
         ? { endpoints: endpointsInput }
         : {}),
       ...(isClaudeOAuth && trimmedSetupToken.length > 0 ? { setupToken: trimmedSetupToken } : {}),
@@ -2407,19 +2260,28 @@ export function PlannerProviderSection({
       null;
     const clampTokenLimit = (v: number | undefined): number | undefined =>
       v !== undefined && Number.isInteger(v) && v >= 1024 && v <= 10_000_000 ? v : undefined;
-    const ctx = clampTokenLimit(matched?.contextWindow);
-    const maxOut = clampTokenLimit(matched?.maxOutputTokens);
+    const ctx = isSinglePurpose ? undefined : clampTokenLimit(matched?.contextWindow);
+    const maxOut = isSinglePurpose ? undefined : clampTokenLimit(matched?.maxOutputTokens);
+    const resolvedCapabilities =
+      matched?.capabilities !== undefined
+        ? matched.capabilities
+        : defaultCapabilitiesForNewModel(
+            provider.kind,
+            trimmedId,
+            isAudioProvider ? newModelAudioRole : undefined,
+          );
     onAddModel({
       modelId: trimmedId,
       label: trimmedLabel,
-      supportsEffort: newModelSupportsEffort,
-      ...(matched?.capabilities !== undefined ? { capabilities: matched.capabilities } : {}),
+      supportsEffort: isSinglePurpose ? false : newModelSupportsEffort,
+      ...(resolvedCapabilities !== undefined ? { capabilities: resolvedCapabilities } : {}),
       ...(ctx !== undefined ? { contextWindow: ctx } : {}),
       ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
+      ...(matched?.sampleRateHz !== undefined ? { sampleRateHz: matched.sampleRateHz } : {}),
     });
     setNewModelId('');
     setNewModelLabel('');
-    setNewModelSupportsEffort(true);
+    setNewModelSupportsEffort(!isSinglePurpose);
     setSelectedDiscovered(null);
     setSuggestionsOpen(false);
   };
@@ -2454,6 +2316,13 @@ export function PlannerProviderSection({
     setNewModelId(item.id);
     if (!newModelLabel.trim() && item.displayName) {
       setNewModelLabel(item.displayName);
+    }
+    if (isAudioProvider && item.capabilities) {
+      const hasStt = item.capabilities.includes('stt');
+      const hasTts = item.capabilities.includes('tts');
+      if (hasStt && hasTts) setNewModelAudioRole('both');
+      else if (hasTts) setNewModelAudioRole('tts');
+      else if (hasStt) setNewModelAudioRole('stt');
     }
     setSelectedDiscovered(item);
     setSuggestionsOpen(false);
@@ -3055,17 +2924,11 @@ export function PlannerProviderSection({
               id={`provider-base-url-${provider.id}`}
               type="text"
               placeholder={
-                provider.kind === 'deepseek'
-                  ? DEEPSEEK_PROVIDER_DEFAULTS.baseUrl
-                  : provider.kind === 'opencode-zen'
-                    ? OPENCODE_ZEN_PROVIDER_DEFAULTS.baseUrl
-                    : provider.kind === 'opencode-go'
-                      ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
-                      : isGemini
-                        ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-                        : endpointsInput.includes('anthropic') && !endpointsInput.includes('openai')
-                          ? 'https://api.anthropic.com'
-                          : 'https://api.openai.com/v1'
+                provider.kind === 'openai-compatible' &&
+                endpointsInput.includes('anthropic') &&
+                !endpointsInput.includes('openai')
+                  ? 'https://api.anthropic.com'
+                  : kindDefaults.baseUrlPlaceholder
               }
               value={baseUrlInput}
               disabled={busy}
@@ -3073,7 +2936,7 @@ export function PlannerProviderSection({
             />
           </div>
 
-          {!isGemini && (
+          {!isFixedEndpoint && (
             <div className="planner-field" style={{ marginTop: 8 }}>
               <label>Endpoints</label>
               <div className="planner-inline" style={{ gap: 16, flexWrap: 'wrap' }}>
@@ -3104,7 +2967,7 @@ export function PlannerProviderSection({
           )}
 
           <div className="planner-field" style={{ marginTop: 8 }}>
-            <label htmlFor={`provider-api-key-${provider.id}`}>API key (write-only)</label>
+            <label htmlFor={`provider-api-key-${provider.id}`}>{kindDefaults.apiKeyLabel}</label>
             <input
               id={`provider-api-key-${provider.id}`}
               type="password"
@@ -3112,9 +2975,7 @@ export function PlannerProviderSection({
               placeholder={
                 provider.hasApiKey
                   ? '••••••••  (leave blank to keep)'
-                  : isGemini
-                    ? 'AIza…'
-                    : 'sk-…'
+                  : kindDefaults.apiKeyPlaceholder
               }
               value={apiKeyInput}
               disabled={busy}
@@ -3218,81 +3079,96 @@ export function PlannerProviderSection({
               </p>
             )}
 
-            {models.map((m) => (
-              <PlannerModelRow
-                key={m.id}
-                model={m}
-                isCodexOAuth={isCodexOAuth}
-                busy={busy}
-                testingAll={testingAll}
-                testResult={testResults[m.id]}
-                isDragging={draggingModelId === m.id}
-                isDragOver={dragOverModelId === m.id}
-                onDragStartModel={(e) => {
-                  e.dataTransfer.setData('text/plain', m.id);
-                  e.dataTransfer.setData('application/x-pocketagent-model-id', m.id);
-                  e.dataTransfer.setData('application/x-pocketagent-model-provider-id', provider.id);
-                  e.dataTransfer.effectAllowed = 'move';
-                  setDraggingModelId(m.id);
-                }}
-                onDragOverModel={(e) => {
-                  if (Array.from(e.dataTransfer.types).includes('application/x-pocketagent-model-id')) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = 'move';
-                    if (dragOverModelId !== m.id) {
-                      setDragOverModelId(m.id);
+            {models.map((m) => {
+              const rowTestResult = testResults[m.id];
+              return (
+                <PlannerModelRow
+                  key={m.id}
+                  model={m}
+                  providerKind={provider.kind}
+                  isCodexOAuth={isCodexOAuth}
+                  busy={busy}
+                  testingAll={testingAll}
+                  testResult={rowTestResult}
+                  playingAudio={playingModelId === m.id}
+                  isDragging={draggingModelId === m.id}
+                  isDragOver={dragOverModelId === m.id}
+                  onDragStartModel={(e) => {
+                    e.dataTransfer.setData('text/plain', m.id);
+                    e.dataTransfer.setData('application/x-pocketagent-model-id', m.id);
+                    e.dataTransfer.setData('application/x-pocketagent-model-provider-id', provider.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    setDraggingModelId(m.id);
+                  }}
+                  onDragOverModel={(e) => {
+                    if (Array.from(e.dataTransfer.types).includes('application/x-pocketagent-model-id')) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragOverModelId !== m.id) {
+                        setDragOverModelId(m.id);
+                      }
                     }
-                  }
-                }}
-                onDragLeaveModel={() => {
-                  if (dragOverModelId === m.id) {
+                  }}
+                  onDragLeaveModel={() => {
+                    if (dragOverModelId === m.id) {
+                      setDragOverModelId(null);
+                    }
+                  }}
+                  onDropModel={(e) => {
+                    e.preventDefault();
+                    const sourceModelId = e.dataTransfer.getData('application/x-pocketagent-model-id');
+                    const sourceProviderId = e.dataTransfer.getData('application/x-pocketagent-model-provider-id');
+                    setDraggingModelId(null);
                     setDragOverModelId(null);
+
+                    if (sourceProviderId !== provider.id || !sourceModelId || sourceModelId === m.id) {
+                      return;
+                    }
+
+                    const sourceIdx = models.findIndex((item) => item.id === sourceModelId);
+                    const targetIdx = models.findIndex((item) => item.id === m.id);
+                    if (sourceIdx === -1 || targetIdx === -1) return;
+
+                    const next = [...models];
+                    const [moved] = next.splice(sourceIdx, 1);
+                    if (!moved) return;
+                    next.splice(targetIdx, 0, moved);
+                    onReorderModels?.(provider.id, next.map((item) => item.id));
+                  }}
+                  onDragEndModel={() => {
+                    setDraggingModelId(null);
+                    setDragOverModelId(null);
+                  }}
+                  onMoveModelUp={() => handleMoveModel(m.id, 'up')}
+                  onMoveModelDown={() => handleMoveModel(m.id, 'down')}
+                  onSave={(patch) => onSetModelLimit(m.id, patch)}
+                  onTest={() => onTestModel(m.id)}
+                  onPlayTestAudio={
+                    rowTestResult && rowTestResult !== 'testing' && rowTestResult.audioBase64
+                      ? () => onPlayTestAudio?.(m.id, rowTestResult)
+                      : undefined
                   }
-                }}
-                onDropModel={(e) => {
-                  e.preventDefault();
-                  const sourceModelId = e.dataTransfer.getData('application/x-pocketagent-model-id');
-                  const sourceProviderId = e.dataTransfer.getData('application/x-pocketagent-model-provider-id');
-                  setDraggingModelId(null);
-                  setDragOverModelId(null);
-
-                  if (sourceProviderId !== provider.id || !sourceModelId || sourceModelId === m.id) {
-                    return;
-                  }
-
-                  const sourceIdx = models.findIndex((item) => item.id === sourceModelId);
-                  const targetIdx = models.findIndex((item) => item.id === m.id);
-                  if (sourceIdx === -1 || targetIdx === -1) return;
-
-                  const next = [...models];
-                  const [moved] = next.splice(sourceIdx, 1);
-                  if (!moved) return;
-                  next.splice(targetIdx, 0, moved);
-                  onReorderModels?.(provider.id, next.map((item) => item.id));
-                }}
-                onDragEndModel={() => {
-                  setDraggingModelId(null);
-                  setDragOverModelId(null);
-                }}
-                onMoveModelUp={() => handleMoveModel(m.id, 'up')}
-                onMoveModelDown={() => handleMoveModel(m.id, 'down')}
-                onSave={(patch) => onSetModelLimit(m.id, patch)}
-                onTest={() => onTestModel(m.id)}
-                onRemove={() => onRemoveModel(m.id)}
-                onError={onError}
-              />
-            ))}
+                  onStopTestAudio={onStopTestAudio}
+                  onRemove={() => onRemoveModel(m.id)}
+                  onError={onError}
+                />
+              );
+            })}
 
             <div className="planner-inline" style={{ marginTop: 10 }}>
               <input
                 type="text"
-                placeholder={isGemini ? 'Model id, e.g. gemini-2.5-flash-lite' : 'Model id, e.g. gpt-4o-mini'}
+                placeholder={kindDefaults.modelIdPlaceholder}
                 value={newModelId}
                 onChange={(e) => {
                   const nextVal = e.target.value;
                   setNewModelId(nextVal);
                   if (selectedDiscovered && selectedDiscovered.id !== nextVal.trim()) {
                     setSelectedDiscovered(null);
+                  }
+                  if (isAudioProvider) {
+                    const inferred = inferAudioRoleFromModelId(nextVal);
+                    if (inferred) setNewModelAudioRole(inferred);
                   }
                   setSuggestionsOpen(true);
                 }}
@@ -3311,17 +3187,31 @@ export function PlannerProviderSection({
                   if (e.key === 'Enter') addModel();
                 }}
               />
-              <label
-                className="planner-inline-checkbox"
-                title="Allow configuring reasoning effort for this model"
-              >
-                <input
-                  type="checkbox"
-                  checked={newModelSupportsEffort}
-                  onChange={(e) => setNewModelSupportsEffort(e.target.checked)}
-                />
-                <span>Reasoning effort</span>
-              </label>
+              {isAudioProvider ? (
+                <select
+                  className="planner-audio-role-select"
+                  aria-label="Audio capability"
+                  value={newModelAudioRole}
+                  disabled={busy}
+                  onChange={(e) => setNewModelAudioRole(e.target.value as AudioModelRole)}
+                >
+                  <option value="stt">STT (Speech-to-Text)</option>
+                  <option value="tts">TTS (Text-to-Speech)</option>
+                  <option value="both">STT + TTS</option>
+                </select>
+              ) : isImageProviderKind(provider.kind) ? null : (
+                <label
+                  className="planner-inline-checkbox"
+                  title="Allow configuring reasoning effort for this model"
+                >
+                  <input
+                    type="checkbox"
+                    checked={newModelSupportsEffort}
+                    onChange={(e) => setNewModelSupportsEffort(e.target.checked)}
+                  />
+                  <span>Reasoning effort</span>
+                </label>
+              )}
               <button type="button" className="planner-btn" disabled={busy} onClick={addModel}>
                 <Icon name="plus" size={14} /> Add
               </button>
@@ -3333,11 +3223,14 @@ export function PlannerProviderSection({
                 {selectedDiscovered.capabilities && selectedDiscovered.capabilities.length > 0
                   ? ` ${selectedDiscovered.capabilities.map((c) => CAPABILITY_LABELS[c]).join(', ')}`
                   : ''}
-                {selectedDiscovered.contextWindow
+                {!isSinglePurpose && selectedDiscovered.contextWindow
                   ? ` · ${selectedDiscovered.contextWindow.toLocaleString()} ctx`
                   : ''}
-                {selectedDiscovered.maxOutputTokens
+                {!isSinglePurpose && selectedDiscovered.maxOutputTokens
                   ? ` · ${selectedDiscovered.maxOutputTokens.toLocaleString()} max out`
+                  : ''}
+                {selectedDiscovered.sampleRateHz
+                  ? ` · ${selectedDiscovered.sampleRateHz.toLocaleString()} Hz`
                   : ''}
               </p>
             )}
@@ -3384,10 +3277,12 @@ export function PlannerProviderSection({
 
 export interface PlannerModelRowProps {
   model: PlannerModel;
+  providerKind?: PlannerProviderKind;
   isCodexOAuth?: boolean;
   busy: boolean;
   testingAll?: boolean;
   testResult?: TestPlannerModelResponse | 'testing';
+  playingAudio?: boolean;
   initialEditing?: boolean;
   isDragging?: boolean;
   isDragOver?: boolean;
@@ -3400,22 +3295,26 @@ export interface PlannerModelRowProps {
   onMoveModelDown?: () => void;
   onSave: (patch: UpdatePlannerModelRequest) => void;
   onTest: () => void;
+  onPlayTestAudio?: () => void;
+  onStopTestAudio?: () => void;
   onRemove: () => void;
   onError?: (message: string | null) => void;
 }
 
 /**
- * PA-152: compact one-line model row showing only the model display name,
- * model id, and Edit / Test / Remove actions. Clicking Edit expands a detail
- * form with Save / Cancel for reasoning effort, token limits, caching,
- * multimodal flags, and pricing.
+ * PA-152 / PA-307: compact one-line model row showing the model display name,
+ * model id, capability badges, inline test status (with audio playback for TTS
+ * results), and Edit / Test / Remove actions. Clicking Edit expands a detail
+ * form tailored to the owning provider kind.
  */
 export function PlannerModelRow({
   model,
+  providerKind,
   isCodexOAuth = false,
   busy,
   testingAll = false,
   testResult,
+  playingAudio = false,
   initialEditing = false,
   isDragging = false,
   isDragOver = false,
@@ -3428,10 +3327,14 @@ export function PlannerModelRow({
   onMoveModelDown,
   onSave,
   onTest,
+  onPlayTestAudio,
+  onStopTestAudio,
   onRemove,
   onError,
 }: PlannerModelRowProps): JSX.Element {
   const rowRef = useRef<HTMLDivElement | null>(null);
+  const isSinglePurpose = isSinglePurposeProviderKind(providerKind);
+  const isAudioProvider = isAudioProviderKind(providerKind);
   const [editing, setEditing] = useState(initialEditing);
   const [labelDraft, setLabelDraft] = useState(model.label);
   const [supportsEffortDraft, setSupportsEffortDraft] = useState(model.supportsEffort !== false);
@@ -3462,6 +3365,9 @@ export function PlannerModelRow({
   const [cacheWritePriceDraft, setCacheWritePriceDraft] = useState(
     model.cacheWritePricePerMTok != null ? String(model.cacheWritePricePerMTok) : '',
   );
+  const [sampleRateDraft, setSampleRateDraft] = useState(
+    model.sampleRateHz != null ? String(model.sampleRateHz) : '',
+  );
   const [capabilitiesDraft, setCapabilitiesDraft] = useState<PlannerModelCapability[]>(() => [
     ...effectivePlannerModelCapabilities(model.capabilities),
   ]);
@@ -3478,6 +3384,7 @@ export function PlannerModelRow({
     setOutputPriceDraft(model.outputPricePerMTok != null ? String(model.outputPricePerMTok) : '');
     setCacheReadPriceDraft(model.cacheReadPricePerMTok != null ? String(model.cacheReadPricePerMTok) : '');
     setCacheWritePriceDraft(model.cacheWritePricePerMTok != null ? String(model.cacheWritePricePerMTok) : '');
+    setSampleRateDraft(model.sampleRateHz != null ? String(model.sampleRateHz) : '');
     setCapabilitiesDraft([...effectivePlannerModelCapabilities(model.capabilities)]);
   }, [model]);
 
@@ -3536,6 +3443,35 @@ export function PlannerModelRow({
       return { ok: true, value: parsed };
     };
 
+    const showSampleRate =
+      isAudioProvider || capabilitiesDraft.includes('stt') || capabilitiesDraft.includes('tts');
+    let sampleRateValue: number | null | undefined = undefined;
+    if (showSampleRate) {
+      const trimmedRate = sampleRateDraft.trim();
+      if (!trimmedRate) {
+        sampleRateValue = null;
+      } else {
+        const parsedRate = Number(trimmedRate);
+        if (!Number.isInteger(parsedRate) || parsedRate < 8000 || parsedRate > 384_000) {
+          onError?.('Sample rate must be an integer between 8000 and 384,000 Hz.');
+          return;
+        }
+        sampleRateValue = parsedRate;
+      }
+    }
+
+    if (isSinglePurpose) {
+      onError?.(null);
+      setEditing(false);
+      onSave({
+        label: trimmedLabel,
+        supportsEffort: false,
+        capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
+        ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
+      });
+      return;
+    }
+
     const ctxRes = parseTokenLimit(contextWindowDraft, 'Context window');
     if (!ctxRes.ok) {
       onError?.(ctxRes.error);
@@ -3584,6 +3520,7 @@ export function PlannerModelRow({
       cacheReadPricePerMTok: cacheReadRes.value,
       cacheWritePricePerMTok: cacheWriteRes.value,
       capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
+      ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
     });
   };
 
@@ -3639,10 +3576,28 @@ export function PlannerModelRow({
           )}
           {testResult === 'testing' && <span className="planner-row-meta"> — testing…</span>}
           {testResult && testResult !== 'testing' && (
-            <span className={testResult.ok ? 'planner-test-ok' : 'planner-test-fail'}>
-              {' '}
-              — {testResult.ok ? `OK (${testResult.latencyMs}ms)` : 'Failed'}: {testResult.message}
-            </span>
+            <>
+              <span className={testResult.ok ? 'planner-test-ok' : 'planner-test-fail'}>
+                {' '}
+                — {testResult.ok ? `OK (${testResult.latencyMs}ms)` : 'Failed'}: {testResult.message}
+              </span>
+              {testResult.ok && testResult.audioBase64 && (
+                <button
+                  type="button"
+                  className={`planner-tts-play-btn${playingAudio ? ' active' : ''}`}
+                  data-testid={`play-tts-audio-${model.id}`}
+                  aria-label={
+                    playingAudio
+                      ? `Stop audio preview for ${model.label}`
+                      : `Play audio preview for ${model.label}`
+                  }
+                  onClick={() => (playingAudio ? onStopTestAudio?.() : onPlayTestAudio?.())}
+                >
+                  <Icon name={playingAudio ? 'stop' : 'play'} size={12} />
+                  <span>{playingAudio ? 'Stop' : 'Play audio'}</span>
+                </button>
+              )}
+            </>
           )}
         </span>
         <div className="planner-row-actions">
@@ -3693,94 +3648,119 @@ export function PlannerModelRow({
                 onChange={(e) => setLabelDraft(e.target.value)}
               />
             </label>
-            <label
-              className="planner-inline-checkbox"
-              title="Allow configuring reasoning effort for this model"
-            >
-              <input
-                type="checkbox"
-                checked={supportsEffortDraft}
-                disabled={busy}
-                onChange={(e) => setSupportsEffortDraft(e.target.checked)}
-              />
-              <span>Reasoning effort</span>
-            </label>
-            <label
-              className="planner-model-limit"
-              title="Context window in tokens. Empty = worked out from the model name (128k if unknown)."
-            >
-              <span>Context</span>
-              <input
-                type="number"
-                min={1024}
-                step={1024}
-                placeholder="auto"
-                value={contextWindowDraft}
-                disabled={busy}
-                onChange={(e) => setContextWindowDraft(e.target.value)}
-              />
-            </label>
-            {!isCodexOAuth && (
+            {!isSinglePurpose && (
+              <>
+                <label
+                  className="planner-inline-checkbox"
+                  title="Allow configuring reasoning effort for this model"
+                >
+                  <input
+                    type="checkbox"
+                    checked={supportsEffortDraft}
+                    disabled={busy}
+                    onChange={(e) => setSupportsEffortDraft(e.target.checked)}
+                  />
+                  <span>Reasoning effort</span>
+                </label>
+                <label
+                  className="planner-model-limit"
+                  title="Context window in tokens. Empty = worked out from the model name (128k if unknown)."
+                >
+                  <span>Context</span>
+                  <input
+                    type="number"
+                    min={1024}
+                    step={1024}
+                    placeholder="auto"
+                    value={contextWindowDraft}
+                    disabled={busy}
+                    onChange={(e) => setContextWindowDraft(e.target.value)}
+                  />
+                </label>
+                {!isCodexOAuth && (
+                  <label
+                    className="planner-model-limit"
+                    title="Output limit in tokens, sent as max_tokens. Empty = not sent."
+                  >
+                    <span>Max out</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      step={1024}
+                      placeholder="auto"
+                      value={maxOutputTokensDraft}
+                      disabled={busy}
+                      onChange={(e) => setMaxOutputTokensDraft(e.target.value)}
+                    />
+                  </label>
+                )}
+                <label
+                  className="planner-model-limit"
+                  title="Prompt caching: send Anthropic cache_control markers. Auto = on for Claude models only, since strict OpenAI-compatible servers reject the field. Cached token counts are shown whenever the provider reports them, whatever this says."
+                >
+                  <span>Cache</span>
+                  <select
+                    value={promptCachingDraft}
+                    disabled={busy}
+                    onChange={(e) => setPromptCachingDraft(e.target.value as 'auto' | 'on' | 'off')}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label
+                  className="planner-model-limit"
+                  title="Whether this model can read attached images. Auto = yes, unless it is a known text-only model. When off, each image is replaced by a short note in what the model is sent; the chat keeps the image."
+                >
+                  <span>Images</span>
+                  <select
+                    value={supportsImagesDraft}
+                    disabled={busy}
+                    onChange={(e) => setSupportsImagesDraft(e.target.value as 'auto' | 'on' | 'off')}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label
+                  className="planner-model-limit"
+                  title="Whether to send an attached PDF itself (as an OpenAI file part) beside its extracted text. Off by default: most OpenAI-compatible servers reject PDF input. If the server refuses one, the turn continues with the text only."
+                >
+                  <span>PDFs</span>
+                  <select
+                    value={supportsPdfDraft}
+                    disabled={busy}
+                    onChange={(e) => setSupportsPdfDraft(e.target.value as 'on' | 'off')}
+                  >
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+              </>
+            )}
+            {(isAudioProvider ||
+              capabilitiesDraft.includes('stt') ||
+              capabilitiesDraft.includes('tts')) && (
               <label
                 className="planner-model-limit"
-                title="Output limit in tokens, sent as max_tokens. Empty = not sent."
+                title="Optional audio sample rate in Hz (e.g. 24000 for Kokoro/OpenAI PCM, 22050 for Piper)."
               >
-                <span>Max out</span>
+                <span>Sample rate (Hz)</span>
                 <input
                   type="number"
-                  min={1024}
-                  step={1024}
+                  min={8000}
+                  max={384000}
+                  step={50}
                   placeholder="auto"
-                  value={maxOutputTokensDraft}
+                  aria-label={`Sample rate in Hz for ${model.modelId}`}
+                  value={sampleRateDraft}
                   disabled={busy}
-                  onChange={(e) => setMaxOutputTokensDraft(e.target.value)}
+                  onChange={(e) => setSampleRateDraft(e.target.value)}
                 />
               </label>
             )}
-            <label
-              className="planner-model-limit"
-              title="Prompt caching: send Anthropic cache_control markers. Auto = on for Claude models only, since strict OpenAI-compatible servers reject the field. Cached token counts are shown whenever the provider reports them, whatever this says."
-            >
-              <span>Cache</span>
-              <select
-                value={promptCachingDraft}
-                disabled={busy}
-                onChange={(e) => setPromptCachingDraft(e.target.value as 'auto' | 'on' | 'off')}
-              >
-                <option value="auto">Auto</option>
-                <option value="on">On</option>
-                <option value="off">Off</option>
-              </select>
-            </label>
-            <label
-              className="planner-model-limit"
-              title="Whether this model can read attached images. Auto = yes, unless it is a known text-only model. When off, each image is replaced by a short note in what the model is sent; the chat keeps the image."
-            >
-              <span>Images</span>
-              <select
-                value={supportsImagesDraft}
-                disabled={busy}
-                onChange={(e) => setSupportsImagesDraft(e.target.value as 'auto' | 'on' | 'off')}
-              >
-                <option value="auto">Auto</option>
-                <option value="on">On</option>
-                <option value="off">Off</option>
-              </select>
-            </label>
-            <label
-              className="planner-model-limit"
-              title="Whether to send an attached PDF itself (as an OpenAI file part) beside its extracted text. Off by default: most OpenAI-compatible servers reject PDF input. If the server refuses one, the turn continues with the text only."
-            >
-              <span>PDFs</span>
-              <select
-                value={supportsPdfDraft}
-                disabled={busy}
-                onChange={(e) => setSupportsPdfDraft(e.target.value as 'on' | 'off')}
-              >
-                <option value="on">On</option>
-                <option value="off">Off</option>
-              </select>
-            </label>
           </div>
 
           <div
@@ -3811,60 +3791,62 @@ export function PlannerModelRow({
             ))}
           </div>
 
-          <div
-            className="planner-model-prices"
-            title="USD per million tokens, used to show each turn's cost. Optional — with no input and output price a turn shows no cost. An empty cache price is charged at the input price. A cost the provider reports itself is used instead."
-          >
-            <label className="planner-model-limit">
-              <span>$ in</span>
-              <input
-                type="number"
-                min={0}
-                step="any"
-                placeholder="—"
-                value={inputPriceDraft}
-                disabled={busy}
-                onChange={(e) => setInputPriceDraft(e.target.value)}
-              />
-            </label>
-            <label className="planner-model-limit">
-              <span>out</span>
-              <input
-                type="number"
-                min={0}
-                step="any"
-                placeholder="—"
-                value={outputPriceDraft}
-                disabled={busy}
-                onChange={(e) => setOutputPriceDraft(e.target.value)}
-              />
-            </label>
-            <label className="planner-model-limit">
-              <span>cache read</span>
-              <input
-                type="number"
-                min={0}
-                step="any"
-                placeholder="—"
-                value={cacheReadPriceDraft}
-                disabled={busy}
-                onChange={(e) => setCacheReadPriceDraft(e.target.value)}
-              />
-            </label>
-            <label className="planner-model-limit">
-              <span>cache write</span>
-              <input
-                type="number"
-                min={0}
-                step="any"
-                placeholder="—"
-                value={cacheWritePriceDraft}
-                disabled={busy}
-                onChange={(e) => setCacheWritePriceDraft(e.target.value)}
-              />
-            </label>
-            <span className="planner-row-meta">per 1M tokens</span>
-          </div>
+          {!isSinglePurpose && (
+            <div
+              className="planner-model-prices"
+              title="USD per million tokens, used to show each turn's cost. Optional — with no input and output price a turn shows no cost. An empty cache price is charged at the input price. A cost the provider reports itself is used instead."
+            >
+              <label className="planner-model-limit">
+                <span>$ in</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder="—"
+                  value={inputPriceDraft}
+                  disabled={busy}
+                  onChange={(e) => setInputPriceDraft(e.target.value)}
+                />
+              </label>
+              <label className="planner-model-limit">
+                <span>out</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder="—"
+                  value={outputPriceDraft}
+                  disabled={busy}
+                  onChange={(e) => setOutputPriceDraft(e.target.value)}
+                />
+              </label>
+              <label className="planner-model-limit">
+                <span>cache read</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder="—"
+                  value={cacheReadPriceDraft}
+                  disabled={busy}
+                  onChange={(e) => setCacheReadPriceDraft(e.target.value)}
+                />
+              </label>
+              <label className="planner-model-limit">
+                <span>cache write</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder="—"
+                  value={cacheWritePriceDraft}
+                  disabled={busy}
+                  onChange={(e) => setCacheWritePriceDraft(e.target.value)}
+                />
+              </label>
+              <span className="planner-row-meta">per 1M tokens</span>
+            </div>
+          )}
 
           <div className="planner-inline planner-model-detail-actions">
             <button
@@ -4015,207 +3997,6 @@ export function ModelLabelEditor({
       </button>
     </>
   );
-}
-
-function TextRow({
-  label,
-  help,
-  placeholder,
-  value,
-  busy,
-  listId,
-  children,
-  onChange,
-}: {
-  label: string;
-  help?: string;
-  placeholder?: string;
-  value: string;
-  busy: boolean;
-  listId?: string;
-  children?: ReactNode;
-  onChange: (value: string) => void;
-}): JSX.Element {
-  return (
-    <div className="settings-row settings-row-stacked">
-      <div className="settings-row-info">
-        <label className="settings-row-label">{label}</label>
-      </div>
-      <div className="settings-row-control">
-        <input
-          type="text"
-          className="settings-input"
-          value={value}
-          placeholder={placeholder}
-          disabled={busy}
-          list={listId}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        {children}
-      </div>
-      {help && <p className="transport-hint">{help}</p>}
-    </div>
-  );
-}
-
-function NumberRow({
-  label,
-  help,
-  unit,
-  value,
-  min,
-  max,
-  step,
-  busy,
-  onChange,
-}: {
-  label: string;
-  help?: string;
-  unit?: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  busy: boolean;
-  onChange: (value: number) => void;
-}): JSX.Element {
-  return (
-    <div className="settings-row">
-      <div className="settings-row-main">
-        <div className="settings-row-info">
-          <label className="settings-row-label">
-            {label}
-            {unit && <span className="settings-unit">({unit})</span>}
-          </label>
-          {help && <p className="transport-hint">{help}</p>}
-        </div>
-        <div className="settings-row-control settings-number-control">
-          <input
-            type="number"
-            className="settings-input settings-number-input"
-            value={value}
-            min={min}
-            max={max}
-            step={step ?? 1}
-            disabled={busy}
-            onChange={(e) => {
-              const n = Number(e.target.value);
-              if (Number.isFinite(n)) onChange(Math.min(max, Math.max(min, Math.round(n))));
-            }}
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function BoolRow({
-  label,
-  help,
-  checked,
-  busy,
-  onChange,
-}: {
-  label: string;
-  help?: string;
-  checked: boolean;
-  busy: boolean;
-  onChange: (value: boolean) => void;
-}): JSX.Element {
-  return (
-    <div className="settings-row">
-      <div className="settings-row-main">
-        <div className="settings-row-info">
-          <label className="settings-row-label">{label}</label>
-          {help && <p className="transport-hint">{help}</p>}
-        </div>
-        <div className="settings-row-control">
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={checked}
-              disabled={busy}
-              onChange={(e) => onChange(e.target.checked)}
-            />
-            <span className="switch-track" />
-          </label>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
- * PA-165: the one thing a title model changes about where data goes — a chat
- * whose own model is on another provider still sends its first message here.
- */
-function titleModelDisclosure(
-  titleModelId: string | null,
-  models: PlannerModel[] | null,
-  providers: PlannerProvider[] | null,
-): string | null {
-  if (!titleModelId) return null;
-  const model = models?.find((m) => m.id === titleModelId);
-  if (!model) return 'This model is no longer in the catalog, so each chat titles itself with its own model.';
-  const provider = providers?.find((p) => p.id === model.providerId);
-  return `Each new chat's first message is sent to ${provider?.label ?? 'this provider'} to be titled, whichever provider the chat itself uses.`;
-}
-
-/**
- * PA-298: privacy disclosure for the configured handwriting recognition model —
- * names the provider and its base URL.
- */
-function handwritingModelDisclosure(
-  handwritingModelId: string | null,
-  models: PlannerModel[] | null,
-  providers: PlannerProvider[] | null,
-): string | null {
-  if (!handwritingModelId) {
-    return 'No handwriting model selected. Pick an image-capable model here before turning recognition on in a vault.';
-  }
-  const model = models?.find((m) => m.id === handwritingModelId);
-  if (!model) {
-    return 'This model is no longer in the catalog; handwriting recognition will not run until a new image-capable model is selected.';
-  }
-  const provider = providers?.find((p) => p.id === model.providerId);
-  const baseUrlHint =
-    provider?.baseUrl ||
-    (provider?.kind === 'claude-oauth'
-      ? 'https://api.anthropic.com'
-      : provider?.kind === 'codex-oauth'
-        ? 'https://chatgpt.com/backend-api/codex'
-        : provider?.kind === 'gemini'
-          ? 'https://generativelanguage.googleapis.com'
-          : '');
-  const target = provider
-    ? `${provider.label}${baseUrlHint ? ` (${baseUrlHint})` : ''}`
-    : 'this provider';
-  return `When handwriting recognition is enabled on a vault, cropped handwritten ink groups and page layout context (dates, time slots, sections) are sent to ${target}. Page images and recognized text are never logged.`;
-}
-
-/**
- * PA-299: provider & cost disclosure for the configured Sticker image model.
- */
-function stickerImageModelDisclosure(
-  stickerImageModelId: string | null,
-  models: PlannerModel[] | null,
-  providers: PlannerProvider[] | null,
-): string | null {
-  if (!stickerImageModelId) {
-    return 'No sticker image model selected. Pick a model tagged with the `image` capability (such as Imagen, DALL-E, GPT-Image, or Gemini Image) to enable AI sticker generation.';
-  }
-  const model = models?.find((m) => m.id === stickerImageModelId);
-  if (!model) {
-    return 'This model is no longer in the catalog; AI sticker generation will not run until a new `image`-capable model is selected.';
-  }
-  const provider = providers?.find((p) => p.id === model.providerId);
-  const baseUrlHint =
-    provider?.baseUrl ||
-    (provider?.kind === 'gemini' ? 'https://generativelanguage.googleapis.com' : '');
-  const target = provider
-    ? `${provider.label}${baseUrlHint ? ` (${baseUrlHint})` : ''}`
-    : 'this provider';
-  return `Prompts are sent to ${target} using ${model.label}. Each generated sticker incurs per-image API costs billed by ${provider?.label ?? 'your provider'} and is saved to the shared library tagged ai-generated.`;
 }
 
 /**
@@ -4410,6 +4191,12 @@ export function AutocompleteModelSection({
   onClearMetrics?: () => void;
 }): JSX.Element {
   const eligibleProviders = (providers ?? []).filter((p) => !isSubscriptionProviderKind(p.kind));
+  const eligibleChatModelCount = eligibleProviders.reduce((sum, provider) => {
+    const count = (models ?? []).filter(
+      (m) => m.providerId === provider.id && plannerModelHasCapability(m, 'chat'),
+    ).length;
+    return sum + count;
+  }, 0);
   const selectedModel = autocompleteModelId
     ? ((models ?? []).find((m) => m.id === autocompleteModelId) ?? null)
     : null;
@@ -4504,6 +4291,12 @@ export function AutocompleteModelSection({
           </select>
         </div>
       </div>
+      {models !== null && eligibleChatModelCount === 0 && (
+        <p className="planner-usage-empty-hint" data-testid="autocomplete-model-empty-hint">
+          No eligible <code>chat</code> models yet — add a non-subscription provider with a{' '}
+          <code>chat</code> model on the left.
+        </p>
+      )}
       {modeSummary && (
         <p className="planner-row-meta" data-testid="autocomplete-mode-status" style={{ marginTop: 8 }}>
           {modeSummary}

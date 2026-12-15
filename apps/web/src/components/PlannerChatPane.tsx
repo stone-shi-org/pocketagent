@@ -52,6 +52,7 @@ import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
+import { isGeminiLiveAvailable, isVoiceInputAvailable } from '../agent/feature-availability.js';
 import {
   extractJiraKeys,
   extractTranscriptVocabulary,
@@ -224,7 +225,7 @@ export interface PlannerChatPaneProps {
 const GEMINI_LIVE_DISCLOSURE =
   'Live mode in this chat uses Gemini Live. While it is on, your voice, this conversation and tool results (such as files it reads and session output) are sent to Google. Gemini bills audio for as long as the mic is open.';
 const GEMINI_LIVE_UNAVAILABLE =
-  'This agent is set to use Gemini Live for live mode, but no usable Gemini API key is configured on this server, so live mode is unavailable here. Add one in Providers and Models.';
+  'This agent is set to use Gemini Live for live mode, but no usable Gemini Live model and API key are configured on this server, so live mode is unavailable here. Assign a live model on a Gemini provider in Providers and Models.';
 
 function toModelInfos(models: PlannerModel[], providers: PlannerProvider[] = []): ModelInfo[] {
   return toPlannerModelInfos(models, providers);
@@ -713,11 +714,13 @@ export function PlannerChatPane({
 
   useEffect(() => {
     let cancelled = false;
-    void api
-      .getSettings()
-      .then((res) => {
+    void Promise.all([
+      api.getSettings(),
+      api.getPlannerSettings().catch(() => null),
+    ])
+      .then(([res, plannerSettings]) => {
         if (cancelled) return;
-        setVoiceEnabled(res.settings.liveSttUrl !== '');
+        setVoiceEnabled(isVoiceInputAvailable(plannerSettings, res.settings));
         vadOptionsRef.current = vadOptionsForSensitivity(
           res.settings.voiceTurnSensitivity,
           res.settings.voiceTurnSilenceMs,
@@ -749,7 +752,7 @@ export function PlannerChatPane({
         const agent = workspaces.find((w) => w.id === chatWorkspaceId);
         setLiveProvider(agent?.liveProvider ?? 'pipeline');
         setAgentDefaultModelId(agent?.defaultModelId ?? null);
-        setGeminiAvailable(gemini.available);
+        setGeminiAvailable(isGeminiLiveAvailable(gemini, plannerSettings));
         setStarterPrompts(effectivePlannerStarterPrompts(agent?.starterPrompts, plannerSettings?.starterPrompts));
         if (plannerSettings) {
           setCachedAutocompleteModelId(endpoint.id, plannerSettings.autocompleteModelId ?? null);
@@ -2547,7 +2550,7 @@ export function PlannerChatPane({
               }
               title={
                 !geminiAvailable
-                  ? 'Gemini Live is not configured on this server (add Gemini API key in Providers and Models)'
+                  ? 'Gemini Live is not configured on this server (assign a Gemini Live model in Providers and Models)'
                   : !geminiSelected
                     ? 'Gemini Live is not enabled for this agent (select Gemini Live in agent settings)'
                     : geminiLive

@@ -411,5 +411,54 @@ describe('fetchHostExportDraft', () => {
     expect(drafts[1]!.defaultName).toBe('Bamboo MCP');
     expect(drafts[1]!.defaultDescription).toBe('Exported from HostA');
   });
+
+  it('PA-307: exports planner-provider with usageAssignments pointing to models on that provider', async () => {
+    const client = {
+      listPlannerProviders: vi.fn().mockResolvedValue({
+        providers: [
+          {
+            id: 'pp-gem',
+            label: 'Gemini',
+            kind: 'gemini',
+            baseUrl: 'https://generativelanguage.googleapis.com',
+            allowUnattended: false,
+          },
+        ],
+      }),
+      listPlannerModels: vi.fn().mockResolvedValue({
+        models: [
+          {
+            id: 'm-emb',
+            providerId: 'pp-gem',
+            modelId: 'gemini-embedding-001',
+            label: 'Gemini Embedding',
+            capabilities: ['embedding'],
+          },
+          {
+            id: 'm-live',
+            providerId: 'pp-gem',
+            modelId: 'gemini-2.5-flash-native-audio-preview',
+            label: 'Gemini Live',
+            capabilities: ['live'],
+          },
+        ],
+      }),
+      getPlannerSettings: vi.fn().mockResolvedValue({
+        embeddingModelRowId: 'm-emb',
+        geminiLiveModelId: 'm-live',
+        titleModelId: 'm-from-other-provider',
+      }),
+    } as unknown as ApiClient;
+
+    const draft = await fetchHostExportDraft(client, 'planner-provider', 'pp-gem', 'Server-1');
+    expect(draft.payload).toMatchObject({
+      label: 'Gemini',
+      kind: 'gemini',
+      usageAssignments: {
+        embeddingModelId: 'gemini-embedding-001',
+        geminiLiveModelId: 'gemini-2.5-flash-native-audio-preview',
+      },
+    });
+  });
 });
 

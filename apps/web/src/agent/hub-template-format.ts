@@ -9,6 +9,7 @@ import {
   type McpTransportKind,
   type PlannerProviderKind,
   type PlannerProviderTemplateModel,
+  type PlannerProviderUsageAssignments,
   type ProvisioningOutcome,
   type SingleMcpRegistryTemplatePayload,
 } from '@pocketagent/protocol';
@@ -73,9 +74,10 @@ export const TEMPLATE_KINDS: readonly TemplateKindInfo[] = [
   {
     kind: 'planner-provider',
     label: 'Pocket Agent provider',
-    blurb: 'An OpenAI-compatible Pocket Agent LLM provider and its model catalog. The API key is asked for per host.',
+    blurb:
+      'A Pocket Agent provider (OpenAI, Anthropic, Gemini, OpenAI-compatible, Live-STT, Audio, or Image), its model catalog, and optional feature usage assignments. The API key is asked for per host.',
     disclosure:
-      'A provider routes Pocket Agent prompts and tool outputs to this endpoint.',
+      'A provider routes Pocket Agent prompts, embeddings, voice, or image requests to this endpoint.',
   },
 ];
 
@@ -149,6 +151,7 @@ export interface TemplateDraft {
   mcpRegistries?: SingleMcpRegistryTemplatePayload[];
   plannerProviderKind?: PlannerProviderKind;
   plannerModels?: PlannerProviderTemplateModel[];
+  usageAssignments?: PlannerProviderUsageAssignments;
 }
 
 const EMPTY_DRAFT: TemplateDraft = {
@@ -262,6 +265,7 @@ export function draftFrom(spec: HubTemplatePayload): TemplateDraft {
           .map((model) => (model.label === model.modelId ? model.modelId : `${model.modelId} | ${model.label}`))
           .join('\n'),
         plannerModels: spec.payload.models,
+        ...(spec.payload.usageAssignments ? { usageAssignments: spec.payload.usageAssignments } : {}),
       };
   }
 }
@@ -318,6 +322,25 @@ export function payloadFrom(kind: HubTemplateKind, draft: TemplateDraft): unknow
       const existingByModelId = new Map(
         (draft.plannerModels ?? []).map((m) => [m.modelId, m]),
       );
+      const cleanedUsage: PlannerProviderUsageAssignments = {};
+      if (draft.usageAssignments) {
+        for (const key of [
+          'embeddingModelId',
+          'voiceSttModelId',
+          'voiceTtsModelId',
+          'geminiLiveModelId',
+          'titleModelId',
+          'handwritingModelId',
+          'stickerImageModelId',
+          'autocompleteModelId',
+        ] as const) {
+          const val = draft.usageAssignments[key];
+          if (val !== undefined) {
+            cleanedUsage[key] = typeof val === 'string' ? val.trim() || null : val;
+          }
+        }
+      }
+      const hasUsage = Object.keys(cleanedUsage).length > 0;
       return {
         label: draft.name.trim(),
         kind: draft.plannerProviderKind ?? 'openai-compatible',
@@ -332,6 +355,7 @@ export function payloadFrom(kind: HubTemplateKind, draft: TemplateDraft): unknow
             ? { ...prev, modelId: id, label: resolvedLabel }
             : { modelId: id, label: resolvedLabel };
         }),
+        ...(hasUsage ? { usageAssignments: cleanedUsage } : {}),
       };
     }
   }

@@ -16,6 +16,8 @@ import {
   type PlannerProvider,
   type PlannerProviderTemplateModel,
   type PlannerProviderTemplatePayload,
+  type PlannerProviderUsageAssignments,
+  type PlannerSettingsDto,
   type PlannerWorkspace,
   type PocketAgentTemplatePayload,
   type SkillTemplatePayload,
@@ -113,7 +115,20 @@ export function exportPlannerProviderPayload(
     endpoints?: PlannerProvider['endpoints'];
   },
   models: PlannerModel[],
-  options?: { allowSubscription?: boolean },
+  options?: {
+    allowSubscription?: boolean;
+    plannerSettings?: Pick<
+      PlannerSettingsDto,
+      | 'embeddingModelRowId'
+      | 'voiceSttModelId'
+      | 'voiceTtsModelId'
+      | 'geminiLiveModelId'
+      | 'titleModelId'
+      | 'handwritingModelId'
+      | 'stickerImageModelId'
+      | 'autocompleteModelId'
+    > | null;
+  },
 ): PlannerProviderTemplatePayload {
   if (!options?.allowSubscription && !isApiKeyProviderKind(provider.kind)) {
     throw new Error(
@@ -141,6 +156,26 @@ export function exportPlannerProviderPayload(
   const providerModels = models.filter(
     (m) => m.providerId === undefined || m.providerId === provider.id,
   );
+  const usageAssignments: PlannerProviderUsageAssignments = {};
+  if (options?.plannerSettings) {
+    const byRowId = new Map(providerModels.map((m) => [m.id, m.modelId]));
+    const assign = (
+      rowId: string | null | undefined,
+      key: keyof PlannerProviderUsageAssignments,
+    ) => {
+      if (!rowId) return;
+      const upstreamId = byRowId.get(rowId);
+      if (upstreamId) usageAssignments[key] = upstreamId;
+    };
+    assign(options.plannerSettings.embeddingModelRowId, 'embeddingModelId');
+    assign(options.plannerSettings.voiceSttModelId, 'voiceSttModelId');
+    assign(options.plannerSettings.voiceTtsModelId, 'voiceTtsModelId');
+    assign(options.plannerSettings.geminiLiveModelId, 'geminiLiveModelId');
+    assign(options.plannerSettings.titleModelId, 'titleModelId');
+    assign(options.plannerSettings.handwritingModelId, 'handwritingModelId');
+    assign(options.plannerSettings.stickerImageModelId, 'stickerImageModelId');
+    assign(options.plannerSettings.autocompleteModelId, 'autocompleteModelId');
+  }
   return {
     label: provider.label,
     kind: provider.kind,
@@ -150,6 +185,7 @@ export function exportPlannerProviderPayload(
       ? { endpoints: provider.endpoints }
       : {}),
     models: providerModels.map(exportPlannerModelToTemplate),
+    ...(Object.keys(usageAssignments).length > 0 ? { usageAssignments } : {}),
   };
 }
 
@@ -305,8 +341,15 @@ export async function fetchHostExportDraft(
       if (!provider) {
         throw new Error(`Pocket Agent provider not found: ${itemId ?? 'default'}`);
       }
-      const modelsRes = await client.listPlannerModels(provider.id);
-      const payload = exportPlannerProviderPayload(provider, modelsRes.models ?? []);
+      const [modelsRes, plannerSettings] = await Promise.all([
+        client.listPlannerModels(provider.id),
+        typeof client.getPlannerSettings === 'function'
+          ? client.getPlannerSettings().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const payload = exportPlannerProviderPayload(provider, modelsRes.models ?? [], {
+        plannerSettings,
+      });
       const parsed = parseTemplatePayload(kind, payload, provider.label);
       if (!parsed.ok) throw new Error(parsed.message);
       return {

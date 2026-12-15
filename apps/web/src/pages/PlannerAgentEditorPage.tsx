@@ -27,6 +27,7 @@ import { useHostApi } from '../hosts/HostContext.js';
 import { groupPlannerModelsByProvider, resolvePlannerModelSelection } from '../agent/planner-models.js';
 import { getToolShortDescription, groupToolsByCategory } from '../agent/planner-tools-metadata.js';
 import { exportToJsonFile } from '../agent/json-transfer.js';
+import { isGeminiLiveAvailable, isVoiceInputAvailable } from '../agent/feature-availability.js';
 import { useJsonImport } from '../hooks/useJsonImport.js';
 
 interface Props {
@@ -127,13 +128,15 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([api.getGeminiLiveSettings().catch(() => null), api.getSettings().catch(() => null)]).then(
-      ([gemini, runtime]) => {
-        if (cancelled) return;
-        setGeminiAvailable(gemini?.available ?? false);
-        setPipelineConfigured((runtime?.settings.liveSttUrl ?? '') !== '');
-      },
-    );
+    void Promise.all([
+      api.getGeminiLiveSettings().catch(() => null),
+      api.getSettings().catch(() => null),
+      api.getPlannerSettings().catch(() => null),
+    ]).then(([gemini, runtime, plannerSettings]) => {
+      if (cancelled) return;
+      setGeminiAvailable(isGeminiLiveAvailable(gemini, plannerSettings));
+      setPipelineConfigured(isVoiceInputAvailable(plannerSettings, runtime?.settings));
+    });
     return () => {
       cancelled = true;
     };
@@ -587,9 +590,9 @@ export function PlannerAgentEditorPage({ agentId, onApiError, onDone, onBack }: 
             aria-label="Live mode provider"
           >
             <option value="pipeline">
-              Own pipeline (live-stt + this agent’s model){pipelineConfigured ? '' : ' — not configured'}
+              Own pipeline (Voice STT/TTS + this agent’s model){pipelineConfigured ? '' : ' — not configured'}
             </option>
-            <option value="gemini-live">Gemini Live{geminiAvailable ? '' : ' — no usable key'}</option>
+            <option value="gemini-live">Gemini Live{geminiAvailable ? '' : ' — not configured'}</option>
           </select>
         </div>
       )}
