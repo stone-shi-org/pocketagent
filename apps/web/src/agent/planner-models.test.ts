@@ -179,4 +179,57 @@ describe('planner-models (PA-148)', () => {
     const opts = buildPlannerModelSelectOptions(mixedModels, PROVIDERS, 'Default model');
     expect(opts.map((o) => o.value)).toEqual(['', 'pm-1', 'pm-chat-img']);
   });
+
+  it('includes image-only models as direct image entries when includeImageModels is enabled', () => {
+    const withImageOnly: PlannerModel[] = [
+      ...MODELS,
+      {
+        id: 'pm-img-only',
+        providerId: 'pp-openrouter',
+        modelId: 'ideogram-4-6',
+        label: 'Ideogram 4.6',
+        supportsEffort: true,
+        capabilities: ['image'],
+        createdAt: 1005,
+        sortOrder: 5,
+      },
+      {
+        id: 'pm-chat-and-img',
+        providerId: 'pp-local',
+        modelId: 'custom-multimodal',
+        label: 'Custom Multimodal',
+        supportsEffort: false,
+        capabilities: ['chat', 'image'],
+        createdAt: 1006,
+        sortOrder: 6,
+      },
+    ];
+
+    expect(toPlannerModelInfos(withImageOnly, PROVIDERS).map((i) => i.value)).toEqual([
+      'pm-1',
+      'pm-2',
+      'pm-chat-and-img',
+    ]);
+
+    const withImages = toPlannerModelInfos(withImageOnly, PROVIDERS, { includeImageModels: true });
+    expect(withImages.map((i) => i.value)).toEqual([
+      'pm-1',
+      'pm-img-only',
+      'pm-2',
+      'pm-chat-and-img',
+    ]);
+    const imgEntry = withImages.find((i) => i.value === 'pm-img-only');
+    expect(imgEntry).toEqual({
+      value: 'pm-img-only',
+      resolvedModel: 'ideogram-4-6',
+      displayName: 'Ideogram 4.6',
+      description: 'OpenRouter · ideogram-4-6 · Direct image',
+      group: 'OpenRouter',
+      supportsEffort: false,
+      supportedEffortLevels: [],
+      imageOnly: true,
+    });
+    const multimodalEntry = withImages.find((i) => i.value === 'pm-chat-and-img');
+    expect(multimodalEntry?.imageOnly).toBeUndefined();
+  });
 });

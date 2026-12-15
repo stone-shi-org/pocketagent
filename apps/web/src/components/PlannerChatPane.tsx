@@ -30,6 +30,7 @@ import {
   isPlannerChatActive,
   isPlannerChatWaiting,
   parseNoteContextBlock,
+  plannerModelHasCapability,
   plannerModelSupportsImages,
   type PlannerStarterPrompt,
 } from '@pocketagent/protocol';
@@ -230,7 +231,7 @@ const GEMINI_LIVE_UNAVAILABLE =
   'This agent is set to use Gemini Live for live mode, but no usable Gemini Live model and API key are configured on this server, so live mode is unavailable here. Assign a live model on a Gemini provider in Providers and Models.';
 
 function toModelInfos(models: PlannerModel[], providers: PlannerProvider[] = []): ModelInfo[] {
-  return toPlannerModelInfos(models, providers);
+  return toPlannerModelInfos(models, providers, { includeImageModels: true });
 }
 
 interface EventKeyInfo {
@@ -1692,10 +1693,18 @@ export function PlannerChatPane({
     (effectiveModelRef
       ? models.find((m) => m.id === effectiveModelRef || m.modelId === effectiveModelRef)
       : undefined) ??
+    models.find((m) => plannerModelHasCapability(m, 'chat')) ??
     models[0] ??
     null;
+  const isDirectImageSelected = Boolean(
+    selectedModel &&
+      plannerModelHasCapability(selectedModel, 'image') &&
+      !plannerModelHasCapability(selectedModel, 'chat'),
+  );
   const imageNote =
-    selectedModel && !plannerModelSupportsImages(selectedModel.modelId, selectedModel.supportsImages)
+    selectedModel &&
+    !isDirectImageSelected &&
+    !plannerModelSupportsImages(selectedModel.modelId, selectedModel.supportsImages)
       ? `${selectedModel.label} cannot read images — it will see a note instead. Pick a vision model to have it look.`
       : null;
   const isChatBusy = sending || (chat?.busy ?? false) || (transcript?.busy ?? false);
@@ -3107,12 +3116,12 @@ export function PlannerChatPane({
         onStopSpeaking={handleStopSpeaking}
         commands={PLANNER_SLASH_COMMANDS}
         models={toModelInfos(models, providers)}
-        currentModel={chat?.lastModelId ?? null}
+        currentModel={chat?.lastModelId ?? agentDefaultModelId ?? selectedModel?.id ?? null}
         onSetModel={changeModel}
         effort={chat?.lastEffort ?? null}
-        onSetEffort={changeEffort}
+        onSetEffort={isDirectImageSelected ? undefined : changeEffort}
         thinking={chat?.thinkingEnabled !== false}
-        onToggleThinking={toggleThinking}
+        onToggleThinking={isDirectImageSelected ? undefined : toggleThinking}
         busy={geminiLive ? false : isChatBusy}
         queueWhileBusy={!geminiLive}
         onInterrupt={handleInterrupt}

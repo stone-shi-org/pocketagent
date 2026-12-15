@@ -112,7 +112,8 @@ export type IconName =
   | 'lasso'
   | 'scissors'
   | 'panel-left'
-  | 'bookmark';
+  | 'bookmark'
+  | 'image';
 
 interface Props {
   name: IconName;
@@ -963,4 +964,11 @@ const PATHS: Record<IconName, JSX.Element> = {
   ),
   // Bookmark / flag page icon.
   bookmark: <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z" />,
+  image: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="m21 16-5-5L5 20" />
+    </>
+  ),
 };

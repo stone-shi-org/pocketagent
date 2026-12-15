@@ -29,6 +29,7 @@ import {
   readPlannerModelById,
   readPlannerProvider,
   readPlannerSettings,
+  resolvePlannerModel,
   type PlannerModelRow,
   type PlannerProviderRow,
 } from '../planner/store.js';
@@ -47,6 +48,11 @@ import { inferStickerMetadataFromKeywords, type FetchLike } from './remote-sourc
 // cold-loading diffusion weights on sd-server) do not time out mid-render.
 const IMAGE_GEN_TIMEOUT_MS = 180_000;
 const SVG_GEN_TIMEOUT_MS = 45_000;
+
+function imageRequestSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
 export const GENERATED_IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '4:3', '3:4', '9:16'] as const;
 export type GeneratedImageAspectRatio = (typeof GENERATED_IMAGE_ASPECT_RATIOS)[number];
@@ -440,9 +446,9 @@ export class ClipartGenerateService {
     this.plannerChats = plannerChats;
   }
 
-  describeImageModel(): StickerImageModelDescriptor {
+  describeImageModel(modelRef?: string | null): StickerImageModelDescriptor {
     const settings = readPlannerSettings(this.db);
-    const ref = settings.stickerImageModelId;
+    const ref = modelRef ?? settings.stickerImageModelId;
     if (!ref) {
       return {
         configured: false,
@@ -459,7 +465,9 @@ export class ClipartGenerateService {
       };
     }
 
-    const modelRow: PlannerModelRow | null = readPlannerModelById(this.db, ref);
+    const modelRow: PlannerModelRow | null = modelRef
+      ? resolvePlannerModel(this.db, ref).row
+      : readPlannerModelById(this.db, ref);
     if (!modelRow || !plannerModelHasCapability(modelRow, 'image')) {
       return {
         configured: false,
@@ -593,6 +601,7 @@ export class ClipartGenerateService {
       aspectRatio?: GeneratedImageAspectRatio;
       transparent?: boolean;
       maxBytes?: number;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ bytes: Buffer; mimeType: string }> {
     const fetchFn = this.fetchImpl ?? fetch;
@@ -633,7 +642,7 @@ export class ClipartGenerateService {
               ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
             },
           }),
-          signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+          signal: imageRequestSignal(opts.signal),
         });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
@@ -676,7 +685,7 @@ export class ClipartGenerateService {
             contents: [{ role: 'user', parts: [{ text: promptWithRatio }] }],
             generationConfig: { responseModalities: modalities },
           }),
-          signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+          signal: imageRequestSignal(opts.signal),
         });
 
       let res = await callGeminiImage(['IMAGE']);
@@ -734,8 +743,10 @@ export class ClipartGenerateService {
           ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
           maxBytes,
           fetchImpl: fetchFn as typeof fetch,
+          ...(opts.signal ? { signal: opts.signal } : {}),
         });
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         throw new ClipartError(
           err instanceof Error ? err.message : String(err),
           'bad_request',
@@ -777,7 +788,7 @@ export class ClipartGenerateService {
         method: 'POST',
         headers,
         body: JSON.stringify(bodyObj),
-        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        signal: imageRequestSignal(opts.signal),
       });
 
     const requestedSize = openAiSizeForAspectRatio(opts.aspectRatio);
@@ -838,7 +849,7 @@ export class ClipartGenerateService {
       }
       const imgRes = await fetchFn(targetUrl.toString(), {
         redirect: 'error',
-        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        signal: imageRequestSignal(opts.signal),
       });
       if (!imgRes.ok) {
         throw new ClipartError(`Failed to fetch generated image (HTTP ${imgRes.status}).`, 'bad_request', 502);
@@ -870,6 +881,7 @@ export class ClipartGenerateService {
         fileName: string;
       }>;
       maxBytes?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ bytes: Buffer; mimeType: string }> {
     const fetchFn = this.fetchImpl ?? fetch;
@@ -901,8 +913,10 @@ export class ClipartGenerateService {
           ...(opts.referenceImages ? { referenceImages: opts.referenceImages } : {}),
           maxBytes,
           fetchImpl: fetchFn as typeof fetch,
+          ...(opts.signal ? { signal: opts.signal } : {}),
         });
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         throw new ClipartError(
           err instanceof Error ? err.message : String(err),
           'bad_request',
@@ -972,7 +986,7 @@ export class ClipartGenerateService {
             contents: [{ role: 'user', parts: userParts }],
             generationConfig: { responseModalities: modalities },
           }),
-          signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+          signal: imageRequestSignal(opts.signal),
         });
 
       let res = await callGeminiEdit(['IMAGE']);
@@ -1084,14 +1098,14 @@ export class ClipartGenerateService {
       method: 'POST',
       headers,
       body: buildForm(true),
-      signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+      signal: imageRequestSignal(opts.signal),
     });
     if (res.status === 400 || res.status === 422) {
       res = await fetchFn(url, {
         method: 'POST',
         headers,
         body: buildForm(false),
-        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        signal: imageRequestSignal(opts.signal),
       });
     }
     if (!res.ok) {
@@ -1130,7 +1144,7 @@ export class ClipartGenerateService {
       }
       const imgRes = await fetchFn(targetUrl.toString(), {
         redirect: 'error',
-        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        signal: imageRequestSignal(opts.signal),
       });
       if (!imgRes.ok) {
         throw new ClipartError(`Failed to fetch edited image (HTTP ${imgRes.status}).`, 'bad_request', 502);
@@ -1162,6 +1176,8 @@ export class ClipartGenerateService {
       mimeType: string;
       fileName: string;
     }>;
+    modelId?: string;
+    signal?: AbortSignal;
   }): Promise<{
     bytes: Buffer;
     mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
@@ -1170,7 +1186,7 @@ export class ClipartGenerateService {
     providerLabel: string;
     providerBaseUrl: string | null;
   }> {
-    const desc = this.describeImageModel();
+    const desc = this.describeImageModel(opts.modelId);
     if (!desc.configured || !desc.modelRowId || !desc.providerId || !desc.modelLabel || !desc.providerLabel) {
       throw new ClipartError(
         'No image model configured. Pick an `image`-capable model (e.g. Ideogram `ideogram-4-6`, Gemini `gemini-nano-banana-3`, or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
@@ -1215,6 +1231,8 @@ export class ClipartGenerateService {
   async generateRawImage(opts: {
     prompt: string;
     aspectRatio?: GeneratedImageAspectRatio;
+    modelId?: string;
+    signal?: AbortSignal;
   }): Promise<{
     bytes: Buffer;
     mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
@@ -1223,7 +1241,7 @@ export class ClipartGenerateService {
     providerLabel: string;
     providerBaseUrl: string | null;
   }> {
-    const desc = this.describeImageModel();
+    const desc = this.describeImageModel(opts.modelId);
     if (!desc.configured || !desc.modelRowId || !desc.providerId || !desc.modelLabel || !desc.providerLabel) {
       throw new ClipartError(
         'No image-generation model configured. Pick an `image`-capable model (e.g. Gemini `gemini-2.5-flash-image` / `imagen-*` or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
@@ -1241,6 +1259,7 @@ export class ClipartGenerateService {
       ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
       transparent: false,
       maxBytes: MAX_GENERATED_IMAGE_BYTES,
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     if (raw.bytes.byteLength === 0 || raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES) {
       throw new ClipartError(

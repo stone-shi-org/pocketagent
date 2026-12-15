@@ -2284,7 +2284,10 @@ export function PromptBox({
                   }}
                 >
                   <span className="model-row">
-                    <span className="model-name">{model.displayName}</span>
+                    <span className="model-name-group">
+                      <span className="model-name">{model.displayName}</span>
+                      {model.imageOnly && <span className="model-kind-badge">Image</span>}
+                    </span>
                     {/* The `.active` background alone reads as "hovered" at a
                         glance on a phone, where there is no hover state to
                         contrast it against — a checkmark is the one indicator
@@ -2543,7 +2546,15 @@ export function PromptBox({
               }}
               onKeyDown={onKeyDown}
               onPaste={canAttach ? onPaste : undefined}
-              placeholder={inlineCompletion && text.length === 0 ? '' : 'Type a prompt…'}
+              placeholder={
+                inlineCompletion && text.length === 0
+                  ? ''
+                  : currentModelInfo?.imageOnly
+                    ? attachedImage
+                      ? 'Describe edits to this image…'
+                      : 'Describe an image to generate…'
+                    : 'Type a prompt…'
+              }
               rows={1}
               aria-label="Prompt"
               enterKeyHint={coarsePointer ? 'enter' : 'send'}
@@ -2771,7 +2782,7 @@ export function PromptBox({
             {models.length > 0 && (
               <button
                 type="button"
-                className="model-chip"
+                className={`model-chip${currentModelInfo?.imageOnly ? ' image-mode' : ''}`}
                 onClick={() => {
                   setModePickerOpen(false);
                   setHistoryPickerOpen(false);
@@ -2783,6 +2794,7 @@ export function PromptBox({
                 aria-label={`Model: ${currentModelLabel ?? 'unknown'}. Choose a different model.`}
                 ref={modelChipRef}
               >
+                {currentModelInfo?.imageOnly && <Icon name="image" size={13} />}
                 <span>{currentModelLabel ?? '…'}</span>
                 <Icon name="chevron-down" size={14} />
               </button>

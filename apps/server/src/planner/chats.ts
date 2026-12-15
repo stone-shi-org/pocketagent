@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { BrowserService } from '../browser/service.js';
 import { BrowserController } from '../browser/controller.js';
@@ -81,7 +83,11 @@ import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
 import { createPlannerStickerAutoTagger } from '../clipart/auto-tag.js';
-import type { ClipartGenerateService } from '../clipart/generate.js';
+import {
+  detectRasterImageFormat,
+  MAX_GENERATED_IMAGE_BYTES,
+  type ClipartGenerateService,
+} from '../clipart/generate.js';
 import type { ClipartService } from '../clipart/index.js';
 import type { PlannerWorkspaceRegistry, PlannerWorkspaceRow } from './workspaces.js';
 import type { PlannerMemoryService } from './memory.js';
@@ -2314,12 +2320,19 @@ export class PlannerChatService {
     const ref = configuredRow?.id ?? chatModelId;
     if (!ref) return;
     const resolved = resolvePlannerModel(this.opts.db, ref);
-    if (!resolved.modelId || !resolved.provider) return;
-    const client = this.clientForProvider(resolved.provider);
+    let targetModelId = resolved.modelId;
+    let targetProvider = resolved.provider;
+    if (!targetModelId || !targetProvider || (resolved.row && !plannerModelHasCapability(resolved.row, 'chat'))) {
+      const fallback = this.resolveFastPromptTarget({ chatId, requireChatCapability: true, retry: false });
+      if (!fallback) return;
+      targetModelId = fallback.modelId;
+      targetProvider = fallback.provider;
+    }
+    const client = this.clientForProvider(targetProvider);
     const signal = AbortSignal.timeout(AI_TITLE_TIMEOUT_MS);
     let content: string | null = null;
     for await (const chunk of client.streamComplete(
-      resolved.modelId,
+      targetModelId,
       buildTitleMessages(prompt),
       undefined,
       signal,
@@ -2332,7 +2345,7 @@ export class PlannerChatService {
     const current = readPlannerChat(this.opts.db, chatId);
     if (!current || current.title !== provisional) return;
     updatePlannerChat(this.opts.db, chatId, { title });
-    this.opts.logger?.info?.({ chatId, modelId: resolved.modelId }, 'planner chat titled by model');
+    this.opts.logger?.info?.({ chatId, modelId: targetModelId }, 'planner chat titled by model');
   }
 
   /**
@@ -4258,22 +4271,43 @@ export class PlannerChatService {
         }
       }
 
-      yield* this.driveLoop(
-        chat,
-        workspacePath,
-        modelId,
-        0,
-        { ...EMPTY_TURN_STATS, turnId },
-        abortController.signal,
-        opts.suppressIfSentinel
-          ? {
-              suppressIfSentinel: opts.suppressIfSentinel,
-              deferredUserEvent,
-              onSentinelSuppressed: opts.onSentinelSuppressed,
-            }
-          : {},
-      );
-      turnCompleted = true;
+      const resolvedModel = resolvePlannerModel(this.opts.db, modelId);
+      if (isDirectImageModel(resolvedModel.row)) {
+        if (deferredUserEvent) {
+          yield* this.emit(workspacePath, chat.id, deferredUserEvent);
+        }
+        yield* this.runDirectImageTurn(
+          chat,
+          workspacePath,
+          modelId,
+          { ...EMPTY_TURN_STATS, turnId },
+          abortController.signal,
+          {
+            fromQueue: opts.fromQueue === true,
+            promptContent,
+            image: opts.image,
+            attachments: opts.attachments,
+          },
+        );
+        turnCompleted = true;
+      } else {
+        yield* this.driveLoop(
+          chat,
+          workspacePath,
+          modelId,
+          0,
+          { ...EMPTY_TURN_STATS, turnId },
+          abortController.signal,
+          opts.suppressIfSentinel
+            ? {
+                suppressIfSentinel: opts.suppressIfSentinel,
+                deferredUserEvent,
+                onSentinelSuppressed: opts.onSentinelSuppressed,
+              }
+            : {},
+        );
+        turnCompleted = true;
+      }
     } finally {
       this.turnAbortControllers.delete(chat.id);
       endTurn();
@@ -4791,7 +4825,14 @@ export class PlannerChatService {
       thinkingEnabled: chat.thinkingEnabled,
       lastActivityAt: Date.now(),
     });
-    writePlannerLastModelId(this.opts.db, modelId);
+    const finishedResolved = resolvePlannerModel(this.opts.db, modelId);
+    const directImageTurn = isDirectImageModel(finishedResolved.row);
+    // Keep global default chat model pointed at a chat-capable model so
+    // switching one chat to an image model does not make future new chats or
+    // unattended jobs default to image-only mode.
+    if (!directImageTurn) {
+      writePlannerLastModelId(this.opts.db, modelId);
+    }
     this.cacheControlRefused.delete(chat.id);
     this.pdfPartsRefused.delete(chat.id);
     this.turnMemories.delete(chat.id);
@@ -4816,6 +4857,7 @@ export class PlannerChatService {
     });
     if (
       this.opts.followUpSuggestions &&
+      !directImageTurn &&
       !isError &&
       stopReason !== 'interrupted' &&
       stopReason !== 'max_tokens' &&
@@ -4829,6 +4871,200 @@ export class PlannerChatService {
       !this.hasDeliverableQueue(chat.id)
     ) {
       this.scheduleFollowUpSuggestions(chat, workspacePath, turnId, modelId, text);
+    }
+  }
+
+  /**
+   * Direct prompt-to-image turn: invoked when the chat's selected model is a
+   * dedicated `image`-only model (`capabilities` includes `'image'` without
+   * `'chat'`). Bypasses the chat LLM/tool loop and sends the prompt (plus any
+   * attached image for editing) straight to `ClipartGenerateService`, saving the
+   * output into `artifacts/` and embedding it inline in the transcript.
+   */
+  private async *runDirectImageTurn(
+    chat: PlannerChat,
+    workspacePath: string,
+    modelId: string,
+    stats: PlannerTurnStats,
+    signal: AbortSignal,
+    input: {
+      fromQueue: boolean;
+      promptContent: string;
+      image?: PromptImage;
+      attachments?: PromptAttachment[];
+    },
+  ): AsyncGenerator<AgentEvent> {
+    const startedAt = Date.now();
+    this.activeModelIdByChat.set(chat.id, modelId);
+
+    const elapsedStats = (): PlannerTurnStats => ({
+      ...stats,
+      elapsedMs: Date.now() - startedAt,
+    });
+
+    if (signal.aborted) {
+      yield* this.finishTurn(chat, workspacePath, modelId, '', false, elapsedStats(), 'interrupted');
+      return;
+    }
+
+    if (!this.opts.clipartGenerate) {
+      yield* this.emit(workspacePath, chat.id, {
+        kind: 'notice',
+        level: 'error',
+        text: 'Image generation service is not available on this server.',
+      });
+      yield* this.finishTurn(chat, workspacePath, modelId, '', true, elapsedStats());
+      return;
+    }
+
+    let rawTexts: string[] = [];
+    let inlineImage: PromptImage | undefined = input.image;
+    let attachments: PromptAttachment[] = input.attachments ? [...input.attachments] : [];
+
+    if (input.fromQueue) {
+      const events = await this.readEvents(workspacePath, chat.id);
+      const trailingPrompts: UserPromptEvent[] = [];
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i]!;
+        if (ev.kind !== 'user_prompt') break;
+        trailingPrompts.unshift(ev);
+      }
+      rawTexts = trailingPrompts.map((ev) => ev.text);
+      inlineImage = [...trailingPrompts].reverse().find((ev) => ev.image)?.image;
+      attachments = trailingPrompts.flatMap((ev) => ev.attachments ?? []);
+    } else {
+      rawTexts = [input.promptContent];
+    }
+
+    const promptText = rawTexts
+      .map((raw) => parseNoteContextBlock(stripSpokenSummaryInstruction(raw)).text.trim())
+      .filter((t) => t.length > 0)
+      .join('\n\n')
+      .trim();
+
+    if (!promptText) {
+      yield* this.emit(workspacePath, chat.id, {
+        kind: 'notice',
+        level: 'error',
+        text: 'Please provide a text prompt describing the image to generate or the edit to apply.',
+      });
+      yield* this.finishTurn(chat, workspacePath, modelId, '', true, elapsedStats());
+      return;
+    }
+
+    const docWs = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
+    const readRoots: string[] = [];
+    if (docWs?.path) readRoots.push(docWs.path);
+    if (!readRoots.includes(workspacePath)) readRoots.push(workspacePath);
+
+    try {
+      const imageInputs: Array<{ bytes: Buffer; mimeType: string; fileName: string }> = [];
+      if (inlineImage) {
+        const ext =
+          inlineImage.mediaType === 'image/jpeg'
+            ? 'jpg'
+            : inlineImage.mediaType === 'image/webp'
+              ? 'webp'
+              : inlineImage.mediaType === 'image/gif'
+                ? 'gif'
+                : 'png';
+        imageInputs.push({
+          bytes: Buffer.from(inlineImage.data, 'base64'),
+          mimeType: inlineImage.mediaType,
+          fileName: `attached.${ext}`,
+        });
+      }
+
+      let hasNonImageAttachment = false;
+      for (const att of attachments) {
+        if (!att.mediaType.toLowerCase().startsWith('image/')) {
+          hasNonImageAttachment = true;
+          continue;
+        }
+        const loaded = await readContainedAttachmentImage(readRoots, att.path, att.name, att.mediaType);
+        if (loaded) imageInputs.push(loaded);
+      }
+
+      if (hasNonImageAttachment && imageInputs.length === 0) {
+        yield* this.emit(workspacePath, chat.id, {
+          kind: 'notice',
+          level: 'error',
+          text: 'Image models only accept image attachments (PNG, JPEG, WebP). Switch to a chat model to read documents or other files.',
+        });
+        yield* this.finishTurn(chat, workspacePath, modelId, '', true, elapsedStats());
+        return;
+      }
+
+      const primaryImage = imageInputs[0];
+      const referenceImages = imageInputs.slice(1, 5);
+      const isEdit = Boolean(primaryImage);
+
+      const generated = primaryImage
+        ? await this.opts.clipartGenerate.editRawImage({
+            prompt: promptText,
+            imageBytes: primaryImage.bytes,
+            imageMimeType: primaryImage.mimeType,
+            imageFileName: primaryImage.fileName,
+            ...(referenceImages.length > 0 ? { referenceImages } : {}),
+            modelId,
+            signal,
+          })
+        : await this.opts.clipartGenerate.generateRawImage({
+            prompt: promptText,
+            modelId,
+            signal,
+          });
+
+      if (signal.aborted) {
+        yield* this.finishTurn(chat, workspacePath, modelId, '', false, elapsedStats(), 'interrupted');
+        return;
+      }
+
+      const artifactRoot = docWs?.path ?? workspacePath;
+      const artifactsDir = path.join(artifactRoot, 'artifacts');
+      await fsp.mkdir(artifactsDir, { recursive: true });
+      const realRoot = await fsp.realpath(artifactRoot);
+      const realArtifacts = await fsp.realpath(artifactsDir);
+      if (!isContained(realRoot, realArtifacts) || realArtifacts === realRoot) {
+        throw new Error('Refused to write outside the workspace artifacts directory.');
+      }
+
+      const baseSlug =
+        sanitizeDirectImageSlug(promptText.split(/\s+/).slice(0, 5).join('-')) ||
+        (isEdit ? 'edited-image' : 'generated-image');
+      let fileName = `${baseSlug}.${generated.ext}`;
+      let destPath = path.join(realArtifacts, fileName);
+      if (fs.existsSync(destPath)) {
+        const suffix = crypto.randomBytes(3).toString('hex');
+        fileName = `${baseSlug}-${suffix}.${generated.ext}`;
+        destPath = path.join(realArtifacts, fileName);
+      }
+      if (!isContained(realArtifacts, destPath) || destPath === realArtifacts) {
+        throw new Error('Refused to write outside the artifacts directory.');
+      }
+      await fsp.writeFile(destPath, generated.bytes);
+
+      const artifactRef = `artifact:${fileName}`;
+      const alt =
+        promptText.slice(0, 80).replace(/[[\]\r\n]+/g, ' ').trim() ||
+        (isEdit ? 'Edited image' : 'Generated image');
+      const actionVerb = isEdit ? 'Edited' : 'Generated';
+      const replyText =
+        `![${alt}](${artifactRef})\n\n` +
+        `*${actionVerb} with ${generated.modelLabel} (${generated.providerLabel}) — saved to \`artifacts/${fileName}\`*`;
+      yield* this.finishTurn(chat, workspacePath, modelId, replyText, false, elapsedStats());
+    } catch (err) {
+      if (signal.aborted || (err as Error)?.name === 'AbortError') {
+        yield* this.finishTurn(chat, workspacePath, modelId, '', false, elapsedStats(), 'interrupted');
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      yield* this.emit(workspacePath, chat.id, {
+        kind: 'notice',
+        level: 'error',
+        text: `Image generation failed: ${message}`,
+      });
+      yield* this.finishTurn(chat, workspacePath, modelId, '', true, elapsedStats());
     }
   }
 
@@ -7422,16 +7658,27 @@ export class PlannerChatService {
       },
     ];
     const modelRow = resolved.row;
-    const wireModelId = resolved.modelId;
+    let wireModelId = resolved.modelId;
+    let compactProvider = resolved.provider;
+    let compactMaxOutputTokens = modelRow?.maxOutputTokens ?? null;
+    if (modelRow && !plannerModelHasCapability(modelRow, 'chat')) {
+      const fallback = this.resolveFastPromptTarget({ chatId: chat.id, requireChatCapability: true });
+      if (!fallback) {
+        return none('Switch to a chat model to summarize the conversation.');
+      }
+      wireModelId = fallback.modelId;
+      compactProvider = fallback.provider;
+      compactMaxOutputTokens = null;
+    }
     const startedAt = Date.now();
     let completion: PlannerLlmCompletion | null = null;
     try {
-      for await (const chunk of this.clientForProvider(resolved.provider).streamComplete(wireModelId, request, undefined, signal, {
+      for await (const chunk of this.clientForProvider(compactProvider).streamComplete(wireModelId, request, undefined, signal, {
         effort: chat.lastEffort,
         thinking: chat.thinkingEnabled !== false,
         idleTimeoutMs: settings.llmIdleTimeoutSeconds * 1000,
         chatId: chat.id,
-        ...(modelRow?.maxOutputTokens != null ? { maxTokens: Math.min(summaryBudget, modelRow.maxOutputTokens) } : {}),
+        ...(compactMaxOutputTokens != null ? { maxTokens: Math.min(summaryBudget, compactMaxOutputTokens) } : {}),
       })) {
         if (chunk.type === 'done') completion = chunk;
       }
@@ -8231,4 +8478,52 @@ function summarizeEnabledTools(tools: readonly PlannerToolDefinition[]): string 
   if (readOnly.length > 0) lines.push(`Read-only: ${readOnly.join(', ')}`);
   if (mutating.length > 0) lines.push(`Mutating (subject to approval unless remembered/yolo'd): ${mutating.join(', ')}`);
   return lines.join('\n');
+}
+
+function isDirectImageModel(row: PlannerModelRow | null | undefined): boolean {
+  return Boolean(
+    row &&
+      plannerModelHasCapability(row, 'image') &&
+      !plannerModelHasCapability(row, 'chat'),
+  );
+}
+
+function sanitizeDirectImageSlug(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\.(?:png|jpe?g|webp|gif|svg)$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+async function readContainedAttachmentImage(
+  roots: readonly string[],
+  relPath: string,
+  fileName: string,
+  fallbackMime: string,
+): Promise<{ bytes: Buffer; mimeType: string; fileName: string } | null> {
+  if (!relPath || relPath.includes('\0')) return null;
+  for (const root of roots) {
+    let realRoot: string;
+    let realTarget: string;
+    try {
+      realRoot = await fsp.realpath(root);
+      realTarget = await fsp.realpath(path.resolve(root, relPath));
+    } catch {
+      continue;
+    }
+    if (!isContained(realRoot, realTarget) || realTarget === realRoot) continue;
+    const stat = await fsp.stat(realTarget).catch(() => null);
+    if (!stat?.isFile() || stat.size === 0 || stat.size > MAX_GENERATED_IMAGE_BYTES) continue;
+    const bytes = await fsp.readFile(realTarget);
+    const detected = detectRasterImageFormat(bytes, fallbackMime);
+    return {
+      bytes,
+      mimeType: detected.mimeType,
+      fileName: fileName || path.basename(realTarget),
+    };
+  }
+  return null;
 }

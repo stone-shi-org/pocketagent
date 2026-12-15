@@ -57,6 +57,7 @@ export interface IdeogramEditImageInput {
   }>;
   maxBytes?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface IdeogramGenerateImageInput {
@@ -67,6 +68,12 @@ export interface IdeogramGenerateImageInput {
   aspectRatio?: string;
   maxBytes?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+function ideogramRequestSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(IDEOGRAM_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 export function normalizeIdeogramBaseUrl(baseUrl?: string): string {
@@ -123,6 +130,7 @@ async function parseIdeogramImageResponse(
   providerBaseUrl: string,
   maxBytes: number,
   fetchImpl: typeof fetch,
+  signal?: AbortSignal,
 ): Promise<IdeogramImageResult> {
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -187,9 +195,10 @@ async function parseIdeogramImageResponse(
   try {
     imgRes = await fetchImpl(targetUrl.toString(), {
       redirect: 'error',
-      signal: AbortSignal.timeout(IDEOGRAM_TIMEOUT_MS),
+      signal: ideogramRequestSignal(signal),
     });
   } catch (err) {
+    if (signal?.aborted) throw err;
     throw new PlannerLlmError(`Failed to download Ideogram image: ${(err as Error).message}`);
   }
   if (!imgRes.ok) {
@@ -232,9 +241,10 @@ export async function ideogramGenerateImage(
         method: 'POST',
         headers: { 'Api-Key': input.apiKey },
         body: form,
-        signal: AbortSignal.timeout(IDEOGRAM_TIMEOUT_MS),
+        signal: ideogramRequestSignal(input.signal),
       });
     } catch (err) {
+      if (input.signal?.aborted) throw err;
       throw new PlannerLlmError(`Could not reach Ideogram API: ${(err as Error).message}`);
     }
   } else {
@@ -252,14 +262,15 @@ export async function ideogramGenerateImage(
           'content-type': 'application/json',
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(IDEOGRAM_TIMEOUT_MS),
+        signal: ideogramRequestSignal(input.signal),
       });
     } catch (err) {
+      if (input.signal?.aborted) throw err;
       throw new PlannerLlmError(`Could not reach Ideogram API: ${(err as Error).message}`);
     }
   }
 
-  return parseIdeogramImageResponse(res, base, maxBytes, fetchImpl);
+  return parseIdeogramImageResponse(res, base, maxBytes, fetchImpl, input.signal);
 }
 
 export async function ideogramEditImage(
@@ -318,13 +329,14 @@ export async function ideogramEditImage(
       method: 'POST',
       headers: { 'Api-Key': input.apiKey },
       body: form,
-      signal: AbortSignal.timeout(IDEOGRAM_TIMEOUT_MS),
+      signal: ideogramRequestSignal(input.signal),
     });
   } catch (err) {
+    if (input.signal?.aborted) throw err;
     throw new PlannerLlmError(`Could not reach Ideogram API: ${(err as Error).message}`);
   }
 
-  return parseIdeogramImageResponse(res, base, maxBytes, fetchImpl);
+  return parseIdeogramImageResponse(res, base, maxBytes, fetchImpl, input.signal);
 }
 
 export class IdeogramPlannerProvider implements PlannerLlmProvider {

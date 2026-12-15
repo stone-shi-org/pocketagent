@@ -452,7 +452,7 @@ export function VaultChatPanel({
     [plannerWorkspaces, selectedPlannerWorkspaceId],
   );
   const plannerModelInfos = useMemo(
-    () => toPlannerModelInfos(plannerModels, plannerProviders),
+    () => toPlannerModelInfos(plannerModels, plannerProviders, { includeImageModels: true }),
     [plannerModels, plannerProviders],
   );
   useEffect(() => {
@@ -460,7 +460,9 @@ export function VaultChatPanel({
     if (def && plannerModelInfos.some((m) => m.value === def)) {
       setSelectedPlannerModelId(def);
     } else {
-      setSelectedPlannerModelId(plannerModelInfos[0]?.value ?? '');
+      setSelectedPlannerModelId(
+        plannerModelInfos.find((m) => !m.imageOnly)?.value ?? plannerModelInfos[0]?.value ?? '',
+      );
     }
   }, [selectedPlannerWorkspace, plannerModelInfos]);
 

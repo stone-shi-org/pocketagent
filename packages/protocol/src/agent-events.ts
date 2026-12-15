@@ -399,6 +399,8 @@ export const ModelInfo = z.object({
   supportsEffort: z.boolean(),
   /** The effort levels this specific model accepts, when `supportsEffort` is true. */
   supportedEffortLevels: z.array(EffortLevel),
+  /** True for dedicated `image`-only models in Pocket Agent (direct prompt-to-image, no chat/tool loop). */
+  imageOnly: z.boolean().optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;
 

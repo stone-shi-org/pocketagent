@@ -2013,4 +2013,52 @@ describe('PromptBox inline ghost-text autocomplete (PA-242)', () => {
       }
     }
   });
+
+  it('shows image-mode chip and prompt placeholder when an image-only model is selected', async () => {
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { PromptBox } = await import('./PromptBox.js');
+    const models = [
+      {
+        value: 'pm-chat',
+        displayName: 'GPT-4o',
+        description: 'OpenAI · gpt-4o',
+        supportsEffort: false,
+        supportedEffortLevels: [],
+      },
+      {
+        value: 'pm-img',
+        displayName: 'Ideogram 4.6',
+        description: 'Ideogram · ideogram-4-6 · Direct image',
+        supportsEffort: false,
+        supportedEffortLevels: [],
+        imageOnly: true,
+      },
+    ];
+
+    const htmlImg = renderToStaticMarkup(
+      <PromptBox
+        sessionId="sess-image-mode"
+        onSend={() => true}
+        disabled={false}
+        models={models}
+        currentModel="pm-img"
+      />,
+    );
+    expect(htmlImg).toContain('class="model-chip image-mode"');
+    expect(htmlImg).toContain('<span>Ideogram 4.6</span>');
+    expect(htmlImg).toContain('placeholder="Describe an image to generate…"');
+
+    const htmlChat = renderToStaticMarkup(
+      <PromptBox
+        sessionId="sess-chat-mode"
+        onSend={() => true}
+        disabled={false}
+        models={models}
+        currentModel="pm-chat"
+      />,
+    );
+    expect(htmlChat).toContain('class="model-chip"');
+    expect(htmlChat).not.toContain('image-mode');
+    expect(htmlChat).toContain('placeholder="Type a prompt…"');
+  });
 });

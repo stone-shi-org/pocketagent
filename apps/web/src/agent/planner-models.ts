@@ -71,6 +71,11 @@ export function resolvePlannerModelSelection(
   return ref;
 }
 
+export interface ToPlannerModelInfosOptions {
+  /** When true, dedicated `image`-only models are also included for direct image generation in Pocket Agent. */
+  includeImageModels?: boolean;
+}
+
 /**
  * PA-148: Convert `PlannerModel` catalog rows into `ModelInfo` entries for
  * `PromptBox`, grouped by provider and carrying `m.id` (the row id) as the wire
@@ -79,19 +84,28 @@ export function resolvePlannerModelSelection(
 export function toPlannerModelInfos(
   models: readonly PlannerModel[],
   providers: readonly PlannerProvider[] = [],
+  opts: ToPlannerModelInfosOptions = {},
 ): ModelInfo[] {
-  const chatModels = models.filter((m) => plannerModelHasCapability(m, 'chat'));
+  const eligibleModels = models.filter((m) => {
+    if (plannerModelHasCapability(m, 'chat')) return true;
+    return Boolean(opts.includeImageModels && plannerModelHasCapability(m, 'image'));
+  });
   const out: ModelInfo[] = [];
-  for (const group of groupPlannerModelsByProvider(chatModels, providers)) {
+  for (const group of groupPlannerModelsByProvider(eligibleModels, providers)) {
     for (const m of group.models) {
+      const imageOnly =
+        plannerModelHasCapability(m, 'image') && !plannerModelHasCapability(m, 'chat');
       out.push({
         value: m.id,
         resolvedModel: m.modelId,
         displayName: m.label,
-        description: group.provider ? `${group.provider.label} · ${m.modelId}` : m.modelId,
+        description: group.provider
+          ? `${group.provider.label} · ${m.modelId}${imageOnly ? ' · Direct image' : ''}`
+          : `${m.modelId}${imageOnly ? ' · Direct image' : ''}`,
         ...(group.provider ? { group: group.provider.label } : {}),
-        supportsEffort: m.supportsEffort !== false,
-        supportedEffortLevels: ['low', 'medium', 'high', 'xhigh'],
+        supportsEffort: imageOnly ? false : m.supportsEffort !== false,
+        supportedEffortLevels: imageOnly ? [] : ['low', 'medium', 'high', 'xhigh'],
+        ...(imageOnly ? { imageOnly: true } : {}),
       });
     }
   }
