@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -25,6 +26,10 @@ import { wrapUntrustedFileFence } from '../doc-workspaces/index.js';
 import { execSafeGit } from '../git/safe-git.js';
 import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
+import {
+  GENERATED_IMAGE_ASPECT_RATIOS,
+  type GeneratedImageAspectRatio,
+} from '../clipart/generate.js';
 import {
   executeGetPlannerLayoutTool,
   executeListHolidaysTool,
@@ -84,7 +89,7 @@ export interface McpToolDeps {
 export interface McpImageToolResult {
   __mcpImageResult: true;
   text: string;
-  mimeType: 'image/png' | 'image/jpeg';
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
   data: string;
 }
 
@@ -96,7 +101,8 @@ export function isMcpImageToolResult(value: unknown): value is McpImageToolResul
     typeof (value as { text?: unknown }).text === 'string' &&
     typeof (value as { data?: unknown }).data === 'string' &&
     ((value as { mimeType?: unknown }).mimeType === 'image/png' ||
-      (value as { mimeType?: unknown }).mimeType === 'image/jpeg')
+      (value as { mimeType?: unknown }).mimeType === 'image/jpeg' ||
+      (value as { mimeType?: unknown }).mimeType === 'image/webp')
   );
 }
 
@@ -112,6 +118,98 @@ export interface McpToolDefinition {
   readOnly: boolean;
   destructive?: boolean;
   handler: (deps: McpToolDeps, ctx: McpToolContext, args: Record<string, unknown>) => Promise<unknown>;
+}
+
+/**
+ * Pre-validates an optional `outputPath` for MCP `generate_image` BEFORE any
+ * billable image API call runs, verifying that the nearest existing ancestor
+ * resolves inside a registered project workspace via `fs.realpath` + `path.relative`.
+ */
+async function preflightMcpImageOutputPath(
+  deps: McpToolDeps,
+  rawOutputPath: string,
+): Promise<{ canonicalAncestor: string; missingSegments: string[]; rawBase: string }> {
+  const trimmed = rawOutputPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error('outputPath must be a non-empty path without NUL bytes.');
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error('outputPath must be an absolute path inside an added project folder.');
+  }
+  const normalized = path.resolve(trimmed);
+  const rawBase = path.basename(normalized);
+  if (!rawBase || rawBase === '.' || rawBase === '..') {
+    throw new Error('outputPath must name a file inside an added project folder.');
+  }
+  const parentDir = path.dirname(normalized);
+  let cursor = parentDir;
+  const missingSegments: string[] = [];
+  while (true) {
+    try {
+      await fs.lstat(cursor);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(`Cannot inspect outputPath parent: ${(err as Error).message}`);
+      }
+      const next = path.dirname(cursor);
+      if (next === cursor) break;
+      const seg = path.basename(cursor);
+      if (!seg || seg === '.' || seg === '..') {
+        throw new Error('outputPath contains an invalid directory segment.');
+      }
+      missingSegments.unshift(seg);
+      cursor = next;
+    }
+  }
+  const canonicalAncestor = await deps.pocket.workspaces.resolveWorkspacePath(cursor);
+  if (missingSegments.length === 0) {
+    try {
+      const existing = await fs.lstat(path.join(canonicalAncestor, rawBase));
+      if (existing.isSymbolicLink()) {
+        throw new Error('Refusing to overwrite a symbolic link at outputPath.');
+      }
+      if (existing.isDirectory()) {
+        throw new Error('outputPath points to an existing directory; provide a file path.');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+  }
+  return { canonicalAncestor, missingSegments, rawBase };
+}
+
+async function writeMcpGeneratedImage(
+  deps: McpToolDeps,
+  preflight: { canonicalAncestor: string; missingSegments: string[]; rawBase: string },
+  ext: 'png' | 'jpg' | 'webp',
+  bytes: Buffer,
+): Promise<string> {
+  const targetDir =
+    preflight.missingSegments.length > 0
+      ? path.join(preflight.canonicalAncestor, ...preflight.missingSegments)
+      : preflight.canonicalAncestor;
+  if (preflight.missingSegments.length > 0) {
+    await fs.mkdir(targetDir, { recursive: true });
+  }
+  const canonicalDir = await deps.pocket.workspaces.resolveWorkspacePath(targetDir);
+  const finalBase = /\.(?:png|jpe?g|webp)$/i.test(preflight.rawBase)
+    ? preflight.rawBase
+    : `${preflight.rawBase}.${ext}`;
+  const targetPath = path.join(canonicalDir, finalBase);
+  try {
+    const existing = await fs.lstat(targetPath);
+    if (existing.isSymbolicLink()) {
+      throw new Error('Refusing to overwrite a symbolic link at outputPath.');
+    }
+    if (existing.isDirectory()) {
+      throw new Error('outputPath points to an existing directory; provide a file path.');
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  await fs.writeFile(targetPath, bytes);
+  return targetPath;
 }
 
 const MAX_TEXT = 20_000;
@@ -1279,6 +1377,79 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         data: Buffer.from(encoded, 'base64'),
       });
       return { ...staged, expiresInSeconds: 3600 };
+    },
+  },
+  {
+    name: 'generate_image',
+    scope: 'sessions',
+    alsoScopes: ['planner'],
+    title: 'Generate a raster image using the configured image model',
+    description:
+      'Generate a raster image (PNG, JPEG, or WebP) such as a UI mockup, illustration, diagram, or photo using ' +
+      "PocketAgent's configured Image generation model (Settings → Providers and Models). Returns both a JSON metadata " +
+      'summary and an inline MCP image block so the calling agent can inspect the result. Optionally saves the file to ' +
+      '`outputPath` inside an added project folder.',
+    input: {
+      prompt: z
+        .string()
+        .trim()
+        .min(1)
+        .max(2000)
+        .describe('Detailed visual description of the image to generate.'),
+      aspectRatio: z
+        .enum(GENERATED_IMAGE_ASPECT_RATIOS)
+        .optional()
+        .describe('Target aspect ratio: "1:1" (default), "16:9", "4:3", "3:4", or "9:16".'),
+      outputPath: z
+        .string()
+        .trim()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe(
+          'Optional absolute file path inside an added project folder where the generated image will be saved. ' +
+            'Omit to return the image inline without writing to disk.',
+        ),
+    },
+    readOnly: false,
+    async handler(deps, _ctx, args): Promise<McpImageToolResult> {
+      const prompt = String(args.prompt).trim();
+      const aspectRatio =
+        typeof args.aspectRatio === 'string'
+          ? (args.aspectRatio as GeneratedImageAspectRatio)
+          : undefined;
+      const preflight =
+        typeof args.outputPath === 'string' && args.outputPath.trim().length > 0
+          ? await preflightMcpImageOutputPath(deps, args.outputPath)
+          : null;
+
+      const generated = await deps.pocket.clipartGenerate.generateRawImage({
+        prompt,
+        ...(aspectRatio ? { aspectRatio } : {}),
+      });
+
+      const savedPath = preflight
+        ? await writeMcpGeneratedImage(deps, preflight, generated.ext, generated.bytes)
+        : null;
+
+      return {
+        __mcpImageResult: true,
+        text: JSON.stringify(
+          {
+            ok: true,
+            modelLabel: generated.modelLabel,
+            providerLabel: generated.providerLabel,
+            mimeType: generated.mimeType,
+            bytes: generated.bytes.byteLength,
+            aspectRatio: aspectRatio ?? '1:1',
+            ...(savedPath ? { savedPath } : {}),
+          },
+          null,
+          2,
+        ),
+        mimeType: generated.mimeType,
+        data: generated.bytes.toString('base64'),
+      };
     },
   },
 

@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
@@ -95,7 +96,9 @@ function sseResponse(dataLines: string[]): Response {
   return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
-const llm = vi.fn(async () => sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]));
+const llm = vi.fn(async (_input?: string | URL | Request) =>
+  sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]),
+);
 
 beforeEach(async () => {
   logLines = [];
@@ -1007,5 +1010,132 @@ describe('protocol negotiation', () => {
     expect((await call(client, 'list_workspaces')).isError).toBe(false);
     await t.app.inject({ method: 'DELETE', url: `/api/mcp/tokens/${summary.id}`, headers: authHeaders(t.cookie) });
     await expect(client.callTool({ name: 'list_workspaces', arguments: {} })).rejects.toThrow();
+  });
+});
+
+describeEachEra('generate_image MCP tool', () => {
+  const samplePng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+
+  async function configureImageModel() {
+    const provRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/providers',
+      headers: authHeaders(t.cookie),
+      payload: {
+        label: 'Local Image Server',
+        kind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+      },
+    });
+    expect(provRes.statusCode, provRes.body).toBe(201);
+    const prov = provRes.json() as { id: string };
+
+    const modelRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/planner/models',
+      headers: authHeaders(t.cookie),
+      payload: {
+        providerId: prov.id,
+        modelId: 'z-image-turbo',
+        label: 'Z-Image Turbo',
+        capabilities: ['image'],
+      },
+    });
+    expect(modelRes.statusCode, modelRes.body).toBe(201);
+    const model = modelRes.json() as { id: string };
+
+    const setRes = await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { stickerImageModelId: model.id },
+    });
+    expect(setRes.statusCode, setRes.body).toBe(200);
+  }
+
+  it('requires sessions or planner scope, returns inline MCP image block, saves inside workspace, and refuses outside paths before calling provider', async () => {
+    await configureImageModel();
+
+    // Read-only token must not see generate_image.
+    const readOnly = await mint(['read'], 'read-only-agent');
+    const readClient = await connect(readOnly.token);
+    const readTools = (await readClient.listTools()).tools.map((tool) => tool.name);
+    expect(readTools).not.toContain('generate_image');
+
+    // Sessions-scoped token sees generate_image.
+    const { token } = await mint(['read', 'sessions'], 'coding-agent');
+    const client = await connect(token);
+    const tools = (await client.listTools()).tools.map((tool) => tool.name);
+    expect(tools).toContain('generate_image');
+
+    let imageApiCalls = 0;
+    llm.mockImplementation(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/images/generations')) {
+        imageApiCalls += 1;
+        return new Response(JSON.stringify({ data: [{ b64_json: samplePng.toString('base64') }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]);
+    });
+
+    try {
+      // 1. Path outside workspace must be refused BEFORE invoking the image API.
+      const outsidePath = path.join(os.tmpdir(), `pa-outside-${Date.now()}.png`);
+      const badRes = await client.callTool({
+        name: 'generate_image',
+        arguments: { prompt: 'A red square', outputPath: outsidePath },
+      });
+      expect(badRes.isError).toBe(true);
+      expect(imageApiCalls).toBe(0);
+
+      // 2. Inline image generation (no outputPath) returns text metadata + MCP image block.
+      const inlineRes = await client.callTool({
+        name: 'generate_image',
+        arguments: { prompt: 'Clean dark dashboard UI mockup', aspectRatio: '16:9' },
+      });
+      expect(inlineRes.isError).toBeFalsy();
+      expect(imageApiCalls).toBe(1);
+      const inlineBlocks = inlineRes.content as Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+      expect(inlineBlocks).toHaveLength(2);
+      expect(inlineBlocks[0]?.type).toBe('text');
+      const inlineMeta = JSON.parse(inlineBlocks[0]?.text ?? '{}') as Record<string, unknown>;
+      expect(inlineMeta).toMatchObject({
+        ok: true,
+        modelLabel: 'Z-Image Turbo',
+        providerLabel: 'Local Image Server',
+        mimeType: 'image/png',
+        aspectRatio: '16:9',
+      });
+      expect(inlineMeta.savedPath).toBeUndefined();
+      expect(inlineBlocks[1]).toEqual({
+        type: 'image',
+        mimeType: 'image/png',
+        data: samplePng.toString('base64'),
+      });
+
+      // 3. Saving inside the project workspace creates nested dir and writes exact bytes.
+      const outPath = path.join(t.projectDir, 'mockups', 'dashboard');
+      const savedRes = await client.callTool({
+        name: 'generate_image',
+        arguments: { prompt: 'Dashboard wireframe', outputPath: outPath },
+      });
+      expect(savedRes.isError).toBeFalsy();
+      expect(imageApiCalls).toBe(2);
+      const savedBlocks = savedRes.content as Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+      const savedMeta = JSON.parse(savedBlocks[0]?.text ?? '{}') as Record<string, unknown>;
+      const expectedFile = path.join(fs.realpathSync(t.projectDir), 'mockups', 'dashboard.png');
+      expect(savedMeta.savedPath).toBe(expectedFile);
+      expect(fs.readFileSync(expectedFile).equals(samplePng)).toBe(true);
+    } finally {
+      llm.mockImplementation(async () =>
+        sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]),
+      );
+    }
   });
 });
