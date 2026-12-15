@@ -236,5 +236,20 @@ describe('Obsidian vault config path helpers', () => {
 
   it('produces deterministic heading slugs', () => {
     expect(headingSlug('Hello, World! (v2)')).toBe('hello-world-v2');
+    expect(headingSlug('Q41 News Feed Ranking: E6 Cheat Sheet (v3)')).toBe(
+      headingSlug('Q41 News Feed Ranking E6 Cheat Sheet (v3)'),
+    );
+  });
+
+  it('strips Obsidian escaped table pipe before alias in parseWikilinkInner', () => {
+    expect(
+      parseWikilinkInner('Ads Group#📝 Q19 Ads Creative Ranking, Cheat Sheet v2 (E6+)\\|Ads creative ranking'),
+    ).toEqual({
+      rawTarget: 'Ads Group#📝 Q19 Ads Creative Ranking, Cheat Sheet v2 (E6+)',
+      targetPath: 'Ads Group',
+      heading: '📝 Q19 Ads Creative Ranking, Cheat Sheet v2 (E6+)',
+      blockRef: null,
+      alias: 'Ads creative ranking',
+    });
   });
 });

@@ -720,7 +720,7 @@ export function NotesVaultPage({
   const [mergeBranch, setMergeBranch] = useState<string | null>(null);
   const [confirmDiscardBranch, setConfirmDiscardBranch] = useState<string | null>(null);
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
-  const [pendingHeading, setPendingHeading] = useState<string | null>(null);
+  const [pendingHeading, setPendingHeading] = useState<{ path: string; heading: string } | null>(null);
   const [noteTabsState, setNoteTabsState] = useState<NoteTabsState>(() =>
     initNoteTabsForVault(storageHostId, vaultId, notePath, noteTabsEnabled, storageScope),
   );
@@ -1426,6 +1426,7 @@ export function NotesVaultPage({
       lastEditPositionRef.current = null;
       lastAppliedReadScrollTopRef.current = null;
       setPendingModeRestore(null);
+      setPendingHeading((prev) => (prev && prev.path === targetPath ? prev : null));
       activePathRef.current = targetPath;
 
       if (defaultNoteViewRegistry.matchVirtualView(targetPath)) {
@@ -2187,7 +2188,7 @@ export function NotesVaultPage({
           const intent = consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, path);
           if (isDesktopRef.current) {
             if (intent) {
-              if (intent.heading) setPendingHeading(intent.heading);
+              if (intent.heading) setPendingHeading({ path, heading: intent.heading });
               if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
                 setPendingNotebookJump({
                   notebookPath: path,
@@ -2207,7 +2208,7 @@ export function NotesVaultPage({
               applyNoteTabsAction({ type: 'syncUrl', path });
             }
           } else {
-            if (intent?.heading) setPendingHeading(intent.heading);
+            if (intent?.heading) setPendingHeading({ path, heading: intent.heading });
             if (
               intent &&
               (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined)
@@ -2289,7 +2290,7 @@ export function NotesVaultPage({
         return;
       }
       consumePendingVaultNoteOpenIntent(endpoint.id, vaultId, intent.path);
-      if (intent.heading) setPendingHeading(intent.heading);
+      if (intent.heading) setPendingHeading({ path: intent.path, heading: intent.heading });
       if (intent.page !== undefined || intent.date !== undefined || intent.highlightGroupId !== undefined) {
         setPendingNotebookJump({
           notebookPath: intent.path,
@@ -2487,14 +2488,17 @@ export function NotesVaultPage({
     };
   }, [api, vaultId, embeddedTargets, embeddedNotes]);
 
-  // Scroll to heading after navigating via `[[note#heading]]`
+  // Scroll to heading after navigating via `[[note#heading]]`.
+  // Guard on `doc.path === pendingHeading.path` so setting `pendingHeading` before
+  // `navigateInternalPath`'s async hashchange/loadNote never consumes the jump
+  // against the previous note's DOM.
   useEffect(() => {
-    if (!pendingHeading || loadingNote || !doc) return;
+    if (!pendingHeading || loadingNote || !doc || doc.path !== pendingHeading.path) return;
     setPendingModeRestore(null);
     lastAppliedReadScrollTopRef.current = null;
     let scrolled = false;
     if (hasReadPane && articleRef.current) {
-      const slug = headingSlug(pendingHeading);
+      const slug = headingSlug(pendingHeading.heading);
       const el = articleRef.current.querySelector<HTMLElement>(`[id="${CSS.escape(slug)}"]`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2502,7 +2506,7 @@ export function NotesVaultPage({
       scrolled = true;
     }
     if (hasEditorPane && isDesktop && cmEditorRef.current) {
-      cmEditorRef.current.scrollToHeading(pendingHeading);
+      cmEditorRef.current.scrollToHeading(pendingHeading.heading);
       scrolled = true;
     }
     if (scrolled) {
@@ -3767,7 +3771,7 @@ export function NotesVaultPage({
       return;
     }
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-      if (opts?.heading) setPendingHeading(opts.heading);
+      if (opts?.heading) setPendingHeading({ path: targetPath, heading: opts.heading });
       if (!opts?.preserveMode) {
         setMode('read');
       }
@@ -3808,7 +3812,7 @@ export function NotesVaultPage({
       return;
     }
     await guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
-      if (heading) setPendingHeading(heading);
+      if (heading) setPendingHeading({ path: targetPath, heading });
       if (!opts?.preserveMode) {
         setMode('read');
       }
@@ -4707,8 +4711,10 @@ export function NotesVaultPage({
 
   const handleOpenNoteFromChat = useCallback(
     (targetPath: string, heading?: string | null) => {
-      void openNoteDirect(targetPath, { mode: 'permanent' });
-      if (heading) setPendingHeading(heading);
+      void openNoteDirect(targetPath, {
+        mode: 'permanent',
+        ...(heading ? { heading } : {}),
+      });
       if (!isDesktop) {
         setChatPanelOpen(false);
       }

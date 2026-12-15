@@ -77,7 +77,10 @@ export interface ParsedWikilink {
 
 export function parseWikilinkInner(inner: string): ParsedWikilink {
   const pipeIdx = inner.indexOf('|');
-  const rawBeforePipe = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
+  // Obsidian escapes `|` as `\|` inside Markdown table cells (e.g. `[[Note#Heading\|Alias]]`).
+  const rawBeforePipe = (
+    pipeIdx >= 0 ? inner.slice(0, pipeIdx).replace(/\\$/, '') : inner
+  ).trim();
   const alias = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() || null : null;
 
   const hashIdx = rawBeforePipe.indexOf('#');
