@@ -439,7 +439,9 @@ describe('the tool catalog', () => {
     const allowedNotesTools = new Set<string>(NOTES_MCP_TOOL_NAMES);
 
     for (const tool of MCP_TOOLS) {
-      expect(tool.name).not.toMatch(bannedToolNames);
+      if (tool.name !== 'edit_image') {
+        expect(tool.name).not.toMatch(bannedToolNames);
+      }
       // PA-192 / PA-193 / PA-284: every note/vault/backlink/annotation tool on `/mcp` must stay strictly read-only under scope `read`.
       if (/note|vault|backlink|annotation/i.test(tool.name)) {
         expect(allowedNotesTools.has(tool.name)).toBe(true);
@@ -1132,6 +1134,54 @@ describeEachEra('generate_image MCP tool', () => {
       const expectedFile = path.join(fs.realpathSync(t.projectDir), 'mockups', 'dashboard.png');
       expect(savedMeta.savedPath).toBe(expectedFile);
       expect(fs.readFileSync(expectedFile).equals(samplePng)).toBe(true);
+
+      // 4. edit_image MCP tool: refuses outside-workspace source BEFORE calling image API,
+      //    then edits a workspace image and writes edited bytes to outputPath.
+      expect(readTools).not.toContain('edit_image');
+      expect(tools).toContain('edit_image');
+
+      let editApiCalls = 0;
+      const editedPng = Buffer.from([...samplePng, 0x01, 0x02]);
+      llm.mockImplementation(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/images/edits')) {
+          editApiCalls += 1;
+          return new Response(JSON.stringify({ data: [{ b64_json: editedPng.toString('base64') }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]);
+      });
+
+      const badEdit = await client.callTool({
+        name: 'edit_image',
+        arguments: { imagePath: outsidePath, prompt: 'Change color' },
+      });
+      expect(badEdit.isError).toBe(true);
+      expect(editApiCalls).toBe(0);
+
+      const editOutPath = path.join(t.projectDir, 'mockups', 'dashboard-edited.png');
+      const editRes = await client.callTool({
+        name: 'edit_image',
+        arguments: {
+          imagePath: expectedFile,
+          prompt: 'Change background to dark slate',
+          outputPath: editOutPath,
+        },
+      });
+      expect(editRes.isError).toBeFalsy();
+      expect(editApiCalls).toBe(1);
+      const editBlocks = editRes.content as Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
+      expect(editBlocks).toHaveLength(2);
+      const editMeta = JSON.parse(editBlocks[0]?.text ?? '{}') as Record<string, unknown>;
+      expect(editMeta.savedPath).toBe(path.join(fs.realpathSync(t.projectDir), 'mockups', 'dashboard-edited.png'));
+      expect(editBlocks[1]).toEqual({
+        type: 'image',
+        mimeType: 'image/png',
+        data: editedPng.toString('base64'),
+      });
+      expect(fs.readFileSync(String(editMeta.savedPath)).equals(editedPng)).toBe(true);
     } finally {
       llm.mockImplementation(async () =>
         sseResponse([JSON.stringify({ choices: [{ delta: { content: 'Pocket reply.' } }] })]),

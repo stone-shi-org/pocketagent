@@ -783,7 +783,7 @@ export const PLANNER_PROVIDERS_DDL = `
   CREATE TABLE IF NOT EXISTS planner_providers (
     id                TEXT PRIMARY KEY,
     label             TEXT NOT NULL,
-    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+    kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'ideogram', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
     base_url          TEXT NOT NULL,
     endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
     secret_ciphertext TEXT,
@@ -2932,6 +2932,7 @@ function migratePlannerProvidersSchema(db: Db): void {
     "'live-stt'",
     "'audio-openai'",
     "'image-openai'",
+    "'ideogram'",
   ];
   if (
     existingProviderTable?.sql &&
@@ -2952,7 +2953,7 @@ function migratePlannerProvidersSchema(db: Db): void {
           CREATE TABLE planner_providers_new (
             id                TEXT PRIMARY KEY,
             label             TEXT NOT NULL,
-            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
+            kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'ideogram', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
             base_url          TEXT NOT NULL,
             endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
             secret_ciphertext TEXT,

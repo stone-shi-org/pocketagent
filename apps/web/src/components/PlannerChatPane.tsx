@@ -105,6 +105,8 @@ import {
   NoteAnnotationApprovalPreview,
 } from './annotations/NoteAnnotationApprovalPreview.js';
 import {
+  imageEditPreviewFromToolInput,
+  ImageEditApprovalPreview,
   imageGeneratePreviewFromToolInput,
   ImageGenerateApprovalPreview,
   notebookPlacementPreviewFromToolInput,
@@ -2776,12 +2778,21 @@ export function PlannerChatPane({
           approvalRedline || approvalAnnotation || approvalNotebook || approvalStickerGenerate
             ? null
             : imageGeneratePreviewFromToolInput(pending.toolName, pending.input);
-        const approvalDiff =
+        const approvalImageEdit =
           approvalRedline ||
           approvalAnnotation ||
           approvalNotebook ||
           approvalStickerGenerate ||
           approvalImageGenerate
+            ? null
+            : imageEditPreviewFromToolInput(pending.toolName, pending.input);
+        const approvalDiff =
+          approvalRedline ||
+          approvalAnnotation ||
+          approvalNotebook ||
+          approvalStickerGenerate ||
+          approvalImageGenerate ||
+          approvalImageEdit
             ? null
             : diffFromToolInput(pending.toolName, pending.input);
         const diffLinesList = approvalDiff ? diffLines(approvalDiff.before, approvalDiff.after) : null;
@@ -2841,6 +2852,8 @@ export function PlannerChatPane({
               <StickerGenerateApprovalPreview preview={approvalStickerGenerate} />
             ) : approvalImageGenerate ? (
               <ImageGenerateApprovalPreview preview={approvalImageGenerate} />
+            ) : approvalImageEdit ? (
+              <ImageEditApprovalPreview preview={approvalImageEdit} />
             ) : diffLinesList && diffLinesList.length > 0 ? (
               <div className="approval-diff diff">
                 {diffLinesList.map((l, idx) => (

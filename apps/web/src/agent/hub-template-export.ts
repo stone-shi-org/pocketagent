@@ -1,6 +1,7 @@
 import {
   ANTHROPIC_PROVIDER_DEFAULTS,
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   OPENAI_PROVIDER_DEFAULTS,
   isApiKeyProviderKind,
   isFixedEndpointProviderKind,
@@ -143,7 +144,9 @@ export function exportPlannerProviderPayload(
         ? ANTHROPIC_PROVIDER_DEFAULTS.baseUrl
         : provider.kind === 'gemini'
           ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-          : provider.kind === 'claude-oauth'
+          : provider.kind === 'ideogram'
+            ? IDEOGRAM_PROVIDER_DEFAULTS.baseUrl
+            : provider.kind === 'claude-oauth'
             ? 'https://api.anthropic.com'
             : provider.kind === 'codex-oauth'
               ? 'https://chatgpt.com/backend-api'

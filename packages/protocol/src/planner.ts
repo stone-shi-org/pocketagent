@@ -246,6 +246,7 @@ export const PlannerProviderKind = z.enum([
   'live-stt',
   'audio-openai',
   'image-openai',
+  'ideogram',
   'claude-oauth',
   'codex-oauth',
   'antigravity-oauth',
@@ -276,7 +277,8 @@ export function isApiKeyProviderKind(
   | 'gemini'
   | 'live-stt'
   | 'audio-openai'
-  | 'image-openai' {
+  | 'image-openai'
+  | 'ideogram' {
   return (
     kind === 'openai-compatible' ||
     kind === 'openai' ||
@@ -287,7 +289,8 @@ export function isApiKeyProviderKind(
     kind === 'gemini' ||
     kind === 'live-stt' ||
     kind === 'audio-openai' ||
-    kind === 'image-openai'
+    kind === 'image-openai' ||
+    kind === 'ideogram'
   );
 }
 
@@ -302,13 +305,13 @@ export function isAudioProviderKind(
 }
 
 /**
- * PA-305: whether a provider kind is a dedicated image-generation server
- * (`image-openai`).
+ * PA-305: whether a provider kind is a dedicated image-generation / image-editing
+ * server (`image-openai` or native `ideogram`).
  */
 export function isImageProviderKind(
   kind: PlannerProviderKind | string | null | undefined,
-): kind is 'image-openai' {
-  return kind === 'image-openai';
+): kind is 'image-openai' | 'ideogram' {
+  return kind === 'image-openai' || kind === 'ideogram';
 }
 
 /**
@@ -407,9 +410,26 @@ export function isFixedEndpointProviderKind(
     kind === 'gemini' ||
     kind === 'live-stt' ||
     kind === 'audio-openai' ||
-    kind === 'image-openai'
+    kind === 'image-openai' ||
+    kind === 'ideogram'
   );
 }
+
+/**
+ * Default settings and curated model list for the native Ideogram REST API
+ * (`kind: 'ideogram'`, authenticated via the `Api-Key` header).
+ */
+export const IDEOGRAM_PROVIDER_DEFAULTS = {
+  label: 'Ideogram',
+  baseUrl: 'https://api.ideogram.ai',
+  endpoints: ['openai'] as const,
+  defaultModels: ['ideogram-4-6', 'ideogram-4-5', 'ideogram-v3'] as const,
+  models: [
+    { id: 'ideogram-4-6', label: 'Ideogram 4.6', capabilities: ['image'] as const },
+    { id: 'ideogram-4-5', label: 'Ideogram 4.5', capabilities: ['image'] as const },
+    { id: 'ideogram-v3', label: 'Ideogram V3', capabilities: ['image'] as const },
+  ] as const,
+} as const;
 
 /**
  * PA-305: Default settings and curated initial model suggestions for the

@@ -2,6 +2,7 @@ import {
   ANTHROPIC_PROVIDER_DEFAULTS,
   DEEPSEEK_PROVIDER_DEFAULTS,
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   OPENAI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
@@ -76,7 +77,10 @@ export const PROVIDER_KIND_GROUPS: readonly ProviderKindOptGroup[] = [
   },
   {
     label: 'Image',
-    options: [{ kind: 'image-openai', label: 'Image Generation (OpenAI-compatible)' }],
+    options: [
+      { kind: 'ideogram', label: 'Ideogram (Official API)' },
+      { kind: 'image-openai', label: 'Image Generation (OpenAI-compatible)' },
+    ],
   },
 ];
 
@@ -218,6 +222,18 @@ export function providerKindDefaults(kind: PlannerProviderKind): ProviderKindUiD
         modelIdPlaceholder: 'Model id, e.g. whisper-1 or tts-1',
         helperText:
           'OpenAI-compatible audio endpoint (/v1/audio/transcriptions and /v1/audio/speech) for STT and/or TTS.',
+      };
+    case 'ideogram':
+      return {
+        label: IDEOGRAM_PROVIDER_DEFAULTS.label,
+        labelPlaceholder: `e.g. ${IDEOGRAM_PROVIDER_DEFAULTS.label}`,
+        baseUrl: IDEOGRAM_PROVIDER_DEFAULTS.baseUrl,
+        baseUrlPlaceholder: IDEOGRAM_PROVIDER_DEFAULTS.baseUrl,
+        apiKeyLabel: 'API key (write-only)',
+        apiKeyPlaceholder: 'Ideogram Api-Key…',
+        modelIdPlaceholder: 'Model id, e.g. ideogram-4-6',
+        helperText:
+          'Official Ideogram REST API (Api-Key auth) — supports image generation and Precise Edit (edit_image) with optional masks and reference images.',
       };
     case 'image-openai':
       return {

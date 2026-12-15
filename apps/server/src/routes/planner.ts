@@ -16,6 +16,7 @@ import {
   CreatePlannerWorkspaceRequest,
   DEEPSEEK_PROVIDER_DEFAULTS,
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   GeminiLiveTokenRequest,
   GeminiLiveToolCallsRequest,
   GeminiLiveTranscriptRequest,
@@ -697,7 +698,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
                   ? OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl
                   : kind === 'gemini'
                     ? GEMINI_PROVIDER_DEFAULTS.baseUrl
-                    : kind === 'claude-oauth'
+                    : kind === 'ideogram'
+                      ? IDEOGRAM_PROVIDER_DEFAULTS.baseUrl
+                      : kind === 'claude-oauth'
                       ? DEFAULT_CLAUDE_OAUTH_BASE_URL
                       : kind === 'codex-oauth'
                         ? DEFAULT_CODEX_OAUTH_BASE_URL

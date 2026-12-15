@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   DEFAULT_GEMINI_LIVE_IDLE_MINUTES,
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   OPENAI_PROVIDER_DEFAULTS,
   plannerModelHasCapability,
   plannerModelSupportsImages,
@@ -22,6 +23,7 @@ function providerBaseUrlHint(provider: PlannerProvider | undefined): string {
   if (!provider) return '';
   if (provider.baseUrl) return provider.baseUrl;
   if (provider.kind === 'openai') return OPENAI_PROVIDER_DEFAULTS.baseUrl;
+  if (provider.kind === 'ideogram') return IDEOGRAM_PROVIDER_DEFAULTS.baseUrl;
   if (provider.kind === 'anthropic' || provider.kind === 'claude-oauth') {
     return 'https://api.anthropic.com';
   }
@@ -84,7 +86,7 @@ export function stickerImageModelDisclosure(
   providers: PlannerProvider[] | null,
 ): string | null {
   if (!stickerImageModelId) {
-    return 'No image generation model selected. Pick a model tagged with the `image` capability (such as Imagen, DALL-E, GPT-Image, or Gemini Image) to enable AI stickers and `generate_image`.';
+    return 'No image generation model selected. Pick a model tagged with the `image` capability (such as Ideogram, Gemini Nano Banana / Image, Imagen, or GPT-Image) to enable AI stickers, `generate_image`, and `edit_image`.';
   }
   const model = models?.find((m) => m.id === stickerImageModelId);
   if (!model) {
@@ -365,12 +367,13 @@ export function ImageGenerationUsageSection({
 
   return (
     <div className="planner-section" data-testid="sticker-image-model-section">
-      <h3>Image generation (Stickers &amp; generate_image)</h3>
+      <h3>Image generation &amp; editing (Stickers, generate_image, edit_image)</h3>
       <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-        Image-generation model (<code>image</code> capability) used by the sticker tray
-        &ldquo;Generate&rdquo; tab (Image PNG mode) and the approval-gated{' '}
-        <code>generate_sticker</code> and <code>generate_image</code> tools. When unset, the
-        sticker tray can still generate Vector (SVG) stickers via any configured chat model.
+        Image model (<code>image</code> capability — Ideogram, Gemini Nano Banana / Image, or
+        OpenAI-compatible) used by the sticker tray &ldquo;Generate&rdquo; tab and the{' '}
+        <code>generate_sticker</code>, <code>generate_image</code>, and <code>edit_image</code>{' '}
+        tools in Pocket Agent and MCP coding agents. When unset, the sticker tray can still
+        generate Vector (SVG) stickers via any configured chat model.
       </p>
       <div className="planner-field">
         <label htmlFor="planner-sticker-image-model">Image generation model</label>

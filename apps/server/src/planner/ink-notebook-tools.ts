@@ -27,6 +27,8 @@ import {
 } from '@pocketagent/protocol';
 import {
   GENERATED_IMAGE_ASPECT_RATIOS,
+  MAX_GENERATED_IMAGE_BYTES,
+  detectRasterImageFormat,
   type ClipartGenerateService,
   type GeneratedImageAspectRatio,
 } from '../clipart/generate.js';
@@ -1392,6 +1394,314 @@ export async function executeGenerateImageTool(
   } catch (err) {
     return {
       content: `generate_image failed: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Approval-gated `edit_image` Pocket Agent tool (edits an existing workspace/artifact image -> workspace artifacts/)
+
+export interface ImageEditApprovalPreview {
+  kind: 'edit_image';
+  imagePath: string;
+  maskPath: string | null;
+  referenceImageCount: number;
+  prompt: string;
+  filename: string | null;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export interface PreparedEditImage {
+  ok: true;
+  imagePath: string;
+  maskPath: string | null;
+  referenceImagePaths: string[];
+  prompt: string;
+  filenameSlug: string | null;
+  preview: ImageEditApprovalPreview;
+}
+
+function resolveAllowedImageReadRoots(deps: InkToolVaultDeps): string[] {
+  const roots: string[] = [];
+  const attachedDocWs =
+    deps.docWorkspaceId && deps.docWorkspaces ? deps.docWorkspaces.get(deps.docWorkspaceId) : null;
+  for (const candidate of [attachedDocWs?.path, deps.docWorkspacePath, deps.workspacePath]) {
+    if (candidate && !roots.includes(candidate)) {
+      roots.push(candidate);
+    }
+  }
+  return roots;
+}
+
+async function readWorkspaceRasterImage(
+  roots: readonly string[],
+  rawInputPath: string,
+  fieldLabel: string,
+): Promise<{ bytes: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; fileName: string }> {
+  const trimmed = rawInputPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error(`${fieldLabel} must be a non-empty path without NUL bytes.`);
+  }
+  const primaryRoot = roots[0];
+  if (!primaryRoot) {
+    throw new Error('No workspace directory is available to read images from.');
+  }
+
+  let candidate: string;
+  if (trimmed.startsWith('artifact:')) {
+    const artifactName = trimmed.slice('artifact:'.length).trim();
+    if (!artifactName || artifactName.includes('/') || artifactName.includes('\\') || artifactName.includes('..')) {
+      throw new Error(`${fieldLabel} has an invalid artifact reference.`);
+    }
+    candidate = path.join(primaryRoot, 'artifacts', artifactName);
+  } else if (path.isAbsolute(trimmed)) {
+    candidate = path.resolve(trimmed);
+  } else {
+    candidate = path.resolve(primaryRoot, trimmed);
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = await fsp.realpath(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new Error(`${fieldLabel} does not exist: ${trimmed}`);
+    }
+    throw new Error(`Cannot access ${fieldLabel}: ${(err as Error).message}`);
+  }
+
+  let contained = false;
+  for (const root of roots) {
+    try {
+      const realRoot = await fsp.realpath(root);
+      const rel = path.relative(realRoot, realTarget);
+      if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        contained = true;
+        break;
+      }
+    } catch {
+      // Ignore unresolvable fallback roots.
+    }
+  }
+  if (!contained) {
+    throw new Error(`${fieldLabel} is outside the workspace directory.`);
+  }
+
+  const stat = await fsp.stat(realTarget);
+  if (!stat.isFile()) {
+    throw new Error(`${fieldLabel} must be a regular image file.`);
+  }
+  if (stat.size === 0 || stat.size > MAX_GENERATED_IMAGE_BYTES) {
+    throw new Error(`${fieldLabel} size (${stat.size} bytes) is empty or exceeds the 10 MB limit.`);
+  }
+
+  const bytes = await fsp.readFile(realTarget);
+  const extHint = path.extname(realTarget).toLowerCase();
+  const fallbackMime =
+    extHint === '.jpg' || extHint === '.jpeg'
+      ? 'image/jpeg'
+      : extHint === '.webp'
+        ? 'image/webp'
+        : 'image/png';
+  const detected = detectRasterImageFormat(bytes, fallbackMime);
+  return {
+    bytes,
+    mimeType: detected.mimeType,
+    fileName: path.basename(realTarget),
+  };
+}
+
+export function prepareEditImageApproval(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): PreparedEditImage | { ok: false; error: string } {
+  if (!deps.clipartGenerate) {
+    return { ok: false, error: 'Image editing service is not available on this server.' };
+  }
+  const imagePath = typeof args.imagePath === 'string' ? args.imagePath.trim() : '';
+  if (!imagePath) {
+    return { ok: false, error: 'Parameter `imagePath` must be a non-empty workspace or artifact: path.' };
+  }
+  if (imagePath.includes('\0')) {
+    return { ok: false, error: 'Parameter `imagePath` contains an invalid NUL byte.' };
+  }
+
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) {
+    return { ok: false, error: 'Parameter `prompt` must be a non-empty edit description.' };
+  }
+  if (prompt.length > 2000) {
+    return { ok: false, error: 'Parameter `prompt` exceeds 2000 characters.' };
+  }
+
+  const maskPath =
+    typeof args.maskPath === 'string' && args.maskPath.trim().length > 0
+      ? args.maskPath.trim()
+      : null;
+  if (maskPath && maskPath.includes('\0')) {
+    return { ok: false, error: 'Parameter `maskPath` contains an invalid NUL byte.' };
+  }
+
+  const referenceImagePaths: string[] = [];
+  if (Array.isArray(args.referenceImagePaths)) {
+    if (args.referenceImagePaths.length > 4) {
+      return { ok: false, error: 'Parameter `referenceImagePaths` accepts at most 4 paths.' };
+    }
+    for (const rawRef of args.referenceImagePaths) {
+      if (typeof rawRef !== 'string' || !rawRef.trim() || rawRef.includes('\0')) {
+        return { ok: false, error: 'Each entry in `referenceImagePaths` must be a valid non-empty path.' };
+      }
+      referenceImagePaths.push(rawRef.trim());
+    }
+  }
+
+  let filenameSlug: string | null = null;
+  if (args.filename !== undefined && args.filename !== null && String(args.filename).trim() !== '') {
+    const rawName = String(args.filename).trim();
+    if (rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
+      return {
+        ok: false,
+        error: 'Parameter `filename` must be a plain file name without directory separators.',
+      };
+    }
+    const slug = sanitizeImageFilenameSlug(rawName);
+    if (!slug) {
+      return { ok: false, error: 'Parameter `filename` contains no valid filename characters.' };
+    }
+    filenameSlug = slug;
+  }
+
+  const modelDesc = deps.clipartGenerate.describeImageModel();
+  if (!modelDesc.configured || !modelDesc.modelLabel || !modelDesc.providerLabel) {
+    return {
+      ok: false,
+      error:
+        'No image model is configured. Pick an `image`-capable model (e.g. Ideogram `ideogram-4-6`, Gemini `gemini-nano-banana-3`, or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
+    };
+  }
+
+  const target = modelDesc.providerBaseUrl
+    ? `${modelDesc.providerLabel} (${modelDesc.providerBaseUrl})`
+    : modelDesc.providerLabel;
+  const costDisclosure = `Editing "${imagePath}" sends the image and prompt to ${target} using ${modelDesc.modelLabel}, incurs per-image provider API charges, and saves the edited image to workspace artifacts/.`;
+
+  return {
+    ok: true,
+    imagePath,
+    maskPath,
+    referenceImagePaths,
+    prompt,
+    filenameSlug,
+    preview: {
+      kind: 'edit_image',
+      imagePath,
+      maskPath,
+      referenceImageCount: referenceImagePaths.length,
+      prompt,
+      filename: filenameSlug,
+      modelLabel: modelDesc.modelLabel,
+      providerLabel: modelDesc.providerLabel,
+      providerBaseUrl: modelDesc.providerBaseUrl,
+      costDisclosure,
+    },
+  };
+}
+
+export async function executeEditImageTool(
+  deps: InkToolVaultDeps,
+  args: Record<string, unknown>,
+): Promise<{ content: string; isError?: boolean; image?: PromptImage }> {
+  const prep = prepareEditImageApproval(deps, args);
+  if (!prep.ok) return { content: prep.error, isError: true };
+
+  const roots = resolveAllowedImageReadRoots(deps);
+  const workspaceRoot = roots[0];
+  if (!workspaceRoot) {
+    return { content: 'No workspace directory available to read or save edited images.', isError: true };
+  }
+
+  try {
+    const sourceImg = await readWorkspaceRasterImage(roots, prep.imagePath, 'imagePath');
+    const maskImg = prep.maskPath
+      ? await readWorkspaceRasterImage(roots, prep.maskPath, 'maskPath')
+      : null;
+    const referenceImages = [];
+    for (const refPath of prep.referenceImagePaths) {
+      referenceImages.push(await readWorkspaceRasterImage(roots, refPath, 'referenceImagePaths'));
+    }
+
+    const edited = await deps.clipartGenerate!.editRawImage({
+      prompt: prep.prompt,
+      imageBytes: sourceImg.bytes,
+      imageMimeType: sourceImg.mimeType,
+      imageFileName: sourceImg.fileName,
+      ...(maskImg
+        ? {
+            maskBytes: maskImg.bytes,
+            maskMimeType: maskImg.mimeType,
+            maskFileName: maskImg.fileName,
+          }
+        : {}),
+      ...(referenceImages.length > 0 ? { referenceImages } : {}),
+    });
+
+    const artifactsDir = path.join(workspaceRoot, 'artifacts');
+    await fsp.mkdir(artifactsDir, { recursive: true });
+    const realRoot = await fsp.realpath(workspaceRoot);
+    const realArtifacts = await fsp.realpath(artifactsDir);
+    const relArtifacts = path.relative(realRoot, realArtifacts);
+    if (relArtifacts.startsWith('..') || path.isAbsolute(relArtifacts)) {
+      return { content: 'Refused to write outside the workspace artifacts directory.', isError: true };
+    }
+
+    const fallbackBase =
+      sanitizeImageFilenameSlug(sourceImg.fileName) || 'edited-image';
+    const baseSlug = prep.filenameSlug ?? `${fallbackBase}-edit`;
+    let fileName = `${baseSlug}.${edited.ext}`;
+    let destPath = path.join(realArtifacts, fileName);
+    if (fs.existsSync(destPath)) {
+      const suffix = crypto.randomBytes(3).toString('hex');
+      fileName = `${baseSlug}-${suffix}.${edited.ext}`;
+      destPath = path.join(realArtifacts, fileName);
+    }
+
+    const relDest = path.relative(realArtifacts, destPath);
+    if (relDest.startsWith('..') || path.isAbsolute(relDest)) {
+      return { content: 'Refused to write outside the artifacts directory.', isError: true };
+    }
+
+    await fsp.writeFile(destPath, edited.bytes);
+    const artifactRef = `artifact:${fileName}`;
+    const inlineImage: PromptImage | undefined =
+      edited.bytes.byteLength <= MAX_IMAGE_BYTES
+        ? {
+            mediaType: edited.mimeType,
+            data: edited.bytes.toString('base64'),
+          }
+        : undefined;
+
+    return {
+      content: JSON.stringify({
+        ok: true,
+        artifactRef,
+        relativePath: `artifacts/${fileName}`,
+        sourceImagePath: prep.imagePath,
+        mimeType: edited.mimeType,
+        bytes: edited.bytes.byteLength,
+        modelLabel: edited.modelLabel,
+        providerLabel: edited.providerLabel,
+        embedMarkdown: `![${prep.prompt.slice(0, 80).replace(/[[\]\r\n]+/g, ' ').trim() || 'Edited image'}](${artifactRef})`,
+      }),
+      ...(inlineImage ? { image: inlineImage } : {}),
+    };
+  } catch (err) {
+    return {
+      content: `edit_image failed: ${err instanceof Error ? err.message : String(err)}`,
       isError: true,
     };
   }

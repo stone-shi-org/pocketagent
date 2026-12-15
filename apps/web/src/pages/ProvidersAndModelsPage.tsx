@@ -6,6 +6,7 @@ import {
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
   DEEPSEEK_PROVIDER_DEFAULTS,
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   OPENAI_PROVIDER_DEFAULTS,
   OPENCODE_GO_PROVIDER_DEFAULTS,
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
@@ -1927,6 +1928,13 @@ export function PlannerProviderSection({
     if (isAntigravityOAuth) return ANTIGRAVITY_SUGGESTED_MODELS.map((id) => ({ id }));
     if (provider.kind === 'openai') {
       return OPENAI_PROVIDER_DEFAULTS.models.map((m) => ({
+        id: m.id,
+        displayName: m.label,
+        capabilities: [...m.capabilities],
+      }));
+    }
+    if (provider.kind === 'ideogram') {
+      return IDEOGRAM_PROVIDER_DEFAULTS.models.map((m) => ({
         id: m.id,
         displayName: m.label,
         capabilities: [...m.capabilities],

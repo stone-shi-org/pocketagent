@@ -508,3 +508,116 @@ export function ImageGenerateApprovalPreview({
     </div>
   );
 }
+
+export interface ImageEditApprovalPreviewData {
+  imagePath: string;
+  maskPath: string | null;
+  referenceImageCount: number;
+  prompt: string;
+  filename: string | null;
+  modelLabel: string;
+  providerLabel: string;
+  providerBaseUrl: string | null;
+  costDisclosure: string;
+}
+
+export function imageEditPreviewFromToolInput(
+  toolName: string,
+  input: Record<string, unknown>,
+): ImageEditApprovalPreviewData | null {
+  if (toolName !== 'edit_image') return null;
+  const raw =
+    input._imageEditPreview &&
+    typeof input._imageEditPreview === 'object' &&
+    !Array.isArray(input._imageEditPreview)
+      ? (input._imageEditPreview as Record<string, unknown>)
+      : null;
+
+  const imagePath =
+    (typeof raw?.imagePath === 'string' && raw.imagePath) ||
+    (typeof input.imagePath === 'string' && input.imagePath) ||
+    '';
+  const maskPath =
+    typeof raw?.maskPath === 'string' && raw.maskPath
+      ? raw.maskPath
+      : typeof input.maskPath === 'string' && input.maskPath
+        ? input.maskPath
+        : null;
+  const referenceImageCount =
+    typeof raw?.referenceImageCount === 'number'
+      ? raw.referenceImageCount
+      : Array.isArray(input.referenceImagePaths)
+        ? input.referenceImagePaths.length
+        : 0;
+  const prompt =
+    (typeof raw?.prompt === 'string' && raw.prompt) ||
+    (typeof input.prompt === 'string' && input.prompt) ||
+    '';
+  const filename =
+    typeof raw?.filename === 'string' && raw.filename
+      ? raw.filename
+      : typeof input.filename === 'string' && input.filename
+        ? input.filename
+        : null;
+  const modelLabel = typeof raw?.modelLabel === 'string' ? raw.modelLabel : 'Configured image model';
+  const providerLabel = typeof raw?.providerLabel === 'string' ? raw.providerLabel : 'Configured provider';
+  const providerBaseUrl = typeof raw?.providerBaseUrl === 'string' ? raw.providerBaseUrl : null;
+  const costDisclosure =
+    typeof raw?.costDisclosure === 'string' && raw.costDisclosure
+      ? raw.costDisclosure
+      : `Edits ${imagePath} using ${modelLabel} (${providerLabel}), incurs image API cost, and saves the result to workspace artifacts/.`;
+
+  return {
+    imagePath,
+    maskPath,
+    referenceImageCount,
+    prompt,
+    filename,
+    modelLabel,
+    providerLabel,
+    providerBaseUrl,
+    costDisclosure,
+  };
+}
+
+export function ImageEditApprovalPreview({
+  preview,
+}: {
+  preview: ImageEditApprovalPreviewData;
+}): JSX.Element {
+  return (
+    <div
+      className="pa-nb-approval-preview pa-sticker-gen-approval"
+      data-testid="image-edit-approval-preview"
+    >
+      <div className="pa-nb-approval-head">
+        <span className="pa-nb-approval-badge">AI Image Edit</span>
+        <span className="pa-nb-approval-path">
+          {preview.modelLabel} · {preview.providerLabel}
+        </span>
+      </div>
+      {preview.imagePath && (
+        <div className="pa-sticker-gen-approval-meta">
+          Source: <code>{preview.imagePath}</code>
+          {preview.maskPath ? (
+            <>
+              {' '}· Mask: <code>{preview.maskPath}</code>
+            </>
+          ) : null}
+          {preview.referenceImageCount > 0 ? (
+            <> · {preview.referenceImageCount} ref image{preview.referenceImageCount === 1 ? '' : 's'}</>
+          ) : null}
+        </div>
+      )}
+      <blockquote className="pa-nb-approval-tb-quote">{preview.prompt}</blockquote>
+      {preview.filename && (
+        <div className="pa-sticker-gen-approval-meta">
+          Output: <code>artifacts/{preview.filename}</code>
+        </div>
+      )}
+      <div className="pa-sticker-gen-approval-cost" role="note">
+        {preview.costDisclosure}
+      </div>
+    </div>
+  );
+}

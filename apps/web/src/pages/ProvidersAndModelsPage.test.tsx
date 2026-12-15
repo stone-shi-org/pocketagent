@@ -82,7 +82,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(html).toContain('<h3>Chat titles</h3>');
     expect(html).toContain('<h3>Autocomplete model</h3>');
     expect(html).toContain('<h3>Handwriting recognition</h3>');
-    expect(html).toContain('<h3>Image generation (Stickers &amp; generate_image)</h3>');
+    expect(html).toContain('<h3>Image generation &amp; editing (Stickers, generate_image, edit_image)</h3>');
     expect(html).toContain('<h3>Embeddings</h3>');
     expect(html).toContain('Voice &amp; Realtime');
     expect(html).toContain('<h3>Voice Input &amp; Talk-Back</h3>');

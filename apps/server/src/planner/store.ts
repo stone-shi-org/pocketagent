@@ -437,6 +437,7 @@ function toProviderKind(raw: string | null | undefined): PlannerProviderKind {
   if (raw === 'live-stt') return 'live-stt';
   if (raw === 'audio-openai') return 'audio-openai';
   if (raw === 'image-openai') return 'image-openai';
+  if (raw === 'ideogram') return 'ideogram';
   if (raw === 'claude-oauth') return 'claude-oauth';
   if (raw === 'codex-oauth') return 'codex-oauth';
   if (raw === 'antigravity-oauth') return 'antigravity-oauth';

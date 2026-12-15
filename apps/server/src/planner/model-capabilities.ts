@@ -165,7 +165,7 @@ export function inferCapabilitiesFromModelId(modelId: string): PlannerModelCapab
   }
 
   if (
-    /(?:^|[-_.])(imagen|nano-banana|dall-e|dalle|flux|sdxl|stable-diffusion|midjourney|gpt-image|qwen-image|z-image|flash-image|pro-image|image-generation)(?:$|[-_.0-9])/.test(
+    /(?:^|[-_.])(imagen|ideogram|nano-banana|dall-e|dalle|flux|sdxl|stable-diffusion|midjourney|gpt-image|qwen-image|z-image|flash-image|pro-image|image-generation)(?:$|[-_.0-9])/.test(
       bare,
     ) ||
     /(?:^|[-_.])image(?:$|[-_.](?:preview|exp|turbo|edit|mini|pro|v?\d))/.test(bare)

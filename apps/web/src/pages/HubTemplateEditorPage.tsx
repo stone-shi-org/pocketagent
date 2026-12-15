@@ -1041,6 +1041,7 @@ function KindFields({
               { value: 'opencode-go', label: 'OpenCode Go' },
               { value: 'live-stt', label: 'Live-STT (Self-hosted)' },
               { value: 'audio-openai', label: 'Audio STT / TTS (OpenAI-compatible)' },
+              { value: 'ideogram', label: 'Ideogram (Official API)' },
               { value: 'image-openai', label: 'Image Generation (OpenAI-compatible)' },
             ]}
             onChange={(v) => {

@@ -88,6 +88,7 @@ import type { PlannerMemoryService } from './memory.js';
 import { sanitizeCompetingIdentity } from './antigravity-gemini-translator.js';
 import { AntigravityOAuthPlannerProvider } from './antigravity-oauth.js';
 import { GeminiApiPlannerProvider } from './gemini-api.js';
+import { IdeogramPlannerProvider } from './ideogram-provider.js';
 import { LiveSttPlannerProvider } from './live-stt-provider.js';
 import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 import {
@@ -196,6 +197,7 @@ import {
   prepareAddNotebookTextBoxApproval,
   prepareArtifactCreateApproval,
   prepareDocEditApproval,
+  prepareEditImageApproval,
   prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   prepareNoteAnnotationCreateApproval,
@@ -387,7 +389,8 @@ export function basePlannerSystemPrompt(
       'svg) inline, and [the report](artifact:report.md) links to any other file. Do not write a URL or an ' +
       'absolute path for it; the chat turns the reference into a link the user can open. ' +
       'When asked to render or generate a raster picture, illustration, or UI mockup, use generate_image(prompt, aspectRatio?, filename?) ' +
-      '(approval-gated; saves to artifacts/ and returns an artifact: ref to embed inline).',
+      '(saves to artifacts/ and returns an artifact: ref to embed inline). When asked to edit an existing image, use ' +
+      'edit_image(imagePath, prompt, maskPath?, referenceImagePaths?, filename?) to edit it with the configured image model.',
     '- For Excel workbooks (.xlsx / .xlsm), use sheet_info, sheet_read, sheet_find, sheet_check and sheet_edit ' +
       'instead of bash: they inspect formulas, number formats, tables, charts and pivot tables directly, and ' +
       'sheet_edit patches XML in place (or into a new outputPath) so charts, pivots and macros survive unchanged. ' +
@@ -3602,6 +3605,13 @@ export class PlannerChatService {
         ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
       });
     }
+    if (provider.kind === 'ideogram') {
+      return new IdeogramPlannerProvider({
+        baseUrl: provider.baseUrl,
+        apiKey,
+        ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
+      });
+    }
     if (provider.kind === 'gemini') {
       return new GeminiApiPlannerProvider({
         baseUrl: provider.baseUrl,
@@ -6177,7 +6187,8 @@ export class PlannerChatService {
       name !== 'place_stickers' &&
       name !== 'add_notebook_text_box' &&
       name !== 'generate_sticker' &&
-      name !== 'generate_image'
+      name !== 'generate_image' &&
+      name !== 'edit_image'
     ) {
       return args;
     }
@@ -6232,6 +6243,19 @@ export class PlannerChatService {
           const enriched: Record<string, unknown> = {
             ...args,
             _imageGeneratePreview: prep.preview,
+          };
+          call.function.arguments = JSON.stringify(enriched);
+          return enriched;
+        }
+        this.preValidationErrors.set(call.id, prep.error);
+        return args;
+      }
+      if (name === 'edit_image') {
+        const prep = prepareEditImageApproval(deps, prepared.args);
+        if (prep.ok) {
+          const enriched: Record<string, unknown> = {
+            ...args,
+            _imageEditPreview: prep.preview,
           };
           call.function.arguments = JSON.stringify(enriched);
           return enriched;

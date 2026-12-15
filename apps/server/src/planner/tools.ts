@@ -136,6 +136,7 @@ import { GENERATED_IMAGE_ASPECT_RATIOS, type ClipartGenerateService } from '../c
 import type { ClipartService, StickerAutoTagger } from '../clipart/index.js';
 import {
   executeAddNotebookTextBoxTool,
+  executeEditImageTool,
   executeGenerateImageTool,
   executeGenerateStickerTool,
   executeGetPlannerLayoutTool,
@@ -144,6 +145,7 @@ import {
   executeRenderInkPageTool,
   executeSearchStickersTool,
   prepareAddNotebookTextBoxApproval,
+  prepareEditImageApproval,
   prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
@@ -1731,6 +1733,7 @@ function resolveNotesVaultForTool(
 
 export {
   prepareAddNotebookTextBoxApproval,
+  prepareEditImageApproval,
   prepareGenerateImageApproval,
   prepareGenerateStickerApproval,
   preparePlaceStickersApproval,
@@ -7619,6 +7622,48 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     readOnly: false,
     execute(deps, args) {
       return executeGenerateImageTool(deps, args);
+    },
+  },
+  {
+    name: 'edit_image',
+    description:
+      'Edit an existing raster image (inpaint, replace text/elements, restyle, or adjust visuals) using the ' +
+      'configured image model (Ideogram Precise Edit, Gemini Nano Banana / Flash Image, or OpenAI Images Edit) ' +
+      'and save the edited result into workspace artifacts/. Embed the returned artifactRef in your reply using ' +
+      '![caption](artifact:<filename>) so it displays inline in chat.',
+    parameters: {
+      type: 'object',
+      properties: {
+        imagePath: {
+          type: 'string',
+          description:
+            'Path to the source PNG/JPEG/WebP image inside the workspace, or an artifact:<filename> reference in artifacts/.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Detailed natural-language description of the edit to apply to the source image.',
+        },
+        maskPath: {
+          type: 'string',
+          description: 'Optional workspace or artifact: path to a black-and-white mask image specifying the region to edit.',
+        },
+        referenceImagePaths: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 4,
+          description: 'Optional up to 4 workspace or artifact: paths to reference images for style or subject guidance.',
+        },
+        filename: {
+          type: 'string',
+          description: 'Optional plain filename slug for the edited output in artifacts/ (without directory separators).',
+        },
+      },
+      required: ['imagePath', 'prompt'],
+      additionalProperties: false,
+    },
+    readOnly: false,
+    execute(deps, args) {
+      return executeEditImageTool(deps, args);
     },
   },
 ];

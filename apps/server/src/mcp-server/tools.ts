@@ -28,6 +28,8 @@ import type { StructuredLikeSession } from '../sessions/manager.js';
 import { summarizeEvents, truncate, truncateTail } from '../planner/tools.js';
 import {
   GENERATED_IMAGE_ASPECT_RATIOS,
+  MAX_GENERATED_IMAGE_BYTES,
+  detectRasterImageFormat,
   type GeneratedImageAspectRatio,
 } from '../clipart/generate.js';
 import {
@@ -210,6 +212,64 @@ async function writeMcpGeneratedImage(
   }
   await fs.writeFile(targetPath, bytes);
   return targetPath;
+}
+
+/**
+ * Reads and validates an existing raster image inside an added project workspace
+ * for MCP `edit_image` BEFORE invoking any billable image API.
+ */
+async function readMcpWorkspaceImageFile(
+  deps: McpToolDeps,
+  rawFilePath: string,
+  fieldLabel: string,
+): Promise<{
+  canonicalPath: string;
+  bytes: Buffer;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  fileName: string;
+}> {
+  const trimmed = rawFilePath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error(`${fieldLabel} must be a non-empty path without NUL bytes.`);
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error(`${fieldLabel} must be an absolute path inside an added project folder.`);
+  }
+  const normalized = path.resolve(trimmed);
+  let realFile: string;
+  try {
+    realFile = await fs.realpath(normalized);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new Error(`${fieldLabel} does not exist: ${trimmed}`);
+    }
+    throw new Error(`Cannot access ${fieldLabel}: ${(err as Error).message}`);
+  }
+  // Verify the resolved parent directory is inside a configured workspace root.
+  await deps.pocket.workspaces.resolveWorkspacePath(path.dirname(realFile));
+  const stat = await fs.stat(realFile);
+  if (!stat.isFile()) {
+    throw new Error(`${fieldLabel} must be a regular image file.`);
+  }
+  if (stat.size === 0 || stat.size > MAX_GENERATED_IMAGE_BYTES) {
+    throw new Error(`${fieldLabel} size (${stat.size} bytes) is empty or exceeds the 10 MB limit.`);
+  }
+  const bytes = await fs.readFile(realFile);
+  const extHint = path.extname(realFile).toLowerCase();
+  const fallbackMime =
+    extHint === '.jpg' || extHint === '.jpeg'
+      ? 'image/jpeg'
+      : extHint === '.webp'
+        ? 'image/webp'
+        : 'image/png';
+  const detected = detectRasterImageFormat(bytes, fallbackMime);
+  return {
+    canonicalPath: realFile,
+    bytes,
+    mimeType: detected.mimeType,
+    fileName: path.basename(realFile),
+  };
 }
 
 const MAX_TEXT = 20_000;
@@ -1449,6 +1509,118 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         ),
         mimeType: generated.mimeType,
         data: generated.bytes.toString('base64'),
+      };
+    },
+  },
+  {
+    name: 'edit_image',
+    scope: 'sessions',
+    alsoScopes: ['planner'],
+    title: 'Edit an existing raster image using the configured image model',
+    description:
+      'Edit an existing raster image (PNG, JPEG, or WebP) inside an added project folder using ' +
+      "PocketAgent's configured Image model (Ideogram Precise Edit, Gemini Nano Banana / Flash Image, or OpenAI Images Edit). " +
+      'Returns both a JSON metadata summary and an inline MCP image block so the calling agent can inspect the edit. ' +
+      'Optionally saves the edited image to `outputPath` inside an added project folder.',
+    input: {
+      imagePath: z
+        .string()
+        .trim()
+        .min(1)
+        .max(4096)
+        .describe('Absolute file path to the source PNG/JPEG/WebP image inside an added project folder.'),
+      prompt: z
+        .string()
+        .trim()
+        .min(1)
+        .max(2000)
+        .describe('Detailed natural-language description of the edit to apply.'),
+      maskPath: z
+        .string()
+        .trim()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe('Optional absolute file path to a black-and-white mask image inside an added project folder.'),
+      referenceImagePaths: z
+        .array(z.string().trim().min(1).max(4096))
+        .max(4)
+        .optional()
+        .describe('Optional up to 4 absolute file paths to reference images inside added project folders.'),
+      outputPath: z
+        .string()
+        .trim()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe(
+          'Optional absolute file path inside an added project folder where the edited image will be saved. ' +
+            'Omit to return the image inline without writing to disk.',
+        ),
+    },
+    readOnly: false,
+    async handler(deps, _ctx, args): Promise<McpImageToolResult> {
+      const prompt = String(args.prompt).trim();
+      const sourceImg = await readMcpWorkspaceImageFile(deps, String(args.imagePath), 'imagePath');
+      const maskImg =
+        typeof args.maskPath === 'string' && args.maskPath.trim().length > 0
+          ? await readMcpWorkspaceImageFile(deps, args.maskPath, 'maskPath')
+          : null;
+      const referenceImages = [];
+      if (Array.isArray(args.referenceImagePaths)) {
+        for (const rawRef of args.referenceImagePaths.slice(0, 4)) {
+          referenceImages.push(await readMcpWorkspaceImageFile(deps, String(rawRef), 'referenceImagePaths'));
+        }
+      }
+      const preflight =
+        typeof args.outputPath === 'string' && args.outputPath.trim().length > 0
+          ? await preflightMcpImageOutputPath(deps, args.outputPath)
+          : null;
+
+      const edited = await deps.pocket.clipartGenerate.editRawImage({
+        prompt,
+        imageBytes: sourceImg.bytes,
+        imageMimeType: sourceImg.mimeType,
+        imageFileName: sourceImg.fileName,
+        ...(maskImg
+          ? {
+              maskBytes: maskImg.bytes,
+              maskMimeType: maskImg.mimeType,
+              maskFileName: maskImg.fileName,
+            }
+          : {}),
+        ...(referenceImages.length > 0
+          ? {
+              referenceImages: referenceImages.map((r) => ({
+                bytes: r.bytes,
+                mimeType: r.mimeType,
+                fileName: r.fileName,
+              })),
+            }
+          : {}),
+      });
+
+      const savedPath = preflight
+        ? await writeMcpGeneratedImage(deps, preflight, edited.ext, edited.bytes)
+        : null;
+
+      return {
+        __mcpImageResult: true,
+        text: JSON.stringify(
+          {
+            ok: true,
+            sourceImagePath: sourceImg.canonicalPath,
+            modelLabel: edited.modelLabel,
+            providerLabel: edited.providerLabel,
+            mimeType: edited.mimeType,
+            bytes: edited.bytes.byteLength,
+            ...(savedPath ? { savedPath } : {}),
+          },
+          null,
+          2,
+        ),
+        mimeType: edited.mimeType,
+        data: edited.bytes.toString('base64'),
       };
     },
   },

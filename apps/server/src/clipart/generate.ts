@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import {
   GEMINI_PROVIDER_DEFAULTS,
+  IDEOGRAM_PROVIDER_DEFAULTS,
   MAX_STICKER_RASTER_BYTES,
   MAX_STICKER_RASTER_DIM_PX,
   OPENAI_PROVIDER_DEFAULTS,
@@ -21,6 +22,7 @@ import {
 } from '../notes/ink-rasterizer.js';
 import type { PlannerChatService } from '../planner/chats.js';
 import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
+import { ideogramEditImage, ideogramGenerateImage } from '../planner/ideogram-provider.js';
 import type { PlannerChatMessage } from '../planner/llm-client.js';
 import {
   decryptPlannerProviderSecret,
@@ -387,6 +389,7 @@ function effectiveProviderBaseUrl(provider: PlannerProviderRow): string {
   if (provider.baseUrl.trim()) return provider.baseUrl.trim();
   if (provider.kind === 'openai') return OPENAI_PROVIDER_DEFAULTS.baseUrl;
   if (provider.kind === 'gemini') return GEMINI_PROVIDER_DEFAULTS.baseUrl;
+  if (provider.kind === 'ideogram') return IDEOGRAM_PROVIDER_DEFAULTS.baseUrl;
   if (provider.kind === 'opencode-go') return OPENCODE_GO_PROVIDER_DEFAULTS.baseUrl;
   return '';
 }
@@ -396,6 +399,16 @@ function normalizeOpenAiImagesUrl(baseUrl: string): string {
   if (clean.endsWith('/images/generations')) return clean;
   if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) return `${clean}/images/generations`;
   return `${clean}/v1/images/generations`;
+}
+
+function normalizeOpenAiImageEditsUrl(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (clean.endsWith('/images/edits')) return clean;
+  if (clean.endsWith('/images/generations')) {
+    return `${clean.slice(0, -'/images/generations'.length)}/images/edits`;
+  }
+  if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) return `${clean}/images/edits`;
+  return `${clean}/v1/images/edits`;
 }
 
 export interface ClipartGenerateServiceOptions {
@@ -701,10 +714,41 @@ export class ClipartGenerateService {
       };
     }
 
+    if (provider.kind === 'ideogram') {
+      const apiKey = secret.apiKey;
+      if (!apiKey) {
+        throw new ClipartError(
+          `Provider "${provider.label}" has no API key configured.`,
+          'not_configured',
+          400,
+        );
+      }
+      try {
+        return await ideogramGenerateImage({
+          baseUrl: effectiveProviderBaseUrl(provider),
+          apiKey,
+          model: modelRow.modelId,
+          prompt: fullPrompt,
+          ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
+          maxBytes,
+          fetchImpl: fetchFn as typeof fetch,
+        });
+      } catch (err) {
+        throw new ClipartError(
+          err instanceof Error ? err.message : String(err),
+          'bad_request',
+          502,
+        );
+      }
+    }
+
     if (
       provider.kind === 'claude-oauth' ||
       provider.kind === 'codex-oauth' ||
-      provider.kind === 'antigravity-oauth'
+      provider.kind === 'antigravity-oauth' ||
+      provider.kind === 'anthropic' ||
+      provider.kind === 'live-stt' ||
+      provider.kind === 'audio-openai'
     ) {
       throw new ClipartError(
         `Provider "${provider.label}" (${provider.kind}) does not expose an image generation API. Pick an OpenAI-compatible or Gemini image model in Settings.`,
@@ -805,6 +849,341 @@ export class ClipartGenerateService {
     }
 
     throw new ClipartError('Image model returned neither base64 image data nor a valid image URL.', 'bad_request', 502);
+  }
+
+  private async invokeEditImageModel(
+    provider: PlannerProviderRow,
+    modelRow: PlannerModelRow,
+    opts: {
+      prompt: string;
+      imageBytes: Buffer;
+      imageMimeType: string;
+      imageFileName: string;
+      maskBytes?: Buffer;
+      maskMimeType?: string;
+      maskFileName?: string;
+      referenceImages?: ReadonlyArray<{
+        bytes: Buffer;
+        mimeType: string;
+        fileName: string;
+      }>;
+      maxBytes?: number;
+    },
+  ): Promise<{ bytes: Buffer; mimeType: string }> {
+    const fetchFn = this.fetchImpl ?? fetch;
+    const maxBytes = opts.maxBytes ?? MAX_GENERATED_IMAGE_BYTES;
+    const secret = decryptPlannerProviderSecret(provider, this.settingsEncKey);
+    if (secret.error) {
+      throw new ClipartError(secret.error, 'not_configured', 400);
+    }
+
+    if (provider.kind === 'ideogram') {
+      const apiKey = secret.apiKey;
+      if (!apiKey) {
+        throw new ClipartError(
+          `Provider "${provider.label}" has no API key configured.`,
+          'not_configured',
+          400,
+        );
+      }
+      try {
+        return await ideogramEditImage({
+          baseUrl: effectiveProviderBaseUrl(provider),
+          apiKey,
+          model: modelRow.modelId,
+          prompt: opts.prompt,
+          imageBytes: opts.imageBytes,
+          imageMimeType: opts.imageMimeType,
+          imageFileName: opts.imageFileName,
+          ...(opts.maskBytes ? { maskBytes: opts.maskBytes, maskMimeType: opts.maskMimeType, maskFileName: opts.maskFileName } : {}),
+          ...(opts.referenceImages ? { referenceImages: opts.referenceImages } : {}),
+          maxBytes,
+          fetchImpl: fetchFn as typeof fetch,
+        });
+      } catch (err) {
+        throw new ClipartError(
+          err instanceof Error ? err.message : String(err),
+          'bad_request',
+          502,
+        );
+      }
+    }
+
+    if (provider.kind === 'gemini') {
+      const apiKey = secret.apiKey;
+      if (!apiKey) {
+        throw new ClipartError(
+          `Provider "${provider.label}" has no API key configured.`,
+          'not_configured',
+          400,
+        );
+      }
+      const bareModel = stripGeminiModelPrefix(modelRow.modelId);
+      if (/\bimagen/i.test(bareModel) || bareModel.toLowerCase().includes('imagen')) {
+        throw new ClipartError(
+          `Gemini Imagen model "${modelRow.modelId}" does not support generateContent image editing. Select a Gemini native image model (e.g. gemini-nano-banana-3 or gemini-2.5-flash-image), Ideogram, or OpenAI gpt-image-1.`,
+          'bad_request',
+          400,
+        );
+      }
+      const url = geminiV1BetaUrl(
+        effectiveProviderBaseUrl(provider),
+        `/models/${encodeURIComponent(bareModel)}:generateContent`,
+      );
+      const userParts: Array<Record<string, unknown>> = [
+        {
+          inlineData: {
+            mimeType: opts.imageMimeType,
+            data: opts.imageBytes.toString('base64'),
+          },
+        },
+      ];
+      if (opts.maskBytes && opts.maskBytes.byteLength > 0) {
+        userParts.push({
+          inlineData: {
+            mimeType: opts.maskMimeType || 'image/png',
+            data: opts.maskBytes.toString('base64'),
+          },
+        });
+      }
+      for (const ref of (opts.referenceImages ?? []).slice(0, 4)) {
+        userParts.push({
+          inlineData: {
+            mimeType: ref.mimeType,
+            data: ref.bytes.toString('base64'),
+          },
+        });
+      }
+      const instruction = opts.maskBytes
+        ? `${opts.prompt}\n\n(The first image is the source image to edit; the second image is the edit mask.)`
+        : opts.prompt;
+      userParts.push({ text: instruction });
+
+      const callGeminiEdit = (modalities: string[]) =>
+        fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: userParts }],
+            generationConfig: { responseModalities: modalities },
+          }),
+          signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        });
+
+      let res = await callGeminiEdit(['IMAGE']);
+      if (res.status === 400) {
+        const retryRes = await callGeminiEdit(['TEXT', 'IMAGE']);
+        if (retryRes.ok) {
+          res = retryRes;
+        }
+      }
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new ClipartError(
+          `Gemini image edit failed (HTTP ${res.status}): ${text.slice(0, 240)}`,
+          'bad_request',
+          502,
+        );
+      }
+      const json = (await res.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              inlineData?: { data?: string; mimeType?: string };
+              inline_data?: { data?: string; mime_type?: string };
+            }>;
+          };
+        }>;
+      };
+      const parts = json.candidates?.[0]?.content?.parts ?? [];
+      const imgPart = parts.find((p) => p.inlineData?.data || p.inline_data?.data);
+      const imgData = imgPart?.inlineData?.data ?? imgPart?.inline_data?.data;
+      if (!imgData) {
+        throw new ClipartError('Gemini image model returned no edited image part.', 'bad_request', 502);
+      }
+      return {
+        bytes: Buffer.from(imgData, 'base64'),
+        mimeType: imgPart?.inlineData?.mimeType ?? imgPart?.inline_data?.mime_type ?? 'image/png',
+      };
+    }
+
+    if (
+      provider.kind === 'claude-oauth' ||
+      provider.kind === 'codex-oauth' ||
+      provider.kind === 'antigravity-oauth' ||
+      provider.kind === 'anthropic' ||
+      provider.kind === 'live-stt' ||
+      provider.kind === 'audio-openai'
+    ) {
+      throw new ClipartError(
+        `Provider "${provider.label}" (${provider.kind}) does not expose an image editing API. Pick an Ideogram, Gemini, or OpenAI-compatible image model in Settings.`,
+        'not_configured',
+        400,
+      );
+    }
+
+    // OpenAI / OpenAI-compatible `POST /v1/images/edits` (multipart/form-data)
+    const baseUrl = effectiveProviderBaseUrl(provider);
+    if (!baseUrl) {
+      throw new ClipartError(`Provider "${provider.label}" has no base URL configured.`, 'not_configured', 400);
+    }
+    const url = normalizeOpenAiImageEditsUrl(baseUrl);
+    const headers: Record<string, string> = {};
+    if (secret.apiKey) {
+      headers.authorization = `Bearer ${secret.apiKey}`;
+    }
+
+    const buildForm = (includeResponseFormat: boolean): FormData => {
+      const form = new FormData();
+      form.append('model', modelRow.modelId);
+      form.append('prompt', opts.prompt);
+      form.append('n', '1');
+      if (includeResponseFormat) {
+        form.append('response_format', 'b64_json');
+      }
+      form.append(
+        'image',
+        new Blob([new Uint8Array(opts.imageBytes)], { type: opts.imageMimeType }),
+        opts.imageFileName,
+      );
+      if (opts.maskBytes && opts.maskBytes.byteLength > 0) {
+        form.append(
+          'mask',
+          new Blob([new Uint8Array(opts.maskBytes)], { type: opts.maskMimeType || 'image/png' }),
+          opts.maskFileName || 'mask.png',
+        );
+      }
+      return form;
+    };
+
+    let res = await fetchFn(url, {
+      method: 'POST',
+      headers,
+      body: buildForm(true),
+      signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+    });
+    if (res.status === 400 || res.status === 422) {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: buildForm(false),
+        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+      });
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new ClipartError(
+        `Image edit failed (HTTP ${res.status}): ${text.slice(0, 240)}`,
+        'bad_request',
+        502,
+      );
+    }
+
+    const json = (await res.json()) as {
+      data?: Array<{ b64_json?: string; b64?: string; url?: string }>;
+    };
+    const item = json.data?.[0];
+    const b64 = item?.b64_json || item?.b64;
+    if (b64) {
+      const cleanB64 = b64.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+      return { bytes: Buffer.from(cleanB64, 'base64'), mimeType: 'image/png' };
+    }
+    if (item?.url) {
+      let targetUrl: URL;
+      let providerUrl: URL;
+      try {
+        targetUrl = new URL(item.url);
+        providerUrl = new URL(url);
+      } catch {
+        throw new ClipartError('Image provider returned a malformed image URL.', 'bad_request', 502);
+      }
+      if (targetUrl.origin !== providerUrl.origin) {
+        throw new ClipartError(
+          'Image provider returned a cross-origin URL instead of base64 image data (refused for security).',
+          'bad_request',
+          502,
+        );
+      }
+      const imgRes = await fetchFn(targetUrl.toString(), {
+        redirect: 'error',
+        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+      });
+      if (!imgRes.ok) {
+        throw new ClipartError(`Failed to fetch edited image (HTTP ${imgRes.status}).`, 'bad_request', 502);
+      }
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new ClipartError('Edited image exceeds maximum allowed size.', 'too_large', 413);
+      }
+      return { bytes: buf, mimeType: imgRes.headers.get('content-type') || 'image/png' };
+    }
+    throw new ClipartError('Image edit model returned neither base64 image data nor a valid image URL.', 'bad_request', 502);
+  }
+
+  /**
+   * Edits an existing raster image using the configured `image`-capable model
+   * (Ideogram `/v2/image/precise-edit/<model>`, Gemini `:generateContent`, or
+   * OpenAI `/v1/images/edits`).
+   */
+  async editRawImage(opts: {
+    prompt: string;
+    imageBytes: Buffer;
+    imageMimeType: string;
+    imageFileName: string;
+    maskBytes?: Buffer;
+    maskMimeType?: string;
+    maskFileName?: string;
+    referenceImages?: ReadonlyArray<{
+      bytes: Buffer;
+      mimeType: string;
+      fileName: string;
+    }>;
+  }): Promise<{
+    bytes: Buffer;
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    ext: 'png' | 'jpg' | 'webp';
+    modelLabel: string;
+    providerLabel: string;
+    providerBaseUrl: string | null;
+  }> {
+    const desc = this.describeImageModel();
+    if (!desc.configured || !desc.modelRowId || !desc.providerId || !desc.modelLabel || !desc.providerLabel) {
+      throw new ClipartError(
+        'No image model configured. Pick an `image`-capable model (e.g. Ideogram `ideogram-4-6`, Gemini `gemini-nano-banana-3`, or OpenAI `gpt-image-1`) in Settings → Providers and Models.',
+        'not_configured',
+        503,
+      );
+    }
+    const modelRow = readPlannerModelById(this.db, desc.modelRowId);
+    const provider = readPlannerProvider(this.db, desc.providerId);
+    if (!modelRow || !provider) {
+      throw new ClipartError('Configured image model is no longer available.', 'not_configured', 503);
+    }
+
+    const raw = await this.invokeEditImageModel(provider, modelRow, {
+      ...opts,
+      prompt: opts.prompt.trim(),
+      maxBytes: MAX_GENERATED_IMAGE_BYTES,
+    });
+    if (raw.bytes.byteLength === 0 || raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES) {
+      throw new ClipartError(
+        `Edited image size (${raw.bytes.byteLength} bytes) is invalid or exceeds limit.`,
+        raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES ? 'too_large' : 'bad_request',
+        raw.bytes.byteLength > MAX_GENERATED_IMAGE_BYTES ? 413 : 502,
+      );
+    }
+    const detected = detectRasterImageFormat(raw.bytes, raw.mimeType);
+    return {
+      bytes: raw.bytes,
+      mimeType: detected.mimeType,
+      ext: detected.ext,
+      modelLabel: desc.modelLabel,
+      providerLabel: desc.providerLabel,
+      providerBaseUrl: desc.providerBaseUrl,
+    };
   }
 
   /**
