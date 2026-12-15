@@ -37,6 +37,7 @@ import { deriveGeminiModelCapabilities } from './model-capabilities.js';
 
 const MAX_MODEL_LIST_PAGES = 20;
 const EMBED_TEST_TIMEOUT_MS = 10_000;
+const IMAGE_TEST_TIMEOUT_MS = 60_000;
 const LIST_MODELS_TIMEOUT_MS = 15_000;
 
 /**
@@ -465,6 +466,132 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
     return { embedding: values as number[] };
   }
 
+  /**
+   * Minimal single-image generation call used when testing an `image`-only
+   * Gemini model (Imagen via `:predict`, or Nano Banana / Gemini Flash Image
+   * via `:generateContent` with `responseModalities: ['IMAGE']`) from Settings.
+   */
+  async generateTestImage(
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<{ mimeType: string; byteLength: number }> {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const bareModel = stripGeminiModelPrefix(model);
+    const isImagen = /\bimagen/i.test(bareModel) || bareModel.toLowerCase().includes('imagen');
+    const prompt = 'A small solid blue circle on a plain white background.';
+
+    if (isImagen) {
+      const url = geminiV1BetaUrl(
+        this.opts.baseUrl,
+        `/models/${encodeURIComponent(bareModel)}:predict`,
+      );
+      let res: Response;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST',
+          headers: this.authHeaders({
+            'content-type': 'application/json',
+            accept: 'application/json',
+          }),
+          body: JSON.stringify({
+            instances: [{ prompt }],
+            parameters: {
+              sampleCount: 1,
+              outputOptions: { mimeType: 'image/png' },
+            },
+          }),
+          signal: signal ?? AbortSignal.timeout(IMAGE_TEST_TIMEOUT_MS),
+        });
+      } catch (err) {
+        throw new PlannerLlmError(`Could not reach the Gemini Imagen endpoint: ${(err as Error).message}`);
+      }
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        throw new PlannerLlmError(formatGeminiApiErrorMessage(res.status, bodyText, res.headers), res.status);
+      }
+      const parsed = (await res.json()) as {
+        predictions?: Array<{ bytesBase64Encoded?: string; mimeType?: string }>;
+      };
+      const pred = parsed.predictions?.[0];
+      if (!pred?.bytesBase64Encoded) {
+        throw new PlannerLlmError('Gemini Imagen endpoint returned no image data.');
+      }
+      return {
+        mimeType: pred.mimeType || 'image/png',
+        byteLength: Buffer.from(pred.bytesBase64Encoded, 'base64').byteLength,
+      };
+    }
+
+    const url = geminiV1BetaUrl(
+      this.opts.baseUrl,
+      `/models/${encodeURIComponent(bareModel)}:generateContent`,
+    );
+    const callGenerateContent = async (modalities: string[]): Promise<Response> => {
+      try {
+        return await fetchImpl(url, {
+          method: 'POST',
+          headers: this.authHeaders({
+            'content-type': 'application/json',
+            accept: 'application/json',
+          }),
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: { responseModalities: modalities },
+          }),
+          signal: signal ?? AbortSignal.timeout(IMAGE_TEST_TIMEOUT_MS),
+        });
+      } catch (err) {
+        throw new PlannerLlmError(`Could not reach the Gemini image endpoint: ${(err as Error).message}`);
+      }
+    };
+
+    let res = await callGenerateContent(['IMAGE']);
+    // Some Gemini image-generation preview models require both TEXT and IMAGE modalities.
+    if (res.status === 400) {
+      const retryRes = await callGenerateContent(['TEXT', 'IMAGE']);
+      if (retryRes.ok) {
+        res = retryRes;
+      }
+    }
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      throw new PlannerLlmError(formatGeminiApiErrorMessage(res.status, bodyText, res.headers), res.status);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch (err) {
+      throw new PlannerLlmError(
+        `Gemini image endpoint response was not valid JSON: ${(err as Error).message}`,
+      );
+    }
+
+    const candidates = (parsed as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{
+            inlineData?: { data?: string; mimeType?: string };
+            inline_data?: { data?: string; mime_type?: string };
+          }>;
+        };
+      }>;
+    }).candidates;
+    const parts = candidates?.[0]?.content?.parts ?? [];
+    for (const part of parts) {
+      const data = part.inlineData?.data ?? part.inline_data?.data;
+      if (data) {
+        const mimeType = part.inlineData?.mimeType ?? part.inline_data?.mime_type ?? 'image/png';
+        return {
+          mimeType,
+          byteLength: Buffer.from(data, 'base64').byteLength,
+        };
+      }
+    }
+
+    throw new PlannerLlmError('Gemini image model returned no inline image data.');
+  }
+
   async test(
     model: string,
     opts?: PlannerLlmTestOptions,
@@ -486,6 +613,20 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
           return { ok: false, message, latencyMs: Date.now() - startedAt };
         }
       }
+      if (explicitCaps.includes('image')) {
+        try {
+          const { mimeType, byteLength } = await this.generateTestImage(model);
+          const kb = Math.max(1, Math.round(byteLength / 1024));
+          return {
+            ok: true,
+            message: `Generated test image (${mimeType}, ${kb} KB).`,
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
+      }
       if (explicitCaps.includes('live')) {
         return {
           ok: false,
@@ -497,7 +638,7 @@ export class GeminiApiPlannerProvider implements PlannerLlmProvider {
       const label = explicitCaps.length > 0 ? explicitCaps.join(', ') : 'non-chat';
       return {
         ok: false,
-        message: `Models tagged as ${label} cannot be tested over chat or embedding REST endpoints.`,
+        message: `Models tagged as ${label} cannot be tested over chat, embedding, or image REST endpoints.`,
         latencyMs: 0,
       };
     }

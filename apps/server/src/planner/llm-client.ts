@@ -467,12 +467,128 @@ export class PlannerLlmClient implements PlannerLlmProvider {
   }
 
   /**
+   * Minimal single-image call against `POST /images/generations` used when
+   * testing an `image`-only OpenAI-compatible model from Settings.
+   */
+  private async generateTestImage(
+    model: string,
+  ): Promise<{ label: string }> {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const url = joinUrl(this.opts.baseUrl, '/images/generations');
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+    };
+    const prompt = 'A small solid blue circle on a plain white background.';
+
+    const callImages = async (bodyObj: Record<string, unknown>): Promise<Response> => {
+      try {
+        return await fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyObj),
+          signal: AbortSignal.timeout(60_000),
+        });
+      } catch (err) {
+        throw new PlannerLlmError(`Could not reach the image generation endpoint: ${(err as Error).message}`);
+      }
+    };
+
+    let res = await callImages({
+      model,
+      prompt,
+      n: 1,
+      size: '1024x1024',
+      response_format: 'b64_json',
+    });
+    if (res.status === 400 || res.status === 422) {
+      res = await callImages({
+        model,
+        prompt,
+        n: 1,
+        size: '1024x1024',
+      });
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new PlannerLlmError(
+        `Image generation endpoint returned ${res.status}: ${body.slice(0, 500)}`,
+        res.status,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch (err) {
+      throw new PlannerLlmError(
+        `Image generation endpoint's response was not valid JSON: ${(err as Error).message}`,
+      );
+    }
+
+    const item = (parsed as {
+      data?: Array<{ b64_json?: string; b64?: string; url?: string }>;
+    }).data?.[0];
+    const b64 = item?.b64_json || item?.b64;
+    if (b64) {
+      const clean = b64.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+      const kb = Math.max(1, Math.round(Buffer.from(clean, 'base64').byteLength / 1024));
+      return { label: `Generated test image (${kb} KB).` };
+    }
+    if (item?.url) {
+      return { label: 'Generated test image (URL returned).' };
+    }
+    throw new PlannerLlmError('Image generation endpoint returned neither base64 data nor a URL.');
+  }
+
+  /**
    * Round-trips one minimal prompt through `model` to confirm the provider
    * endpoint and model id actually work. Swallows `PlannerLlmError` into
    * `ok: false` so the caller can return a structured verdict.
    */
-  async test(model: string): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  async test(
+    model: string,
+    opts?: PlannerLlmTestOptions,
+  ): Promise<{ ok: boolean; message: string; latencyMs: number }> {
     const startedAt = Date.now();
+    const explicitCaps: readonly PlannerModelCapability[] | null = opts?.capabilities ?? null;
+
+    if (explicitCaps !== null && !explicitCaps.includes('chat')) {
+      if (explicitCaps.includes('embedding')) {
+        try {
+          const { embeddings } = await this.embed(model, ['ok']);
+          const dim = embeddings[0]?.length ?? 0;
+          return {
+            ok: true,
+            message: `Received a ${dim}-dimension embedding.`,
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
+      }
+      if (explicitCaps.includes('image')) {
+        try {
+          const { label } = await this.generateTestImage(model);
+          return {
+            ok: true,
+            message: label,
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const message = err instanceof PlannerLlmError ? err.message : (err as Error).message;
+          return { ok: false, message, latencyMs: Date.now() - startedAt };
+        }
+      }
+      const label = explicitCaps.length > 0 ? explicitCaps.join(', ') : 'non-chat';
+      return {
+        ok: false,
+        message: `Models tagged as ${label} cannot be tested over chat, embedding, or image REST endpoints.`,
+        latencyMs: 0,
+      };
+    }
+
     try {
       let content: string | null = null;
       for await (const chunk of this.streamComplete(model, [

@@ -31,6 +31,7 @@ import {
   SKIP_THOUGHT_SIGNATURE_SENTINEL,
   clearGeminiThoughtSignatureCacheForTests,
 } from '../src/planner/gemini-common.js';
+import { PlannerLlmClient } from '../src/planner/llm-client.js';
 import {
   deriveGeminiModelCapabilities,
   inferCapabilitiesFromModelId,
@@ -609,6 +610,94 @@ describe('PA-253: Native Gemini translator, client, discovery & capability mappi
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent',
     ]);
+  });
+
+  it('tests Gemini image models via :generateContent (with TEXT+IMAGE fallback) and Imagen via :predict, and OpenAI-compatible image models via /images/generations', async () => {
+    const fakePngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+    const seenCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let nanoAttempts = 0;
+
+    const geminiFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      seenCalls.push({ url, body });
+
+      if (url.includes(':predict')) {
+        return new Response(
+          JSON.stringify({
+            predictions: [{ bytesBase64Encoded: fakePngB64, mimeType: 'image/png' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      nanoAttempts += 1;
+      if (nanoAttempts === 1) {
+        return new Response(
+          JSON.stringify({ error: { code: 400, message: 'Model requires TEXT and IMAGE modalities' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ inlineData: { mimeType: 'image/png', data: fakePngB64 } }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const geminiClient = new GeminiApiPlannerProvider({
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'AIza-img-test',
+      fetchImpl: geminiFetch,
+    });
+
+    const nanoRes = await geminiClient.test('gemini-nano-banana-3', { capabilities: ['image'] });
+    expect(nanoRes.ok).toBe(true);
+    expect(nanoRes.message).toMatch(/Generated test image \(image\/png/i);
+
+    const imagenRes = await geminiClient.test('imagen-3.0-generate-002', { capabilities: ['image'] });
+    expect(imagenRes.ok).toBe(true);
+    expect(imagenRes.message).toMatch(/Generated test image \(image\/png/i);
+
+    expect(seenCalls.map((c) => c.url)).toEqual([
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict',
+    ]);
+    expect(
+      (seenCalls[0]?.body.generationConfig as { responseModalities?: string[] })?.responseModalities,
+    ).toEqual(['IMAGE']);
+    expect(
+      (seenCalls[1]?.body.generationConfig as { responseModalities?: string[] })?.responseModalities,
+    ).toEqual(['TEXT', 'IMAGE']);
+
+    const openAiUrls: string[] = [];
+    const openAiFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      openAiUrls.push(url);
+      return new Response(JSON.stringify({ data: [{ b64_json: fakePngB64 }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const openAiClient = new PlannerLlmClient({
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      apiKey: null,
+      fetchImpl: openAiFetch,
+    });
+    const localImgRes = await openAiClient.test('z-image-turbo', { capabilities: ['image'] });
+    expect(localImgRes.ok).toBe(true);
+    expect(localImgRes.message).toMatch(/Generated test image/i);
+    expect(openAiUrls).toEqual(['http://127.0.0.1:1234/v1/images/generations']);
   });
 
   it('infers capabilities cleanly for Gemini supportedGenerationMethods and OpenAI-compatible models', () => {

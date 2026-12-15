@@ -639,7 +639,7 @@ export class ClipartGenerateService {
         };
       }
 
-      // Gemini multimodal image generation (`gemini-2.5-flash-image`, etc.)
+      // Gemini multimodal image generation (`gemini-2.5-flash-image`, `nano-banana-*`, etc.)
       const url = geminiV1BetaUrl(
         effectiveProviderBaseUrl(provider),
         `/models/${encodeURIComponent(bareModel)}:generateContent`,
@@ -648,18 +648,27 @@ export class ClipartGenerateService {
         opts.aspectRatio && opts.aspectRatio !== '1:1'
           ? `${fullPrompt}\n\nTarget aspect ratio: ${opts.aspectRatio}.`
           : fullPrompt;
-      const res = await fetchFn(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: promptWithRatio }] }],
-          generationConfig: { responseModalities: ['IMAGE'] },
-        }),
-        signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
-      });
+      const callGeminiImage = (modalities: string[]) =>
+        fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: promptWithRatio }] }],
+            generationConfig: { responseModalities: modalities },
+          }),
+          signal: AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS),
+        });
+
+      let res = await callGeminiImage(['IMAGE']);
+      if (res.status === 400) {
+        const retryRes = await callGeminiImage(['TEXT', 'IMAGE']);
+        if (retryRes.ok) {
+          res = retryRes;
+        }
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw new ClipartError(
@@ -670,17 +679,23 @@ export class ClipartGenerateService {
       }
       const json = (await res.json()) as {
         candidates?: Array<{
-          content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+          content?: {
+            parts?: Array<{
+              inlineData?: { data?: string; mimeType?: string };
+              inline_data?: { data?: string; mime_type?: string };
+            }>;
+          };
         }>;
       };
       const parts = json.candidates?.[0]?.content?.parts ?? [];
-      const imgPart = parts.find((p) => p.inlineData?.data);
-      if (!imgPart?.inlineData?.data) {
+      const imgPart = parts.find((p) => p.inlineData?.data || p.inline_data?.data);
+      const imgData = imgPart?.inlineData?.data ?? imgPart?.inline_data?.data;
+      if (!imgData) {
         throw new ClipartError('Gemini image model returned no inline image part.', 'bad_request', 502);
       }
       return {
-        bytes: Buffer.from(imgPart.inlineData.data, 'base64'),
-        mimeType: imgPart.inlineData.mimeType || 'image/png',
+        bytes: Buffer.from(imgData, 'base64'),
+        mimeType: imgPart?.inlineData?.mimeType ?? imgPart?.inline_data?.mime_type ?? 'image/png',
       };
     }
 

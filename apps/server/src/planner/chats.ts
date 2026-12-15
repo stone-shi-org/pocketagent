@@ -3631,10 +3631,10 @@ export class PlannerChatService {
           isOpencodeAnthropicOnlyModel(model)
             ? anthropicClient.streamComplete(model, messages, tools, signal, options)
             : openaiClient.streamComplete(model, messages, tools, signal, options),
-        test: (model) =>
+        test: (model, testOpts) =>
           isOpencodeAnthropicOnlyModel(model)
             ? anthropicClient.test(model)
-            : openaiClient.test(model),
+            : openaiClient.test(model, testOpts),
       };
     }
     return openaiClient;
