@@ -62,6 +62,7 @@ import {
   serializeEditorDoc,
 } from '../notes/cm-helpers.js';
 import { noteFindExtension, noteFindStateField, setNoteFindEffect } from '../notes/cm-find.js';
+import { resolveRawMarkdownLinkAtColumn } from '../notes/cm-link-click.js';
 import { noteLineNumbersExtension } from '../notes/cm-line-numbers.js';
 import {
   livePreviewContextField,
@@ -72,6 +73,7 @@ import {
 import { obsidianShortcutsExtension } from '../notes/cm-shortcuts.js';
 import type { ModeRestoreTarget, ModeScrollAnchor } from '../notes/cursor.js';
 import { extractTextareaSelection } from '../notes/note-context.js';
+import { findNextMatchIndexAfter, findTextMatches } from '../notes/note-find.js';
 import { headingSlug, isImagePath } from '../notes/wikilink-resolver.js';
 
 /**
@@ -105,6 +107,13 @@ export interface CodeMirrorNoteEditorHandle {
   scrollToLine: (lineNumber: number) => void;
   /** Scrolls the active in-note search match into view without stealing focus from the search input. */
   scrollToFindMatch: (index: number) => void;
+  /** Replaces the active find match in a single undoable CodeMirror transaction and advances to the next match. */
+  replaceFindMatch: (
+    index: number,
+    replacement: string,
+  ) => { replaced: boolean; nextActiveIndex: number; nextMatchCount: number };
+  /** Replaces all matches of `query` in a single atomic, undoable CodeMirror transaction. */
+  replaceAllFindMatches: (query: string, replacement: string) => number;
   focus: () => void;
   /** PA-283: Computes changed-only rendered-space anchor updates, baselines, and editSeq for the saved doc (empty on no-op). */
   collectAnchorWriteBackUpdates: (savedContent: string) => AnchorWriteBackBatch;
@@ -146,6 +155,7 @@ export interface CodeMirrorNoteEditorProps {
   onToggleChatPanel?: () => void;
   onToggleOutline?: () => void;
   onFindInNote?: () => void;
+  onReplaceInNote?: () => void;
   /** In-note toolbar search query + active match index for CM6 decorations. */
   findQuery?: string;
   findActiveIndex?: number;
@@ -682,6 +692,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               : {}),
             onToggleOutline: () => propsRef.current.onToggleOutline?.(),
             ...(p.onFindInNote ? { onFindInNote: () => propsRef.current.onFindInNote?.() } : {}),
+            ...(p.onReplaceInNote ? { onReplaceInNote: () => propsRef.current.onReplaceInNote?.() } : {}),
             ...(p.onToggleTree ? { onToggleTree: () => propsRef.current.onToggleTree?.() } : {}),
             ...(p.onToggleZen ? { onToggleZen: () => propsRef.current.onToggleZen?.() } : {}),
             onNavigateBack: () => propsRef.current.onNavigateBack?.(),
@@ -739,6 +750,39 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             }
           }),
           EditorView.domEventHandlers({
+            mousedown(event, view) {
+              const isModifierOpen = (event.metaKey || event.ctrlKey) && !event.altKey && event.button === 0;
+              const isMiddleOpen = !event.altKey && event.button === 1;
+              if (!isModifierOpen && !isMiddleOpen) return false;
+              const target = event.target as HTMLElement | null;
+              if (
+                !target ||
+                !view.contentDOM.contains(target) ||
+                target.closest('[data-note-path], [data-note-create], [data-annotation-ui="true"]')
+              ) {
+                return false;
+              }
+              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+              if (pos === null) return false;
+              const line = view.state.doc.lineAt(pos);
+              const p = propsRef.current;
+              const hit = resolveRawMarkdownLinkAtColumn(line.text, pos - line.from, {
+                entries: p.entries,
+                sourcePath: p.notePath,
+                aliasesByPath: p.aliasesByPath,
+              });
+              if (!hit) return false;
+              event.preventDefault();
+              event.stopPropagation();
+              if (hit.kind === 'note') {
+                p.onNavigateNote(hit.path, hit.heading, { newTab: true });
+              } else if (hit.kind === 'create') {
+                p.onCreateNote(hit.target);
+              } else {
+                window.open(hit.href, '_blank', 'noopener,noreferrer');
+              }
+              return true;
+            },
             scroll(_event, view) {
               scheduleReportTopLine(view);
               if (selBarTimerRef.current !== null) {
@@ -1163,6 +1207,70 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           view.dispatch({
             effects: EditorView.scrollIntoView(EditorSelection.range(from, to), { y: 'center' }),
           });
+        },
+        replaceFindMatch: (index, replacement) => {
+          const view = viewRef.current;
+          if (!view) return { replaced: false, nextActiveIndex: -1, nextMatchCount: 0 };
+          const findState = view.state.field(noteFindStateField, false);
+          if (!findState || !findState.query.trim() || findState.matches.length === 0) {
+            return { replaced: false, nextActiveIndex: -1, nextMatchCount: 0 };
+          }
+          const idx = index >= 0 && index < findState.matches.length ? index : 0;
+          const hit = findState.matches[idx];
+          if (!hit) return { replaced: false, nextActiveIndex: -1, nextMatchCount: 0 };
+          const replacedEnd = hit.from + replacement.length;
+          view.dispatch({
+            changes: { from: hit.from, to: hit.to, insert: replacement },
+            selection: EditorSelection.cursor(replacedEnd),
+            userEvent: 'input.replace',
+          });
+          const updated = view.state.field(noteFindStateField, false);
+          const remaining = updated?.matches ?? [];
+          const nextActiveIndex = findNextMatchIndexAfter(remaining, replacedEnd);
+          const nextHit = nextActiveIndex >= 0 ? remaining[nextActiveIndex] : null;
+          view.dispatch({
+            effects: [
+              setNoteFindEffect.of({
+                query: findState.query,
+                activeIndex: nextActiveIndex,
+              }),
+              ...(nextHit
+                ? [
+                    EditorView.scrollIntoView(EditorSelection.range(nextHit.from, nextHit.to), {
+                      y: 'center',
+                    }),
+                  ]
+                : []),
+            ],
+          });
+          reportFindMatchesIfChanged(view.state, true);
+          return {
+            replaced: true,
+            nextActiveIndex,
+            nextMatchCount: remaining.length,
+          };
+        },
+        replaceAllFindMatches: (query, replacement) => {
+          const view = viewRef.current;
+          if (!view || !query.trim()) return 0;
+          const docText = view.state.doc.toString();
+          const matches = findTextMatches(docText, query, Number.POSITIVE_INFINITY);
+          if (matches.length === 0) return 0;
+          view.dispatch({
+            changes: matches.map((m) => ({ from: m.from, to: m.to, insert: replacement })),
+            userEvent: 'input.replace',
+          });
+          const updated = view.state.field(noteFindStateField, false);
+          const remaining = updated?.matches ?? [];
+          const nextActiveIndex = remaining.length > 0 ? 0 : -1;
+          view.dispatch({
+            effects: setNoteFindEffect.of({
+              query,
+              activeIndex: nextActiveIndex,
+            }),
+          });
+          reportFindMatchesIfChanged(view.state, true);
+          return matches.length;
         },
         focus: () => {
           viewRef.current?.focus();

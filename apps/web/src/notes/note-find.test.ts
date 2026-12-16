@@ -6,7 +6,10 @@ import {
   FIND_MARK_ACTIVE_CLASS,
   FIND_MARK_ATTR,
   FIND_MARK_CLASS,
+  findNextMatchIndexAfter,
   findTextMatches,
+  replaceAllFindMatches,
+  replaceFindMatchAt,
   setActiveReadModeFindMatch,
   stepFindMatchIndex,
 } from './note-find.js';
@@ -227,6 +230,79 @@ describe('findTextMatches & stepFindMatchIndex', () => {
     expect(stepFindMatchIndex(2, 3, 1)).toBe(0);
     expect(stepFindMatchIndex(0, 3, -1)).toBe(2);
     expect(stepFindMatchIndex(1, 3, -1)).toBe(0);
+  });
+
+  it('finds the next match after a replacement offset with wrap-around', () => {
+    const matches = [
+      { from: 0, to: 3 },
+      { from: 10, to: 13 },
+      { from: 20, to: 23 },
+    ];
+    expect(findNextMatchIndexAfter([], 0)).toBe(-1);
+    expect(findNextMatchIndexAfter(matches, 0)).toBe(0);
+    expect(findNextMatchIndexAfter(matches, 6)).toBe(1);
+    expect(findNextMatchIndexAfter(matches, 10)).toBe(1);
+    expect(findNextMatchIndexAfter(matches, 25)).toBe(0);
+  });
+
+  it('replaces a single match, advances past self-containing replacements, and treats $ literally', () => {
+    const first = replaceFindMatchAt('Foo bar foo baz FOO', 'foo', 0, 'qux');
+    expect(first).toEqual({
+      text: 'qux bar foo baz FOO',
+      replaced: true,
+      replacedEnd: 3,
+      nextMatchCount: 2,
+      nextActiveIndex: 0,
+    });
+
+    // Self-containing replacement ("foo" -> "foobar") advances to the next match instead of looping on index 0
+    const selfContaining = replaceFindMatchAt('foo bar foo', 'foo', 0, 'foobar');
+    expect(selfContaining).toEqual({
+      text: 'foobar bar foo',
+      replaced: true,
+      replacedEnd: 6,
+      nextMatchCount: 2,
+      nextActiveIndex: 1,
+    });
+
+    // Wrapping around when replacing the last match
+    const wrapped = replaceFindMatchAt('foo bar foo', 'foo', 1, 'baz');
+    expect(wrapped).toEqual({
+      text: 'foo bar baz',
+      replaced: true,
+      replacedEnd: 11,
+      nextMatchCount: 1,
+      nextActiveIndex: 0,
+    });
+
+    // Special `$` sequences are inserted literally
+    const literalDollar = replaceFindMatchAt('price is X', 'x', 0, '$100 $&');
+    expect(literalDollar.text).toBe('price is $100 $&');
+    expect(literalDollar.nextMatchCount).toBe(0);
+    expect(literalDollar.nextActiveIndex).toBe(-1);
+
+    // No-op when query is missing or empty
+    expect(replaceFindMatchAt('hello', '   ', 0, 'x').replaced).toBe(false);
+    expect(replaceFindMatchAt('hello', 'zzz', 0, 'x').replaced).toBe(false);
+  });
+
+  it('replaces all matches in a single pass with literal replacement strings', () => {
+    expect(replaceAllFindMatches('Foo bar FOO baz foo', 'foo', 'qux')).toEqual({
+      text: 'qux bar qux baz qux',
+      replacedCount: 3,
+    });
+    expect(replaceAllFindMatches('a b a', 'a', '$&+$1')).toEqual({
+      text: '$&+$1 b $&+$1',
+      replacedCount: 2,
+    });
+    expect(replaceAllFindMatches('foo bar foo', 'foo', '')).toEqual({
+      text: ' bar ',
+      replacedCount: 2,
+    });
+    expect(replaceAllFindMatches('hello', 'missing', 'x')).toEqual({
+      text: 'hello',
+      replacedCount: 0,
+    });
   });
 });
 

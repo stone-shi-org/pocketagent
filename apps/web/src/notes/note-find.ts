@@ -66,6 +66,96 @@ export function stepFindMatchIndex(
 }
 
 /**
+ * Finds the index of the first match starting at or after `offset`, wrapping
+ * around to `0` when all remaining matches precede `offset`. Returns `-1` when
+ * `matches` is empty.
+ *
+ * Used after replacing a match so self-containing replacements (e.g. replacing
+ * `foo` with `foobar`) advance past the inserted text instead of re-selecting it.
+ */
+export function findNextMatchIndexAfter(
+  matches: readonly FindTextMatch[],
+  offset: number,
+): number {
+  if (matches.length === 0) return -1;
+  for (let i = 0; i < matches.length; i++) {
+    if (matches[i]!.from >= offset) return i;
+  }
+  return 0;
+}
+
+export interface ReplaceSingleResult {
+  text: string;
+  replaced: boolean;
+  /** Offset right after the inserted replacement text (for cursor/scroll placement). */
+  replacedEnd: number;
+  nextMatchCount: number;
+  nextActiveIndex: number;
+}
+
+/**
+ * Replaces the active case-insensitive occurrence of `query` in `text` with
+ * `replacement` (treated literally, with no `$` replacement patterns) and
+ * computes the next active match index.
+ */
+export function replaceFindMatchAt(
+  text: string,
+  query: string,
+  activeIndex: number,
+  replacement: string,
+  maxMatches = MAX_FIND_MATCHES,
+): ReplaceSingleResult {
+  const matches = findTextMatches(text, query, maxMatches);
+  if (matches.length === 0) {
+    return { text, replaced: false, replacedEnd: 0, nextMatchCount: 0, nextActiveIndex: -1 };
+  }
+  const idx = activeIndex >= 0 && activeIndex < matches.length ? activeIndex : 0;
+  const hit = matches[idx]!;
+  const nextText = text.slice(0, hit.from) + replacement + text.slice(hit.to);
+  const replacedEnd = hit.from + replacement.length;
+  const remaining = findTextMatches(nextText, query, maxMatches);
+  const nextActiveIndex = findNextMatchIndexAfter(remaining, replacedEnd);
+  return {
+    text: nextText,
+    replaced: true,
+    replacedEnd,
+    nextMatchCount: remaining.length,
+    nextActiveIndex,
+  };
+}
+
+export interface ReplaceAllResult {
+  text: string;
+  replacedCount: number;
+}
+
+/**
+ * Replaces every non-overlapping case-insensitive occurrence of `query` in
+ * `text` with `replacement` (treated literally, without regex or `$` patterns).
+ */
+export function replaceAllFindMatches(
+  text: string,
+  query: string,
+  replacement: string,
+): ReplaceAllResult {
+  const matches = findTextMatches(text, query, Number.POSITIVE_INFINITY);
+  if (matches.length === 0) {
+    return { text, replacedCount: 0 };
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const m of matches) {
+    parts.push(text.slice(cursor, m.from), replacement);
+    cursor = m.to;
+  }
+  parts.push(text.slice(cursor));
+  return {
+    text: parts.join(''),
+    replacedCount: matches.length,
+  };
+}
+
+/**
  * Unwraps all `<mark data-pa-note-find="1">` nodes inside `root` and rejoins
  * split sibling text nodes so Read mode's DOM returns to its clean state.
  */

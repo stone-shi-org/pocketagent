@@ -44,7 +44,7 @@ export interface MindMapCanvasProps {
   /** Node ID requested to auto-select & start inline editing after insertion. */
   pendingEditNodeId?: string | null;
   onPendingEditHandled?: () => void;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onRenameNode?: (nodeId: string, newText: string) => void;
   onAddSibling?: (nodeId: string) => void;
   onAddChild?: (nodeId: string) => void;
@@ -597,7 +597,7 @@ export function MindMapCanvas({
       e.preventDefault();
       e.stopPropagation();
       const heading = anchor.getAttribute('data-note-heading') || undefined;
-      onNavigateNote?.(notePath, heading);
+      onNavigateNote?.(notePath, heading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
       return;
     }
 

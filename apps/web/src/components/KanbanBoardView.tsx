@@ -659,7 +659,7 @@ export default function KanbanBoardView({
     const targetPath = link.getAttribute('data-note-path');
     const heading = link.getAttribute('data-note-heading') ?? undefined;
     if (targetPath && onNavigateNote) {
-      onNavigateNote(targetPath, heading);
+      onNavigateNote(targetPath, heading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
     }
   };
 

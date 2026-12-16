@@ -131,7 +131,7 @@ export interface InkNotebookPageSurfaceProps {
   textColor?: string;
   /** PA-299: Vault context so Markdown text boxes resolve [[wikilinks]] and #tags. */
   noteRenderContext?: NoteRenderContext | null;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   touchDraw: boolean;
   /** True only when zoomed in (`zoom > 1`), preventing accidental horizontal pan at 100% zoom. */
   allowHorizontalPan?: boolean;
@@ -1640,7 +1640,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
     const targetPath = link.getAttribute('data-note-path');
     const heading = link.getAttribute('data-note-heading') ?? undefined;
     if (targetPath && onNavigateNote) {
-      onNavigateNote(targetPath, heading);
+      onNavigateNote(targetPath, heading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
     }
   };
 

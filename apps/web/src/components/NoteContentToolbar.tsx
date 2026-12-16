@@ -46,6 +46,26 @@ export interface NoteContentToolbarProps {
   onFindClear: () => void;
   /** Optional ref to the search input so Ctrl/Cmd+F can focus it. */
   findInputRef?: RefObject<HTMLInputElement> | MutableRefObject<HTMLInputElement | null>;
+  /** Whether the in-note find-and-replace bar is expanded. */
+  replaceOpen?: boolean;
+  /** Whether replacing is allowed for the active note (hidden when false/unset). */
+  canReplace?: boolean;
+  /** Current replacement text. */
+  replaceText?: string;
+  /** Optional transient status label after replacing (e.g. "Replaced 3"). */
+  replaceStatus?: string | null;
+  /** Toggles the replace bar from the small button next to Find in note. */
+  onToggleReplace?: () => void;
+  /** Closes the replace bar (e.g. Escape or close button). */
+  onCloseReplace?: () => void;
+  /** Called when the replacement input text changes. */
+  onReplaceTextChange?: (value: string) => void;
+  /** Replaces the currently active match and advances to the next one. */
+  onReplaceOne?: () => void;
+  /** Replaces all matches of `findQuery` in the active note. */
+  onReplaceAll?: () => void;
+  /** Optional ref to the replacement input so Cmd/Ctrl+R can focus it. */
+  replaceInputRef?: RefObject<HTMLInputElement> | MutableRefObject<HTMLInputElement | null>;
   /** PA-297: Optional Sticker tray toggle for inline `![[x.svg|48]]` inserts in text notes. */
   stickerTrayOpen?: boolean;
   onToggleStickerTray?: () => void;
@@ -70,6 +90,16 @@ export function NoteContentToolbar({
   onFindPrev,
   onFindClear,
   findInputRef,
+  replaceOpen = false,
+  canReplace = false,
+  replaceText = '',
+  replaceStatus = null,
+  onToggleReplace,
+  onCloseReplace,
+  onReplaceTextChange,
+  onReplaceOne,
+  onReplaceAll,
+  replaceInputRef,
   stickerTrayOpen = false,
   onToggleStickerTray,
 }: NoteContentToolbarProps): JSX.Element {
@@ -199,12 +229,37 @@ export function NoteContentToolbar({
         e.preventDefault();
         if (findQuery.length > 0) {
           onFindClear();
+        } else if (replaceOpen && onCloseReplace) {
+          onCloseReplace();
         } else {
           e.currentTarget.blur();
         }
       }
     },
-    [findMatchCount, findQuery, onFindNext, onFindPrev, onFindClear],
+    [findMatchCount, findQuery, onFindNext, onFindPrev, onFindClear, replaceOpen, onCloseReplace],
+  );
+
+  const handleReplaceKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (findMatchCount > 0 && findQuery.trim().length > 0) {
+          if (e.metaKey || e.ctrlKey || e.altKey) {
+            onReplaceAll?.();
+          } else {
+            onReplaceOne?.();
+          }
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        if (onCloseReplace) {
+          onCloseReplace();
+        } else {
+          e.currentTarget.blur();
+        }
+      }
+    },
+    [findMatchCount, findQuery, onReplaceOne, onReplaceAll, onCloseReplace],
   );
 
   const hasActiveQuery = findQuery.trim().length > 0;
@@ -215,13 +270,17 @@ export function NoteContentToolbar({
         ? activeHeading.text
         : 'Headings';
 
+  const showReplaceRow = Boolean(canReplace && replaceOpen && onReplaceTextChange);
+  const canExecuteReplace = Boolean(canReplace && hasActiveQuery && findMatchCount > 0);
+
   return (
     <div
-      className="notes-content-toolbar"
+      className={`notes-content-toolbar${showReplaceRow ? ' has-replace' : ''}`}
       role="toolbar"
       aria-label="Note tools"
       data-testid="notes-content-toolbar"
     >
+      <div className="notes-content-toolbar-main">
       <div className="notes-content-toolbar-heading-group">
         <div ref={anchorRef} className="notes-content-toolbar-heading-anchor">
           <button
@@ -395,6 +454,19 @@ export function NoteContentToolbar({
           >
             <Icon name="chevron-down" size={13} />
           </button>
+          {canReplace && onToggleReplace && (
+            <button
+              type="button"
+              className={`notes-nav-btn notes-content-toolbar-step-btn notes-content-toolbar-replace-toggle${replaceOpen ? ' active' : ''}`}
+              aria-label={replaceOpen ? 'Hide find and replace' : 'Find and replace'}
+              aria-pressed={replaceOpen}
+              title={replaceOpen ? 'Hide replace (Esc)' : 'Find and replace (⌘R / Ctrl+R)'}
+              data-testid="notes-toolbar-replace-toggle"
+              onClick={onToggleReplace}
+            >
+              <Icon name="arrow-left-right" size={13} />
+            </button>
+          )}
         </div>
         {onToggleStickerTray && (
           <button
@@ -410,6 +482,85 @@ export function NoteContentToolbar({
           </button>
         )}
       </div>
+      </div>
+      {showReplaceRow && (
+        <div
+          className="notes-content-toolbar-replace-row"
+          data-testid="notes-toolbar-replace-row"
+        >
+          <div className="notes-content-toolbar-replace-group">
+            <div className="notes-content-toolbar-find-field notes-content-toolbar-replace-field">
+              <Icon name="arrow-left-right" size={13} className="notes-content-toolbar-find-icon" />
+              <input
+                ref={replaceInputRef}
+                type="text"
+                className="notes-content-toolbar-find-input"
+                value={replaceText}
+                onChange={(e) => onReplaceTextChange?.(e.target.value)}
+                onKeyDown={handleReplaceKeyDown}
+                placeholder="Replace with…"
+                aria-label="Replace with"
+                data-testid="notes-toolbar-replace-input"
+              />
+              {replaceText.length > 0 && (
+                <button
+                  type="button"
+                  className="notes-content-toolbar-find-clear"
+                  onClick={() => onReplaceTextChange?.('')}
+                  aria-label="Clear replacement"
+                  title="Clear replacement"
+                  data-testid="notes-toolbar-replace-clear"
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              )}
+            </div>
+            {replaceStatus && (
+              <span
+                className="notes-content-toolbar-replace-status"
+                aria-live="polite"
+                data-testid="notes-toolbar-replace-status"
+              >
+                {replaceStatus}
+              </span>
+            )}
+            <div className="notes-content-toolbar-replace-actions" role="group" aria-label="Replace actions">
+              <button
+                type="button"
+                className="notes-btn small notes-content-toolbar-replace-btn"
+                disabled={!canExecuteReplace}
+                onClick={() => onReplaceOne?.()}
+                title="Replace current match (Enter)"
+                data-testid="notes-toolbar-replace-one"
+              >
+                Replace
+              </button>
+              <button
+                type="button"
+                className="notes-btn small notes-content-toolbar-replace-btn"
+                disabled={!canExecuteReplace}
+                onClick={() => onReplaceAll?.()}
+                title="Replace all matches (⌘↵ / Ctrl+Enter)"
+                data-testid="notes-toolbar-replace-all"
+              >
+                All
+              </button>
+              {onCloseReplace && (
+                <button
+                  type="button"
+                  className="notes-nav-btn notes-content-toolbar-step-btn"
+                  onClick={onCloseReplace}
+                  aria-label="Close replace"
+                  title="Close replace (Esc)"
+                  data-testid="notes-toolbar-replace-close"
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -86,7 +86,7 @@ export interface JsonCanvasRendererProps {
   onLoadFilePreview?: (relPath: string) => Promise<string | null>;
   /** Resolves an inline vault download URL for image file nodes & group backgrounds. */
   resolveDownloadUrl: (relPath: string, inline?: boolean) => string;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onChangeDocument?: (next: CanvasDocument) => void;
   /** Optional click handler when `mode === 'static'` (e.g. dashboard widget open). */
   onOpenCanvas?: () => void;
@@ -958,7 +958,7 @@ export function JsonCanvasRenderer({
       if (targetPath && onNavigateNote) {
         e.preventDefault();
         e.stopPropagation();
-        onNavigateNote(targetPath, heading);
+        onNavigateNote(targetPath, heading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
       }
     },
     [onNavigateNote],

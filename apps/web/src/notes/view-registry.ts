@@ -38,7 +38,7 @@ export interface NoteViewComponentProps {
   onNoteSaved?: (saved: { content: string; version: string }) => void;
   /** PA-206: Reloads the active note from disk (e.g. after conflict or quick task capture). */
   onReloadNote?: () => Promise<void>;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onShowMarkdown?: () => void;
   onShowSource?: () => void;
   /** PA-297 / PA-298: Optional initial page, date, or highlighted ink group deep link (`?page=3&highlight=g_...`). */
@@ -79,7 +79,7 @@ export interface BlockViewComponentProps {
   vaultConfig: VaultConfigResponse | null;
   /** Vault file entries for wikilink and relative link resolution inside custom block views. */
   entries?: readonly DocFileEntry[];
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
 }
 
 /**
@@ -98,7 +98,7 @@ export interface VirtualViewComponentProps {
   onVaultUpdated?: (next: NoteVaultInfo) => void;
   /** Optional callback to open the Git sync conflict resolution dialog from Vault Settings. */
   onOpenConflictDialog?: () => void;
-  onNavigateNote: (targetPath: string, heading?: string) => void;
+  onNavigateNote: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onRefreshTree?: () => Promise<void>;
   onApiError: (error: unknown) => void;
 }

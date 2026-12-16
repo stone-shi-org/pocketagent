@@ -549,7 +549,9 @@ export default function DashboardView({
     e.preventDefault();
     const targetPath = link.getAttribute('data-note-path');
     const targetHeading = link.getAttribute('data-note-heading') ?? undefined;
-    if (targetPath) onNavigateNote?.(targetPath, targetHeading);
+    if (targetPath) {
+      onNavigateNote?.(targetPath, targetHeading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
+    }
   };
 
   const markdownPaths = useMemo(

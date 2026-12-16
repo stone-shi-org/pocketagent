@@ -335,6 +335,20 @@ export function noteTabsReducer(state: NoteTabsState, action: NoteTabsAction): N
           ...(action.newTabId !== undefined ? { newTabId: action.newTabId } : {}),
         });
       }
+      // A pinned tab stays anchored to its pinned note; following a link from it
+      // opens the destination in a separate permanent tab with a fresh trail
+      // (no breadcrumb back to the pinned note).
+      if (active.pinned) {
+        if (active.path === action.path) return state;
+        return noteTabsReducer(state, {
+          type: 'openPermanent',
+          path: action.path,
+          ...(action.dirtyTabId !== undefined ? { dirtyTabId: action.dirtyTabId } : {}),
+          ...(action.now !== undefined ? { now: action.now } : {}),
+          ...(action.maxTabs !== undefined ? { maxTabs: action.maxTabs } : {}),
+          ...(action.newTabId !== undefined ? { newTabId: action.newTabId } : {}),
+        });
+      }
       const usedAt = nextUsedTimestamp(state.tabs, action.now);
       const nextHistory = pushNoteHistory(active.history, action.path);
       const nextTabs = state.tabs.map((tab) =>

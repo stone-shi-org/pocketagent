@@ -245,7 +245,7 @@ export interface RegisteredBlockViewHostProps {
   vaultConfig: VaultConfigResponse | null;
   entries?: readonly DocFileEntry[];
   fallbackMarkdownHtml: string;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
 }
 
 export function RegisteredBlockViewHost({
@@ -347,7 +347,7 @@ export interface NoteReadContentProps {
   onArticlePointerOut?: PointerEventHandler<HTMLElement>;
   onMouseUp?: MouseEventHandler<HTMLElement>;
   onKeyUp?: KeyboardEventHandler<HTMLElement>;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
 }
 
 /**

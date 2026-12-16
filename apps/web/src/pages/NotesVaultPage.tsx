@@ -159,6 +159,8 @@ import {
   applyReadModeFindHighlights,
   clearReadModeFindHighlights,
   findTextMatches,
+  replaceAllFindMatches,
+  replaceFindMatchAt,
   setActiveReadModeFindMatch,
   stepFindMatchIndex,
 } from '../notes/note-find.js';
@@ -795,6 +797,25 @@ export function NotesVaultPage({
   const noteFindInputRef = useRef<HTMLInputElement | null>(null);
   const lastFindQueryRef = useRef('');
   const showNoteToolbarRef = useRef(false);
+  const canReplaceNoteRef = useRef(false);
+  const [noteReplaceOpen, setNoteReplaceOpen] = useState(false);
+  const noteReplaceOpenRef = useRef(false);
+  noteReplaceOpenRef.current = noteReplaceOpen;
+  const [noteReplaceText, setNoteReplaceText] = useState('');
+  const noteReplaceTextRef = useRef('');
+  noteReplaceTextRef.current = noteReplaceText;
+  const [noteReplaceStatus, setNoteReplaceStatus] = useState<string | null>(null);
+  const noteReplaceStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noteReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const openNoteReplaceRef = useRef<() => void>(() => undefined);
+
+  useEffect(() => {
+    return () => {
+      if (noteReplaceStatusTimerRef.current !== null) {
+        clearTimeout(noteReplaceStatusTimerRef.current);
+      }
+    };
+  }, []);
 
   const focusNoteFindInput = useCallback(() => {
     const input = noteFindInputRef.current;
@@ -3598,6 +3619,18 @@ export function NotesVaultPage({
           e.preventDefault();
           focusNoteFindInput();
         }
+      } else if (
+        keyLower === 'r' &&
+        !e.shiftKey &&
+        !e.altKey &&
+        showNoteToolbarRef.current &&
+        canReplaceNoteRef.current
+      ) {
+        const targetEl = e.target as HTMLElement | null;
+        if (!targetEl?.closest('.vault-chat-panel, .notes-floating-chat, [role="dialog"]')) {
+          e.preventDefault();
+          openNoteReplaceRef.current();
+        }
       } else if (keyLower === 's' && doc && hasEditorPane) {
         e.preventDefault();
         cancelDebounce();
@@ -3791,19 +3824,29 @@ export function NotesVaultPage({
 
   /**
    * Navigates via an in-note link / wikilink. Normal clicks navigate inside the
-   * current tab and extend its link trail; Ctrl/Cmd+click or middle-click on
-   * desktop opens a new permanent tab.
+   * current tab and extend its link trail; clicks from a pinned note or
+   * Ctrl/Cmd+click / middle-click open in a separate permanent tab with a fresh
+   * trail (no breadcrumb back to the source note).
    */
   const handleLinkNavigation = async (
     targetPath: string,
     heading?: string | null,
     opts?: { preserveMode?: boolean; newTab?: boolean },
   ): Promise<void> => {
-    if (isDesktopRef.current && opts?.newTab) {
+    const activeTab = noteTabsEnabledRef.current ? getActiveNoteTab(noteTabsStateRef.current) : null;
+    const isCurrentNotePinned = Boolean(
+      activeTab?.pinned ||
+        (notePath && entriesRef.current.some((e) => !e.isDir && e.path === notePath && e.pinned)),
+    );
+    if (noteTabsEnabledRef.current && (opts?.newTab || isCurrentNotePinned)) {
+      if (targetPath === notePath) {
+        if (heading) scrollToHeadingInActiveNote(heading);
+        return;
+      }
       await openNoteDirect(targetPath, {
         mode: 'permanent',
         ...(heading !== undefined ? { heading } : {}),
-        ...(opts.preserveMode !== undefined ? { preserveMode: opts.preserveMode } : {}),
+        ...(opts?.preserveMode !== undefined ? { preserveMode: opts.preserveMode } : {}),
       });
       return;
     }
@@ -3816,7 +3859,7 @@ export function NotesVaultPage({
       if (!opts?.preserveMode) {
         setMode('read');
       }
-      if (isDesktopRef.current) {
+      if (noteTabsEnabledRef.current) {
         applyNoteTabsAction({
           type: 'navigateLink',
           path: targetPath,
@@ -5973,11 +6016,14 @@ export function NotesVaultPage({
     ta.scrollTop = targetTop;
   }, []);
 
-  // Reset in-note search when switching to a different note tab.
+  // Reset in-note search and replace state when switching to a different note tab.
   useEffect(() => {
     setNoteFindQuery('');
     setNoteFindMatchCount(0);
     setNoteFindActiveIndex(-1);
+    setNoteReplaceOpen(false);
+    setNoteReplaceText('');
+    setNoteReplaceStatus(null);
     lastFindQueryRef.current = '';
   }, [doc?.path]);
 
@@ -6071,6 +6117,7 @@ export function NotesVaultPage({
 
   const handleNoteFindQueryChange = useCallback((nextQuery: string) => {
     setNoteFindQuery(nextQuery);
+    setNoteReplaceStatus(null);
     if (!nextQuery.trim()) {
       setNoteFindMatchCount(0);
       setNoteFindActiveIndex(-1);
@@ -6083,6 +6130,7 @@ export function NotesVaultPage({
     setNoteFindQuery('');
     setNoteFindMatchCount(0);
     setNoteFindActiveIndex(-1);
+    setNoteReplaceStatus(null);
   }, []);
 
   const handleNoteFindStep = useCallback(
@@ -6119,6 +6167,117 @@ export function NotesVaultPage({
 
   const handleNoteFindNext = useCallback(() => handleNoteFindStep(1), [handleNoteFindStep]);
   const handleNoteFindPrev = useCallback(() => handleNoteFindStep(-1), [handleNoteFindStep]);
+
+  const flashNoteReplaceStatus = useCallback((message: string) => {
+    if (noteReplaceStatusTimerRef.current !== null) {
+      clearTimeout(noteReplaceStatusTimerRef.current);
+    }
+    setNoteReplaceStatus(message);
+    noteReplaceStatusTimerRef.current = setTimeout(() => {
+      noteReplaceStatusTimerRef.current = null;
+      setNoteReplaceStatus(null);
+    }, 2600);
+  }, []);
+
+  const openNoteReplace = useCallback(() => {
+    if (!canReplaceNoteRef.current) return;
+    setNoteReplaceOpen(true);
+    setNoteReplaceStatus(null);
+    // Replacing requires an editable surface so match offsets match raw Markdown
+    // 1:1 and CodeMirror undo/redo stays intact. Passing no `fromKeyboard` keeps
+    // focus on the toolbar input instead of stealing it into the editor.
+    if (!hasEditorPaneRef.current && doc && isEditableNotePath(doc.path)) {
+      void handleSelectMode(lastEditModeRef.current);
+    }
+    requestAnimationFrame(() => {
+      const targetInput = noteFindQueryRef.current.trim()
+        ? noteReplaceInputRef.current
+        : noteFindInputRef.current;
+      if (targetInput) {
+        targetInput.focus();
+        targetInput.select();
+      }
+    });
+  }, [doc, handleSelectMode]);
+  openNoteReplaceRef.current = openNoteReplace;
+
+  const handleCloseNoteReplace = useCallback(() => {
+    setNoteReplaceOpen(false);
+    setNoteReplaceStatus(null);
+    if (isDesktopRef.current && cmEditorRef.current) {
+      cmEditorRef.current.focus();
+    } else if (editorTextareaRef.current) {
+      editorTextareaRef.current.focus();
+    }
+  }, []);
+
+  const handleToggleNoteReplace = useCallback(() => {
+    if (noteReplaceOpenRef.current) {
+      handleCloseNoteReplace();
+    } else {
+      openNoteReplace();
+    }
+  }, [handleCloseNoteReplace, openNoteReplace]);
+
+  const handleNoteReplaceTextChange = useCallback((nextValue: string) => {
+    setNoteReplaceText(nextValue);
+    setNoteReplaceStatus(null);
+  }, []);
+
+  const handleNoteReplaceOne = useCallback(() => {
+    if (!canReplaceNoteRef.current) return;
+    const query = noteFindQueryRef.current;
+    if (!query.trim()) return;
+    const replacement = noteReplaceTextRef.current;
+
+    if (isDesktopRef.current && cmEditorRef.current) {
+      const res = cmEditorRef.current.replaceFindMatch(noteFindActiveIndexRef.current, replacement);
+      setNoteFindMatchCount(res.nextMatchCount);
+      setNoteFindActiveIndex(res.nextActiveIndex);
+      if (res.replaced) {
+        flashNoteReplaceStatus('Replaced 1');
+      }
+      return;
+    }
+
+    const res = replaceFindMatchAt(
+      draftRef.current,
+      query,
+      noteFindActiveIndexRef.current,
+      replacement,
+    );
+    if (!res.replaced) return;
+    handleDraftChange(res.text);
+    setNoteFindMatchCount(res.nextMatchCount);
+    setNoteFindActiveIndex(res.nextActiveIndex);
+    const nextMatches = findTextMatches(res.text, query);
+    const nextHit = res.nextActiveIndex >= 0 ? nextMatches[res.nextActiveIndex] : null;
+    scrollPlainTextareaToOffset(nextHit ? nextHit.from : res.replacedEnd);
+    flashNoteReplaceStatus('Replaced 1');
+  }, [flashNoteReplaceStatus, scrollPlainTextareaToOffset]);
+
+  const handleNoteReplaceAll = useCallback(() => {
+    if (!canReplaceNoteRef.current) return;
+    const query = noteFindQueryRef.current;
+    if (!query.trim()) return;
+    const replacement = noteReplaceTextRef.current;
+
+    if (isDesktopRef.current && cmEditorRef.current) {
+      const replacedCount = cmEditorRef.current.replaceAllFindMatches(query, replacement);
+      if (replacedCount > 0) {
+        flashNoteReplaceStatus(`Replaced ${replacedCount}`);
+      }
+      return;
+    }
+
+    const res = replaceAllFindMatches(draftRef.current, query, replacement);
+    if (res.replacedCount === 0) return;
+    handleDraftChange(res.text);
+    const remaining = findTextMatches(res.text, query);
+    setNoteFindMatchCount(remaining.length);
+    setNoteFindActiveIndex(remaining.length > 0 ? 0 : -1);
+    flashNoteReplaceStatus(`Replaced ${res.replacedCount}`);
+  }, [flashNoteReplaceStatus]);
 
   const handleChangeOutlineMode = useCallback(
     (nextMode: OutlineDockMode) => {
@@ -6431,6 +6590,8 @@ export function NotesVaultPage({
     !inkBreakout && doc && !loadingNote && !matchedVirtualView && (hasEditorPane || isMarkdownReadView),
   );
   showNoteToolbarRef.current = showNoteToolbar;
+  const canReplaceNote = Boolean(showNoteToolbar && doc && isEditableNotePath(doc.path));
+  canReplaceNoteRef.current = canReplaceNote;
   const showStatusBar = inkBreakout
     ? Boolean(notePath || watcherStatus)
     : !(breakout && isDesktop && breakoutLayout.zen) &&
@@ -7695,6 +7856,16 @@ export function NotesVaultPage({
                 onFindPrev={handleNoteFindPrev}
                 onFindClear={handleNoteFindClear}
                 findInputRef={noteFindInputRef}
+                canReplace={canReplaceNote}
+                replaceOpen={noteReplaceOpen}
+                replaceText={noteReplaceText}
+                replaceStatus={noteReplaceStatus}
+                onToggleReplace={handleToggleNoteReplace}
+                onCloseReplace={handleCloseNoteReplace}
+                onReplaceTextChange={handleNoteReplaceTextChange}
+                onReplaceOne={handleNoteReplaceOne}
+                onReplaceAll={handleNoteReplaceAll}
+                replaceInputRef={noteReplaceInputRef}
                 stickerTrayOpen={textStickerTrayOpen}
                 onToggleStickerTray={
                   doc && !isInkNotebookPath(doc.path)
@@ -7950,7 +8121,7 @@ export function NotesVaultPage({
                     }
                   },
                   onOpenConflictDialog: () => setConflictDialogOpen(true),
-                  onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
+                  onNavigateNote: (target, heading, opts) => void handleLinkNavigation(target, heading, opts),
                   onRefreshTree: async () => {
                     await loadTree();
                     emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
@@ -8046,7 +8217,7 @@ export function NotesVaultPage({
                         onReloadNote: async () => {
                           await reloadActiveNoteInPlace(doc.path, true);
                         },
-                        onNavigateNote: (target, heading) => void handleLinkNavigation(target, heading),
+                        onNavigateNote: (target, heading, opts) => void handleLinkNavigation(target, heading, opts),
                         initialDate:
                           pendingNotebookJump && pendingNotebookJump.notebookPath === doc.path
                             ? pendingNotebookJump.date
@@ -8207,7 +8378,7 @@ export function NotesVaultPage({
                           onArticlePointerOut={noteAnnotations.handleMarkPointerOut}
                           onMouseUp={captureArticleSelection}
                           onKeyUp={captureArticleSelection}
-                          onNavigateNote={(target, heading) => void handleLinkNavigation(target, heading)}
+                          onNavigateNote={(target, heading, opts) => void handleLinkNavigation(target, heading, opts)}
                         />
                         {diagramTargets.map((target) => {
                           const diagramAnn = diagramAnnotationByTargetRef.get(target.targetRef) ?? null;
@@ -8535,6 +8706,7 @@ export function NotesVaultPage({
                         : {})}
                       onToggleOutline={toggleOutline}
                       onFindInNote={focusNoteFindInput}
+                      onReplaceInNote={openNoteReplace}
                       findQuery={noteFindQuery}
                       findActiveIndex={noteFindActiveIndex}
                       onFindMatchesChange={handleCmFindMatchesChange}

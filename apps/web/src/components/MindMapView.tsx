@@ -315,7 +315,11 @@ export default function MindMapView({
     const notePath = anchor.getAttribute('data-note-path');
     if (notePath) {
       e.preventDefault();
-      onNavigateNote?.(notePath, anchor.getAttribute('data-note-heading') || undefined);
+      onNavigateNote?.(
+        notePath,
+        anchor.getAttribute('data-note-heading') || undefined,
+        e.metaKey || e.ctrlKey ? { newTab: true } : undefined,
+      );
       return;
     }
     const createTarget = anchor.getAttribute('data-note-create');

@@ -276,4 +276,37 @@ describe('note-tabs reducer (PA-248)', () => {
     const again = noteTabsReducer(state, { type: 'syncNotePins', pins: new Map([['A.md', true]]) });
     expect(again).toBe(state);
   });
+
+  it('opens a new permanent tab without breadcrumbs when following a link from a pinned note', () => {
+    let state = emptyNoteTabsState();
+    state = noteTabsReducer(state, { type: 'openPermanent', path: 'Dashboard.md', newTabId: 'pin1', now: 1 });
+    state = noteTabsReducer(state, { type: 'setPinned', id: 'pin1', pinned: true });
+
+    // Following a link from the pinned note leaves the pinned tab untouched and opens a new tab with no trail back
+    state = noteTabsReducer(state, { type: 'navigateLink', path: 'Project.md', newTabId: 't2', now: 2 });
+    expect(state.tabs.map((t) => [t.id, t.path, Boolean(t.pinned)])).toEqual([
+      ['pin1', 'Dashboard.md', true],
+      ['t2', 'Project.md', false],
+    ]);
+    expect(state.activeTabId).toBe('t2');
+    expect(getActiveNoteTab(state)?.history).toEqual({ entries: ['Project.md'], index: 0 });
+    expect(state.tabs[0]?.history).toEqual({ entries: ['Dashboard.md'], index: 0 });
+
+    // Subsequent link click inside the new unpinned tab navigates in place with its own trail (still never pointing back to Dashboard.md)
+    state = noteTabsReducer(state, { type: 'navigateLink', path: 'Detail.md', now: 3 });
+    expect(state.activeTabId).toBe('t2');
+    expect(getActiveNoteTab(state)?.history).toEqual({ entries: ['Project.md', 'Detail.md'], index: 1 });
+
+    // Returning to the pinned tab and clicking a link to an already-open tab focuses it without mutating the pinned tab
+    state = noteTabsReducer(state, { type: 'select', id: 'pin1', now: 4 });
+    state = noteTabsReducer(state, { type: 'navigateLink', path: 'Detail.md', now: 5 });
+    expect(state.activeTabId).toBe('t2');
+    expect(state.tabs[0]?.path).toBe('Dashboard.md');
+    expect(state.tabs[0]?.pinned).toBe(true);
+
+    // Same-note link on a pinned tab is a no-op (no duplicate tab)
+    state = noteTabsReducer(state, { type: 'select', id: 'pin1', now: 6 });
+    const afterSelf = noteTabsReducer(state, { type: 'navigateLink', path: 'Dashboard.md', now: 7 });
+    expect(afterSelf).toBe(state);
+  });
 });

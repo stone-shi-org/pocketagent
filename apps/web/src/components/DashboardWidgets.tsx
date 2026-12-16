@@ -76,7 +76,7 @@ export interface DashboardWidgetSharedContext {
   vault?: NoteVaultInfo | null;
   iconsData?: VaultIconsResponse | null;
   refreshNonce?: number;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onShowSource?: () => void;
 }
 
@@ -199,7 +199,7 @@ export interface TasksWidgetBodyProps {
   dailyHeading?: string;
   vault?: NoteVaultInfo | null;
   refreshNonce?: number;
-  onNavigateNote?: (targetPath: string, heading?: string) => void;
+  onNavigateNote?: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
 }
 
 export function TasksWidgetBody({
@@ -1443,7 +1443,9 @@ function NoteWidgetBody({
     e.preventDefault();
     const targetPath = link.getAttribute('data-note-path');
     const targetHeading = link.getAttribute('data-note-heading') ?? undefined;
-    if (targetPath) ctx.onNavigateNote?.(targetPath, targetHeading);
+    if (targetPath) {
+      ctx.onNavigateNote?.(targetPath, targetHeading, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
+    }
   };
 
   if (!resolvedPath) {

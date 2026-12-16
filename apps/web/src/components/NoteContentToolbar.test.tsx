@@ -133,4 +133,86 @@ describe('NoteContentToolbar', () => {
     expect(htmlNoMatches).toContain('0 / 0');
     expect(htmlNoMatches).toContain('is-empty');
   });
+
+  it('renders the small replace toggle button and expanded replace row controls', () => {
+    const closedHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery="foo"
+        findMatchCount={3}
+        findActiveIndex={0}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        canReplace
+        replaceOpen={false}
+        onToggleReplace={vi.fn()}
+        onReplaceTextChange={vi.fn()}
+      />,
+    );
+    expect(closedHtml).toContain('data-testid="notes-toolbar-replace-toggle"');
+    expect(closedHtml).toContain('aria-pressed="false"');
+    expect(closedHtml).not.toContain('data-testid="notes-toolbar-replace-row"');
+
+    const openHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery="foo"
+        findMatchCount={3}
+        findActiveIndex={0}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        canReplace
+        replaceOpen
+        replaceText="bar"
+        replaceStatus="Replaced 1"
+        onToggleReplace={vi.fn()}
+        onCloseReplace={vi.fn()}
+        onReplaceTextChange={vi.fn()}
+        onReplaceOne={vi.fn()}
+        onReplaceAll={vi.fn()}
+      />,
+    );
+    expect(openHtml).toContain('aria-pressed="true"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-row"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-input"');
+    expect(openHtml).toContain('value="bar"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-clear"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-status"');
+    expect(openHtml).toContain('Replaced 1');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-one"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-all"');
+    expect(openHtml).toContain('data-testid="notes-toolbar-replace-close"');
+
+    const disabledReplaceHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery="missing"
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        canReplace
+        replaceOpen
+        replaceText="bar"
+        onToggleReplace={vi.fn()}
+        onReplaceTextChange={vi.fn()}
+        onReplaceOne={vi.fn()}
+        onReplaceAll={vi.fn()}
+      />,
+    );
+    expect(disabledReplaceHtml).toContain('disabled="" title="Replace current match (Enter)" data-testid="notes-toolbar-replace-one"');
+    expect(disabledReplaceHtml).toContain('disabled="" title="Replace all matches (⌘↵ / Ctrl+Enter)" data-testid="notes-toolbar-replace-all"');
+  });
 });
