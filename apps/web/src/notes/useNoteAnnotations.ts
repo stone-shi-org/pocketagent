@@ -223,6 +223,8 @@ export interface UseNoteAnnotationsOptions {
   mode: 'read' | 'live' | 'source';
   /** True when the Read article DOM is mounted (single Read mode OR Split view). Defaults to `mode === 'read'`. */
   readPaneMounted?: boolean;
+  /** Changes whenever the Read `<article>` remounts across layout transitions (e.g. Read ↔ Split) with identical HTML. */
+  readPaneInstanceKey?: string | boolean;
   /** True when Read mode is showing the Markdown article (not a custom view like Canvas/Excalidraw). */
   isMarkdownReadView: boolean;
   /** True on desktop where Live/Source uses CodeMirror 6 with live annotation decorations. */
@@ -354,6 +356,7 @@ export function useNoteAnnotations({
   notePath,
   mode,
   readPaneMounted = mode === 'read',
+  readPaneInstanceKey,
   isMarkdownReadView,
   isDesktop = true,
   renderedHtml,
@@ -744,7 +747,7 @@ export function useNoteAnnotations({
     return () => {
       unwrapAnnotations(el);
     };
-  }, [articleRef, readPaneMounted, isMarkdownReadView, notePath, renderedHtml, domStructureKey, annotationsVisible]);
+  }, [articleRef, readPaneMounted, readPaneInstanceKey, isMarkdownReadView, notePath, renderedHtml, domStructureKey, annotationsVisible]);
 
   const toggleAnnotationsVisible = useCallback(() => {
     setAnnotationsVisible((prev) => {

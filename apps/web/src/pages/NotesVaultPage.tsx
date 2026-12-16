@@ -5063,7 +5063,19 @@ export function NotesVaultPage({
     [],
   );
 
+  const matchedVirtualView = useMemo(
+    () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
+    [notePath],
+  );
   const isMarkdownReadView = Boolean(doc && (!matchedNoteView || customViewBypass));
+  // Standalone Read mode and Split view mount `<article>` at different tree positions
+  // (direct vs. inside `<NoteSplitView>`). Changing `isSplitActive` / `loadingNote` /
+  // `matchedVirtualView` replaces the `<article>` DOM node even when `hasReadPane`
+  // stays true and `renderedHtml` is unchanged, so DOM hydrators must key on this.
+  const readPaneHydrationEnabled = Boolean(
+    hasReadPane && isMarkdownReadView && !loadingNote && !matchedVirtualView,
+  );
+  const readPaneInstanceKey = `${isSplitActive ? 'split' : 'single'}:${loadingNote ? '1' : '0'}:${matchedVirtualView ? '1' : '0'}`;
   const noteAnnotations = useNoteAnnotations({
     api,
     hostId: storageHostId,
@@ -5071,6 +5083,7 @@ export function NotesVaultPage({
     notePath: doc?.path ?? null,
     mode: annotationMode,
     readPaneMounted: hasReadPane,
+    readPaneInstanceKey,
     isMarkdownReadView,
     isDesktop,
     renderedHtml,
@@ -5334,7 +5347,7 @@ export function NotesVaultPage({
       window.removeEventListener('resize', onLayout);
       ro?.disconnect();
     };
-  }, [mode, isMarkdownReadView, doc, renderedHtml, noteAnnotations.inlineHosts.length, measureDiagramTargets]);
+  }, [mode, hasReadPane, isSplitActive, isMarkdownReadView, loadingNote, doc, renderedHtml, noteAnnotations.inlineHosts.length, measureDiagramTargets]);
 
   const activeInkCanvasTool: InkCanvasTool = inkTool === 'text_highlighter' ? 'pen' : inkTool;
   const activeInkStrokeWidth =
@@ -5668,17 +5681,25 @@ export function NotesVaultPage({
   ]);
 
   useEffect(() => {
-    if (!hasReadPane) return;
+    if (!readPaneHydrationEnabled) return;
     enhanceCodeBlocks(articleRef.current);
-  }, [renderedHtml, hasReadPane]);
+  }, [renderedHtml, readPaneHydrationEnabled, readPaneInstanceKey]);
 
-  useMermaidHydration(articleRef, [renderedHtml, hasReadPane], { enabled: hasReadPane });
-  useExcalidrawEmbedHydration(articleRef, [renderedHtml, hasReadPane], {
-    enabled: hasReadPane,
-    entries,
-    embeddedNotes,
-    resolveDownloadUrl: resolveVaultDownloadUrl,
-  });
+  useMermaidHydration(
+    articleRef,
+    [renderedHtml, readPaneHydrationEnabled, readPaneInstanceKey],
+    { enabled: readPaneHydrationEnabled },
+  );
+  useExcalidrawEmbedHydration(
+    articleRef,
+    [renderedHtml, readPaneHydrationEnabled, readPaneInstanceKey],
+    {
+      enabled: readPaneHydrationEnabled,
+      entries,
+      embeddedNotes,
+      resolveDownloadUrl: resolveVaultDownloadUrl,
+    },
+  );
 
   // PA-256: Restore Read-pane scroll position after switching from Live, Source, Phone Edit, or entering Split.
   useLayoutEffect(() => {
@@ -6389,11 +6410,6 @@ export function NotesVaultPage({
       emitVaultTreeChanged({ hostId: endpoint.id, vaultId });
     },
     [api, endpoint.id, handleDraftChange, iconPickerTarget, iconsData?.frontmatterFields, refreshIcons, reloadActiveNoteInPlace, vaultId],
-  );
-
-  const matchedVirtualView = useMemo(
-    () => (notePath ? defaultNoteViewRegistry.matchVirtualView(notePath) : null),
-    [notePath],
   );
 
   // PA-255: Keep `document.title` set to the active note name (falling back to
