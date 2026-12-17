@@ -13,6 +13,7 @@ import {
   plannerChatDotState,
   spliceFrontmatterIcon,
   type ChatDotState,
+  type DetectedBrowserQuestion,
   type DocFileEntry,
   type DocFilePreviewResponse,
   type DocTrashEntry,
@@ -69,8 +70,16 @@ import {
 } from '../components/NoteViewHost.js';
 import { VaultActionsMenu } from '../components/VaultActionsMenu.js';
 import { VaultBacklinksPanel } from '../components/VaultBacklinksPanel.js';
+import { DetectedQuestionChips } from '../components/DetectedQuestionChips.js';
 import { FloatingVaultChatPanel } from '../components/FloatingVaultChatPanel.js';
-import type { PendingInlineImageAttachment } from '../components/PromptBox.js';
+import type {
+  PendingInlineImageAttachment,
+  PendingQuestionPrompt,
+} from '../components/PromptBox.js';
+import {
+  buildDetectedQuestionAnswerPrompt,
+  useBrowserContext,
+} from '../hooks/useBrowserContext.js';
 import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
@@ -5245,6 +5254,12 @@ export function NotesVaultPage({
   const [pendingInkImage, setPendingInkImage] = useState<PendingInlineImageAttachment | null>(null);
   const pendingInkImageSeqRef = useRef(0);
 
+  // Browser Context & Audio Bridge (CoderPad.io live context + detected spoken questions)
+  const browserContext = useBrowserContext({ enabled: active, onApiError });
+  const [pendingQuestionPrompt, setPendingQuestionPrompt] =
+    useState<PendingQuestionPrompt | null>(null);
+  const pendingQuestionSeqRef = useRef(0);
+
   const handlePenDetected = useCallback(() => {
     if (!inkPencilOnlyManualRef.current) {
       setInkPencilOnly(true);
@@ -5606,6 +5621,48 @@ export function NotesVaultPage({
   const handleConsumePendingInkImage = useCallback((seq: number) => {
     setPendingInkImage((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
+
+  const handleAnswerDetectedQuestion = useCallback(
+    (question: DetectedBrowserQuestion) => {
+      flushDirtyDraftForChat();
+      const hasOpenNote = Boolean(doc?.path);
+      if (hasOpenNote) {
+        // Ensure the currently open note is attached when answering a detected question.
+        setNoteChipDismissed(false);
+      }
+      pendingQuestionSeqRef.current += 1;
+      setPendingQuestionPrompt({
+        seq: pendingQuestionSeqRef.current,
+        questionId: question.id,
+        prompt: buildDetectedQuestionAnswerPrompt(question, {
+          hasOpenNote,
+          coderpad: browserContext.coderpad,
+        }),
+      });
+      setChatPanelOpen(true);
+      void browserContext.dismissQuestion(question.id);
+    },
+    [flushDirtyDraftForChat, doc?.path, browserContext, setChatPanelOpen],
+  );
+
+  const handleDismissDetectedQuestion = useCallback(
+    (questionId: string) => {
+      void browserContext.dismissQuestion(questionId);
+    },
+    [browserContext],
+  );
+
+  const handleConsumePendingQuestionPrompt = useCallback((seq: number) => {
+    setPendingQuestionPrompt((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    const req = browserContext.pendingAnswerRequest;
+    if (!req) return;
+    browserContext.consumePendingAnswerRequest(req.seq);
+    handleAnswerDetectedQuestion(req.question);
+  }, [active, browserContext, handleAnswerDetectedQuestion]);
 
   const handleOpenInkInReadMode = useCallback(
     (ann: NoteAnnotation) => {
@@ -9041,6 +9098,12 @@ export function NotesVaultPage({
                 onFocusAnnotation={handleFocusAnnotationFromChat}
                 pendingInlineImage={pendingInkImage}
                 onConsumePendingInlineImage={handleConsumePendingInkImage}
+                coderpadContext={browserContext.coderpad}
+                detectedQuestions={browserContext.questions}
+                onAnswerDetectedQuestion={handleAnswerDetectedQuestion}
+                onDismissDetectedQuestion={handleDismissDetectedQuestion}
+                pendingQuestionPrompt={pendingQuestionPrompt}
+                onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
                 onClose={() => setChatPanelOpen(false)}
@@ -9326,6 +9389,12 @@ export function NotesVaultPage({
           onFocusAnnotation={handleFocusAnnotationFromChat}
           pendingInlineImage={pendingInkImage}
           onConsumePendingInlineImage={handleConsumePendingInkImage}
+          coderpadContext={browserContext.coderpad}
+          detectedQuestions={browserContext.questions}
+          onAnswerDetectedQuestion={handleAnswerDetectedQuestion}
+          onDismissDetectedQuestion={handleDismissDetectedQuestion}
+          pendingQuestionPrompt={pendingQuestionPrompt}
+          onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
           onTurnComplete={handleChatTurnComplete}
@@ -9334,6 +9403,21 @@ export function NotesVaultPage({
           onApiError={onApiError}
         />
       )}
+
+      {(breakout || !isDesktop) &&
+        !isChatPanelVisible &&
+        active &&
+        vault &&
+        browserContext.questions.length > 0 && (
+          <DetectedQuestionChips
+            questions={browserContext.questions}
+            coderpad={browserContext.coderpad}
+            hasOpenNote={Boolean(activeNoteContext.notePath && activeNoteContext.includeNotePath)}
+            variant="floating"
+            onAnswer={handleAnswerDetectedQuestion}
+            onDismiss={handleDismissDetectedQuestion}
+          />
+        )}
 
       {!isDesktop && isChatPanelVisible && vault && (
         <div
@@ -9363,6 +9447,12 @@ export function NotesVaultPage({
             onFocusAnnotation={handleFocusAnnotationFromChat}
             pendingInlineImage={pendingInkImage}
             onConsumePendingInlineImage={handleConsumePendingInkImage}
+            coderpadContext={browserContext.coderpad}
+            detectedQuestions={browserContext.questions}
+            onAnswerDetectedQuestion={handleAnswerDetectedQuestion}
+            onDismissDetectedQuestion={handleDismissDetectedQuestion}
+            pendingQuestionPrompt={pendingQuestionPrompt}
+            onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onClose={() => setChatPanelOpen(false)}

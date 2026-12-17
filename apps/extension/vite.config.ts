@@ -2,12 +2,13 @@ import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 
 /**
- * Primary Vite build for MV3 extension pages (`sidepanel.html`, `offscreen.html`)
- * and the ES-module service worker (`background.ts`).
+ * Primary Vite build for MV3 extension pages (`popup.html`, `offscreen.html`,
+ * `mic-permission.html`) and the ES-module service worker (`background.ts`).
  *
- * `content.ts` is bundled separately as a classic IIFE by `scripts/build.mjs`
- * because MV3 `chrome.scripting.executeScript` / `content_scripts` evaluate
- * content scripts as classic scripts where top-level ES `import` statements fail.
+ * `coderpad-probe.ts` (MAIN world) and `coderpad-content.ts` (ISOLATED world)
+ * are bundled separately as classic IIFEs by `scripts/build.mjs` because MV3
+ * `content_scripts` evaluate as classic scripts where top-level ES `import`
+ * statements fail.
  */
 export default defineConfig({
   root: __dirname,
@@ -20,7 +21,7 @@ export default defineConfig({
     target: 'es2022',
     rollupOptions: {
       input: {
-        sidepanel: resolve(__dirname, 'sidepanel.html'),
+        popup: resolve(__dirname, 'popup.html'),
         offscreen: resolve(__dirname, 'offscreen.html'),
         micPermission: resolve(__dirname, 'mic-permission.html'),
         background: resolve(__dirname, 'src/background.ts'),

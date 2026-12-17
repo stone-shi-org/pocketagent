@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PocketAgent Browser Context</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 360px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-size: 12px;
+        background: #0f172a;
+        color: #f8fafc;
+      }
+      .wrap {
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .title {
+        font-size: 13.5px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .pill {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #cbd5e1;
+      }
+      .pill.ok {
+        border-color: rgba(52, 211, 153, 0.5);
+        background: rgba(16, 185, 129, 0.16);
+        color: #6ee7b7;
+      }
+      .pill.rec {
+        border-color: rgba(248, 113, 113, 0.6);
+        background: rgba(220, 38, 38, 0.22);
+        color: #fca5a5;
+      }
+      .pill.err {
+        border-color: rgba(248, 113, 113, 0.6);
+        background: rgba(185, 28, 28, 0.22);
+        color: #fecaca;
+      }
+      .card {
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .card-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #e2e8f0;
+      }
+      .kv {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11.5px;
+        color: #94a3b8;
+      }
+      .kv strong,
+      .kv code,
+      .kv span:last-child {
+        color: #f1f5f9;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 210px;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        background: rgba(15, 23, 42, 0.6);
+        padding: 1px 5px;
+        border-radius: 4px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      input[type='text'] {
+        flex: 1 1 auto;
+        min-width: 0;
+        padding: 6px 8px;
+        border: 1px solid #475569;
+        border-radius: 6px;
+        background: #0f172a;
+        color: #f8fafc;
+        font-size: 12px;
+      }
+      button {
+        padding: 5px 9px;
+        border: 1px solid #475569;
+        border-radius: 6px;
+        background: #334155;
+        color: #f8fafc;
+        cursor: pointer;
+        font-size: 11.5px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        background: #475569;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #3b82f6;
+        color: #ffffff;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #1d4ed8;
+      }
+      button.recording {
+        background: #dc2626;
+        border-color: #ef4444;
+        color: #ffffff;
+      }
+      button.danger {
+        background: rgba(185, 28, 28, 0.25);
+        border-color: rgba(248, 113, 113, 0.5);
+        color: #fecaca;
+      }
+      button.full {
+        width: 100%;
+      }
+      button.tiny {
+        padding: 2px 6px;
+        font-size: 10.5px;
+      }
+      .divider {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: #64748b;
+        font-size: 10.5px;
+      }
+      .divider::before,
+      .divider::after {
+        content: '';
+        flex: 1;
+        height: 1px;
+        background: #334155;
+      }
+      .toggle-line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: #cbd5e1;
+        cursor: pointer;
+      }
+      .source-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .source-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: rgba(220, 38, 38, 0.2);
+        border: 1px solid rgba(248, 113, 113, 0.45);
+        color: #fecaca;
+        font-size: 10.5px;
+        max-width: 100%;
+      }
+      .source-pill-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 245px;
+      }
+      .source-pill-remove {
+        border: 0;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        padding: 0 2px;
+        font-weight: 700;
+        font-size: 11px;
+      }
+      .questions-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        max-height: 140px;
+        overflow-y: auto;
+      }
+      .question-item {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 6px 7px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #0f172a;
+      }
+      .question-text {
+        font-size: 11.5px;
+        color: #f1f5f9;
+        line-height: 1.35;
+        word-break: break-word;
+      }
+      .question-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 10px;
+        color: #94a3b8;
+      }
+      .msg {
+        font-size: 11px;
+        color: #93c5fd;
+        background: rgba(37, 99, 235, 0.14);
+        border: 1px solid rgba(96, 165, 250, 0.35);
+        border-radius: 6px;
+        padding: 5px 7px;
+      }
+      .warn {
+        font-size: 11px;
+        color: #fde68a;
+        background: rgba(180, 83, 9, 0.22);
+        border: 1px solid rgba(251, 191, 36, 0.45);
+        border-radius: 6px;
+        padding: 5px 7px;
+      }
+      .err {
+        font-size: 11px;
+        color: #fecaca;
+        background: rgba(185, 28, 28, 0.24);
+        border: 1px solid rgba(248, 113, 113, 0.5);
+        border-radius: 6px;
+        padding: 5px 7px;
+      }
+      .meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        font-size: 10.5px;
+        color: #64748b;
+      }
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="hdr">
+        <div class="title">PocketAgent Context</div>
+        <span id="status-pill" class="pill">Disconnected</span>
+      </header>
+
+      <!-- Unpaired view -->
+      <section id="pair-panel" class="card hidden">
+        <button id="autopair-btn" type="button" class="primary full">
+          Auto-pair from active PocketAgent tab
+        </button>
+        <div class="divider"><span>or enter pairing code</span></div>
+        <input
+          id="server-url"
+          type="text"
+          placeholder="http://127.0.0.1:8787"
+          aria-label="PocketAgent Server URL"
+        />
+        <div class="row">
+          <input
+            id="pair-code"
+            type="text"
+            placeholder="Pairing code (XXXX-XXXX)"
+            aria-label="Pairing code"
+            autocomplete="off"
+          />
+          <button id="pair-btn" type="button" class="primary">Pair</button>
+        </div>
+      </section>
+
+      <!-- Paired view -->
+      <section id="connected-panel" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+        <!-- CoderPad.io Context Card -->
+        <div class="card">
+          <div class="card-hdr">
+            <span>CoderPad.io Context</span>
+            <label class="toggle-line" style="font-size:11px">
+              <input id="coderpad-toggle" type="checkbox" checked />
+              <span>Sync</span>
+            </label>
+          </div>
+          <div class="kv"><span>Active file</span><code id="cp-file">—</code></div>
+          <div class="kv"><span>Synced files</span><strong id="cp-count">0</strong></div>
+          <div class="kv"><span>Last sync</span><span id="cp-sync">Waiting for coderpad.io…</span></div>
+          <div id="cp-scan-msg" class="msg hidden"></div>
+          <div class="row">
+            <button id="btn-sync" type="button" class="primary">Sync now</button>
+            <button
+              id="btn-scan"
+              type="button"
+              title="Briefly open unopened source/test files in CoderPad Explorer so PocketAgent AI sees the whole project"
+            >
+              Scan all files
+            </button>
+            <button id="btn-clear-cp" type="button" title="Clear cached CoderPad snapshot on server">
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <!-- Audio Transcript & Question Detection Card -->
+        <div class="card">
+          <div class="card-hdr">
+            <span>Live Audio &amp; Question Detection</span>
+            <span id="audio-telemetry" style="font-weight:400;color:#94a3b8;font-size:10.5px"></span>
+          </div>
+          <div class="row">
+            <button
+              id="audio-btn"
+              type="button"
+              title="Capture active tab audio (other speaker) via live-stt"
+            >
+              Capture Tab Audio
+            </button>
+            <button
+              id="mic-btn"
+              type="button"
+              title="Also capture your microphone (tagged as User)"
+            >
+              Mic: Off
+            </button>
+          </div>
+          <div class="row" style="justify-content:space-between">
+            <label class="toggle-line">
+              <input id="detect-questions-toggle" type="checkbox" checked />
+              <span>Detect questions</span>
+            </label>
+            <label class="toggle-line">
+              <input id="detect-mic-toggle" type="checkbox" />
+              <span>Include Mic</span>
+            </label>
+          </div>
+          <div id="audio-sources" class="source-list hidden"></div>
+          <div id="questions-wrap" class="hidden">
+            <div class="kv" style="margin-bottom:4px">
+              <span id="questions-title">Detected Questions</span>
+              <span id="questions-dismissed"></span>
+            </div>
+            <div id="questions-list" class="questions-list"></div>
+          </div>
+        </div>
+
+        <!-- PocketAgent Tab Strip -->
+        <div class="card" style="padding:8px 10px">
+          <div class="row" style="justify-content:space-between">
+            <span id="pa-tab-label" style="font-size:11px;color:#cbd5e1">PocketAgent</span>
+            <div class="row">
+              <button id="focus-pa-btn" type="button" class="tiny primary">Open PA</button>
+              <button id="unpair-btn" type="button" class="tiny danger">Unpair</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div id="error-box" class="err hidden" role="alert"></div>
+      <div id="warn-box" class="warn hidden" role="status"></div>
+
+      <footer class="meta">
+        <span id="server-label"></span>
+        <span id="ext-id"></span>
+      </footer>
+    </div>
+    <script type="module" src="/src/popup.ts"></script>
+  </body>
+</html>

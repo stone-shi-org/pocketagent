@@ -1,5 +1,5 @@
 import { createContext, useContext, useState } from 'react';
-import type { NotePromptContext } from '@pocketagent/protocol';
+import type { CoderPadStatusSummary, NotePromptContext } from '@pocketagent/protocol';
 import type { PromptFileChip } from '../agent/transcript.js';
 import { formatFileSize, type PendingFile } from '../agent/file-attachment.js';
 import { formatSelectionChipLabel, type ActiveNoteContext } from '../notes/note-context.js';
@@ -342,5 +342,59 @@ export function SentNoteContextChips({
         <pre className="note-selection-preview-body sent">{sel.text}</pre>
       )}
     </div>
+  );
+}
+
+/**
+ * Live CoderPad.io browser-context status chip rendered in the composer's
+ * context strip so the user knows the AI can inspect their active CoderPad
+ * workspace via `get_coderpad_snapshot`.
+ */
+export function CoderPadContextChip({
+  coderpad,
+}: {
+  coderpad: CoderPadStatusSummary;
+}): JSX.Element | null {
+  if (!coderpad.connected) return null;
+
+  const activeName = coderpad.activeFile ? noteBasename(coderpad.activeFile) : null;
+  const detailParts: string[] = [];
+  if (coderpad.filesCount > 0) {
+    detailParts.push(`${coderpad.filesCount} ${coderpad.filesCount === 1 ? 'file' : 'files'}`);
+  }
+  if (coderpad.hasProgramOutput) {
+    detailParts.push('output');
+  }
+
+  const titleLines: string[] = ['Live CoderPad.io context synced — ask AI about your code anytime.'];
+  if (coderpad.activeFile) titleLines.push(`Active file: ${coderpad.activeFile}`);
+  if (coderpad.filesCount > 0) {
+    titleLines.push(
+      `Synced files: ${coderpad.filesCount}${
+        coderpad.projectFilesCount > coderpad.filesCount
+          ? ` / ${coderpad.projectFilesCount} in project`
+          : ''
+      }`,
+    );
+  }
+  if (coderpad.hasProgramOutput) titleLines.push('Program Output captured');
+  if (coderpad.hasTerminalOutput) titleLines.push('Terminal Output captured');
+  if (coderpad.padUrl) titleLines.push(coderpad.padUrl);
+
+  return (
+    <span
+      className="file-chip ready coderpad-context-chip"
+      data-testid="coderpad-context-chip"
+      title={titleLines.join('\n')}
+    >
+      <span className="file-chip-link">
+        <span className="coderpad-context-dot" aria-hidden="true" />
+        <Icon name="code" size={14} />
+        <span className="file-chip-name">{activeName ? `CoderPad: ${activeName}` : 'CoderPad'}</span>
+        {detailParts.length > 0 && (
+          <span className="file-chip-detail">{detailParts.join(' · ')}</span>
+        )}
+      </span>
+    </span>
   );
 }

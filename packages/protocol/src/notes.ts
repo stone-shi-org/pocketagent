@@ -628,6 +628,8 @@ export const NOTES_MCP_TOOL_NAMES = [
   'list_holidays',
   'get_planner_layout',
   'render_ink_page',
+  'get_coderpad_snapshot',
+  'get_live_audio_transcript',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 

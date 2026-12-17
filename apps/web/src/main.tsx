@@ -6,13 +6,8 @@ import './styles.css';
 import { App } from './App.js';
 import { installGlobalErrorHandlers } from './api/client-errors.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
-import { syncEmbedModeClass } from './embed-mode.js';
 
 installGlobalErrorHandlers();
-
-// Set `html.embed-mode` before the first paint so `/embed/` never flashes
-// oversized mobile/touch fonts during auth check or initial render.
-syncEmbedModeClass();
 
 const container = document.getElementById('root');
 if (!container) throw new Error('#root missing');

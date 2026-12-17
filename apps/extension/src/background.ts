@@ -1,56 +1,35 @@
-import { PageDelta as PageDeltaSchema } from '@pocketagent/protocol';
+import { CoderPadSyncPayload } from '@pocketagent/protocol';
 import type { ExtensionMessage } from './messages.js';
 import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 
 /**
- * PA-214 / PA-215 / PA-216 / PA-217 (Page Watch): MV3 service worker.
+ * PocketAgent Browser Context: MV3 service worker.
  *
  * Thin Chrome API adapter around `PageWatchController` (`watch-lifecycle.ts`):
  * - Pairing (`POST /api/page-watch/pair/exchange`) and `pax_` token storage in
  *   `chrome.storage.local` (the extension holds NO LLM API keys)
- * - Side panel opening on extension icon click
- * - Explicit user-gesture multi-tab DOM watching (`activeTab` +
- *   `chrome.scripting.executeScript` with `allFrames: true` + visible `ON`
- *   action badge on every watched tab)
- * - Interactive Region Picker per watched tab
- * - Context-menu ("PocketAgent: Answer this") and side-panel "Answer Selection"
- *   for user-selected text (sent as a manual question, bypassing extraction)
- * - Pin / dismiss tracked questions in the side panel
+ * - Live CoderPad.io snapshot syncing (`POST /api/page-watch/coderpad/sync`) +
+ *   "Scan all files" & "Sync now" forwarding to `https://app.coderpad.io/*` tabs
  * - Explicit user-gesture multi-tab audio + optional mic capture via
  *   `chrome.tabCapture` + offscreen document (`USER_MEDIA`, `AUDIO_PLAYBACK`)
- *   with visible `REC` badge
- * - Teardown of ALL capture on Stop Watch, last Tab Close, or Token Revocation (401)
- * - Never logs page text, audio bytes, or speech transcripts (PA-213 invariant).
+ *   with visible `REC` badge (no Chrome Side Panel and no auto-answering)
+ * - Open PocketAgent tab detection (`Focus PA` / `Answer in PA`)
+ * - Teardown of ALL capture on Stop, last Tab Close, Unpair, or 401 Revocation
+ * - Never logs code, page text, audio bytes, or speech transcripts.
  */
 
 const OFFSCREEN_PATH = 'offscreen.html';
-const ANSWER_SELECTION_MENU_ID = 'pocketagent-answer-selection';
 const CAPTURE_TAB_AUDIO_MENU_ID = 'pocketagent-capture-tab-audio';
 
 export function registerBackgroundServiceWorker(
   chromeApi: typeof chrome = chrome,
   fetchImpl: typeof fetch = (...args) => fetch(...args),
 ): PageWatchController {
-  void chromeApi.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {
-    // Older Chromium builds or headless contexts without sidePanel action hook.
-  });
-
   function registerContextMenus(): void {
     if (!chromeApi.contextMenus?.create) return;
     try {
       chromeApi.contextMenus.removeAll(() => {
         try {
-          chromeApi.contextMenus.create(
-            {
-              id: ANSWER_SELECTION_MENU_ID,
-              title: 'PocketAgent: Answer this',
-              contexts: ['selection'],
-            },
-            () => {
-              // Read lastError to avoid unchecked runtime error warning on reload.
-              void chromeApi.runtime?.lastError;
-            },
-          );
           chromeApi.contextMenus.create(
             {
               id: CAPTURE_TAB_AUDIO_MENU_ID,
@@ -79,12 +58,28 @@ export function registerBackgroundServiceWorker(
     if (explicitTabId !== undefined) {
       const all = await chromeApi.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
       const exact = all.find((t) => t.id === explicitTabId);
-      if (exact) return { id: exact.id, url: exact.url, title: exact.title };
+      if (exact) {
+        return {
+          id: exact.id,
+          url: exact.url,
+          title: exact.title,
+          active: exact.active,
+          windowId: exact.windowId,
+        };
+      }
       return { id: explicitTabId };
     }
     const active = await chromeApi.tabs.query({ active: true, currentWindow: true });
     const first = active[0];
-    return first ? { id: first.id, url: first.url, title: first.title } : null;
+    return first
+      ? {
+          id: first.id,
+          url: first.url,
+          title: first.title,
+          active: first.active,
+          windowId: first.windowId,
+        }
+      : null;
   }
 
   async function hasOffscreenDocument(): Promise<boolean> {
@@ -113,34 +108,31 @@ export function registerBackgroundServiceWorker(
     broadcastStatus: (status) => {
       const msg: ExtensionMessage = { type: 'STATUS_UPDATED', status };
       chromeApi.runtime.sendMessage(msg).catch(() => {
-        // Side panel not open — normal.
+        // Popup closed — normal.
       });
     },
     queryActiveTab: resolveTargetTab,
-    injectContentScript: async (tabId) => {
-      try {
-        await chromeApi.scripting.executeScript({
-          target: { tabId, allFrames: true },
-          files: ['content.js'],
-        });
-      } catch {
-        // Fallback to top frame if a restricted subframe rejects injection.
-        await chromeApi.scripting.executeScript({
-          target: { tabId },
-          files: ['content.js'],
-        });
+    queryTabs: async (filter) => {
+      const tabs = await chromeApi.tabs.query(filter).catch(() => [] as chrome.tabs.Tab[]);
+      return tabs.map((t) => ({
+        id: t.id,
+        url: t.url,
+        title: t.title,
+        active: t.active,
+        windowId: t.windowId,
+      }));
+    },
+    focusTab: async (tabId, windowId) => {
+      if (typeof windowId === 'number' && chromeApi.windows?.update) {
+        await chromeApi.windows.update(windowId, { focused: true }).catch(() => {});
+      }
+      if (chromeApi.tabs?.update) {
+        await chromeApi.tabs.update(tabId, { active: true }).catch(() => {});
       }
     },
-    readTabSelection: async (tabId) => {
-      try {
-        const results = await chromeApi.scripting.executeScript<string>({
-          target: { tabId },
-          func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
-        });
-        const text = results[0]?.result;
-        return typeof text === 'string' ? text : null;
-      } catch {
-        return null;
+    openTab: async (url) => {
+      if (chromeApi.tabs?.create) {
+        await chromeApi.tabs.create({ url }).catch(() => {});
       }
     },
     sendTabMessage: async <T = unknown>(
@@ -155,15 +147,18 @@ export function registerBackgroundServiceWorker(
     },
     setBadge: async (tabId, text, color) => {
       if (color) {
-        await chromeApi.action.setBadgeBackgroundColor({ tabId, color });
+        await chromeApi.action
+          .setBadgeBackgroundColor(tabId !== undefined ? { tabId, color } : { color })
+          .catch(() => {});
       }
-      await chromeApi.action.setBadgeText({ tabId, text });
+      await chromeApi.action
+        .setBadgeText(tabId !== undefined ? { tabId, text } : { text })
+        .catch(() => {});
     },
     getTabCaptureStreamId: (tabId) => chromeApi.tabCapture.getMediaStreamId({ targetTabId: tabId }),
     hasOffscreenDocument,
     ensureOffscreenDocument: async () => {
       if (await hasOffscreenDocument()) return;
-
       await chromeApi.offscreen.createDocument({
         url: OFFSCREEN_PATH,
         reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
@@ -179,25 +174,9 @@ export function registerBackgroundServiceWorker(
   });
 
   chromeApi.contextMenus?.onClicked?.addListener((info, tab) => {
-    if (info.menuItemId === CAPTURE_TAB_AUDIO_MENU_ID) {
-      if (tab?.id !== undefined) {
-        void chromeApi.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
-        void controller.startTabAudio({ tabId: tab.id });
-      }
-      return;
+    if (info.menuItemId === CAPTURE_TAB_AUDIO_MENU_ID && tab?.id !== undefined) {
+      void controller.startTabAudio({ tabId: tab.id });
     }
-    if (info.menuItemId !== ANSWER_SELECTION_MENU_ID) return;
-    const text = (info.selectionText ?? '').trim();
-    if (!text) return;
-    if (tab?.id !== undefined) {
-      void chromeApi.sidePanel?.open?.({ tabId: tab.id }).catch(() => {});
-    }
-    void controller.answerSelection({
-      text,
-      tabId: tab?.id,
-      url: info.pageUrl ?? tab?.url,
-      title: tab?.title,
-    });
   });
 
   chromeApi.tabs.onRemoved.addListener((tabId) => {
@@ -216,7 +195,7 @@ export function registerBackgroundServiceWorker(
     );
   });
 
-  chromeApi.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+  chromeApi.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
     const msg = raw as ExtensionMessage | undefined;
     if (!msg || typeof msg !== 'object' || !('type' in msg)) return;
 
@@ -233,104 +212,45 @@ export function registerBackgroundServiceWorker(
       case 'FETCH_CONFIG':
         void controller.fetchConfig().then(sendResponse);
         return true;
-      case 'START_WATCH':
-        void controller
-          .startWatch({ tabId: msg.tabId, agentId: msg.agentId, preset: msg.preset })
-          .then(sendResponse);
+      case 'SET_CODERPAD_SYNC_ENABLED':
+        void controller.setCoderPadSyncEnabled(msg.enabled).then(sendResponse);
         return true;
-      case 'ADD_TAB_TO_WATCH':
-        void controller.addTabToWatch({ tabId: msg.tabId }).then(sendResponse);
-        return true;
-      case 'REMOVE_TAB_FROM_WATCH':
-        void controller.removeTabFromWatch(msg.tabId).then(sendResponse);
-        return true;
-      case 'REBASELINE_WATCH':
-        void controller.rebaselineWatch().then(sendResponse);
-        return true;
-      case 'STOP_WATCH':
-        void controller.stopWatch(msg.tabId).then(sendResponse);
-        return true;
-      case 'START_REGION_PICKER':
-        void controller.startRegionPicker(msg.tabId).then(sendResponse);
-        return true;
-      case 'CLEAR_REGION':
-        void controller.clearRegion(msg.tabId).then(sendResponse);
-        return true;
-      case 'CONTENT_REGION_SELECTED':
-        if (typeof sender.frameId === 'number' && sender.frameId > 0) {
-          sendResponse({ ok: false });
+      case 'CODERPAD_SYNC_SNAPSHOT': {
+        const parsed = CoderPadSyncPayload.safeParse(msg.payload);
+        if (!parsed.success) {
+          sendResponse({ ok: false, error: 'Invalid CoderPad payload.' });
           return false;
         }
-        void controller
-          .handleRegionSelected(sender.tab?.id ?? msg.tabId, msg.regionLabel, msg.regionSelector)
-          .then(() => sendResponse({ ok: true }));
+        void controller.syncCoderPadSnapshot(parsed.data).then(sendResponse);
         return true;
-      case 'CONTENT_REGION_CANCELLED':
-        controller.handleRegionCancelled();
-        sendResponse({ ok: true });
-        return false;
-      case 'ANSWER_SELECTION':
-        void controller
-          .answerSelection({
-            text: msg.text,
-            tabId: msg.tabId,
-            url: msg.url,
-            title: msg.title,
-            agentId: msg.agentId,
-            preset: msg.preset,
-          })
-          .then(sendResponse);
+      }
+      case 'CODERPAD_FORCE_SYNC_ALL':
+        void controller.forceSyncCoderPadTabs().then(sendResponse);
+        return true;
+      case 'CODERPAD_SCAN_PROJECT_FILES_ALL':
+        void controller.scanCoderPadProjectFiles().then(sendResponse);
+        return true;
+      case 'CODERPAD_CLEAR':
+        void controller.clearCoderPadSnapshots().then(sendResponse);
+        return true;
+      case 'SET_DETECT_QUESTIONS':
+        void controller.setDetectQuestions(msg.enabled, msg.includeMic).then(sendResponse);
         return true;
       case 'REFRESH_QUESTIONS':
         void controller.refreshQuestions().then(sendResponse);
         return true;
-      case 'PIN_QUESTION':
-        void controller.pinQuestion(msg.questionId, msg.pinned).then(sendResponse);
-        return true;
       case 'DISMISS_QUESTION':
         void controller.dismissQuestion(msg.questionId).then(sendResponse);
         return true;
-      case 'PAGE_DELTA': {
-        const frameSuffix =
-          typeof sender.frameId === 'number' && sender.frameId > 0 ? `f${sender.frameId}:` : '';
-        const rawDelta = msg.delta;
-        const prefixedDelta =
-          frameSuffix && rawDelta
-            ? {
-                ...rawDelta,
-                tabId: sender.tab?.id ?? rawDelta.tabId,
-                added: rawDelta.added.map((b) => ({
-                  ...b,
-                  key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
-                })),
-                updated: rawDelta.updated.map((b) => ({
-                  ...b,
-                  key: b.key.startsWith('frame:') ? b.key : `${frameSuffix}${b.key}`,
-                })),
-                removedKeys: rawDelta.removedKeys.map((k) =>
-                  k.startsWith('frame:') ? k : `${frameSuffix}${k}`,
-                ),
-              }
-            : {
-                ...rawDelta,
-                tabId: sender.tab?.id ?? rawDelta.tabId,
-              };
-        const parsed = PageDeltaSchema.safeParse(prefixedDelta);
-        if (!parsed.success) {
-          sendResponse({ ok: false });
-          return;
-        }
-        void controller.forwardPageDelta(parsed.data, sender.tab?.id, sender.frameId).then(sendResponse);
+      case 'ANSWER_QUESTION_IN_PA':
+        void controller.answerQuestionInPa(msg.questionId).then(sendResponse);
         return true;
-      }
+      case 'FOCUS_PA_TAB':
+        void controller.focusPaTab().then(sendResponse);
+        return true;
       case 'START_TAB_AUDIO':
         void controller
-          .startTabAudio({
-            tabId: msg.tabId,
-            includeMic: msg.includeMic,
-            agentId: msg.agentId,
-            preset: msg.preset,
-          })
+          .startTabAudio({ tabId: msg.tabId, includeMic: msg.includeMic })
           .then(sendResponse);
         return true;
       case 'STOP_TAB_AUDIO':
@@ -354,16 +274,15 @@ export function registerBackgroundServiceWorker(
           .then(sendResponse);
         return true;
       case 'OFFSCREEN_TRACK_ENDED':
-        void controller.handleOffscreenTrackEnded(msg.source, msg.tabId).then(() => sendResponse({ ok: true }));
+        void controller
+          .handleOffscreenTrackEnded(msg.source, msg.tabId)
+          .then(() => sendResponse({ ok: true }));
         return true;
       default:
         return;
     }
   });
 
-  // Reconcile persisted watch/audio state with any surviving offscreen document
-  // on every MV3 service-worker startup (idle restart or browser startup) so
-  // orphaned audio/mic capture never runs without an active watch and indicator.
   chromeApi.runtime?.onStartup?.addListener(() => {
     void controller.reconcileCaptureState();
   });

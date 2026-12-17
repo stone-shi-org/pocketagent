@@ -2,47 +2,30 @@ import { z } from 'zod';
 import { VoiceAudioUpload } from './voice-audio.js';
 
 /**
- * PA-214 / PA-215 (Page Watch): wire schemas shared between the MV3 extension
- * (`apps/extension`), backend (`apps/server`), and web UI (`apps/web`).
+ * Browser Context & Audio Bridge (formerly Page Watch): wire schemas shared
+ * between the MV3 extension (`apps/extension`), backend (`apps/server`), and
+ * web UI (`apps/web`).
  *
- * Page text and speech transcripts are always untrusted input — these schemas
- * bound shapes and sizes only; sanitization and nonce fencing happen server-side.
+ * CoderPad source files, program/terminal outputs, AI Assist messages, and
+ * speech transcripts are always untrusted input — these schemas bound shapes
+ * and sizes only; sanitization and cryptographic nonce fencing happen
+ * server-side.
  */
 
-/** Prefix distinguishing Page Watch extension bearer tokens from `pah_` / `pam_`. */
+/** Prefix distinguishing extension bearer tokens from `pah_` / `pam_` / `pan_`. */
 export const PAGE_WATCH_TOKEN_SCHEME_PREFIX = 'pax_';
 
 /** Clear display prefix stored alongside `sha256(token)` so Settings can identify a token without revealing it. */
 export const PAGE_WATCH_TOKEN_PREFIX_LENGTH = PAGE_WATCH_TOKEN_SCHEME_PREFIX.length + 8;
 
-/** Built-in Page Watch preset skill slugs. */
-export const PAGE_WATCH_PRESET_INTERVIEW_SLUG = 'page-watch-interview-practice';
-export const PAGE_WATCH_PRESET_GENERAL_QA_SLUG = 'page-watch-general-qa';
-
-/** PA-217: Page Watch preset validation limits (shared across server & web UI). */
-export const PAGE_WATCH_PRESET_MAX_NAME_CHARS = 80;
-export const PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS = 400;
-export const PAGE_WATCH_PRESET_MIN_SECTION_CHARS = 10;
-export const PAGE_WATCH_PRESET_MAX_SECTION_CHARS = 8_000;
-export const PAGE_WATCH_PRESET_MAX_BODY_CHARS = 20_000;
-export const PAGE_WATCH_PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-
-/**
- * PA-214 / PA-216: exact sentinel returned by single-call speech mode when an
- * utterance contains banter/acknowledgement/non-question and should produce no
- * chat turn.
- */
-export const PAGE_WATCH_NO_QUESTION_SENTINEL = 'NO_QUESTION';
+// ---- Shared legacy/historical transcript types (kept for existing transcripts) ----
 
 export const PageDeltaSource = z.enum(['dom', 'tab-audio', 'mic']);
 export type PageDeltaSource = z.infer<typeof PageDeltaSource>;
 
-/** PA-216: speaker role tag for speech deltas (`tab-audio` -> other, `mic` -> user). */
+/** Speaker role tag for speech transcripts (`tab-audio` -> other, `mic` -> user). */
 export const PageWatchSpeaker = z.enum(['other', 'user']);
 export type PageWatchSpeaker = z.infer<typeof PageWatchSpeaker>;
-
-export const PageWatchSpeechMode = z.enum(['single-call', 'two-stage']);
-export type PageWatchSpeechMode = z.infer<typeof PageWatchSpeechMode>;
 
 export const PageBlock = z.object({
   key: z.string().min(1).max(256),
@@ -50,34 +33,6 @@ export const PageBlock = z.object({
   text: z.string().max(16_384),
 });
 export type PageBlock = z.infer<typeof PageBlock>;
-
-export const PageDelta = z.object({
-  source: PageDeltaSource,
-  speaker: PageWatchSpeaker.optional(),
-  tabId: z.number().int().nonnegative(),
-  url: z.string().max(4096),
-  title: z.string().max(512).optional(),
-  seq: z.number().int().nonnegative(),
-  capturedAt: z.number().int().nonnegative(),
-  /** True on initial snapshot or explicit "Re-baseline now" — records state without running question extraction. */
-  baseline: z.boolean().optional(),
-  added: z.array(PageBlock).max(500).default([]),
-  updated: z.array(PageBlock).max(500).default([]),
-  removedKeys: z.array(z.string().min(1).max(256)).max(1000).default([]),
-  text: z.string().max(32_768).optional(),
-  diagnostics: z
-    .object({
-      totalBlocks: z.number().int().nonnegative(),
-      deltaBytes: z.number().int().nonnegative(),
-      canvasDetected: z.boolean().optional(),
-      virtualizedDetected: z.boolean().optional(),
-      redactedCount: z.number().int().nonnegative().optional(),
-      /** PA-217: safe structural descriptor (tag + id/class) when watching a picked region subtree. */
-      regionLabel: z.string().max(128).optional(),
-    })
-    .optional(),
-});
-export type PageDelta = z.infer<typeof PageDelta>;
 
 export const TabAudioLatencySample = z.object({
   utteranceSeq: z.number().int().nonnegative(),
@@ -89,7 +44,6 @@ export const TabAudioLatencySample = z.object({
   verdict: z.enum(['send', 'review', 'drop']),
   reason: z.string(),
   endOfSpeechToTranscriptMs: z.number().nonnegative(),
-  transcriptToFirstTokenMs: z.number().nonnegative().optional(),
 });
 export type TabAudioLatencySample = z.infer<typeof TabAudioLatencySample>;
 
@@ -135,109 +89,92 @@ export const ExchangePageWatchPairingCodeResponse = z.object({
 });
 export type ExchangePageWatchPairingCodeResponse = z.infer<typeof ExchangePageWatchPairingCodeResponse>;
 
-// ---- Page Watch sessions, presets, and extracted questions ------------------
+// ---- CoderPad.io live context capture ---------------------------------------
 
-export const PageWatchPresetSummary = z.object({
-  id: z.string(),
-  slug: z.string(),
-  name: z.string(),
-  description: z.string(),
-  speechMode: PageWatchSpeechMode.default('single-call'),
+export const MAX_CODERPAD_FILE_BYTES = 400 * 1024;
+export const MAX_CODERPAD_FILES_PER_SYNC = 40;
+export const MAX_CODERPAD_OUTPUT_CHARS = 24_000;
+export const MAX_CODERPAD_AI_MESSAGES_PER_SYNC = 40;
+export const MAX_CODERPAD_PROJECT_FILES = 200;
+
+export const CoderPadSyncFile = z.object({
+  path: z.string().min(1).max(300),
+  content: z.string().max(MAX_CODERPAD_FILE_BYTES),
 });
-export type PageWatchPresetSummary = z.infer<typeof PageWatchPresetSummary>;
+export type CoderPadSyncFile = z.infer<typeof CoderPadSyncFile>;
 
-/** PA-217: full editable preset detail returned to Settings -> Page Watch. */
-export const PageWatchPresetDetail = PageWatchPresetSummary.extend({
-  extractionPrompt: z.string(),
-  answerPrompt: z.string(),
-  builtIn: z.boolean(),
-  source: z.string(),
+export const CoderPadSyncProgramOutput = z.object({
+  text: z.string().max(MAX_CODERPAD_OUTPUT_CHARS),
+  hash: z.string().min(1).max(128),
+  target: z.string().max(120).optional(),
 });
-export type PageWatchPresetDetail = z.infer<typeof PageWatchPresetDetail>;
+export type CoderPadSyncProgramOutput = z.infer<typeof CoderPadSyncProgramOutput>;
 
-export const PageWatchPresetListResponse = z.object({
-  presets: z.array(PageWatchPresetDetail),
+export const CoderPadSyncTerminalOutput = z.object({
+  text: z.string().max(MAX_CODERPAD_OUTPUT_CHARS),
+  hash: z.string().min(1).max(128),
 });
-export type PageWatchPresetListResponse = z.infer<typeof PageWatchPresetListResponse>;
+export type CoderPadSyncTerminalOutput = z.infer<typeof CoderPadSyncTerminalOutput>;
 
-export const CreatePageWatchPresetRequest = z.object({
-  slug: z.string().trim().max(64).optional(),
-  name: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_NAME_CHARS),
-  description: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS),
-  speechMode: PageWatchSpeechMode.default('single-call'),
-  extractionPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
-  answerPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+export const CoderPadSyncAiMessage = z.object({
+  id: z.string().min(1).max(128),
+  role: z.enum(['user', 'assistant']),
+  text: z.string().min(1).max(12_000),
+  mode: z.string().max(40).optional(),
 });
-export type CreatePageWatchPresetRequest = z.infer<typeof CreatePageWatchPresetRequest>;
+export type CoderPadSyncAiMessage = z.infer<typeof CoderPadSyncAiMessage>;
 
-export const UpdatePageWatchPresetRequest = z.object({
-  name: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_NAME_CHARS),
-  description: z.string().trim().min(1).max(PAGE_WATCH_PRESET_MAX_DESCRIPTION_CHARS),
-  speechMode: PageWatchSpeechMode.default('single-call'),
-  extractionPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
-  answerPrompt: z.string().trim().min(PAGE_WATCH_PRESET_MIN_SECTION_CHARS).max(PAGE_WATCH_PRESET_MAX_SECTION_CHARS),
+export const CoderPadCursor = z.object({
+  path: z.string().max(300),
+  line: z.number().int().min(1).max(100_000),
+  col: z.number().int().min(1).max(10_000).optional(),
 });
-export type UpdatePageWatchPresetRequest = z.infer<typeof UpdatePageWatchPresetRequest>;
+export type CoderPadCursor = z.infer<typeof CoderPadCursor>;
 
-export const PageWatchPresetResponse = z.object({
-  preset: PageWatchPresetDetail,
+export const CoderPadSyncPayload = z.object({
+  pad_url: z.string().max(500).optional(),
+  active_file: z.string().max(300).optional(),
+  open_tabs: z.array(z.string().max(300)).max(40).optional(),
+  project_files: z.array(z.string().max(300)).max(MAX_CODERPAD_PROJECT_FILES).optional(),
+  files: z.array(CoderPadSyncFile).max(MAX_CODERPAD_FILES_PER_SYNC).optional(),
+  program_output: CoderPadSyncProgramOutput.optional(),
+  terminal_output: CoderPadSyncTerminalOutput.optional(),
+  ai_messages: z.array(CoderPadSyncAiMessage).max(MAX_CODERPAD_AI_MESSAGES_PER_SYNC).optional(),
+  activity_at_ms: z.number().finite().nonnegative().optional(),
+  cursor: CoderPadCursor.optional(),
 });
-export type PageWatchPresetResponse = z.infer<typeof PageWatchPresetResponse>;
+export type CoderPadSyncPayload = z.infer<typeof CoderPadSyncPayload>;
 
-export const PageWatchAgentSummary = z.object({
-  id: z.string(),
-  name: z.string(),
+export const CoderPadStatusSummary = z.object({
+  connected: z.boolean(),
+  padKey: z.string(),
+  padUrl: z.string().nullable(),
+  activeFile: z.string().nullable(),
+  filesCount: z.number().int().nonnegative(),
+  projectFilesCount: z.number().int().nonnegative(),
+  unopenedFilesCount: z.number().int().nonnegative(),
+  hasProgramOutput: z.boolean(),
+  hasTerminalOutput: z.boolean(),
+  updatedAt: z.number().int(),
+  totalSyncs: z.number().int().nonnegative(),
 });
-export type PageWatchAgentSummary = z.infer<typeof PageWatchAgentSummary>;
+export type CoderPadStatusSummary = z.infer<typeof CoderPadStatusSummary>;
 
-export const PageWatchStatus = z.enum(['active', 'stopped']);
-export type PageWatchStatus = z.infer<typeof PageWatchStatus>;
-
-export const PageWatchSessionSummary = z.object({
-  id: z.string(),
-  chatId: z.string(),
-  workspaceId: z.string(),
-  preset: z.string(),
-  status: PageWatchStatus,
-  tabId: z.number().int().nonnegative().nullable(),
-  /** PA-217: all tab IDs that have fed deltas into this watch (integers only; zero page text in SQLite). */
-  tabIds: z.array(z.number().int().nonnegative()).default([]),
-  createdAt: z.number().int(),
-  lastDeltaAt: z.number().int().nullable(),
-  stoppedAt: z.number().int().nullable(),
-  deltaCount: z.number().int().nonnegative(),
-  questionCount: z.number().int().nonnegative(),
+export const CoderPadSyncResponse = z.object({
+  ok: z.literal(true),
+  padKey: z.string(),
+  lastSyncAt: z.number().int(),
+  activeFile: z.string().nullable(),
+  syncedFilesCount: z.number().int().nonnegative(),
+  projectFilesCount: z.number().int().nonnegative(),
+  changedFiles: z.array(z.string()),
+  totalSyncs: z.number().int().nonnegative(),
+  /** True when the server had no files cached yet for this pad (e.g. after server restart), signaling the extension to send a full file snapshot. */
+  needsFullSync: z.boolean().optional(),
 });
-export type PageWatchSessionSummary = z.infer<typeof PageWatchSessionSummary>;
+export type CoderPadSyncResponse = z.infer<typeof CoderPadSyncResponse>;
 
-export const PageWatchConfigResponse = z.object({
-  agents: z.array(PageWatchAgentSummary),
-  presets: z.array(PageWatchPresetSummary),
-  activeWatches: z.array(PageWatchSessionSummary),
-  voiceEnabled: z.boolean().default(false),
-});
-export type PageWatchConfigResponse = z.infer<typeof PageWatchConfigResponse>;
-
-export const CreatePageWatchRequest = z.object({
-  agentId: z.string().min(1).max(128).optional(),
-  preset: z.string().min(1).max(128).optional(),
-  tabId: z.number().int().nonnegative().optional(),
-  url: z.string().max(4096).optional(),
-  modelId: z.string().min(1).max(200).optional(),
-  extractionModelId: z.string().min(1).max(200).optional(),
-  speechMode: PageWatchSpeechMode.optional(),
-});
-export type CreatePageWatchRequest = z.infer<typeof CreatePageWatchRequest>;
-
-export const CreatePageWatchResponse = z.object({
-  watch: PageWatchSessionSummary,
-});
-export type CreatePageWatchResponse = z.infer<typeof CreatePageWatchResponse>;
-
-export const PageWatchListResponse = z.object({
-  watches: z.array(PageWatchSessionSummary),
-});
-export type PageWatchListResponse = z.infer<typeof PageWatchListResponse>;
+// ---- Live audio transcript & detected questions -----------------------------
 
 export const ExtractedPageQuestion = z.object({
   id: z.string().min(1).max(128),
@@ -247,87 +184,51 @@ export const ExtractedPageQuestion = z.object({
 });
 export type ExtractedPageQuestion = z.infer<typeof ExtractedPageQuestion>;
 
-export const PageWatchQuestionState = z.enum(['active', 'pinned', 'dismissed']);
-export type PageWatchQuestionState = z.infer<typeof PageWatchQuestionState>;
-
-export const PageWatchQuestionSource = z.enum(['dom', 'tab-audio', 'mic', 'manual']);
-export type PageWatchQuestionSource = z.infer<typeof PageWatchQuestionSource>;
-
-/** PA-217: live tracked question entry returned to the extension side panel for pin/dismiss. */
-export const PageWatchTrackedQuestion = z.object({
+export const DetectedBrowserQuestion = z.object({
   id: z.string().min(1).max(128),
   text: z.string().min(1).max(4000),
-  source: PageWatchQuestionSource,
+  source: z.enum(['tab-audio', 'mic']),
+  speaker: PageWatchSpeaker,
   tabId: z.number().int().nonnegative().nullable(),
   tabLabel: z.string().max(256).nullable(),
-  state: PageWatchQuestionState,
-  pinned: z.boolean(),
-  dismissed: z.boolean(),
   createdAt: z.number().int(),
-  updatedAt: z.number().int(),
 });
-export type PageWatchTrackedQuestion = z.infer<typeof PageWatchTrackedQuestion>;
+export type DetectedBrowserQuestion = z.infer<typeof DetectedBrowserQuestion>;
 
-export const PageWatchQuestionListResponse = z.object({
-  watchId: z.string(),
-  questions: z.array(PageWatchTrackedQuestion),
+export const BrowserContextQuestionListResponse = z.object({
+  questions: z.array(DetectedBrowserQuestion),
   dismissedCount: z.number().int().nonnegative(),
 });
-export type PageWatchQuestionListResponse = z.infer<typeof PageWatchQuestionListResponse>;
+export type BrowserContextQuestionListResponse = z.infer<typeof BrowserContextQuestionListResponse>;
 
-/** PA-217: "Answer this" manual question from selected text (bypasses Stage-1 extraction). */
-export const ManualPageWatchQuestionRequest = z.object({
-  text: z.string().trim().min(1).max(4000),
-  tabId: z.number().int().nonnegative().optional(),
-  url: z.string().max(4096).optional(),
-  title: z.string().max(512).optional(),
+export const BrowserContextAudioStatus = z.object({
+  voiceEnabled: z.boolean(),
+  utteranceCount: z.number().int().nonnegative(),
+  lastUtteranceAt: z.number().int().nullable(),
 });
-export type ManualPageWatchQuestionRequest = z.infer<typeof ManualPageWatchQuestionRequest>;
+export type BrowserContextAudioStatus = z.infer<typeof BrowserContextAudioStatus>;
 
-export const ManualPageWatchQuestionResponse = z.object({
-  ok: z.literal(true),
-  watchId: z.string(),
-  chatId: z.string(),
-  question: PageWatchTrackedQuestion,
+export const BrowserContextStatusResponse = z.object({
+  pairedCount: z.number().int().nonnegative(),
+  coderpad: CoderPadStatusSummary.nullable(),
+  audio: BrowserContextAudioStatus,
+  questions: z.array(DetectedBrowserQuestion),
 });
-export type ManualPageWatchQuestionResponse = z.infer<typeof ManualPageWatchQuestionResponse>;
+export type BrowserContextStatusResponse = z.infer<typeof BrowserContextStatusResponse>;
 
-export const PinPageWatchQuestionRequest = z.object({
-  pinned: z.boolean().default(true),
+export const BrowserContextConfigResponse = z.object({
+  voiceEnabled: z.boolean().default(false),
+  coderpad: CoderPadStatusSummary.nullable().default(null),
+  questions: z.array(DetectedBrowserQuestion).default([]),
 });
-export type PinPageWatchQuestionRequest = z.infer<typeof PinPageWatchQuestionRequest>;
-
-export const PageWatchQuestionActionResponse = z.object({
-  ok: z.literal(true),
-  watchId: z.string(),
-  questionId: z.string(),
-  state: PageWatchQuestionState,
-  pinned: z.boolean(),
-  dismissed: z.boolean(),
-});
-export type PageWatchQuestionActionResponse = z.infer<typeof PageWatchQuestionActionResponse>;
-
-export const PostPageWatchDeltaResponse = z.object({
-  ok: z.literal(true),
-  watchId: z.string(),
-  chatId: z.string(),
-  baseline: z.boolean(),
-  extractedCount: z.number().int().nonnegative(),
-  dispatchedCount: z.number().int().nonnegative(),
-  deduplicatedCount: z.number().int().nonnegative(),
-  dismissedDedupCount: z.number().int().nonnegative().optional(),
-  questions: z.array(ExtractedPageQuestion),
-  trackedQuestions: z.array(PageWatchTrackedQuestion).optional(),
-  mode: PageWatchSpeechMode.optional(),
-});
-export type PostPageWatchDeltaResponse = z.infer<typeof PostPageWatchDeltaResponse>;
+export type BrowserContextConfigResponse = z.infer<typeof BrowserContextConfigResponse>;
 
 /**
- * PA-216: speech utterance uploaded from the extension offscreen document to
- * `POST /api/page-watch/:id/audio`. Audio bytes are transcribed in memory via
- * `live-stt` and immediately discarded — never stored or logged.
+ * Speech utterance uploaded from the extension offscreen document to
+ * `POST /api/page-watch/audio`. Audio bytes are transcribed in memory via
+ * `live-stt` and immediately discarded — never stored on disk or logged.
  */
-export const PageWatchAudioUploadRequest = z.object({
+export const BrowserContextAudioUploadRequest = z.object({
   audio: VoiceAudioUpload,
   source: z.enum(['tab-audio', 'mic']).default('tab-audio'),
   speaker: PageWatchSpeaker.optional(),
@@ -337,20 +238,50 @@ export const PageWatchAudioUploadRequest = z.object({
   seq: z.number().int().nonnegative().default(0),
   capturedAt: z.number().int().nonnegative().optional(),
   voicedMs: z.number().nonnegative().optional(),
-  /** Default true: ingest passing transcripts directly as a `page_delta` in the same round-trip. */
-  ingest: z.boolean().optional(),
+  /** Whether to run Stage-1 fast-model question detection on this utterance. */
+  detectQuestions: z.boolean().optional(),
 });
-export type PageWatchAudioUploadRequest = z.infer<typeof PageWatchAudioUploadRequest>;
+export type BrowserContextAudioUploadRequest = z.infer<typeof BrowserContextAudioUploadRequest>;
 
-export const PageWatchAudioUploadResponse = z.object({
+export const BrowserContextAudioUploadResponse = z.object({
   ok: z.literal(true),
-  watchId: z.string(),
   source: z.enum(['tab-audio', 'mic']),
   speaker: PageWatchSpeaker,
   verdict: z.enum(['send', 'review', 'drop']),
   reason: z.string(),
   ingested: z.boolean(),
   transcribeMs: z.number().nonnegative(),
-  delta: PostPageWatchDeltaResponse.optional(),
+  detectedQuestions: z.array(DetectedBrowserQuestion).default([]),
 });
-export type PageWatchAudioUploadResponse = z.infer<typeof PageWatchAudioUploadResponse>;
+export type BrowserContextAudioUploadResponse = z.infer<typeof BrowserContextAudioUploadResponse>;
+
+export const BrowserContextSseEvent = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('snapshot'),
+    status: BrowserContextStatusResponse,
+  }),
+  z.object({
+    kind: z.literal('coderpad_updated'),
+    coderpad: CoderPadStatusSummary.nullable(),
+  }),
+  z.object({
+    kind: z.literal('transcript_updated'),
+    audio: BrowserContextAudioStatus,
+  }),
+  z.object({
+    kind: z.literal('question_detected'),
+    question: DetectedBrowserQuestion,
+  }),
+  z.object({
+    kind: z.literal('question_dismissed'),
+    questionId: z.string(),
+  }),
+  z.object({
+    kind: z.literal('answer_requested'),
+    question: DetectedBrowserQuestion,
+  }),
+  z.object({
+    kind: z.literal('context_cleared'),
+  }),
+]);
+export type BrowserContextSseEvent = z.infer<typeof BrowserContextSseEvent>;

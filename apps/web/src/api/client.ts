@@ -44,13 +44,11 @@ import type {
   CreateMcpClientTokenRequest,
   CreateMcpClientTokenResponse,
   McpClientTokenListResponse,
+  BrowserContextSseEvent,
+  BrowserContextStatusResponse,
   CreatePageWatchPairingCodeRequest,
   CreatePageWatchPairingCodeResponse,
-  CreatePageWatchPresetRequest,
-  PageWatchPresetListResponse,
-  PageWatchPresetResponse,
   PageWatchTokenListResponse,
-  UpdatePageWatchPresetRequest,
   FleetMcpAttachState,
   WebhookRoutingState,
   MeResponse,
@@ -792,25 +790,21 @@ export function createApiClient(endpoint: HostEndpoint) {
     revokePageWatchToken: (id: string) =>
       request<void>(`/api/auth/page-watch/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-    /** PA-217: Page Watch custom preset skills (editable in Settings -> Page Watch). */
-    listPageWatchPresets: () => request<PageWatchPresetListResponse>('/api/auth/page-watch/presets'),
+    /** Browser Context & Audio Bridge: live CoderPad status, audio transcript stats, detected questions, SSE stream. */
+    getBrowserContextStatus: () => request<BrowserContextStatusResponse>('/api/browser-context/status'),
 
-    createPageWatchPreset: (body: CreatePageWatchPresetRequest) =>
-      request<PageWatchPresetResponse>('/api/auth/page-watch/presets', {
+    subscribeBrowserContextEvents: (
+      onEvent: (event: BrowserContextSseEvent) => void,
+      signal?: AbortSignal,
+    ) => streamGetSseAt<BrowserContextSseEvent>(endpoint, '/api/browser-context/events', onEvent, signal),
+
+    dismissBrowserContextQuestion: (id: string) =>
+      request<void>(`/api/browser-context/questions/${encodeURIComponent(id)}/dismiss`, {
         method: 'POST',
-        body: JSON.stringify(body),
       }),
 
-    updatePageWatchPreset: (slug: string, body: UpdatePageWatchPresetRequest) =>
-      request<PageWatchPresetResponse>(`/api/auth/page-watch/presets/${encodeURIComponent(slug)}`, {
-        method: 'PUT',
-        body: JSON.stringify(body),
-      }),
-
-    deletePageWatchPreset: (slug: string) =>
-      request<void>(`/api/auth/page-watch/presets/${encodeURIComponent(slug)}`, {
-        method: 'DELETE',
-      }),
+    clearBrowserContext: () =>
+      request<void>('/api/browser-context/clear', { method: 'POST' }),
 
     listSessions: () => request<{ sessions: SessionInfo[] }>('/api/sessions'),
 

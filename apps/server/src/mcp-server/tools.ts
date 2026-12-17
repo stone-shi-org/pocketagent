@@ -1407,6 +1407,74 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       };
     },
   },
+  {
+    name: 'get_coderpad_snapshot',
+    scope: 'read',
+    title: 'Inspect live CoderPad.io workspace snapshot',
+    description:
+      "Inspect the user's live code, active file, cursor position, Explorer project file tree, Program Output (stack traces, compile/runtime errors, test failures), Terminal output, and recent CoderPad AI Assist messages synced from app.coderpad.io via the PocketAgent Browser Context Chrome extension. Read-only; content is nonce-fenced untrusted browser data.",
+    input: {
+      file_path: z
+        .string()
+        .trim()
+        .max(300)
+        .optional()
+        .describe(
+          'Optional relative path or filename to read in full with line numbers from the synced CoderPad pad.',
+        ),
+      pad_url: z
+        .string()
+        .trim()
+        .max(500)
+        .optional()
+        .describe('Optional CoderPad pad URL or substring when multiple pads were recently synced.'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const filePath =
+        typeof args.file_path === 'string' && args.file_path.trim()
+          ? args.file_path.trim()
+          : undefined;
+      const padUrl =
+        typeof args.pad_url === 'string' && args.pad_url.trim() ? args.pad_url.trim() : undefined;
+      const res = deps.pocket.pageWatch.getCoderPadSnapshotForAi({ filePath, padUrl });
+      return {
+        connected: res.connected,
+        snapshot: res.text,
+      };
+    },
+  },
+  {
+    name: 'get_live_audio_transcript',
+    scope: 'read',
+    title: 'Read recent live browser audio transcript',
+    description:
+      'Read recent speaker-tagged live audio transcript utterances (tab audio / other speaker and optional microphone / user) and recently detected questions captured by the PocketAgent Browser Context Chrome extension. Read-only; content is nonce-fenced untrusted spoken text.',
+    input: {
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('Max recent transcript utterances to return (default 30, max 100).'),
+      include_questions: z
+        .boolean()
+        .optional()
+        .describe('Whether to include recently detected questions (default true).'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const limit = typeof args.limit === 'number' ? args.limit : undefined;
+      const includeQuestions =
+        typeof args.include_questions === 'boolean' ? args.include_questions : undefined;
+      const res = deps.pocket.pageWatch.getLiveAudioTranscriptForAi({ limit, includeQuestions });
+      return {
+        hasTranscript: res.hasTranscript,
+        transcript: res.text,
+      };
+    },
+  },
 
   // ---- attachments (PA-137) -------------------------------------------------
   {

@@ -1,19 +1,19 @@
 {
   "manifest_version": 3,
-  "name": "PocketAgent Page Watch",
-  "version": "0.1.0",
-  "description": "Real-time AI responder for watched browser tabs via PocketAgent.",
+  "name": "PocketAgent Browser Context",
+  "version": "0.2.0",
+  "description": "Streams live CoderPad.io workspace context and optional tab/mic audio transcripts with question detection to PocketAgent.",
   "permissions": [
     "activeTab",
     "tabs",
     "contextMenus",
-    "sidePanel",
     "offscreen",
     "tabCapture",
     "storage",
     "scripting"
   ],
   "host_permissions": [
+    "https://app.coderpad.io/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -25,10 +25,32 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "side_panel": {
-    "default_path": "sidepanel.html"
-  },
   "action": {
-    "default_title": "Open PocketAgent Page Watch"
-  }
+    "default_popup": "popup.html",
+    "default_title": "PocketAgent Browser Context"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://app.coderpad.io/*"
+      ],
+      "js": [
+        "coderpad-probe.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://app.coderpad.io/*"
+      ],
+      "js": [
+        "coderpad-content.js"
+      ],
+      "world": "ISOLATED",
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
 }

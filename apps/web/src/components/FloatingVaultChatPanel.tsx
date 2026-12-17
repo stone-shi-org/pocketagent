@@ -1,7 +1,8 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useRef, type CSSProperties } from 'react';
 import type { ChatDotState } from '@pocketagent/protocol';
 import type { ResizeEdge } from '../notes/floating-panel.js';
 import { useFloatingPanel } from '../notes/useFloatingPanel.js';
+import { DetectedQuestionChips } from './DetectedQuestionChips.js';
 import { Icon } from './Icon.js';
 import { VaultChatPanel, type VaultChatPanelProps } from './VaultChatPanel.js';
 
@@ -73,42 +74,103 @@ export function FloatingVaultChatPanel({
         ? 'AI Chat · Approval needed'
         : 'AI Chat';
 
-    return (
-      <button
-        ref={launcherRef}
-        type="button"
-        data-testid="notes-floating-chat-launcher"
-        className={`notes-floating-chat-launcher${panel.isDragging ? ' is-dragging' : ''}`}
-        style={
-          hasLauncherPos
-            ? { left: launcherX, top: launcherY, right: 'auto', bottom: 'auto' }
-            : rightInset > 0
-              ? { right: 20 + rightInset }
-              : undefined
+    const hasCoderPad = Boolean(chatProps.coderpadContext?.connected);
+    const hasQuestions = Boolean(
+      chatProps.detectedQuestions &&
+        chatProps.detectedQuestions.length > 0 &&
+        chatProps.onAnswerDetectedQuestion &&
+        chatProps.onDismissDetectedQuestion,
+    );
+
+    const floatingChipStyle: CSSProperties = (() => {
+      if (hasLauncherPos) {
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const clampedLeft = Math.max(12, Math.min(launcherX, vw - 332));
+        if (launcherY >= 140) {
+          return {
+            left: clampedLeft,
+            bottom: Math.max(12, vh - launcherY + 10),
+            right: 'auto',
+            top: 'auto',
+          };
         }
-        onPointerDown={panel.startLauncherDrag}
-        onClick={() => {
-          if (panel.consumeJustDragged()) return;
-          onOpenChange(true);
-        }}
-        aria-expanded={false}
-        aria-label={`Open Vault AI Chat${isRunning ? ' (replying)' : isApproval ? ' (approval needed)' : hasUnread ? ' (new reply)' : ''}`}
-        title="Vault AI Chat · Drag to move · ⌘⇧L"
-      >
-        <Icon name="grip" size={13} className="notes-floating-drag-grip" />
-        {isRunning ? (
-          <span className="notes-floating-launcher-spinner" aria-hidden="true" />
-        ) : (
-          <Icon name="sparkles" size={16} className="notes-floating-launcher-sparkle" />
-        )}
-        <span className="notes-floating-launcher-label">{label}</span>
-        {(hasUnread || isApproval) && !isRunning && (
-          <span
-            className={`notes-floating-unread-dot${isApproval ? ' approval' : ''}`}
-            aria-hidden="true"
-          />
-        )}
-      </button>
+        return {
+          left: clampedLeft,
+          top: launcherY + 52,
+          right: 'auto',
+          bottom: 'auto',
+        };
+      }
+      return rightInset > 0 ? { right: 20 + rightInset } : {};
+    })();
+
+    return (
+      <>
+        {hasQuestions &&
+          chatProps.detectedQuestions &&
+          chatProps.onAnswerDetectedQuestion &&
+          chatProps.onDismissDetectedQuestion && (
+            <DetectedQuestionChips
+              questions={chatProps.detectedQuestions}
+              coderpad={chatProps.coderpadContext}
+              hasOpenNote={Boolean(chatProps.noteContext.notePath && chatProps.noteContext.includeNotePath)}
+              variant="floating"
+              floatingStyle={floatingChipStyle}
+              onAnswer={chatProps.onAnswerDetectedQuestion}
+              onDismiss={chatProps.onDismissDetectedQuestion}
+            />
+          )}
+        <button
+          ref={launcherRef}
+          type="button"
+          data-testid="notes-floating-chat-launcher"
+          className={`notes-floating-chat-launcher${panel.isDragging ? ' is-dragging' : ''}`}
+          style={
+            hasLauncherPos
+              ? { left: launcherX, top: launcherY, right: 'auto', bottom: 'auto' }
+              : rightInset > 0
+                ? { right: 20 + rightInset }
+                : undefined
+          }
+          onPointerDown={panel.startLauncherDrag}
+          onClick={() => {
+            if (panel.consumeJustDragged()) return;
+            onOpenChange(true);
+          }}
+          aria-expanded={false}
+          aria-label={`Open Vault AI Chat${isRunning ? ' (replying)' : isApproval ? ' (approval needed)' : hasUnread ? ' (new reply)' : ''}${hasCoderPad ? ' · CoderPad connected' : ''}`}
+          title={
+            hasCoderPad
+              ? `Vault AI Chat · CoderPad connected (${chatProps.coderpadContext?.activeFile ?? 'live'}) · Drag to move · ⌘⇧L`
+              : 'Vault AI Chat · Drag to move · ⌘⇧L'
+          }
+        >
+          <Icon name="grip" size={13} className="notes-floating-drag-grip" />
+          {isRunning ? (
+            <span className="notes-floating-launcher-spinner" aria-hidden="true" />
+          ) : (
+            <Icon name="sparkles" size={16} className="notes-floating-launcher-sparkle" />
+          )}
+          <span className="notes-floating-launcher-label">{label}</span>
+          {hasCoderPad && (
+            <span
+              className="notes-floating-coderpad-badge"
+              data-testid="notes-floating-coderpad-badge"
+              title={`CoderPad synced${chatProps.coderpadContext?.activeFile ? `: ${chatProps.coderpadContext.activeFile}` : ''}`}
+            >
+              <span className="coderpad-context-dot" aria-hidden="true" />
+              CP
+            </span>
+          )}
+          {(hasUnread || isApproval) && !isRunning && (
+            <span
+              className={`notes-floating-unread-dot${isApproval ? ' approval' : ''}`}
+              aria-hidden="true"
+            />
+          )}
+        </button>
+      </>
     );
   }
 

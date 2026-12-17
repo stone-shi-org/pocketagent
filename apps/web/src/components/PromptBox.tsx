@@ -16,6 +16,8 @@ import {
   LIMITS,
   type AgentModeInfo,
   type AutocompleteContextLevel,
+  type CoderPadStatusSummary,
+  type DetectedBrowserQuestion,
   type EffortLevel,
   type ModelInfo,
   type PromptImage,
@@ -39,7 +41,8 @@ import {
   type PendingFile,
 } from '../agent/file-attachment.js';
 import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
-import { PendingFileChips, PendingNoteContextChips } from './FileChips.js';
+import { CoderPadContextChip, PendingFileChips, PendingNoteContextChips } from './FileChips.js';
+import { DetectedQuestionChips } from './DetectedQuestionChips.js';
 import { resolveCurrentMode, resolveCurrentModel } from '../agent/transcript.js';
 import { getVoiceDirectSendPref } from '../agent/voice-prefs.js';
 import type { RecordedUtterance } from '../audio/capture.js';
@@ -498,6 +501,15 @@ interface Props {
    */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** Live CoderPad.io context summary shown as a read-only chip above the composer. */
+  coderpadContext?: CoderPadStatusSummary | null;
+  /** Spoken questions detected by the browser extension, shown as one-click chips. */
+  detectedQuestions?: readonly DetectedBrowserQuestion[];
+  onAnswerDetectedQuestion?: (question: DetectedBrowserQuestion) => void;
+  onDismissDetectedQuestion?: (questionId: string) => void;
+  /** One-shot auto-send prompt triggered by clicking a detected question chip. */
+  pendingQuestionPrompt?: PendingQuestionPrompt | null;
+  onConsumePendingQuestionPrompt?: (seq: number) => void;
   /** @internal Test-only initial voice recording state (PA-138). */
   initialVoiceRecording?: boolean;
   /** @internal Test-only initial voice RMS level (PA-138). */
@@ -510,6 +522,12 @@ export interface PendingInlineImageAttachment {
   seq: number;
   file: File;
   promptHint?: string;
+}
+
+export interface PendingQuestionPrompt {
+  seq: number;
+  questionId: string;
+  prompt: string;
 }
 
 /**
@@ -813,6 +831,12 @@ export function PromptBox({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  coderpadContext = null,
+  detectedQuestions,
+  onAnswerDetectedQuestion,
+  onDismissDetectedQuestion,
+  pendingQuestionPrompt = null,
+  onConsumePendingQuestionPrompt,
   initialVoiceRecording = false,
   initialVoiceLevel = 0,
   initialTranscribing = false,
@@ -1038,6 +1062,41 @@ export function PromptBox({
   textRefForPendingImage.current = text;
   const onConsumePendingInlineImageRef = useRef(onConsumePendingInlineImage);
   onConsumePendingInlineImageRef.current = onConsumePendingInlineImage;
+  const lastConsumedQuestionSeqRef = useRef<number>(0);
+  const onSendForQuestionRef = useRef(onSend);
+  onSendForQuestionRef.current = onSend;
+  const onPromptSentForQuestionRef = useRef(onPromptSent);
+  onPromptSentForQuestionRef.current = onPromptSent;
+  const onConsumePendingQuestionPromptRef = useRef(onConsumePendingQuestionPrompt);
+  onConsumePendingQuestionPromptRef.current = onConsumePendingQuestionPrompt;
+  const noteContextForQuestionRef = useRef(noteContext);
+  noteContextForQuestionRef.current = noteContext;
+  const commandsForQuestionRef = useRef(commands);
+  commandsForQuestionRef.current = commands;
+
+  useEffect(() => {
+    if (!pendingQuestionPrompt) return;
+    if (disabled) return;
+    if (pendingQuestionPrompt.seq === lastConsumedQuestionSeqRef.current) return;
+    lastConsumedQuestionSeqRef.current = pendingQuestionPrompt.seq;
+
+    const seq = pendingQuestionPrompt.seq;
+    const rawPrompt = pendingQuestionPrompt.prompt;
+    const composed = composeOutgoingPrompt(
+      rawPrompt,
+      noteContextForQuestionRef.current,
+      LIMITS.maxInputChars,
+      commandsForQuestionRef.current,
+    );
+    onConsumePendingQuestionPromptRef.current?.(seq);
+    void Promise.resolve(onSendForQuestionRef.current(composed.outgoing)).then((sent) => {
+      if (sent) {
+        if (composed.contextApplied) onPromptSentForQuestionRef.current?.();
+      } else if (textRefForPendingImage.current.trim() === '') {
+        setText(rawPrompt);
+      }
+    });
+  }, [pendingQuestionPrompt, disabled]);
 
   useEffect(() => {
     if (!pendingInlineImage) return;
@@ -1090,6 +1149,14 @@ export function PromptBox({
           (noteContext.includeSelection && noteContext.selection && noteContext.selection.text.length > 0) ||
           Boolean(noteContext.notebookPage && noteContext.includeNotePath)),
     );
+  const hasCoderPadChip = Boolean(coderpadContext?.connected);
+  const hasDetectedQuestionsUi = Boolean(
+    detectedQuestions &&
+      detectedQuestions.length > 0 &&
+      onAnswerDetectedQuestion &&
+      onDismissDetectedQuestion,
+  );
+  const hasContextOrQuestionUi = hasNoteContextUi || hasCoderPadChip || hasDetectedQuestionsUi;
 
   // An upload still running when the composer goes away has nobody to hand
   // its id to.
@@ -2414,18 +2481,35 @@ export function PromptBox({
           ))}
         </div>
       )}
-      {!pickerOpen && !mentionOpen && !isVoiceRecording && (hasAttachment || hasNoteContextUi || attachError || voiceError || liveListenError) && (
-        // One stack above the bar, so note context chips, file chips and an
-        // image preview (or an error) sit one above the other instead of on top
-        // of each other.
+      {!pickerOpen && !mentionOpen && !isVoiceRecording && (hasAttachment || hasContextOrQuestionUi || attachError || voiceError || liveListenError) && (
+        // One stack above the bar, so detected questions, note/CoderPad context
+        // chips, file chips and an image preview (or an error) sit one above the
+        // other instead of on top of each other.
         <div className="attach-stack">
-          {noteContext && hasNoteContextUi && (
-            <PendingNoteContextChips
-              context={noteContext}
-              onDismissNote={onDismissNoteChip}
-              onDismissSelection={onDismissSelectionChip}
-              onRestoreNote={onRestoreNoteChip}
+          {hasDetectedQuestionsUi && detectedQuestions && onAnswerDetectedQuestion && onDismissDetectedQuestion && (
+            <DetectedQuestionChips
+              questions={detectedQuestions}
+              coderpad={coderpadContext}
+              hasOpenNote={Boolean(noteContext?.notePath && noteContext.includeNotePath)}
+              variant="inline"
+              onAnswer={onAnswerDetectedQuestion}
+              onDismiss={onDismissDetectedQuestion}
             />
+          )}
+          {(hasNoteContextUi || hasCoderPadChip) && (
+            <div className="composer-context-chips-row">
+              {noteContext && hasNoteContextUi && (
+                <PendingNoteContextChips
+                  context={noteContext}
+                  onDismissNote={onDismissNoteChip}
+                  onDismissSelection={onDismissSelectionChip}
+                  onRestoreNote={onRestoreNoteChip}
+                />
+              )}
+              {hasCoderPadChip && coderpadContext && (
+                <CoderPadContextChip coderpad={coderpadContext} />
+              )}
+            </div>
           )}
           {pendingFiles.length > 0 && <PendingFileChips files={pendingFiles} onRemove={removeFile} />}
           {(attachedImage || attachError || voiceError || liveListenError) && (

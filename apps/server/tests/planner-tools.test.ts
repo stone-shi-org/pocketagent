@@ -163,8 +163,11 @@ describe('PLANNER_TOOLS catalog', () => {
         'doc_read',
         'find_files',
         'get_backlinks',
+        // Browser Context & Audio Bridge: read-only CoderPad & live audio tools.
+        'get_coderpad_snapshot',
         'get_current_time',
         'get_epic_ledger',
+        'get_live_audio_transcript',
         'get_review_loop',
         'get_subagent_status',
         'grep_files',

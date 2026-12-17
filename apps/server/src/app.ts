@@ -202,7 +202,7 @@ import { AttachmentStaging } from './attachments/index.js';
 import { AttachmentRetentionService } from './attachments/retention.js';
 import { attachmentRoutes } from './routes/attachments.js';
 import { VERSION, VERSION_WARNING } from './version.js';
-import { APP_CSP, ARTIFACT_CSP, buildEmbedCsp, PDF_PREVIEW_CSP, SVG_ICON_CSP } from './security-headers.js';
+import { APP_CSP, ARTIFACT_CSP, PDF_PREVIEW_CSP, SVG_ICON_CSP } from './security-headers.js';
 
 /**
  * Re-exported so `server.ts` and every existing importer keep their one import
@@ -1292,16 +1292,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // before the server accepts its first request.
   plannerChats.attachRunServices({ webhooks, cron });
 
-  // PA-215 / PA-216: Page Watch service (watches = Pocket Agent chats with read-only tools).
+  // Browser Context & Audio Bridge service (CoderPad snapshots + live audio transcript/question detection).
   const pageWatch = new PageWatchService({
     db,
     config,
-    plannerWorkspaces,
+    pageWatchTokens,
     plannerChats,
-    skills,
     logger: app.log,
   });
-  plannerChats.setPageWatchChatChecker((chatId) => pageWatch.isWatchChat(chatId));
+  plannerChats.attachPageWatchService(pageWatch);
 
   // PA-20 Phase 3 / PA-306: one instance, shared across every session — reads
   // `sessions.isVoiceModeEnabled` and resolves the assigned `voiceTtsModelId`
@@ -1776,19 +1775,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   });
 
   // ---- Security headers -----------------------------------------------------
-  const embedCsp = config.extensionId ? buildEmbedCsp(config.extensionId) : null;
   const pinnedExtensionOrigin = config.extensionId ? `chrome-extension://${config.extensionId}` : null;
   app.addHook('onSend', async (request, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     const existingCsp = reply.getHeader('Content-Security-Policy');
-    const isEmbedReply = embedCsp !== null && existingCsp === embedCsp;
-    if (!isEmbedReply && reply.getHeader('X-Frame-Options') !== 'SAMEORIGIN') {
+    if (reply.getHeader('X-Frame-Options') !== 'SAMEORIGIN') {
       reply.header('X-Frame-Options', 'DENY');
     }
     reply.header('Referrer-Policy', 'no-referrer');
-    // PA-215: expose CORS header ONLY on `/api/page-watch/*` for the single
-    // pinned extension Origin so extension fetches succeed without opening
-    // any other route or origin.
+    // Expose CORS header ONLY on `/api/page-watch/*` for the single pinned
+    // extension Origin so extension fetches succeed without opening any other
+    // route or origin.
     const reqPath = request.url.split('?')[0] ?? '';
     if (
       pinnedExtensionOrigin !== null &&
@@ -1799,16 +1796,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       reply.header('Vary', 'Origin');
     }
     // An inline artifact carries its own sandboxed policy (`ARTIFACT_CSP`),
-    // an inline workspace PDF preview carries `PDF_PREVIEW_CSP`, a vault icon
-    // SVG carries `SVG_ICON_CSP` (PA-205), and `/embed/`
-    // carries `embedCsp` when a Chrome extension id is pinned (PA-214);
-    // anything else gets the app's. Matched on the exact value, so no route
-    // can loosen the app policy by setting a header of its own.
+    // an inline workspace PDF preview carries `PDF_PREVIEW_CSP`, and a vault
+    // icon SVG carries `SVG_ICON_CSP` (PA-205); anything else gets the app's.
+    // Matched on the exact value, so no route can loosen the app policy by
+    // setting a header of its own.
     if (
       existingCsp !== ARTIFACT_CSP &&
       existingCsp !== PDF_PREVIEW_CSP &&
-      existingCsp !== SVG_ICON_CSP &&
-      !isEmbedReply
+      existingCsp !== SVG_ICON_CSP
     ) {
       reply.header('Content-Security-Policy', APP_CSP);
     }
@@ -2377,17 +2372,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // `index: false` above makes @fastify/static answer 403 for a directory, so
     // the SPA shell is served explicitly rather than by directory listing.
     app.get('/', async (_request, reply) => sendIndex(reply));
-
-    // PA-214: Side-panel embed shell. Only exact `/embed` and `/embed/` get
-    // `frame-ancestors chrome-extension://<id>` (and omit `X-Frame-Options: DENY`).
-    const sendEmbedIndex = (reply: FastifyReply): FastifyReply => {
-      if (embedCsp !== null) {
-        reply.header('Content-Security-Policy', embedCsp);
-      }
-      return sendIndex(reply);
-    };
-    app.get('/embed', async (_request, reply) => sendEmbedIndex(reply));
-    app.get('/embed/', async (_request, reply) => sendEmbedIndex(reply));
 
     // Deep links such as /#/s/abc are client-routed; anything that is not an
     // API or `/code` path falls back to the shell.

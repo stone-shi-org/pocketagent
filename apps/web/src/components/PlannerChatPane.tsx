@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentBuildWatch,
   AgentEvent,
+  CoderPadStatusSummary,
+  DetectedBrowserQuestion,
   DocFileEntry,
   DocWorkspace,
   DocWorkspaceExtractionProgress,
@@ -49,7 +51,15 @@ import {
 } from './BackgroundTasksBar.js';
 import { Transcript } from './Transcript.js';
 import { PinnedNotesPane } from './PinnedNotesPane.js';
-import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
+import {
+  PromptBox,
+  type PendingInlineImageAttachment,
+  type PendingQuestionPrompt,
+} from './PromptBox.js';
+import {
+  buildDetectedQuestionAnswerPrompt,
+  useBrowserContext,
+} from '../hooks/useBrowserContext.js';
 import { WorkspacePanel } from './WorkspacePanel.js';
 import { PlannerDirectoryPicker } from './PlannerDirectoryPicker.js';
 import { plannerPromptHistoryKey } from '../agent/prompt-history.js';
@@ -190,6 +200,13 @@ export interface PlannerChatPaneProps {
   /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** Live CoderPad.io context & detected spoken question chips (passed by NotesVaultPage when embedded). */
+  coderpadContext?: CoderPadStatusSummary | null;
+  detectedQuestions?: readonly DetectedBrowserQuestion[];
+  onAnswerDetectedQuestion?: (question: DetectedBrowserQuestion) => void;
+  onDismissDetectedQuestion?: (questionId: string) => void;
+  pendingQuestionPrompt?: PendingQuestionPrompt | null;
+  onConsumePendingQuestionPrompt?: (seq: number) => void;
   /** Optional override for empty-chat starter prompt chips. */
   starterPrompts?: readonly { label: string; prompt: string }[];
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -571,6 +588,12 @@ export function PlannerChatPane({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  coderpadContext = null,
+  detectedQuestions,
+  onAnswerDetectedQuestion,
+  onDismissDetectedQuestion,
+  pendingQuestionPrompt = null,
+  onConsumePendingQuestionPrompt,
   starterPrompts: starterPromptsOverride,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -595,6 +618,56 @@ export function PlannerChatPane({
     enabled: active && !embedded,
     onApiError,
   });
+  const standaloneBrowserContext = useBrowserContext({
+    enabled: active && !embedded,
+    onApiError,
+  });
+  const [standalonePendingQuestion, setStandalonePendingQuestion] =
+    useState<PendingQuestionPrompt | null>(null);
+  const standaloneQuestionSeqRef = useRef(0);
+
+  const handleStandaloneAnswerQuestion = useCallback(
+    (question: DetectedBrowserQuestion) => {
+      standaloneQuestionSeqRef.current += 1;
+      setStandalonePendingQuestion({
+        seq: standaloneQuestionSeqRef.current,
+        questionId: question.id,
+        prompt: buildDetectedQuestionAnswerPrompt(question, {
+          hasOpenNote: Boolean(noteContext?.notePath && noteContext.includeNotePath),
+          coderpad: standaloneBrowserContext.coderpad,
+        }),
+      });
+      void standaloneBrowserContext.dismissQuestion(question.id);
+    },
+    [noteContext, standaloneBrowserContext],
+  );
+
+  useEffect(() => {
+    if (embedded || !active) return;
+    const req = standaloneBrowserContext.pendingAnswerRequest;
+    if (!req) return;
+    standaloneBrowserContext.consumePendingAnswerRequest(req.seq);
+    handleStandaloneAnswerQuestion(req.question);
+  }, [embedded, active, standaloneBrowserContext, handleStandaloneAnswerQuestion]);
+
+  const effectiveCoderpadContext = embedded ? coderpadContext : standaloneBrowserContext.coderpad;
+  const effectiveDetectedQuestions = embedded ? detectedQuestions : standaloneBrowserContext.questions;
+  const effectiveOnAnswerQuestion = embedded
+    ? onAnswerDetectedQuestion
+    : handleStandaloneAnswerQuestion;
+  const effectiveOnDismissQuestion = embedded
+    ? onDismissDetectedQuestion
+    : (id: string) => {
+        void standaloneBrowserContext.dismissQuestion(id);
+      };
+  const effectivePendingQuestionPrompt = embedded
+    ? pendingQuestionPrompt
+    : standalonePendingQuestion;
+  const effectiveOnConsumePendingQuestion = embedded
+    ? onConsumePendingQuestionPrompt
+    : (seq: number) => {
+        setStandalonePendingQuestion((prev) => (prev && prev.seq === seq ? null : prev));
+      };
   const latestCiBuild = useMemo(
     () => latestBuildForPlannerChat(ciBuilds.items, chatId),
     [ciBuilds.items, chatId],
@@ -3097,6 +3170,12 @@ export function PlannerChatPane({
         onPromptSent={onPromptSent}
         pendingInlineImage={pendingInlineImage}
         onConsumePendingInlineImage={onConsumePendingInlineImage}
+        coderpadContext={effectiveCoderpadContext}
+        detectedQuestions={effectiveDetectedQuestions}
+        onAnswerDetectedQuestion={effectiveOnAnswerQuestion}
+        onDismissDetectedQuestion={effectiveOnDismissQuestion}
+        pendingQuestionPrompt={effectivePendingQuestionPrompt}
+        onConsumePendingQuestionPrompt={effectiveOnConsumePendingQuestion}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled

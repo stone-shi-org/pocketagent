@@ -1,6 +1,6 @@
 /**
  * Minimal strict TypeScript declarations for Chrome MV3 extension APIs used by
- * Page Watch, avoiding an external `@types/chrome` dependency.
+ * PocketAgent Browser Context, avoiding an external `@types/chrome` dependency.
  */
 declare namespace chrome {
   namespace runtime {
@@ -47,14 +47,13 @@ declare namespace chrome {
     function setBadgeBackgroundColor(details: { color: string; tabId?: number }): Promise<void>;
   }
 
-  namespace sidePanel {
-    function setPanelBehavior(options: { openPanelOnActionClick: boolean }): Promise<void>;
-    function open(options: { tabId?: number; windowId?: number }): Promise<void>;
-  }
-
   namespace permissions {
     function contains(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
     function request(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+  }
+
+  namespace windows {
+    function update(windowId: number, updateInfo: { focused?: boolean }): Promise<unknown>;
   }
 
   namespace tabs {
@@ -70,8 +69,13 @@ declare namespace chrome {
       url?: string;
       title?: string;
     }
-    function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
+    function query(queryInfo: {
+      active?: boolean;
+      currentWindow?: boolean;
+      url?: string | string[];
+    }): Promise<Tab[]>;
     function create(createProperties: { url: string }): Promise<Tab>;
+    function update(tabId: number, updateProperties: { active?: boolean }): Promise<Tab>;
     function sendMessage<T = unknown>(
       tabId: number,
       message: unknown,
@@ -93,7 +97,7 @@ declare namespace chrome {
     function executeScript<T = unknown>(injection: {
       target: { tabId: number; allFrames?: boolean; frameIds?: number[] };
       files?: string[];
-      func?: () => T;
+      func?: () => T | Promise<T>;
     }): Promise<Array<InjectionResult<T>>>;
   }
 

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { BrowserService } from '../browser/service.js';
+import type { PageWatchService } from '../page-watch/service.js';
 import {
   BROWSER_DEFAULT_MAX_TEXT_CHARS,
   BROWSER_DEFAULT_MAX_TREE_DEPTH,
@@ -443,6 +444,8 @@ export interface PlannerToolDeps {
   reviewLoop?: ReviewLoopService | null;
   /** PA-200: epic orchestration ledger and server-side guards. */
   epicOrchestration?: EpicOrchestrationService | null;
+  /** Browser Context & Audio Bridge (live CoderPad snapshots + audio transcripts). */
+  pageWatch?: PageWatchService | null;
   docWorkspaceId?: string | null;
   docWorkspacePath?: string | null;
 }
@@ -7474,6 +7477,77 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
+    name: 'get_coderpad_snapshot',
+    description:
+      "Inspect the user's live code, active file, cursor position, Explorer project file tree, Program Output (stack traces, compile/runtime errors, test failures), Terminal output, and recent CoderPad AI Assist messages synced from app.coderpad.io via the PocketAgent Browser Context Chrome extension. Call this whenever the user asks about their code, bugs, test failures, or errors in CoderPad (e.g., \"check what's wrong in my code in coderpad\", \"why am I getting this error\").",
+    parameters: {
+      type: 'object',
+      properties: {
+        file_path: {
+          type: 'string',
+          description:
+            'Optional relative path or filename to read in full with line numbers from the synced CoderPad pad. Omit to receive the active file, recently modified files, file index, and latest Program Output / Terminal errors.',
+        },
+        pad_url: {
+          type: 'string',
+          description:
+            'Optional CoderPad pad URL (or substring) if the user has multiple recently synced pads.',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.pageWatch) {
+        return {
+          content: 'Browser Context service is not available on this server.',
+          isError: true,
+        };
+      }
+      const filePath =
+        typeof args.file_path === 'string' && args.file_path.trim()
+          ? args.file_path.trim()
+          : undefined;
+      const padUrl =
+        typeof args.pad_url === 'string' && args.pad_url.trim() ? args.pad_url.trim() : undefined;
+      const res = deps.pageWatch.getCoderPadSnapshotForAi({ filePath, padUrl });
+      return res.text;
+    },
+  },
+  {
+    name: 'get_live_audio_transcript',
+    description:
+      'Read recent speaker-tagged live audio transcript utterances (tab audio / other speaker and optional microphone / user) and recently detected questions captured by the PocketAgent Browser Context Chrome extension. Call this when the user asks about what was just said or asked in an interview, call, or video.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          description: 'Max recent transcript utterances to return (default 30, max 100).',
+        },
+        include_questions: {
+          type: 'boolean',
+          description: 'Whether to include recently detected questions alongside the transcript (default true).',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.pageWatch) {
+        return {
+          content: 'Browser Context service is not available on this server.',
+          isError: true,
+        };
+      }
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
+      const includeQuestions =
+        typeof args.include_questions === 'boolean' ? args.include_questions : undefined;
+      const res = deps.pageWatch.getLiveAudioTranscriptForAi({ limit, includeQuestions });
+      return res.text;
+    },
+  },
+  {
     name: 'place_stickers',
     description:
       'Propose placing one or more stickers onto a PDF-backed ink notebook by date or page. ' +
@@ -9255,6 +9329,8 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'list_holidays',
   'get_planner_layout',
   'render_ink_page',
+  'get_coderpad_snapshot',
+  'get_live_audio_transcript',
   'grep_files',
   'find_files',
   'get_current_time',

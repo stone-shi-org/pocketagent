@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentBuildWatch,
   AskUserQuestionAnswer,
+  CoderPadStatusSummary,
   ConversationInfo,
+  DetectedBrowserQuestion,
   EffortLevel,
   NoteAnnotation,
   NoteSelectionAnchor,
@@ -69,7 +71,11 @@ import {
 import { copyText } from '../agent/clipboard.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
-import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
+import {
+  PromptBox,
+  type PendingInlineImageAttachment,
+  type PendingQuestionPrompt,
+} from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import {
   extractJiraKeys,
@@ -153,6 +159,13 @@ export interface AgentPaneProps {
   /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** Live CoderPad.io context & detected spoken question chips. */
+  coderpadContext?: CoderPadStatusSummary | null;
+  detectedQuestions?: readonly DetectedBrowserQuestion[];
+  onAnswerDetectedQuestion?: (question: DetectedBrowserQuestion) => void;
+  onDismissDetectedQuestion?: (questionId: string) => void;
+  pendingQuestionPrompt?: PendingQuestionPrompt | null;
+  onConsumePendingQuestionPrompt?: (seq: number) => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   onOpenChangedFileNote?: (relPath: string) => void;
@@ -221,6 +234,12 @@ export function AgentPane({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  coderpadContext = null,
+  detectedQuestions,
+  onAnswerDetectedQuestion,
+  onDismissDetectedQuestion,
+  pendingQuestionPrompt = null,
+  onConsumePendingQuestionPrompt,
   vaultRootPath,
   onOpenChangedFileNote,
   onOpenChangedFileDiff,
@@ -2845,6 +2864,12 @@ export function AgentPane({
         onPromptSent={onPromptSent}
         pendingInlineImage={pendingInlineImage}
         onConsumePendingInlineImage={onConsumePendingInlineImage}
+        coderpadContext={coderpadContext}
+        detectedQuestions={detectedQuestions}
+        onAnswerDetectedQuestion={onAnswerDetectedQuestion}
+        onDismissDetectedQuestion={onDismissDetectedQuestion}
+        pendingQuestionPrompt={pendingQuestionPrompt}
+        onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
         supportsVoiceInput={voiceEnabled}
         onTranscribeVoice={
           voiceEnabled ? (audio) => api.transcribeVoice(sessionId, audio).then((res) => res.text) : undefined

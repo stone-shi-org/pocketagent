@@ -40,7 +40,6 @@ import { endpointFor, hostSegmentFor, type HostNav } from './hosts/HostNav.js';
 import { findHostByManageId } from './hosts/host-status.js';
 import { hubViewActive, isHubRoute } from './hosts/hub-view.js';
 import { HubHomePage } from './pages/HubHomePage.js';
-import { isEmbedPath, syncEmbedModeClass } from './embed-mode.js';
 import { AgentStatusSheet } from './components/AgentStatusMiniPanel.js';
 import { isInkNotebookPath, type AgentBuildWatch, type SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from './hosts/useAgentSummary.js';
@@ -87,10 +86,6 @@ export function App(): JSX.Element {
     checkAuth();
   }, [checkAuth]);
 
-  useEffect(() => {
-    syncEmbedModeClass();
-  }, []);
-
   // PA-54 / PA-263: Unlock Web Audio on the very first user gesture (including
   // the login screen and Notes breakout windows, which now host the vault AI
   // chat panel and its voice/TTS features).
@@ -128,8 +123,7 @@ export function App(): JSX.Element {
 function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Element {
   const [route, navigate, , hashHostId] = useHashRoute();
   const isBreakout = route.name === 'notes-breakout' || route.name === 'ink-breakout';
-  const embedMode = isEmbedPath();
-  const desktop = useIsDesktop() && !embedMode;
+  const desktop = useIsDesktop();
   const directory = useHostDirectory();
 
   /** Any 401 from anywhere in the app drops us back to the login screen. */
@@ -195,7 +189,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   // PA-252: Phone header LIVE pill + bottom sheet, backed by the same shared
   // poller (`useAgentSummary`) as the Hub dashboard and desktop mini panel.
   // PA-255 / PA-263: Disabled in Notes breakout windows (no global LIVE pill/fleet poller).
-  const phoneLiveEnabled = directory.ready && !desktop && !embedMode && !isBreakout;
+  const phoneLiveEnabled = directory.ready && !desktop && !isBreakout;
   const phoneHubMode = directory.source === 'hub';
   const phoneSummary = useAgentSummary({
     source: phoneHubMode ? 'hub' : 'standalone',
@@ -643,7 +637,6 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           remoteHosts={remoteHosts}
           onApiError={handleApiError}
           hubVersion={directory.hubVersion}
-          embedMode={embedMode}
         />
       </ErrorBoundary>
     </HostProvider>
@@ -664,7 +657,6 @@ function PhoneRoute({
   remoteHosts,
   onApiError,
   hubVersion,
-  embedMode = false,
 }: {
   route: Route;
   navigate: (route: Route, opts?: { hostId?: string | null }) => void;
@@ -672,8 +664,6 @@ function PhoneRoute({
   onApiError: (error: unknown) => void;
   /** `HostDirectory.hubVersion`, for Settings' version footer (PA-107). */
   hubVersion: string | null;
-  /** PA-214: served from `/embed/` inside the extension side panel. */
-  embedMode?: boolean;
 }): JSX.Element {
   const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
 
@@ -875,8 +865,7 @@ function PhoneRoute({
         <PlannerChatPage
           key={route.chatId}
           chatId={route.chatId}
-          embedded={embedMode}
-          onBack={() => navigate(embedMode ? { name: 'planner' } : { name: 'list' })}
+          onBack={() => navigate({ name: 'list' })}
           onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}
           onApiError={onApiError}

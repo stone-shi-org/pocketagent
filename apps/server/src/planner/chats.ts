@@ -23,7 +23,6 @@ import {
   type GeminiLiveTranscriptRequest,
   type NoteSelectionAnchor,
   plannerModelHasCapability,
-  type PageDeltaEvent,
   type PlannerChat,
   type PlannerContextPreviewResponse,
   type PlannerMemory,
@@ -38,7 +37,7 @@ import {
   type UndoTurnResponse,
   type UserPromptEvent,
 } from '@pocketagent/protocol';
-import { isSentinelOnlyReply, SentinelStreamGate } from '../page-watch/fence.js';
+import type { PageWatchService } from '../page-watch/service.js';
 import type { ActiveTurnOrigin, Db } from '../db/index.js';
 import {
   claimPlannerMailboxRows,
@@ -1282,8 +1281,8 @@ export class PlannerChatService {
   /** PA-122: `whenIdle` callbacks — see there. */
   private readonly idleWaiters = new Map<string, Set<() => void>>();
 
-  /** PA-215: identifies chats owned by Page Watch so they stay read-only. */
-  private pageWatchChatChecker: ((chatId: string) => boolean) | null = null;
+  /** Browser Context & Audio Bridge service (live CoderPad & audio tools + hint). */
+  private pageWatch: PageWatchService | null = null;
   private readonly turnAbortControllers = new Map<string, AbortController>();
   /** PA-121: per-chat correction of the token estimate — see `TokenCalibration`. */
   private readonly calibration = new TokenCalibration();
@@ -1649,19 +1648,6 @@ export class PlannerChatService {
   }
 
   /**
-   * PA-215: append a `page_delta` card into a Page Watch chat's transcript and
-   * notify live observers. Skipped by `eventsToLlmMessages` so raw unfenced
-   * page text never reaches an LLM prompt without `sanitizeUntrustedText` +
-   * per-delivery nonce fencing.
-   */
-  async appendPageDelta(chatId: string, event: PageDeltaEvent): Promise<void> {
-    const chat = this.get(chatId);
-    if (!chat) return;
-    const workspacePath = this.workspacePathFor(chat);
-    await this.persist(workspacePath, chat.id, event);
-  }
-
-  /**
    * Resolves a fast non-tool model + provider client (`modelRef` → `titleModelId`
    * → `chat.lastModelId` → `workspace.defaultModelId` → first eligible catalog
    * model). When `requireChatCapability` is true (used by note selection
@@ -1776,26 +1762,28 @@ export class PlannerChatService {
   }
 
   /**
-   * PA-215: run a single non-tool completion on a fast model (extraction stage
-   * of Page Watch) using the same provider resolution and auth machinery as
+   * Run a single non-tool completion on a fast model (e.g. audio question
+   * detection) using the same provider resolution and auth machinery as
    * `generateAiTitle`, so OpenAI-compatible, Claude OAuth, Codex OAuth, and
    * Antigravity providers all work uniformly.
    */
   async completeFastPrompt(opts: {
-    chatId: string;
+    chatId?: string;
     modelRef?: string | null;
+    requireChatCapability?: boolean;
     messages: PlannerChatMessage[];
     signal?: AbortSignal;
   }): Promise<{ content: string; modelId: string } | null> {
     const target = this.resolveFastPromptTarget({
-      chatId: opts.chatId,
+      ...(opts.chatId ? { chatId: opts.chatId } : {}),
       modelRef: opts.modelRef,
+      requireChatCapability: opts.requireChatCapability,
     });
     if (!target) return null;
     let content = '';
     for await (const chunk of this.streamFastPrompt({
       target,
-      chatId: opts.chatId,
+      ...(opts.chatId ? { chatId: opts.chatId } : {}),
       messages: opts.messages,
       signal: opts.signal,
     })) {
@@ -1958,9 +1946,9 @@ export class PlannerChatService {
     });
   }
 
-  /** PA-215: identify Page Watch chats so tool catalog & gate enforce read-only tools. */
-  setPageWatchChatChecker(checker: (chatId: string) => boolean): void {
-    this.pageWatchChatChecker = checker;
+  /** Attach the Browser Context & Audio Bridge service for live CoderPad / audio tools. */
+  attachPageWatchService(service: PageWatchService): void {
+    this.pageWatch = service;
   }
 
   private wireBeforeDeliverCodingSubagent(): void {
@@ -3407,6 +3395,7 @@ export class PlannerChatService {
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id) ?? null : null;
     const openNoteAnnotationHint = this.buildOpenNoteAnnotationsHint(docWorkspace, events);
+    const coderPadHint = this.pageWatch?.getActiveCoderPadPromptHint() ?? null;
     const base = basePlannerSystemPrompt(
       workspacePath,
       { ...hostBrowserTools(), desktopControl: this.opts.desktop?.staticStatus().state === 'ready' },
@@ -3428,6 +3417,16 @@ export class PlannerChatService {
               label: `Workspace brief (${docWorkspace.name} / WORKSPACE.md)`,
               text: brief.content,
               tokens: estimateTokens(brief.content),
+            },
+          ]
+        : []),
+      ...(coderPadHint
+        ? [
+            {
+              id: 'browserContextCoderPad',
+              label: 'Live CoderPad context',
+              text: coderPadHint,
+              tokens: estimateTokens(coderPadHint),
             },
           ]
         : []),
@@ -3754,7 +3753,6 @@ export class PlannerChatService {
       chatId !== undefined && (this.reviewLoops?.isOrchestratorChat(chatId) ?? false);
     const isEpicOrchestrator =
       chatId !== undefined && (this.epicOrchestrations?.isOrchestratorChat(chatId) ?? false);
-    const isPageWatch = chatId !== undefined && (this.pageWatchChatChecker?.(chatId) ?? false);
     // PA-37 round three: `list_mcp_tools`/`call_mcp_tool` are deliberately
     // exempt from the ordinary global/per-agent deny-list, even though they
     // are plain `PLANNER_TOOLS` entries like any other. They are the *only*
@@ -3797,18 +3795,6 @@ export class PlannerChatService {
           t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME &&
           (t.readOnly || ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(t.name)),
       );
-    } else if (isPageWatch) {
-      // PA-215 invariant: Page Watch chats default to read-only tools only.
-      // `call_mcp_tool` carries static `readOnly: false` as a fail-closed
-      // fallback, so allow the wrapper here and let `gateToolCall` enforce
-      // that the resolved underlying MCP tool declares `readOnlyHint: true`.
-      tools = tools.filter(
-        (t) =>
-          (t.readOnly || t.name === CALL_MCP_TOOL_NAME) &&
-          t.name !== GET_REVIEW_LOOP_TOOL_NAME &&
-          t.name !== GET_EPIC_LEDGER_TOOL_NAME &&
-          t.name !== UPDATE_EPIC_LEDGER_TOOL_NAME,
-      );
     } else {
       tools = tools.filter(
         (t) =>
@@ -3826,10 +3812,7 @@ export class PlannerChatService {
     // one read-only MCP tool (`readOnlyHint: true`) so registries that only
     // expose mutating tools do not advertise a dead wrapper.
     const enabledMcpTools = this.opts.mcpRegistry.listEnabledTools(workspaceId);
-    const hasEligibleMcpTools = isPageWatch
-      ? enabledMcpTools.some((t) => t.readOnly)
-      : enabledMcpTools.length > 0;
-    if (!hasEligibleMcpTools) {
+    if (enabledMcpTools.length === 0) {
       tools = tools.filter((t) => t.name !== LIST_MCP_TOOLS_NAME && t.name !== CALL_MCP_TOOL_NAME);
     }
 
@@ -3984,9 +3967,6 @@ export class PlannerChatService {
     const found = findPlannerTool(name);
     if (!found) return `Unknown tool: ${name}`;
     if (name === LIST_MCP_TOOLS_NAME || name === CALL_MCP_TOOL_NAME) {
-      if (chatId && this.pageWatchChatChecker?.(chatId)) {
-        return 'No read-only MCP tools are currently enabled for this agent in Page Watch chats.';
-      }
       return 'No MCP tools are currently enabled for this agent.';
     }
     if (chatId && this.epicOrchestrations?.isOrchestratorChat(chatId)) {
@@ -4003,8 +3983,6 @@ export class PlannerChatService {
       if (!found.readOnly && !ORCHESTRATOR_ALLOWED_MUTATING_TOOLS.has(found.name)) {
         return `Tool "${name}" is not available in review-loop orchestration chats (limited to subagent tools, Jira MCP, and read-only tools).`;
       }
-    } else if (chatId && this.pageWatchChatChecker?.(chatId) && !found.readOnly) {
-      return `Tool "${name}" is not available in Page Watch chats (restricted to read-only tools).`;
     } else if (name === GET_REVIEW_LOOP_TOOL_NAME) {
       return 'This chat is not orchestrating a review loop.';
     } else if (name === GET_EPIC_LEDGER_TOOL_NAME || name === UPDATE_EPIC_LEDGER_TOOL_NAME) {
@@ -4113,18 +4091,6 @@ export class PlannerChatService {
        * have committed (after any `vaultWriteLock` wait).
        */
       onTurnRecorded?: () => void;
-      /**
-       * PA-216 (Page Watch single-call speech mode): when set (e.g. `'NO_QUESTION'`),
-       * defers emitting/persisting `user_prompt` and buffers only the opening
-       * prefix of the first LLM call while it could still match the sentinel.
-       * If the model replies solely with the sentinel (and zero tool calls),
-       * the entire turn is suppressed silently — zero events emitted or written
-       * to JSONL. The instant any character diverges from the sentinel, the
-       * deferred `user_prompt` and buffered tokens flush live.
-       */
-      suppressIfSentinel?: string;
-      /** Invoked when a turn was silently suppressed because it matched `suppressIfSentinel`. */
-      onSentinelSuppressed?: () => void;
     } = {},
   ): AsyncGenerator<AgentEvent> {
     const chat = this.requireChat(id);
@@ -4224,7 +4190,6 @@ export class PlannerChatService {
         promptContent = appendSpokenSummaryInstruction(promptContent);
       }
 
-      let deferredUserEvent: UserPromptEvent | undefined;
       if (opts.fromQueue) {
         const first = readPlannerQueuedPrompts(this.opts.db, chat.id)[0];
         if (chat.title === null && first) {
@@ -4264,18 +4229,11 @@ export class PlannerChatService {
           ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
           ...(opts.selectionAnchor ? { selectionAnchor: opts.selectionAnchor } : {}),
         };
-        if (opts.suppressIfSentinel) {
-          deferredUserEvent = userEvent;
-        } else {
-          yield* this.emit(workspacePath, chat.id, userEvent);
-        }
+        yield* this.emit(workspacePath, chat.id, userEvent);
       }
 
       const resolvedModel = resolvePlannerModel(this.opts.db, modelId);
       if (isDirectImageModel(resolvedModel.row)) {
-        if (deferredUserEvent) {
-          yield* this.emit(workspacePath, chat.id, deferredUserEvent);
-        }
         yield* this.runDirectImageTurn(
           chat,
           workspacePath,
@@ -4298,13 +4256,7 @@ export class PlannerChatService {
           0,
           { ...EMPTY_TURN_STATS, turnId },
           abortController.signal,
-          opts.suppressIfSentinel
-            ? {
-                suppressIfSentinel: opts.suppressIfSentinel,
-                deferredUserEvent,
-                onSentinelSuppressed: opts.onSentinelSuppressed,
-              }
-            : {},
+          {},
         );
         turnCompleted = true;
       }
@@ -5069,29 +5021,6 @@ export class PlannerChatService {
   }
 
   /**
-   * PA-216: cleans up per-turn state and `active_turns` without emitting or
-   * persisting any `user_prompt`, `text`, or `turn_complete` events — used when
-   * single-call speech mode replies with `NO_QUESTION`.
-   */
-  private suppressTurnSilently(chat: PlannerChat): void {
-    this.cacheControlRefused.delete(chat.id);
-    this.pdfPartsRefused.delete(chat.id);
-    this.turnMemories.delete(chat.id);
-    this.ephemeralDesktopImages.delete(chat.id);
-    this.spawnsThisTurnByChat.delete(chat.id);
-    this.turnPollChecksByChat.delete(chat.id);
-    this.turnStartedAtByChat.delete(chat.id);
-    this.turnIdByChat.delete(chat.id);
-    this.activeModelIdByChat.delete(chat.id);
-    this.checkBackInScheduledThisTurn.delete(chat.id);
-    const claimedTurnId = this.claimedMailboxTurnByChat.get(chat.id) ?? null;
-    this.claimedMailboxTurnByChat.delete(chat.id);
-    this.activeTurnOrigins.delete(chat.id);
-    completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
-    this.lastTurnOutcomeByChat.set(chat.id, { isError: false, interrupted: false });
-  }
-
-  /**
    * Calls the LLM with the transcript rebuilt fresh from disk (always —
    * never a `messages` array threaded through calls, so a resumed-after-pause
    * turn and a fresh one share exactly one code path for "what does the model
@@ -5133,9 +5062,6 @@ export class PlannerChatService {
     loopOpts: {
       overflowRecovery?: boolean;
       finalSummary?: boolean;
-      suppressIfSentinel?: string;
-      deferredUserEvent?: UserPromptEvent;
-      onSentinelSuppressed?: () => void;
     } = {},
   ): AsyncGenerator<AgentEvent> {
     let stats = initialStats;
@@ -5165,12 +5091,10 @@ export class PlannerChatService {
     const modelRow = resolved.row;
     const wireModelId = resolved.modelId;
     const limits = resolveModelLimits(wireModelId, modelRow);
-    const pendingUserEvent = iteration === 0 ? loopOpts.deferredUserEvent : undefined;
-    let userEventCommitted = pendingUserEvent === undefined;
     const readEventsWithPending = async (): Promise<AgentEvent[]> => {
       const disk = await this.readEvents(workspacePath, chat.id);
       const chatImages = this.ephemeralDesktopImages.get(chat.id);
-      const hydrated = chatImages && chatImages.size > 0
+      return chatImages && chatImages.size > 0
         ? disk.map((ev) => {
             if (ev.kind === 'tool_result' && !ev.image) {
               const img = chatImages.get(ev.toolUseId);
@@ -5179,7 +5103,6 @@ export class PlannerChatService {
             return ev;
           })
         : disk;
-      return !userEventCommitted && pendingUserEvent ? [...hydrated, pendingUserEvent] : hydrated;
     };
     let events = await readEventsWithPending();
     // PA-122: images are budgeted before anything is estimated, so the
@@ -5339,16 +5262,6 @@ export class PlannerChatService {
 
     const textBlockId = crypto.randomUUID();
     const thinkingBlockId = crypto.randomUUID();
-    const sentinel = iteration === 0 ? loopOpts.suppressIfSentinel : undefined;
-    const sentinelGate = sentinel ? new SentinelStreamGate(sentinel) : null;
-    const commitPendingUserEvent = async function* (
-      self: PlannerChatService,
-    ): AsyncGenerator<AgentEvent> {
-      if (!userEventCommitted && pendingUserEvent) {
-        userEventCommitted = true;
-        yield* self.emit(workspacePath, chat.id, pendingUserEvent);
-      }
-    };
     let completion: PlannerLlmCompletion | null = null;
     let accumulatedThinking = '';
     let accumulatedEncryptedContent: string | undefined;
@@ -5384,18 +5297,9 @@ export class PlannerChatService {
           if (chunk.reasoningItemId) accumulatedReasoningItemId = chunk.reasoningItemId;
           if (chunk.text) {
             accumulatedThinking += chunk.text;
-            // While a sentinel gate is still undecided, hold thinking deltas so
-            // a `NO_QUESTION` reply leaves zero trace in observers or transcripts.
-            if (!sentinelGate || sentinelGate.isReleased()) {
-              yield { kind: 'thinking_delta', id: thinkingBlockId, text: chunk.text };
-            }
+            yield { kind: 'thinking_delta', id: thinkingBlockId, text: chunk.text };
           }
         } else if (chunk.type === 'text_delta') {
-          const textToEmit = sentinelGate ? sentinelGate.push(chunk.text) : chunk.text;
-          if (textToEmit === null) {
-            continue;
-          }
-          yield* commitPendingUserEvent(this);
           if ((accumulatedThinking.trim().length > 0 || accumulatedEncryptedContent) && !emittedThinking) {
             emittedThinking = true;
             if (accumulatedEncryptedContent) emittedEncryptedContent = true;
@@ -5409,7 +5313,7 @@ export class PlannerChatService {
             yield thinkEv;
             await appendTranscriptEvent(workspacePath, chat.id, thinkEv);
           }
-          const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: textToEmit };
+          const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: chunk.text };
           this.notifyChatObservers(chat.id, deltaEv);
           yield deltaEv;
         } else {
@@ -5418,10 +5322,6 @@ export class PlannerChatService {
       }
     } catch (err) {
       if (signal?.aborted) {
-        if (!userEventCommitted) {
-          this.suppressTurnSilently(chat);
-          return;
-        }
         yield* this.finishTurn(chat, workspacePath, modelId, '', false, stats, 'interrupted');
         return;
       }
@@ -5507,41 +5407,6 @@ export class PlannerChatService {
       });
       yield* this.finishTurn(chat, workspacePath, modelId, '', true, failedStats);
       return;
-    }
-
-    // PA-216: Single-call speech sentinel check. If the model replied solely
-    // with `NO_QUESTION` (and no tool calls) while the deferred user prompt has
-    // not yet been committed, drop the entire turn silently (zero events
-    // emitted to observers or persisted to JSONL).
-    if (
-      sentinel &&
-      sentinelGate &&
-      !sentinelGate.isReleased() &&
-      completion &&
-      completion.toolCalls.length === 0 &&
-      isSentinelOnlyReply(completion.content ?? '', sentinel)
-    ) {
-      if (completion.usage && completion.usage.promptTokens > 0) {
-        this.calibration.record(chat.id, rawEstimate, completion.usage.promptTokens);
-      }
-      this.suppressTurnSilently(chat);
-      loopOpts.onSentinelSuppressed?.();
-      return;
-    }
-
-    // If the turn produced real content or tool calls while still buffered
-    // (e.g. a very short reply like "No" that was a prefix of `NO_QUESTION`),
-    // commit the deferred user prompt and flush any held tokens now.
-    if (sentinelGate && !sentinelGate.isReleased()) {
-      yield* commitPendingUserEvent(this);
-      const buffered = sentinelGate.drainBuffer();
-      if (buffered.length > 0) {
-        const deltaEv: TextDeltaEvent = { kind: 'text_delta', id: textBlockId, text: buffered };
-        this.notifyChatObservers(chat.id, deltaEv);
-        yield deltaEv;
-      }
-    } else if (!userEventCommitted) {
-      yield* commitPendingUserEvent(this);
     }
 
     const finalReasoning = completion?.reasoning || accumulatedThinking;
@@ -5925,12 +5790,6 @@ export class PlannerChatService {
     }
     const gateName = mcpIdentity?.name ?? tool.name;
     const gateReadOnly = mcpIdentity?.readOnly ?? tool.readOnly;
-    if (this.pageWatchChatChecker?.(chat.id) && !gateReadOnly) {
-      return {
-        kind: 'unavailable',
-        message: `Tool "${gateName}" is not available in Page Watch chats (restricted to read-only tools).`,
-      };
-    }
     if (gateReadOnly) return { kind: 'run', tool };
     if (this.isArtifactsOperation(chat, tool.name, prepared.args)) {
       return { kind: 'run', tool };
@@ -6572,6 +6431,7 @@ export class PlannerChatService {
       ...(this.opts.notesLinks ? { notesLinks: this.opts.notesLinks } : {}),
       ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
       ...(this.opts.noteAnnotations ? { noteAnnotations: this.opts.noteAnnotations } : {}),
+      ...(this.pageWatch ? { pageWatch: this.pageWatch } : {}),
       ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
       ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
       ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),
@@ -7483,6 +7343,7 @@ export class PlannerChatService {
     const docWorkspace = chat.docWorkspaceId ? this.opts.docWorkspaces?.get(chat.docWorkspaceId) ?? null : null;
     const brief = docWorkspace ? this.opts.docWorkspaces?.readBriefForPrompt(docWorkspace.id)?.content ?? null : null;
     const openNoteAnnotationHint = this.buildOpenNoteAnnotationsHint(docWorkspace, events);
+    const coderPadHint = this.pageWatch?.getActiveCoderPadPromptHint() ?? null;
     if (opts.providerKind === 'antigravity-oauth') {
       // PA-151: Code Assist returns 429 on large client `systemInstruction` payloads and
       // requires Antigravity's own short system prompt in `systemInstruction`. Move Pocket
@@ -7503,6 +7364,7 @@ export class PlannerChatService {
       ).trim();
       const dynamicParts: string[] = [];
       if (memories.length > 0) dynamicParts.push(sanitizeCompetingIdentity(buildMemorySystemMessage(memories)).trim());
+      if (coderPadHint) dynamicParts.push(coderPadHint);
       if (openNoteAnnotationHint) dynamicParts.push(openNoteAnnotationHint);
       const dynamicMemories = dynamicParts.join('\n\n');
       return injectSystemIntoUserTurns(history, stableSystem, dynamicMemories);
@@ -7519,6 +7381,7 @@ export class PlannerChatService {
           brief,
           this.opts.desktop?.staticStatus().state === 'ready',
           openNoteAnnotationHint,
+          coderPadHint,
         ),
       },
       ...history,
@@ -8350,6 +8213,7 @@ function buildSystemMessage(
   workspaceBrief?: string | null,
   desktopControl = false,
   openNoteAnnotationHint?: string | null,
+  coderPadHint?: string | null,
 ): string {
   const parts = [basePlannerSystemPrompt(workspacePath, { ...hostBrowserTools(), desktopControl }, docWorkspace)];
   const persona = buildPersonaSystemMessage(workspace, settings);
@@ -8358,6 +8222,7 @@ function buildSystemMessage(
     parts.push(`Workspace brief (${docWorkspace.name} / WORKSPACE.md):\n${workspaceBrief}`);
   }
   if (memories.length > 0) parts.push(buildMemorySystemMessage(memories));
+  if (coderPadHint) parts.push(coderPadHint);
   if (openNoteAnnotationHint) parts.push(openNoteAnnotationHint);
   return parts.join('\n\n');
 }

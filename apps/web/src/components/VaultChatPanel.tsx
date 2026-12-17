@@ -5,6 +5,8 @@ import {
   plannerChatDotState,
   type AgentInfo,
   type ChatDotState,
+  type CoderPadStatusSummary,
+  type DetectedBrowserQuestion,
   type EffortLevel,
   type NoteAnnotation,
   type NoteVaultCodingChat,
@@ -31,9 +33,14 @@ import { AgentPane } from './AgentPane.js';
 import { AgentSetupDialog } from './AgentSetupDialog.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { ChatStatusDot } from './ChatStatusDot.js';
+import { DetectedQuestionChips } from './DetectedQuestionChips.js';
 import { Icon } from './Icon.js';
 import { PlannerChatPane } from './PlannerChatPane.js';
-import { effortLabel, type PendingInlineImageAttachment } from './PromptBox.js';
+import {
+  effortLabel,
+  type PendingInlineImageAttachment,
+  type PendingQuestionPrompt,
+} from './PromptBox.js';
 import { SelectorRow, type SelectorOption } from './SelectorRow.js';
 import { formatRelative } from './StatusBadge.js';
 
@@ -139,6 +146,13 @@ export interface VaultChatPanelProps {
   /** PA-285: exported ink PNG to attach as inline image in the active chat composer. */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** Live CoderPad.io context & detected spoken question chips. */
+  coderpadContext?: CoderPadStatusSummary | null;
+  detectedQuestions?: readonly DetectedBrowserQuestion[];
+  onAnswerDetectedQuestion?: (question: DetectedBrowserQuestion) => void;
+  onDismissDetectedQuestion?: (questionId: string) => void;
+  pendingQuestionPrompt?: PendingQuestionPrompt | null;
+  onConsumePendingQuestionPrompt?: (seq: number) => void;
   /** True only when the vault tab is active AND the chat panel is visible. */
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
@@ -187,6 +201,12 @@ export function VaultChatPanel({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  coderpadContext = null,
+  detectedQuestions,
+  onAnswerDetectedQuestion,
+  onDismissDetectedQuestion,
+  pendingQuestionPrompt = null,
+  onConsumePendingQuestionPrompt,
   panelVisible,
   launchRequest = null,
   activeChatStore,
@@ -751,6 +771,70 @@ export function VaultChatPanel({
     }
   }, [pendingInlineImage, view, activeChat, loadingChats, unifiedRows, openChatRow]);
 
+  // When a detected question chip is clicked while showing the chat list or
+  // New Chat screen, open the active/latest Pocket Agent chat — or create a
+  // new Pocket Agent chat automatically when the vault has no chats yet.
+  const lastAutoOpenedQuestionSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (
+      !pendingQuestionPrompt ||
+      pendingQuestionPrompt.seq === lastAutoOpenedQuestionSeqRef.current
+    ) {
+      return;
+    }
+    if (view === 'chat' && activeChat) {
+      lastAutoOpenedQuestionSeqRef.current = pendingQuestionPrompt.seq;
+      return;
+    }
+    if (loadingChats) return;
+    lastAutoOpenedQuestionSeqRef.current = pendingQuestionPrompt.seq;
+    if (activeChat) {
+      setView('chat');
+      return;
+    }
+    const latestPocket = plannerChats[0];
+    if (latestPocket) {
+      setActiveChat({ kind: 'pocket', chatId: latestPocket.id });
+      setView('chat');
+      return;
+    }
+    const latestAny = unifiedRows[0];
+    if (latestAny) {
+      openChatRow(latestAny);
+      return;
+    }
+    void api
+      .createPlannerChat({
+        ...(selectedPlannerWorkspaceId ? { workspaceId: selectedPlannerWorkspaceId } : {}),
+        docWorkspaceId: vault.id,
+        ...(selectedPlannerModelId ? { modelId: selectedPlannerModelId } : {}),
+      })
+      .then((created) => {
+        setActiveChat({ kind: 'pocket', chatId: created.id });
+        setView('chat');
+        void refreshChats();
+      })
+      .catch((err) => {
+        onApiError(err);
+        setView('new');
+      });
+  }, [
+    pendingQuestionPrompt,
+    view,
+    activeChat,
+    loadingChats,
+    plannerChats,
+    unifiedRows,
+    openChatRow,
+    api,
+    vault.id,
+    selectedPlannerWorkspaceId,
+    selectedPlannerModelId,
+    setActiveChat,
+    refreshChats,
+    onApiError,
+  ]);
+
   const handlePaneBack = useCallback(() => {
     setActiveChat(null);
     setView('list');
@@ -867,6 +951,23 @@ export function VaultChatPanel({
           </button>
         )}
       </div>
+
+      {view !== 'chat' &&
+        detectedQuestions &&
+        detectedQuestions.length > 0 &&
+        onAnswerDetectedQuestion &&
+        onDismissDetectedQuestion && (
+          <div className="vault-chat-detected-questions">
+            <DetectedQuestionChips
+              questions={detectedQuestions}
+              coderpad={coderpadContext}
+              hasOpenNote={Boolean(noteContext.notePath && noteContext.includeNotePath)}
+              variant="inline"
+              onAnswer={onAnswerDetectedQuestion}
+              onDismiss={onDismissDetectedQuestion}
+            />
+          </div>
+        )}
 
       {view === 'list' && (
         <div className="vault-chat-list-view">
@@ -1197,6 +1298,12 @@ export function VaultChatPanel({
               onPromptSent={onPromptSent}
               pendingInlineImage={pendingInlineImage}
               onConsumePendingInlineImage={onConsumePendingInlineImage}
+              coderpadContext={coderpadContext}
+              detectedQuestions={detectedQuestions}
+              onAnswerDetectedQuestion={onAnswerDetectedQuestion}
+              onDismissDetectedQuestion={onDismissDetectedQuestion}
+              pendingQuestionPrompt={pendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1229,6 +1336,12 @@ export function VaultChatPanel({
               onPromptSent={onPromptSent}
               pendingInlineImage={pendingInlineImage}
               onConsumePendingInlineImage={onConsumePendingInlineImage}
+              coderpadContext={coderpadContext}
+              detectedQuestions={detectedQuestions}
+              onAnswerDetectedQuestion={onAnswerDetectedQuestion}
+              onDismissDetectedQuestion={onDismissDetectedQuestion}
+              pendingQuestionPrompt={pendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1260,6 +1373,12 @@ export function VaultChatPanel({
               onPromptSent={onPromptSent}
               pendingInlineImage={pendingInlineImage}
               onConsumePendingInlineImage={onConsumePendingInlineImage}
+              coderpadContext={coderpadContext}
+              detectedQuestions={detectedQuestions}
+              onAnswerDetectedQuestion={onAnswerDetectedQuestion}
+              onDismissDetectedQuestion={onDismissDetectedQuestion}
+              pendingQuestionPrompt={pendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
               starterPrompts={VAULT_STARTER_PROMPTS}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}

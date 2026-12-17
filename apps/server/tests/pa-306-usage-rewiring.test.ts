@@ -680,18 +680,9 @@ describe('PA-306: Unified Embeddings, Gemini Live & Voice STT/TTS rewiring', () 
       expect(pwCfg.statusCode).toBe(200);
       expect(pwCfg.json().voiceEnabled).toBe(true);
 
-      const watchRes = await t.app.inject({
-        method: 'POST',
-        url: '/api/page-watch/watches',
-        headers: extHeaders,
-        payload: { tabId: 7 },
-      });
-      expect(watchRes.statusCode).toBe(201);
-      const watchId = (watchRes.json() as { watch: { id: string } }).watch.id;
-
       const pwAudioRes = await t.app.inject({
         method: 'POST',
-        url: `/api/page-watch/${watchId}/audio`,
+        url: '/api/page-watch/audio',
         headers: extHeaders,
         payload: {
           audio: { data: SOME_AUDIO_BASE64, durationMs: 900 },
@@ -700,13 +691,14 @@ describe('PA-306: Unified Embeddings, Gemini Live & Voice STT/TTS rewiring', () 
           url: 'https://meet.example/call',
           seq: 1,
           voicedMs: 800,
-          ingest: false,
+          detectQuestions: false,
         },
       });
       expect(pwAudioRes.statusCode).toBe(200);
       expect(pwAudioRes.json()).toMatchObject({
         ok: true,
         verdict: 'send',
+        ingested: true,
       });
 
       // Every outbound audio request carried the Bearer token

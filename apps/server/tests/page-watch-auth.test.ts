@@ -187,7 +187,7 @@ describe('Page Watch pax_ credential class & pairing (PA-215)', () => {
     // Refused on state-changing POST /api/page-watch/* when Origin is missing -> 403
     const missingOriginPost = await t.app.inject({
       method: 'POST',
-      url: '/api/page-watch/watches',
+      url: '/api/page-watch/coderpad/sync',
       headers: { authorization: `Bearer ${paired.token}` },
       payload: {},
     });
@@ -208,6 +208,7 @@ describe('Page Watch pax_ credential class & pairing (PA-215)', () => {
       { method: 'GET', url: '/api/settings' },
       { method: 'GET', url: '/api/planner/chats' },
       { method: 'GET', url: '/api/auth/page-watch/tokens' },
+      { method: 'GET', url: '/api/browser-context/status' },
       { method: 'GET', url: '/api/mcp/tokens' },
       { method: 'POST', url: '/mcp' },
     ];

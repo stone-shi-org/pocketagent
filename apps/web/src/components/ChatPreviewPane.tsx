@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AgentBuildWatch,
   AgentInfo,
+  CoderPadStatusSummary,
   ConversationInfo,
+  DetectedBrowserQuestion,
   PromptImage,
   SendCiFailureResponse,
 } from '@pocketagent/protocol';
@@ -14,7 +16,11 @@ import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { Transcript } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
-import { PromptBox, type PendingInlineImageAttachment } from './PromptBox.js';
+import {
+  PromptBox,
+  type PendingInlineImageAttachment,
+  type PendingQuestionPrompt,
+} from './PromptBox.js';
 import { codePromptHistoryKey } from '../agent/prompt-history.js';
 import {
   extractJiraKeys,
@@ -57,6 +63,13 @@ export interface ChatPreviewPaneProps {
   /** PA-285: exported ink PNG to attach as inline image (PA-136 path). */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** Live CoderPad.io context & detected spoken question chips. */
+  coderpadContext?: CoderPadStatusSummary | null;
+  detectedQuestions?: readonly DetectedBrowserQuestion[];
+  onAnswerDetectedQuestion?: (question: DetectedBrowserQuestion) => void;
+  onDismissDetectedQuestion?: (questionId: string) => void;
+  pendingQuestionPrompt?: PendingQuestionPrompt | null;
+  onConsumePendingQuestionPrompt?: (seq: number) => void;
   /** PA-191: vault root path to derive per-turn changed-file chips. */
   vaultRootPath?: string;
   /** PA-191: known cwd for this conversation (e.g. a vault worktree) before metadata loads. */
@@ -84,6 +97,12 @@ export function ChatPreviewPane({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  coderpadContext = null,
+  detectedQuestions,
+  onAnswerDetectedQuestion,
+  onDismissDetectedQuestion,
+  pendingQuestionPrompt = null,
+  onConsumePendingQuestionPrompt,
   vaultRootPath,
   initialCwd,
   onOpenChangedFileNote,
@@ -470,6 +489,12 @@ export function ChatPreviewPane({
           onPromptSent={onPromptSent}
           pendingInlineImage={pendingInlineImage}
           onConsumePendingInlineImage={onConsumePendingInlineImage}
+          coderpadContext={coderpadContext}
+          detectedQuestions={detectedQuestions}
+          onAnswerDetectedQuestion={onAnswerDetectedQuestion}
+          onDismissDetectedQuestion={onDismissDetectedQuestion}
+          pendingQuestionPrompt={pendingQuestionPrompt}
+          onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
         />
       )}
     </div>

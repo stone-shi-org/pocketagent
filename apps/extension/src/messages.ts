@@ -1,34 +1,32 @@
 import type {
-  PageDelta,
-  PageWatchAgentSummary,
-  PageWatchPresetSummary,
+  CoderPadStatusSummary,
+  CoderPadSyncPayload,
+  DetectedBrowserQuestion,
   PageWatchSpeaker,
-  PageWatchTrackedQuestion,
   TabAudioLatencySample,
 } from '@pocketagent/protocol';
-
-export interface WatchDiagnostics {
-  canvasDetected?: boolean;
-  virtualizedDetected?: boolean;
-  redactedCount?: number;
-  regionLabel?: string;
-}
-
-export interface WatchedTabSummary {
-  tabId: number;
-  url: string | null;
-  title: string | null;
-  /** True while a region-limited watch is active on this tab (subframes are suppressed). */
-  regionActive?: boolean;
-  regionLabel: string | null;
-  /** Safe structural CSS selector (never page text) for re-applying region after navigation. */
-  regionSelector?: string | null;
-}
 
 export interface AudioTabSummary {
   tabId: number;
   url: string | null;
   title: string | null;
+}
+
+export interface DetectedPaTabInfo {
+  tabId: number;
+  url: string;
+  title: string;
+  pageKind: 'notes' | 'planner' | 'session' | 'other';
+}
+
+export interface CoderPadTelemetry {
+  lastSyncAt: number | null;
+  lastError: string | null;
+  padUrl: string | null;
+  activeFile: string | null;
+  syncedFilesCount: number;
+  projectFilesCount: number;
+  totalSyncs: number;
 }
 
 export interface WatchStatus {
@@ -37,42 +35,30 @@ export interface WatchStatus {
   tokenPrefix: string | null;
   tokenLabel: string | null;
   voiceEnabled: boolean;
-  watchId: string | null;
-  chatId: string | null;
-  agentId: string | null;
-  preset: string | null;
-  /** Primary (first) watched tab for backwards compatibility with Phase 1/2 callers. */
-  watchingTabId: number | null;
-  watchingUrl: string | null;
-  watchingTitle: string | null;
-  /** PA-217: All tabs currently feeding DOM deltas into this watch. */
-  watchedTabs: WatchedTabSummary[];
-  /** Primary (first) captured audio tab for backwards compatibility with Phase 2 callers. */
+  coderpadSyncEnabled: boolean;
+  coderpad: CoderPadTelemetry;
+  /** Primary (first) captured audio tab. */
   audioTabId: number | null;
   audioTabTitle: string | null;
   audioTabUrl: string | null;
-  /** PA-217: All tabs currently feeding tab audio into this watch. */
+  /** All tabs currently feeding tab audio into live-stt. */
   audioTabs: AudioTabSummary[];
   micEnabled: boolean;
-  regionPickerActive: boolean;
-  deltaCount: number;
-  lastDeltaBytes: number;
-  questionCount: number;
-  trackedQuestions: PageWatchTrackedQuestion[];
+  detectQuestions: boolean;
+  detectMicQuestions: boolean;
+  detectedQuestions: DetectedBrowserQuestion[];
   dismissedQuestionCount: number;
   audioUtteranceCount: number;
   lastAudioSample: TabAudioLatencySample | null;
-  diagnostics: WatchDiagnostics | null;
-  /** Non-error informational status banner (e.g. region cleared after navigation). */
-  statusNotice?: string | null;
+  paTab: DetectedPaTabInfo | null;
   lastError: string | null;
 }
 
 export interface ExtensionConfigPayload {
   ok: boolean;
-  agents?: PageWatchAgentSummary[];
-  presets?: PageWatchPresetSummary[];
   voiceEnabled?: boolean;
+  coderpad?: CoderPadStatusSummary | null;
+  questions?: DetectedBrowserQuestion[];
   error?: string;
 }
 
@@ -92,35 +78,21 @@ export type ExtensionMessage =
   | { type: 'PAIR_EXTENSION'; serverUrl: string; code: string; label?: string }
   | { type: 'UNPAIR_EXTENSION' }
   | { type: 'FETCH_CONFIG' }
-  | { type: 'START_WATCH'; tabId?: number; agentId?: string; preset?: string }
-  | { type: 'ADD_TAB_TO_WATCH'; tabId?: number }
-  | { type: 'REMOVE_TAB_FROM_WATCH'; tabId: number }
-  | { type: 'REBASELINE_WATCH' }
-  | { type: 'STOP_WATCH'; tabId?: number }
-  | { type: 'START_REGION_PICKER'; tabId?: number }
-  | { type: 'CLEAR_REGION'; tabId?: number }
-  | { type: 'CONTENT_STOP_WATCH' }
-  | { type: 'CONTENT_REBASELINE' }
-  | { type: 'CONTENT_START_REGION_PICKER' }
-  | { type: 'CONTENT_CLEAR_REGION' }
-  | { type: 'CONTENT_SET_REGION_STATE'; active: boolean }
-  | { type: 'CONTENT_APPLY_REGION'; selector: string; regionLabel: string }
-  | { type: 'CONTENT_REGION_SELECTED'; tabId?: number; regionLabel: string; regionSelector?: string }
-  | { type: 'CONTENT_REGION_CANCELLED' }
-  | { type: 'PAGE_DELTA'; delta: PageDelta }
-  | {
-      type: 'ANSWER_SELECTION';
-      text?: string;
-      tabId?: number;
-      url?: string;
-      title?: string;
-      agentId?: string;
-      preset?: string;
-    }
+  | { type: 'SET_CODERPAD_SYNC_ENABLED'; enabled: boolean }
+  | { type: 'CODERPAD_SYNC_SNAPSHOT'; payload: CoderPadSyncPayload }
+  | { type: 'CODERPAD_FORCE_SYNC_ALL' }
+  | { type: 'CODERPAD_SCAN_PROJECT_FILES_ALL' }
+  | { type: 'CODERPAD_CLEAR' }
+  | { type: 'CODERPAD_PAIRING_UPDATED'; paired: boolean; syncEnabled: boolean; questionCount: number }
+  | { type: 'CODERPAD_FORCE_SYNC' }
+  | { type: 'CODERPAD_SCAN_PROJECT_FILES' }
+  | { type: 'CODERPAD_QUESTIONS_UPDATED'; questionCount: number }
+  | { type: 'SET_DETECT_QUESTIONS'; enabled: boolean; includeMic?: boolean }
   | { type: 'REFRESH_QUESTIONS' }
-  | { type: 'PIN_QUESTION'; questionId: string; pinned: boolean }
   | { type: 'DISMISS_QUESTION'; questionId: string }
-  | { type: 'START_TAB_AUDIO'; tabId?: number; includeMic?: boolean; agentId?: string; preset?: string }
+  | { type: 'ANSWER_QUESTION_IN_PA'; questionId: string }
+  | { type: 'FOCUS_PA_TAB' }
+  | { type: 'START_TAB_AUDIO'; tabId?: number; includeMic?: boolean }
   | { type: 'STOP_TAB_AUDIO'; tabId?: number }
   | { type: 'SET_MIC_ENABLED'; enabled: boolean }
   | {
