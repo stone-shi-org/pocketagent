@@ -295,8 +295,15 @@ declare global {
   }
 
   let inFlight = false;
-  async function flushSync(forceAllFiles = false): Promise<void> {
-    if (!paired || !syncEnabled || inFlight || !isCoderPadWorkspaceFrame()) return;
+  async function flushSync(
+    forceAllFiles = false,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!paired || !syncEnabled || !isCoderPadWorkspaceFrame()) {
+      return { ok: false, error: !paired ? 'Extension is not paired.' : 'CoderPad sync is paused.' };
+    }
+    if (inFlight) {
+      return { ok: false, error: 'Sync already in progress.' };
+    }
     inFlight = true;
     try {
       const { payload, filesToSend, programHash, terminalHash, newAi } =
@@ -334,20 +341,24 @@ declare global {
           lastTerminalHash = null;
           sentAiIds.clear();
           inFlight = false;
-          await flushSync(true);
-          return;
+          return await flushSync(true);
         }
 
         const count = fileCache.size;
         updatePill(`PA Context · ${count} file${count === 1 ? '' : 's'}`, 'ok');
+        return { ok: true };
       } else if (resp && resp.unpaired) {
         paired = false;
         ensurePill();
+        return { ok: false, error: resp.error ?? 'Extension is not paired.' };
       } else if (resp && resp.error) {
         updatePill(`PA Context · ${String(resp.error).slice(0, 28)}`, 'error');
+        return { ok: false, error: resp.error };
       }
-    } catch {
+      return { ok: false, error: 'No response from extension background.' };
+    } catch (err) {
       // Extension reloaded or background waking
+      return { ok: false, error: err instanceof Error ? err.message : 'Sync interrupted.' };
     } finally {
       inFlight = false;
     }
@@ -454,7 +465,7 @@ declare global {
     const origActive =
       cleanMonacoPath(lastProbe?.activePath || '') || extractActiveEditorTabName(document) || '';
     const origBase = origActive ? origActive.split('/').pop() || '' : '';
-    let scannedCount = 0;
+    const beforeCacheSize = fileCache.size;
 
     try {
       const collapsedFolders = Array.from(
@@ -508,7 +519,6 @@ declare global {
           window.postMessage({ source: REQUEST_SOURCE }, window.location.origin);
           await sleep(180);
           collectSnapshot(false);
-          scannedCount += 1;
         } catch {
           // continue scanning remaining files
         }
@@ -528,8 +538,19 @@ declare global {
         }
       }
 
-      await flushSync(true);
-      return { ok: true, scannedCount, totalFiles: fileCache.size };
+      // Wait briefly if a background interval sync is in flight before forcing full upload.
+      for (let wait = 0; wait < 10 && inFlight; wait++) {
+        await sleep(150);
+      }
+      const syncRes = await flushSync(true);
+      const newlyLoaded = Math.max(0, fileCache.size - beforeCacheSize);
+      if (!syncRes.ok) {
+        return {
+          ok: false,
+          error: syncRes.error ?? 'Failed to upload scanned files to PocketAgent server.',
+        };
+      }
+      return { ok: true, scannedCount: newlyLoaded, totalFiles: fileCache.size };
     } finally {
       scanning = false;
     }

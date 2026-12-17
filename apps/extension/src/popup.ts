@@ -160,7 +160,11 @@ function renderStatus(next: WatchStatus): void {
       ? ` (${next.coderpad.projectFilesCount} in tree)`
       : '';
   cpCountEl.textContent = `${next.coderpad.syncedFilesCount}${projSuffix}`;
-  cpSyncEl.textContent = next.coderpadSyncEnabled ? formatAge(next.coderpad.lastSyncAt) : 'Paused';
+  cpSyncEl.textContent = !next.coderpadSyncEnabled
+    ? 'Paused'
+    : !next.coderpad.lastSyncAt && next.coderpad.lastError
+      ? 'Sync failed'
+      : formatAge(next.coderpad.lastSyncAt);
 
   // Audio card
   audioBtn.textContent = audioOn ? 'Stop Tab Audio' : 'Capture Tab Audio';

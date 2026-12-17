@@ -742,9 +742,13 @@ export class PageWatchController {
       if (!this.status.paired) {
         return { ok: false, unpaired: true, error: res.errorMessage };
       }
-      this.status.coderpad.lastError = res.errorMessage ?? 'CoderPad sync failed.';
+      const errMsg =
+        res.status === 404
+          ? 'Server returned 404 for CoderPad sync — update and restart your PocketAgent server to the latest build.'
+          : (res.errorMessage ?? 'CoderPad sync failed.');
+      this.status.coderpad.lastError = errMsg;
       this.broadcastStatus();
-      return { ok: false, error: this.status.coderpad.lastError };
+      return { ok: false, error: errMsg };
     }
 
     const parsed = CoderPadSyncResponse.safeParse(res.json);

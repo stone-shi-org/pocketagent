@@ -341,4 +341,21 @@ describe('PageWatchController (CoderPad bridge, audio capture, PA tab detection 
     expect(st.audioTabId).toBeNull();
     expect(st.audioTabs).toHaveLength(0);
   });
+
+  it('surfaces an actionable update message when CoderPad sync returns 404 from an older server', async () => {
+    const h = createHarness(async () =>
+      jsonResponse({ error: { code: 'not_found', message: 'Not found.' } }, 404),
+    );
+    h.storage.set('serverUrl', 'http://127.0.0.1:8787');
+    h.storage.set('paxToken', 'pax_testtoken1234567890abcdef');
+    await h.controller.ensureHydrated();
+
+    const res = await h.controller.syncCoderPadSnapshot({
+      pad_url: 'https://app.coderpad.io/PAD123',
+      active_file: 'main.py',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('404');
+    expect(res.error).toContain('update and restart');
+  });
 });
