@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="PocketAgent Browser Context">
+  <defs>
+    <linearGradient id="pa-bg" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1e1b4b" />
+      <stop offset="52%" stop-color="#4f46e5" />
+      <stop offset="100%" stop-color="#7c3aed" />
+    </linearGradient>
+    <radialGradient id="pa-glow" cx="76%" cy="26%" r="32%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pa-bg)" />
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pa-glow)" />
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2" />
+  <g fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 46 L54 66 L32 86" />
+    <path d="M64 86 H92" />
+  </g>
+  <path d="M92 22 L96.2 31.8 L106 36 L96.2 40.2 L92 50 L87.8 40.2 L78 36 L87.8 31.8 Z" fill="#34d399" />
+</svg>

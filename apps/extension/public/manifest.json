@@ -3,6 +3,12 @@
   "name": "PocketAgent Browser Context",
   "version": "0.2.0",
   "description": "Streams live CoderPad.io workspace context and optional tab/mic audio transcripts with question detection to PocketAgent.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "activeTab",
     "tabs",
@@ -27,7 +33,13 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "PocketAgent Browser Context"
+    "default_title": "PocketAgent Browser Context",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "content_scripts": [
     {
