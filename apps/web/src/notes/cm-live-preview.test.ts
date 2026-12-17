@@ -2,7 +2,7 @@ import { history, insertNewline, undo } from '@codemirror/commands';
 import { CompletionContext } from '@codemirror/autocomplete';
 import { Annotation, Compartment, EditorSelection, EditorState } from '@codemirror/state';
 import type { DocFileEntry, VaultIndexNoteItem, VaultTagItem } from '@pocketagent/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   autocompleteDataField,
   tagCompletionSource,
@@ -28,6 +28,7 @@ import {
   livePreviewContextField,
   livePreviewDecorationsExtension,
   scanBlockStructure,
+  setLivePreviewContextEffect,
   type LivePreviewContext,
 } from './cm-live-preview.js';
 import {
@@ -941,5 +942,159 @@ describe('CodeMirror 6 Live Preview — LaTeX Math', () => {
     expect(activeMetaMarks.length).toBe(2);
     expect(doc.slice(activeMetaMarks[0]!.from, activeMetaMarks[0]!.to)).toBe('[due::2026-12-15]');
     expect(doc.slice(activeMetaMarks[1]!.from, activeMetaMarks[1]!.to)).toBe('[priority::high]');
+  });
+});
+
+describe('CodeMirror 6 Live Preview — Code Block Line Wrap', () => {
+  it('propagates codeWrap context into Live Preview CodeBlockWidget and updates DOM in place', () => {
+    const doc = ['```ts', 'const veryLongLine = "hello world";', '```', '', 'Cursor line'].join('\n');
+    const onToggleCodeWrap = vi.fn();
+
+    const makeMockDomElement = (tag: string): any => {
+      const listeners = new Map<string, Array<(e: any) => void>>();
+      const attrs: Record<string, string> = {};
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        type: '',
+        children: [] as any[],
+        get ownerDocument() {
+          return mockDoc;
+        },
+        setAttribute: (k: string, v: string) => {
+          attrs[k] = v;
+        },
+        getAttribute: (k: string) => (k in attrs ? attrs[k] : null),
+        appendChild: (child: any) => {
+          el.children.push(child);
+          return child;
+        },
+        append: (...items: any[]) => {
+          for (const item of items) el.children.push(item);
+        },
+        replaceChildren: (...items: any[]) => {
+          el.children = [...items];
+        },
+        addEventListener: (type: string, fn: (e: any) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        dispatch: (type: string, event: any) => {
+          for (const fn of listeners.get(type) ?? []) fn(event);
+        },
+        classList: {
+          contains: (cls: string) => el.className.split(/\s+/).filter(Boolean).includes(cls),
+          add: (cls: string) => {
+            const parts = el.className.split(/\s+/).filter(Boolean);
+            if (!parts.includes(cls)) el.className = [...parts, cls].join(' ');
+          },
+          remove: (cls: string) => {
+            el.className = el.className
+              .split(/\s+/)
+              .filter((c: string) => c && c !== cls)
+              .join(' ');
+          },
+          toggle: (cls: string, force?: boolean) => {
+            const has = el.classList.contains(cls);
+            const next = force === undefined ? !has : Boolean(force);
+            if (next) el.classList.add(cls);
+            else el.classList.remove(cls);
+            return next;
+          },
+        },
+      };
+      return el;
+    };
+
+    const mockDoc = {
+      createElement: (tag: string) => makeMockDomElement(tag),
+      createTextNode: (text: string) => ({ nodeType: 3, textContent: text }),
+      createDocumentFragment: () => makeMockDomElement('#fragment'),
+    };
+
+    const findDescendant = (root: any, pred: (node: any) => boolean): any => {
+      if (pred(root)) return root;
+      for (const child of root.children ?? []) {
+        if (typeof child === 'object' && child !== null) {
+          const hit = findDescendant(child, pred);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+
+    vi.stubGlobal('document', mockDoc);
+
+    try {
+      const stateUnwrapped = EditorState.create({
+        doc,
+        selection: { anchor: doc.length },
+        extensions: [
+          livePreviewContextField.init(() => ({
+            ...makeLiveContext(),
+            codeWrap: false,
+            onToggleCodeWrap,
+          })),
+          livePreviewBlockField,
+        ],
+      });
+
+      const decosUnwrapped = collectDecorations(stateUnwrapped.field(livePreviewBlockField).decorations);
+      const widgetUnwrapped = decosUnwrapped[0]!.spec.widget as {
+        wrapped?: boolean;
+        eq: (other: unknown) => boolean;
+        toDOM: (view: unknown) => any;
+        updateDOM: (dom: any, view: unknown) => boolean;
+      };
+      expect(widgetUnwrapped.wrapped).toBe(false);
+
+      const stateWrapped = stateUnwrapped.update({
+        effects: setLivePreviewContextEffect.of({
+          ...makeLiveContext(),
+          codeWrap: true,
+          onToggleCodeWrap,
+        }),
+      }).state;
+      const decosWrapped = collectDecorations(stateWrapped.field(livePreviewBlockField).decorations);
+      const widgetWrapped = decosWrapped[0]!.spec.widget as typeof widgetUnwrapped;
+      expect(widgetWrapped.wrapped).toBe(true);
+      expect(widgetUnwrapped.eq(widgetWrapped)).toBe(false);
+
+      const mockView = { requestMeasure: vi.fn() };
+      const hostDom = widgetUnwrapped.toDOM(mockView);
+      const wrapEl = findDescendant(hostDom, (n) => n.classList?.contains('cm-note-code-widget'));
+      const wrapBtn = findDescendant(hostDom, (n) => n.classList?.contains('cm-note-code-wrap-btn'));
+
+      expect(wrapEl).not.toBeNull();
+      expect(wrapBtn).not.toBeNull();
+      expect(wrapEl.classList.contains('cm-note-code-wrap')).toBe(false);
+      expect(wrapBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(wrapBtn.getAttribute('title')).toBe('Enable line wrap');
+
+      // Mousedown prevents editor cursor jump; click invokes toggle callback.
+      const mdEvent = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      wrapBtn.dispatch('mousedown', mdEvent);
+      expect(mdEvent.preventDefault).toHaveBeenCalled();
+      expect(mdEvent.stopPropagation).toHaveBeenCalled();
+      expect(onToggleCodeWrap).not.toHaveBeenCalled();
+
+      const clickEvent = { preventDefault: vi.fn(), stopPropagation: vi.fn() };
+      wrapBtn.dispatch('click', clickEvent);
+      expect(clickEvent.preventDefault).toHaveBeenCalled();
+      expect(clickEvent.stopPropagation).toHaveBeenCalled();
+      expect(onToggleCodeWrap).toHaveBeenCalledTimes(1);
+
+      // Updating the widget to wrapped=true mutates DOM in place and requests CM6 height re-measure.
+      expect(widgetWrapped.updateDOM(hostDom, mockView)).toBe(true);
+      expect(mockView.requestMeasure).toHaveBeenCalledTimes(1);
+      expect(wrapEl.classList.contains('cm-note-code-wrap')).toBe(true);
+      expect(wrapBtn.classList.contains('active')).toBe(true);
+      expect(wrapBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(wrapBtn.getAttribute('title')).toBe('Disable line wrap');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

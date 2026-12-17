@@ -728,8 +728,8 @@ export function useNoteAnnotations({
       return;
     }
 
-    // Ensure code blocks are wrapped before indexing so `.code-block-header` / `.code-copy-btn` are skipped cleanly.
-    enhanceCodeBlocks(el);
+    // Ensure code blocks are wrapped before indexing so `.code-block-header` / `.code-wrap-btn` / `.code-copy-btn` are skipped cleanly.
+    enhanceCodeBlocks(el, { wrapToggle: true });
 
     const currentAnnotations = annotationsRef.current;
     if (annotationsVisible) {

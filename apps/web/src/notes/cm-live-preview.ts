@@ -36,6 +36,7 @@ import { findNextInlineMath, renderKatexFragment } from '../agent/math.js';
 import { MermaidDiagram } from '../components/MermaidDiagram.js';
 import { renderCanvasStaticSvgDataUrl } from './canvas-svg.js';
 import { renderHighlightedCodeInto, tokenizeCode } from './code-highlight.js';
+import { toggleCodeWrapPref } from './code-wrap-pref.js';
 import {
   renderExcalidrawRichSvgDataUrl,
   renderExcalidrawStaticSvgDataUrl,
@@ -95,6 +96,10 @@ export interface LivePreviewContext {
   onNavigateNote: (path: string, heading?: string | null, opts?: { newTab?: boolean }) => void;
   onCreateNote: (rawTarget: string) => void;
   onSelectTag: (tag: string) => void;
+  /** Whether rendered code block widgets wrap long lines. */
+  codeWrap?: boolean;
+  /** Invoked when the user clicks the Wrap toggle inside a code block widget. */
+  onToggleCodeWrap?: () => void;
 }
 
 export interface LivePreviewWidgetOverlay {
@@ -389,13 +394,44 @@ class FrontmatterPropertiesWidget extends WidgetType {
   }
 }
 
+interface CodeBlockWidgetDomState {
+  lang: string;
+  code: string;
+  bodyFrom: number;
+  wrapEl: HTMLElement;
+  wrapBtn: HTMLButtonElement;
+  onToggleWrap: () => void;
+}
+
+const codeBlockWidgetDomState = new WeakMap<HTMLElement, CodeBlockWidgetDomState>();
+
+function applyCmCodeBlockWrapDom(
+  wrapEl: HTMLElement,
+  wrapBtn: HTMLButtonElement,
+  wrapped: boolean,
+): void {
+  wrapEl.classList.toggle('cm-note-code-wrap', wrapped);
+  wrapBtn.classList.toggle('active', wrapped);
+  wrapBtn.setAttribute('aria-pressed', wrapped ? 'true' : 'false');
+  wrapBtn.setAttribute('title', wrapped ? 'Disable line wrap' : 'Enable line wrap');
+}
+
 class CodeBlockWidget extends WidgetType {
+  private readonly onToggleWrap: () => void;
+
   constructor(
     readonly lang: string,
     readonly code: string,
     readonly bodyFrom: number,
+    readonly wrapped = false,
+    onToggleWrap?: () => void,
   ) {
     super();
+    this.onToggleWrap =
+      onToggleWrap ??
+      (() => {
+        toggleCodeWrapPref(this.wrapped);
+      });
   }
 
   override eq(other: WidgetType): boolean {
@@ -403,8 +439,25 @@ class CodeBlockWidget extends WidgetType {
       other instanceof CodeBlockWidget &&
       other.lang === this.lang &&
       other.code === this.code &&
-      other.bodyFrom === this.bodyFrom
+      other.bodyFrom === this.bodyFrom &&
+      other.wrapped === this.wrapped
     );
+  }
+
+  override updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    const rec = codeBlockWidgetDomState.get(dom);
+    if (
+      !rec ||
+      rec.lang !== this.lang ||
+      rec.code !== this.code ||
+      rec.bodyFrom !== this.bodyFrom
+    ) {
+      return false;
+    }
+    rec.onToggleWrap = this.onToggleWrap;
+    applyCmCodeBlockWrapDom(rec.wrapEl, rec.wrapBtn, this.wrapped);
+    view.requestMeasure();
+    return true;
   }
 
   override toDOM(view: EditorView): HTMLElement {
@@ -421,6 +474,13 @@ class CodeBlockWidget extends WidgetType {
 
     const actions = document.createElement('div');
     actions.className = 'cm-note-code-actions';
+
+    const wrapBtn = document.createElement('button');
+    wrapBtn.type = 'button';
+    wrapBtn.className = 'cm-note-code-btn cm-note-code-wrap-btn';
+    wrapBtn.textContent = 'Wrap';
+    wrapBtn.setAttribute('aria-label', 'Toggle line wrap');
+    applyCmCodeBlockWrapDom(wrap, wrapBtn, this.wrapped);
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -448,7 +508,7 @@ class CodeBlockWidget extends WidgetType {
       focusPosInView(view, this.bodyFrom);
     });
 
-    actions.append(copyBtn, editBtn);
+    actions.append(wrapBtn, copyBtn, editBtn);
     header.append(langBadge, actions);
 
     const pre = document.createElement('pre');
@@ -481,7 +541,31 @@ class CodeBlockWidget extends WidgetType {
     });
 
     wrap.append(header, pre);
-    return wrapBlockWidget(wrap);
+    const host = wrapBlockWidget(wrap);
+    codeBlockWidgetDomState.set(host, {
+      lang: this.lang,
+      code: this.code,
+      bodyFrom: this.bodyFrom,
+      wrapEl: wrap,
+      wrapBtn,
+      onToggleWrap: this.onToggleWrap,
+    });
+    // Keep cursor out of the code fence on mousedown so clicking Wrap never collapses the widget.
+    wrapBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    wrapBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rec = codeBlockWidgetDomState.get(host);
+      if (rec) {
+        rec.onToggleWrap();
+      } else {
+        this.onToggleWrap();
+      }
+    });
+    return host;
   }
 
   override ignoreEvent(event: Event): boolean {
@@ -2135,7 +2219,13 @@ function buildDecorationsFromCache(
         Decoration.replace({
           widget: isMermaid
             ? new MermaidBlockWidget(block.code, block.bodyFrom)
-            : new CodeBlockWidget(block.lang, block.code, block.bodyFrom),
+            : new CodeBlockWidget(
+                block.lang,
+                block.code,
+                block.bodyFrom,
+                Boolean(ctx.codeWrap),
+                ctx.onToggleCodeWrap,
+              ),
           block: true,
         }).range(block.from, block.to),
       );

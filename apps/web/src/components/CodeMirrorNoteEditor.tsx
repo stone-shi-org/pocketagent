@@ -71,6 +71,11 @@ import {
   type LivePreviewContext,
 } from '../notes/cm-live-preview.js';
 import { obsidianShortcutsExtension } from '../notes/cm-shortcuts.js';
+import {
+  loadCodeWrapPref,
+  subscribeCodeWrapPref,
+  toggleCodeWrapPref,
+} from '../notes/code-wrap-pref.js';
 import type { ModeRestoreTarget, ModeScrollAnchor } from '../notes/cursor.js';
 import { extractTextareaSelection } from '../notes/note-context.js';
 import { findNextMatchIndexAfter, findTextMatches } from '../notes/note-find.js';
@@ -275,6 +280,9 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const annPulseTimerRef = useRef<number | null>(null);
     const [uploadingCount, setUploadingCount] = useState(0);
     const [dragOver, setDragOver] = useState(false);
+    const [codeWrap, setCodeWrap] = useState<boolean>(() => loadCodeWrapPref());
+    const codeWrapRef = useRef(codeWrap);
+    codeWrapRef.current = codeWrap;
 
     // Keep latest callbacks in a ref so CM6 listeners never hold stale closures.
     const propsRef = useRef(props);
@@ -612,6 +620,10 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       onNavigateNote: (targetPath, heading, opts) => propsRef.current.onNavigateNote(targetPath, heading, opts),
       onCreateNote: (rawTarget) => propsRef.current.onCreateNote(rawTarget),
       onSelectTag: (tag) => propsRef.current.onSelectTag(tag),
+      codeWrap: codeWrapRef.current,
+      onToggleCodeWrap: () => {
+        toggleCodeWrapPref(codeWrapRef.current);
+      },
     });
 
     const uploadAndInsertImages = async (
@@ -1022,6 +1034,19 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       }
       applyScrollAnchor(view, anchor, restoreFocus);
     }, [props.mode]);
+
+    // Keep Live Preview code-block line wrap synced with the shared persisted preference.
+    useEffect(() => subscribeCodeWrapPref(setCodeWrap), []);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const cur = view.state.field(livePreviewContextField, false);
+      if (cur && Boolean(cur.codeWrap) === codeWrap) return;
+      view.dispatch({
+        effects: setLivePreviewContextEffect.of(buildLiveContext(propsRef.current)),
+      });
+    }, [codeWrap]);
 
     // Propagate updated vault entries, embedded notes, aliases, index notes, and tags.
     useEffect(() => {

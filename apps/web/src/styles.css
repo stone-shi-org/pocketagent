@@ -3707,6 +3707,7 @@ input[type='number']::-webkit-outer-spin-button {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 6px 12px;
   background: #161b22;
   border-bottom: 1px solid #282c34;
@@ -3717,13 +3718,25 @@ input[type='number']::-webkit-outer-spin-button {
 }
 
 .code-block-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
   text-transform: lowercase;
   letter-spacing: 0.02em;
   color: #8b949e;
 }
 
-.code-copy-btn {
+.code-block-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.code-copy-btn,
+.code-wrap-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -3738,7 +3751,8 @@ input[type='number']::-webkit-outer-spin-button {
   transition: all 0.15s ease;
 }
 
-.code-copy-btn:hover {
+.code-copy-btn:hover,
+.code-wrap-btn:hover {
   color: #ffffff;
   background: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.2);
@@ -3750,7 +3764,14 @@ input[type='number']::-webkit-outer-spin-button {
   border-color: rgba(46, 160, 67, 0.3);
 }
 
-.code-copy-btn .copy-icon {
+.code-wrap-btn.active {
+  color: #58a6ff;
+  background: rgba(56, 139, 253, 0.15);
+  border-color: rgba(56, 139, 253, 0.35);
+}
+
+.code-copy-btn .copy-icon,
+.code-wrap-btn .wrap-icon {
   flex-shrink: 0;
 }
 
@@ -3761,6 +3782,7 @@ input[type='number']::-webkit-outer-spin-button {
   border: none;
   border-radius: 0;
   overflow-x: auto;
+  white-space: pre;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--console-text, #e6edf3);
@@ -3772,6 +3794,18 @@ input[type='number']::-webkit-outer-spin-button {
   font-size: inherit;
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   color: inherit;
+}
+
+.code-block-container.code-block-wrap pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.code-block-container.code-block-wrap pre code {
+  white-space: inherit;
+  overflow-wrap: inherit;
+  word-break: inherit;
 }
 .answer blockquote {
   border-left: 3px solid var(--border);
@@ -15884,13 +15918,15 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   color: var(--text-dim);
 }
 
-.notes-reader .code-copy-btn {
+.notes-reader .code-copy-btn,
+.notes-reader .code-wrap-btn {
   color: var(--text-dim);
   background: var(--bg);
   border: 1px solid var(--border);
 }
 
-.notes-reader .code-copy-btn:hover {
+.notes-reader .code-copy-btn:hover,
+.notes-reader .code-wrap-btn:hover {
   color: var(--text);
   background: var(--bg);
   border-color: var(--border-strong);
@@ -15900,6 +15936,18 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   color: var(--ok);
   background: color-mix(in srgb, var(--ok) 12%, var(--bg));
   border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.notes-reader .code-wrap-btn.active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.notes-reader .code-wrap-btn.active:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .notes-reader .code-block-container pre {
@@ -19017,6 +19065,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 5px 10px;
   background: var(--note-code-header-bg);
   border-bottom: 1px solid var(--note-code-border);
@@ -19025,6 +19074,10 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
 }
 
 .cm-note-code-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 500;
   text-transform: lowercase;
@@ -19035,6 +19088,7 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .cm-note-code-btn {
@@ -19054,10 +19108,23 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   background: var(--bg);
 }
 
+.cm-note-code-btn.active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.cm-note-code-btn.active:hover:not(:disabled) {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
 .cm-note-code-pre {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
+  white-space: pre;
   background: var(--note-code-bg);
   color: var(--note-code-text);
   font-family: 'JetBrainsMono Nerd Font Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -19076,6 +19143,18 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   padding: 0;
   color: inherit;
   font-family: inherit;
+}
+
+.cm-note-code-widget.cm-note-code-wrap .cm-note-code-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.cm-note-code-widget.cm-note-code-wrap .cm-note-code-pre code {
+  white-space: inherit;
+  overflow-wrap: inherit;
+  word-break: inherit;
 }
 
 .cm-note-code-line {

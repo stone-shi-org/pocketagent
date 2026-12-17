@@ -368,7 +368,10 @@ describe('notes annotations DOM engine', () => {
       el('div', { class: 'code-block-container' }, [
         el('div', { class: 'code-block-header' }, [
           el('span', { class: 'code-block-lang' }, ['ts']),
-          el('button', { class: 'code-copy-btn' }, ['Copy']),
+          el('div', { class: 'code-block-actions' }, [
+            el('button', { class: 'code-wrap-btn' }, ['Wrap']),
+            el('button', { class: 'code-copy-btn' }, ['Copy']),
+          ]),
         ]),
         el('pre', [el('code', { class: 'language-ts' }, ['const x = 1;'])]),
       ]),

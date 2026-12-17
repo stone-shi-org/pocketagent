@@ -127,6 +127,7 @@ import {
   saveVaultChatPanelOpen,
   type VaultActiveChatRef,
 } from '../notes/chat-panel-pref.js';
+import { loadCodeWrapPref, subscribeCodeWrapPref } from '../notes/code-wrap-pref.js';
 import {
   anchorToTextareaScrollTop,
   computeReadScrollTopForAnchor,
@@ -981,6 +982,7 @@ export function NotesVaultPage({
   const unmountedRef = useRef(false);
   const pageHideFlushPromiseRef = useRef<Promise<unknown> | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
+  const [codeBlockWrap, setCodeBlockWrap] = useState<boolean>(() => loadCodeWrapPref());
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cmEditorRef = useRef<CodeMirrorNoteEditorHandle | null>(null);
@@ -5680,10 +5682,12 @@ export function NotesVaultPage({
     diagramTargets,
   ]);
 
+  useEffect(() => subscribeCodeWrapPref(setCodeBlockWrap), []);
+
   useEffect(() => {
     if (!readPaneHydrationEnabled) return;
-    enhanceCodeBlocks(articleRef.current);
-  }, [renderedHtml, readPaneHydrationEnabled, readPaneInstanceKey]);
+    enhanceCodeBlocks(articleRef.current, { wrapToggle: true, wrapped: codeBlockWrap });
+  }, [renderedHtml, readPaneHydrationEnabled, readPaneInstanceKey, codeBlockWrap]);
 
   useMermaidHydration(
     articleRef,

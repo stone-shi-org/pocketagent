@@ -51,6 +51,7 @@ const SKIP_ELEMENT_CLASSES = [
   'notes-block-view-host',
   'notes-properties-card',
   'code-copy-btn',
+  'code-wrap-btn',
   'code-block-header',
 ] as const;
 
