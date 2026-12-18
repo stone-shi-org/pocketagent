@@ -143,7 +143,7 @@ export class PageWatchService {
   private tabsUpdatedAt: number | null = null;
   /** Live SSE command subscribers for the paired Chrome extension. */
   private readonly commandSubscribers = new Set<(cmd: ExtensionCommandEvent) => void>();
-  /** In-flight on-demand `read_open_browser_tab` requests awaiting extension results. */
+  /** In-flight on-demand `read_open_tab` requests awaiting extension results. */
   private readonly pendingTabReads = new Map<string, PendingTabRead>();
   /** Rolling in-memory audio transcript buffer (bounded by count and TTL). */
   private readonly audioUtterances: StoredAudioUtterance[] = [];
@@ -232,7 +232,7 @@ export class PageWatchService {
       const readableCount = this.openTabs.filter((t) => t.readable).length;
       parts.push(
         `Open Chrome browser tabs are synced (${this.openTabs.length} tab(s), ${readableCount} readable). ` +
-          `When the user asks about an open website, article, or browser tab, call list_open_browser_tabs first to identify the right tab_id, then call read_open_browser_tab(tab_id) to pull its content.`,
+          `When the user asks about an open website, article, or browser tab, call list_open_tabs first to identify the right tab_id, then call read_open_tab(tab_id) to pull its content.`,
       );
     }
 
@@ -811,7 +811,7 @@ export class PageWatchService {
   }
 
   /**
-   * Read-only AI tool helper (`list_open_browser_tabs`) shared between Pocket
+   * Read-only AI tool helper (`list_open_tabs`) shared between Pocket
    * Agent built-in tools and the `/mcp` server.
    */
   listOpenBrowserTabsForAi(
@@ -857,7 +857,7 @@ export class PageWatchService {
       command_bridge_online: this.commandSubscribers.size > 0,
       updated_at: this.tabsUpdatedAt ? new Date(this.tabsUpdatedAt).toISOString() : null,
       guidance:
-        'Call read_open_browser_tab(tab_id) to pull live content from a readable tab. For kind="coderpad" tabs, read_open_browser_tab or get_coderpad_snapshot returns the full multi-file code, Explorer tree, and Program/Terminal Output.',
+        'Call read_open_tab(tab_id) to pull live content from a readable tab. For kind="coderpad" tabs, read_open_tab or get_coderpad_snapshot returns the full multi-file code, Explorer tree, and Program/Terminal Output.',
       tabs: filtered.map((t) => ({
         tab_id: t.tabId,
         title: t.title,
@@ -883,7 +883,7 @@ export class PageWatchService {
   }
 
   /**
-   * Read-only AI tool helper (`read_open_browser_tab`) shared between Pocket
+   * Read-only AI tool helper (`read_open_tab`) shared between Pocket
    * Agent built-in tools and the `/mcp` server.
    *
    * Special case: if `tabId` refers to an `app.coderpad.io` tab with a live

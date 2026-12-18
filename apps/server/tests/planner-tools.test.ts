@@ -174,7 +174,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'list_dir',
         'list_mcp_tools',
         'list_note_annotations',
-        'list_open_browser_tabs',
+        'list_open_tabs',
         'list_sessions',
         'list_skills',
         'list_subagents',
@@ -183,7 +183,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'memory_search',
         'query_tasks',
         'read_file',
-        'read_open_browser_tab',
+        'read_open_tab',
         'read_session_output',
         'read_settings',
         // PA-297 / PA-298: read-only sticker, holiday, planner layout, and ink page rendering tools.

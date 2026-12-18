@@ -246,7 +246,7 @@ export function PageWatchSection({ onApiError }: Props): JSX.Element {
             <strong className="settings-row-label">Live Browser Context (in-memory)</strong>
             <p className="transport-hint">
               Available to Pocket Agent chats and MCP clients via{' '}
-              <code>list_open_browser_tabs</code>, <code>read_open_browser_tab</code>,{' '}
+              <code>list_open_tabs</code>, <code>read_open_tab</code>,{' '}
               <code>get_coderpad_snapshot</code>, and <code>get_live_audio_transcript</code>.
             </p>
           </div>

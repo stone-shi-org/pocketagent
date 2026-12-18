@@ -1476,11 +1476,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: 'list_open_browser_tabs',
+    name: 'list_open_tabs',
     scope: 'read',
     title: "List user's open Chrome browser tabs",
     description:
-      "List the user's currently open Chrome browser tabs synced by the PocketAgent Browser Context Chrome extension (tab_id, title, query-stripped URL, active/audible state, readable flag, kind='coderpad' | 'web'). Call this first when asked about an open webpage, article, or browser tab, then call read_open_browser_tab(tab_id) to pull the chosen tab's content.",
+      "List the user's currently open Chrome browser tabs synced by the PocketAgent Browser Context Chrome extension (tab_id, title, query-stripped URL, active/audible state, readable flag, kind='coderpad' | 'web'). Call this first when asked about an open webpage, article, or browser tab, then call read_open_tab(tab_id) to pull the chosen tab's content.",
     input: {
       query: z
         .string()
@@ -1506,17 +1506,17 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: 'read_open_browser_tab',
+    name: 'read_open_tab',
     scope: 'read',
     title: 'Read content of an open Chrome browser tab',
     description:
-      "Pull the live readable content (article/main body text, headings, code blocks, metadata, and any highlighted selection) from an open Chrome tab by tab_id (from list_open_browser_tabs) via the PocketAgent Browser Context extension. Read-only, on-demand, and nonce-fenced. For CoderPad.io tabs (kind='coderpad'), returns the rich live CoderPad snapshot when available.",
+      "Pull the live readable content (article/main body text, headings, code blocks, metadata, and any highlighted selection) from an open Chrome tab by tab_id (from list_open_tabs) via the PocketAgent Browser Context extension. Read-only, on-demand, and nonce-fenced. For CoderPad.io tabs (kind='coderpad'), returns the rich live CoderPad snapshot when available.",
     input: {
       tab_id: z
         .number()
         .int()
         .nonnegative()
-        .describe('The Chrome tab_id returned by list_open_browser_tabs.'),
+        .describe('The Chrome tab_id returned by list_open_tabs.'),
       max_chars: z
         .number()
         .int()

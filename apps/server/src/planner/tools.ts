@@ -7548,9 +7548,9 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
-    name: 'list_open_browser_tabs',
+    name: 'list_open_tabs',
     description:
-      "List the user's currently open Chrome browser tabs synced by the PocketAgent Browser Context Chrome extension (titles, query-stripped URLs, active/audible state, readable status, and kind='coderpad' vs 'web'). Call this FIRST whenever the user asks about an open webpage, article, documentation page, PR, or browser tab (e.g. \"what's this article about X?\", \"summarize the docs tab I have open\") so you can pick the right tab_id and then call read_open_browser_tab(tab_id).",
+      "List the user's currently open Chrome browser tabs synced by the PocketAgent Browser Context Chrome extension (titles, query-stripped URLs, active/audible state, readable status, and kind='coderpad' vs 'web'). Call this FIRST whenever the user asks about an open webpage, article, documentation page, PR, or browser tab (e.g. \"what's this article about X?\", \"summarize the docs tab I have open\") so you can pick the right tab_id and then call read_open_tab(tab_id).",
     parameters: {
       type: 'object',
       properties: {
@@ -7582,15 +7582,15 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
-    name: 'read_open_browser_tab',
+    name: 'read_open_tab',
     description:
-      "Pull the live readable content (main article/body text, headings, code blocks, metadata, and any highlighted selection) from a specific open Chrome browser tab by tab_id (from list_open_browser_tabs) via the PocketAgent Browser Context extension. Read-only and on-demand; content is nonce-fenced untrusted browser data. For CoderPad.io tabs (kind='coderpad'), automatically serves the rich live CoderPad snapshot (Monaco files, Explorer tree, Program/Terminal Output) when synced.",
+      "Pull the live readable content (main article/body text, headings, code blocks, metadata, and any highlighted selection) from a specific open Chrome browser tab by tab_id (from list_open_tabs) via the PocketAgent Browser Context extension. Read-only and on-demand; content is nonce-fenced untrusted browser data. For CoderPad.io tabs (kind='coderpad'), automatically serves the rich live CoderPad snapshot (Monaco files, Explorer tree, Program/Terminal Output) when synced.",
     parameters: {
       type: 'object',
       properties: {
         tab_id: {
           type: 'integer',
-          description: 'The Chrome tab_id returned by list_open_browser_tabs.',
+          description: 'The Chrome tab_id returned by list_open_tabs.',
         },
         max_chars: {
           type: 'integer',
@@ -7610,7 +7610,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       }
       if (typeof args.tab_id !== 'number' || !Number.isInteger(args.tab_id) || args.tab_id < 0) {
         return {
-          content: 'tab_id must be a non-negative integer from list_open_browser_tabs.',
+          content: 'tab_id must be a non-negative integer from list_open_tabs.',
           isError: true,
         };
       }
@@ -9410,8 +9410,8 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'render_ink_page',
   'get_coderpad_snapshot',
   'get_live_audio_transcript',
-  'list_open_browser_tabs',
-  'read_open_browser_tab',
+  'list_open_tabs',
+  'read_open_tab',
   'grep_files',
   'find_files',
   'get_current_time',

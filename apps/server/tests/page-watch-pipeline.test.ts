@@ -442,10 +442,10 @@ describe('Browser Context: CoderPad sync, fencing, output parsing & AI/MCP tools
       readableCount: 2,
     });
 
-    // 2. Verify list_open_browser_tabs & read_open_browser_tab tool registrations (Pocket Agent + MCP)
-    expect(NOTES_MCP_TOOL_NAMES).toContain('list_open_browser_tabs');
-    expect(NOTES_MCP_TOOL_NAMES).toContain('read_open_browser_tab');
-    for (const toolName of ['list_open_browser_tabs', 'read_open_browser_tab']) {
+    // 2. Verify list_open_tabs & read_open_tab tool registrations (Pocket Agent + MCP)
+    expect(NOTES_MCP_TOOL_NAMES).toContain('list_open_tabs');
+    expect(NOTES_MCP_TOOL_NAMES).toContain('read_open_tab');
+    for (const toolName of ['list_open_tabs', 'read_open_tab']) {
       const pTool = findPlannerTool(toolName);
       expect(pTool, toolName).toBeDefined();
       expect(pTool?.readOnly, toolName).toBe(true);
@@ -455,8 +455,8 @@ describe('Browser Context: CoderPad sync, fencing, output parsing & AI/MCP tools
       expect(mTool?.readOnly, toolName).toBe(true);
     }
 
-    // 3. list_open_browser_tabs returns nonce-fenced, query-stripped metadata and supports query filtering
-    const listTool = findPlannerTool('list_open_browser_tabs')!;
+    // 3. list_open_tabs returns nonce-fenced, query-stripped metadata and supports query filtering
+    const listTool = findPlannerTool('list_open_tabs')!;
     const listedAll = (await listTool.execute(plannerDepsFor(t), {})) as string;
     expect(listedAll).toContain('<<<BROWSER_CONTEXT_UNTRUSTED');
     expect(listedAll).toContain('Raft Consensus Explained');
@@ -473,8 +473,8 @@ describe('Browser Context: CoderPad sync, fencing, output parsing & AI/MCP tools
 
     // Dynamic system prompt hint mentions synced open tabs
     const hint = t.context.pageWatch.getActiveCoderPadPromptHint();
-    expect(hint).toContain('list_open_browser_tabs');
-    expect(hint).toContain('read_open_browser_tab');
+    expect(hint).toContain('list_open_tabs');
+    expect(hint).toContain('read_open_tab');
 
     // 4. Special case: reading a CoderPad tab when synced returns rich CoderPad snapshot directly
     await t.app.inject({
@@ -487,7 +487,7 @@ describe('Browser Context: CoderPad sync, fencing, output parsing & AI/MCP tools
         files: [{ path: 'solution.py', content: 'def solve(): return 42' }],
       },
     });
-    const readTool = findPlannerTool('read_open_browser_tab')!;
+    const readTool = findPlannerTool('read_open_tab')!;
     const coderpadRead = (await readTool.execute(plannerDepsFor(t), { tab_id: 102 })) as string;
     expect(coderpadRead).toContain('Live CoderPad.io snapshot');
     expect(coderpadRead).toContain('def solve(): return 42');

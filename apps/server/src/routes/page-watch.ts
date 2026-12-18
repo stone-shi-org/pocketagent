@@ -210,7 +210,7 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
   /**
    * Server -> Chrome extension command SSE stream (`GET /api/page-watch/commands`).
    * Used to pull live readable page content on demand when an AI agent calls
-   * `read_open_browser_tab(tab_id)`. Recycles cleanly after 4 minutes (before
+   * `read_open_tab(tab_id)`. Recycles cleanly after 4 minutes (before
    * Chrome MV3's 5-minute single-fetch limit) so the extension reconnects smoothly.
    */
   app.get('/api/page-watch/commands', async (request, reply) => {
