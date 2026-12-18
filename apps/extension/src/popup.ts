@@ -33,6 +33,14 @@ const btnSync = document.getElementById('btn-sync') as HTMLButtonElement;
 const btnScan = document.getElementById('btn-scan') as HTMLButtonElement;
 const btnClearCp = document.getElementById('btn-clear-cp') as HTMLButtonElement;
 
+const openTabsToggle = document.getElementById('open-tabs-toggle') as HTMLInputElement;
+const tabsCountEl = document.getElementById('tabs-count') as HTMLElement;
+const tabsBridgeEl = document.getElementById('tabs-bridge') as HTMLSpanElement;
+const btnAllowAllSites = document.getElementById('btn-allow-all-sites') as HTMLButtonElement;
+const btnAllowThisSite = document.getElementById('btn-allow-this-site') as HTMLButtonElement;
+const btnRevokeAllSites = document.getElementById('btn-revoke-all-sites') as HTMLButtonElement;
+const btnRefreshTabs = document.getElementById('btn-refresh-tabs') as HTMLButtonElement;
+
 const audioTelemetry = document.getElementById('audio-telemetry') as HTMLSpanElement;
 const audioBtn = document.getElementById('audio-btn') as HTMLButtonElement;
 const micBtn = document.getElementById('mic-btn') as HTMLButtonElement;
@@ -165,6 +173,24 @@ function renderStatus(next: WatchStatus): void {
     : !next.coderpad.lastSyncAt && next.coderpad.lastError
       ? 'Sync failed'
       : formatAge(next.coderpad.lastSyncAt);
+
+  // Open Tabs card
+  openTabsToggle.checked = next.openTabsSyncEnabled;
+  tabsCountEl.textContent = next.openTabsSyncEnabled
+    ? `${next.openTabsCount} open · ${next.readableTabsCount} readable`
+    : 'Paused';
+  tabsBridgeEl.textContent = !next.openTabsSyncEnabled
+    ? 'Paused'
+    : next.commandBridgeOnline
+      ? next.allSitesGranted
+        ? 'Online · all sites'
+        : 'Online · granted sites'
+      : 'Connecting…';
+  tabsBridgeEl.style.color =
+    next.openTabsSyncEnabled && next.commandBridgeOnline ? '#6ee7b7' : '#94a3b8';
+  btnAllowAllSites.classList.toggle('hidden', next.allSitesGranted);
+  btnAllowThisSite.classList.toggle('hidden', next.allSitesGranted);
+  btnRevokeAllSites.classList.toggle('hidden', !next.allSitesGranted);
 
   // Audio card
   audioBtn.textContent = audioOn ? 'Stop Tab Audio' : 'Capture Tab Audio';
@@ -452,6 +478,86 @@ btnScan.addEventListener('click', async () => {
 btnClearCp.addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'CODERPAD_CLEAR' } satisfies ExtensionMessage);
   cpScanMsg.className = 'msg hidden';
+});
+
+openTabsToggle.addEventListener('change', () => {
+  void chrome.runtime.sendMessage({
+    type: 'SET_OPEN_TABS_SYNC_ENABLED',
+    enabled: openTabsToggle.checked,
+  } satisfies ExtensionMessage);
+});
+
+btnAllowAllSites.addEventListener('click', async () => {
+  showError(null);
+  btnAllowAllSites.disabled = true;
+  try {
+    const granted = await chrome.permissions?.request?.({
+      origins: ['https://*/*', 'http://*/*'],
+    });
+    if (!granted) {
+      showWarning('All-websites permission was not granted. You can still use "Allow this site" per tab.');
+    }
+    await chrome.runtime.sendMessage({ type: 'PERMISSIONS_CHANGED' } satisfies ExtensionMessage);
+  } catch (err) {
+    showError(err instanceof Error ? err.message : 'Could not request website permission.');
+  } finally {
+    btnAllowAllSites.disabled = false;
+  }
+});
+
+btnAllowThisSite.addEventListener('click', async () => {
+  showError(null);
+  btnAllowThisSite.disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.url) {
+      showError('No active website tab found.');
+      return;
+    }
+    let originPattern: string;
+    try {
+      const parsed = new URL(tab.url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        showError('Only http:// and https:// websites can be read.');
+        return;
+      }
+      originPattern = `${parsed.origin}/*`;
+    } catch {
+      showError('Active tab URL cannot be granted read access.');
+      return;
+    }
+    const granted = await chrome.permissions?.request?.({ origins: [originPattern] });
+    if (!granted) {
+      showWarning(`Permission was not granted for ${originPattern}.`);
+    }
+    await chrome.runtime.sendMessage({ type: 'PERMISSIONS_CHANGED' } satisfies ExtensionMessage);
+  } catch (err) {
+    showError(err instanceof Error ? err.message : 'Could not request site permission.');
+  } finally {
+    btnAllowThisSite.disabled = false;
+  }
+});
+
+btnRevokeAllSites.addEventListener('click', async () => {
+  showError(null);
+  btnRevokeAllSites.disabled = true;
+  try {
+    await chrome.permissions?.remove?.({ origins: ['https://*/*', 'http://*/*'] });
+    await chrome.runtime.sendMessage({ type: 'PERMISSIONS_CHANGED' } satisfies ExtensionMessage);
+  } catch (err) {
+    showError(err instanceof Error ? err.message : 'Could not revoke all-sites permission.');
+  } finally {
+    btnRevokeAllSites.disabled = false;
+  }
+});
+
+btnRefreshTabs.addEventListener('click', async () => {
+  btnRefreshTabs.disabled = true;
+  try {
+    await chrome.runtime.sendMessage({ type: 'REFRESH_OPEN_TABS' } satisfies ExtensionMessage);
+  } finally {
+    btnRefreshTabs.disabled = false;
+  }
 });
 
 audioBtn.addEventListener('click', async () => {

@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import {
   AUTH_COOKIE_NAME,
   BrowserContextAudioUploadRequest,
+  BrowserTabReadResultPayload,
+  BrowserTabsSyncPayload,
   CoderPadSyncPayload,
   CreatePageWatchPairingCodeRequest,
   ExchangePageWatchPairingCodeRequest,
@@ -11,6 +13,7 @@ import {
   type BrowserContextConfigResponse,
   type BrowserContextQuestionListResponse,
   type BrowserContextStatusResponse,
+  type BrowserTabsSyncResponse,
   type CoderPadSyncResponse,
   type CreatePageWatchPairingCodeResponse,
   type ExchangePageWatchPairingCodeResponse,
@@ -187,6 +190,84 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/api/page-watch/coderpad', async (_request, reply) => {
     pageWatch.clearCoderPadSnapshots();
     return reply.code(204).send();
+  });
+
+  // Open Chrome browser tab metadata sync (titles + URLs only — never page bodies)
+  app.post('/api/page-watch/tabs/sync', { bodyLimit: 512 * 1024 }, async (request, reply) => {
+    const parsed = BrowserTabsSyncPayload.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid open tabs sync payload.',
+        },
+      });
+    }
+    const res: BrowserTabsSyncResponse = pageWatch.syncOpenTabs(parsed.data);
+    return reply.send(res);
+  });
+
+  /**
+   * Server -> Chrome extension command SSE stream (`GET /api/page-watch/commands`).
+   * Used to pull live readable page content on demand when an AI agent calls
+   * `read_open_browser_tab(tab_id)`. Recycles cleanly after 4 minutes (before
+   * Chrome MV3's 5-minute single-fetch limit) so the extension reconnects smoothly.
+   */
+  app.get('/api/page-watch/commands', async (request, reply) => {
+    const extraHeaders: Record<string, string> = {};
+    if (
+      config.extensionId &&
+      request.headers.origin === `chrome-extension://${config.extensionId}`
+    ) {
+      extraHeaders['access-control-allow-origin'] = request.headers.origin;
+      extraHeaders['vary'] = 'Origin';
+    }
+
+    let unsubscribe: (() => void) | null = null;
+    let recycleTimer: NodeJS.Timeout | undefined;
+    const cleanup = (): void => {
+      if (recycleTimer !== undefined) {
+        clearTimeout(recycleTimer);
+        recycleTimer = undefined;
+      }
+      unsubscribe?.();
+      unsubscribe = null;
+    };
+
+    const sse = openSseStream(request, reply, {
+      heartbeatMs: 20_000,
+      onClose: cleanup,
+      extraHeaders,
+    });
+    sse.write({ kind: 'connected', serverTime: Date.now() });
+    unsubscribe = pageWatch.subscribeExtensionCommands((cmd) => {
+      if (sse.closed) return;
+      sse.write(cmd);
+    });
+
+    // Recycle stream cleanly before Chrome MV3's 5-minute SW fetch timeout.
+    recycleTimer = setTimeout(() => {
+      if (sse.closed) return;
+      sse.write({ kind: 'reconnect' });
+      cleanup();
+      sse.end();
+    }, 4 * 60_000);
+    recycleTimer.unref?.();
+  });
+
+  // On-demand extracted webpage content posted back by the Chrome extension
+  app.post('/api/page-watch/tabs/read-result', { bodyLimit: 512 * 1024 }, async (request, reply) => {
+    const parsed = BrowserTabReadResultPayload.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid tab read result payload.',
+        },
+      });
+    }
+    const matched = pageWatch.resolveTabReadResult(parsed.data);
+    return reply.send({ ok: true, matched });
   });
 
   /**

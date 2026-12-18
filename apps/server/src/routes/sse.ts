@@ -47,6 +47,11 @@ export interface SseStreamOptions {
    * abort it — it only stops writing to a socket that is gone.
    */
   onClose?: () => void;
+  /**
+   * Optional extra HTTP response headers (e.g. pinned extension CORS headers
+   * on `/api/page-watch/commands`, since `reply.hijack()` bypasses `onSend`).
+   */
+  extraHeaders?: Record<string, string>;
 }
 
 export interface SseStream {
@@ -80,6 +85,7 @@ export function openSseStream(
     // spinner" this feature exists to avoid. Meaningless to a direct client
     // and harmless when no proxy is present.
     'x-accel-buffering': 'no',
+    ...(options.extraHeaders ?? {}),
   };
   // PA-223: `reply.hijack()` bypasses Fastify's `onSend` hook, so emit any
   // sliding-session refresh cookie here before committing headers.

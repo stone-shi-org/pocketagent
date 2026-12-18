@@ -1,6 +1,7 @@
+import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { NOTES_MCP_TOOL_NAMES } from '@pocketagent/protocol';
+import { NOTES_MCP_TOOL_NAMES, type ExtensionCommandEvent } from '@pocketagent/protocol';
 import {
   formatCoderPadSnapshotForTool,
   normalizeCoderPadPath,
@@ -366,5 +367,225 @@ describe('Browser Context: CoderPad sync, fencing, output parsing & AI/MCP tools
     expect(res.text).toContain('helper.ts');
     expect(res.text).toContain('2 |   return x - y;');
     expect(res.text).toContain('<<<BROWSER_CONTEXT_UNTRUSTED');
+  });
+
+  it('syncs open Chrome tabs, serves CoderPad tabs from snapshot, and pulls readable web tabs on demand over SSE without persisting or logging content', async () => {
+    const logChunks: string[] = [];
+    const logStream = new Writable({
+      write(chunk, _enc, cb) {
+        logChunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const t = await createTestApp(
+      { POCKETAGENT_EXTENSION_ID: PINNED_EXT_ID },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      logStream,
+    );
+    apps.push(t);
+
+    const paired = await pairExtension(t, 'Open Tabs Chrome');
+    const extHeaders = {
+      origin: PINNED_ORIGIN,
+      authorization: `Bearer ${paired.token}`,
+    };
+
+    const SECRET_ARTICLE_TEXT = 'UNIQUE_ARTICLE_SECRET_RAFT_CONSENSUS_55129';
+
+    // 1. Sync open tabs metadata (including a CoderPad tab, a readable article tab, and an unreadable tab)
+    const syncTabsRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/tabs/sync',
+      headers: extHeaders,
+      payload: {
+        allSitesGranted: false,
+        tabs: [
+          {
+            tabId: 101,
+            title: 'Raft Consensus Explained — Distributed Systems',
+            url: 'https://raft.github.io/article?session=leaked_tok#top',
+            active: true,
+            audible: false,
+            kind: 'web',
+            readable: true,
+          },
+          {
+            tabId: 102,
+            title: 'CoderPad Interview',
+            url: 'https://app.coderpad.io/PAD-SPECIAL?token=secret',
+            active: false,
+            audible: false,
+            kind: 'coderpad',
+            readable: true,
+          },
+          {
+            tabId: 103,
+            title: 'Private Dashboard',
+            url: 'https://internal.example.com/admin',
+            active: false,
+            audible: false,
+            kind: 'web',
+            readable: false,
+          },
+        ],
+      },
+    });
+    expect(syncTabsRes.statusCode).toBe(200);
+    expect(syncTabsRes.json()).toMatchObject({
+      ok: true,
+      tabCount: 3,
+      readableCount: 2,
+    });
+
+    // 2. Verify list_open_browser_tabs & read_open_browser_tab tool registrations (Pocket Agent + MCP)
+    expect(NOTES_MCP_TOOL_NAMES).toContain('list_open_browser_tabs');
+    expect(NOTES_MCP_TOOL_NAMES).toContain('read_open_browser_tab');
+    for (const toolName of ['list_open_browser_tabs', 'read_open_browser_tab']) {
+      const pTool = findPlannerTool(toolName);
+      expect(pTool, toolName).toBeDefined();
+      expect(pTool?.readOnly, toolName).toBe(true);
+      expect(PARALLEL_SAFE_TOOLS.has(toolName), toolName).toBe(true);
+      const mTool = MCP_TOOLS.find((m) => m.name === toolName);
+      expect(mTool?.scope, toolName).toBe('read');
+      expect(mTool?.readOnly, toolName).toBe(true);
+    }
+
+    // 3. list_open_browser_tabs returns nonce-fenced, query-stripped metadata and supports query filtering
+    const listTool = findPlannerTool('list_open_browser_tabs')!;
+    const listedAll = (await listTool.execute(plannerDepsFor(t), {})) as string;
+    expect(listedAll).toContain('<<<BROWSER_CONTEXT_UNTRUSTED');
+    expect(listedAll).toContain('Raft Consensus Explained');
+    expect(listedAll).toContain('https://raft.github.io/article');
+    expect(listedAll).not.toContain('leaked_tok');
+    expect(listedAll).toContain('"kind": "coderpad"');
+
+    const listedFiltered = (await listTool.execute(plannerDepsFor(t), {
+      query: 'raft',
+      readable_only: true,
+    })) as string;
+    expect(listedFiltered).toContain('Raft Consensus Explained');
+    expect(listedFiltered).not.toContain('Private Dashboard');
+
+    // Dynamic system prompt hint mentions synced open tabs
+    const hint = t.context.pageWatch.getActiveCoderPadPromptHint();
+    expect(hint).toContain('list_open_browser_tabs');
+    expect(hint).toContain('read_open_browser_tab');
+
+    // 4. Special case: reading a CoderPad tab when synced returns rich CoderPad snapshot directly
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/coderpad/sync',
+      headers: extHeaders,
+      payload: {
+        pad_url: 'https://app.coderpad.io/PAD-SPECIAL',
+        active_file: 'solution.py',
+        files: [{ path: 'solution.py', content: 'def solve(): return 42' }],
+      },
+    });
+    const readTool = findPlannerTool('read_open_browser_tab')!;
+    const coderpadRead = (await readTool.execute(plannerDepsFor(t), { tab_id: 102 })) as string;
+    expect(coderpadRead).toContain('Live CoderPad.io snapshot');
+    expect(coderpadRead).toContain('def solve(): return 42');
+
+    // 5. Unreadable tab fails fast with permission guidance
+    const unreadableRead = await readTool.execute(plannerDepsFor(t), { tab_id: 103 });
+    expect(typeof unreadableRead).toBe('object');
+    expect((unreadableRead as { isError?: boolean; content: string }).isError).toBe(true);
+    expect((unreadableRead as { content: string }).content).toContain('Allow reading websites');
+
+    // 6. Readable web tab pulls content on demand via GET /api/page-watch/commands SSE + POST /api/page-watch/tabs/read-result
+    await t.app.listen({ host: '127.0.0.1', port: 0 });
+    const baseUrl = `http://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+    const ac = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/page-watch/commands`, {
+      headers: {
+        origin: PINNED_ORIGIN,
+        authorization: `Bearer ${paired.token}`,
+        accept: 'text/event-stream',
+      },
+      signal: ac.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('access-control-allow-origin')).toBe(PINNED_ORIGIN);
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const readNextCmd = async (): Promise<ExtensionCommandEvent> => {
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Command SSE ended early');
+        buf += decoder.decode(value, { stream: true });
+        const idx = buf.indexOf('\n\n');
+        if (idx >= 0) {
+          const frame = buf.slice(0, idx);
+          const dataLine = frame
+            .split('\n')
+            .find((l) => l.startsWith('data:'));
+          if (dataLine) {
+            return JSON.parse(dataLine.slice(5).trim()) as ExtensionCommandEvent;
+          }
+          buf = buf.slice(idx + 2);
+        }
+      }
+    };
+
+    const connectedCmd = await readNextCmd();
+    expect(connectedCmd.kind).toBe('connected');
+
+    // Trigger AI tool call in parallel with reading the SSE command
+    const readPromise = readTool.execute(plannerDepsFor(t), { tab_id: 101, max_chars: 8000 });
+    const readCmd = await readNextCmd();
+    expect(readCmd.kind).toBe('read_tab');
+    if (readCmd.kind === 'read_tab') {
+      expect(readCmd.tabId).toBe(101);
+      expect(readCmd.maxChars).toBe(8000);
+
+      const postResult = await t.app.inject({
+        method: 'POST',
+        url: '/api/page-watch/tabs/read-result',
+        headers: extHeaders,
+        payload: {
+          requestId: readCmd.requestId,
+          tabId: 101,
+          ok: true,
+          title: 'Raft Consensus Explained',
+          url: 'https://raft.github.io/article?secret_q=1',
+          headings: ['Leader Election', 'Log Replication'],
+          selection: 'Safety property',
+          content: `Raft achieves consensus via leader election. ${SECRET_ARTICLE_TEXT}`,
+          contentChars: 75,
+          truncated: false,
+          extractionMode: 'article',
+        },
+      });
+      expect(postResult.statusCode).toBe(200);
+      expect(postResult.json()).toEqual({ ok: true, matched: true });
+    }
+
+    const articleResult = (await readPromise) as string;
+    expect(articleResult).toContain('<<<BROWSER_CONTEXT_UNTRUSTED');
+    expect(articleResult).toContain(SECRET_ARTICLE_TEXT);
+    expect(articleResult).toContain('Leader Election');
+    expect(articleResult).toContain('Safety property');
+    expect(articleResult).not.toContain('secret_q=1');
+
+    ac.abort();
+
+    // 7. Zero pulled article content persisted in SQLite or logged
+    const tables = t.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+    for (const tbl of tables) {
+      const rows = t.db.prepare(`SELECT * FROM "${tbl.name}"`).all();
+      expect(JSON.stringify(rows), `table ${tbl.name}`).not.toContain(SECRET_ARTICLE_TEXT);
+    }
+    expect(logChunks.join('')).not.toContain(SECRET_ARTICLE_TEXT);
   });
 });

@@ -355,6 +355,47 @@
           </div>
         </div>
 
+        <!-- Open Browser Tabs Context Card -->
+        <div class="card">
+          <div class="card-hdr">
+            <span>Open Tabs Context</span>
+            <label class="toggle-line" style="font-size:11px">
+              <input id="open-tabs-toggle" type="checkbox" checked />
+              <span>Sync</span>
+            </label>
+          </div>
+          <div class="kv"><span>Tracked tabs</span><strong id="tabs-count">0</strong></div>
+          <div class="kv"><span>On-demand reader</span><span id="tabs-bridge">Offline</span></div>
+          <div class="row">
+            <button
+              id="btn-allow-all-sites"
+              type="button"
+              class="primary"
+              title="Allow PocketAgent AI to read any open website tab on demand"
+            >
+              Allow all sites
+            </button>
+            <button
+              id="btn-allow-this-site"
+              type="button"
+              title="Allow reading only the active tab's website"
+            >
+              Allow this site
+            </button>
+            <button
+              id="btn-revoke-all-sites"
+              type="button"
+              class="hidden"
+              title="Revoke all-websites read permission"
+            >
+              Revoke all
+            </button>
+            <button id="btn-refresh-tabs" type="button" class="tiny" title="Refresh synced open tabs list">
+              Refresh
+            </button>
+          </div>
+        </div>
+
         <!-- Audio Transcript & Question Detection Card -->
         <div class="card">
           <div class="card-hdr">

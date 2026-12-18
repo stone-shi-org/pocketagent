@@ -208,11 +208,98 @@ export const BrowserContextAudioStatus = z.object({
 });
 export type BrowserContextAudioStatus = z.infer<typeof BrowserContextAudioStatus>;
 
+// ---- Open browser tabs directory & on-demand webpage reading ----------------
+
+export const MAX_OPEN_BROWSER_TABS = 150;
+export const DEFAULT_TAB_READ_CHARS = 24_000;
+export const MAX_TAB_READ_CHARS = 48_000;
+
+export const OpenBrowserTabKind = z.enum(['coderpad', 'web']);
+export type OpenBrowserTabKind = z.infer<typeof OpenBrowserTabKind>;
+
+export const OpenBrowserTabSummary = z.object({
+  tabId: z.number().int().nonnegative(),
+  windowId: z.number().int().optional(),
+  title: z.string().max(300),
+  url: z.string().max(2048),
+  active: z.boolean().default(false),
+  audible: z.boolean().default(false),
+  kind: OpenBrowserTabKind.default('web'),
+  readable: z.boolean().default(false),
+  lastActiveAt: z.number().int().nonnegative().optional(),
+});
+export type OpenBrowserTabSummary = z.infer<typeof OpenBrowserTabSummary>;
+
+export const BrowserTabsSyncPayload = z.object({
+  tabs: z.array(OpenBrowserTabSummary).max(MAX_OPEN_BROWSER_TABS),
+  allSitesGranted: z.boolean().optional(),
+  syncedAt: z.number().int().nonnegative().optional(),
+});
+export type BrowserTabsSyncPayload = z.infer<typeof BrowserTabsSyncPayload>;
+
+export const BrowserTabsSyncResponse = z.object({
+  ok: z.literal(true),
+  tabCount: z.number().int().nonnegative(),
+  readableCount: z.number().int().nonnegative(),
+  updatedAt: z.number().int(),
+});
+export type BrowserTabsSyncResponse = z.infer<typeof BrowserTabsSyncResponse>;
+
+export const BrowserTabsStatusSummary = z.object({
+  totalCount: z.number().int().nonnegative(),
+  readableCount: z.number().int().nonnegative(),
+  allSitesGranted: z.boolean(),
+  commandBridgeOnline: z.boolean(),
+  updatedAt: z.number().int().nullable(),
+});
+export type BrowserTabsStatusSummary = z.infer<typeof BrowserTabsStatusSummary>;
+
+export const ExtensionCommandEvent = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('connected'),
+    serverTime: z.number().int(),
+  }),
+  z.object({
+    kind: z.literal('read_tab'),
+    requestId: z.string().min(1).max(128),
+    tabId: z.number().int().nonnegative(),
+    maxChars: z.number().int().min(500).max(MAX_TAB_READ_CHARS).default(DEFAULT_TAB_READ_CHARS),
+  }),
+  z.object({
+    kind: z.literal('refresh_tabs'),
+  }),
+  z.object({
+    kind: z.literal('reconnect'),
+  }),
+]);
+export type ExtensionCommandEvent = z.infer<typeof ExtensionCommandEvent>;
+
+export const BrowserTabReadResultPayload = z.object({
+  requestId: z.string().min(1).max(128),
+  tabId: z.number().int().nonnegative(),
+  ok: z.boolean(),
+  error: z.string().max(500).optional(),
+  title: z.string().max(300).optional(),
+  url: z.string().max(2048).optional(),
+  siteName: z.string().max(160).optional(),
+  byline: z.string().max(200).optional(),
+  description: z.string().max(600).optional(),
+  lang: z.string().max(32).optional(),
+  selection: z.string().max(8_000).optional(),
+  headings: z.array(z.string().max(200)).max(60).optional(),
+  content: z.string().max(MAX_TAB_READ_CHARS).optional(),
+  contentChars: z.number().int().nonnegative().optional(),
+  truncated: z.boolean().optional(),
+  extractionMode: z.enum(['article', 'main', 'body', 'coderpad']).optional(),
+});
+export type BrowserTabReadResultPayload = z.infer<typeof BrowserTabReadResultPayload>;
+
 export const BrowserContextStatusResponse = z.object({
   pairedCount: z.number().int().nonnegative(),
   coderpad: CoderPadStatusSummary.nullable(),
   audio: BrowserContextAudioStatus,
   questions: z.array(DetectedBrowserQuestion),
+  tabs: BrowserTabsStatusSummary.optional(),
 });
 export type BrowserContextStatusResponse = z.infer<typeof BrowserContextStatusResponse>;
 
@@ -263,6 +350,10 @@ export const BrowserContextSseEvent = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('coderpad_updated'),
     coderpad: CoderPadStatusSummary.nullable(),
+  }),
+  z.object({
+    kind: z.literal('tabs_updated'),
+    tabs: BrowserTabsStatusSummary,
   }),
   z.object({
     kind: z.literal('transcript_updated'),

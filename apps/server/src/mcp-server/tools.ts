@@ -1475,6 +1475,67 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       };
     },
   },
+  {
+    name: 'list_open_browser_tabs',
+    scope: 'read',
+    title: "List user's open Chrome browser tabs",
+    description:
+      "List the user's currently open Chrome browser tabs synced by the PocketAgent Browser Context Chrome extension (tab_id, title, query-stripped URL, active/audible state, readable flag, kind='coderpad' | 'web'). Call this first when asked about an open webpage, article, or browser tab, then call read_open_browser_tab(tab_id) to pull the chosen tab's content.",
+    input: {
+      query: z
+        .string()
+        .trim()
+        .max(200)
+        .optional()
+        .describe('Optional case-insensitive substring filter against tab title, URL, or host.'),
+      readable_only: z
+        .boolean()
+        .optional()
+        .describe('If true, only return tabs currently readable by the extension.'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const query =
+        typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const readableOnly = args.readable_only === true;
+      const res = deps.pocket.pageWatch.listOpenBrowserTabsForAi({ query, readableOnly });
+      return {
+        hasTabs: res.hasTabs,
+        tabs: res.text,
+      };
+    },
+  },
+  {
+    name: 'read_open_browser_tab',
+    scope: 'read',
+    title: 'Read content of an open Chrome browser tab',
+    description:
+      "Pull the live readable content (article/main body text, headings, code blocks, metadata, and any highlighted selection) from an open Chrome tab by tab_id (from list_open_browser_tabs) via the PocketAgent Browser Context extension. Read-only, on-demand, and nonce-fenced. For CoderPad.io tabs (kind='coderpad'), returns the rich live CoderPad snapshot when available.",
+    input: {
+      tab_id: z
+        .number()
+        .int()
+        .nonnegative()
+        .describe('The Chrome tab_id returned by list_open_browser_tabs.'),
+      max_chars: z
+        .number()
+        .int()
+        .min(500)
+        .max(48_000)
+        .optional()
+        .describe('Optional max content characters to return (default 24000, max 48000).'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const tabId = Number(args.tab_id);
+      const maxChars = typeof args.max_chars === 'number' ? args.max_chars : undefined;
+      const res = await deps.pocket.pageWatch.readOpenBrowserTabForAi({ tabId, maxChars });
+      return {
+        ok: res.ok,
+        content: res.text,
+      };
+    },
+  },
 
   // ---- attachments (PA-137) -------------------------------------------------
   {

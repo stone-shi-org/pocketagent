@@ -37,6 +37,11 @@ export interface WatchStatus {
   voiceEnabled: boolean;
   coderpadSyncEnabled: boolean;
   coderpad: CoderPadTelemetry;
+  openTabsSyncEnabled: boolean;
+  openTabsCount: number;
+  readableTabsCount: number;
+  allSitesGranted: boolean;
+  commandBridgeOnline: boolean;
   /** Primary (first) captured audio tab. */
   audioTabId: number | null;
   audioTabTitle: string | null;
@@ -79,6 +84,9 @@ export type ExtensionMessage =
   | { type: 'UNPAIR_EXTENSION' }
   | { type: 'FETCH_CONFIG' }
   | { type: 'SET_CODERPAD_SYNC_ENABLED'; enabled: boolean }
+  | { type: 'SET_OPEN_TABS_SYNC_ENABLED'; enabled: boolean }
+  | { type: 'REFRESH_OPEN_TABS' }
+  | { type: 'PERMISSIONS_CHANGED' }
   | { type: 'CODERPAD_SYNC_SNAPSHOT'; payload: CoderPadSyncPayload }
   | { type: 'CODERPAD_FORCE_SYNC_ALL' }
   | { type: 'CODERPAD_SCAN_PROJECT_FILES_ALL' }

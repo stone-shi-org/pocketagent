@@ -816,7 +816,7 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           <SectionCard
             title="Browser Context & Audio Bridge (Chrome extension)"
             icon="eye"
-            desc="Pair the Chrome extension to share live CoderPad.io code and optional tab/mic audio transcripts with Pocket Agent."
+            desc="Pair the Chrome extension to let AI read open websites on demand, inspect live CoderPad.io code, and transcribe optional tab/mic audio."
           >
             <PageWatchSection onApiError={onApiError} />
           </SectionCard>

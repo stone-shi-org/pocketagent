@@ -110,17 +110,22 @@ export function PageWatchSection({ onApiError }: Props): JSX.Element {
   }
 
   const coderpad = contextStatus?.coderpad ?? null;
+  const tabs = contextStatus?.tabs ?? null;
   const audio = contextStatus?.audio ?? null;
   const questionCount = contextStatus?.questions.length ?? 0;
   const hasCachedContext = Boolean(
-    coderpad?.connected || (audio && audio.utteranceCount > 0) || questionCount > 0,
+    coderpad?.connected ||
+      (tabs && tabs.totalCount > 0) ||
+      (audio && audio.utteranceCount > 0) ||
+      questionCount > 0,
   );
 
   return (
     <>
       <p className="transport-hint" style={{ marginBottom: 10 }}>
-        Pair the PocketAgent Chrome extension to sync live CoderPad.io workspaces and optional tab/mic
-        audio transcripts into PocketAgent AI. Extension tokens (<code>pax_…</code>) work only on{' '}
+        Pair the PocketAgent Chrome extension to let Pocket Agent and MCP coding agents read open
+        Chrome tabs on demand, inspect live CoderPad.io workspaces, and access optional tab/mic
+        audio transcripts. Extension tokens (<code>pax_…</code>) work only on{' '}
         <code>/api/page-watch/*</code> from the pinned extension ID, and captured context is kept in
         memory only.
       </p>
@@ -240,8 +245,9 @@ export function PageWatchSection({ onApiError }: Props): JSX.Element {
           <div>
             <strong className="settings-row-label">Live Browser Context (in-memory)</strong>
             <p className="transport-hint">
-              Available to Pocket Agent chats and MCP clients via <code>get_coderpad_snapshot</code> and{' '}
-              <code>get_live_audio_transcript</code>.
+              Available to Pocket Agent chats and MCP clients via{' '}
+              <code>list_open_browser_tabs</code>, <code>read_open_browser_tab</code>,{' '}
+              <code>get_coderpad_snapshot</code>, and <code>get_live_audio_transcript</code>.
             </p>
           </div>
           <div className="browser-context-status-actions">
@@ -278,6 +284,22 @@ export function PageWatchSection({ onApiError }: Props): JSX.Element {
               </span>
             ) : (
               <span className="browser-context-status-val">Not connected</span>
+            )}
+          </div>
+          <div className="browser-context-status-item">
+            <span className="browser-context-status-key">Open Chrome tabs</span>
+            {tabs && tabs.totalCount > 0 ? (
+              <span
+                className={`browser-context-status-val${tabs.commandBridgeOnline ? ' is-live' : ''}`}
+              >
+                {tabs.totalCount} synced · {tabs.readableCount} readable ·{' '}
+                {tabs.commandBridgeOnline ? 'reader online' : 'reader offline'}
+                {tabs.updatedAt ? ` · ${formatAgeShort(tabs.updatedAt)}` : ''}
+              </span>
+            ) : (
+              <span className="browser-context-status-val">
+                {tabs?.commandBridgeOnline ? 'Reader online (no external tabs)' : 'Not synced'}
+              </span>
             )}
           </div>
           <div className="browser-context-status-item">

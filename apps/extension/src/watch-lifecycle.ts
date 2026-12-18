@@ -2,10 +2,14 @@ import {
   BrowserContextAudioUploadResponse,
   BrowserContextConfigResponse,
   BrowserContextQuestionListResponse,
+  BrowserTabsSyncResponse,
   CoderPadSyncResponse,
   ExchangePageWatchPairingCodeResponse,
+  ExtensionCommandEvent,
+  type BrowserTabReadResultPayload,
   type CoderPadSyncPayload,
   type DetectedBrowserQuestion,
+  type OpenBrowserTabSummary,
 } from '@pocketagent/protocol';
 import type {
   AudioTabSummary,
@@ -45,6 +49,7 @@ export interface TabUpdateInfo {
   status?: 'loading' | 'complete' | 'unloaded';
   url?: string;
   title?: string;
+  audible?: boolean;
 }
 
 const STORAGE_KEYS = [
@@ -53,6 +58,7 @@ const STORAGE_KEYS = [
   'tokenPrefix',
   'tokenLabel',
   'coderpadSyncEnabled',
+  'openTabsSyncEnabled',
   'detectQuestions',
   'detectMicQuestions',
 ] as const;
@@ -62,6 +68,7 @@ export interface TabSummary {
   url?: string;
   title?: string;
   active?: boolean;
+  audible?: boolean;
   windowId?: number;
 }
 
@@ -77,6 +84,11 @@ export interface ExtensionRuntimeHost {
   broadcastStatus(status: WatchStatus): void;
   queryActiveTab(explicitTabId?: number): Promise<TabSummary | null>;
   queryTabs?(filter: { url?: string | string[] }): Promise<TabSummary[]>;
+  hasOriginPermission?(originPattern: string): Promise<boolean>;
+  readTabContent?(
+    tabId: number,
+    maxChars: number,
+  ): Promise<Omit<BrowserTabReadResultPayload, 'requestId'>>;
   focusTab?(tabId: number, windowId?: number): Promise<void>;
   openTab?(url: string): Promise<void>;
   sendTabMessage<T = unknown>(
@@ -138,6 +150,13 @@ export class PageWatchController {
   private hydrated = false;
   private hydratePromise: Promise<void> | null = null;
   private audioSeq = 0;
+  private tabSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastTabSyncFingerprint = '';
+  private readonly tabLastActiveAt = new Map<number, number>();
+  private commandStreamAbort: AbortController | null = null;
+  private commandStreamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private commandStreamReconnectAttempt = 0;
+  private commandStreamActive = false;
 
   private readonly status: WatchStatus = {
     paired: false,
@@ -155,6 +174,11 @@ export class PageWatchController {
       projectFilesCount: 0,
       totalSyncs: 0,
     },
+    openTabsSyncEnabled: true,
+    openTabsCount: 0,
+    readableTabsCount: 0,
+    allSitesGranted: false,
+    commandBridgeOnline: false,
     audioTabId: null,
     audioTabTitle: null,
     audioTabUrl: null,
@@ -424,6 +448,9 @@ export class PageWatchController {
       if (typeof stored['coderpadSyncEnabled'] === 'boolean') {
         this.status.coderpadSyncEnabled = stored['coderpadSyncEnabled'];
       }
+      if (typeof stored['openTabsSyncEnabled'] === 'boolean') {
+        this.status.openTabsSyncEnabled = stored['openTabsSyncEnabled'];
+      }
       if (typeof stored['detectQuestions'] === 'boolean') {
         this.status.detectQuestions = stored['detectQuestions'];
       }
@@ -453,6 +480,10 @@ export class PageWatchController {
     }
 
     await this.reconcileCaptureStateInternal(clearedUnpairedTabs);
+    if (this.paxToken && this.status.paired && this.status.openTabsSyncEnabled) {
+      this.ensureCommandStream();
+      void this.syncOpenTabs(true).catch(() => {});
+    }
   }
 
   async detectPaTab(): Promise<DetectedPaTabInfo | null> {
@@ -532,11 +563,20 @@ export class PageWatchController {
   }
 
   private async teardownForRevocation(reason?: string): Promise<void> {
+    this.stopCommandStream();
+    if (this.tabSyncTimer) {
+      clearTimeout(this.tabSyncTimer);
+      this.tabSyncTimer = null;
+    }
+    this.lastTabSyncFingerprint = '';
     const audioTabIds = this.status.audioTabs.map((t) => t.tabId);
     this.paxToken = null;
     this.status.paired = false;
     this.status.tokenPrefix = null;
     this.status.tokenLabel = null;
+    this.status.openTabsCount = 0;
+    this.status.readableTabsCount = 0;
+    this.status.commandBridgeOnline = false;
     this.status.audioTabs = [];
     this.status.micEnabled = false;
     this.status.detectedQuestions = [];
@@ -666,6 +706,10 @@ export class PageWatchController {
     await this.updateGlobalAndTabBadges();
     await this.notifyCoderPadTabs();
     await this.detectPaTab().catch(() => null);
+    if (this.status.openTabsSyncEnabled) {
+      this.ensureCommandStream();
+      void this.syncOpenTabs(true).catch(() => {});
+    }
     this.broadcastStatus();
     return { ok: true };
   }
@@ -1202,12 +1246,45 @@ export class PageWatchController {
     return { ok: true };
   }
 
+  async handleTabActivated(tabId: number): Promise<void> {
+    await this.ensureHydrated();
+    this.tabLastActiveAt.set(tabId, this.now());
+    if (this.paxToken && this.status.paired && this.status.openTabsSyncEnabled) {
+      this.ensureCommandStream();
+      this.scheduleOpenTabsSync(250);
+    }
+  }
+
+  async handleTabCreated(tab?: TabSummary): Promise<void> {
+    await this.ensureHydrated();
+    if (tab?.id !== undefined) {
+      this.tabLastActiveAt.set(tab.id, this.now());
+    }
+    if (this.paxToken && this.status.paired && this.status.openTabsSyncEnabled) {
+      this.ensureCommandStream();
+      this.scheduleOpenTabsSync(400);
+    }
+  }
+
   async handleTabUpdated(
     tabId: number,
     changeInfo: TabUpdateInfo,
     tab?: TabSummary,
   ): Promise<void> {
     await this.ensureHydrated();
+    if (
+      this.paxToken &&
+      this.status.paired &&
+      this.status.openTabsSyncEnabled &&
+      (changeInfo.status === 'complete' ||
+        changeInfo.url !== undefined ||
+        changeInfo.title !== undefined ||
+        changeInfo.audible !== undefined)
+    ) {
+      this.ensureCommandStream();
+      this.scheduleOpenTabsSync(450);
+    }
+
     const audioTab = this.status.audioTabs.find((t) => t.tabId === tabId);
     if (!audioTab) return;
 
@@ -1234,8 +1311,340 @@ export class PageWatchController {
 
   async handleTabRemoved(tabId: number): Promise<void> {
     await this.ensureHydrated();
+    this.tabLastActiveAt.delete(tabId);
+    if (this.paxToken && this.status.paired && this.status.openTabsSyncEnabled) {
+      this.scheduleOpenTabsSync(300);
+    }
     const matchesAudio = this.status.audioTabs.some((t) => t.tabId === tabId);
     if (!matchesAudio) return;
     await this.stopTabAudio(tabId);
+  }
+
+  // ---- Open browser tabs directory & on-demand read command bridge ----------
+
+  async setOpenTabsSyncEnabled(enabled: boolean): Promise<{ ok: true; enabled: boolean }> {
+    await this.ensureHydrated();
+    this.status.openTabsSyncEnabled = enabled;
+    await this.host.storageSet({ openTabsSyncEnabled: enabled }).catch(() => {});
+    if (enabled && this.paxToken && this.status.paired) {
+      this.ensureCommandStream();
+      await this.syncOpenTabs(true);
+    } else {
+      this.stopCommandStream();
+      this.status.openTabsCount = 0;
+      this.status.readableTabsCount = 0;
+      this.lastTabSyncFingerprint = '';
+      if (this.paxToken && this.status.paired) {
+        await this.apiFetch('/api/page-watch/tabs/sync', {
+          method: 'POST',
+          body: { tabs: [], allSitesGranted: this.status.allSitesGranted },
+        }).catch(() => {});
+      }
+    }
+    this.broadcastStatus();
+    return { ok: true, enabled };
+  }
+
+  scheduleOpenTabsSync(delayMs = 400): void {
+    if (!this.paxToken || !this.status.paired || !this.status.openTabsSyncEnabled) return;
+    if (this.tabSyncTimer) clearTimeout(this.tabSyncTimer);
+    this.tabSyncTimer = setTimeout(() => {
+      this.tabSyncTimer = null;
+      void this.syncOpenTabs(false).catch(() => {});
+    }, delayMs);
+  }
+
+  async syncOpenTabs(force = false): Promise<{ ok: boolean; tabCount: number; readableCount: number }> {
+    await this.ensureHydrated();
+    if (!this.paxToken || !this.status.paired || !this.status.openTabsSyncEnabled) {
+      return { ok: false, tabCount: 0, readableCount: 0 };
+    }
+    if (!this.host.queryTabs) {
+      return { ok: false, tabCount: 0, readableCount: 0 };
+    }
+
+    const allSitesGranted = this.host.hasOriginPermission
+      ? await this.host.hasOriginPermission('https://*/*').catch(() => false)
+      : false;
+    this.status.allSitesGranted = allSitesGranted;
+
+    let serverOrigin: string | null = null;
+    try {
+      serverOrigin = new URL(this.status.serverUrl).origin;
+    } catch {
+      serverOrigin = null;
+    }
+
+    const rawTabs = await this.host.queryTabs({}).catch(() => [] as TabSummary[]);
+    const now = this.now();
+    const summaries: OpenBrowserTabSummary[] = [];
+
+    for (const tab of rawTabs) {
+      if (typeof tab.id !== 'number' || typeof tab.url !== 'string') continue;
+      let parsed: URL;
+      try {
+        parsed = new URL(tab.url);
+      } catch {
+        continue;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      // Exclude PocketAgent's own tabs so the tab list stays focused on external pages.
+      if (serverOrigin && parsed.origin === serverOrigin) continue;
+
+      const host = parsed.hostname.toLowerCase();
+      const kind = host === 'app.coderpad.io' ? 'coderpad' : 'web';
+      let readable = kind === 'coderpad' || allSitesGranted;
+      if (!readable && this.host.hasOriginPermission) {
+        readable = await this.host.hasOriginPermission(`${parsed.origin}/*`).catch(() => false);
+      }
+      if (tab.active) {
+        this.tabLastActiveAt.set(tab.id, now);
+      }
+      const cleanUrl = `${parsed.origin}${parsed.pathname}`.slice(0, 2048);
+      summaries.push({
+        tabId: tab.id,
+        ...(typeof tab.windowId === 'number' ? { windowId: tab.windowId } : {}),
+        title: (tab.title ?? host).trim().slice(0, 300) || host,
+        url: cleanUrl,
+        active: Boolean(tab.active),
+        audible: Boolean(tab.audible),
+        kind,
+        readable,
+        lastActiveAt: this.tabLastActiveAt.get(tab.id) ?? now,
+      });
+      if (summaries.length >= 150) break;
+    }
+
+    const readableCount = summaries.filter((t) => t.readable).length;
+    this.status.openTabsCount = summaries.length;
+    this.status.readableTabsCount = readableCount;
+
+    const fingerprint = JSON.stringify({
+      allSitesGranted,
+      tabs: summaries.map((t) => [t.tabId, t.title, t.url, t.active, t.audible, t.kind, t.readable]),
+    });
+    if (!force && fingerprint === this.lastTabSyncFingerprint) {
+      return { ok: true, tabCount: summaries.length, readableCount };
+    }
+
+    const res = await this.apiFetch('/api/page-watch/tabs/sync', {
+      method: 'POST',
+      body: { tabs: summaries, allSitesGranted, syncedAt: now },
+    });
+    if (!res.ok) {
+      this.broadcastStatus();
+      return { ok: false, tabCount: summaries.length, readableCount };
+    }
+    const parsed = BrowserTabsSyncResponse.safeParse(res.json);
+    if (parsed.success) {
+      this.lastTabSyncFingerprint = fingerprint;
+      this.status.openTabsCount = parsed.data.tabCount;
+      this.status.readableTabsCount = parsed.data.readableCount;
+    }
+    this.broadcastStatus();
+    return { ok: true, tabCount: this.status.openTabsCount, readableCount: this.status.readableTabsCount };
+  }
+
+  async handleKeepaliveAlarm(): Promise<void> {
+    await this.ensureHydrated();
+    if (!this.paxToken || !this.status.paired || !this.status.openTabsSyncEnabled) return;
+    this.ensureCommandStream();
+    await this.syncOpenTabs(false);
+  }
+
+  ensureCommandStream(): void {
+    if (!this.paxToken || !this.status.paired || !this.status.openTabsSyncEnabled) return;
+    if (!this.host.readTabContent) return;
+    if (this.commandStreamActive) return;
+
+    if (this.commandStreamReconnectTimer) {
+      clearTimeout(this.commandStreamReconnectTimer);
+      this.commandStreamReconnectTimer = null;
+    }
+    this.commandStreamActive = true;
+    const ac = new AbortController();
+    this.commandStreamAbort = ac;
+    void this.runCommandStreamLoop(ac);
+  }
+
+  stopCommandStream(): void {
+    this.commandStreamActive = false;
+    if (this.commandStreamReconnectTimer) {
+      clearTimeout(this.commandStreamReconnectTimer);
+      this.commandStreamReconnectTimer = null;
+    }
+    if (this.commandStreamAbort) {
+      this.commandStreamAbort.abort();
+      this.commandStreamAbort = null;
+    }
+    if (this.status.commandBridgeOnline) {
+      this.status.commandBridgeOnline = false;
+      this.broadcastStatus();
+    }
+  }
+
+  private scheduleCommandStreamReconnect(delayMs: number): void {
+    if (!this.paxToken || !this.status.paired || !this.status.openTabsSyncEnabled) return;
+    if (this.commandStreamReconnectTimer) clearTimeout(this.commandStreamReconnectTimer);
+    this.commandStreamReconnectTimer = setTimeout(() => {
+      this.commandStreamReconnectTimer = null;
+      this.ensureCommandStream();
+    }, delayMs);
+  }
+
+  private async runCommandStreamLoop(ac: AbortController): Promise<void> {
+    const token = this.paxToken;
+    if (!token) {
+      this.commandStreamActive = false;
+      return;
+    }
+    const url = `${this.normalizeServerUrl(this.status.serverUrl)}/api/page-watch/commands`;
+    let immediateReconnect = false;
+    let shouldReconnect = true;
+
+    try {
+      const res = await this.host.fetch(url, {
+        method: 'GET',
+        mode: 'cors',
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'text/event-stream',
+        },
+        signal: ac.signal,
+      });
+
+      if (res.status === 401) {
+        shouldReconnect = false;
+        await this.teardownForRevocation(
+          'Extension token was revoked or rejected — capture stopped. Pair again in Settings.',
+        );
+        return;
+      }
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        if (res.status === 404 || !contentType.includes('text/event-stream')) {
+          shouldReconnect = false;
+        }
+        return;
+      }
+
+      this.commandStreamReconnectAttempt = 0;
+      if (!this.status.commandBridgeOnline) {
+        this.status.commandBridgeOnline = true;
+        this.broadcastStatus();
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let boundary = buf.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buf.slice(0, boundary).trim();
+          buf = buf.slice(boundary + 2);
+          if (frame && !frame.startsWith(':')) {
+            const dataLine = frame
+              .split('\n')
+              .filter((l) => l.startsWith('data:'))
+              .map((l) => l.slice(5).trim())
+              .join('\n');
+            if (dataLine) {
+              try {
+                const parsed = ExtensionCommandEvent.safeParse(JSON.parse(dataLine));
+                if (parsed.success) {
+                  if (parsed.data.kind === 'reconnect') {
+                    immediateReconnect = true;
+                  } else if (parsed.data.kind === 'refresh_tabs') {
+                    void this.syncOpenTabs(true).catch(() => {});
+                  } else if (parsed.data.kind === 'read_tab') {
+                    void this.executeReadTabCommand(
+                      parsed.data.requestId,
+                      parsed.data.tabId,
+                      parsed.data.maxChars,
+                    );
+                  }
+                }
+              } catch {
+                // Ignore malformed SSE frames.
+              }
+            }
+          }
+          boundary = buf.indexOf('\n\n');
+        }
+      }
+    } catch {
+      // Aborted or transient network disconnect — handled below.
+    } finally {
+      if (this.commandStreamAbort === ac) {
+        this.commandStreamAbort = null;
+      }
+      this.commandStreamActive = false;
+      if (!immediateReconnect && this.status.commandBridgeOnline) {
+        this.status.commandBridgeOnline = false;
+        this.broadcastStatus();
+      }
+      if (
+        shouldReconnect &&
+        !ac.signal.aborted &&
+        this.paxToken &&
+        this.status.paired &&
+        this.status.openTabsSyncEnabled
+      ) {
+        if (immediateReconnect) {
+          this.scheduleCommandStreamReconnect(50);
+        } else {
+          const backoff = [1_000, 2_000, 4_000, 8_000, 15_000];
+          const delay =
+            backoff[Math.min(this.commandStreamReconnectAttempt, backoff.length - 1)] ?? 15_000;
+          this.commandStreamReconnectAttempt += 1;
+          this.scheduleCommandStreamReconnect(delay);
+        }
+      }
+    }
+  }
+
+  private async executeReadTabCommand(
+    requestId: string,
+    tabId: number,
+    maxChars: number,
+  ): Promise<void> {
+    let payload: BrowserTabReadResultPayload;
+    if (!this.host.readTabContent) {
+      payload = {
+        requestId,
+        tabId,
+        ok: false,
+        error: 'Tab reading is unavailable in this extension host.',
+      };
+    } else {
+      try {
+        const extracted = await this.host.readTabContent(tabId, maxChars);
+        payload = {
+          requestId,
+          ...extracted,
+          tabId,
+        };
+      } catch (err) {
+        payload = {
+          requestId,
+          tabId,
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not read this tab (grant website permission in the PocketAgent extension popup).',
+        };
+      }
+    }
+
+    await this.apiFetch('/api/page-watch/tabs/read-result', {
+      method: 'POST',
+      body: payload,
+    }).catch(() => {});
   }
 }

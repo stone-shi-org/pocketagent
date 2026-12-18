@@ -50,6 +50,24 @@ declare namespace chrome {
   namespace permissions {
     function contains(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
     function request(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+    function remove(permissions: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+    const onAdded: {
+      addListener(callback: (permissions: { origins?: string[]; permissions?: string[] }) => void): void;
+    };
+    const onRemoved: {
+      addListener(callback: (permissions: { origins?: string[]; permissions?: string[] }) => void): void;
+    };
+  }
+
+  namespace alarms {
+    interface Alarm {
+      name: string;
+    }
+    function create(name: string, alarmInfo: { periodInMinutes?: number; delayInMinutes?: number }): void;
+    function clear(name: string): Promise<boolean>;
+    const onAlarm: {
+      addListener(callback: (alarm: Alarm) => void): void;
+    };
   }
 
   namespace windows {
@@ -62,12 +80,18 @@ declare namespace chrome {
       url?: string;
       title?: string;
       active?: boolean;
+      audible?: boolean;
       windowId?: number;
     }
     interface TabChangeInfo {
       status?: 'loading' | 'complete' | 'unloaded';
       url?: string;
       title?: string;
+      audible?: boolean;
+    }
+    interface TabActiveInfo {
+      tabId: number;
+      windowId: number;
     }
     function query(queryInfo: {
       active?: boolean;
@@ -81,6 +105,12 @@ declare namespace chrome {
       message: unknown,
       options?: { frameId?: number },
     ): Promise<T>;
+    const onCreated: {
+      addListener(callback: (tab: Tab) => void): void;
+    };
+    const onActivated: {
+      addListener(callback: (activeInfo: TabActiveInfo) => void): void;
+    };
     const onRemoved: {
       addListener(callback: (tabId: number) => void): void;
     };
@@ -94,10 +124,11 @@ declare namespace chrome {
       frameId: number;
       result?: T;
     }
-    function executeScript<T = unknown>(injection: {
+    function executeScript<T = unknown, A extends unknown[] = []>(injection: {
       target: { tabId: number; allFrames?: boolean; frameIds?: number[] };
       files?: string[];
-      func?: () => T | Promise<T>;
+      func?: (...args: A) => T | Promise<T>;
+      args?: A;
     }): Promise<Array<InjectionResult<T>>>;
   }
 

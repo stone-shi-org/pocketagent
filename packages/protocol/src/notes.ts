@@ -630,6 +630,8 @@ export const NOTES_MCP_TOOL_NAMES = [
   'render_ink_page',
   'get_coderpad_snapshot',
   'get_live_audio_transcript',
+  'list_open_browser_tabs',
+  'read_open_browser_tab',
 ] as const;
 export type NotesMcpToolName = (typeof NOTES_MCP_TOOL_NAMES)[number];
 

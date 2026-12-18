@@ -1,5 +1,6 @@
 import { CoderPadSyncPayload } from '@pocketagent/protocol';
 import type { ExtensionMessage } from './messages.js';
+import { extractReadablePageInTab } from './page-reader.js';
 import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 
 /**
@@ -20,6 +21,7 @@ import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
 
 const OFFSCREEN_PATH = 'offscreen.html';
 const CAPTURE_TAB_AUDIO_MENU_ID = 'pocketagent-capture-tab-audio';
+const COMMAND_KEEPALIVE_ALARM = 'pocketagent-command-bridge-keepalive';
 
 export function registerBackgroundServiceWorker(
   chromeApi: typeof chrome = chrome,
@@ -119,8 +121,44 @@ export function registerBackgroundServiceWorker(
         url: t.url,
         title: t.title,
         active: t.active,
+        audible: t.audible,
         windowId: t.windowId,
       }));
+    },
+    hasOriginPermission: async (originPattern) => {
+      try {
+        return (await chromeApi.permissions?.contains?.({ origins: [originPattern] })) === true;
+      } catch {
+        return false;
+      }
+    },
+    readTabContent: async (tabId, maxChars) => {
+      if (!chromeApi.scripting?.executeScript) {
+        return { tabId, ok: false, error: 'Scripting API unavailable.' };
+      }
+      try {
+        const results = await chromeApi.scripting.executeScript({
+          target: { tabId },
+          func: extractReadablePageInTab,
+          args: [maxChars],
+        });
+        const first = results?.[0]?.result;
+        if (!first) {
+          return { tabId, ok: false, error: 'No readable content returned from tab.' };
+        }
+        return { tabId, ...first };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cannot access|missing host permission|not allowed/i.test(msg)) {
+          return {
+            tabId,
+            ok: false,
+            error:
+              'Extension does not have host permission to read this website. Click "Allow all websites" or "Allow this site" in the PocketAgent Browser Context extension popup.',
+          };
+        }
+        return { tabId, ok: false, error: msg || 'Failed to read tab.' };
+      }
     },
     focusTab: async (tabId, windowId) => {
       if (typeof windowId === 'number' && chromeApi.windows?.update) {
@@ -179,6 +217,25 @@ export function registerBackgroundServiceWorker(
     }
   });
 
+  chromeApi.tabs.onCreated?.addListener((tab) => {
+    void controller.handleTabCreated(
+      tab
+        ? {
+            id: tab.id,
+            url: tab.url,
+            title: tab.title,
+            active: tab.active,
+            audible: tab.audible,
+            windowId: tab.windowId,
+          }
+        : undefined,
+    );
+  });
+
+  chromeApi.tabs.onActivated?.addListener((info) => {
+    void controller.handleTabActivated(info.tabId);
+  });
+
   chromeApi.tabs.onRemoved.addListener((tabId) => {
     void controller.handleTabRemoved(tabId);
   });
@@ -190,10 +247,38 @@ export function registerBackgroundServiceWorker(
         status: changeInfo.status,
         url: changeInfo.url,
         title: changeInfo.title,
+        audible: changeInfo.audible,
       },
-      tab ? { id: tab.id, url: tab.url, title: tab.title } : undefined,
+      tab
+        ? {
+            id: tab.id,
+            url: tab.url,
+            title: tab.title,
+            active: tab.active,
+            audible: tab.audible,
+            windowId: tab.windowId,
+          }
+        : undefined,
     );
   });
+
+  chromeApi.permissions?.onAdded?.addListener(() => {
+    void controller.syncOpenTabs(true);
+  });
+  chromeApi.permissions?.onRemoved?.addListener(() => {
+    void controller.syncOpenTabs(true);
+  });
+
+  try {
+    chromeApi.alarms?.create?.(COMMAND_KEEPALIVE_ALARM, { periodInMinutes: 1 });
+    chromeApi.alarms?.onAlarm?.addListener((alarm) => {
+      if (alarm.name === COMMAND_KEEPALIVE_ALARM) {
+        void controller.handleKeepaliveAlarm();
+      }
+    });
+  } catch {
+    // Alarms unavailable in unit tests.
+  }
 
   chromeApi.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
     const msg = raw as ExtensionMessage | undefined;
@@ -214,6 +299,15 @@ export function registerBackgroundServiceWorker(
         return true;
       case 'SET_CODERPAD_SYNC_ENABLED':
         void controller.setCoderPadSyncEnabled(msg.enabled).then(sendResponse);
+        return true;
+      case 'SET_OPEN_TABS_SYNC_ENABLED':
+        void controller.setOpenTabsSyncEnabled(msg.enabled).then(sendResponse);
+        return true;
+      case 'REFRESH_OPEN_TABS':
+        void controller.syncOpenTabs(true).then(sendResponse);
+        return true;
+      case 'PERMISSIONS_CHANGED':
+        void controller.syncOpenTabs(true).then(sendResponse);
         return true;
       case 'CODERPAD_SYNC_SNAPSHOT': {
         const parsed = CoderPadSyncPayload.safeParse(msg.payload);

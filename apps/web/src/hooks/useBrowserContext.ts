@@ -3,6 +3,7 @@ import type {
   BrowserContextAudioStatus,
   BrowserContextSseEvent,
   BrowserContextStatusResponse,
+  BrowserTabsStatusSummary,
   CoderPadStatusSummary,
   DetectedBrowserQuestion,
 } from '@pocketagent/protocol';
@@ -20,6 +21,7 @@ export interface PendingBrowserAnswerRequest {
 export interface UseBrowserContextResult {
   status: BrowserContextStatusResponse | null;
   coderpad: CoderPadStatusSummary | null;
+  tabs: BrowserTabsStatusSummary | null;
   audio: BrowserContextAudioStatus | null;
   questions: readonly DetectedBrowserQuestion[];
   pendingAnswerRequest: PendingBrowserAnswerRequest | null;
@@ -124,6 +126,19 @@ export function useBrowserContext(options: {
                 },
           );
           break;
+        case 'tabs_updated':
+          setStatus((prev) =>
+            prev
+              ? { ...prev, tabs: event.tabs }
+              : {
+                  pairedCount: 0,
+                  coderpad: null,
+                  tabs: event.tabs,
+                  audio: { voiceEnabled: false, utteranceCount: 0, lastUtteranceAt: null },
+                  questions: [],
+                },
+          );
+          break;
         case 'transcript_updated':
           setStatus((prev) =>
             prev
@@ -170,6 +185,9 @@ export function useBrowserContext(options: {
               ? {
                   ...prev,
                   coderpad: null,
+                  tabs: prev.tabs
+                    ? { ...prev.tabs, totalCount: 0, readableCount: 0, updatedAt: null }
+                    : prev.tabs,
                   audio: {
                     ...prev.audio,
                     utteranceCount: 0,
@@ -268,6 +286,7 @@ export function useBrowserContext(options: {
   return {
     status,
     coderpad: status?.coderpad ?? null,
+    tabs: status?.tabs ?? null,
     audio: status?.audio ?? null,
     questions: status?.questions ?? [],
     pendingAnswerRequest,

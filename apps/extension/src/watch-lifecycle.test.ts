@@ -358,4 +358,135 @@ describe('PageWatchController (CoderPad bridge, audio capture, PA tab detection 
     expect(res.error).toContain('404');
     expect(res.error).toContain('update and restart');
   });
+
+  it('syncs open Chrome tabs excluding PocketAgent itself and executes on-demand read_tab commands over SSE', async () => {
+    const syncedPayloads: unknown[] = [];
+    const readResults: unknown[] = [];
+    const encoder = new TextEncoder();
+
+    const sseControl: { send?: (text: string) => void } = {};
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        sseControl.send = (text: string) => controller.enqueue(encoder.encode(text));
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ kind: 'connected', serverTime: 1000 })}\n\n`),
+        );
+      },
+    });
+
+    const storage = new Map<string, unknown>([
+      ['serverUrl', 'http://127.0.0.1:8787'],
+      ['paxToken', 'pax_tabscommandtoken1234567890'],
+      ['tokenPrefix', 'pax_tabscomm'],
+    ]);
+    const readCalls: Array<{ tabId: number; maxChars: number }> = [];
+
+    const controller = new PageWatchController({
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/page-watch/tabs/sync')) {
+          syncedPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
+          return jsonResponse({ ok: true, tabCount: 2, readableCount: 2, updatedAt: 2000 });
+        }
+        if (url.endsWith('/api/page-watch/commands')) {
+          return new Response(sseStream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        if (url.endsWith('/api/page-watch/tabs/read-result')) {
+          readResults.push(init?.body ? JSON.parse(String(init.body)) : null);
+          return jsonResponse({ ok: true, matched: true });
+        }
+        return jsonResponse({ ok: true });
+      },
+      storageGet: async (keys) => {
+        const out: Record<string, unknown> = {};
+        for (const k of keys) if (storage.has(k)) out[k] = storage.get(k);
+        return out;
+      },
+      storageSet: async (items) => {
+        for (const [k, v] of Object.entries(items)) storage.set(k, v);
+      },
+      storageRemove: async (keys) => {
+        for (const k of keys) storage.delete(k);
+      },
+      broadcastStatus: () => {},
+      queryActiveTab: async () => null,
+      queryTabs: async () => [
+        { id: 10, url: 'https://app.coderpad.io/PAD1?secret=1', title: 'CoderPad', active: false },
+        { id: 11, url: 'https://docs.example.com/raft?token=abc', title: 'Raft Docs', active: true },
+        { id: 12, url: 'http://127.0.0.1:8787/#/notes/v1', title: 'PocketAgent', active: false },
+        { id: 13, url: 'chrome://extensions/', title: 'Extensions', active: false },
+      ],
+      hasOriginPermission: async (origin) => origin === 'https://*/*',
+      readTabContent: async (tabId, maxChars) => {
+        readCalls.push({ tabId, maxChars });
+        return {
+          tabId,
+          ok: true,
+          title: 'Raft Docs',
+          url: 'https://docs.example.com/raft',
+          content: 'Raft consensus overview',
+          contentChars: 23,
+          truncated: false,
+          extractionMode: 'article',
+        };
+      },
+      sendTabMessage: async () => ({ ok: true }) as never,
+      setBadge: async () => {},
+      getTabCaptureStreamId: async () => 'stream-1',
+      ensureOffscreenDocument: async () => {},
+      closeOffscreenDocument: async () => {},
+      sendOffscreenMessage: async () => ({ ok: true }) as never,
+    });
+
+    await controller.ensureHydrated();
+    const syncRes = await controller.syncOpenTabs(true);
+    expect(syncRes).toEqual({ ok: true, tabCount: 2, readableCount: 2 });
+
+    const lastSynced = syncedPayloads.at(-1) as {
+      allSitesGranted: boolean;
+      tabs: Array<{ tabId: number; url: string; kind: string; readable: boolean }>;
+    };
+    expect(lastSynced.allSitesGranted).toBe(true);
+    // Excludes PocketAgent (12) and chrome:// (13), strips query strings
+    expect(lastSynced.tabs.map((t) => t.tabId)).toEqual([10, 11]);
+    expect(lastSynced.tabs[0]).toMatchObject({
+      tabId: 10,
+      url: 'https://app.coderpad.io/PAD1',
+      kind: 'coderpad',
+      readable: true,
+    });
+    expect(lastSynced.tabs[1]).toMatchObject({
+      tabId: 11,
+      url: 'https://docs.example.com/raft',
+      kind: 'web',
+      readable: true,
+    });
+
+    // Trigger on-demand read_tab over the SSE command stream
+    sseControl.send?.(
+      `data: ${JSON.stringify({
+        kind: 'read_tab',
+        requestId: 'req-42',
+        tabId: 11,
+        maxChars: 12000,
+      })}\n\n`,
+    );
+
+    // Wait briefly for async command handler to post read-result
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(readCalls).toEqual([{ tabId: 11, maxChars: 12000 }]);
+    expect(readResults).toHaveLength(1);
+    expect(readResults[0]).toMatchObject({
+      requestId: 'req-42',
+      tabId: 11,
+      ok: true,
+      content: 'Raft consensus overview',
+    });
+
+    controller.stopCommandStream();
+  });
 });
