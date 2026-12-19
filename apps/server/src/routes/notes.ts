@@ -22,6 +22,7 @@ import {
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteCompletionRequest,
+  NoteDictationCleanupRequest,
   NoteRenamePreviewRequest,
   NoteRenameRequest,
   NoteTranslateRequest,
@@ -46,7 +47,9 @@ import {
   VaultIconSvgBatchRequest,
   buildTranslateMessages,
   resolveEffectiveNoteAutocompleteMode,
+  resolveEffectiveNoteDictationCleanupMode,
   type NoteCompletionResponse,
+  type NoteDictationCleanupResponse,
   type NoteVaultListResponse,
   type RescanVaultResponse,
   type SetNotePinResponse,
@@ -78,7 +81,11 @@ import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
 import { SVG_ICON_CSP } from '../security-headers.js';
-import { readPlannerNoteAutocompleteMode } from '../planner/store.js';
+import {
+  readPlannerNoteAutocompleteMode,
+  readPlannerNoteDictationCleanupMode,
+} from '../planner/store.js';
+import { runNoteDictationCleanup } from '../notes/dictation-cleanup.js';
 import { auditConfigChange, refuseDisallowedPrincipal } from './shared.js';
 import { openSseStream } from './sse.js';
 
@@ -334,13 +341,16 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       typeof rawBody === 'object' &&
       (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
     if (
-      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      (parsed.data.noteAutocompleteMode !== undefined ||
+        parsed.data.noteDictationCleanupMode !== undefined ||
+        hasRawNoteContextLevel) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',
-          message: 'An MCP client cannot change note autocomplete settings on this host.',
+          message:
+            'An MCP client cannot change note autocomplete or dictation cleanup settings on this host.',
         },
       });
     }
@@ -1397,6 +1407,148 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         signal: abortController.signal,
       });
       return noStore(reply).send(result);
+    } finally {
+      request.raw.off('aborted', onAborted);
+      reply.raw.off('close', onClose);
+    }
+  });
+
+  // ---- PA-319 (Epic PA-315, Phase 3): Opt-in LLM cleanup for voice dictation ----
+  app.post('/api/notes/vaults/:id/dictation/cleanup', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Note dictation cleanup')) return reply;
+    const { id } = request.params as { id: string };
+    const ws = app.pocket.docWorkspaces.get(id);
+    if (!ws || ws.kind !== 'notes') {
+      return noStore(reply)
+        .code(404)
+        .send({ error: { code: 'not_found', message: 'Notes vault not found.' } });
+    }
+
+    const parsed = NoteDictationCleanupRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      // Never echo dictated text or context in validation errors.
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid dictation cleanup request.',
+        },
+      });
+    }
+
+    const body = parsed.data;
+    if (body.relPath !== undefined) {
+      try {
+        app.pocket.notesVaults.resolveExistingNotePath(id, body.relPath);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    }
+
+    const globalMode = readPlannerNoteDictationCleanupMode(app.pocket.db);
+    const vaultOverride = ws.noteDictationCleanupMode ?? 'inherit';
+    const isManual = body.manual === true || body.mode === 'manual';
+
+    // Vault-level 'off' is a strict privacy lockdown: refuse BOTH automatic and one-off manual calls.
+    if (vaultOverride === 'off') {
+      return noStore(reply).code(403).send({
+        error: {
+          code: 'dictation_cleanup_disabled',
+          message: 'Dictation LLM cleanup is locked off for this vault in Vault Settings.',
+        },
+      });
+    }
+
+    // Global 'off' + vault 'inherit' refuses automatic calls; allow explicit one-off manual invocation only.
+    const effectiveMode = resolveEffectiveNoteDictationCleanupMode(globalMode, vaultOverride);
+    if (effectiveMode === 'off' && !isManual) {
+      return noStore(reply).code(403).send({
+        error: {
+          code: 'dictation_cleanup_disabled',
+          message:
+            'Dictation LLM cleanup is turned off. Enable it in Settings or Vault Settings, or trigger manual Clean up.',
+        },
+      });
+    }
+
+    const target = app.pocket.plannerChats.resolveFastPromptTarget({
+      requireChatCapability: true,
+      retry: false,
+    });
+    if (!target) {
+      return noStore(reply).code(503).send({
+        error: {
+          code: 'not_configured',
+          message: 'No chat-capable AI model is configured in Settings → Providers & Models.',
+        },
+      });
+    }
+
+    const abortController = new AbortController();
+    const onAborted = (): void => abortController.abort();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    };
+    request.raw.on('aborted', onAborted);
+    reply.raw.on('close', onClose);
+
+    try {
+      const outcome = await runNoteDictationCleanup({
+        plannerChats: app.pocket.plannerChats,
+        target,
+        text: body.text,
+        ...(body.language !== undefined ? { language: body.language } : {}),
+        ...(body.sttHasPunctuation !== undefined
+          ? { sttHasPunctuation: body.sttHasPunctuation }
+          : {}),
+        ...(body.context !== undefined ? { context: body.context } : {}),
+        signal: abortController.signal,
+      });
+
+      // Privacy invariant: NEVER log dictated text, context, or cleaned output (ids, lengths, latency, model only).
+      request.log.info(
+        {
+          vaultId: id,
+          mode: body.mode ?? (isManual ? 'manual' : effectiveMode),
+          ...outcome.logMeta,
+        },
+        'note dictation cleanup completed',
+      );
+      return noStore(reply).send(outcome.response);
+    } catch {
+      if (abortController.signal.aborted) {
+        const abortedResponse: NoteDictationCleanupResponse = {
+          cleanedText: body.text,
+          changed: false,
+          skippedReason: 'aborted',
+          model: target.label || target.modelId,
+          latencyMs: null,
+        };
+        return noStore(reply).send(abortedResponse);
+      }
+      const contextLength =
+        (body.context?.noteTitle?.length ?? 0) +
+        (body.context?.activeHeading?.length ?? 0) +
+        (body.context?.precedingText?.length ?? 0) +
+        (body.context?.localTerms?.reduce((sum, t) => sum + t.length, 0) ?? 0);
+      request.log.warn(
+        {
+          vaultId: id,
+          inputLength: body.text.length,
+          contextLength,
+          modelId: target.modelId,
+        },
+        'note dictation cleanup failed',
+      );
+      const fallbackResponse: NoteDictationCleanupResponse = {
+        cleanedText: body.text,
+        changed: false,
+        skippedReason: 'model_error',
+        model: target.label || target.modelId,
+        latencyMs: null,
+      };
+      return noStore(reply).send(fallbackResponse);
     } finally {
       request.raw.off('aborted', onAborted);
       reply.raw.off('close', onClose);

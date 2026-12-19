@@ -19658,7 +19658,13 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   white-space: pre-wrap;
 }
 
-/* PA-318: Hands-free voice dictation anchor caret & muted inline partial preview */
+/* PA-318 / PA-319: Hands-free voice dictation anchor caret, muted partial preview & live pending-cleanup mark */
+.cm-notes-editor .cm-note-dictation-pending {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border-bottom: 1px dotted color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 2px;
+}
+
 .cm-notes-editor .cm-note-dictation-partial {
   color: var(--text-dim);
   opacity: 0.78;
@@ -31318,6 +31324,57 @@ mark.pa-ann-mark:focus-visible {
   cursor: not-allowed;
 }
 
+.notes-dictation-cleanup-select {
+  height: 24px;
+  padding: 0 18px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+
+.notes-dictation-cleanup-locked {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-elev) 70%, var(--bg));
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+
+.notes-dictation-cleanup-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.notes-dictation-cleaning-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+
 .notes-content-toolbar-dictation-row {
   display: flex;
   align-items: center;
@@ -31459,6 +31516,30 @@ mark.pa-ann-mark:focus-visible {
   background: color-mix(in srgb, var(--danger) 14%, var(--bg));
   border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border));
   color: var(--danger);
+}
+
+.notes-dictation-toast.is-cleanup {
+  margin-left: 0;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  color: var(--text);
+}
+
+.notes-dictation-toast-action {
+  border: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+}
+
+.notes-dictation-toast-action:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  text-decoration: underline;
 }
 
 .notes-dictation-toast-text {

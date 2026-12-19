@@ -776,6 +776,7 @@ describe('planner routes over HTTP', () => {
       voiceSttModelId: null,
       noteDictationSttModelId: null,
       noteDictationLanguage: '',
+      noteDictationCleanupMode: 'off',
       voiceTtsModelId: null,
       geminiLiveModelId: null,
       autocompleteModelId: null,

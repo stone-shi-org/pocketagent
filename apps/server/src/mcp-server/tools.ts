@@ -2238,11 +2238,12 @@ const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
   'noteAutocompleteContextLevel',
 ]);
 
-/** PA-316: note dictation model and language direct human voice audio, so MCP
+/** PA-316 / PA-319: note dictation model, language, and LLM cleanup mode direct human voice audio and note privacy, so MCP
     principals cannot change them. */
 const FORBIDDEN_NOTE_DICTATION_KEYS = new Set([
   'noteDictationSttModelId',
   'noteDictationLanguage',
+  'noteDictationCleanupMode',
 ]);
 
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {

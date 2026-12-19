@@ -348,4 +348,114 @@ describe('NoteContentToolbar', () => {
     expect(postStopErrorHtml).toContain('data-testid="notes-dictation-notice-row"');
     expect(postStopErrorHtml).toContain('Too many concurrent voice streams are active.');
   });
+
+  it('PA-319: renders cleanup mode override, vault off lockdown, manual Clean up button, cleaning status, and Undo toast', () => {
+    // 1. Idle in 'off' mode with uncleaned spans -> shows cleanup mode select + manual Clean up button
+    const manualHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        dictation={{
+          available: true,
+          active: false,
+          status: 'stopped',
+          level: 0,
+          modelLabel: 'Parakeet 120M',
+          transportLabel: 'Live Stream',
+          multilingual: false,
+          language: '',
+          onToggle: vi.fn(),
+          cleanupMode: 'off',
+          vaultCleanupLockedOff: false,
+          onChangeCleanupMode: vi.fn(),
+          canManualCleanup: true,
+          onManualCleanup: vi.fn(),
+        }}
+      />,
+    );
+    expect(manualHtml).toContain('data-testid="notes-toolbar-dictate-cleanup-mode"');
+    expect(manualHtml).toContain('data-testid="notes-toolbar-dictate-cleanup-btn"');
+    expect(manualHtml).toContain('Clean up');
+
+    // 2. Vault locked 'off' -> disables override and hides manual Clean up button
+    const lockedHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        dictation={{
+          available: true,
+          active: false,
+          status: 'stopped',
+          level: 0,
+          modelLabel: 'Parakeet 120M',
+          transportLabel: 'Live Stream',
+          multilingual: false,
+          language: '',
+          onToggle: vi.fn(),
+          cleanupMode: 'off',
+          vaultCleanupLockedOff: true,
+          onChangeCleanupMode: vi.fn(),
+          canManualCleanup: true,
+          onManualCleanup: vi.fn(),
+        }}
+      />,
+    );
+    expect(lockedHtml).toContain('data-vault-locked="true"');
+    expect(lockedHtml).toContain('Cleanup: Off (Vault)');
+    expect(lockedHtml).not.toContain('data-testid="notes-toolbar-dictate-cleanup-btn"');
+
+    // 3. Post-stop Undo toast + cleaning pill
+    const undoToastHtml = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        dictation={{
+          available: true,
+          active: false,
+          status: 'stopped',
+          level: 0,
+          modelLabel: 'Parakeet 120M',
+          transportLabel: 'Live Stream',
+          multilingual: false,
+          language: '',
+          onToggle: vi.fn(),
+          cleanupMode: 'on-stop',
+          onChangeCleanupMode: vi.fn(),
+          cleaning: true,
+          cleanupUndoNotice: 'Cleaned up dictation',
+          onUndoCleanup: vi.fn(),
+          onDismissCleanupUndo: vi.fn(),
+        }}
+      />,
+    );
+    expect(undoToastHtml).toContain('data-testid="notes-dictation-cleaning-pill"');
+    expect(undoToastHtml).toContain('data-testid="notes-dictation-cleanup-toast"');
+    expect(undoToastHtml).toContain('Cleaned up dictation');
+    expect(undoToastHtml).toContain('data-testid="notes-dictation-cleanup-undo-btn"');
+    expect(undoToastHtml).toContain('>Undo<');
+  });
 });

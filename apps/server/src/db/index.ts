@@ -668,6 +668,7 @@ export const DOC_WORKSPACES_DDL = `
     auto_approve_edits              INTEGER NOT NULL DEFAULT 0,
     handwriting_recognition_enabled INTEGER NOT NULL DEFAULT 0,
     note_autocomplete_mode          TEXT NOT NULL DEFAULT 'inherit',
+    note_dictation_cleanup_mode     TEXT NOT NULL DEFAULT 'inherit',
     inbox_dir                       TEXT NOT NULL DEFAULT 'inbox'
   );
 
@@ -3529,6 +3530,9 @@ export function openDatabase(databasePath: string): Db {
   }
   if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('note_autocomplete_mode')) {
     db.exec("ALTER TABLE doc_workspaces ADD COLUMN note_autocomplete_mode TEXT NOT NULL DEFAULT 'inherit'");
+  }
+  if (docWorkspaceColumns.size > 0 && !docWorkspaceColumns.has('note_dictation_cleanup_mode')) {
+    db.exec("ALTER TABLE doc_workspaces ADD COLUMN note_dictation_cleanup_mode TEXT NOT NULL DEFAULT 'inherit'");
   }
   // PA-190 (Notes 3), same positional-migration hazard: ensure `note_vault_sync` exists.
   db.exec(NOTE_VAULT_SYNC_DDL);

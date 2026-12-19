@@ -2796,5 +2796,84 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       sttMultilingual: false,
     });
   });
+
+  it('PA-319: renders Note dictation LLM cleanup selector (default off), privacy disclosure, and persists cleanupMode patches', () => {
+    const oaiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-oai',
+      label: 'OpenAI Gateway',
+      kind: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:9000/v1',
+      hasApiKey: true,
+    };
+    const fastChatModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-fast',
+      providerId: 'p-oai',
+      modelId: 'gpt-4o-mini',
+      label: 'GPT-4o Mini',
+      capabilities: ['chat'],
+    };
+    const baseRuntimeSettings = {
+      liveSttUrl: '',
+      liveSttModel: '',
+      liveSttTtsModel: '',
+      voiceTurnSensitivity: 5,
+      voiceTurnSilenceMs: 1200,
+      voiceSpokenSummaryEnabled: true,
+    } as Parameters<typeof VoiceUsageSection>[0]['runtimeSettings'];
+
+    const offHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId={null}
+        voiceTtsModelId={null}
+        noteDictationCleanupMode="off"
+        titleModelId={fastChatModel.id}
+        models={[fastChatModel]}
+        providers={[oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationCleanupMode={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(offHtml).toContain('data-testid="planner-note-dictation-cleanup-mode"');
+    expect(offHtml).toContain('<option value="off" selected="">');
+    expect(offHtml).toContain('Off by default so local speech-to-text never silently sends private notes');
+
+    const liveHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId={null}
+        voiceTtsModelId={null}
+        noteDictationCleanupMode="live"
+        titleModelId={fastChatModel.id}
+        models={[fastChatModel]}
+        providers={[oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationCleanupMode={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(liveHtml).toContain('<option value="live" selected="">');
+    expect(liveHtml).toContain('GPT-4o Mini');
+    expect(liveHtml).toContain('OpenAI Gateway (http://127.0.0.1:9000/v1)');
+    expect(liveHtml).toContain('never logged');
+
+    expect(buildNoteDictationSettingsPatch({ cleanupMode: 'on-stop' })).toEqual({
+      noteDictationCleanupMode: 'on-stop',
+    });
+    expect(buildNoteDictationSettingsPatch({ cleanupMode: 'live' })).toEqual({
+      noteDictationCleanupMode: 'live',
+    });
+  });
 });
 

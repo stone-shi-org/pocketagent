@@ -86,6 +86,8 @@ import type {
   PromptCompletionResponse,
   NoteCompletionRequest,
   NoteCompletionResponse,
+  NoteDictationCleanupRequest,
+  NoteDictationCleanupResponse,
   AutocompleteMetricsBatchRequest,
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
@@ -3275,6 +3277,21 @@ export function createApiClient(endpoint: HostEndpoint) {
     completeNote: (vaultId: string, body: NoteCompletionRequest, signal?: AbortSignal) =>
       request<NoteCompletionResponse>(
         `/api/notes/vaults/${encodeURIComponent(vaultId)}/complete`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          ...(signal ? { signal } : {}),
+        },
+      ),
+
+    /** PA-319: Opt-in LLM error cleanup for dictated note spans (cancellable via AbortSignal). */
+    cleanupNoteDictation: (
+      vaultId: string,
+      body: NoteDictationCleanupRequest,
+      signal?: AbortSignal,
+    ) =>
+      request<NoteDictationCleanupResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/dictation/cleanup`,
         {
           method: 'POST',
           body: JSON.stringify(body),

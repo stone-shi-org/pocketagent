@@ -6682,10 +6682,19 @@ export function NotesVaultPage({
   showNoteToolbarRef.current = showNoteToolbar;
   const canReplaceNote = Boolean(showNoteToolbar && doc && isEditableNotePath(doc.path));
   canReplaceNoteRef.current = canReplaceNote;
+  const dictationVaultNoteNames = useMemo(
+    () => indexNotes.map((n) => n.title || n.path),
+    [indexNotes],
+  );
+  const dictationVaultTags = useMemo(
+    () => vaultTags.map((t) => t.tag),
+    [vaultTags],
+  );
   const noteDictation = useNoteDictation({
     api,
     endpoint,
     vaultId,
+    vaultCleanupOverride: vault?.noteDictationCleanupMode ?? 'inherit',
     notePath: doc?.path ?? null,
     noteName: doc?.name ?? '',
     isEditable: canReplaceNote,
@@ -6695,6 +6704,8 @@ export function NotesVaultPage({
     draftRef,
     outlineHeadings,
     activeHeadingId,
+    vaultNoteNames: dictationVaultNoteNames,
+    vaultTags: dictationVaultTags,
     cmEditorRef,
     textareaRef: editorTextareaRef,
     onDraftChange: handleDraftChange,

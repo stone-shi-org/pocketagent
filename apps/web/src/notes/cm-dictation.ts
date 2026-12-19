@@ -1,3 +1,4 @@
+import { isolateHistory, undo } from '@codemirror/commands';
 import {
   Annotation,
   EditorSelection,
@@ -5,6 +6,7 @@ import {
   StateField,
   Text,
   type ChangeDesc,
+  type ChangeSpec,
   type EditorState,
   type Extension,
   type Transaction,
@@ -13,7 +15,9 @@ import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemir
 import { mergeDictatedText } from './capture-pref.js';
 
 /**
- * PA-318 (Epic PA-315 Phase 2): CodeMirror 6 hands-free dictation extension.
+ * PA-318 / PA-319 (Epic PA-315 Phases 2 & 3): CodeMirror 6 hands-free dictation
+ * extension with span tracking, live pending-cleanup marks, and edit-safe
+ * single-transaction undoable LLM cleanup replacements.
  *
  * Responsibilities:
  * - Tracks a pinned insertion `anchor` via `ChangeDesc.mapPos` so edits the
@@ -22,14 +26,18 @@ import { mergeDictatedText } from './capture-pref.js';
  * - Inserts `live_stt_grpc` `delta` fragments with zero separator (preserving
  *   leading spaces verbatim) and whole `commit` utterances (`openai_realtime`
  *   / batch VAD) with smart boundary spacing via `mergeDictatedText`.
- * - Renders a subtle pulsing anchor caret/badge at `anchor` and an inline
- *   muted `Decoration.widget` for `partial` preview text (cleared as soon as
- *   a `commit`, `delta`, or `stop` supersedes it).
+ * - Renders a subtle pulsing anchor caret/badge at `anchor`, an inline muted
+ *   `Decoration.widget` for `partial` preview text, and (PA-319 `'live'` mode)
+ *   subtle faint tint + dotted underline `Decoration.mark` ranges on raw spans
+ *   awaiting background LLM cleanup.
  * - Tracks every character range inserted during the dictation session as
  *   `DictatedSpan`s mapped through `tr.changes`, marking any manually edited
- *   sub-range `userEdited: true` so Phase 3 LLM cleanup (PA-319) has exact,
- *   edit-safe boundaries. Spans survive `stopNoteDictation` until cleared or a
- *   new session starts.
+ *   sub-range `userEdited: true` (and clearing its pending mark immediately).
+ * - Tracks in-flight cleanup ranges (`trackedCleanups`) through all concurrent
+ *   document edits so manual edits inside `[from, to]` taint and discard the
+ *   pending replacement, while edits elsewhere shift `[from, to]` safely.
+ * - Applies accepted cleanup replacements in a single `isolateHistory` undoable
+ *   CM6 transaction so `Cmd/Ctrl+Z` or clicking Undo restores the exact raw STT text.
  *
  * Epic PA-315 invariant: dictated text lives solely in the CM6 document /
  * in-memory state — never logged or persisted to localStorage.
@@ -44,6 +52,23 @@ export interface DictatedSpan {
   to: number;
   /** True when manual (non-dictation) user edits modified this sub-range. */
   userEdited: boolean;
+  /** PA-319: True in `'live'` mode while raw STT is awaiting background LLM cleanup. */
+  pendingCleanup: boolean;
+  /** PA-319: True once LLM cleanup has processed this span (avoids re-sending on Stop). */
+  cleaned: boolean;
+}
+
+export interface TrackedCleanupRange {
+  /** Unique token identifying this in-flight cleanup claim. */
+  token: string;
+  /** Inclusive start offset mapped through all transactions since claim time. */
+  from: number;
+  /** Exclusive end offset mapped through all transactions since claim time. */
+  to: number;
+  /** Exact raw document slice captured when the cleanup request was issued. */
+  expectedText: string;
+  /** Flipped to true if any manual (non-dictation, non-cleanup) edit touched `[from, to]`. */
+  taintedByUserEdit: boolean;
 }
 
 export interface NoteDictationEditorState {
@@ -52,26 +77,42 @@ export interface NoteDictationEditorState {
   anchor: number | null;
   /** Unstable inline preview text rendered at `anchor` (empty when none). */
   partial: string;
+  /** PA-319: Whether newly inserted dictation spans receive the `'live'` pending-cleanup mark. */
+  markPendingCleanup: boolean;
   /**
    * Sorted, non-overlapping spans inserted during the current (or most recently
    * finished) dictation session. Retained after `stopNoteDictationEffect` so
    * PA-319 post-dictation cleanup can inspect edit-safe boundaries.
    */
   spans: readonly DictatedSpan[];
+  /** PA-319: Active in-flight cleanup ranges mapped across concurrent edits. */
+  trackedCleanups: readonly TrackedCleanupRange[];
   nextSpanId: number;
 }
 
-/** Marks transactions originated by incoming dictation text (`delta` vs `commit`). */
-export const noteDictationTransactionAnnotation = Annotation.define<'delta' | 'commit'>();
+export type NoteDictationTransactionKind = 'delta' | 'commit' | 'cleanup';
+
+/** Marks transactions originated by incoming dictation text (`delta` / `commit`) or LLM `cleanup`. */
+export const noteDictationTransactionAnnotation = Annotation.define<NoteDictationTransactionKind>();
 
 export const startNoteDictationEffect = StateEffect.define<{
   anchor?: number;
   preserveSpans?: boolean;
+  markPendingCleanup?: boolean;
 }>();
 export const stopNoteDictationEffect = StateEffect.define<void>();
 export const setNoteDictationPartialEffect = StateEffect.define<string>();
+export const setNoteDictationMarkPendingEffect = StateEffect.define<boolean>();
 export const clearNoteDictationSpansEffect = StateEffect.define<void>();
 export const moveNoteDictationAnchorEffect = StateEffect.define<number>();
+export const registerNoteDictationCleanupRangesEffect = StateEffect.define<
+  readonly { token: string; from: number; to: number; expectedText: string }[]
+>();
+export const unregisterNoteDictationCleanupRangesEffect = StateEffect.define<readonly string[]>();
+export const markNoteDictationSpansSettledEffect = StateEffect.define<
+  readonly { from: number; to: number; cleaned?: boolean }[]
+>();
+export const clearAllNoteDictationPendingMarksEffect = StateEffect.define<void>();
 
 // ---- Pure insertion & span-mapping helpers ----------------------------------
 
@@ -109,6 +150,14 @@ function collectAtomicChanges(changes: ChangeDesc): AtomicChange[] {
   return list;
 }
 
+function sameSpanFlags(a: DictatedSpan, b: DictatedSpan): boolean {
+  return (
+    a.userEdited === b.userEdited &&
+    a.pendingCleanup === b.pendingCleanup &&
+    a.cleaned === b.cleaned
+  );
+}
+
 function coalesceSpans(raw: DictatedSpan[], docLength: number): DictatedSpan[] {
   const valid = raw
     .map((s) => ({
@@ -127,16 +176,22 @@ function coalesceSpans(raw: DictatedSpan[], docLength: number): DictatedSpan[] {
       out.push(cur);
       continue;
     }
-    if (cur.from <= prev.to && cur.userEdited === prev.userEdited) {
+    if (cur.from <= prev.to && sameSpanFlags(cur, prev)) {
       if (cur.to > prev.to) prev.to = cur.to;
       continue;
     }
-    if (cur.from < prev.to && cur.userEdited !== prev.userEdited) {
-      // Overlap between edited and non-edited pieces: edited wins on the overlap.
-      if (cur.userEdited) {
+    if (cur.from < prev.to && !sameSpanFlags(cur, prev)) {
+      // Overlap between spans with different flags: `userEdited` always wins,
+      // otherwise newer/cleaned range trims the older one.
+      if (cur.userEdited && !prev.userEdited) {
         prev.to = cur.from;
         if (prev.to <= prev.from) out.pop();
         out.push(cur);
+      } else if (prev.userEdited && !cur.userEdited) {
+        const trimmedFrom = prev.to;
+        if (cur.to > trimmedFrom) {
+          out.push({ ...cur, from: trimmedFrom });
+        }
       } else {
         const trimmedFrom = prev.to;
         if (cur.to > trimmedFrom) {
@@ -150,24 +205,83 @@ function coalesceSpans(raw: DictatedSpan[], docLength: number): DictatedSpan[] {
   return out;
 }
 
+function applySettledRangesToSpans(
+  spans: readonly DictatedSpan[],
+  settled: readonly { from: number; to: number; cleaned?: boolean }[],
+  startNextId: number,
+  docLength: number,
+): { spans: DictatedSpan[]; nextSpanId: number } {
+  if (spans.length === 0 || settled.length === 0) {
+    return { spans: [...spans], nextSpanId: startNextId };
+  }
+  let current: DictatedSpan[] = spans.map((s) => ({ ...s }));
+  let nextId = startNextId;
+
+  for (const range of settled) {
+    const rFrom = clampPos(range.from, docLength);
+    const rTo = clampPos(range.to, docLength);
+    if (rTo <= rFrom) continue;
+
+    const next: DictatedSpan[] = [];
+    for (const span of current) {
+      if (span.to <= rFrom || span.from >= rTo || span.userEdited) {
+        next.push(span);
+        continue;
+      }
+      if (span.from < rFrom) {
+        next.push({
+          ...span,
+          id: nextId++,
+          to: rFrom,
+        });
+      }
+      const midFrom = Math.max(span.from, rFrom);
+      const midTo = Math.min(span.to, rTo);
+      if (midTo > midFrom) {
+        next.push({
+          id: nextId++,
+          from: midFrom,
+          to: midTo,
+          userEdited: false,
+          pendingCleanup: false,
+          cleaned: Boolean(span.cleaned || range.cleaned),
+        });
+      }
+      if (span.to > rTo) {
+        next.push({
+          ...span,
+          id: nextId++,
+          from: rTo,
+        });
+      }
+    }
+    current = coalesceSpans(next, docLength);
+  }
+
+  return { spans: current, nextSpanId: nextId };
+}
+
 /**
  * Maps `DictatedSpan`s across a CodeMirror `ChangeDesc`.
  *
- * - For dictation transactions (`isDictation === true`), existing spans are
- *   mapped cleanly (splitting if an insertion lands inside one) and the newly
- *   inserted range(s) are recorded as `userEdited: false`, coalescing adjacent
- *   non-edited dictation spans.
- * - For manual transactions (`isDictation === false`), untouched portions of
- *   each span stay `userEdited: false` while any inserted/replaced sub-range
- *   overlapping a span is isolated and marked `userEdited: true` (and a partial
- *   pure deletion strictly inside a span marks the affected span `userEdited: true`).
- *   Full deletion / undo of a span drops it cleanly.
+ * - For dictation transactions (`'delta' | 'commit'` or `true`), existing spans
+ *   are mapped cleanly and newly inserted ranges are recorded as
+ *   `userEdited: false, pendingCleanup: opts.markPendingCleanup, cleaned: false`.
+ * - For LLM cleanup transactions (`'cleanup'`), untouched portions of existing
+ *   spans keep their original flags while replaced ranges are recorded as
+ *   `userEdited: false, pendingCleanup: false, cleaned: true`.
+ * - For manual transactions (`false` / `undefined`), untouched portions of each
+ *   span keep their flags while any inserted/replaced sub-range overlapping a
+ *   span is isolated and marked `userEdited: true, pendingCleanup: false` (and a
+ *   partial pure deletion strictly inside a span marks the affected span
+ *   `userEdited: true, pendingCleanup: false`). Full deletion / undo drops it.
  */
 export function mapDictatedSpans(
   spans: readonly DictatedSpan[],
   changes: ChangeDesc,
-  isDictation: boolean,
+  txKind: NoteDictationTransactionKind | boolean | undefined,
   startNextId: number,
+  opts: { markPendingCleanup?: boolean } = {},
 ): { spans: DictatedSpan[]; nextSpanId: number } {
   const atomic = collectAtomicChanges(changes);
   if (atomic.length === 0) {
@@ -176,8 +290,10 @@ export function mapDictatedSpans(
 
   let nextId = startNextId;
   const docLength = changes.newLength;
+  const isCleanup = txKind === 'cleanup';
+  const isDictationInsert = txKind === true || txKind === 'delta' || txKind === 'commit';
 
-  if (isDictation) {
+  if (isDictationInsert || isCleanup) {
     const mapped: DictatedSpan[] = [];
 
     for (let i = 0; i < spans.length; i++) {
@@ -203,6 +319,8 @@ export function mapDictatedSpans(
               from: leftFrom,
               to: c.fromB,
               userEdited: span.userEdited,
+              pendingCleanup: span.pendingCleanup,
+              cleaned: span.cleaned,
             });
           }
         }
@@ -218,6 +336,8 @@ export function mapDictatedSpans(
             from: newFrom,
             to: newTo,
             userEdited: span.userEdited,
+            pendingCleanup: span.pendingCleanup,
+            cleaned: span.cleaned,
           });
         }
       } else if (cursorA < span.to) {
@@ -229,6 +349,8 @@ export function mapDictatedSpans(
             from: rightFrom,
             to: rightTo,
             userEdited: span.userEdited,
+            pendingCleanup: span.pendingCleanup,
+            cleaned: span.cleaned,
           });
         }
       }
@@ -242,6 +364,8 @@ export function mapDictatedSpans(
           from: c.fromB,
           to: c.toB,
           userEdited: false,
+          pendingCleanup: isCleanup ? false : Boolean(opts.markPendingCleanup),
+          cleaned: isCleanup,
         });
       }
     }
@@ -249,7 +373,7 @@ export function mapDictatedSpans(
     return { spans: coalesceSpans(mapped, docLength), nextSpanId: nextId };
   }
 
-  // Manual (non-dictation) edit
+  // Manual (non-dictation, non-cleanup) edit
   const mapped: DictatedSpan[] = [];
   for (let i = 0; i < spans.length; i++) {
     const span = spans[i]!;
@@ -280,6 +404,8 @@ export function mapDictatedSpans(
           from: newFrom,
           to: newTo,
           userEdited: span.userEdited,
+          pendingCleanup: span.pendingCleanup,
+          cleaned: span.cleaned,
         });
       }
       continue;
@@ -301,6 +427,8 @@ export function mapDictatedSpans(
             from: leftFrom,
             to: leftTo,
             userEdited: span.userEdited,
+            pendingCleanup: span.pendingCleanup,
+            cleaned: span.cleaned,
           });
         }
       }
@@ -311,6 +439,8 @@ export function mapDictatedSpans(
           from: c.fromB,
           to: c.toB,
           userEdited: true,
+          pendingCleanup: false,
+          cleaned: false,
         });
       } else if (c.fromA < span.to && c.toA > span.from) {
         hadPartialPureDelete = true;
@@ -329,6 +459,8 @@ export function mapDictatedSpans(
           from: rightFrom,
           to: rightTo,
           userEdited: span.userEdited,
+          pendingCleanup: span.pendingCleanup,
+          cleaned: span.cleaned,
         });
       }
     }
@@ -336,6 +468,8 @@ export function mapDictatedSpans(
     if (hadPartialPureDelete && spanPieces.length > 0) {
       for (const piece of spanPieces) {
         piece.userEdited = true;
+        piece.pendingCleanup = false;
+        piece.cleaned = false;
       }
     }
 
@@ -345,6 +479,59 @@ export function mapDictatedSpans(
   }
 
   return { spans: coalesceSpans(mapped, docLength), nextSpanId: nextId };
+}
+
+function mapTrackedCleanups(
+  tracked: readonly TrackedCleanupRange[],
+  changes: ChangeDesc,
+  txKind: NoteDictationTransactionKind | undefined,
+  mappedSpans: readonly DictatedSpan[],
+): TrackedCleanupRange[] {
+  if (tracked.length === 0) return [];
+  const atomic = collectAtomicChanges(changes);
+  const isManual = txKind === undefined;
+  const docLength = changes.newLength;
+
+  return tracked.map((range) => {
+    let tainted = range.taintedByUserEdit;
+    if (!tainted && isManual) {
+      for (let i = 0; i < atomic.length; i++) {
+        const c = atomic[i]!;
+        const isPureInsert = c.fromA === c.toA;
+        if (isPureInsert) {
+          if (c.fromA > range.from && c.fromA < range.to) {
+            tainted = true;
+            break;
+          }
+        } else if (c.fromA < range.to && c.toA > range.from) {
+          tainted = true;
+          break;
+        }
+      }
+    }
+
+    const newFrom = clampPos(changes.mapPos(range.from, 1), docLength);
+    const newTo = clampPos(changes.mapPos(range.to, -1), docLength);
+    if (newTo <= newFrom) {
+      tainted = true;
+    }
+    if (!tainted) {
+      for (let i = 0; i < mappedSpans.length; i++) {
+        const s = mappedSpans[i]!;
+        if (s.userEdited && s.from < newTo && s.to > newFrom) {
+          tainted = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      ...range,
+      from: newFrom,
+      to: newTo,
+      taintedByUserEdit: tainted,
+    };
+  });
 }
 
 // ---- Visual widgets & decorations -------------------------------------------
@@ -390,33 +577,51 @@ class DictationPartialWidget extends WidgetType {
   }
 }
 
+const pendingCleanupMark = Decoration.mark({
+  class: 'cm-note-dictation-pending',
+  attributes: { 'data-testid': 'note-dictation-pending' },
+});
+
 function buildDictationDecorations(
   fieldState: NoteDictationEditorState,
   doc: Text,
 ): DecorationSet {
-  if (!fieldState.active || fieldState.anchor === null) {
-    return Decoration.none;
-  }
-  const anchor = clampPos(fieldState.anchor, doc.length);
-  const widgets = [];
-  if (fieldState.partial.length > 0) {
-    const displayPartial = computeCommitInsertion(doc, anchor, fieldState.partial);
-    if (displayPartial.length > 0) {
-      widgets.push(
-        Decoration.widget({
-          widget: new DictationPartialWidget(displayPartial),
-          side: 1,
-        }).range(anchor),
-      );
+  const ranges = [];
+
+  // PA-319: Subtle visual mark on raw spans awaiting live rolling LLM cleanup.
+  for (let i = 0; i < fieldState.spans.length; i++) {
+    const span = fieldState.spans[i]!;
+    if (!span.pendingCleanup || span.userEdited || span.cleaned) continue;
+    const from = clampPos(span.from, doc.length);
+    const to = clampPos(span.to, doc.length);
+    if (to > from) {
+      ranges.push(pendingCleanupMark.range(from, to));
     }
   }
-  widgets.push(
-    Decoration.widget({
-      widget: new DictationAnchorWidget(),
-      side: 2,
-    }).range(anchor),
-  );
-  return Decoration.set(widgets, true);
+
+  if (fieldState.active && fieldState.anchor !== null) {
+    const anchor = clampPos(fieldState.anchor, doc.length);
+    if (fieldState.partial.length > 0) {
+      const displayPartial = computeCommitInsertion(doc, anchor, fieldState.partial);
+      if (displayPartial.length > 0) {
+        ranges.push(
+          Decoration.widget({
+            widget: new DictationPartialWidget(displayPartial),
+            side: 1,
+          }).range(anchor),
+        );
+      }
+    }
+    ranges.push(
+      Decoration.widget({
+        widget: new DictationAnchorWidget(),
+        side: 2,
+      }).range(anchor),
+    );
+  }
+
+  if (ranges.length === 0) return Decoration.none;
+  return Decoration.set(ranges, true);
 }
 
 // ---- StateField -------------------------------------------------------------
@@ -425,7 +630,9 @@ const INITIAL_STATE: NoteDictationEditorState = {
   active: false,
   anchor: null,
   partial: '',
+  markPendingCleanup: false,
   spans: [],
+  trackedCleanups: [],
   nextSpanId: 1,
 };
 
@@ -436,12 +643,14 @@ function updateDictationState(
   let active = value.active;
   let anchor = value.anchor;
   let partial = value.partial;
+  let markPendingCleanup = value.markPendingCleanup;
   let spans = value.spans;
+  let trackedCleanups = value.trackedCleanups;
   let nextSpanId = value.nextSpanId;
   let changed = false;
 
   const dictationKind = tr.annotation(noteDictationTransactionAnnotation);
-  const isDictationTx = dictationKind !== undefined;
+  const isDictationInsert = dictationKind === 'delta' || dictationKind === 'commit';
 
   if (tr.docChanged) {
     if (anchor !== null) {
@@ -450,12 +659,17 @@ function updateDictationState(
       // the anchor pinned at the exact logical spot (including across Cmd/Ctrl+Z).
       anchor = clampPos(tr.changes.mapPos(anchor, 1), tr.state.doc.length);
     }
-    if (spans.length > 0 || isDictationTx) {
-      const mapped = mapDictatedSpans(spans, tr.changes, isDictationTx, nextSpanId);
+    if (spans.length > 0 || dictationKind !== undefined) {
+      const mapped = mapDictatedSpans(spans, tr.changes, dictationKind, nextSpanId, {
+        markPendingCleanup,
+      });
       spans = mapped.spans;
       nextSpanId = mapped.nextSpanId;
     }
-    if (isDictationTx && partial.length > 0) {
+    if (trackedCleanups.length > 0) {
+      trackedCleanups = mapTrackedCleanups(trackedCleanups, tr.changes, dictationKind, spans);
+    }
+    if (isDictationInsert && partial.length > 0) {
       partial = '';
     }
     changed = true;
@@ -467,8 +681,10 @@ function updateDictationState(
       active = true;
       anchor = clampPos(requested, tr.state.doc.length);
       partial = '';
+      markPendingCleanup = Boolean(effect.value.markPendingCleanup);
       if (!effect.value.preserveSpans) {
         spans = [];
+        trackedCleanups = [];
         nextSpanId = 1;
       }
       changed = true;
@@ -476,15 +692,22 @@ function updateDictationState(
       active = false;
       anchor = null;
       partial = '';
+      markPendingCleanup = false;
       changed = true;
     } else if (effect.is(setNoteDictationPartialEffect)) {
       if (active) {
         partial = effect.value;
         changed = true;
       }
+    } else if (effect.is(setNoteDictationMarkPendingEffect)) {
+      if (markPendingCleanup !== effect.value) {
+        markPendingCleanup = effect.value;
+        changed = true;
+      }
     } else if (effect.is(clearNoteDictationSpansEffect)) {
-      if (spans.length > 0) {
+      if (spans.length > 0 || trackedCleanups.length > 0) {
         spans = [];
+        trackedCleanups = [];
         nextSpanId = 1;
         changed = true;
       }
@@ -493,11 +716,49 @@ function updateDictationState(
         anchor = clampPos(effect.value, tr.state.doc.length);
         changed = true;
       }
+    } else if (effect.is(registerNoteDictationCleanupRangesEffect)) {
+      if (effect.value.length > 0) {
+        const incomingTokens = new Set(effect.value.map((r) => r.token));
+        const kept = trackedCleanups.filter((r) => !incomingTokens.has(r.token));
+        const added: TrackedCleanupRange[] = effect.value.map((r) => ({
+          token: r.token,
+          from: clampPos(r.from, tr.state.doc.length),
+          to: clampPos(r.to, tr.state.doc.length),
+          expectedText: r.expectedText,
+          taintedByUserEdit: false,
+        }));
+        trackedCleanups = [...kept, ...added];
+        changed = true;
+      }
+    } else if (effect.is(unregisterNoteDictationCleanupRangesEffect)) {
+      if (effect.value.length > 0 && trackedCleanups.length > 0) {
+        const removeSet = new Set(effect.value);
+        const filtered = trackedCleanups.filter((r) => !removeSet.has(r.token));
+        if (filtered.length !== trackedCleanups.length) {
+          trackedCleanups = filtered;
+          changed = true;
+        }
+      }
+    } else if (effect.is(markNoteDictationSpansSettledEffect)) {
+      if (effect.value.length > 0 && spans.length > 0) {
+        const res = applySettledRangesToSpans(spans, effect.value, nextSpanId, tr.state.doc.length);
+        spans = res.spans;
+        nextSpanId = res.nextSpanId;
+        changed = true;
+      }
+    } else if (effect.is(clearAllNoteDictationPendingMarksEffect)) {
+      if (spans.some((s) => s.pendingCleanup)) {
+        spans = coalesceSpans(
+          spans.map((s) => (s.pendingCleanup ? { ...s, pendingCleanup: false } : s)),
+          tr.state.doc.length,
+        );
+        changed = true;
+      }
     }
   }
 
   if (!changed) return value;
-  return { active, anchor, partial, spans, nextSpanId };
+  return { active, anchor, partial, markPendingCleanup, spans, trackedCleanups, nextSpanId };
 }
 
 export const noteDictationStateField = StateField.define<NoteDictationEditorState>({
@@ -537,6 +798,30 @@ export function getCleanDictatedSpans(state: EditorState): readonly DictatedSpan
   return spans.filter((s) => !s.userEdited);
 }
 
+/** PA-319: Returns clean dictated spans that have not yet been processed by LLM cleanup. */
+export function getUncleanedDictatedSpans(state: EditorState): readonly DictatedSpan[] {
+  const spans = state.field(noteDictationStateField, false)?.spans;
+  if (!spans || spans.length === 0) return [];
+  return spans.filter((s) => !s.userEdited && !s.cleaned);
+}
+
+/** PA-319: Returns clean dictated spans marked pending live background cleanup. */
+export function getPendingDictatedSpans(state: EditorState): readonly DictatedSpan[] {
+  const spans = state.field(noteDictationStateField, false)?.spans;
+  if (!spans || spans.length === 0) return [];
+  return spans.filter((s) => !s.userEdited && !s.cleaned && s.pendingCleanup);
+}
+
+/** PA-319: Looks up an active in-flight cleanup range by token. */
+export function getTrackedCleanupRange(
+  state: EditorState,
+  token: string,
+): TrackedCleanupRange | null {
+  const tracked = state.field(noteDictationStateField, false)?.trackedCleanups;
+  if (!tracked || tracked.length === 0) return null;
+  return tracked.find((r) => r.token === token) ?? null;
+}
+
 // ---- Imperative view helpers ------------------------------------------------
 
 /**
@@ -545,7 +830,7 @@ export function getCleanDictatedSpans(state: EditorState): readonly DictatedSpan
  */
 export function startNoteDictation(
   view: EditorView,
-  opts: { anchor?: number; preserveSpans?: boolean } = {},
+  opts: { anchor?: number; preserveSpans?: boolean; markPendingCleanup?: boolean } = {},
 ): number {
   const targetAnchor = clampPos(
     opts.anchor ?? view.state.selection.main.head,
@@ -555,6 +840,9 @@ export function startNoteDictation(
     effects: startNoteDictationEffect.of({
       anchor: targetAnchor,
       ...(opts.preserveSpans !== undefined ? { preserveSpans: opts.preserveSpans } : {}),
+      ...(opts.markPendingCleanup !== undefined
+        ? { markPendingCleanup: opts.markPendingCleanup }
+        : {}),
     }),
   });
   return view.state.field(noteDictationStateField, false)?.anchor ?? targetAnchor;
@@ -579,13 +867,205 @@ export function setNoteDictationPartial(view: EditorView, text: string): void {
   });
 }
 
+/** PA-319: Toggles whether newly inserted dictation spans receive pending-cleanup marks. */
+export function setNoteDictationMarkPending(view: EditorView, markPendingCleanup: boolean): void {
+  const cur = view.state.field(noteDictationStateField, false);
+  if (!cur || cur.markPendingCleanup === markPendingCleanup) return;
+  view.dispatch({
+    effects: setNoteDictationMarkPendingEffect.of(markPendingCleanup),
+  });
+}
+
 /** Clears tracked dictated spans (e.g. after PA-319 cleanup completes). */
 export function clearNoteDictationSpans(view: EditorView): void {
   const cur = view.state.field(noteDictationStateField, false);
-  if (!cur || cur.spans.length === 0) return;
+  if (!cur || (cur.spans.length === 0 && cur.trackedCleanups.length === 0)) return;
   view.dispatch({
     effects: clearNoteDictationSpansEffect.of(undefined),
   });
+}
+
+/** PA-319: Registers in-flight cleanup target ranges so concurrent edits are tracked accurately. */
+export function registerNoteDictationCleanupRanges(
+  view: EditorView,
+  ranges: readonly { token: string; from: number; to: number; expectedText: string }[],
+): void {
+  if (ranges.length === 0) return;
+  const cur = view.state.field(noteDictationStateField, false);
+  if (!cur) return;
+  view.dispatch({
+    effects: registerNoteDictationCleanupRangesEffect.of(ranges),
+  });
+}
+
+/** PA-319: Unregisters in-flight cleanup tokens (e.g. on cancellation or error). */
+export function unregisterNoteDictationCleanupRanges(
+  view: EditorView,
+  tokens: readonly string[],
+): void {
+  if (tokens.length === 0) return;
+  const cur = view.state.field(noteDictationStateField, false);
+  if (!cur || cur.trackedCleanups.length === 0) return;
+  view.dispatch({
+    effects: unregisterNoteDictationCleanupRangesEffect.of(tokens),
+  });
+}
+
+/** PA-319: Clears pending marks on ranges that settled without editing the document. */
+export function markNoteDictationRangesSettled(
+  view: EditorView,
+  ranges: readonly { from: number; to: number; cleaned?: boolean }[],
+): void {
+  if (ranges.length === 0) return;
+  const cur = view.state.field(noteDictationStateField, false);
+  if (!cur || cur.spans.length === 0) return;
+  view.dispatch({
+    effects: markNoteDictationSpansSettledEffect.of(ranges),
+  });
+}
+
+/** PA-319: Clears all pending-cleanup marks across the editor (e.g. after Stop flush or cancel). */
+export function clearAllNoteDictationPendingMarks(view: EditorView): void {
+  const cur = view.state.field(noteDictationStateField, false);
+  if (!cur || !cur.spans.some((s) => s.pendingCleanup)) return;
+  view.dispatch({
+    effects: clearAllNoteDictationPendingMarksEffect.of(undefined),
+  });
+}
+
+export interface DictationCleanupReplacementInput {
+  token: string;
+  cleanedText: string;
+  /** True when the server returned a valid (possibly unchanged) result; false when skipped/failed. */
+  accepted?: boolean;
+}
+
+export interface DictationCleanupApplyResult {
+  appliedCount: number;
+  discardedCount: number;
+  unchangedCount: number;
+}
+
+/**
+ * PA-319: Re-validates every tracked cleanup range against the LIVE CM6
+ * StateField and applies all untouched, changed replacements as a **single
+ * isolated undoable CodeMirror transaction** (`isolateHistory.of('full')`),
+ * so `Cmd/Ctrl+Z` (or clicking Undo in the toast) restores the exact raw STT text.
+ *
+ * Any range manually edited while cleanup was in flight (`taintedByUserEdit`,
+ * `userEdited` span overlap, or text drift) is discarded without modifying the doc.
+ */
+export function applyNoteDictationCleanupReplacements(
+  view: EditorView,
+  replacements: readonly DictationCleanupReplacementInput[],
+): DictationCleanupApplyResult {
+  if (replacements.length === 0) {
+    return { appliedCount: 0, discardedCount: 0, unchangedCount: 0 };
+  }
+  const state = view.state;
+  const field = state.field(noteDictationStateField, false);
+  if (!field) {
+    return { appliedCount: 0, discardedCount: replacements.length, unchangedCount: 0 };
+  }
+
+  const doc = state.doc;
+  const allTokens: string[] = [];
+  const candidateChanges: Array<{ from: number; to: number; insert: string }> = [];
+  const settledRanges: Array<{ from: number; to: number; cleaned?: boolean }> = [];
+  let discardedCount = 0;
+  let unchangedCount = 0;
+
+  for (const rep of replacements) {
+    allTokens.push(rep.token);
+    const tracked = field.trackedCleanups.find((r) => r.token === rep.token);
+    if (!tracked) {
+      discardedCount += 1;
+      continue;
+    }
+
+    const inBounds = tracked.from >= 0 && tracked.to <= doc.length && tracked.to > tracked.from;
+    const hasEditedOverlap =
+      inBounds &&
+      field.spans.some((s) => s.userEdited && s.from < tracked.to && s.to > tracked.from);
+    const matchesExpected =
+      inBounds && doc.sliceString(tracked.from, tracked.to) === tracked.expectedText;
+
+    if (tracked.taintedByUserEdit || !inBounds || hasEditedOverlap || !matchesExpected) {
+      discardedCount += 1;
+      if (inBounds) {
+        settledRanges.push({ from: tracked.from, to: tracked.to, cleaned: false });
+      }
+      continue;
+    }
+
+    if (rep.accepted === false || rep.cleanedText === tracked.expectedText) {
+      unchangedCount += 1;
+      settledRanges.push({
+        from: tracked.from,
+        to: tracked.to,
+        cleaned: rep.accepted !== false,
+      });
+      continue;
+    }
+
+    candidateChanges.push({
+      from: tracked.from,
+      to: tracked.to,
+      insert: rep.cleanedText,
+    });
+  }
+
+  // Sort and defensively ensure non-overlapping ChangeSpec array.
+  candidateChanges.sort((a, b) => a.from - b.from || a.to - b.to);
+  const validChanges: ChangeSpec[] = [];
+  let lastEnd = -1;
+  for (const ch of candidateChanges) {
+    if (ch.from < lastEnd) {
+      discardedCount += 1;
+      continue;
+    }
+    validChanges.push({
+      from: ch.from,
+      to: ch.to,
+      insert:
+        ch.insert.includes('\n') || ch.insert.includes('\r')
+          ? Text.of(ch.insert.split(/\r\n?|\n/))
+          : ch.insert,
+    });
+    lastEnd = ch.to;
+  }
+
+  const effects: StateEffect<unknown>[] = [
+    unregisterNoteDictationCleanupRangesEffect.of(allTokens),
+  ];
+  if (settledRanges.length > 0) {
+    effects.push(markNoteDictationSpansSettledEffect.of(settledRanges));
+  }
+
+  if (validChanges.length > 0) {
+    view.dispatch({
+      changes: validChanges,
+      effects,
+      annotations: [
+        noteDictationTransactionAnnotation.of('cleanup'),
+        isolateHistory.of('full'),
+      ],
+      userEvent: 'input.dictation.cleanup',
+    });
+  } else {
+    view.dispatch({ effects });
+  }
+
+  return {
+    appliedCount: validChanges.length,
+    discardedCount,
+    unchangedCount,
+  };
+}
+
+/** PA-319: Undoes the most recent isolated cleanup transaction in CodeMirror history. */
+export function undoNoteDictationCleanup(view: EditorView): boolean {
+  return undo(view);
 }
 
 function dispatchDictationInsert(

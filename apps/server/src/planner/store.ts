@@ -4,6 +4,7 @@ import type {
   AutocompleteContextLevel,
   AutocompleteRequestType,
   NoteAutocompleteMode,
+  NoteDictationCleanupMode,
   PlannerChat,
   PlannerLiveProvider,
   PlannerMemory,
@@ -23,6 +24,7 @@ import {
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_MODE,
+  DEFAULT_NOTE_DICTATION_CLEANUP_MODE,
   DEFAULT_INLINE_EXTRACT_MAX_TOKENS,
   DEFAULT_INLINE_TEXT_MAX_BYTES,
   MAX_INLINE_EXTRACT_MAX_TOKENS,
@@ -1903,6 +1905,8 @@ export const PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY = 'planner_note_dictation_s
 
 /** PA-316: see `PlannerSettingsDto.noteDictationLanguage`. ISO-639-1 / BCP-47 tag, or `''` for auto-detect. */
 export const PLANNER_NOTE_DICTATION_LANGUAGE_KEY = 'planner_note_dictation_language';
+/** PA-319: see `PlannerSettingsDto.noteDictationCleanupMode`. `'off'` (default), `'on-stop'`, or `'live'`. */
+export const PLANNER_NOTE_DICTATION_CLEANUP_MODE_KEY = 'planner_note_dictation_cleanup_mode';
 
 /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
 export const PLANNER_VOICE_TTS_MODEL_ID_KEY = 'planner_voice_tts_model_id';
@@ -2056,6 +2060,7 @@ export interface PlannerSettingsSnapshot {
   voiceSttModelId: string | null;
   noteDictationSttModelId: string | null;
   noteDictationLanguage: string;
+  noteDictationCleanupMode: NoteDictationCleanupMode;
   voiceTtsModelId: string | null;
   geminiLiveModelId: string | null;
   autocompleteModelId: string | null;
@@ -2149,6 +2154,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     voiceSttModelId: readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY) || null,
     noteDictationSttModelId: readSetting(db, PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY) || null,
     noteDictationLanguage: readPlannerNoteDictationLanguage(db),
+    noteDictationCleanupMode: readPlannerNoteDictationCleanupMode(db),
     voiceTtsModelId: readSetting(db, PLANNER_VOICE_TTS_MODEL_ID_KEY) || null,
     geminiLiveModelId: readSetting(db, PLANNER_GEMINI_LIVE_MODEL_ID_KEY) || null,
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
@@ -2281,6 +2287,21 @@ export function readPlannerNoteDictationLanguage(db: Db): string {
 /** PA-316: persists `noteDictationLanguage` (`''` clears back to auto-detect). */
 export function writePlannerNoteDictationLanguage(db: Db, language: string): void {
   writeSetting(db, PLANNER_NOTE_DICTATION_LANGUAGE_KEY, language.trim());
+}
+
+/** PA-319: reads `noteDictationCleanupMode` (defaults to `'off'` when absent or unrecognized). */
+export function readPlannerNoteDictationCleanupMode(db: Db): NoteDictationCleanupMode {
+  const raw = readSetting(db, PLANNER_NOTE_DICTATION_CLEANUP_MODE_KEY);
+  if (raw === 'on-stop' || raw === 'live') return raw;
+  return DEFAULT_NOTE_DICTATION_CLEANUP_MODE;
+}
+
+/** PA-319: persists `noteDictationCleanupMode` (`'off' | 'on-stop' | 'live'`). */
+export function writePlannerNoteDictationCleanupMode(
+  db: Db,
+  mode: NoteDictationCleanupMode,
+): void {
+  writeSetting(db, PLANNER_NOTE_DICTATION_CLEANUP_MODE_KEY, mode);
 }
 
 /** PA-305: see `PLANNER_VOICE_TTS_MODEL_ID_KEY`. */

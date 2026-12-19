@@ -222,6 +222,7 @@ import {
   writePlannerVoiceSttModelId,
   writePlannerNoteDictationSttModelId,
   writePlannerNoteDictationLanguage,
+  writePlannerNoteDictationCleanupMode,
   writePlannerVoiceTtsModelId,
   writePlannerGeminiLiveModelId,
   writePlannerAutocompleteModelId,
@@ -1463,6 +1464,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       voiceSttModelId,
       noteDictationSttModelId,
       noteDictationLanguage,
+      noteDictationCleanupMode,
       voiceTtsModelId,
       geminiLiveModelId,
       autocompleteModelId,
@@ -1486,6 +1488,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         noteAutocompleteContextLevel !== undefined ||
         noteDictationSttModelId !== undefined ||
         noteDictationLanguage !== undefined ||
+        noteDictationCleanupMode !== undefined ||
         handwritingModelId !== undefined ||
         stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
@@ -1726,6 +1729,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (noteDictationLanguage !== undefined) {
       writePlannerNoteDictationLanguage(db, noteDictationLanguage);
+    }
+    if (noteDictationCleanupMode !== undefined) {
+      writePlannerNoteDictationCleanupMode(db, noteDictationCleanupMode);
     }
     if (voiceTtsModelRef !== undefined) writePlannerVoiceTtsModelId(db, voiceTtsModelRef);
     if (geminiLiveModelRef !== undefined) writePlannerGeminiLiveModelId(db, geminiLiveModelRef);

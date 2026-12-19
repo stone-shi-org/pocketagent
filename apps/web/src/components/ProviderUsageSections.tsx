@@ -9,6 +9,7 @@ import {
   plannerModelHasCapability,
   plannerModelSupportsImages,
   type GeminiLiveSettingsDto,
+  type NoteDictationCleanupMode,
   type PlannerModel,
   type PlannerProvider,
   type SettingsResponse,
@@ -540,6 +541,8 @@ export function VoiceUsageSection({
   voiceTtsModelId,
   noteDictationSttModelId = null,
   noteDictationLanguage = '',
+  noteDictationCleanupMode = 'off',
+  titleModelId = null,
   models,
   providers,
   runtimeSettings,
@@ -549,6 +552,7 @@ export function VoiceUsageSection({
   onChangeTts,
   onChangeNoteDictationStt,
   onChangeNoteDictationLanguage,
+  onChangeNoteDictationCleanupMode,
   onSaveRuntimeDebounced,
   onSaveRuntimeNow,
 }: {
@@ -556,6 +560,8 @@ export function VoiceUsageSection({
   voiceTtsModelId: string | null;
   noteDictationSttModelId?: string | null;
   noteDictationLanguage?: string;
+  noteDictationCleanupMode?: NoteDictationCleanupMode;
+  titleModelId?: string | null;
   models: PlannerModel[] | null;
   providers: PlannerProvider[] | null;
   runtimeSettings: RuntimeSettings | undefined;
@@ -565,6 +571,7 @@ export function VoiceUsageSection({
   onChangeTts: (value: string) => void;
   onChangeNoteDictationStt?: (value: string) => void;
   onChangeNoteDictationLanguage?: (value: string) => void;
+  onChangeNoteDictationCleanupMode?: (mode: NoteDictationCleanupMode) => void;
   onSaveRuntimeDebounced: (key: keyof UpdateSettingsRequest, value: unknown) => void;
   onSaveRuntimeNow: (key: keyof UpdateSettingsRequest, value: unknown) => void;
 }): JSX.Element {
@@ -634,6 +641,16 @@ export function VoiceUsageSection({
     : null;
   const selectedTtsProvider = selectedTtsModel
     ? ((providers ?? []).find((p) => p.id === selectedTtsModel.providerId) ?? null)
+    : null;
+
+  const fastCleanupModel =
+    (titleModelId
+      ? (models ?? []).find((m) => m.id === titleModelId && plannerModelHasCapability(m, 'chat'))
+      : null) ??
+    (models ?? []).find((m) => plannerModelHasCapability(m, 'chat')) ??
+    null;
+  const fastCleanupProvider = fastCleanupModel
+    ? ((providers ?? []).find((p) => p.id === fastCleanupModel.providerId) ?? null)
     : null;
 
   return (
@@ -805,6 +822,51 @@ export function VoiceUsageSection({
           <span className="planner-row-meta">
             ISO-639-1 or BCP-47 tag (leave blank for automatic language detection).
           </span>
+        </div>
+
+        <div className="planner-field" style={{ marginTop: 10 }}>
+          <label htmlFor="planner-note-dictation-cleanup-mode">Dictation LLM cleanup</label>
+          <select
+            id="planner-note-dictation-cleanup-mode"
+            data-testid="planner-note-dictation-cleanup-mode"
+            value={noteDictationCleanupMode}
+            disabled={disabled}
+            onChange={(e) =>
+              onChangeNoteDictationCleanupMode?.(e.target.value as NoteDictationCleanupMode)
+            }
+          >
+            <option value="off">Off (raw STT only — private, default)</option>
+            <option value="on-stop">On stop (clean up once after stopping dictation)</option>
+            <option value="live">Live (rolling background cleanup while dictating)</option>
+          </select>
+          <p
+            className="planner-row-meta"
+            style={{ marginTop: 6 }}
+            data-testid="note-dictation-cleanup-disclosure"
+          >
+            {noteDictationCleanupMode === 'off' ? (
+              <>
+                Off by default so local speech-to-text never silently sends private notes to an
+                LLM. Individual vaults can override this in Vault Settings, or you can invoke
+                one-off Clean up from the dictation bar when a vault allows it.
+              </>
+            ) : fastCleanupModel ? (
+              <>
+                Uses fast chat model <strong>{fastCleanupModel.label}</strong> via{' '}
+                {providerTargetLabel(fastCleanupProvider ?? undefined)} to fix ASR typos, homophones,
+                punctuation, and fillers using bounded surrounding note context (title, heading,
+                up to 400 chars preceding text, local note terms). Vaults locked to{' '}
+                <strong>Off</strong> in Vault Settings never send dictated text to an LLM; text is
+                never logged.
+              </>
+            ) : (
+              <>
+                No chat-capable AI model is configured yet — add a <code>chat</code> model on the
+                left before cleanup can run. Vaults locked to <strong>Off</strong> in Vault
+                Settings remain strictly private.
+              </>
+            )}
+          </p>
         </div>
       </div>
 

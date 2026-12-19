@@ -12,9 +12,11 @@ import {
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_MODE,
+  DEFAULT_NOTE_DICTATION_CLEANUP_MODE,
   type AutocompleteContextLevel,
   type AutocompleteDevice,
   type NoteAutocompleteMode,
+  type NoteDictationCleanupMode,
   type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
@@ -33,6 +35,7 @@ const logTextCache = new Map<string, boolean>();
 const contextLevelCache = new Map<string, AutocompleteContextLevel>();
 const noteAutocompleteModeCache = new Map<string, NoteAutocompleteMode>();
 const noteAutocompleteContextLevelCache = new Map<string, AutocompleteContextLevel>();
+const noteDictationCleanupModeCache = new Map<string, NoteDictationCleanupMode>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
 
 type ChangeListener = (hostId: string, modelId: string | null) => void;
@@ -42,10 +45,15 @@ type NoteAutocompleteContextLevelChangeListener = (
   hostId: string,
   level: AutocompleteContextLevel,
 ) => void;
+type NoteDictationCleanupModeChangeListener = (
+  hostId: string,
+  mode: NoteDictationCleanupMode,
+) => void;
 const changeListeners = new Set<ChangeListener>();
 const contextLevelListeners = new Set<ContextLevelChangeListener>();
 const noteAutocompleteModeListeners = new Set<NoteAutocompleteModeChangeListener>();
 const noteAutocompleteContextLevelListeners = new Set<NoteAutocompleteContextLevelChangeListener>();
+const noteDictationCleanupModeListeners = new Set<NoteDictationCleanupModeChangeListener>();
 
 function keyFor(hostId: string): string {
   return hostId || DEFAULT_HOST_ID;
@@ -152,6 +160,35 @@ export function subscribeNoteAutocompleteContextLevelChanged(
   };
 }
 
+export function getCachedNoteDictationCleanupMode(hostId: string): NoteDictationCleanupMode {
+  return noteDictationCleanupModeCache.get(keyFor(hostId)) ?? DEFAULT_NOTE_DICTATION_CLEANUP_MODE;
+}
+
+export function setCachedNoteDictationCleanupMode(
+  hostId: string,
+  mode: NoteDictationCleanupMode | null | undefined,
+): void {
+  const k = keyFor(hostId);
+  const normalized: NoteDictationCleanupMode =
+    mode === 'on-stop' || mode === 'live' ? mode : DEFAULT_NOTE_DICTATION_CLEANUP_MODE;
+  const prev = noteDictationCleanupModeCache.get(k);
+  noteDictationCleanupModeCache.set(k, normalized);
+  if (prev !== normalized) {
+    for (const listener of noteDictationCleanupModeListeners) {
+      listener(k, normalized);
+    }
+  }
+}
+
+export function subscribeNoteDictationCleanupModeChanged(
+  listener: NoteDictationCleanupModeChangeListener,
+): () => void {
+  noteDictationCleanupModeListeners.add(listener);
+  return () => {
+    noteDictationCleanupModeListeners.delete(listener);
+  };
+}
+
 export function setCachedAutocompleteModelId(hostId: string, modelId: string | null): void {
   const k = keyFor(hostId);
   const normalized = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
@@ -196,6 +233,10 @@ export async function loadAutocompleteModelId(
       setCachedNoteAutocompleteContextLevel(
         k,
         settings.noteAutocompleteContextLevel ?? DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
+      );
+      setCachedNoteDictationCleanupMode(
+        k,
+        settings.noteDictationCleanupMode ?? DEFAULT_NOTE_DICTATION_CLEANUP_MODE,
       );
       return id;
     })

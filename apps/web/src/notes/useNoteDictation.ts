@@ -7,6 +7,17 @@ import {
   type MutableRefObject,
   type RefObject,
 } from 'react';
+import {
+  DEFAULT_NOTE_DICTATION_CLEANUP_MODE,
+  resolveEffectiveNoteDictationCleanupMode,
+  type NoteDictationCleanupMode,
+  type VaultNoteDictationCleanupOverride,
+} from '@pocketagent/protocol';
+import {
+  getCachedNoteDictationCleanupMode,
+  setCachedNoteDictationCleanupMode,
+  subscribeNoteDictationCleanupModeChanged,
+} from '../agent/prompt-autocomplete.js';
 import type { ApiClient } from '../api/client.js';
 import type { HostEndpoint } from '../api/host.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -28,13 +39,20 @@ import {
 import type { CodeMirrorNoteEditorHandle } from '../components/CodeMirrorNoteEditor.js';
 import type { NoteToolbarDictationProps } from '../components/NoteContentToolbar.js';
 import { mergeDictatedText } from './capture-pref.js';
+import {
+  NoteDictationCleanupController,
+  type DictationCleanupApiFn,
+} from './dictation-cleanup.js';
 import type { OutlineHeading } from './outline.js';
 
 /**
- * PA-318 (Epic PA-315 Phase 2): Lifecycle coordinator & React hook wiring
- * `NoteDictationController`, `CodeMirrorNoteEditor` (`cm-dictation.ts`),
- * `NoteContentToolbar`, and `voice-owner.ts` inside `NotesVaultPage`.
+ * PA-318 / PA-319 (Epic PA-315 Phases 2 & 3): Lifecycle coordinator & React hook
+ * wiring `NoteDictationController`, `NoteDictationCleanupController`,
+ * `CodeMirrorNoteEditor` (`cm-dictation.ts`), `NoteContentToolbar`, and
+ * `voice-owner.ts` inside `NotesVaultPage`.
  */
+
+const CLEANUP_UNDO_TOAST_TTL_MS = 12_000;
 
 export interface ReadModeDictationTarget {
   /** Character offset in LF-normalized document coordinates (matches CM6 `doc` offsets). */
@@ -132,7 +150,29 @@ export interface NoteDictationUiSnapshot {
   activeTransportLabel: NoteDictationTransportLabel;
   warning: string | null;
   error: string | null;
+  /** PA-319: True while LLM cleanup is actively running. */
+  cleaning: boolean;
+  /** PA-319: True when uncleaned dictated spans exist and manual one-off Clean up is allowed. */
+  canManualCleanup: boolean;
+  /** PA-319: Non-blocking toast text shown after cleanup applies (with Undo button). */
+  cleanupUndoNotice: string | null;
 }
+
+export type NoteDictationEditorLike = Pick<
+  CodeMirrorNoteEditorHandle,
+  | 'startDictation'
+  | 'stopDictation'
+  | 'appendDictationDelta'
+  | 'appendDictationCommit'
+  | 'setDictationPartial'
+  | 'getDictationContextTail'
+> &
+  Partial<
+    Pick<
+      CodeMirrorNoteEditorHandle,
+      'setDictationMarkPending' | 'getDictationCleanupBridge' | 'undoDictationCleanup'
+    >
+  >;
 
 export interface NoteDictationHostContext {
   endpoint: HostEndpoint;
@@ -149,19 +189,23 @@ export interface NoteDictationHostContext {
   getDraft: () => string;
   outlineHeadings: readonly OutlineHeading[];
   activeHeadingId: string | null;
-  getEditor: () => Pick<
-    CodeMirrorNoteEditorHandle,
-    | 'startDictation'
-    | 'stopDictation'
-    | 'appendDictationDelta'
-    | 'appendDictationCommit'
-    | 'setDictationPartial'
-    | 'getDictationContextTail'
-  > | null;
+  getEditor: () => NoteDictationEditorLike | null;
   getTextarea: () => Pick<HTMLTextAreaElement, 'selectionEnd'> | null;
   transcribeBatch: NonNullable<NoteDictationOptions['transcribeBatch']>;
   onDraftChange: (nextContent: string) => void;
   onSwitchToLiveMode: (target: ReadModeDictationTarget) => void;
+  /** PA-319: Global host cleanup mode (`'off' | 'on-stop' | 'live'`). Defaults to `'off'`. */
+  globalCleanupMode?: NoteDictationCleanupMode;
+  /** PA-319: Per-vault cleanup override (`'inherit' | 'off' | 'on-stop' | 'live'`). Defaults to `'inherit'`. */
+  vaultCleanupOverride?: VaultNoteDictationCleanupOverride;
+  /** PA-319: Optional in-memory quick override selected in the dictation bar. */
+  sessionCleanupOverride?: NoteDictationCleanupMode | null;
+  /** PA-319: Server cleanup endpoint client call. */
+  cleanupDictation?: DictationCleanupApiFn;
+  /** PA-319: Local vault note names for jargon/wikilink spelling disambiguation. */
+  vaultNoteNames?: readonly string[];
+  /** PA-319: Local vault tags for domain term disambiguation. */
+  vaultTags?: readonly string[];
 }
 
 export interface NoteDictationSessionManagerOptions {
@@ -170,21 +214,56 @@ export interface NoteDictationSessionManagerOptions {
   createController?: (opts: NoteDictationOptions) => NoteDictationControllerLike;
   voiceRegistry?: VoiceOwnershipRegistry;
   unlockAudio?: () => Promise<boolean>;
+  /** PA-319: Optional timing/size overrides for deterministic live-cleanup unit tests. */
+  cleanupTiming?: {
+    pauseMs?: number;
+    bufferTriggerChars?: number;
+    hardMaxChars?: number;
+  };
+}
+
+interface ResolvedCleanupPolicy {
+  vaultLockedOff: boolean;
+  configuredMode: NoteDictationCleanupMode;
+  effectiveMode: NoteDictationCleanupMode;
+  manualOverride: boolean;
+}
+
+export function resolveSessionCleanupPolicy(ctx: {
+  globalCleanupMode?: NoteDictationCleanupMode;
+  vaultCleanupOverride?: VaultNoteDictationCleanupOverride;
+  sessionCleanupOverride?: NoteDictationCleanupMode | null;
+}): ResolvedCleanupPolicy {
+  const vaultOverride = ctx.vaultCleanupOverride ?? 'inherit';
+  const vaultLockedOff = vaultOverride === 'off';
+  const configuredMode = resolveEffectiveNoteDictationCleanupMode(
+    ctx.globalCleanupMode ?? DEFAULT_NOTE_DICTATION_CLEANUP_MODE,
+    vaultOverride,
+  );
+  const effectiveMode: NoteDictationCleanupMode = vaultLockedOff
+    ? 'off'
+    : (ctx.sessionCleanupOverride ?? configuredMode);
+  const manualOverride =
+    !vaultLockedOff && configuredMode === 'off' && effectiveMode !== 'off';
+  return { vaultLockedOff, configuredMode, effectiveMode, manualOverride };
 }
 
 /**
  * Pure, DOM-free lifecycle coordinator backing `useNoteDictation`.
- * Owns the active `NoteDictationController`, exclusive `voice-owner.ts`
- * registration, Read -> Live deferred start, note-switch guard, and clean
- * final-flush teardown so every lifecycle invariant is directly unit-testable.
+ * Owns the active `NoteDictationController`, `NoteDictationCleanupController`,
+ * exclusive `voice-owner.ts` registration, Read -> Live deferred start,
+ * note-switch guard, and clean final-flush + post-stop cleanup teardown so
+ * every lifecycle invariant is directly unit-testable.
  */
 export class NoteDictationSessionManager {
   private controller: NoteDictationControllerLike | null = null;
   private voiceOwner: VoiceOwnerHandle | null = null;
   private sessionSeq = 0;
+  private postStopCleanupSeq = 0;
   private pendingStart: { notePath: string; anchor: number } | null = null;
   private textareaAnchor = 0;
   private disposed = false;
+  private cleanupUndoTimer: ReturnType<typeof setTimeout> | null = null;
   private ui: NoteDictationUiSnapshot = {
     active: false,
     status: 'stopped',
@@ -193,14 +272,71 @@ export class NoteDictationSessionManager {
     activeTransportLabel: 'VAD',
     warning: null,
     error: null,
+    cleaning: false,
+    canManualCleanup: false,
+    cleanupUndoNotice: null,
   };
 
   private readonly voiceRegistry: VoiceOwnershipRegistry;
   private readonly unlockAudio: () => Promise<boolean>;
+  private readonly cleanupController: NoteDictationCleanupController;
 
   constructor(private readonly opts: NoteDictationSessionManagerOptions) {
     this.voiceRegistry = opts.voiceRegistry ?? voiceOwners;
     this.unlockAudio = opts.unlockAudio ?? unlockAudioContext;
+    this.cleanupController = new NoteDictationCleanupController({
+      getContext: () => {
+        const cur = this.opts.getContext();
+        const policy = resolveSessionCleanupPolicy(cur);
+        return {
+          vaultId: cur.vaultId,
+          notePath: cur.notePath,
+          noteName: cur.noteName,
+          headings: cur.outlineHeadings,
+          language: cur.language,
+          sttHasPunctuation: cur.config.hasPunctuation,
+          ...(cur.vaultNoteNames ? { vaultNoteNames: cur.vaultNoteNames } : {}),
+          ...(cur.vaultTags ? { vaultTags: cur.vaultTags } : {}),
+          manualOverride: policy.manualOverride,
+          getEditorBridge: () =>
+            cur.isDesktop ? (cur.getEditor()?.getDictationCleanupBridge?.() ?? null) : null,
+        };
+      },
+      cleanupApi: (vaultId, body, signal) => {
+        const apiFn = this.opts.getContext().cleanupDictation;
+        if (!apiFn) {
+          return Promise.resolve({
+            cleanedText: body.text,
+            changed: false,
+            skippedReason: 'model_error',
+            model: null,
+            latencyMs: null,
+          });
+        }
+        return apiFn(vaultId, body, signal);
+      },
+      ...(opts.cleanupTiming?.pauseMs !== undefined
+        ? { pauseMs: opts.cleanupTiming.pauseMs }
+        : {}),
+      ...(opts.cleanupTiming?.bufferTriggerChars !== undefined
+        ? { bufferTriggerChars: opts.cleanupTiming.bufferTriggerChars }
+        : {}),
+      ...(opts.cleanupTiming?.hardMaxChars !== undefined
+        ? { hardMaxChars: opts.cleanupTiming.hardMaxChars }
+        : {}),
+      onBusyChange: (cleaning) => {
+        this.updateUi({ cleaning });
+      },
+      onApplied: ({ mode }) => {
+        this.refreshCanManualCleanup();
+        if (mode === 'on-stop' || mode === 'manual') {
+          this.showCleanupUndoNotice('Cleaned up dictation');
+        }
+      },
+      onWarning: (message) => {
+        this.updateUi({ warning: message });
+      },
+    });
   }
 
   getSnapshot(): NoteDictationUiSnapshot {
@@ -220,7 +356,10 @@ export class NoteDictationSessionManager {
       next.activeModelLabel === this.ui.activeModelLabel &&
       next.activeTransportLabel === this.ui.activeTransportLabel &&
       next.warning === this.ui.warning &&
-      next.error === this.ui.error
+      next.error === this.ui.error &&
+      next.cleaning === this.ui.cleaning &&
+      next.canManualCleanup === this.ui.canManualCleanup &&
+      next.cleanupUndoNotice === this.ui.cleanupUndoNotice
     ) {
       return;
     }
@@ -228,6 +367,34 @@ export class NoteDictationSessionManager {
     if (!this.disposed) {
       this.opts.onUiChange(next);
     }
+  }
+
+  private clearCleanupUndoTimer(): void {
+    if (this.cleanupUndoTimer !== null) {
+      clearTimeout(this.cleanupUndoTimer);
+      this.cleanupUndoTimer = null;
+    }
+  }
+
+  private showCleanupUndoNotice(message: string): void {
+    this.clearCleanupUndoTimer();
+    this.updateUi({ cleanupUndoNotice: message });
+    this.cleanupUndoTimer = setTimeout(() => {
+      this.cleanupUndoTimer = null;
+      this.updateUi({ cleanupUndoNotice: null });
+    }, CLEANUP_UNDO_TOAST_TTL_MS);
+  }
+
+  private refreshCanManualCleanup(): void {
+    const cur = this.opts.getContext();
+    const policy = resolveSessionCleanupPolicy(cur);
+    if (policy.vaultLockedOff || !cur.isDesktop || !cur.notePath || !cur.cleanupDictation) {
+      this.updateUi({ canManualCleanup: false });
+      return;
+    }
+    const bridge = cur.getEditor()?.getDictationCleanupBridge?.() ?? null;
+    const hasUncleaned = Boolean(bridge && bridge.getUncleanedSpans().length > 0);
+    this.updateUi({ canManualCleanup: hasUncleaned });
   }
 
   private releaseVoiceOwnership(): void {
@@ -239,6 +406,47 @@ export class NoteDictationSessionManager {
 
   dismissNotice(): void {
     this.updateUi({ warning: null, error: null });
+  }
+
+  dismissCleanupUndo(): void {
+    this.clearCleanupUndoTimer();
+    this.updateUi({ cleanupUndoNotice: null });
+  }
+
+  undoCleanup(): void {
+    this.clearCleanupUndoTimer();
+    this.updateUi({ cleanupUndoNotice: null });
+    const cur = this.opts.getContext();
+    if (cur.isDesktop) {
+      cur.getEditor()?.undoDictationCleanup?.();
+    }
+    this.refreshCanManualCleanup();
+  }
+
+  /** PA-319: Syncs editor pending-mark behavior when the user adjusts cleanup mode in the bar. */
+  notifyCleanupModeChanged(nextMode: NoteDictationCleanupMode): void {
+    const cur = this.opts.getContext();
+    const policy = resolveSessionCleanupPolicy(cur);
+    const effective = policy.vaultLockedOff ? 'off' : nextMode;
+    if (cur.isDesktop) {
+      cur.getEditor()?.setDictationMarkPending?.(effective === 'live');
+      if (effective !== 'live') {
+        this.cleanupController.cancel();
+      }
+    }
+    this.refreshCanManualCleanup();
+  }
+
+  /** PA-319: Runs explicit one-off LLM cleanup on uncleaned dictated spans (respects vault `'off'`). */
+  async triggerManualCleanup(): Promise<void> {
+    if (this.disposed || this.controller || this.cleanupController.isBusy()) return;
+    const cur = this.opts.getContext();
+    const policy = resolveSessionCleanupPolicy(cur);
+    if (policy.vaultLockedOff || !cur.cleanupDictation || !cur.isDesktop || !cur.notePath) {
+      return;
+    }
+    await this.cleanupController.runOnStopCleanup({ manual: true });
+    this.refreshCanManualCleanup();
   }
 
   toggle(): void {
@@ -286,16 +494,21 @@ export class NoteDictationSessionManager {
 
   async restartWithDevice(deviceId: string): Promise<void> {
     if (!this.controller) return;
-    await this.stop();
+    await this.stop({ skipCleanup: true });
     if (!this.disposed) {
       await this.startNow(undefined, deviceId);
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { skipCleanup?: boolean }): Promise<void> {
     this.pendingStart = null;
     const controller = this.controller;
+    const seqAtStop = this.sessionSeq;
+
     if (!controller) {
+      if (options?.skipCleanup) {
+        this.cleanupController.cancel();
+      }
       this.releaseVoiceOwnership();
       this.opts.getContext().getEditor()?.stopDictation();
       this.updateUi({ active: false, status: 'stopped', level: 0 });
@@ -313,25 +526,65 @@ export class NoteDictationSessionManager {
       this.releaseVoiceOwnership();
       this.updateUi({ active: false, status: 'stopped', level: 0 });
     }
+
+    if (options?.skipCleanup || this.disposed || this.sessionSeq !== seqAtStop) {
+      this.cleanupController.cancel();
+      return;
+    }
+
+    await this.runPostStopCleanupOnce(seqAtStop);
   }
 
-  /** Called when the active note path or vault changes (stops active capture & clears notices). */
+  private async runPostStopCleanupOnce(sessionSeq: number): Promise<void> {
+    if (this.postStopCleanupSeq === sessionSeq) return;
+    this.postStopCleanupSeq = sessionSeq;
+
+    const latest = this.opts.getContext();
+    const policy = resolveSessionCleanupPolicy(latest);
+    if (policy.vaultLockedOff || !latest.cleanupDictation || !latest.isDesktop) {
+      this.cleanupController.cancel();
+      this.refreshCanManualCleanup();
+      return;
+    }
+
+    if (policy.effectiveMode === 'live') {
+      await this.cleanupController.flushLiveOnStop();
+      this.refreshCanManualCleanup();
+    } else if (policy.effectiveMode === 'on-stop') {
+      await this.cleanupController.runOnStopCleanup({ manual: policy.manualOverride });
+      this.refreshCanManualCleanup();
+    } else {
+      // `'off'` mode: make ZERO cleanup requests, but expose the manual "Clean up" button if spans exist.
+      this.refreshCanManualCleanup();
+    }
+  }
+
+  /** Called when the active note path or vault changes (stops active capture, cancels cleanup & clears notices). */
   onNoteOrVaultChanged(): void {
     this.pendingStart = null;
+    this.clearCleanupUndoTimer();
+    this.cleanupController.cancel();
     if (this.controller) {
-      void this.stop();
+      void this.stop({ skipCleanup: true });
     } else {
       this.releaseVoiceOwnership();
     }
-    this.updateUi({ warning: null, error: null });
+    this.updateUi({
+      warning: null,
+      error: null,
+      canManualCleanup: false,
+      cleanupUndoNotice: null,
+    });
   }
 
   /** Clean teardown on unmount or pagehide. */
   dispose(): void {
     this.disposed = true;
     this.pendingStart = null;
+    this.clearCleanupUndoTimer();
+    this.cleanupController.cancel();
     if (this.controller) {
-      void this.stop();
+      void this.stop({ skipCleanup: true });
     } else {
       this.releaseVoiceOwnership();
     }
@@ -366,9 +619,20 @@ export class NoteDictationSessionManager {
     const startedVaultId = cur.vaultId;
     const sessionSeq = ++this.sessionSeq;
 
+    // Cancel any leftover cleanup or undo toast from a previous dictation session.
+    this.clearCleanupUndoTimer();
+    this.cleanupController.cancel();
+
+    const startPolicy = resolveSessionCleanupPolicy(cur);
+    const markPendingCleanup = !startPolicy.vaultLockedOff && startPolicy.effectiveMode === 'live';
+
     const editor = cur.getEditor();
     if (cur.isDesktop && editor) {
-      editor.startDictation(explicitAnchor);
+      if (markPendingCleanup) {
+        editor.startDictation(explicitAnchor, { markPendingCleanup: true });
+      } else {
+        editor.startDictation(explicitAnchor);
+      }
     } else {
       const ta = cur.getTextarea();
       const draftLen = cur.getDraft().length;
@@ -395,6 +659,8 @@ export class NoteDictationSessionManager {
     this.updateUi({
       warning: null,
       error: null,
+      cleanupUndoNotice: null,
+      canManualCleanup: false,
       active: true,
       status: 'connecting',
       level: 0,
@@ -406,6 +672,19 @@ export class NoteDictationSessionManager {
       if (this.disposed || this.sessionSeq !== sessionSeq) return false;
       const latest = this.opts.getContext();
       return latest.notePath === startedNotePath && latest.vaultId === startedVaultId;
+    };
+
+    const notifyLiveIfActive = (): void => {
+      const latest = this.opts.getContext();
+      const policy = resolveSessionCleanupPolicy(latest);
+      if (
+        !policy.vaultLockedOff &&
+        policy.effectiveMode === 'live' &&
+        latest.cleanupDictation &&
+        latest.isDesktop
+      ) {
+        this.cleanupController.notifyLiveSpeechActivity();
+      }
     };
 
     const controllerOpts: NoteDictationOptions = {
@@ -445,7 +724,9 @@ export class NoteDictationSessionManager {
         const latest = this.opts.getContext();
         const activeEditor = latest.getEditor();
         if (latest.isDesktop && activeEditor) {
-          activeEditor.appendDictationDelta(text);
+          if (activeEditor.appendDictationDelta(text)) {
+            notifyLiveIfActive();
+          }
         } else {
           this.insertIntoPlainTextarea('delta', text);
         }
@@ -463,9 +744,24 @@ export class NoteDictationSessionManager {
         const latest = this.opts.getContext();
         const activeEditor = latest.getEditor();
         if (latest.isDesktop && activeEditor) {
-          activeEditor.appendDictationCommit(text);
+          if (activeEditor.appendDictationCommit(text)) {
+            notifyLiveIfActive();
+          }
         } else {
           this.insertIntoPlainTextarea('commit', text);
+        }
+      },
+      onEou: () => {
+        if (!isCurrentSession()) return;
+        const latest = this.opts.getContext();
+        const policy = resolveSessionCleanupPolicy(latest);
+        if (
+          !policy.vaultLockedOff &&
+          policy.effectiveMode === 'live' &&
+          latest.cleanupDictation &&
+          latest.isDesktop
+        ) {
+          this.cleanupController.notifyLiveEou();
         }
       },
       onStatus: (nextStatus) => {
@@ -497,6 +793,7 @@ export class NoteDictationSessionManager {
         }
         if (!this.disposed && this.sessionSeq === sessionSeq) {
           this.updateUi({ active: false, status: 'stopped', level: 0 });
+          this.refreshCanManualCleanup();
         }
       },
     };
@@ -512,6 +809,7 @@ export class NoteDictationSessionManager {
       if (this.controller === controller) {
         this.controller = null;
       }
+      this.cleanupController.cancel();
       this.opts.getContext().getEditor()?.stopDictation();
       if (this.voiceOwner === ownerHandle) {
         this.releaseVoiceOwnership();
@@ -532,6 +830,8 @@ export interface UseNoteDictationParams {
   api: ApiClient;
   endpoint: HostEndpoint;
   vaultId: string;
+  /** PA-319: Per-vault override for dictation LLM cleanup (`'inherit' | 'off' | 'on-stop' | 'live'`). */
+  vaultCleanupOverride?: VaultNoteDictationCleanupOverride;
   notePath: string | null;
   noteName: string;
   isEditable: boolean;
@@ -541,6 +841,8 @@ export interface UseNoteDictationParams {
   draftRef: MutableRefObject<string>;
   outlineHeadings: readonly OutlineHeading[];
   activeHeadingId: string | null;
+  vaultNoteNames?: readonly string[];
+  vaultTags?: readonly string[];
   cmEditorRef: RefObject<CodeMirrorNoteEditorHandle | null>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   onDraftChange: (nextContent: string) => void;
@@ -575,6 +877,7 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     api,
     endpoint,
     vaultId,
+    vaultCleanupOverride = 'inherit',
     notePath,
     noteName,
     isEditable,
@@ -584,6 +887,8 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     draftRef,
     outlineHeadings,
     activeHeadingId,
+    vaultNoteNames,
+    vaultTags,
     cmEditorRef,
     textareaRef,
     onDraftChange,
@@ -592,8 +897,14 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     voiceRegistry = voiceOwners,
   } = params;
 
+  const hostId = endpoint.id;
   const [config, setConfig] = useState<ResolvedNoteDictationConfig>(UNAVAILABLE_CONFIG);
   const [language, setLanguage] = useState('');
+  const [globalCleanupMode, setGlobalCleanupMode] = useState<NoteDictationCleanupMode>(() =>
+    getCachedNoteDictationCleanupMode(hostId),
+  );
+  const [sessionCleanupOverride, setSessionCleanupOverride] =
+    useState<NoteDictationCleanupMode | null>(null);
   const [ui, setUi] = useState<NoteDictationUiSnapshot>({
     active: false,
     status: 'stopped',
@@ -602,6 +913,9 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     activeTransportLabel: 'VAD',
     warning: null,
     error: null,
+    cleaning: false,
+    canManualCleanup: false,
+    cleanupUndoNotice: null,
   });
 
   const {
@@ -610,6 +924,38 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     selectDevice: selectMic,
     refresh: refreshMics,
   } = useAudioInputDevices();
+
+  // Keep global cleanup mode synced with Settings changes on this host.
+  useEffect(() => {
+    setGlobalCleanupMode(getCachedNoteDictationCleanupMode(hostId));
+    return subscribeNoteDictationCleanupModeChanged((changedHostId, nextMode) => {
+      if (changedHostId === hostId) {
+        setGlobalCleanupMode(nextMode);
+      }
+    });
+  }, [hostId]);
+
+  // Reset per-session quick override when switching vaults or when vault locks cleanup off.
+  useEffect(() => {
+    setSessionCleanupOverride(null);
+  }, [vaultId]);
+
+  useEffect(() => {
+    if (vaultCleanupOverride === 'off') {
+      setSessionCleanupOverride(null);
+      managerRef.current?.notifyCleanupModeChanged('off');
+    }
+  }, [vaultCleanupOverride]);
+
+  const cleanupPolicy = useMemo(
+    () =>
+      resolveSessionCleanupPolicy({
+        globalCleanupMode,
+        vaultCleanupOverride,
+        sessionCleanupOverride,
+      }),
+    [globalCleanupMode, vaultCleanupOverride, sessionCleanupOverride],
+  );
 
   const contextRef = useRef<NoteDictationHostContext>({
     endpoint,
@@ -631,6 +977,12 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     transcribeBatch: (audio, opts) => api.transcribeVoiceStandalone(audio, opts),
     onDraftChange,
     onSwitchToLiveMode,
+    globalCleanupMode,
+    vaultCleanupOverride,
+    sessionCleanupOverride,
+    cleanupDictation: (vId, body, signal) => api.cleanupNoteDictation(vId, body, signal),
+    ...(vaultNoteNames ? { vaultNoteNames } : {}),
+    ...(vaultTags ? { vaultTags } : {}),
   });
   contextRef.current = {
     endpoint,
@@ -652,6 +1004,12 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     transcribeBatch: (audio, opts) => api.transcribeVoiceStandalone(audio, opts),
     onDraftChange,
     onSwitchToLiveMode,
+    globalCleanupMode,
+    vaultCleanupOverride,
+    sessionCleanupOverride,
+    cleanupDictation: (vId, body, signal) => api.cleanupNoteDictation(vId, body, signal),
+    ...(vaultNoteNames ? { vaultNoteNames } : {}),
+    ...(vaultTags ? { vaultTags } : {}),
   };
 
   const managerRef = useRef<NoteDictationSessionManager | null>(null);
@@ -664,7 +1022,7 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     });
   }
 
-  // Load effective note-dictation STT configuration from existing PA-316 settings DTO + model catalog.
+  // Load effective note-dictation STT & cleanup configuration from PA-316/PA-319 settings DTO + model catalog.
   useEffect(() => {
     let cancelled = false;
     Promise.all([
@@ -683,6 +1041,10 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
         const resolved = resolveNoteDictationConfig(plannerSettings, models, runtimeSettings);
         setConfig(resolved);
         setLanguage(resolved.defaultLanguage);
+        const cleanupMode =
+          plannerSettings?.noteDictationCleanupMode ?? DEFAULT_NOTE_DICTATION_CLEANUP_MODE;
+        setGlobalCleanupMode(cleanupMode);
+        setCachedNoteDictationCleanupMode(hostId, cleanupMode);
       })
       .catch(() => {
         if (!cancelled) setConfig(UNAVAILABLE_CONFIG);
@@ -690,7 +1052,7 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, hostId]);
 
   const stopDictation = useCallback(async (): Promise<void> => {
     await managerRef.current?.stop();
@@ -720,6 +1082,32 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
     managerRef.current?.dismissNotice();
   }, []);
 
+  const handleChangeCleanupMode = useCallback(
+    (nextMode: NoteDictationCleanupMode) => {
+      if (vaultCleanupOverride === 'off') return;
+      const nextOverride = nextMode === cleanupPolicy.configuredMode ? null : nextMode;
+      setSessionCleanupOverride(nextOverride);
+      contextRef.current = {
+        ...contextRef.current,
+        sessionCleanupOverride: nextOverride,
+      };
+      managerRef.current?.notifyCleanupModeChanged(nextMode);
+    },
+    [vaultCleanupOverride, cleanupPolicy.configuredMode],
+  );
+
+  const handleManualCleanup = useCallback(() => {
+    void managerRef.current?.triggerManualCleanup();
+  }, []);
+
+  const handleUndoCleanup = useCallback(() => {
+    managerRef.current?.undoCleanup();
+  }, []);
+
+  const handleDismissCleanupUndo = useCallback(() => {
+    managerRef.current?.dismissCleanupUndo();
+  }, []);
+
   // Stop & clear notices when switching notes, closing the tab, or switching vaults.
   const prevScopeRef = useRef<{ vaultId: string; notePath: string | null }>({
     vaultId,
@@ -736,7 +1124,7 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
   // Ensure teardown on pagehide / component unmount.
   useEffect(() => {
     const onPageHide = (): void => {
-      void managerRef.current?.stop();
+      void managerRef.current?.stop({ skipCleanup: true });
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', onPageHide);
@@ -772,10 +1160,24 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
       warning: ui.warning,
       error: ui.error,
       onDismissNotice: handleDismissNotice,
+      ...(isDesktop
+        ? {
+            cleanupMode: cleanupPolicy.effectiveMode,
+            vaultCleanupLockedOff: cleanupPolicy.vaultLockedOff,
+            onChangeCleanupMode: handleChangeCleanupMode,
+            cleaning: ui.cleaning,
+            canManualCleanup: ui.canManualCleanup,
+            onManualCleanup: handleManualCleanup,
+            cleanupUndoNotice: ui.cleanupUndoNotice,
+            onUndoCleanup: handleUndoCleanup,
+            onDismissCleanupUndo: handleDismissCleanupUndo,
+          }
+        : {}),
     }),
     [
       config,
       isEditable,
+      isDesktop,
       notePath,
       ui,
       language,
@@ -785,6 +1187,11 @@ export function useNoteDictation(params: UseNoteDictationParams): UseNoteDictati
       handleSelectMic,
       refreshMics,
       handleDismissNotice,
+      cleanupPolicy,
+      handleChangeCleanupMode,
+      handleManualCleanup,
+      handleUndoCleanup,
+      handleDismissCleanupUndo,
     ],
   );
 

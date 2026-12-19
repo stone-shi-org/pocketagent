@@ -125,6 +125,19 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
+    if (
+      (parsed.data.noteAutocompleteMode !== undefined ||
+        parsed.data.noteDictationCleanupMode !== undefined) &&
+      request.mcpPrincipal !== undefined
+    ) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message:
+            'An MCP client cannot change note autocomplete or dictation cleanup settings on this host.',
+        },
+      });
+    }
     try {
       const ws = app.pocket.docWorkspaces.create(parsed.data, request.log);
       auditConfigChange(request, 'document workspace created', {
@@ -158,13 +171,16 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
       typeof rawBody === 'object' &&
       (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
     if (
-      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      (parsed.data.noteAutocompleteMode !== undefined ||
+        parsed.data.noteDictationCleanupMode !== undefined ||
+        hasRawNoteContextLevel) &&
       request.mcpPrincipal !== undefined
     ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',
-          message: 'An MCP client cannot change note autocomplete settings on this host.',
+          message:
+            'An MCP client cannot change note autocomplete or dictation cleanup settings on this host.',
         },
       });
     }

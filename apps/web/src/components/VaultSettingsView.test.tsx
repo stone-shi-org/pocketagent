@@ -92,7 +92,46 @@ describe('VaultSettingsView', () => {
     expect(html).toContain('Editor');
     expect(html).toContain('data-testid="vault-settings-inline-completion-toggle"');
     expect(html).toContain('data-testid="vault-settings-note-autocomplete-mode"');
+    expect(html).toContain('data-testid="vault-settings-note-dictation-cleanup-mode"');
     expect(html).toContain('Inherit host setting');
+  });
+
+  it('PA-319: reflects per-vault dictation LLM cleanup override options (inherit, off lockdown, on-stop, live)', () => {
+    const lockedVault = makeVault({ noteDictationCleanupMode: 'off' });
+    const lockedHtml = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('local', '')}>
+        <VaultSettingsView
+          vaultId={lockedVault.id}
+          vault={lockedVault}
+          entries={[]}
+          vaultConfig={null}
+          refreshNonce={0}
+          onNavigateNote={vi.fn()}
+          onApiError={vi.fn()}
+        />
+      </HostProvider>,
+    );
+    expect(lockedHtml).toContain('data-testid="vault-settings-note-dictation-cleanup-mode"');
+    expect(lockedHtml).toContain('Off (locked — never send dictated text to an LLM)');
+    expect(lockedHtml).toContain('On stop (clean up once after stopping dictation)');
+    expect(lockedHtml).toContain('Live (rolling background cleanup while dictating)');
+    expect(lockedHtml).toContain('<option value="off" selected="">');
+
+    const liveVault = makeVault({ noteDictationCleanupMode: 'live' });
+    const liveHtml = renderToStaticMarkup(
+      <HostProvider endpoint={hostEndpoint('local', '')}>
+        <VaultSettingsView
+          vaultId={liveVault.id}
+          vault={liveVault}
+          entries={[]}
+          vaultConfig={null}
+          refreshNonce={0}
+          onNavigateNote={vi.fn()}
+          onApiError={vi.fn()}
+        />
+      </HostProvider>,
+    );
+    expect(liveHtml).toContain('<option value="live" selected="">');
   });
 
   it('omits Git Sync for non-git vaults and shows Hybrid ready when all chunks are embedded', () => {

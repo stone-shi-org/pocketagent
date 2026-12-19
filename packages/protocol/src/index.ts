@@ -29,6 +29,7 @@ export * from './note-annotations.js';
 export * from './note-annotations-anchor.js';
 export * from './note-translate.js';
 export * from './note-complete.js';
+export * from './note-dictation-cleanup.js';
 export * from './notes.js';
 export * from './notes-config.js';
 export * from './notes-icons.js';

@@ -6,8 +6,10 @@ import {
   type DocWorkspaceIndexMode,
   type InkRecognitionStatusResponse,
   type NoteAutocompleteMode,
+  type NoteDictationCleanupMode,
   type NoteVaultInfo,
   type VaultNoteAutocompleteOverride,
+  type VaultNoteDictationCleanupOverride,
   type VaultSyncStatus,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
@@ -16,9 +18,11 @@ import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
   getCachedAutocompleteModelId,
   getCachedNoteAutocompleteMode,
+  getCachedNoteDictationCleanupMode,
   loadAutocompleteModelId,
   subscribeAutocompleteModelChanged,
   subscribeNoteAutocompleteModeChanged,
+  subscribeNoteDictationCleanupModeChanged,
 } from '../agent/prompt-autocomplete.js';
 import {
   loadNoteInlineCompletionPref,
@@ -129,21 +133,28 @@ export function VaultSettingsView({
   const [hostNoteAutocompleteMode, setHostNoteAutocompleteMode] = useState<NoteAutocompleteMode>(
     () => getCachedNoteAutocompleteMode(hostId),
   );
+  const [hostNoteDictationCleanupMode, setHostNoteDictationCleanupMode] =
+    useState<NoteDictationCleanupMode>(() => getCachedNoteDictationCleanupMode(hostId));
   useEffect(() => {
     let cancelled = false;
     setHostAutocompleteModelId(getCachedAutocompleteModelId(hostId) ?? null);
     setHostNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+    setHostNoteDictationCleanupMode(getCachedNoteDictationCleanupMode(hostId));
     const unsubModel = subscribeAutocompleteModelChanged((changedHostId, next) => {
       if (changedHostId === hostId) setHostAutocompleteModelId(next);
     });
     const unsubMode = subscribeNoteAutocompleteModeChanged((changedHostId, next) => {
       if (changedHostId === hostId) setHostNoteAutocompleteMode(next);
     });
+    const unsubCleanupMode = subscribeNoteDictationCleanupModeChanged((changedHostId, next) => {
+      if (changedHostId === hostId) setHostNoteDictationCleanupMode(next);
+    });
     if (getCachedAutocompleteModelId(hostId) === undefined) {
       void loadAutocompleteModelId(api, hostId).then((id) => {
         if (!cancelled) {
           setHostAutocompleteModelId(id);
           setHostNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+          setHostNoteDictationCleanupMode(getCachedNoteDictationCleanupMode(hostId));
         }
       });
     }
@@ -151,6 +162,7 @@ export function VaultSettingsView({
       cancelled = true;
       unsubModel();
       unsubMode();
+      unsubCleanupMode();
     };
   }, [api, hostId]);
 
@@ -1197,6 +1209,62 @@ export function VaultSettingsView({
                   </option>
                   <option value="off">Off (never send this vault’s notes to a model)</option>
                   <option value="on">On (allow when host setting is enabled)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label
+                  className="settings-row-label"
+                  htmlFor="vault-settings-note-dictation-cleanup-mode"
+                >
+                  Voice dictation LLM cleanup
+                </label>
+                <p className="transport-hint">
+                  Controls whether dictated speech in this vault may be sent to a fast chat model
+                  to fix ASR errors, punctuation, homophones, and verbal fillers. Choosing{' '}
+                  <strong>Off</strong> locks this vault down so neither automatic cleanup nor
+                  one-off Clean up can ever send dictated text to an LLM. Dictated text, note
+                  context, and cleaned output are never logged.
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <select
+                  id="vault-settings-note-dictation-cleanup-mode"
+                  className="settings-select"
+                  data-testid="vault-settings-note-dictation-cleanup-mode"
+                  value={activeVault.noteDictationCleanupMode ?? 'inherit'}
+                  disabled={busyKey === 'noteDictationCleanupMode'}
+                  onChange={(e) => {
+                    const next = e.target.value as VaultNoteDictationCleanupOverride;
+                    void runVaultPatch(
+                      'noteDictationCleanupMode',
+                      { noteDictationCleanupMode: next },
+                      next === 'off'
+                        ? 'Dictation LLM cleanup locked off for this vault.'
+                        : next === 'on-stop'
+                          ? 'Dictation LLM cleanup set to On stop for this vault.'
+                          : next === 'live'
+                            ? 'Dictation LLM cleanup set to Live rolling mode for this vault.'
+                            : 'Vault now inherits the host dictation LLM cleanup setting.',
+                    );
+                  }}
+                >
+                  <option value="inherit">
+                    Inherit host setting (currently{' '}
+                    {hostNoteDictationCleanupMode === 'live'
+                      ? 'Live'
+                      : hostNoteDictationCleanupMode === 'on-stop'
+                        ? 'On stop'
+                        : 'Off'}
+                    )
+                  </option>
+                  <option value="off">Off (locked — never send dictated text to an LLM)</option>
+                  <option value="on-stop">On stop (clean up once after stopping dictation)</option>
+                  <option value="live">Live (rolling background cleanup while dictating)</option>
                 </select>
               </div>
             </div>

@@ -68,17 +68,26 @@ import {
   setAutocompleteDataEffect,
 } from '../notes/cm-autocomplete.js';
 import {
+  applyNoteDictationCleanupReplacements,
+  clearAllNoteDictationPendingMarks,
   clearNoteDictationSpans,
   getDictatedSpans,
   getNoteDictationState,
+  getPendingDictatedSpans,
+  getUncleanedDictatedSpans,
   insertNoteDictationCommit,
   insertNoteDictationDelta,
   noteDictationExtension,
+  registerNoteDictationCleanupRanges,
+  setNoteDictationMarkPending,
   setNoteDictationPartial,
   startNoteDictation,
   stopNoteDictation,
+  undoNoteDictationCleanup,
+  unregisterNoteDictationCleanupRanges,
   type DictatedSpan,
 } from '../notes/cm-dictation.js';
+import type { DictationCleanupEditorBridge } from '../notes/dictation-cleanup.js';
 import {
   NOTE_INLINE_COMPLETION_INDEX_DEBOUNCE_MS,
   createNoteLocalIndexCache,
@@ -176,8 +185,8 @@ export interface CodeMirrorNoteEditorHandle {
   getAnnotationRect: (annId: string) => AnchoredRect | null;
   /** PA-283: Collapses selection / dismisses the editor selection bar after an action. */
   clearSelectionBar: () => void;
-  /** PA-318: Pins the dictation insertion anchor at `anchor` (or current cursor) and activates dictation decorations. */
-  startDictation: (anchor?: number) => number | null;
+  /** PA-318 / PA-319: Pins the dictation insertion anchor at `anchor` (or current cursor) and activates dictation decorations. */
+  startDictation: (anchor?: number, opts?: { markPendingCleanup?: boolean }) => number | null;
   /** PA-318: Stops dictation decorations & clears any partial preview while retaining tracked spans for PA-319. */
   stopDictation: () => void;
   /** PA-318: Inserts a zero-separator `live_stt_grpc` delta fragment at the dictation anchor. */
@@ -186,10 +195,16 @@ export interface CodeMirrorNoteEditorHandle {
   appendDictationCommit: (text: string) => boolean;
   /** PA-318: Updates the inline muted partial preview widget at the dictation anchor. */
   setDictationPartial: (text: string) => void;
+  /** PA-319: Toggles whether newly dictated spans receive `'live'` pending-cleanup marks. */
+  setDictationMarkPending: (markPendingCleanup: boolean) => void;
   /** PA-318 / PA-319: Returns tracked dictated character ranges and their `userEdited` flags. */
   getDictatedSpans: () => readonly DictatedSpan[];
   /** PA-318 / PA-319: Clears tracked dictated spans after cleanup. */
   clearDictatedSpans: () => void;
+  /** PA-319: Returns an edit-safe bridge for `NoteDictationCleanupController`. */
+  getDictationCleanupBridge: () => DictationCleanupEditorBridge | null;
+  /** PA-319: Undoes the most recent isolated LLM cleanup transaction in CM6 history. */
+  undoDictationCleanup: () => boolean;
   /** PA-318: Reads up to `maxChars` preceding the dictation anchor for Whisper continuity prompts. */
   getDictationContextTail: (maxChars?: number) => string;
 }
@@ -1698,13 +1713,15 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             view.dispatch({ selection: { anchor: head } });
           }
         },
-        startDictation: (anchor) => {
+        startDictation: (anchor, opts) => {
           const view = viewRef.current;
           if (!view) return null;
-          const pinned = startNoteDictation(
-            view,
-            anchor !== undefined ? { anchor } : {},
-          );
+          const pinned = startNoteDictation(view, {
+            ...(anchor !== undefined ? { anchor } : {}),
+            ...(opts?.markPendingCleanup !== undefined
+              ? { markPendingCleanup: opts.markPendingCleanup }
+              : {}),
+          });
           if (anchor !== undefined) {
             view.dispatch({
               selection: EditorSelection.cursor(pinned),
@@ -1737,6 +1754,11 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           if (!view) return;
           setNoteDictationPartial(view, text);
         },
+        setDictationMarkPending: (markPendingCleanup) => {
+          const view = viewRef.current;
+          if (!view) return;
+          setNoteDictationMarkPending(view, markPendingCleanup);
+        },
         getDictatedSpans: () => {
           const view = viewRef.current;
           return view ? getDictatedSpans(view.state) : [];
@@ -1745,6 +1767,35 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           const view = viewRef.current;
           if (!view) return;
           clearNoteDictationSpans(view);
+        },
+        getDictationCleanupBridge: () => {
+          const view = viewRef.current;
+          if (!view) return null;
+          return {
+            getDocText: () => viewRef.current?.state.doc.toString() ?? '',
+            getUncleanedSpans: () =>
+              viewRef.current ? getUncleanedDictatedSpans(viewRef.current.state) : [],
+            getPendingSpans: () =>
+              viewRef.current ? getPendingDictatedSpans(viewRef.current.state) : [],
+            registerCleanupRanges: (ranges) => {
+              if (viewRef.current) registerNoteDictationCleanupRanges(viewRef.current, ranges);
+            },
+            unregisterCleanupRanges: (tokens) => {
+              if (viewRef.current) unregisterNoteDictationCleanupRanges(viewRef.current, tokens);
+            },
+            applyCleanupReplacements: (replacements) =>
+              viewRef.current
+                ? applyNoteDictationCleanupReplacements(viewRef.current, replacements)
+                : { appliedCount: 0, discardedCount: replacements.length, unchangedCount: 0 },
+            clearAllPendingMarks: () => {
+              if (viewRef.current) clearAllNoteDictationPendingMarks(viewRef.current);
+            },
+          };
+        },
+        undoDictationCleanup: () => {
+          const view = viewRef.current;
+          if (!view) return false;
+          return undoNoteDictationCleanup(view);
         },
         getDictationContextTail: (maxChars = 200) => {
           const view = viewRef.current;

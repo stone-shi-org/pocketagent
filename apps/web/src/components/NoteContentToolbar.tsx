@@ -8,6 +8,7 @@ import {
   type MutableRefObject,
   type RefObject,
 } from 'react';
+import type { NoteDictationCleanupMode } from '@pocketagent/protocol';
 import {
   filterTopOutlineLevels,
   getOutlineLevels,
@@ -70,6 +71,24 @@ export interface NoteToolbarDictationProps {
   error?: string | null;
   /** Dismisses the visible warning/error toast. */
   onDismissNotice?: () => void;
+  /** PA-319: Active effective LLM cleanup mode (`'off' | 'on-stop' | 'live'`). */
+  cleanupMode?: NoteDictationCleanupMode;
+  /** PA-319: True when Vault Settings locked cleanup to `'off'` (disables quick override & manual Clean up). */
+  vaultCleanupLockedOff?: boolean;
+  /** PA-319: Quick per-session cleanup mode override in the dictation bar (respects vault `'off'` lockdown). */
+  onChangeCleanupMode?: (mode: NoteDictationCleanupMode) => void;
+  /** PA-319: True while LLM cleanup is actively running (live segment or post-stop flush). */
+  cleaning?: boolean;
+  /** PA-319: True when uncleaned dictated spans exist and one-off "Clean up" is permitted. */
+  canManualCleanup?: boolean;
+  /** PA-319: Runs explicit one-off LLM cleanup on uncleaned dictated spans. */
+  onManualCleanup?: () => void;
+  /** PA-319: Subtle non-blocking confirmation toast shown after cleanup applies (e.g. `"Cleaned up dictation"`). */
+  cleanupUndoNotice?: string | null;
+  /** PA-319: Undoes the single cleanup transaction to restore exact raw STT text. */
+  onUndoCleanup?: () => void;
+  /** PA-319: Dismisses the cleanup undo toast without undoing. */
+  onDismissCleanupUndo?: () => void;
 }
 
 export interface NoteContentToolbarProps {
@@ -333,8 +352,23 @@ export function NoteContentToolbar({
   const showDictationStrip = Boolean(dictation?.available && dictation.active);
   const dictationNotice = dictation?.error || dictation?.warning || null;
   const dictationNoticeIsError = Boolean(dictation?.error);
+  const cleanupUndoNotice = dictation?.cleanupUndoNotice || null;
+  const isCleaningDictation = Boolean(dictation?.cleaning);
   const showStandaloneDictationNotice = Boolean(
-    dictation?.available && !dictation.active && dictationNotice,
+    dictation?.available &&
+      !dictation.active &&
+      (dictationNotice || cleanupUndoNotice || isCleaningDictation),
+  );
+  const cleanupMode: NoteDictationCleanupMode | undefined = dictation?.cleanupMode;
+  const vaultCleanupLockedOff = Boolean(dictation?.vaultCleanupLockedOff);
+  const showManualCleanupBtn = Boolean(
+    dictation?.available &&
+      !dictation.active &&
+      !isCleaningDictation &&
+      !vaultCleanupLockedOff &&
+      cleanupMode === 'off' &&
+      dictation.canManualCleanup &&
+      dictation.onManualCleanup,
   );
   const dictationLangOptions = useMemo(() => {
     const current = dictation?.language?.trim() ?? '';
@@ -580,6 +614,45 @@ export function NoteContentToolbar({
                 </>
               )}
             </button>
+            {showManualCleanupBtn && dictation.onManualCleanup && (
+              <button
+                type="button"
+                className="notes-btn small notes-dictation-cleanup-btn"
+                title="Clean up dictated text with fast AI"
+                data-testid="notes-toolbar-dictate-cleanup-btn"
+                onClick={dictation.onManualCleanup}
+              >
+                <Icon name="sparkles" size={12} />
+                <span>Clean up</span>
+              </button>
+            )}
+            {cleanupMode !== undefined && !dictation.active && (
+              vaultCleanupLockedOff ? (
+                <span
+                  className="notes-dictation-cleanup-locked"
+                  title="Dictation LLM cleanup is locked off in Vault Settings."
+                  data-testid="notes-toolbar-dictate-cleanup-mode"
+                  data-vault-locked="true"
+                >
+                  Cleanup: Off (Vault)
+                </span>
+              ) : dictation.onChangeCleanupMode ? (
+                <select
+                  className="notes-dictation-cleanup-select"
+                  value={cleanupMode}
+                  onChange={(e) =>
+                    dictation.onChangeCleanupMode?.(e.target.value as NoteDictationCleanupMode)
+                  }
+                  aria-label="Dictation cleanup mode"
+                  title="Dictation LLM cleanup mode"
+                  data-testid="notes-toolbar-dictate-cleanup-mode"
+                >
+                  <option value="off">Cleanup: Off</option>
+                  <option value="on-stop">Cleanup: On stop</option>
+                  <option value="live">Cleanup: Live</option>
+                </select>
+              ) : null
+            )}
             {dictation.multilingual && !dictation.active && dictation.onChangeLanguage && (
               <select
                 className="notes-dictation-lang-select"
@@ -713,6 +786,43 @@ export function NoteContentToolbar({
             </select>
           )}
 
+          {cleanupMode !== undefined &&
+            (vaultCleanupLockedOff ? (
+              <span
+                className="notes-dictation-cleanup-locked"
+                title="Dictation LLM cleanup is locked off in Vault Settings."
+                data-testid="notes-dictation-strip-cleanup-mode"
+                data-vault-locked="true"
+              >
+                Cleanup: Off (Vault)
+              </span>
+            ) : dictation.onChangeCleanupMode ? (
+              <select
+                className="notes-dictation-cleanup-select"
+                value={cleanupMode}
+                onChange={(e) =>
+                  dictation.onChangeCleanupMode?.(e.target.value as NoteDictationCleanupMode)
+                }
+                aria-label="Dictation cleanup mode"
+                title="Dictation LLM cleanup mode"
+                data-testid="notes-dictation-strip-cleanup-mode"
+              >
+                <option value="off">Cleanup: Off</option>
+                <option value="on-stop">Cleanup: On stop</option>
+                <option value="live">Cleanup: Live</option>
+              </select>
+            ) : null)}
+
+          {isCleaningDictation && (
+            <span
+              className="notes-dictation-cleaning-pill"
+              data-testid="notes-dictation-cleaning-pill"
+            >
+              <Icon name="sparkles" size={11} />
+              <span>Cleaning…</span>
+            </span>
+          )}
+
           {dictationNotice && (
             <div
               className={`notes-dictation-toast${dictationNoticeIsError ? ' is-error' : ' is-warning'}`}
@@ -735,29 +845,74 @@ export function NoteContentToolbar({
           )}
         </div>
       )}
-      {showStandaloneDictationNotice && dictation && dictationNotice && (
+      {showStandaloneDictationNotice && dictation && (
         <div
           className="notes-content-toolbar-dictation-row is-notice-only"
           data-testid="notes-dictation-notice-row"
         >
-          <div
-            className={`notes-dictation-toast${dictationNoticeIsError ? ' is-error' : ' is-warning'}`}
-            role="alert"
-            data-testid="notes-dictation-toast"
-          >
-            <Icon name="alert-triangle" size={12} />
-            <span className="notes-dictation-toast-text">{dictationNotice}</span>
-            {dictation.onDismissNotice && (
-              <button
-                type="button"
-                className="notes-dictation-toast-close"
-                onClick={dictation.onDismissNotice}
-                aria-label="Dismiss dictation notice"
-              >
-                <Icon name="close" size={11} />
-              </button>
-            )}
-          </div>
+          {isCleaningDictation && (
+            <span
+              className="notes-dictation-cleaning-pill"
+              data-testid="notes-dictation-cleaning-pill"
+            >
+              <Icon name="sparkles" size={11} />
+              <span>Cleaning up dictation…</span>
+            </span>
+          )}
+          {cleanupUndoNotice && (
+            <div
+              className="notes-dictation-toast is-cleanup"
+              role="status"
+              aria-live="polite"
+              data-testid="notes-dictation-cleanup-toast"
+            >
+              <Icon name="sparkles" size={12} />
+              <span className="notes-dictation-toast-text">{cleanupUndoNotice}</span>
+              {dictation.onUndoCleanup && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className="notes-dictation-toast-action"
+                    data-testid="notes-dictation-cleanup-undo-btn"
+                    onClick={dictation.onUndoCleanup}
+                  >
+                    Undo
+                  </button>
+                </>
+              )}
+              {dictation.onDismissCleanupUndo && (
+                <button
+                  type="button"
+                  className="notes-dictation-toast-close"
+                  onClick={dictation.onDismissCleanupUndo}
+                  aria-label="Dismiss cleanup notice"
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              )}
+            </div>
+          )}
+          {dictationNotice && (
+            <div
+              className={`notes-dictation-toast${dictationNoticeIsError ? ' is-error' : ' is-warning'}`}
+              role="alert"
+              data-testid="notes-dictation-toast"
+            >
+              <Icon name="alert-triangle" size={12} />
+              <span className="notes-dictation-toast-text">{dictationNotice}</span>
+              {dictation.onDismissNotice && (
+                <button
+                  type="button"
+                  className="notes-dictation-toast-close"
+                  onClick={dictation.onDismissNotice}
+                  aria-label="Dismiss dictation notice"
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
       {showReplaceRow && (

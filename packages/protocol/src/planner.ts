@@ -7,6 +7,10 @@ import { SessionInfo } from './session.js';
 import { PlannerLiveProvider } from './gemini-live.js';
 import { AutocompleteContextLevel } from './prompt-history.js';
 import { NoteAutocompleteMode, VaultNoteAutocompleteOverride } from './note-complete.js';
+import {
+  NoteDictationCleanupMode,
+  VaultNoteDictationCleanupOverride,
+} from './note-dictation-cleanup.js';
 import { NoteSelectionAnchor } from './note-annotations.js';
 
 /**
@@ -1387,6 +1391,13 @@ export const PlannerSettingsDto = z.object({
    */
   noteDictationLanguage: z.string().optional(),
   /**
+   * PA-319: host-level opt-in LLM error cleanup mode for Notes voice dictation
+   * (`'off' | 'on-stop' | 'live'`, default `'off'` so local STT never silently
+   * sends private notes to an LLM). Refused from MCP principals and omitted
+   * from Hub templates.
+   */
+  noteDictationCleanupMode: NoteDictationCleanupMode.optional(),
+  /**
    * PA-305: catalogued text-to-speech model (`PlannerModel.id`, capability `tts`)
    * used for spoken replies in voice mode.
    */
@@ -1541,6 +1552,8 @@ export const UpdatePlannerSettingsRequest = z.object({
         'Note dictation language must be an ISO-639-1 / BCP-47 tag (e.g. "en", "en-US", "zh-CN") or empty for auto-detect.',
     })
     .optional(),
+  /** PA-319: see `PlannerSettingsDto.noteDictationCleanupMode` (`'off' | 'on-stop' | 'live'`, default `'off'`; refused from MCP). */
+  noteDictationCleanupMode: NoteDictationCleanupMode.optional(),
   /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
   voiceTtsModelId: z.string().max(200).nullable().optional(),
   /** PA-305: see `PlannerSettingsDto.geminiLiveModelId`. Must be a model with the `live` capability on a `gemini` provider. */
@@ -2370,6 +2383,8 @@ export const DocWorkspace = z.object({
   handwritingRecognitionEnabled: z.boolean().optional(),
   /** PA-311: Per-vault override for model-backed inline note autocomplete (`'inherit'` by default). */
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  /** PA-319: Per-vault override for Notes voice dictation LLM cleanup (`'inherit' | 'off' | 'on-stop' | 'live'`, default `'inherit'`). */
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string(),
   hasBrief: z.boolean().optional(),
   versionStoreAvailable: z.boolean().optional(),
@@ -2391,6 +2406,7 @@ export const CreateDocWorkspaceRequest = z.object({
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type CreateDocWorkspaceRequest = z.infer<typeof CreateDocWorkspaceRequest>;
@@ -2404,6 +2420,7 @@ export const UpdateDocWorkspaceRequest = z.object({
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type UpdateDocWorkspaceRequest = z.infer<typeof UpdateDocWorkspaceRequest>;

@@ -36,6 +36,7 @@ import {
   type DiscoveredPlannerModel,
   type GeminiLiveSettingsDto,
   type NoteAutocompleteMode,
+  type NoteDictationCleanupMode,
   type PlannerModel,
   type PlannerModelCapability,
   type PlannerProvider,
@@ -63,6 +64,7 @@ import {
   setCachedAutocompleteModelId,
   setCachedNoteAutocompleteContextLevel,
   setCachedNoteAutocompleteMode,
+  setCachedNoteDictationCleanupMode,
 } from '../agent/prompt-autocomplete.js';
 import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -245,6 +247,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
       setCachedNoteAutocompleteMode(hostId, se.noteAutocompleteMode ?? 'off');
       setCachedNoteAutocompleteContextLevel(hostId, se.noteAutocompleteContextLevel ?? 'basic');
+      setCachedNoteDictationCleanupMode(hostId, se.noteDictationCleanupMode ?? 'off');
       if (autocompleteStatsSeqRef.current === statsSeq) {
         setAutocompleteStats(acStats);
       }
@@ -496,6 +499,17 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     void withBusy(() =>
       api.updatePlannerSettings(buildNoteDictationSettingsPatch({ language: value })),
     );
+  };
+
+  /** PA-319: Host-level opt-in LLM cleanup mode for Notes dictation (`'off' | 'on-stop' | 'live'`). */
+  const saveNoteDictationCleanupMode = (mode: NoteDictationCleanupMode): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings(
+        buildNoteDictationSettingsPatch({ cleanupMode: mode }),
+      );
+      setCachedNoteDictationCleanupMode(hostId, updated.noteDictationCleanupMode ?? mode);
+      return updated;
+    });
   };
 
   /** PA-307: Voice talk-back (TTS) model assignment (`voiceTtsModelId`). */
@@ -1511,6 +1525,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               voiceTtsModelId={plannerSettings?.voiceTtsModelId ?? null}
               noteDictationSttModelId={plannerSettings?.noteDictationSttModelId ?? null}
               noteDictationLanguage={plannerSettings?.noteDictationLanguage ?? ''}
+              noteDictationCleanupMode={plannerSettings?.noteDictationCleanupMode ?? 'off'}
+              titleModelId={plannerSettings?.titleModelId ?? null}
               models={models}
               providers={providers}
               runtimeSettings={runtimeSettings}
@@ -1520,6 +1536,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               onChangeTts={saveVoiceTtsModel}
               onChangeNoteDictationStt={saveNoteDictationSttModel}
               onChangeNoteDictationLanguage={saveNoteDictationLanguage}
+              onChangeNoteDictationCleanupMode={saveNoteDictationCleanupMode}
               onSaveRuntimeDebounced={saveRuntimeDebounced}
               onSaveRuntimeNow={saveRuntimeNow}
             />
@@ -4236,19 +4253,26 @@ export function buildSttAwareModelPatch(
 }
 
 /**
- * PA-316: Normalizes Note dictation Settings PATCH payloads (`''` -> `null` for
+ * PA-316 / PA-319: Normalizes Note dictation Settings PATCH payloads (`''` -> `null` for
  * `noteDictationSttModelId` so it inherits `voiceSttModelId`; trimmed string for
- * `noteDictationLanguage` where `''` means auto-detect).
+ * `noteDictationLanguage` where `''` means auto-detect; explicit `'off' | 'on-stop' | 'live'`
+ * for `noteDictationCleanupMode`).
  */
 export function buildNoteDictationSettingsPatch(input: {
   modelId?: string;
   language?: string;
-}): { noteDictationSttModelId?: string | null; noteDictationLanguage?: string } {
+  cleanupMode?: NoteDictationCleanupMode;
+}): {
+  noteDictationSttModelId?: string | null;
+  noteDictationLanguage?: string;
+  noteDictationCleanupMode?: NoteDictationCleanupMode;
+} {
   return {
     ...(input.modelId !== undefined
       ? { noteDictationSttModelId: input.modelId.trim() || null }
       : {}),
     ...(input.language !== undefined ? { noteDictationLanguage: input.language.trim() } : {}),
+    ...(input.cleanupMode !== undefined ? { noteDictationCleanupMode: input.cleanupMode } : {}),
   };
 }
 
