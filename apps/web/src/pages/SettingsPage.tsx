@@ -35,6 +35,11 @@ import { getTerminalFontOverride, setTerminalFontOverride } from '../agent/termi
 import { parseLayoutMode } from '../agent/layout-mode-pref.js';
 import { useLayoutMode } from '../hooks/useMediaQuery.js';
 import { getVoiceDirectSendPref, setVoiceDirectSendPref } from '../agent/voice-prefs.js';
+import {
+  loadNoteInlineCompletionPref,
+  saveNoteInlineCompletionPref,
+  subscribeNoteInlineCompletionPref,
+} from '../notes/inline-completion-pref.js';
 import { formatBuildInfo } from '../version.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import { useAudioInputDevices } from '../audio/devices.js';
@@ -111,6 +116,10 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
   const [fontOverride, setFontOverride] = useState(() => getTerminalFontOverride() ?? '');
   const [layoutMode, setLayoutMode] = useLayoutMode();
   const [voiceDirectSend, setVoiceDirectSend] = useState(() => getVoiceDirectSendPref());
+  const [noteInlineCompletion, setNoteInlineCompletion] = useState(() =>
+    loadNoteInlineCompletionPref(),
+  );
+  useEffect(() => subscribeNoteInlineCompletionPref(setNoteInlineCompletion), []);
   const { devices: audioDevices, selectedDeviceId: micDeviceId, selectDevice: selectMicDevice } =
     useAudioInputDevices();
   const micOptions = useMemo(() => {
@@ -593,7 +602,7 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
       <SectionCard
         title="Notes"
         icon="book"
-        desc="Default location on this host for new and cloned Notes vaults."
+        desc="Default vault location on this host and local note editor preferences."
       >
         <TextRow
           label="Default vaults folder"
@@ -603,6 +612,15 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           value={settings.notesVaultsDir}
           busy={busy('notesVaultsDir')}
           onChange={(v) => saveDebounced('notesVaultsDir', v)}
+        />
+        <BoolRow
+          label="Inline autocomplete"
+          help="Show muted inline ghost-text completions in the desktop Markdown editor using local note vocabulary, vault titles, repeated phrases, and a bundled English word list. Press Tab to accept, Ctrl/Alt+→ for one word, or Esc to dismiss. Runs strictly in this browser with zero network requests while typing."
+          checked={noteInlineCompletion}
+          busy={false}
+          onChange={(v) => {
+            setNoteInlineCompletion(saveNoteInlineCompletionPref(v));
+          }}
         />
       </SectionCard>
 

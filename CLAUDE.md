@@ -3037,7 +3037,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -3356,6 +3356,27 @@ directories, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, and strea
 without writing `.gitignore`, since vault attachments belong in git). Notes 1–2 saving,
 `baseVersion` conflicts, Notes 2 in-place live reload (`applyExternalContent`), and Notes 4 AI chat
 selection chips stay intact.
+
+**Notes inline ghost-text autocomplete (Phase 1, PA-310).** `apps/web/src/notes/cm-inline-completion.ts`
+(mounted inside the lazily-loaded `CodeMirrorNoteEditor` chunk right after `noteAutocompleteExtension`,
+keeping phones free of CodeMirror) renders muted `Decoration.widget` (`side: 1`) ghost text via a
+`StateField` in both Live and Source modes using strictly local, zero-network sources in priority
+order: (1) mid-word vocabulary (`vocabulary.ts`) from current-note identifiers, acronyms, Jira keys,
+and headings plus already-loaded `VaultIndexNoteItem[]` titles/aliases (plain text only, no git
+branches or slash commands), (2) current-note prose n-grams (`ngram.ts`, debounced on edits with
+strict `NOTE_NGRAM_MIN_COUNT = 3` and `NOTE_NGRAM_MIN_SHARE = 0.75`), and (3) the lazily-loaded ASCII
+English dictionary (`dictionary.ts` / `dictionary-loader.ts`) boosted by `countPersonalWords` from the
+current note. Evaluates relative to a collapsed caret at end of line (or before horizontal whitespace
+/ closing punctuation) and suppresses during IME composition, non-empty/multi-cursor selections, open
+`@codemirror/autocomplete` popups (`completionStatus !== null`) or unclosed `[[`/`#` spans, YAML
+frontmatter, fenced/inline code (reusing `cm-helpers.ts`), Markdown URLs, inline/block math, GFM
+tables, empty/marker-only lines, and `Escape` dismissal (until next edit or cursor move). `Prec.high`
+keybindings (`Tab` full accept, `Ctrl/Alt+ArrowRight` next word via `extractNextWord`, `Escape`
+dismiss) are mounted strictly while a ghost is active so `Tab` keeps indenting empty/bullet/code lines.
+Exposes `setNoteModelCompletionEffect` for Phase 2 async continuations (strictly lowest priority) and
+`noteInlineCompletionObserverFacet` for `AutocompleteImpressionTracker`. Controlled per-browser via
+`apps/web/src/notes/inline-completion-pref.ts` (zero CM6 imports, default on, exposed in **Settings →
+Notes** and **Vault Settings → Editor**).
 
 **Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
 button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes

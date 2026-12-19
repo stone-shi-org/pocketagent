@@ -12,6 +12,11 @@ import { ApiError } from '../api/client.js';
 import { hashForCurrentHost } from '../hooks/useHashRoute.js';
 import { useHostApi } from '../hosts/HostContext.js';
 import {
+  loadNoteInlineCompletionPref,
+  saveNoteInlineCompletionPref,
+  subscribeNoteInlineCompletionPref,
+} from '../notes/inline-completion-pref.js';
+import {
   DEFAULT_MERMAID_STYLE_PREF,
   isDefaultMermaidStylePref,
   loadMermaidStylePref,
@@ -101,6 +106,12 @@ export function VaultSettingsView({
   useEffect(() => {
     return subscribeMermaidStylePref((next) => setMermaidStyle(next));
   }, []);
+
+  const [noteInlineCompletion, setNoteInlineCompletion] = useState<boolean>(() =>
+    loadNoteInlineCompletionPref(),
+  );
+
+  useEffect(() => subscribeNoteInlineCompletionPref(setNoteInlineCompletion), []);
 
   const handleMermaidStylePatch = useCallback((patch: Partial<MermaidStylePref>) => {
     const next = saveMermaidStylePref({ ...loadMermaidStylePref(), ...patch });
@@ -1054,6 +1065,39 @@ export function VaultSettingsView({
                   checked={includeObservances}
                   disabled={busyKey === 'holidays' || Boolean(vaultConfig?.readOnly)}
                   onChange={(e) => void handleSaveHolidaySettings(holidayRegions, e.target.checked)}
+                />
+              </div>
+            </div>
+          </div>
+        </VaultSettingsSection>
+
+        <VaultSettingsSection
+          title="Editor"
+          icon="edit"
+          desc="Typing preferences for the desktop Markdown note editor in this browser."
+        >
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-inline-completion">
+                  Inline autocomplete
+                </label>
+                <p className="transport-hint">
+                  Show muted ghost-text completions from this note’s vocabulary, vault note titles,
+                  repeated phrases, and the bundled English word list. Press Tab to accept,
+                  Ctrl/Alt+→ for the next word, or Esc to dismiss. Zero network requests while
+                  typing. Applies to this browser only.
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <input
+                  id="vault-settings-inline-completion"
+                  type="checkbox"
+                  checked={noteInlineCompletion}
+                  data-testid="vault-settings-inline-completion-toggle"
+                  onChange={(e) =>
+                    setNoteInlineCompletion(saveNoteInlineCompletionPref(e.target.checked))
+                  }
                 />
               </div>
             </div>

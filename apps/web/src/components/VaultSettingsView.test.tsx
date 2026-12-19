@@ -89,6 +89,8 @@ describe('VaultSettingsView', () => {
     expect(html).toContain('AI &amp; Agent Edits');
     expect(html).toContain('Git Sync');
     expect(html).toContain('Calendar');
+    expect(html).toContain('Editor');
+    expect(html).toContain('data-testid="vault-settings-inline-completion-toggle"');
   });
 
   it('omits Git Sync for non-git vaults and shows Hybrid ready when all chunks are embedded', () => {

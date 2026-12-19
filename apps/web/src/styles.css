@@ -19597,6 +19597,15 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   color: var(--text-dim);
 }
 
+/* PA-310: Inline ghost-text autocomplete widget (Live Preview & Source modes) */
+.cm-notes-editor .cm-note-inline-completion-ghost {
+  color: var(--text-dim);
+  opacity: 0.72;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+}
+
 /* ==========================================================================
    PA-196 (Notes 9): Hub search across machines (Notes home + #/hub/notes)
    ========================================================================== */
