@@ -7,9 +7,13 @@ import {
   sanitizeUntrustedText,
   type AutocompleteContextLevel,
   type AutocompleteDevice,
+  type AutocompleteServerOutcome,
   type NoteCompletionResponse,
+  type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
+import type { PlannerLlmUsage } from '../planner/llm-client.js';
 import type { AutocompleteTransport } from '../prompt-history/autocomplete-transport.js';
+import type { AutocompleteMetricsStore } from '../prompt-history/metrics-store.js';
 import {
   NOTE_RELATED_FENCE_OPEN,
   noteAutocompleteFenceNonce,
@@ -460,27 +464,40 @@ function stripEchoedPrefixLine(candidate: string, cutPrefix: string, partialWord
   return candidate;
 }
 
+function countSuggestionWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+export interface NormalizedNoteCompletionResult {
+  completion: string;
+  reason: 'answered' | 'empty' | 'filtered';
+}
+
 /**
- * Normalizes a raw model continuation for insertion into a Markdown note:
- * - Drops nonce-fence echoes.
+ * Normalizes a raw model continuation for insertion into a Markdown note and
+ * reports whether it was accepted (`'answered'`), blank (`'empty'`), or
+ * rejected by safety/partial-word guards (`'filtered'`).
+ * - Drops nonce-fence echoes (`'filtered'`).
  * - Cuts at first newline and strips control characters.
  * - Strips stray outer quotes/backticks and echoed prefix/line.
- * - Enforces case-insensitive `partialWord` continuation when non-empty.
+ * - Enforces case-insensitive `partialWord` continuation when non-empty (`'filtered'` on mismatch).
  * - Trims to the first sentence boundary and caps length (supporting CJK /
  *   non-space-delimited scripts).
  * - Trims trailing overlap with `suffix` when provided.
  * - Adds a single leading space only between adjacent space-delimited tokens.
  */
-export function normalizeNoteCompletion(opts: {
+export function normalizeNoteCompletionWithReason(opts: {
   prefix: string;
   cutPrefix: string;
   partialWord: string;
   rawAnswer: string;
   suffix?: string;
   nonce?: string;
-}): string {
+}): NormalizedNoteCompletionResult {
   const { prefix, cutPrefix, partialWord, rawAnswer, suffix, nonce } = opts;
-  if (!rawAnswer) return '';
+  if (!rawAnswer) return { completion: '', reason: 'empty' };
 
   if (
     nonce &&
@@ -490,14 +507,14 @@ export function normalizeNoteCompletion(opts: {
       rawAnswer.includes('<<<END') ||
       (nonce.length >= 8 && rawAnswer.includes(nonce.slice(0, 8))))
   ) {
-    return '';
+    return { completion: '', reason: 'filtered' };
   }
 
   const newlineIdx = rawAnswer.search(/[\r\n]/);
   let candidate = stripControlPreserveWhitespace(
     newlineIdx === -1 ? rawAnswer : rawAnswer.slice(0, newlineIdx),
   );
-  if (!candidate.trim()) return '';
+  if (!candidate.trim()) return { completion: '', reason: 'empty' };
 
   // Strip stray outer double quotes or backticks sometimes emitted by chat models.
   const trimmedOnce = candidate.trim();
@@ -514,11 +531,11 @@ export function normalizeNoteCompletion(opts: {
   if (cutPrefix.length === 0 || /[\t \r\n]$/.test(cutPrefix)) {
     candidate = candidate.replace(/^[\t ]+/, '');
   }
-  if (!candidate.trim()) return '';
+  if (!candidate.trim()) return { completion: '', reason: 'empty' };
 
   if (partialWord.length > 0) {
     if (!candidate.toLowerCase().startsWith(partialWord.toLowerCase())) {
-      return '';
+      return { completion: '', reason: 'filtered' };
     }
     candidate = candidate.slice(partialWord.length);
   }
@@ -527,7 +544,7 @@ export function normalizeNoteCompletion(opts: {
   candidate = capNoteCompletionLength(candidate);
   candidate = trimNoteSuffixOverlap(candidate, suffix);
 
-  if (!candidate.trim()) return '';
+  if (!candidate.trim()) return { completion: '', reason: 'empty' };
 
   if (partialWord.length === 0 && prefix.length > 0) {
     const prefixChars = Array.from(prefix);
@@ -541,11 +558,23 @@ export function normalizeNoteCompletion(opts: {
       !NON_SPACE_SCRIPT_CHAR_RE.test(lastPrefixChar) &&
       !NON_SPACE_SCRIPT_CHAR_RE.test(firstCandChar);
     if (needsSpace) {
-      return ` ${candidate}`;
+      return { completion: ` ${candidate}`, reason: 'answered' };
     }
   }
 
-  return candidate;
+  return { completion: candidate, reason: 'answered' };
+}
+
+/** Convenience wrapper returning only the normalized note completion text. */
+export function normalizeNoteCompletion(opts: {
+  prefix: string;
+  cutPrefix: string;
+  partialWord: string;
+  rawAnswer: string;
+  suffix?: string;
+  nonce?: string;
+}): string {
+  return normalizeNoteCompletionWithReason(opts).completion;
 }
 
 export interface RunNoteCompletionInput {
@@ -564,12 +593,15 @@ export interface RunNoteCompletionInput {
 
 export class NoteAutocompleteService {
   private richContext: NoteRichContextProvider | null;
+  private readonly metrics: AutocompleteMetricsStore | null;
 
   constructor(
     private readonly transport: AutocompleteTransport,
     richContext?: NoteRichContextProvider | null,
+    metrics?: AutocompleteMetricsStore | null,
   ) {
     this.richContext = richContext ?? null;
+    this.metrics = metrics ?? null;
   }
 
   attachRichContext(provider: NoteRichContextProvider): void {
@@ -594,13 +626,72 @@ export class NoteAutocompleteService {
       return empty;
     }
 
+    const device: AutocompleteDevice = input.device ?? 'desktop';
     const resolved = this.transport.resolveTarget();
     // PA-312: Context level is strictly server-authoritative (no client hint).
     const contextLevel: AutocompleteContextLevel =
       resolved.settings.noteAutocompleteContextLevel ?? DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL;
     const requestId = isWarmup ? null : crypto.randomUUID();
+
+    const recordMetric = (
+      outcome: AutocompleteServerOutcome,
+      meta: {
+        modelId: string | null;
+        wireMode: PromptCompletionWireMode | null;
+        latencyMs: number | null;
+        suggestionChars?: number;
+        suggestionWords?: number;
+        suggestionText?: string | null;
+        usage?: PlannerLlmUsage | null;
+        usageRequests?: number;
+      },
+    ): void => {
+      if (!this.metrics) return;
+      // PA-308 / PA-313: Warmup requests only record `warmup` (token spend + req_warmup),
+      // never `error`/`timeout`, so they cannot inflate `emptyOrErrorRate`.
+      if (isWarmup && outcome !== 'warmup') return;
+      const metricRequestId = requestId ?? (outcome === 'warmup' ? crypto.randomUUID() : null);
+      if (!metricRequestId) return;
+      try {
+        this.metrics.recordServerRequest({
+          requestId: metricRequestId,
+          surface: 'note',
+          modelId: meta.modelId,
+          wireMode: meta.wireMode,
+          device,
+          contextLevel,
+          outcome,
+          latencyMs: meta.latencyMs,
+          typedPrefixChars: isWarmup ? 0 : cleanPrefix.length,
+          ...(meta.suggestionChars !== undefined ? { suggestionChars: meta.suggestionChars } : {}),
+          ...(meta.suggestionWords !== undefined ? { suggestionWords: meta.suggestionWords } : {}),
+          // Dropped unconditionally by `AutocompleteMetricsStore` unless `autocompleteLogText` is on.
+          typedText: isWarmup ? null : cleanPrefix,
+          ...(meta.suggestionText !== undefined ? { suggestionText: meta.suggestionText } : {}),
+          ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+          ...(meta.usageRequests !== undefined ? { usageRequests: meta.usageRequests } : {}),
+        });
+      } catch {
+        // Metrics failures must never affect completion responses or typing.
+      }
+    };
+
     if (!resolved.ok) {
-      return isWarmup ? { ...empty, contextLevel } : { ...empty, requestId, contextLevel };
+      if (resolved.reason === 'secret_unreadable') {
+        recordMetric('error', {
+          modelId: resolved.model.id,
+          wireMode: resolved.wireMode,
+          latencyMs: null,
+        });
+        return isWarmup
+          ? { ...empty, contextLevel }
+          : { ...empty, requestId, modelId: resolved.model.id, contextLevel };
+      }
+      if (!isWarmup && cleanPrefix.trim().length > 0) {
+        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
+        return { ...empty, requestId, contextLevel };
+      }
+      return { ...empty, contextLevel };
     }
 
     const cleanSuffix = input.suffix
@@ -664,20 +755,51 @@ export class NoteAutocompleteService {
       isWarmup,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
       target: resolved,
+      onProbeResult: (probe) => {
+        if (!this.metrics) return;
+        this.metrics.recordServerRequest({
+          requestId: crypto.randomUUID(),
+          surface: 'note',
+          modelId: resolved.model.id,
+          wireMode: probe.wireMode,
+          device,
+          contextLevel,
+          outcome: 'warmup',
+          latencyMs: probe.latencyMs,
+          typedPrefixChars: 0,
+          usage: probe.usage,
+        });
+      },
     });
 
     if (!gen.ok) {
-      if (gen.reason === 'aborted' || input.signal?.aborted || isWarmup) {
-        return isWarmup ? { ...empty, contextLevel } : empty;
-      }
-      return { ...empty, requestId, modelId: resolved.model.id, contextLevel };
+      if (gen.reason === 'aborted' || input.signal?.aborted) return empty;
+      recordMetric(gen.reason === 'timeout' ? 'timeout' : 'error', {
+        modelId: resolved.model.id,
+        wireMode: gen.wireMode,
+        latencyMs: gen.latencyMs,
+        ...(gen.usage !== undefined ? { usage: gen.usage } : {}),
+        ...(gen.usageRequests !== undefined ? { usageRequests: gen.usageRequests } : {}),
+      });
+      return isWarmup
+        ? { ...empty, contextLevel }
+        : { ...empty, requestId, modelId: resolved.model.id, contextLevel };
     }
 
     if (isWarmup) {
+      if (!gen.warmupProbeOnly) {
+        recordMetric('warmup', {
+          modelId: resolved.model.id,
+          wireMode: gen.wireMode,
+          latencyMs: gen.latencyMs,
+          usage: gen.usage,
+          usageRequests: gen.usageRequests,
+        });
+      }
       return { completion: '', latencyMs: gen.latencyMs, wireMode: gen.wireMode, contextLevel };
     }
 
-    const completion = normalizeNoteCompletion({
+    const extracted = normalizeNoteCompletionWithReason({
       prefix: cleanPrefix,
       cutPrefix,
       partialWord,
@@ -685,9 +807,24 @@ export class NoteAutocompleteService {
       ...(cleanSuffix ? { suffix: cleanSuffix } : {}),
       nonce,
     });
+    recordMetric(extracted.reason, {
+      modelId: resolved.model.id,
+      wireMode: gen.wireMode,
+      latencyMs: gen.latencyMs,
+      usage: gen.usage,
+      usageRequests: gen.usageRequests,
+      ...(extracted.reason === 'answered'
+        ? {
+            suggestionChars: extracted.completion.length,
+            suggestionWords: countSuggestionWords(extracted.completion),
+          }
+        : extracted.reason === 'filtered'
+          ? { suggestionText: gen.text }
+          : {}),
+    });
 
     return {
-      completion,
+      completion: extracted.completion,
       latencyMs: gen.latencyMs,
       wireMode: gen.wireMode,
       requestId,

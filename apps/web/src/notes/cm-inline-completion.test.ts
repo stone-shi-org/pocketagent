@@ -15,6 +15,11 @@ import {
 } from '@codemirror/view';
 import type { VaultIndexNoteItem } from '@pocketagent/protocol';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  AUTOCOMPLETE_METRICS_FLUSH_INTERVAL_MS,
+  AUTOCOMPLETE_SHOWN_DWELL_MS,
+  AutocompleteMetricsCollector,
+} from '../agent/autocomplete-metrics.js';
 import { buildWordDictionary } from '../agent/dictionary.js';
 import { buildNgramTable } from '../agent/ngram.js';
 import { buildCompletionVocabulary } from '../agent/vocabulary.js';
@@ -27,10 +32,12 @@ import {
   buildNoteNgramTable,
   buildNoteVocabulary,
   countNotePersonalWords,
+  createNoteInlineCompletionMetricsObserver,
   createNoteLocalIndexCache,
   dismissNoteInlineCompletion,
   isNoteCursorSuppressed,
   noteInlineCompletionExtension,
+  noteInlineCompletionMetricsExtension,
   noteInlineCompletionObserverFacet,
   noteInlineCompletionStateField,
   setNoteInlineCompletionComposingEffect,
@@ -777,5 +784,176 @@ describe('cm-inline-completion (PA-310)', () => {
 
     const state = EditorState.create({ doc: 'Visit https://example.com/abc' });
     expect(isNoteCursorSuppressed(state.doc, state.doc.length)).toBe(true);
+  });
+
+  it('PA-313: emits surface="note" impressions, accepts, dismisses, typed-through, diverged, and batches via collector with zero requests per keystroke', async () => {
+    vi.useFakeTimers();
+    try {
+      let now = 100_000;
+      const sent: Array<{ body: { events: unknown[] }; keepalive?: boolean }> = [];
+      const send = vi.fn(async (body: { events: unknown[] }, opts?: { keepalive?: boolean }) => {
+        sent.push({ body, ...(opts?.keepalive ? { keepalive: true } : {}) });
+      });
+      const collector = new AutocompleteMetricsCollector({
+        send,
+        bindLifecycle: false,
+      });
+
+      const metricsHandle = createNoteInlineCompletionMetricsObserver({
+        collector,
+        device: 'desktop',
+        now: () => now,
+      });
+      collector.registerTracker(metricsHandle.tracker);
+
+      // Verify `noteInlineCompletionMetricsExtension` registers an observer on `noteInlineCompletionObserverFacet`.
+      const extState = EditorState.create({
+        doc: 'Hello',
+        extensions: [noteInlineCompletionMetricsExtension({ collector })],
+      });
+      expect(extState.facet(noteInlineCompletionObserverFacet).length).toBeGreaterThanOrEqual(1);
+
+      const sources: NoteInlineCompletionSources = {
+        wordDictionary: buildWordDictionary(['refactoring', 'deployment']),
+      };
+
+      // Helper wrapping `createHarness` that also forwards state transitions to the facet observer
+      // (since the Node-only test harness does not mount a DOM EditorView ViewPlugin).
+      const createTrackedHarness = (doc: string, anchor?: number) => {
+        const h = createHarness({
+          doc,
+          ...(anchor !== undefined ? { anchor } : {}),
+          sources,
+          extraExtensions: [noteInlineCompletionObserverFacet.of(metricsHandle.observer)],
+        });
+        const notify = () => {
+          const st = h.getState();
+          const field = st.field(noteInlineCompletionStateField);
+          const pos = st.selection.main.head;
+          const line = st.doc.lineAt(pos);
+          metricsHandle.observer.onChange?.({
+            active: field.active,
+            linePrefix: line.text.slice(0, pos - line.from),
+            pos,
+            suppressed: field.suppressed,
+            enabled: field.enabled,
+            state: st,
+          });
+        };
+        const origDispatch = h.dispatch.bind(h);
+        h.dispatch = (spec) => {
+          origDispatch(spec);
+          notify();
+        };
+        return { h, notify };
+      };
+
+      // 1. Sub-300 ms flicker is dropped without emitting any event.
+      const { h: h1, notify: notify1 } = createTrackedHarness('refact');
+      notify1();
+      expect(h1.getState().field(noteInlineCompletionStateField).active?.remainder).toBe('oring');
+      now += 100;
+      h1.dispatch({
+        changes: { from: 6, to: 6, insert: 'z' },
+        selection: EditorSelection.cursor(7),
+      });
+      expect(collector.pendingCount).toBe(0);
+      expect(send).not.toHaveBeenCalled();
+
+      // 2. >= 300 ms dwell snapshot on keepalive flush, then full accept sets `alreadyCountedShown: true`.
+      const { h: h2, notify: notify2 } = createTrackedHarness('refact');
+      notify2();
+      now += AUTOCOMPLETE_SHOWN_DWELL_MS + 20;
+      await collector.flush({ keepalive: true });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.keepalive).toBe(true);
+      expect(sent[0]!.body.events).toEqual([
+        expect.objectContaining({
+          surface: 'note',
+          source: 'dictionary',
+          contextLevel: 'basic',
+          outcome: 'shown',
+          suggestionChars: 5,
+          typedPrefixChars: 6,
+        }),
+      ]);
+      expect((sent[0]!.body.events[0] as Record<string, unknown>).typedText).toBeUndefined();
+      expect((sent[0]!.body.events[0] as Record<string, unknown>).suggestionText).toBeUndefined();
+
+      now += 50;
+      expect(acceptNoteInlineCompletion(h2.view)).toBe(true);
+      notify2();
+      expect(send).toHaveBeenCalledTimes(1); // still zero per-keystroke requests
+
+      // 3. Model completion with `contextLevel: 'rich'`: partial accept then Escape dismiss.
+      const { h: h3, notify: notify3 } = createTrackedHarness('Notes: ');
+      notify3();
+      h3.dispatch({
+        effects: setNoteModelCompletionEffect.of({
+          baseText: 'Notes: ',
+          remainder: 'alpha beta',
+          basePos: 7,
+          requestId: 'req-note-1',
+          modelId: 'mod-note',
+          wireMode: 'chat-completions',
+          latencyMs: 140,
+          contextLevel: 'rich',
+        }),
+      });
+      now += 40;
+      expect(acceptNoteInlineCompletionWord(h3.view)).toBe(true);
+      notify3();
+      expect(h3.getState().field(noteInlineCompletionStateField).active?.remainder).toBe(' beta');
+      now += 40;
+      expect(dismissNoteInlineCompletion(h3.view)).toBe(true);
+      notify3();
+
+      // 4. Typed-through and diverged (>= 300 ms).
+      const { h: h4, notify: notify4 } = createTrackedHarness('depl');
+      notify4();
+      for (const ch of 'oyment') {
+        now += 30;
+        const pos = h4.getState().selection.main.head;
+        h4.dispatch({ changes: { from: pos, to: pos, insert: ch }, selection: EditorSelection.cursor(pos + 1) });
+      }
+      expect(send).toHaveBeenCalledTimes(1); // zero requests during typing
+
+      // 5. Jumping to a different line sharing the same prefix counts as `diverged`, not `typed_through`.
+      const { h: h5, notify: notify5 } = createTrackedHarness('refact\nrefactoring', 6);
+      notify5();
+      now += AUTOCOMPLETE_SHOWN_DWELL_MS + 100;
+      h5.dispatch({ selection: EditorSelection.cursor('refact\nrefactoring'.length) });
+
+      // Periodic 30 s timer flushes the batched events in one call.
+      await vi.advanceTimersByTimeAsync(AUTOCOMPLETE_METRICS_FLUSH_INTERVAL_MS);
+      expect(sent).toHaveLength(2);
+      const batch = sent[1]!.body.events as Array<Record<string, unknown>>;
+      expect(batch.every((e) => e.surface === 'note')).toBe(true);
+      expect(batch.map((e) => e.outcome)).toEqual([
+        'accepted_full',
+        'accepted_partial',
+        'dismissed',
+        'typed_through',
+        'diverged',
+      ]);
+      expect(batch[0]).toMatchObject({ alreadyCountedShown: true, acceptedChars: 5 });
+      expect(batch[1]).toMatchObject({
+        source: 'model',
+        requestId: 'req-note-1',
+        modelId: 'mod-note',
+        wireMode: 'chat-completions',
+        contextLevel: 'rich',
+        latencyMs: 140,
+        acceptedChars: 5,
+      });
+      expect(batch[2]).toMatchObject({ source: 'model', contextLevel: 'rich' });
+      expect(batch[3]).toMatchObject({ source: 'dictionary', typedThroughChars: 6 });
+      expect(batch[4]).toMatchObject({ source: 'dictionary', outcome: 'diverged', typedThroughChars: 0 });
+
+      metricsHandle.dispose();
+      collector.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -89,6 +89,7 @@ import type {
   AutocompleteMetricsBatchRequest,
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
+  AutocompleteSurfaceFilter,
   ClearAutocompleteMetricsResponse,
   ConvertInkToTextRequest,
   ConvertInkToTextResponse,
@@ -3284,17 +3285,23 @@ export function createApiClient(endpoint: HostEndpoint) {
         ...(opts?.keepalive ? { keepalive: true } : {}),
       }),
 
-    /** PA-246: Daily aggregated autocomplete stats for Settings -> Providers and Models. */
-    getAutocompleteStats: (days = 7) =>
-      request<AutocompleteStatsResponse>(
-        `/api/autocomplete/stats?days=${encodeURIComponent(String(days))}`,
-      ),
+    /** PA-246 / PA-313: Daily aggregated autocomplete stats for Settings -> Providers and Models. */
+    getAutocompleteStats: (days = 7, surface?: AutocompleteSurfaceFilter) => {
+      const qs = new URLSearchParams({ days: String(days) });
+      if (surface && surface !== 'all') qs.set('surface', surface);
+      return request<AutocompleteStatsResponse>(`/api/autocomplete/stats?${qs.toString()}`);
+    },
 
-    /** PA-246: Download bounded autocomplete event log as JSONL. */
-    downloadAutocompleteEvents: async (opts?: { since?: number; limit?: number }): Promise<string> => {
+    /** PA-246 / PA-313: Download bounded autocomplete event log as JSONL. */
+    downloadAutocompleteEvents: async (opts?: {
+      since?: number;
+      limit?: number;
+      surface?: AutocompleteSurfaceFilter;
+    }): Promise<string> => {
       const qs = new URLSearchParams();
       if (opts?.since !== undefined) qs.set('since', String(opts.since));
       if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+      if (opts?.surface && opts.surface !== 'all') qs.set('surface', opts.surface);
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       const response = await fetch(hostUrl(endpoint, `/api/autocomplete/events${suffix}`), {
         credentials: 'same-origin',

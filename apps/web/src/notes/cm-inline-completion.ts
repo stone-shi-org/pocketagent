@@ -23,9 +23,14 @@ import {
 } from '@codemirror/view';
 import type {
   AutocompleteContextLevel,
+  AutocompleteDevice,
   PromptCompletionWireMode,
   VaultIndexNoteItem,
 } from '@pocketagent/protocol';
+import {
+  AutocompleteImpressionTracker,
+  type AutocompleteMetricsCollector,
+} from '../agent/autocomplete-metrics.js';
 import {
   MIN_PERSONAL_WORD_COUNT,
   buildWordDictionary,
@@ -1623,4 +1628,132 @@ export function noteInlineCompletionExtension(
     composingDomHandlers,
     inlineCompletionLifecyclePlugin,
   ];
+}
+
+// ---- PA-313: Metrics observer & CM6 extension (surface: 'note') -------------
+
+export interface NoteInlineCompletionMetricsOptions {
+  collector: Pick<AutocompleteMetricsCollector, 'enqueue' | 'registerTracker' | 'unregisterTracker'>;
+  device?: AutocompleteDevice;
+  now?: () => number;
+  getIncludeText?: () => boolean;
+}
+
+export interface NoteInlineCompletionMetricsHandle {
+  tracker: AutocompleteImpressionTracker;
+  observer: NoteInlineCompletionObserver;
+  /** Snapshots any active `>= 300 ms` ghost and unregisters the tracker. */
+  dispose: () => void;
+}
+
+function completionContextLevel(completion: NoteInlineCompletion | null): AutocompleteContextLevel {
+  return completion?.source === 'model' ? (completion.contextLevel ?? 'basic') : 'basic';
+}
+
+/**
+ * PA-313: Bridges `noteInlineCompletionObserverFacet` callbacks into an
+ * `AutocompleteImpressionTracker` configured with `surface: 'note'`.
+ *
+ * Moving the caret to a different line finalizes the previous impression with
+ * empty text first so jumping onto an unrelated line sharing a prefix is never
+ * falsely credited as `typed_through`.
+ */
+export function createNoteInlineCompletionMetricsObserver(
+  options: NoteInlineCompletionMetricsOptions,
+): NoteInlineCompletionMetricsHandle {
+  const device: AutocompleteDevice = options.device ?? 'desktop';
+  const tracker = new AutocompleteImpressionTracker({
+    collector: options.collector,
+    surface: 'note',
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.getIncludeText ? { getIncludeText: options.getIncludeText } : {}),
+  });
+  let activeLineNumber: number | null = null;
+
+  const observer: NoteInlineCompletionObserver = {
+    onChange(snapshot) {
+      const lineNumber = snapshot.state.doc.lineAt(snapshot.pos).number;
+      if (activeLineNumber !== null && lineNumber !== activeLineNumber) {
+        tracker.observe({
+          text: '',
+          completion: null,
+          device,
+          contextLevel: 'basic',
+        });
+        activeLineNumber = null;
+      }
+      tracker.observe({
+        text: snapshot.linePrefix,
+        completion: snapshot.active,
+        device,
+        contextLevel: completionContextLevel(snapshot.active),
+      });
+      activeLineNumber = snapshot.active !== null ? lineNumber : null;
+    },
+    onAccept({ completion, acceptedChunk, partial }) {
+      tracker.recordAccept({
+        completion,
+        text: completion.prefix,
+        acceptedChunk,
+        partial,
+        device,
+        contextLevel: completionContextLevel(completion),
+      });
+      activeLineNumber = null;
+    },
+    onDismiss({ completion }) {
+      tracker.recordDismiss({
+        completion,
+        text: completion.prefix,
+        device,
+        contextLevel: completionContextLevel(completion),
+      });
+      activeLineNumber = null;
+    },
+  };
+
+  return {
+    tracker,
+    observer,
+    dispose() {
+      options.collector.unregisterTracker(tracker);
+      activeLineNumber = null;
+    },
+  };
+}
+
+/**
+ * PA-313: CM6 extension attaching `AutocompleteImpressionTracker` (`surface: 'note'`)
+ * via `noteInlineCompletionObserverFacet` and managing `registerTracker` /
+ * `unregisterTracker` across mounts, `view.setState` note switches, and unmounts.
+ */
+export function noteInlineCompletionMetricsExtension(
+  options: NoteInlineCompletionMetricsOptions,
+): Extension {
+  const handle = createNoteInlineCompletionMetricsObserver(options);
+  const plugin = ViewPlugin.fromClass(
+    class {
+      constructor(view: EditorView) {
+        options.collector.registerTracker(handle.tracker);
+        const field = view.state.field(noteInlineCompletionStateField, false);
+        if (field?.active) {
+          const pos = view.state.selection.main.head;
+          const line = view.state.doc.lineAt(pos);
+          handle.observer.onChange?.({
+            active: field.active,
+            linePrefix: line.text.slice(0, pos - line.from),
+            pos,
+            suppressed: field.suppressed,
+            enabled: field.enabled,
+            state: view.state,
+          });
+        }
+      }
+
+      destroy(): void {
+        handle.dispose();
+      }
+    },
+  );
+  return [noteInlineCompletionObserverFacet.of(handle.observer), plugin];
 }

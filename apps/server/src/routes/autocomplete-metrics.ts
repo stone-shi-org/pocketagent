@@ -4,6 +4,7 @@ import {
   AUTOCOMPLETE_METRICS_MAX_BATCH_BYTES,
   AUTOCOMPLETE_METRICS_RETENTION_DAYS,
   AutocompleteMetricsBatchRequest,
+  AutocompleteSurfaceFilter,
   type AutocompleteMetricsBatchResponse,
   type AutocompleteStatsResponse,
   type ClearAutocompleteMetricsResponse,
@@ -70,6 +71,15 @@ function parseDaysQuery(raw: string | undefined): { ok: true; value: number } | 
   return { ok: true, value: parsed };
 }
 
+function parseSurfaceQuery(
+  raw: string | undefined,
+): { ok: true; value: AutocompleteSurfaceFilter } | { ok: false } {
+  if (raw === undefined || raw.trim() === '') return { ok: true, value: 'all' };
+  const parsed = AutocompleteSurfaceFilter.safeParse(raw.trim());
+  if (!parsed.success) return { ok: false };
+  return { ok: true, value: parsed.data };
+}
+
 /**
  * PA-246: Autocomplete metrics & bounded event log routes.
  *
@@ -108,24 +118,40 @@ export const autocompleteMetricsRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 
-  app.get<{ Querystring: { days?: string } }>('/api/autocomplete/stats', async (request, reply) => {
-    if (refuseDisallowedPrincipal(request, reply)) return reply;
+  app.get<{ Querystring: { days?: string; surface?: string } }>(
+    '/api/autocomplete/stats',
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply)) return reply;
 
-    const daysParsed = parseDaysQuery(request.query.days);
-    if (!daysParsed.ok) {
-      return reply.code(400).send({
-        error: {
-          code: 'bad_request',
-          message: `days must be an integer between 1 and ${AUTOCOMPLETE_METRICS_RETENTION_DAYS}.`,
-        },
-      });
-    }
+      const daysParsed = parseDaysQuery(request.query.days);
+      if (!daysParsed.ok) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: `days must be an integer between 1 and ${AUTOCOMPLETE_METRICS_RETENTION_DAYS}.`,
+          },
+        });
+      }
+      const surfaceParsed = parseSurfaceQuery(request.query.surface);
+      if (!surfaceParsed.ok) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: 'surface must be one of: all, prompt, note.',
+          },
+        });
+      }
 
-    const stats: AutocompleteStatsResponse = app.pocket.autocompleteMetrics.getStats(daysParsed.value);
-    return reply.header('cache-control', 'no-store').send(stats);
-  });
+      const stats: AutocompleteStatsResponse = app.pocket.autocompleteMetrics.getStats(
+        daysParsed.value,
+        undefined,
+        surfaceParsed.value,
+      );
+      return reply.header('cache-control', 'no-store').send(stats);
+    },
+  );
 
-  app.get<{ Querystring: { since?: string; limit?: string } }>(
+  app.get<{ Querystring: { since?: string; limit?: string; surface?: string } }>(
     '/api/autocomplete/events',
     async (request, reply) => {
       if (refuseDisallowedPrincipal(request, reply)) return reply;
@@ -148,10 +174,20 @@ export const autocompleteMetricsRoutes: FastifyPluginAsync = async (app) => {
           },
         });
       }
+      const surfaceParsed = parseSurfaceQuery(request.query.surface);
+      if (!surfaceParsed.ok) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: 'surface must be one of: all, prompt, note.',
+          },
+        });
+      }
 
       const events = app.pocket.autocompleteMetrics.listEvents({
         ...(sinceParsed.value !== undefined ? { since: sinceParsed.value } : {}),
         ...(limitParsed.value !== undefined ? { limit: limitParsed.value } : {}),
+        ...(surfaceParsed.value !== 'all' ? { surface: surfaceParsed.value } : {}),
       });
       const ndjson = events.length > 0 ? `${events.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
       return reply

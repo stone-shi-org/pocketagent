@@ -47,6 +47,7 @@ describe('AutocompleteImpressionTracker (PA-246)', () => {
     tracker.observe({ text: 'Runx', completion: null, device: 'desktop' });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
+      surface: 'prompt',
       source: 'history',
       device: 'desktop',
       contextLevel: 'basic',
@@ -164,6 +165,7 @@ describe('AutocompleteImpressionTracker (PA-246)', () => {
     });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
+      surface: 'prompt',
       source: 'history',
       outcome: 'accepted_partial',
       acceptedChars: 3,
@@ -283,6 +285,7 @@ describe('AutocompleteMetricsCollector (PA-246)', () => {
   function makeEvent(i: number): AutocompleteMetricEventInput {
     return {
       ts: 1_700_000_000_000 + i,
+      surface: 'prompt',
       source: 'history',
       device: 'desktop',
       contextLevel: 'basic',

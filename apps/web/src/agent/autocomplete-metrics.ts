@@ -14,11 +14,13 @@
 import {
   AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS,
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
+  DEFAULT_AUTOCOMPLETE_SURFACE,
   type AutocompleteContextLevel,
   type AutocompleteDevice,
   type AutocompleteMetricEventInput,
   type AutocompleteMetricSource,
   type AutocompleteMetricsBatchRequest,
+  type AutocompleteSurface,
   type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
 import type { ApiClient } from '../api/client.js';
@@ -112,6 +114,8 @@ function isSameSuggestion(active: ActiveImpression, completion: ObservedCompleti
 
 export interface AutocompleteImpressionTrackerOptions {
   collector: Pick<AutocompleteMetricsCollector, 'enqueue'>;
+  /** PA-313: Originating surface (`'prompt'` by default, `'note'` for note editor). */
+  surface?: AutocompleteSurface;
   now?: () => number;
   getIncludeText?: () => boolean;
 }
@@ -133,10 +137,12 @@ export interface AutocompleteImpressionTrackerOptions {
  */
 export class AutocompleteImpressionTracker {
   private active: ActiveImpression | null = null;
+  private readonly surface: AutocompleteSurface;
   private readonly now: () => number;
   private readonly getIncludeText: () => boolean;
 
   constructor(private readonly opts: AutocompleteImpressionTrackerOptions) {
+    this.surface = opts.surface ?? DEFAULT_AUTOCOMPLETE_SURFACE;
     this.now = opts.now ?? (() => Date.now());
     this.getIncludeText = opts.getIncludeText ?? (() => false);
   }
@@ -206,6 +212,7 @@ export class AutocompleteImpressionTracker {
     this.opts.collector.enqueue({
       ts: now,
       requestId: isModel ? (opts.completion.requestId ?? matchActive?.requestId ?? null) : null,
+      surface: this.surface,
       source: opts.completion.source,
       modelId: isModel ? (opts.completion.modelId ?? matchActive?.modelId ?? null) : null,
       wireMode: isModel ? (opts.completion.wireMode ?? matchActive?.wireMode ?? null) : null,
@@ -260,6 +267,7 @@ export class AutocompleteImpressionTracker {
     this.opts.collector.enqueue({
       ts: now,
       requestId: isModel ? (opts.completion.requestId ?? matchActive?.requestId ?? null) : null,
+      surface: this.surface,
       source: opts.completion.source,
       modelId: isModel ? (opts.completion.modelId ?? matchActive?.modelId ?? null) : null,
       wireMode: isModel ? (opts.completion.wireMode ?? matchActive?.wireMode ?? null) : null,
@@ -315,6 +323,7 @@ export class AutocompleteImpressionTracker {
     this.opts.collector.enqueue({
       ts: now,
       requestId: isModel ? this.active.requestId : null,
+      surface: this.surface,
       source: this.active.source,
       modelId: isModel ? this.active.modelId : null,
       wireMode: isModel ? this.active.wireMode : null,
@@ -402,6 +411,7 @@ export class AutocompleteImpressionTracker {
     this.opts.collector.enqueue({
       ts: now,
       requestId: isModel ? active.requestId : null,
+      surface: this.surface,
       source: active.source,
       modelId: isModel ? active.modelId : null,
       wireMode: isModel ? active.wireMode : null,

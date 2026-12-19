@@ -921,4 +921,219 @@ describe('PA-311: POST /api/notes/vaults/:id/complete & settings integration', (
     expect(body.wireMode).toBe('chat-completions');
     expect(typeof body.latencyMs).toBe('number');
   });
+
+  it('PA-313: records note server-side request outcomes, latency, and token/cache usage under surface="note" while keeping text NULL when autocompleteLogText is off', async () => {
+    const logChunks: string[] = [];
+    const SECRET_NOTE_DRAFT = 'PA313_CONFIDENTIAL_NOTE_DRAFT_991';
+    const SECRET_FILTERED_REPLY = 'PA313_FILTERED_COMPLETION_772';
+    let callIdx = 0;
+    const llmFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callIdx += 1;
+      // 1. warmup
+      if (callIdx === 1) {
+        return jsonResponse({
+          choices: [{ message: { content: 'ok' } }],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 1,
+            prompt_tokens_details: { cached_tokens: 0 },
+          },
+        });
+      }
+      // 2. answered with cache read
+      if (callIdx === 2) {
+        return jsonResponse({
+          choices: [{ message: { content: 'with minimal latency.' } }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 12,
+            prompt_tokens_details: { cached_tokens: 300 },
+          },
+        });
+      }
+      // 3. empty
+      if (callIdx === 3) {
+        return jsonResponse({
+          choices: [{ message: { content: '   ' } }],
+          usage: { prompt_tokens: 200, completion_tokens: 0 },
+        });
+      }
+      // 4. filtered (partial word mismatch)
+      if (callIdx === 4) {
+        return jsonResponse({
+          choices: [{ message: { content: SECRET_FILTERED_REPLY } }],
+          usage: { prompt_tokens: 250, completion_tokens: 8 },
+        });
+      }
+      // 5. error (HTTP 500)
+      if (callIdx === 5) {
+        return new Response('upstream failure', { status: 500 });
+      }
+      // 6. timeout
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+
+    const { app, vault, noteRelPath } = await setupApp({
+      llmFetch: llmFetch as unknown as typeof fetch,
+      logChunks,
+      logLevel: 'debug',
+    });
+    const completeUrl = `/api/notes/vaults/${vault.id}/complete`;
+
+    // Off mode -> returns empty without recording any metric.
+    expect(
+      (
+        await app.app.inject({
+          method: 'POST',
+          url: completeUrl,
+          headers: authHeaders(app.cookie),
+          payload: { relPath: noteRelPath, prefix: 'Should not record ' },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(app.context.autocompleteMetrics.getStats(7, undefined, 'note').rows).toHaveLength(0);
+
+    // Enable note autocomplete with no model configured -> records `skipped`.
+    await app.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(app.cookie),
+      payload: { noteAutocompleteMode: 'auto' },
+    });
+    expect(
+      (
+        await app.app.inject({
+          method: 'POST',
+          url: completeUrl,
+          headers: authHeaders(app.cookie),
+          payload: { relPath: noteRelPath, prefix: `${SECRET_NOTE_DRAFT} skipped ` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    // Configure priced model & chat wire mode (autocompleteLogText remains OFF by default).
+    const { model } = await addProviderAndModel(app, {
+      baseUrl: 'http://notes-llm.example.test/v1',
+      modelId: 'note-flash',
+      label: 'Note Flash',
+    });
+    await app.app.inject({
+      method: 'PATCH',
+      url: `/api/planner/models/${model.id}`,
+      headers: authHeaders(app.cookie),
+      payload: {
+        inputPricePerMTok: 1.0,
+        outputPricePerMTok: 4.0,
+        cacheReadPricePerMTok: 0.1,
+      },
+    });
+    await app.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(app.cookie),
+      payload: {
+        autocompleteModelId: model.id,
+        autocompleteRequestType: 'chat',
+        noteAutocompleteMode: 'auto',
+      },
+    });
+
+    // 1. warmup
+    await app.app.inject({
+      method: 'POST',
+      url: completeUrl,
+      headers: authHeaders(app.cookie),
+      payload: { relPath: noteRelPath, prefix: SECRET_NOTE_DRAFT, warmup: true },
+    });
+    // 2. answered
+    const answeredRes = await app.app.inject({
+      method: 'POST',
+      url: completeUrl,
+      headers: authHeaders(app.cookie),
+      payload: { relPath: noteRelPath, prefix: `${SECRET_NOTE_DRAFT} runs ` },
+    });
+    expect((answeredRes.json() as NoteCompletionResponse).completion).toBe('with minimal latency.');
+    // 3. empty
+    const emptyRes = await app.app.inject({
+      method: 'POST',
+      url: completeUrl,
+      headers: authHeaders(app.cookie),
+      payload: { relPath: noteRelPath, prefix: `${SECRET_NOTE_DRAFT} empty ` },
+    });
+    expect((emptyRes.json() as NoteCompletionResponse).completion).toBe('');
+    // 4. filtered (partial word `datab` not matched by `PA313_FILTERED_COMPLETION_772`)
+    const filteredRes = await app.app.inject({
+      method: 'POST',
+      url: completeUrl,
+      headers: authHeaders(app.cookie),
+      payload: { relPath: noteRelPath, prefix: `${SECRET_NOTE_DRAFT} datab` },
+    });
+    expect((filteredRes.json() as NoteCompletionResponse).completion).toBe('');
+    // 5. error (HTTP 500)
+    await app.app.inject({
+      method: 'POST',
+      url: completeUrl,
+      headers: authHeaders(app.cookie),
+      payload: { relPath: noteRelPath, prefix: `${SECRET_NOTE_DRAFT} err ` },
+    });
+    // 6. timeout via direct service with short timeout (sharing same metrics store)
+    const shortTransport = new AutocompleteTransport({
+      db: app.context.db,
+      fetchImpl: llmFetch as unknown as typeof fetch,
+      logger: app.app.log,
+      completionTimeoutMs: 20,
+    });
+    const shortSvc = new NoteAutocompleteService(
+      shortTransport,
+      null,
+      app.context.autocompleteMetrics,
+    );
+    const timeoutRes = await shortSvc.complete({ prefix: `${SECRET_NOTE_DRAFT} slow ` });
+    expect(timeoutRes.completion).toBe('');
+
+    // Verify prompt surface stayed completely empty.
+    expect(app.context.autocompleteMetrics.getStats(7, undefined, 'prompt').rows).toHaveLength(0);
+
+    // Verify note surface recorded every outcome, latency, and token/cache sum.
+    const noteStats = app.context.autocompleteMetrics.getStats(7, undefined, 'note');
+    expect(noteStats.rows).toHaveLength(2); // 1 skipped (unconfigured) + 1 model row
+    const skippedRow = noteStats.rows.find((r) => r.modelId === null)!;
+    expect(skippedRow.surface).toBe('note');
+    expect(skippedRow.requests.skipped).toBe(1);
+
+    const modelRow = noteStats.rows.find((r) => r.modelId === model.id)!;
+    expect(modelRow.surface).toBe('note');
+    expect(modelRow.requests).toMatchObject({
+      total: 5, // answered + empty + filtered + error + timeout (warmup excluded)
+      answered: 1,
+      empty: 1,
+      filtered: 1,
+      error: 1,
+      timeout: 1,
+      skipped: 0,
+      warmup: 1,
+    });
+    expect(modelRow.latencyP50Ms).not.toBeNull();
+    expect(modelRow.latencyP95Ms).not.toBeNull();
+    expect(modelRow.promptTokens).toBe(100 + 500 + 200 + 250);
+    expect(modelRow.completionTokens).toBe(1 + 12 + 0 + 8);
+    expect(modelRow.cacheReadTokens).toBe(300);
+    expect(modelRow.usageRequests).toBe(4);
+    expect(modelRow.estimatedCostUsd).toBeGreaterThan(0);
+
+    // Privacy: when autocompleteLogText is off, text columns are strictly NULL and nothing leaked to logs.
+    const events = app.context.autocompleteMetrics.listEvents({ surface: 'note' });
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((e) => e.surface === 'note')).toBe(true);
+    expect(events.every((e) => e.typedText === null && e.suggestionText === null)).toBe(true);
+    const allLogs = logChunks.join('');
+    expect(allLogs).not.toContain(SECRET_NOTE_DRAFT);
+    expect(allLogs).not.toContain(SECRET_FILTERED_REPLY);
+  });
 });

@@ -3,6 +3,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -25,7 +26,9 @@ import {
   type VaultTagItem,
 } from '@pocketagent/protocol';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { getAutocompleteMetricsCollector } from '../agent/autocomplete-metrics.js';
 import {
+  getCachedAutocompleteLogText,
   getCachedAutocompleteModelId,
   getCachedNoteAutocompleteMode,
   loadAutocompleteModelId,
@@ -68,6 +71,7 @@ import {
   NOTE_INLINE_COMPLETION_INDEX_DEBOUNCE_MS,
   createNoteLocalIndexCache,
   noteInlineCompletionExtension,
+  noteInlineCompletionMetricsExtension,
   noteInlineCompletionStateField,
   setNoteInlineCompletionEnabledEffect,
   setNoteInlineCompletionSourcesEffect,
@@ -294,6 +298,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const viewRef = useRef<EditorView | null>(null);
     const modeCompartmentRef = useRef(new Compartment());
     const lineSepCompartmentRef = useRef(new Compartment());
+    const metricsCompartmentRef = useRef(new Compartment());
     const lastContentRef = useRef<string>(props.content);
     const mountedNotePathRef = useRef<string | null>(null);
     const lastAppliedModeRef = useRef<'live' | 'source'>(props.mode);
@@ -326,6 +331,15 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const hostId = useHostEndpoint().id;
     const hostApiRef = useRef(hostApi);
     hostApiRef.current = hostApi;
+    const hostIdRef = useRef(hostId);
+    hostIdRef.current = hostId;
+    const metricsCollector = useMemo(
+      () => getAutocompleteMetricsCollector(hostId, hostApi),
+      [hostApi, hostId],
+    );
+    const metricsCollectorRef = useRef(metricsCollector);
+    metricsCollectorRef.current = metricsCollector;
+    const appliedMetricsCollectorRef = useRef<typeof metricsCollector | null>(null);
     const [autocompleteModelId, setAutocompleteModelId] = useState<string | null>(
       () => getCachedAutocompleteModelId(hostId) ?? null,
     );
@@ -801,6 +815,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
         ? buildInlineCompletionSources(p.content, p)
         : {};
 
+      appliedMetricsCollectorRef.current = metricsCollectorRef.current;
       const baseState = EditorState.create({
         doc: p.content,
         extensions: [
@@ -836,6 +851,13 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               onNeedDictionary: requestEnglishWordsIfNeeded,
             },
           }),
+          metricsCompartmentRef.current.of(
+            noteInlineCompletionMetricsExtension({
+              collector: metricsCollectorRef.current,
+              device: 'desktop',
+              getIncludeText: () => getCachedAutocompleteLogText(hostIdRef.current),
+            }),
+          ),
           noteModelCompletionExtension({
             controller: noteModelControllerRef.current!,
             getConfig: () => ({
@@ -1197,6 +1219,22 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
 
     // Keep inline ghost-text autocomplete synced with the shared persisted preference.
     useEffect(() => subscribeNoteInlineCompletionPref(setInlineCompletionEnabled), []);
+
+    // PA-313: Re-bind the metrics tracker if the active host changes while mounted.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view || appliedMetricsCollectorRef.current === metricsCollector) return;
+      appliedMetricsCollectorRef.current = metricsCollector;
+      view.dispatch({
+        effects: metricsCompartmentRef.current.reconfigure(
+          noteInlineCompletionMetricsExtension({
+            collector: metricsCollector,
+            device: 'desktop',
+            getIncludeText: () => getCachedAutocompleteLogText(hostIdRef.current),
+          }),
+        ),
+      });
+    }, [metricsCollector]);
 
     // PA-311: Sync host-level autocomplete model and note autocomplete mode (read once per host).
     useEffect(() => {

@@ -3851,6 +3851,98 @@ export function openDatabase(databasePath: string): Db {
       }
     }
   }
+  // PA-313: Separate prompt-bar and note-editor autocomplete metrics via `surface`.
+  // Rebuild `autocomplete_metrics` atomically so `surface` joins the composite
+  // PRIMARY KEY `(day, surface, source, model_id, wire_mode, device, context_level)`
+  // while preserving all existing rows under `surface = 'prompt'`. Done as an
+  // idempotent PRAGMA-guarded rebuild (like `active_turns` and `planner_mailbox`)
+  // so both fresh DBs, pre-PA-308 DBs, and post-PA-308 DBs upgrade cleanly
+  // regardless of positional `schema_version` checkpoints.
+  const acMetricsInfoPa313 = db
+    .prepare('PRAGMA table_info(autocomplete_metrics)')
+    .all() as Array<{ name: string; pk: number }>;
+  const acMetricsSurfaceCol = acMetricsInfoPa313.find((c) => c.name === 'surface');
+  if (acMetricsInfoPa313.length > 0 && (!acMetricsSurfaceCol || acMetricsSurfaceCol.pk === 0)) {
+    const hasSurfaceCol = Boolean(acMetricsSurfaceCol);
+    const migrateAutocompleteMetricsPa313 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE autocomplete_metrics_new (
+          day                 TEXT NOT NULL,
+          surface             TEXT NOT NULL DEFAULT 'prompt' CHECK (surface IN ('prompt', 'note')),
+          source              TEXT NOT NULL,
+          model_id            TEXT NOT NULL DEFAULT '',
+          wire_mode           TEXT NOT NULL DEFAULT '',
+          device              TEXT NOT NULL,
+          context_level       TEXT NOT NULL DEFAULT 'basic',
+          shown               INTEGER NOT NULL DEFAULT 0,
+          accepted_full       INTEGER NOT NULL DEFAULT 0,
+          accepted_partial    INTEGER NOT NULL DEFAULT 0,
+          accepted_chars      INTEGER NOT NULL DEFAULT 0,
+          dismissed           INTEGER NOT NULL DEFAULT 0,
+          typed_through       INTEGER NOT NULL DEFAULT 0,
+          typed_through_chars INTEGER NOT NULL DEFAULT 0,
+          diverged            INTEGER NOT NULL DEFAULT 0,
+          req_answered        INTEGER NOT NULL DEFAULT 0,
+          req_empty           INTEGER NOT NULL DEFAULT 0,
+          req_filtered        INTEGER NOT NULL DEFAULT 0,
+          req_error           INTEGER NOT NULL DEFAULT 0,
+          req_timeout         INTEGER NOT NULL DEFAULT 0,
+          req_skipped         INTEGER NOT NULL DEFAULT 0,
+          req_warmup          INTEGER NOT NULL DEFAULT 0,
+          lat_le_50           INTEGER NOT NULL DEFAULT 0,
+          lat_le_100          INTEGER NOT NULL DEFAULT 0,
+          lat_le_150          INTEGER NOT NULL DEFAULT 0,
+          lat_le_250          INTEGER NOT NULL DEFAULT 0,
+          lat_le_400          INTEGER NOT NULL DEFAULT 0,
+          lat_le_600          INTEGER NOT NULL DEFAULT 0,
+          lat_le_1000         INTEGER NOT NULL DEFAULT 0,
+          lat_le_2000         INTEGER NOT NULL DEFAULT 0,
+          lat_le_5000         INTEGER NOT NULL DEFAULT 0,
+          lat_gt_5000         INTEGER NOT NULL DEFAULT 0,
+          lat_sum_ms          INTEGER NOT NULL DEFAULT 0,
+          prompt_tokens       INTEGER NOT NULL DEFAULT 0,
+          completion_tokens   INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+          usage_requests      INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (day, surface, source, model_id, wire_mode, device, context_level)
+        );
+        INSERT INTO autocomplete_metrics_new (
+          day, surface, source, model_id, wire_mode, device, context_level,
+          shown, accepted_full, accepted_partial, accepted_chars,
+          dismissed, typed_through, typed_through_chars, diverged,
+          req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped, req_warmup,
+          lat_le_50, lat_le_100, lat_le_150, lat_le_250, lat_le_400,
+          lat_le_600, lat_le_1000, lat_le_2000, lat_le_5000, lat_gt_5000, lat_sum_ms,
+          prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_requests
+        )
+        SELECT
+          day,
+          ${hasSurfaceCol ? "CASE WHEN surface IN ('prompt', 'note') THEN surface ELSE 'prompt' END" : "'prompt'"},
+          source, model_id, wire_mode, device, context_level,
+          shown, accepted_full, accepted_partial, accepted_chars,
+          dismissed, typed_through, typed_through_chars, diverged,
+          req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped, req_warmup,
+          lat_le_50, lat_le_100, lat_le_150, lat_le_250, lat_le_400,
+          lat_le_600, lat_le_1000, lat_le_2000, lat_le_5000, lat_gt_5000, lat_sum_ms,
+          prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_requests
+        FROM autocomplete_metrics;
+        DROP TABLE autocomplete_metrics;
+        ALTER TABLE autocomplete_metrics_new RENAME TO autocomplete_metrics;
+        CREATE INDEX IF NOT EXISTS idx_autocomplete_metrics_day
+          ON autocomplete_metrics (day);
+      `);
+    });
+    migrateAutocompleteMetricsPa313();
+  }
+  const acEventsColsPa313 = new Set(
+    (db.prepare('PRAGMA table_info(autocomplete_events)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (acEventsColsPa313.size > 0 && !acEventsColsPa313.has('surface')) {
+    db.exec(
+      "ALTER TABLE autocomplete_events ADD COLUMN surface TEXT NOT NULL DEFAULT 'prompt' CHECK (surface IN ('prompt', 'note'))",
+    );
+  }
   // PA-259, same positional-migration hazard: ensure CI build watch tables exist.
   db.exec(CI_CONNECTIONS_DDL);
   db.exec(CI_WATCHES_DDL);

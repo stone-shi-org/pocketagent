@@ -28,6 +28,14 @@ export const AUTOCOMPLETE_LATENCY_BUCKETS_MS = [
   50, 100, 150, 250, 400, 600, 1000, 2000, 5000,
 ] as const;
 
+export const AutocompleteSurface = z.enum(['prompt', 'note']);
+export type AutocompleteSurface = z.infer<typeof AutocompleteSurface>;
+
+export const DEFAULT_AUTOCOMPLETE_SURFACE: AutocompleteSurface = 'prompt';
+
+export const AutocompleteSurfaceFilter = z.enum(['all', 'prompt', 'note']);
+export type AutocompleteSurfaceFilter = z.infer<typeof AutocompleteSurfaceFilter>;
+
 export const AutocompleteMetricSource = z.enum([
   'suggestion',
   'history',
@@ -84,6 +92,7 @@ export type AutocompleteEventOutcome = z.infer<typeof AutocompleteEventOutcome>;
 export const AutocompleteMetricEventInput = z.object({
   ts: z.number().int().nonnegative(),
   requestId: z.string().max(128).nullable().optional(),
+  surface: AutocompleteSurface.optional().default('prompt'),
   source: AutocompleteMetricSource,
   modelId: z.string().max(200).nullable().optional(),
   wireMode: PromptCompletionWireMode.nullable().optional(),
@@ -122,6 +131,7 @@ export type AutocompleteMetricsBatchResponse = z.infer<typeof AutocompleteMetric
 export const AutocompleteEventLogEntry = z.object({
   ts: z.number().int(),
   requestId: z.string().nullable(),
+  surface: AutocompleteSurface,
   source: AutocompleteMetricSource,
   modelId: z.string().nullable(),
   wireMode: PromptCompletionWireMode.nullable(),
@@ -168,6 +178,7 @@ export const AutocompleteRequestStats = z.object({
 export type AutocompleteRequestStats = z.infer<typeof AutocompleteRequestStats>;
 
 export const AutocompleteStatsRow = z.object({
+  surface: AutocompleteSurface,
   source: AutocompleteMetricSource,
   modelId: z.string().nullable(),
   modelLabel: z.string().nullable(),

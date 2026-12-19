@@ -580,7 +580,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     metrics: autocompleteMetrics,
     transport: autocompleteTransport,
   });
-  const noteAutocomplete = new NoteAutocompleteService(autocompleteTransport);
+  const noteAutocomplete = new NoteAutocompleteService(
+    autocompleteTransport,
+    null,
+    autocompleteMetrics,
+  );
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
   });
