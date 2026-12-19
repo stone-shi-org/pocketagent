@@ -192,6 +192,9 @@ export function FloatingVaultChatPanel({
       onFocus={onFocusPanel}
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !e.defaultPrevented) {
+          if (e.currentTarget.querySelector('[role="alertdialog"], [role="dialog"]')) {
+            return;
+          }
           e.stopPropagation();
           minimizeAndFocusLauncher();
         }

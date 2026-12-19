@@ -33,6 +33,7 @@ import { AgentPane } from './AgentPane.js';
 import { AgentSetupDialog } from './AgentSetupDialog.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { ChatStatusDot } from './ChatStatusDot.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 import { DetectedQuestionChips } from './DetectedQuestionChips.js';
 import { Icon } from './Icon.js';
 import { PlannerChatPane } from './PlannerChatPane.js';
@@ -116,7 +117,7 @@ export function resolvePromoteToFullTab(
   return null;
 }
 
-type UnifiedVaultChatRow =
+export type UnifiedVaultChatRow =
   | {
       kind: 'coding';
       id: string;
@@ -133,6 +134,120 @@ type UnifiedVaultChatRow =
       dot: ChatDotState | null;
       chat: PlannerChat;
     };
+
+export type VaultRemovedChatTarget =
+  | { kind: 'pocket'; chatId: string }
+  | { kind: 'coding'; sessionId?: string | null; conversationId?: string | null };
+
+export type VaultChatRowClosePlan =
+  | { action: 'remove-now' }
+  | {
+      action: 'confirm';
+      title: string;
+      body: string;
+      confirmLabel: string;
+      stopFirst: boolean;
+    };
+
+export function vaultChatTargetOf(row: UnifiedVaultChatRow): VaultRemovedChatTarget {
+  if (row.kind === 'pocket') {
+    return { kind: 'pocket', chatId: row.chat.id };
+  }
+  return {
+    kind: 'coding',
+    sessionId: row.chat.sessionId,
+    conversationId: row.chat.conversationId,
+  };
+}
+
+export function isVaultChatActiveOrLive(row: UnifiedVaultChatRow): boolean {
+  if (row.kind === 'pocket') {
+    return row.dot === 'running' || row.dot === 'approval';
+  }
+  return Boolean(row.chat.live || row.chat.resuming);
+}
+
+/**
+ * Decides whether closing a vault chat row can happen immediately or requires
+ * a confirmation dialog (live/active agent or pinned chat).
+ */
+export function planVaultChatClose(row: UnifiedVaultChatRow): VaultChatRowClosePlan {
+  if (row.kind === 'pocket') {
+    if (isVaultChatActiveOrLive(row)) {
+      return {
+        action: 'confirm',
+        title: 'Close active chat?',
+        body: `"${row.title}" is currently active. Stop and delete it from this vault? The transcript stays on disk.`,
+        confirmLabel: 'Close chat',
+        stopFirst: false,
+      };
+    }
+    if (row.chat.pinned) {
+      return {
+        action: 'confirm',
+        title: 'Delete pinned chat?',
+        body: `"${row.title}" is pinned. Delete it anyway?`,
+        confirmLabel: 'Delete',
+        stopFirst: false,
+      };
+    }
+    return { action: 'remove-now' };
+  }
+
+  if (row.chat.live || row.chat.resuming) {
+    return {
+      action: 'confirm',
+      title: 'Stop and close agent?',
+      body: `"${row.title}" is currently running. Stop the agent session and remove it from this list? The transcript stays on disk.`,
+      confirmLabel: 'Stop & close',
+      stopFirst: true,
+    };
+  }
+  if (row.chat.pinned) {
+    return {
+      action: 'confirm',
+      title: 'Remove pinned chat?',
+      body: `"${row.title}" is pinned. Remove it from the list anyway?`,
+      confirmLabel: 'Remove',
+      stopFirst: false,
+    };
+  }
+  return { action: 'remove-now' };
+}
+
+/**
+ * Bulk "Clear" only removes finished/idle, unpinned chats so running agents
+ * and pinned chats are never interrupted unexpectedly.
+ */
+export function isVaultChatClearable(row: UnifiedVaultChatRow): boolean {
+  if (row.chat.pinned) return false;
+  return !isVaultChatActiveOrLive(row);
+}
+
+export function matchesActiveVaultChat(
+  activeChat: VaultActiveChatRef | null,
+  target: VaultRemovedChatTarget,
+): boolean {
+  if (!activeChat) return false;
+  if (target.kind === 'pocket') {
+    return activeChat.kind === 'pocket' && activeChat.chatId === target.chatId;
+  }
+  if (activeChat.kind === 'coding-session') {
+    return Boolean(target.sessionId) && activeChat.sessionId === target.sessionId;
+  }
+  if (activeChat.kind === 'coding-preview') {
+    return Boolean(target.conversationId) && activeChat.conversationId === target.conversationId;
+  }
+  return false;
+}
+
+const STOP_THEN_REMOVE_RETRY_DELAYS_MS = [120, 200, 300, 400, 500, 500, 500] as const;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 export interface VaultChatPanelProps {
   vault: NoteVaultInfo;
@@ -175,6 +290,8 @@ export interface VaultChatPanelProps {
   onFocusAnnotation?: (ann: NoteAnnotation) => void;
   onOpenFullSession?: (sessionId: string) => void;
   onOpenFullPlannerChat: (chatId: string) => void;
+  /** Called after a chat is closed/deleted so the host shell can close any matching open tab. */
+  onChatRemoved?: (target: VaultRemovedChatTarget) => void;
   onClose: () => void;
   /** PA-201: Hide the inline close X when hosted inside the floating window (which has its own minimize header). */
   hideCloseButton?: boolean;
@@ -218,6 +335,7 @@ export function VaultChatPanel({
   onFocusAnnotation,
   onOpenFullSession,
   onOpenFullPlannerChat,
+  onChatRemoved,
   onClose,
   hideCloseButton = false,
   onTurnComplete,
@@ -279,6 +397,15 @@ export function VaultChatPanel({
 
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set());
+  const [confirmClose, setConfirmClose] = useState<{
+    rowId: string;
+    target: VaultRemovedChatTarget;
+    plan: Extract<VaultChatRowClosePlan, { action: 'confirm' }>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [clearingFinished, setClearingFinished] = useState(false);
 
   const setActiveChat = useCallback(
     (next: VaultActiveChatRef | null) => {
@@ -522,6 +649,18 @@ export function VaultChatPanel({
     if (filter === 'all') return unifiedRows;
     return unifiedRows.filter((r) => r.kind === filter);
   }, [unifiedRows, filter]);
+
+  const clearableRows = useMemo(
+    () => filteredRows.filter(isVaultChatClearable),
+    [filteredRows],
+  );
+
+  const activeRow = useMemo(() => {
+    if (!activeChat) return null;
+    return (
+      unifiedRows.find((row) => matchesActiveVaultChat(activeChat, vaultChatTargetOf(row))) ?? null
+    );
+  }, [unifiedRows, activeChat]);
 
   const aggregateDot = useMemo(
     () =>
@@ -841,6 +980,265 @@ export function VaultChatPanel({
     void refreshChats();
   }, [setActiveChat, refreshChats]);
 
+  const removeVaultChatTarget = useCallback(
+    async (
+      target: VaultRemovedChatTarget,
+      opts?: { stopFirst?: boolean; rowId?: string },
+    ): Promise<boolean> => {
+      const rowId = opts?.rowId;
+      if (rowId) {
+        setRemovingIds((prev) => {
+          const next = new Set(prev);
+          next.add(rowId);
+          return next;
+        });
+      }
+      setListError(null);
+      try {
+        if (target.kind === 'pocket') {
+          await api.deletePlannerChat(target.chatId);
+          setPlannerChats((prev) => prev.filter((c) => c.id !== target.chatId));
+        } else {
+          const removePayload = {
+            ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+            ...(target.conversationId ? { conversationId: target.conversationId } : {}),
+          };
+          if (opts?.stopFirst && target.sessionId) {
+            await api.deleteSession(target.sessionId);
+            // `DELETE /api/sessions/:id` signals termination asynchronously;
+            // `POST /api/chats/remove` refuses with 409 `session_running` until
+            // the child process finishes exiting, so retry briefly before giving up.
+            let removed = false;
+            for (let attempt = 0; attempt <= STOP_THEN_REMOVE_RETRY_DELAYS_MS.length; attempt++) {
+              try {
+                await api.removeChat(removePayload);
+                removed = true;
+                break;
+              } catch (err) {
+                if (
+                  err instanceof ApiError &&
+                  err.code === 'session_running' &&
+                  attempt < STOP_THEN_REMOVE_RETRY_DELAYS_MS.length
+                ) {
+                  await sleepMs(STOP_THEN_REMOVE_RETRY_DELAYS_MS[attempt]!);
+                  continue;
+                }
+                if (err instanceof ApiError && err.code === 'session_running') {
+                  setListError(
+                    'Stop requested — once the agent finishes exiting, click close again to remove it.',
+                  );
+                  void refreshChats();
+                  return false;
+                }
+                throw err;
+              }
+            }
+            if (!removed) return false;
+          } else {
+            await api.removeChat(removePayload);
+          }
+          setCodingChats((prev) =>
+            prev.filter(
+              (c) =>
+                !(
+                  (target.sessionId && c.sessionId === target.sessionId) ||
+                  (target.conversationId && c.conversationId === target.conversationId)
+                ),
+            ),
+          );
+        }
+
+        if (matchesActiveVaultChat(activeChat, target)) {
+          setActiveChat(null);
+          setView('list');
+        }
+        onChatRemoved?.(target);
+        void refreshChats();
+        return true;
+      } catch (err) {
+        onApiError(err);
+        setListError(err instanceof ApiError ? err.message : 'Could not close that chat.');
+        void refreshChats();
+        return false;
+      } finally {
+        if (rowId) {
+          setRemovingIds((prev) => {
+            if (!prev.has(rowId)) return prev;
+            const next = new Set(prev);
+            next.delete(rowId);
+            return next;
+          });
+        }
+      }
+    },
+    [api, activeChat, setActiveChat, onChatRemoved, refreshChats, onApiError],
+  );
+
+  const requestCloseRow = useCallback(
+    (row: UnifiedVaultChatRow): void => {
+      if (removingIds.has(row.id)) return;
+      const target = vaultChatTargetOf(row);
+      const plan = planVaultChatClose(row);
+      if (plan.action === 'confirm') {
+        setConfirmClose({ rowId: row.id, target, plan });
+        return;
+      }
+      void removeVaultChatTarget(target, { rowId: row.id });
+    },
+    [removingIds, removeVaultChatTarget],
+  );
+
+  const requestCloseActiveChat = useCallback((): void => {
+    if (!activeChat) return;
+    if (activeRow) {
+      requestCloseRow(activeRow);
+      return;
+    }
+    if (activeChat.kind === 'pocket') {
+      const target: VaultRemovedChatTarget = { kind: 'pocket', chatId: activeChat.chatId };
+      const rowId = `pocket:${activeChat.chatId}`;
+      if (livePaneDot === 'running' || livePaneDot === 'approval') {
+        setConfirmClose({
+          rowId,
+          target,
+          plan: {
+            action: 'confirm',
+            title: 'Close active chat?',
+            body: 'This chat is currently active. Stop and delete it from this vault? The transcript stays on disk.',
+            confirmLabel: 'Close chat',
+            stopFirst: false,
+          },
+        });
+        return;
+      }
+      void removeVaultChatTarget(target, { rowId });
+      return;
+    }
+    if (activeChat.kind === 'coding-session') {
+      const target: VaultRemovedChatTarget = { kind: 'coding', sessionId: activeChat.sessionId };
+      const rowId = `coding-session:${activeChat.sessionId}`;
+      if (livePaneDot !== null) {
+        setConfirmClose({
+          rowId,
+          target,
+          plan: {
+            action: 'confirm',
+            title: 'Stop and close agent?',
+            body: 'This agent session is currently running. Stop the session and remove it from this list? The transcript stays on disk.',
+            confirmLabel: 'Stop & close',
+            stopFirst: true,
+          },
+        });
+        return;
+      }
+      void removeVaultChatTarget(target, { rowId });
+      return;
+    }
+    void removeVaultChatTarget(
+      { kind: 'coding', conversationId: activeChat.conversationId },
+      { rowId: `coding-preview:${activeChat.conversationId}` },
+    );
+  }, [activeChat, activeRow, livePaneDot, requestCloseRow, removeVaultChatTarget]);
+
+  const handleConfirmClearFinished = useCallback(async (): Promise<void> => {
+    const targets = clearableRows.map((row) => ({ row, target: vaultChatTargetOf(row) }));
+    if (targets.length === 0) {
+      setConfirmingClear(false);
+      return;
+    }
+    setClearingFinished(true);
+    setListError(null);
+    let failedCount = 0;
+    try {
+      const results = await Promise.allSettled(
+        targets.map(async ({ target }) => {
+          if (target.kind === 'pocket') {
+            await api.deletePlannerChat(target.chatId);
+          } else {
+            await api.removeChat({
+              ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+              ...(target.conversationId ? { conversationId: target.conversationId } : {}),
+            });
+          }
+          return target;
+        }),
+      );
+
+      const removedTargets: VaultRemovedChatTarget[] = [];
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          removedTargets.push(res.value);
+        } else {
+          failedCount++;
+          onApiError(res.reason);
+        }
+      }
+
+      if (removedTargets.length > 0) {
+        const removedPocketIds = new Set(
+          removedTargets.filter((t) => t.kind === 'pocket').map((t) => t.chatId),
+        );
+        const removedSessionIds = new Set(
+          removedTargets
+            .filter((t): t is Extract<VaultRemovedChatTarget, { kind: 'coding' }> => t.kind === 'coding')
+            .map((t) => t.sessionId)
+            .filter((v): v is string => Boolean(v)),
+        );
+        const removedConvIds = new Set(
+          removedTargets
+            .filter((t): t is Extract<VaultRemovedChatTarget, { kind: 'coding' }> => t.kind === 'coding')
+            .map((t) => t.conversationId)
+            .filter((v): v is string => Boolean(v)),
+        );
+        setPlannerChats((prev) => prev.filter((c) => !removedPocketIds.has(c.id)));
+        setCodingChats((prev) =>
+          prev.filter(
+            (c) =>
+              !(
+                (c.sessionId && removedSessionIds.has(c.sessionId)) ||
+                (c.conversationId && removedConvIds.has(c.conversationId))
+              ),
+          ),
+        );
+        if (removedTargets.some((t) => matchesActiveVaultChat(activeChat, t))) {
+          setActiveChat(null);
+          setView('list');
+        }
+        for (const t of removedTargets) onChatRemoved?.(t);
+      }
+
+      if (failedCount > 0) {
+        setListError(
+          `Could not clear ${failedCount} ${failedCount === 1 ? 'chat' : 'chats'}.`,
+        );
+      }
+      void refreshChats();
+    } finally {
+      setClearingFinished(false);
+      setConfirmingClear(false);
+    }
+  }, [clearableRows, api, activeChat, setActiveChat, onChatRemoved, refreshChats, onApiError]);
+
+  const activeChatIsLiveCoding = Boolean(
+    activeChat &&
+      ((activeRow && activeRow.kind === 'coding' && isVaultChatActiveOrLive(activeRow)) ||
+        (!activeRow && activeChat.kind === 'coding-session' && livePaneDot !== null)),
+  );
+  const activeChatCloseLabel = activeChatIsLiveCoding
+    ? 'Stop and close agent'
+    : activeChat?.kind === 'pocket'
+      ? 'Delete chat'
+      : 'Remove chat from list';
+  const activeChatRemoving = Boolean(
+    activeChat &&
+      ((activeRow && removingIds.has(activeRow.id)) ||
+        (activeChat.kind === 'pocket' && removingIds.has(`pocket:${activeChat.chatId}`)) ||
+        (activeChat.kind === 'coding-session' &&
+          removingIds.has(`coding-session:${activeChat.sessionId}`)) ||
+        (activeChat.kind === 'coding-preview' &&
+          removingIds.has(`coding-preview:${activeChat.conversationId}`))),
+  );
+
   const openCurrentInFullTab = (): void => {
     const target = resolvePromoteToFullTab(activeChat, Boolean(onOpenFullSession));
     if (!target) return;
@@ -903,6 +1301,16 @@ export function VaultChatPanel({
                 <Icon name="link" size={15} />
               </button>
             )}
+            <button
+              type="button"
+              className="vault-chat-bar-btn icon-only vault-chat-bar-btn--danger"
+              disabled={activeChatRemoving}
+              onClick={requestCloseActiveChat}
+              title={activeChatCloseLabel}
+              aria-label={activeChatCloseLabel}
+            >
+              <Icon name="trash" size={15} />
+            </button>
           </>
         ) : view === 'new' ? (
           <>
@@ -925,6 +1333,19 @@ export function VaultChatPanel({
               <span>Vault AI chats</span>
             </strong>
             <span className="spacer" />
+            {clearableRows.length > 0 && (
+              <button
+                type="button"
+                className="vault-chat-bar-btn vault-chat-clear-btn"
+                disabled={clearingFinished}
+                onClick={() => setConfirmingClear(true)}
+                title={`Clear ${clearableRows.length} finished unpinned ${clearableRows.length === 1 ? 'chat' : 'chats'}`}
+                aria-label={`Clear ${clearableRows.length} finished chats`}
+              >
+                <Icon name="trash" size={13} />
+                <span>Clear</span>
+              </button>
+            )}
             <button
               type="button"
               className="vault-chat-bar-btn primary"
@@ -951,6 +1372,12 @@ export function VaultChatPanel({
           </button>
         )}
       </div>
+
+      {view === 'chat' && listError && (
+        <div className="error-box vault-chat-inline-error" role="alert">
+          {listError}
+        </div>
+      )}
 
       {view !== 'chat' &&
         detectedQuestions &&
@@ -1056,45 +1483,72 @@ export function VaultChatPanel({
                     (row.kind === 'coding' &&
                       activeChat.kind === 'coding-preview' &&
                       activeChat.conversationId === row.chat.conversationId));
+                const isLiveCoding = row.kind === 'coding' && isVaultChatActiveOrLive(row);
+                const isRemoving = removingIds.has(row.id);
+                const closeLabel = isLiveCoding
+                  ? `Stop and close ${row.title}`
+                  : row.kind === 'pocket'
+                    ? `Delete ${row.title}`
+                    : `Remove ${row.title} from list`;
+                const closeTitle = isLiveCoding
+                  ? 'Stop and close agent'
+                  : row.kind === 'pocket'
+                    ? 'Delete chat'
+                    : 'Remove chat from list';
                 return (
                   <li key={row.id}>
-                    <button
-                      type="button"
-                      className={`vault-chat-row${isSelected ? ' active' : ''}`}
-                      onClick={() => openChatRow(row)}
+                    <div
+                      className={`vault-chat-row${isSelected ? ' active' : ''}${isRemoving ? ' is-removing' : ''}`}
                     >
-                      <span className="vault-chat-row-icon">
-                        <Icon
-                          name={row.kind === 'coding' ? agentIconName(row.chat.agent ?? '') : 'agent-generic'}
-                          size={16}
-                        />
-                      </span>
-                      <span className="vault-chat-row-main">
-                        <span className="vault-chat-row-title">{row.title}</span>
-                        <span className="vault-chat-row-meta">
-                          <span>
-                            {row.kind === 'coding'
-                              ? row.chat.agentDisplayName
-                              : `Pocket Agent · ${row.chat.workspaceName}`}
-                          </span>
-                          {row.kind === 'coding' && row.chat.worktreeBranch && (
-                            <span className="vault-chat-wt-badge">
-                              <Icon name="branch" size={11} />
-                              {row.chat.worktreeBranch}
-                            </span>
-                          )}
-                          <span>· {formatRelative(row.updatedAt)}</span>
-                        </span>
-                      </span>
-                      {row.dot && (
-                        <span className="vault-chat-row-dot">
-                          <ChatStatusDot
-                            state={row.dot}
-                            label={row.kind === 'pocket' ? plannerChatDotLabel(row.chat) : undefined}
+                      <button
+                        type="button"
+                        className="vault-chat-row-open"
+                        disabled={isRemoving}
+                        onClick={() => openChatRow(row)}
+                      >
+                        <span className="vault-chat-row-icon">
+                          <Icon
+                            name={row.kind === 'coding' ? agentIconName(row.chat.agent ?? '') : 'agent-generic'}
+                            size={16}
                           />
                         </span>
-                      )}
-                    </button>
+                        <span className="vault-chat-row-main">
+                          <span className="vault-chat-row-title">{row.title}</span>
+                          <span className="vault-chat-row-meta">
+                            <span>
+                              {row.kind === 'coding'
+                                ? row.chat.agentDisplayName
+                                : `Pocket Agent · ${row.chat.workspaceName}`}
+                            </span>
+                            {row.kind === 'coding' && row.chat.worktreeBranch && (
+                              <span className="vault-chat-wt-badge">
+                                <Icon name="branch" size={11} />
+                                {row.chat.worktreeBranch}
+                              </span>
+                            )}
+                            <span>· {formatRelative(row.updatedAt)}</span>
+                          </span>
+                        </span>
+                        {row.dot && (
+                          <span className="vault-chat-row-dot">
+                            <ChatStatusDot
+                              state={row.dot}
+                              label={row.kind === 'pocket' ? plannerChatDotLabel(row.chat) : undefined}
+                            />
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className={`vault-chat-row-close${isLiveCoding ? ' is-live' : ''}`}
+                        disabled={isRemoving}
+                        onClick={() => requestCloseRow(row)}
+                        aria-label={closeLabel}
+                        title={closeTitle}
+                      >
+                        <Icon name="close" size={14} />
+                      </button>
+                    </div>
                   </li>
                 );
               })}
@@ -1413,6 +1867,46 @@ export function VaultChatPanel({
             void refreshCatalogs();
           }}
           onClose={() => setSetupAgentId(null)}
+        />
+      )}
+
+      {confirmClose && (
+        <ConfirmDialog
+          title={confirmClose.plan.title}
+          body={confirmClose.plan.body}
+          confirmLabel={confirmClose.plan.confirmLabel}
+          danger
+          busy={confirmBusy}
+          onConfirm={() => {
+            const pending = confirmClose;
+            setConfirmBusy(true);
+            void removeVaultChatTarget(pending.target, {
+              stopFirst: pending.plan.stopFirst,
+              rowId: pending.rowId,
+            }).finally(() => {
+              setConfirmBusy(false);
+              setConfirmClose(null);
+            });
+          }}
+          onCancel={() => {
+            if (!confirmBusy) setConfirmClose(null);
+          }}
+        />
+      )}
+
+      {confirmingClear && (
+        <ConfirmDialog
+          title={`Clear ${clearableRows.length} finished ${clearableRows.length === 1 ? 'chat' : 'chats'}?`}
+          body={`Removes ${clearableRows.length} finished, unpinned ${clearableRows.length === 1 ? 'chat' : 'chats'} from this vault's list. Running agents and pinned chats stay untouched, and transcripts remain on disk.`}
+          confirmLabel={`Clear ${clearableRows.length}`}
+          danger
+          busy={clearingFinished}
+          onConfirm={() => {
+            void handleConfirmClearFinished();
+          }}
+          onCancel={() => {
+            if (!clearingFinished) setConfirmingClear(false);
+          }}
         />
       )}
     </div>

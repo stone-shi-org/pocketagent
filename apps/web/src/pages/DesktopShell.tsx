@@ -2191,6 +2191,18 @@ export function DesktopShell({
                           onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
                           onOpenSession={(sessionId) => openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
                           onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
+                          onChatRemoved={(target) => {
+                            if (target.kind === 'pocket') {
+                              closeTab(tabIdFor({ name: 'planner-chat', chatId: target.chatId }, tab.hostId));
+                              return;
+                            }
+                            if (target.sessionId) {
+                              closeTab(tabIdFor({ name: 'terminal', sessionId: target.sessionId }, tab.hostId));
+                            }
+                            if (target.conversationId) {
+                              closeTab(tabIdFor({ name: 'chat', conversationId: target.conversationId }, tab.hostId));
+                            }
+                          }}
                           onRegisterCloseGuard={(guard) => registerTabCloseGuard(tab.id, guard)}
                           onBack={() => forceCloseTab(tab.id)}
                           onApiError={onApiError}

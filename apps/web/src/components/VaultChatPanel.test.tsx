@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { NoteVaultInfo } from '@pocketagent/protocol';
+import type { NoteVaultCodingChat, NoteVaultInfo, PlannerChat } from '@pocketagent/protocol';
 import { AgentPane, shouldCaptureAgentVoice, shouldPlayAgentTts } from './AgentPane.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { NoteDiffDialog } from './NoteDiffDialog.js';
@@ -15,7 +15,12 @@ import { VoiceOwnershipRegistry } from '../audio/voice-owner.js';
 import {
   VaultChatPanel,
   computeVaultAggregateDot,
+  isVaultChatClearable,
+  matchesActiveVaultChat,
+  planVaultChatClose,
   resolvePromoteToFullTab,
+  vaultChatTargetOf,
+  type UnifiedVaultChatRow,
 } from './VaultChatPanel.js';
 
 function makeVault(overrides?: Partial<NoteVaultInfo>): NoteVaultInfo {
@@ -523,5 +528,190 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
     expect(diffHtml).toContain('Final');
     // Must NOT offer "Open note" (which would open main checkout's copy)
     expect(diffHtml).not.toContain('Open note');
+  });
+
+  it('plans close/stop/clear decisions across Pocket Agent and coding chats in VaultChatPanel', () => {
+    const makePocketRow = (
+      overrides: Partial<PlannerChat> = {},
+      dot: UnifiedVaultChatRow['dot'] = null,
+    ): UnifiedVaultChatRow => {
+      const chat = {
+        id: 'p-1',
+        workspaceId: 'ws-1',
+        workspaceName: 'Pocket Agent',
+        docWorkspaceId: 'vault-1',
+        title: 'Score',
+        createdAt: 1_700_000_000_000,
+        lastActivityAt: 1_700_000_100_000,
+        pinned: false,
+        ...overrides,
+      } as PlannerChat;
+      return {
+        kind: 'pocket',
+        id: `pocket:${chat.id}`,
+        title: chat.title ?? 'Untitled chat',
+        updatedAt: chat.lastActivityAt,
+        dot,
+        chat,
+      };
+    };
+
+    const makeCodingRow = (
+      overrides: Partial<NoteVaultCodingChat> = {},
+      dot: UnifiedVaultChatRow['dot'] = null,
+    ): UnifiedVaultChatRow => {
+      const chat = {
+        id: 'c-1',
+        sessionId: 'sess-1',
+        conversationId: 'conv-1',
+        title: 'Redraw ASCII diagrams as SVG',
+        agent: 'claude',
+        agentDisplayName: 'Claude Code',
+        updatedAt: 1_700_000_200_000,
+        live: false,
+        resuming: false,
+        pinned: false,
+        cwd: '/data/vaults/personal',
+        worktreeBranch: null,
+        ...overrides,
+      } as NoteVaultCodingChat;
+      return {
+        kind: 'coding',
+        id: `coding:${chat.id}`,
+        title: chat.title,
+        updatedAt: chat.updatedAt,
+        dot,
+        chat,
+      };
+    };
+
+    // Idle unpinned chats close immediately and are eligible for bulk Clear
+    const idlePocket = makePocketRow();
+    expect(planVaultChatClose(idlePocket)).toEqual({ action: 'remove-now' });
+    expect(isVaultChatClearable(idlePocket)).toBe(true);
+
+    const finishedCoding = makeCodingRow();
+    expect(planVaultChatClose(finishedCoding)).toEqual({ action: 'remove-now' });
+    expect(isVaultChatClearable(finishedCoding)).toBe(true);
+
+    // Pinned chats require confirmation and are skipped by bulk Clear
+    const pinnedPocket = makePocketRow({ pinned: true });
+    expect(planVaultChatClose(pinnedPocket)).toMatchObject({
+      action: 'confirm',
+      title: 'Delete pinned chat?',
+      stopFirst: false,
+    });
+    expect(isVaultChatClearable(pinnedPocket)).toBe(false);
+
+    const pinnedCoding = makeCodingRow({ pinned: true });
+    expect(planVaultChatClose(pinnedCoding)).toMatchObject({
+      action: 'confirm',
+      title: 'Remove pinned chat?',
+      stopFirst: false,
+    });
+    expect(isVaultChatClearable(pinnedCoding)).toBe(false);
+
+    // Active Pocket Agent chats require confirmation and are skipped by bulk Clear
+    const busyPocket = makePocketRow({}, 'running');
+    expect(planVaultChatClose(busyPocket)).toMatchObject({
+      action: 'confirm',
+      title: 'Close active chat?',
+      stopFirst: false,
+    });
+    expect(isVaultChatClearable(busyPocket)).toBe(false);
+
+    const approvalPocket = makePocketRow({}, 'approval');
+    expect(planVaultChatClose(approvalPocket)).toMatchObject({
+      action: 'confirm',
+      title: 'Close active chat?',
+      stopFirst: false,
+    });
+    expect(isVaultChatClearable(approvalPocket)).toBe(false);
+
+    // Live or resuming coding sessions require stop-first confirmation and are skipped by bulk Clear
+    const liveCoding = makeCodingRow({ live: true }, 'running');
+    expect(planVaultChatClose(liveCoding)).toMatchObject({
+      action: 'confirm',
+      title: 'Stop and close agent?',
+      confirmLabel: 'Stop & close',
+      stopFirst: true,
+    });
+    expect(isVaultChatClearable(liveCoding)).toBe(false);
+
+    const resumingCoding = makeCodingRow({ resuming: true });
+    expect(planVaultChatClose(resumingCoding)).toMatchObject({
+      action: 'confirm',
+      stopFirst: true,
+    });
+    expect(isVaultChatClearable(resumingCoding)).toBe(false);
+
+    // Active chat matching handles pocket, coding-session, and coding-preview refs
+    const pocketTarget = vaultChatTargetOf(idlePocket);
+    const codingTarget = vaultChatTargetOf(finishedCoding);
+    expect(matchesActiveVaultChat(null, pocketTarget)).toBe(false);
+    expect(matchesActiveVaultChat({ kind: 'pocket', chatId: 'p-1' }, pocketTarget)).toBe(true);
+    expect(matchesActiveVaultChat({ kind: 'pocket', chatId: 'p-2' }, pocketTarget)).toBe(false);
+    expect(matchesActiveVaultChat({ kind: 'coding-session', sessionId: 'sess-1' }, codingTarget)).toBe(
+      true,
+    );
+    expect(
+      matchesActiveVaultChat(
+        { kind: 'coding-preview', conversationId: 'conv-1', cwd: '/data/vaults/personal' },
+        codingTarget,
+      ),
+    ).toBe(true);
+    expect(matchesActiveVaultChat({ kind: 'coding-session', sessionId: 'sess-other' }, codingTarget)).toBe(
+      false,
+    );
+  });
+
+  it('renders active-chat delete/remove button in VaultChatPanel header bar', () => {
+    const pocketHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        activeChatStore={{
+          load: () => ({ kind: 'pocket', chatId: 'p-1' }),
+          save: vi.fn(),
+        }}
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(pocketHtml).toContain('aria-label="Delete chat"');
+
+    const previewHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        activeChatStore={{
+          load: () => ({ kind: 'coding-preview', conversationId: 'conv-1', cwd: '/data/vaults/personal' }),
+          save: vi.fn(),
+        }}
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(previewHtml).toContain('aria-label="Remove chat from list"');
   });
 });

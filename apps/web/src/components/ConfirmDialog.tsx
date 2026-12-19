@@ -42,14 +42,27 @@ export function ConfirmDialog({
 }: Props): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !busy) onCancel();
+      if (e.key === 'Escape' && !e.defaultPrevented && !busy) {
+        e.preventDefault();
+        onCancel();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onCancel, busy]);
 
   return (
-    <div className="dialog-backdrop" role="presentation">
+    <div
+      className="dialog-backdrop"
+      role="presentation"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!busy) onCancel();
+        }
+      }}
+    >
       <div
         className="dialog"
         role="alertdialog"

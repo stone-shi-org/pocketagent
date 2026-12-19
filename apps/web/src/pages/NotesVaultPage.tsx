@@ -80,7 +80,11 @@ import {
   buildDetectedQuestionAnswerPrompt,
   useBrowserContext,
 } from '../hooks/useBrowserContext.js';
-import { highestDotState, VaultChatPanel } from '../components/VaultChatPanel.js';
+import {
+  highestDotState,
+  VaultChatPanel,
+  type VaultRemovedChatTarget,
+} from '../components/VaultChatPanel.js';
 import { VaultConflictDialog } from '../components/VaultConflictDialog.js';
 import { VaultFileTree, type VaultFileTreeHandle } from '../components/VaultFileTree.js';
 import {
@@ -394,6 +398,7 @@ interface Props {
   onComposeInVault: (cwd: string) => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat: (chatId: string) => void;
+  onChatRemoved?: (target: VaultRemovedChatTarget) => void;
   /** Desktop tab-strip close guard so closing a vault tab flushes or confirms unsaved/conflict drafts. */
   onRegisterCloseGuard?: (
     guard: ((forceClose: () => void, focusTab: () => void) => Promise<boolean>) | null,
@@ -520,6 +525,7 @@ export function NotesVaultPage({
   onComposeInVault,
   onOpenSession,
   onOpenPlannerChat,
+  onChatRemoved,
   onRegisterCloseGuard,
   onBack,
   onApiError,
@@ -9106,6 +9112,7 @@ export function NotesVaultPage({
                 onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
+                onChatRemoved={onChatRemoved}
                 onClose={() => setChatPanelOpen(false)}
                 onTurnComplete={handleChatTurnComplete}
                 onUndoTurnCompleted={handleChatUndoCompleted}
@@ -9397,6 +9404,7 @@ export function NotesVaultPage({
           onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
+          onChatRemoved={onChatRemoved}
           onTurnComplete={handleChatTurnComplete}
           onUndoTurnCompleted={handleChatUndoCompleted}
           onDotStateChange={setVaultChatDot}
@@ -9455,6 +9463,7 @@ export function NotesVaultPage({
             onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
+            onChatRemoved={onChatRemoved}
             onClose={() => setChatPanelOpen(false)}
             onTurnComplete={handleChatTurnComplete}
             onUndoTurnCompleted={handleChatUndoCompleted}
