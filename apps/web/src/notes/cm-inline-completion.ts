@@ -1225,7 +1225,9 @@ function isSameActiveCompletion(
     a.remainder === b.remainder &&
     a.source === b.source &&
     a.requestId === b.requestId &&
-    a.modelId === b.modelId
+    a.modelId === b.modelId &&
+    a.wireMode === b.wireMode &&
+    a.contextLevel === b.contextLevel
   );
 }
 

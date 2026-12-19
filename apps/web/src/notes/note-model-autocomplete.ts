@@ -359,6 +359,7 @@ export class NoteModelCompletionController {
           ...(res.modelId !== undefined ? { modelId: res.modelId } : {}),
           ...(res.wireMode !== undefined ? { wireMode: res.wireMode } : {}),
           ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
+          ...(res.contextLevel !== undefined ? { contextLevel: res.contextLevel } : {}),
         };
         if (resolveStillContinuingModelSuffix(latest.linePrefix, candidate) === null) {
           return;

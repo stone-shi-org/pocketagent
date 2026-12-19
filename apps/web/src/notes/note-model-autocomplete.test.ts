@@ -8,6 +8,10 @@ import type { EditorView } from '@codemirror/view';
 import type { NoteCompletionRequest, NoteCompletionResponse, PlannerSettingsDto } from '@pocketagent/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AUTOCOMPLETE_SHOWN_DWELL_MS,
+  AutocompleteMetricsCollector,
+} from '../agent/autocomplete-metrics.js';
+import {
   getCachedNoteAutocompleteContextLevel,
   getCachedNoteAutocompleteMode,
   loadAutocompleteModelId,
@@ -19,8 +23,13 @@ import {
 } from '../agent/prompt-autocomplete.js';
 import { buildCompletionVocabulary } from '../agent/vocabulary.js';
 import {
+  acceptNoteInlineCompletion,
+  acceptNoteInlineCompletionWord,
+  createNoteInlineCompletionMetricsObserver,
+  dismissNoteInlineCompletion,
   dismissNoteInlineCompletionEffect,
   noteInlineCompletionExtension,
+  noteInlineCompletionObserverFacet,
   noteInlineCompletionStateField,
   setNoteInlineCompletionSourcesEffect,
   type NoteInlineCompletionSources,
@@ -518,5 +527,179 @@ describe('PA-311: NoteModelCompletionController & CM6 cadence', () => {
     expect(h.activeGhost()).toMatchObject({ source: 'model', remainder: 'rate soon.' });
     await vi.advanceTimersByTimeAsync(NOTE_MODEL_COMPLETION_DEBOUNCE_MS * 2);
     expect(completeNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('PA-313: propagates contextLevel="rich" end to end from controller response through ghost state to note-surface metrics', async () => {
+    vi.useFakeTimers();
+    let now = 50_000;
+    const sent: Array<Record<string, unknown>> = [];
+    const collector = new AutocompleteMetricsCollector({
+      send: async (body) => {
+        for (const ev of body.events) {
+          sent.push(ev as unknown as Record<string, unknown>);
+        }
+      },
+      bindLifecycle: false,
+    });
+    const metricsHandle = createNoteInlineCompletionMetricsObserver({
+      collector,
+      device: 'desktop',
+      now: () => now,
+    });
+    collector.registerTracker(metricsHandle.tracker);
+
+    const completeNote = vi.fn(
+      async (): Promise<NoteCompletionResponse> => ({
+        completion: 'alpha beta gamma.',
+        latencyMs: 135,
+        wireMode: 'chat-completions',
+        requestId: 'req-rich-1',
+        modelId: 'mod-1',
+        contextLevel: 'rich',
+      }),
+    );
+
+    const controller = new NoteModelCompletionController();
+    const config: NoteModelCompletionConfig = {
+      vaultId: 'vault-1',
+      relPath: 'Notes/Plan.md',
+      noteName: 'Plan.md',
+      enabled: true,
+      autocompleteModelId: 'mod-1',
+      globalMode: 'auto',
+      vaultOverride: 'inherit',
+      device: 'desktop',
+    };
+    let state = EditorState.create({
+      doc: 'Architecture ',
+      selection: EditorSelection.cursor('Architecture '.length),
+      extensions: [
+        noteInlineCompletionExtension({ enabled: true, sources: {} }),
+        noteInlineCompletionObserverFacet.of(metricsHandle.observer),
+      ],
+    });
+    const handler = createNoteModelCompletionHandler({
+      controller,
+      getConfig: () => config,
+      completeNote,
+    });
+    const notifyObserver = (nextState: EditorState) => {
+      const field = nextState.field(noteInlineCompletionStateField);
+      const pos = nextState.selection.main.head;
+      const line = nextState.doc.lineAt(pos);
+      metricsHandle.observer.onChange?.({
+        active: field.active,
+        linePrefix: line.text.slice(0, pos - line.from),
+        pos,
+        suppressed: field.suppressed,
+        enabled: field.enabled,
+        state: nextState,
+      });
+    };
+    const view = {
+      get state() {
+        return state;
+      },
+      get hasFocus() {
+        return true;
+      },
+      get composing() {
+        return false;
+      },
+      dispatch(spec: TransactionSpec) {
+        const tr: Transaction = state.update(spec);
+        const prevSel = state.selection;
+        state = tr.state;
+        handler.handleUpdate(view, {
+          state,
+          docChanged: tr.docChanged,
+          selectionSet: tr.selection !== undefined && !prevSel.eq(tr.newSelection),
+          focusChanged: false,
+          transactions: [tr],
+        });
+        notifyObserver(state);
+      },
+    } as unknown as EditorView;
+
+    // Trigger auto completion and wait for debounce + promise resolution.
+    view.dispatch({
+      changes: { from: state.doc.length, to: state.doc.length, insert: 'uses ' },
+      selection: EditorSelection.cursor(state.doc.length + 5),
+      userEvent: 'input.type',
+    });
+    await vi.advanceTimersByTimeAsync(NOTE_MODEL_COMPLETION_DEBOUNCE_MS);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Ghost carries full server metadata including `contextLevel: 'rich'`.
+    expect(state.field(noteInlineCompletionStateField).active).toMatchObject({
+      source: 'model',
+      remainder: 'alpha beta gamma.',
+      requestId: 'req-rich-1',
+      modelId: 'mod-1',
+      wireMode: 'chat-completions',
+      latencyMs: 135,
+      contextLevel: 'rich',
+    });
+
+    // Dwell >= 300 ms and flush -> `shown` event recorded with `surface: 'note'` and `contextLevel: 'rich'`.
+    now += AUTOCOMPLETE_SHOWN_DWELL_MS + 10;
+    await collector.flush();
+
+    // Partial accept -> continuation ghost retains `contextLevel: 'rich'`, then full accept.
+    now += 40;
+    expect(acceptNoteInlineCompletionWord(view)).toBe(true);
+    expect(state.field(noteInlineCompletionStateField).active).toMatchObject({
+      source: 'model',
+      remainder: ' beta gamma.',
+      contextLevel: 'rich',
+    });
+    now += 40;
+    expect(acceptNoteInlineCompletion(view)).toBe(true);
+
+    // Dismiss a second rich response via manual trigger.
+    completeNote.mockResolvedValueOnce({
+      completion: 'and persists state.',
+      latencyMs: 90,
+      wireMode: 'chat-completions',
+      requestId: 'req-rich-2',
+      modelId: 'mod-1',
+      contextLevel: 'rich',
+    });
+    view.dispatch({
+      changes: { from: state.doc.length, to: state.doc.length, insert: ' ' },
+      selection: EditorSelection.cursor(state.doc.length + 1),
+      userEvent: 'input.type',
+    });
+    expect(handler.triggerManual(view)).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(state.field(noteInlineCompletionStateField).active?.contextLevel).toBe('rich');
+    now += 25;
+    expect(dismissNoteInlineCompletion(view)).toBe(true);
+
+    await collector.flush();
+    expect(sent.map((e) => e.outcome)).toEqual([
+      'shown',
+      'accepted_partial',
+      'accepted_full',
+      'dismissed',
+    ]);
+    for (const ev of sent) {
+      expect(ev.surface).toBe('note');
+      expect(ev.contextLevel).toBe('rich');
+      expect(ev.source).toBe('model');
+      expect(ev.modelId).toBe('mod-1');
+      expect(ev.wireMode).toBe('chat-completions');
+    }
+    expect(sent[0]?.requestId).toBe('req-rich-1');
+    expect(sent[1]?.requestId).toBe('req-rich-1');
+    expect(sent[1]?.alreadyCountedShown).toBe(true);
+    expect(sent[2]?.requestId).toBe('req-rich-1');
+    expect(sent[3]?.requestId).toBe('req-rich-2');
+
+    handler.destroy();
+    metricsHandle.dispose();
+    collector.dispose();
   });
 });
