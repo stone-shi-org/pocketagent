@@ -203,6 +203,8 @@ import {
   writePlannerCompactionSettings,
   writePlannerMcpEnabled,
   writePlannerMeInstruction,
+  writePlannerNoteAutocompleteContextLevel,
+  writePlannerNoteAutocompleteMode,
   writePlannerToolsInstruction,
   writePlannerToolApproval,
   writePlannerUrlFetchApiKey,
@@ -1456,16 +1458,21 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       autocompleteRequestType,
       autocompleteLogText,
       autocompleteContextLevel,
+      noteAutocompleteMode,
+      noteAutocompleteContextLevel,
       starterPrompts,
     } = parsed.data;
-    // PA-244 / PA-245 / PA-246 / PA-247: prompt autocomplete settings direct
-    // human draft keystrokes, rich context selection, and opt-in text logging,
-    // and are strictly human-configured (never MCP).
+    // PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312: prompt and note
+    // autocomplete settings direct human draft/note keystrokes, rich context
+    // selection, and opt-in text logging, and are strictly human-configured
+    // (never MCP).
     if (
       (autocompleteModelId !== undefined ||
         autocompleteRequestType !== undefined ||
         autocompleteLogText !== undefined ||
         autocompleteContextLevel !== undefined ||
+        noteAutocompleteMode !== undefined ||
+        noteAutocompleteContextLevel !== undefined ||
         handwritingModelId !== undefined ||
         stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
@@ -1700,6 +1707,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (autocompleteContextLevel !== undefined) {
       writePlannerAutocompleteContextLevel(db, autocompleteContextLevel);
+    }
+    if (noteAutocompleteMode !== undefined) {
+      writePlannerNoteAutocompleteMode(db, noteAutocompleteMode);
+    }
+    if (noteAutocompleteContextLevel !== undefined) {
+      writePlannerNoteAutocompleteContextLevel(db, noteAutocompleteContextLevel);
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.

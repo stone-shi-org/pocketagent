@@ -5,12 +5,26 @@ import {
   type CalendarTaskDragDateField,
   type DocWorkspaceIndexMode,
   type InkRecognitionStatusResponse,
+  type NoteAutocompleteMode,
   type NoteVaultInfo,
+  type VaultNoteAutocompleteOverride,
   type VaultSyncStatus,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { hashForCurrentHost } from '../hooks/useHashRoute.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import {
+  getCachedAutocompleteModelId,
+  getCachedNoteAutocompleteMode,
+  loadAutocompleteModelId,
+  subscribeAutocompleteModelChanged,
+  subscribeNoteAutocompleteModeChanged,
+} from '../agent/prompt-autocomplete.js';
+import {
+  loadNoteInlineCompletionPref,
+  saveNoteInlineCompletionPref,
+  subscribeNoteInlineCompletionPref,
+} from '../notes/inline-completion-pref.js';
 import {
   DEFAULT_MERMAID_STYLE_PREF,
   isDefaultMermaidStylePref,
@@ -87,6 +101,7 @@ export function VaultSettingsView({
   onApiError,
 }: VirtualViewComponentProps): JSX.Element {
   const api = useHostApi();
+  const hostId = useHostEndpoint().id;
   const [liveVault, setLiveVault] = useState<NoteVaultInfo | null>(initialVault);
   const [nameDraft, setNameDraft] = useState(initialVault?.name ?? '');
   const [inboxDraft, setInboxDraft] = useState(initialVault?.inboxDir ?? 'Inbox');
@@ -101,6 +116,43 @@ export function VaultSettingsView({
   useEffect(() => {
     return subscribeMermaidStylePref((next) => setMermaidStyle(next));
   }, []);
+
+  const [noteInlineCompletion, setNoteInlineCompletion] = useState<boolean>(() =>
+    loadNoteInlineCompletionPref(),
+  );
+
+  useEffect(() => subscribeNoteInlineCompletionPref(setNoteInlineCompletion), []);
+
+  const [hostAutocompleteModelId, setHostAutocompleteModelId] = useState<string | null>(
+    () => getCachedAutocompleteModelId(hostId) ?? null,
+  );
+  const [hostNoteAutocompleteMode, setHostNoteAutocompleteMode] = useState<NoteAutocompleteMode>(
+    () => getCachedNoteAutocompleteMode(hostId),
+  );
+  useEffect(() => {
+    let cancelled = false;
+    setHostAutocompleteModelId(getCachedAutocompleteModelId(hostId) ?? null);
+    setHostNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+    const unsubModel = subscribeAutocompleteModelChanged((changedHostId, next) => {
+      if (changedHostId === hostId) setHostAutocompleteModelId(next);
+    });
+    const unsubMode = subscribeNoteAutocompleteModeChanged((changedHostId, next) => {
+      if (changedHostId === hostId) setHostNoteAutocompleteMode(next);
+    });
+    if (getCachedAutocompleteModelId(hostId) === undefined) {
+      void loadAutocompleteModelId(api, hostId).then((id) => {
+        if (!cancelled) {
+          setHostAutocompleteModelId(id);
+          setHostNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+      unsubModel();
+      unsubMode();
+    };
+  }, [api, hostId]);
 
   const handleMermaidStylePatch = useCallback((patch: Partial<MermaidStylePref>) => {
     const next = saveMermaidStylePref({ ...loadMermaidStylePref(), ...patch });
@@ -1055,6 +1107,97 @@ export function VaultSettingsView({
                   disabled={busyKey === 'holidays' || Boolean(vaultConfig?.readOnly)}
                   onChange={(e) => void handleSaveHolidaySettings(holidayRegions, e.target.checked)}
                 />
+              </div>
+            </div>
+          </div>
+        </VaultSettingsSection>
+
+        <VaultSettingsSection
+          title="Editor"
+          icon="edit"
+          desc="Typing preferences for the desktop Markdown note editor in this browser."
+        >
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-inline-completion">
+                  Inline autocomplete
+                </label>
+                <p className="transport-hint">
+                  Show muted ghost-text completions from this note’s vocabulary, vault note titles,
+                  repeated phrases, and the bundled English word list. Press Tab to accept,
+                  Ctrl/Alt+→ for the next word, or Esc to dismiss. Zero network requests while
+                  typing. Applies to this browser only.
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <input
+                  id="vault-settings-inline-completion"
+                  type="checkbox"
+                  checked={noteInlineCompletion}
+                  data-testid="vault-settings-inline-completion-toggle"
+                  onChange={(e) =>
+                    setNoteInlineCompletion(saveNoteInlineCompletionPref(e.target.checked))
+                  }
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label
+                  className="settings-row-label"
+                  htmlFor="vault-settings-note-autocomplete-mode"
+                >
+                  Model-backed inline autocomplete
+                </label>
+                <p className="transport-hint">
+                  Controls whether notes in this vault may send the active note’s text around the
+                  cursor to the host’s configured Autocomplete model (Settings → Providers and
+                  Models) when local autocomplete has no suggestion. In Basic context mode only the
+                  active note is sent; in Rich context mode bounded same-vault links and excerpts
+                  are also included; never crosses vaults; note text is never logged.
+                  {!hostAutocompleteModelId
+                    ? ' No Autocomplete model is currently configured on this host.'
+                    : hostNoteAutocompleteMode === 'off'
+                      ? ' Host-level Notes model autocomplete is currently Off in Settings → Notes, so zero model requests are sent.'
+                      : ''}
+                </p>
+              </div>
+              <div className="settings-row-control">
+                <select
+                  id="vault-settings-note-autocomplete-mode"
+                  className="settings-select"
+                  data-testid="vault-settings-note-autocomplete-mode"
+                  value={activeVault.noteAutocompleteMode ?? 'inherit'}
+                  disabled={busyKey === 'noteAutocompleteMode'}
+                  onChange={(e) => {
+                    const next = e.target.value as VaultNoteAutocompleteOverride;
+                    void runVaultPatch(
+                      'noteAutocompleteMode',
+                      { noteAutocompleteMode: next },
+                      next === 'off'
+                        ? 'Model-backed inline autocomplete turned off for this vault.'
+                        : next === 'on'
+                          ? 'Model-backed inline autocomplete allowed for this vault when enabled on the host.'
+                          : 'Vault now inherits the host Notes model autocomplete setting.',
+                    );
+                  }}
+                >
+                  <option value="inherit">
+                    Inherit host setting (currently{' '}
+                    {hostNoteAutocompleteMode === 'auto'
+                      ? 'Auto'
+                      : hostNoteAutocompleteMode === 'manual'
+                        ? 'Manual'
+                        : 'Off'}
+                    )
+                  </option>
+                  <option value="off">Off (never send this vault’s notes to a model)</option>
+                  <option value="on">On (allow when host setting is enabled)</option>
+                </select>
               </div>
             </div>
           </div>

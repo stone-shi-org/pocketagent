@@ -152,6 +152,22 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
+    const rawBody = request.body;
+    const hasRawNoteContextLevel =
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
+    if (
+      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      request.mcpPrincipal !== undefined
+    ) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message: 'An MCP client cannot change note autocomplete settings on this host.',
+        },
+      });
+    }
     try {
       const ws = app.pocket.docWorkspaces.update(id, parsed.data, request.log);
       auditConfigChange(request, 'document workspace updated', {

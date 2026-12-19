@@ -71,6 +71,7 @@ import type { ClipartRemoteService } from './clipart/remote-sources.js';
 import type { CodeServerSocketRegistry } from './code-server/index.js';
 import type { PromptHistoryStore } from './prompt-history/store.js';
 import type { PromptAutocompleteService } from './prompt-history/autocomplete.js';
+import type { NoteAutocompleteService } from './notes/autocomplete.js';
 import type { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import type { CiBuildWatchService } from './ci/index.js';
 import type { ExecutableLookupOptions } from './agents/registry.js';
@@ -221,6 +222,8 @@ export interface PocketContext {
   promptHistory: PromptHistoryStore;
   /** PA-244: Model-backed inline prompt continuation (`POST /api/complete`). */
   promptAutocomplete: PromptAutocompleteService;
+  /** PA-311: Opt-in model-backed inline note continuation (`POST /api/notes/vaults/:id/complete`). */
+  noteAutocomplete: NoteAutocompleteService;
   /** PA-246: Autocomplete daily metrics counters and bounded event log ring buffer. */
   autocompleteMetrics: AutocompleteMetricsStore;
   /** PA-259: Agent build watch — encrypted CI server connections, push detector, and Bamboo tracker. */

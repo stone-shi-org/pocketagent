@@ -140,6 +140,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       // Two history events on desktop -> should upsert into ONE daily row (model_id='', wire_mode='')
       {
         ts: now - 2000,
+        surface: 'prompt',
         source: 'history',
         device: 'desktop',
         contextLevel: 'basic',
@@ -154,6 +155,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       },
       {
         ts: now - 1500,
+        surface: 'prompt',
         source: 'history',
         device: 'desktop',
         contextLevel: 'basic',
@@ -168,6 +170,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       },
       {
         ts: now - 1200,
+        surface: 'prompt',
         source: 'history',
         device: 'phone',
         contextLevel: 'basic',
@@ -183,6 +186,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       // N-gram dismissed + diverged
       {
         ts: now - 1000,
+        surface: 'prompt',
         source: 'ngram',
         device: 'desktop',
         contextLevel: 'basic',
@@ -197,6 +201,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       },
       {
         ts: now - 900,
+        surface: 'prompt',
         source: 'ngram',
         device: 'desktop',
         contextLevel: 'basic',
@@ -213,6 +218,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       {
         ts: now - 800,
         requestId: 'req-abc',
+        surface: 'prompt',
         source: 'model',
         modelId: modelRowId,
         wireMode: 'completions',
@@ -231,6 +237,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       {
         ts: now - 500,
         requestId: 'req-abc',
+        surface: 'prompt',
         source: 'model',
         modelId: modelRowId,
         wireMode: 'completions',
@@ -1842,5 +1849,410 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('PA-313: table-rebuild migration adds surface to composite PK and preserves existing rows & PA-308 token columns under surface="prompt"', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ac-pa313-mig-'));
+    try {
+      const dbPath = path.join(dir, 'pre-pa313.db');
+      const initial = openDatabase(dbPath);
+      const today = utcDayString(Date.now());
+      const yesterday = utcDayString(Date.now() - DAY_MS);
+
+      // Recreate pre-PA-313 (post-PA-308) tables without `surface`.
+      initial.exec('DROP TABLE autocomplete_metrics; DROP TABLE autocomplete_events;');
+      initial.exec(AUTOCOMPLETE_METRICS_DDL);
+      initial.exec(AUTOCOMPLETE_EVENTS_DDL);
+      for (const col of [
+        'prompt_tokens',
+        'completion_tokens',
+        'cache_read_tokens',
+        'cache_write_tokens',
+        'usage_requests',
+        'req_warmup',
+      ] as const) {
+        initial.exec(`ALTER TABLE autocomplete_metrics ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      }
+      for (const col of ['prompt_tokens', 'completion_tokens', 'cache_read_tokens'] as const) {
+        initial.exec(`ALTER TABLE autocomplete_events ADD COLUMN ${col} INTEGER`);
+      }
+
+      initial
+        .prepare(
+          `INSERT INTO autocomplete_metrics (
+             day, source, model_id, wire_mode, device, context_level,
+             shown, accepted_full, accepted_partial, accepted_chars,
+             dismissed, typed_through, typed_through_chars, diverged,
+             req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped, req_warmup,
+             lat_le_100, lat_le_250, lat_sum_ms,
+             prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_requests
+           ) VALUES (?, 'model', 'm-legacy', 'chat-completions', 'desktop', 'rich',
+                     12, 4, 2, 95, 3, 2, 18, 1,
+                     9, 1, 1, 1, 0, 0, 2,
+                     6, 3, 1250,
+                     4200, 310, 1500, 200, 11)`,
+        )
+        .run(today);
+      initial
+        .prepare(
+          `INSERT INTO autocomplete_metrics (
+             day, source, model_id, wire_mode, device, context_level, shown
+           ) VALUES (?, 'history', '', '', 'phone', 'basic', 7)`,
+        )
+        .run(yesterday);
+      initial
+        .prepare(
+          `INSERT INTO autocomplete_events (
+             ts, request_id, source, model_id, wire_mode, device, context_level, outcome,
+             prompt_tokens, completion_tokens, cache_read_tokens
+           ) VALUES (?, 'req-legacy', 'model', 'm-legacy', 'chat-completions', 'desktop', 'rich', 'answered', 400, 30, 100)`,
+        )
+        .run(Date.now());
+      initial.close();
+
+      // Reopen -> runs transactional table-rebuild migration.
+      const migrated = openDatabase(dbPath);
+      const info = migrated
+        .prepare('PRAGMA table_info(autocomplete_metrics)')
+        .all() as Array<{ name: string; pk: number; dflt_value: string | null }>;
+      const pkCols = info
+        .filter((c) => c.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((c) => c.name);
+      expect(pkCols).toEqual([
+        'day',
+        'surface',
+        'source',
+        'model_id',
+        'wire_mode',
+        'device',
+        'context_level',
+      ]);
+      const surfaceCol = info.find((c) => c.name === 'surface');
+      expect(surfaceCol?.dflt_value).toBe("'prompt'");
+
+      const indexes = (
+        migrated.prepare('PRAGMA index_list(autocomplete_metrics)').all() as Array<{ name: string }>
+      ).map((i) => i.name);
+      expect(indexes).toContain('idx_autocomplete_metrics_day');
+
+      const eventCols = (
+        migrated.prepare('PRAGMA table_info(autocomplete_events)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(eventCols).toContain('surface');
+
+      const metricRows = migrated
+        .prepare('SELECT * FROM autocomplete_metrics ORDER BY day ASC')
+        .all() as Array<Record<string, unknown>>;
+      expect(metricRows).toHaveLength(2);
+      expect(metricRows[0]).toMatchObject({ day: yesterday, surface: 'prompt', source: 'history', shown: 7 });
+      expect(metricRows[1]).toMatchObject({
+        day: today,
+        surface: 'prompt',
+        source: 'model',
+        model_id: 'm-legacy',
+        wire_mode: 'chat-completions',
+        device: 'desktop',
+        context_level: 'rich',
+        shown: 12,
+        accepted_full: 4,
+        accepted_partial: 2,
+        accepted_chars: 95,
+        dismissed: 3,
+        typed_through: 2,
+        typed_through_chars: 18,
+        diverged: 1,
+        req_answered: 9,
+        req_warmup: 2,
+        lat_le_100: 6,
+        lat_le_250: 3,
+        lat_sum_ms: 1250,
+        prompt_tokens: 4200,
+        completion_tokens: 310,
+        cache_read_tokens: 1500,
+        cache_write_tokens: 200,
+        usage_requests: 11,
+      });
+
+      const eventRows = migrated
+        .prepare('SELECT * FROM autocomplete_events')
+        .all() as Array<Record<string, unknown>>;
+      expect(eventRows).toHaveLength(1);
+      expect(eventRows[0]).toMatchObject({
+        request_id: 'req-legacy',
+        surface: 'prompt',
+        prompt_tokens: 400,
+        completion_tokens: 30,
+        cache_read_tokens: 100,
+      });
+
+      // CHECK constraints reject invalid surface values.
+      expect(() =>
+        migrated
+          .prepare(
+            `INSERT INTO autocomplete_metrics (day, surface, source, model_id, wire_mode, device, context_level)
+             VALUES (?, 'bogus', 'history', '', '', 'desktop', 'basic')`,
+          )
+          .run(today),
+      ).toThrow();
+      expect(() =>
+        migrated
+          .prepare(
+            `INSERT INTO autocomplete_events (ts, surface, source, device, context_level, outcome)
+             VALUES (?, 'bogus', 'history', 'desktop', 'basic', 'shown')`,
+          )
+          .run(Date.now()),
+      ).toThrow();
+      migrated.close();
+
+      // Re-opening a second time is an idempotent no-op with zero row loss.
+      const reopened = openDatabase(dbPath);
+      expect(
+        (reopened.prepare('SELECT COUNT(*) AS c FROM autocomplete_metrics').get() as { c: number }).c,
+      ).toBe(2);
+      reopened.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('PA-313: keeps prompt and note buckets separate on identical keys and filters stats & events by ?surface=', async () => {
+    const t = await boot();
+    const { modelRowId } = await createProviderAndModel(t, {
+      modelId: 'shared-model',
+      modelLabel: 'Shared Model',
+      inputPricePerMTok: 1.0,
+      outputPricePerMTok: 2.0,
+    });
+    const now = Date.now();
+    const today = utcDayString(now);
+
+    // 1. Omitted `surface` defaults to `'prompt'`; explicit `'note'` lands in a separate bucket.
+    const postRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now - 2000,
+            source: 'model',
+            modelId: modelRowId,
+            wireMode: 'chat-completions',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'accepted_full',
+            suggestionChars: 10,
+            suggestionWords: 2,
+            typedPrefixChars: 4,
+            visibleMs: 400,
+            acceptAfterMs: 400,
+            acceptedChars: 10,
+            typedThroughChars: 0,
+            typedText: 'PROMPT_SECRET_TEXT',
+            suggestionText: 'PROMPT_SECRET_SUGGESTION',
+          },
+          {
+            ts: now - 1000,
+            surface: 'note',
+            source: 'model',
+            modelId: modelRowId,
+            wireMode: 'chat-completions',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'dismissed',
+            suggestionChars: 14,
+            suggestionWords: 3,
+            typedPrefixChars: 6,
+            visibleMs: 500,
+            acceptAfterMs: null,
+            acceptedChars: 0,
+            typedThroughChars: 0,
+            typedText: 'NOTE_SECRET_DRAFT',
+            suggestionText: 'NOTE_SECRET_SUGGESTION',
+          },
+        ],
+      },
+    });
+    expect(postRes.statusCode).toBe(200);
+    expect(postRes.json()).toEqual({ recorded: 2 });
+
+    // 2. Server-side requests on identical (day, model_id, wire_mode, device, context_level)
+    //    for `prompt` vs `note` keep separate token and request counters.
+    t.context.autocompleteMetrics.recordServerRequest({
+      ts: now - 1800,
+      requestId: 'srv-prompt-1',
+      modelId: modelRowId,
+      wireMode: 'chat-completions',
+      device: 'desktop',
+      contextLevel: 'basic',
+      outcome: 'answered',
+      latencyMs: 90,
+      typedPrefixChars: 4,
+      usage: { promptTokens: 1000, completionTokens: 200, cacheReadTokens: 300, cacheWriteTokens: null },
+    });
+    t.context.autocompleteMetrics.recordServerRequest({
+      ts: now - 800,
+      requestId: 'srv-note-1',
+      surface: 'note',
+      modelId: modelRowId,
+      wireMode: 'chat-completions',
+      device: 'desktop',
+      contextLevel: 'basic',
+      outcome: 'answered',
+      latencyMs: 220,
+      typedPrefixChars: 6,
+      usage: { promptTokens: 4000, completionTokens: 500, cacheReadTokens: 2000, cacheWriteTokens: 100 },
+    });
+
+    // Two distinct DB rows on the exact same day/source/model/wire/device/context.
+    const rawRows = t.context.db
+      .prepare(
+        `SELECT surface, shown, accepted_full, dismissed, prompt_tokens, completion_tokens, cache_read_tokens
+           FROM autocomplete_metrics
+          WHERE day = ? AND source = 'model' AND model_id = ?
+          ORDER BY surface ASC`,
+      )
+      .all(today, modelRowId) as Array<Record<string, unknown>>;
+    expect(rawRows).toHaveLength(2);
+    expect(rawRows[0]).toMatchObject({
+      surface: 'note',
+      shown: 1,
+      accepted_full: 0,
+      dismissed: 1,
+      prompt_tokens: 4000,
+      completion_tokens: 500,
+      cache_read_tokens: 2000,
+    });
+    expect(rawRows[1]).toMatchObject({
+      surface: 'prompt',
+      shown: 1,
+      accepted_full: 1,
+      dismissed: 0,
+      prompt_tokens: 1000,
+      completion_tokens: 200,
+      cache_read_tokens: 300,
+    });
+
+    // GET /api/autocomplete/stats?surface=all keeps both rows separated with combined totals.
+    const allStatsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/stats?days=7&surface=all',
+      headers: { cookie: t.cookie },
+    });
+    expect(allStatsRes.statusCode).toBe(200);
+    const allStats = allStatsRes.json() as AutocompleteStatsResponse;
+    expect(allStats.rows).toHaveLength(2);
+    expect(allStats.rows.map((r) => r.surface).sort()).toEqual(['note', 'prompt']);
+    expect(allStats.eventCount).toBe(4);
+    expect(allStats.totals).toMatchObject({
+      shown: 2,
+      acceptedFull: 1,
+      dismissed: 1,
+      promptTokens: 5000,
+      completionTokens: 700,
+      cacheReadTokens: 2300,
+      cacheWriteTokens: 100,
+      usageRequests: 2,
+    });
+
+    // GET /api/autocomplete/stats?surface=prompt
+    const promptStats = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/stats?days=7&surface=prompt',
+        headers: { cookie: t.cookie },
+      })
+    ).json() as AutocompleteStatsResponse;
+    expect(promptStats.rows).toHaveLength(1);
+    expect(promptStats.rows[0]!.surface).toBe('prompt');
+    expect(promptStats.eventCount).toBe(2);
+    expect(promptStats.totals).toMatchObject({
+      shown: 1,
+      acceptedFull: 1,
+      dismissed: 0,
+      promptTokens: 1000,
+      completionTokens: 200,
+      usageRequests: 1,
+    });
+
+    // GET /api/autocomplete/stats?surface=note
+    const noteStats = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/stats?days=7&surface=note',
+        headers: { cookie: t.cookie },
+      })
+    ).json() as AutocompleteStatsResponse;
+    expect(noteStats.rows).toHaveLength(1);
+    expect(noteStats.rows[0]!.surface).toBe('note');
+    expect(noteStats.eventCount).toBe(2);
+    expect(noteStats.totals).toMatchObject({
+      shown: 1,
+      acceptedFull: 0,
+      dismissed: 1,
+      promptTokens: 4000,
+      completionTokens: 500,
+      cacheReadTokens: 2000,
+      cacheWriteTokens: 100,
+      usageRequests: 1,
+    });
+
+    // GET /api/autocomplete/events?surface=note exports only note rows, valid schema, text strictly NULL.
+    const noteEventsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events?surface=note',
+      headers: { cookie: t.cookie },
+    });
+    expect(noteEventsRes.statusCode).toBe(200);
+    const noteLines = noteEventsRes.body.trim().split('\n').map((l) => AutocompleteEventLogEntry.parse(JSON.parse(l)));
+    expect(noteLines).toHaveLength(2);
+    expect(noteLines.every((e) => e.surface === 'note')).toBe(true);
+    expect(noteLines.every((e) => e.typedText === null && e.suggestionText === null)).toBe(true);
+    expect(noteEventsRes.body).not.toContain('NOTE_SECRET');
+    expect(noteEventsRes.body).not.toContain('PROMPT_SECRET');
+
+    const promptEventsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events?surface=prompt',
+      headers: { cookie: t.cookie },
+    });
+    expect(promptEventsRes.statusCode).toBe(200);
+    const promptLines = promptEventsRes.body
+      .trim()
+      .split('\n')
+      .map((l) => AutocompleteEventLogEntry.parse(JSON.parse(l)));
+    expect(promptLines).toHaveLength(2);
+    expect(promptLines.every((e) => e.surface === 'prompt')).toBe(true);
+
+    // Invalid surface rejected with 400 on stats, events, and POST metrics.
+    expect(
+      (await t.app.inject({ method: 'GET', url: '/api/autocomplete/stats?surface=invalid', headers: { cookie: t.cookie } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await t.app.inject({ method: 'GET', url: '/api/autocomplete/events?surface=invalid', headers: { cookie: t.cookie } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await t.app.inject({
+          method: 'POST',
+          url: '/api/autocomplete/metrics',
+          headers: { cookie: t.cookie },
+          payload: {
+            events: [
+              {
+                ts: now,
+                surface: 'invalid',
+                source: 'history',
+                device: 'desktop',
+                outcome: 'shown',
+              },
+            ],
+          },
+        })
+      ).statusCode,
+    ).toBe(400);
   });
 });

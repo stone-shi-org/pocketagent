@@ -373,7 +373,7 @@ export class NotesLinkIndexService {
   }
 
   private requireNotesVault(vaultId: string): DocWorkspace {
-    const ws = this.docWorkspaces.get(vaultId);
+    const ws = this.docWorkspaces.getLight(vaultId);
     if (!ws || ws.kind !== 'notes') {
       throw new DocWorkspaceNotFoundError(vaultId);
     }

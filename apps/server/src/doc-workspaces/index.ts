@@ -55,8 +55,10 @@ import {
   type UndoTurnConflict,
   type UndoTurnResponse,
   type UpdateDocWorkspaceRequest,
+  type VaultNoteAutocompleteOverride,
   type VaultWatcherStatus,
 } from '@pocketagent/protocol';
+import { isMarkdownPath } from '../notes/link-parser.js';
 import { isObsidianPath } from '../notes/obsidian-config.js';
 import { extractNoteTags, normalizeNoteTag, noteHasTag } from '../notes/tags.js';
 import {
@@ -180,6 +182,7 @@ interface DocWorkspaceRow {
   index_enabled: number;
   auto_approve_edits: number;
   handwriting_recognition_enabled?: number;
+  note_autocomplete_mode?: string;
   inbox_dir: string;
 }
 
@@ -292,6 +295,13 @@ function normalizeDocWorkspaceKind(raw: string | undefined): DocWorkspaceKind {
   return raw === 'notes' ? 'notes' : 'documents';
 }
 
+export function normalizeVaultNoteAutocompleteOverride(
+  raw: string | null | undefined,
+): VaultNoteAutocompleteOverride {
+  if (raw === 'off' || raw === 'on') return raw;
+  return 'inherit';
+}
+
 function rowToWorkspace(
   row: DocWorkspaceRow,
   versionStoreAvailable = true,
@@ -312,6 +322,7 @@ function rowToWorkspace(
     ...(watcherStatus ? { watcherStatus } : {}),
     autoApproveEdits: row.auto_approve_edits === 1,
     handwritingRecognitionEnabled: row.handwriting_recognition_enabled === 1,
+    noteAutocompleteMode: normalizeVaultNoteAutocompleteOverride(row.note_autocomplete_mode),
     inboxDir: row.inbox_dir || 'inbox',
     versionStoreAvailable,
   };
@@ -838,6 +849,14 @@ export interface AnnotationLifecycleHook {
   ): void;
   onTrashPurged(workspaceId: string, purgedRelPaths: readonly string[]): void;
   onPathsUndone(workspaceId: string, touchedPaths: readonly string[]): void;
+}
+
+export interface NoteFtsChunkHit {
+  relPath: string;
+  ordinal: number;
+  location: string;
+  content: string;
+  rank: number;
 }
 
 export class DocWorkspaceService {
@@ -1536,7 +1555,8 @@ export class DocWorkspaceService {
     items: WalkedWorkspaceEntry[];
     truncated: boolean;
   } {
-    const workspace = this.require(workspaceId);
+    const workspace = this.getLight(workspaceId);
+    if (!workspace) throw new DocWorkspaceNotFoundError(workspaceId);
     const realRoot = fs.realpathSync(workspace.path);
     const walked = this.walkWorkspaceTree(realRoot, this.walkOptionsForWorkspace(workspace));
     return {
@@ -1669,12 +1689,12 @@ export class DocWorkspaceService {
       kind
         ? this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
             )
             .all(kind)
         : this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
             )
             .all()
     ) as DocWorkspaceRow[];
@@ -1690,7 +1710,7 @@ export class DocWorkspaceService {
 
   private getWorkspaceRow(id: string): DocWorkspaceRow | null {
     const row = this.db
-      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir FROM doc_workspaces WHERE id = ?')
+      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
     return row ?? null;
   }
@@ -1711,6 +1731,16 @@ export class DocWorkspaceService {
           this.getWatcherStatus(row.id),
         )
       : null;
+  }
+
+  /**
+   * Lightweight workspace lookup that omits `indexStatus` (avoiding `doc_chunks`
+   * and `doc_chunk_embeddings` count queries on hot paths such as note
+   * autocomplete and link-index vault checks).
+   */
+  getLight(id: string): DocWorkspace | null {
+    const row = this.getWorkspaceRow(id);
+    return row ? rowToWorkspace(row, true) : null;
   }
 
   require(id: string): DocWorkspace {
@@ -1844,6 +1874,8 @@ export class DocWorkspaceService {
     const autoApproveEdits = input.autoApproveEdits ?? false;
     // PA-298: handwriting recognition is ALWAYS off by default on newly registered vaults.
     const handwritingRecognitionEnabled = false;
+    // PA-311: newly registered vaults always inherit the host note autocomplete mode (off by default).
+    const noteAutocompleteMode: VaultNoteAutocompleteOverride = 'inherit';
     const kind: DocWorkspaceKind = input.kind === 'notes' ? 'notes' : 'documents';
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1852,10 +1884,10 @@ export class DocWorkspaceService {
 
     this.db
       .prepare(
-        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, inbox_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, 0, inboxDir);
+      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, 0, noteAutocompleteMode, inboxDir);
 
     this.seedBaselineFiles(id, realPath);
 
@@ -1878,6 +1910,7 @@ export class DocWorkspaceService {
       watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
       handwritingRecognitionEnabled,
+      noteAutocompleteMode,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
@@ -1930,6 +1963,10 @@ export class DocWorkspaceService {
       patch.handwritingRecognitionEnabled !== undefined
         ? patch.handwritingRecognitionEnabled
         : Boolean(existing.handwritingRecognitionEnabled);
+    const noteAutocompleteMode: VaultNoteAutocompleteOverride =
+      patch.noteAutocompleteMode !== undefined
+        ? normalizeVaultNoteAutocompleteOverride(patch.noteAutocompleteMode)
+        : normalizeVaultNoteAutocompleteOverride(existing.noteAutocompleteMode);
     const inboxDir = patch.inboxDir !== undefined ? normalizeInboxDir(patch.inboxDir) : existing.inboxDir;
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1939,10 +1976,10 @@ export class DocWorkspaceService {
     this.db
       .prepare(
         `UPDATE doc_workspaces
-         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, handwriting_recognition_enabled = ?, inbox_dir = ?
+         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, handwriting_recognition_enabled = ?, note_autocomplete_mode = ?, inbox_dir = ?
          WHERE id = ?`,
       )
-      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, handwritingRecognitionEnabled ? 1 : 0, inboxDir, id);
+      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, handwritingRecognitionEnabled ? 1 : 0, noteAutocompleteMode, inboxDir, id);
 
     if (nextMode === 'off') {
       this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ?').run(id);
@@ -1979,6 +2016,7 @@ export class DocWorkspaceService {
       watcherStatus: this.getWatcherStatus(id),
       autoApproveEdits,
       handwritingRecognitionEnabled,
+      noteAutocompleteMode,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
@@ -2083,6 +2121,15 @@ export class DocWorkspaceService {
       this.getWatcherStatus(workspaceRow.id),
     );
     return { workspace, realRoot, absPath, relPath };
+  }
+
+  /**
+   * Like `resolveExistingPath`, but omits `indexStatus` so callers on the
+   * autocomplete path perform zero `doc_chunks` / `doc_chunk_embeddings` count queries.
+   */
+  resolveExistingPathLight(workspaceId: string, relPathRaw: string): { workspace: DocWorkspace; realRoot: string; absPath: string; relPath: string } {
+    const { workspaceRow, realRoot, absPath, relPath } = this.resolveExistingPathRow(workspaceId, relPathRaw);
+    return { workspace: rowToWorkspace(workspaceRow, true), realRoot, absPath, relPath };
   }
 
   /**
@@ -8626,6 +8673,115 @@ export class DocWorkspaceService {
       indexStatus: finalIndexStatus,
       hits,
     };
+  }
+
+  /**
+   * PA-312 (Notes inline autocomplete, Phase 3): Synchronous, strictly
+   * single-vault FTS5 (BM25) chunk lookup against the existing `doc_chunks_fts`
+   * index for pinned cross-note context.
+   *
+   * - Never touches `doc_chunk_embeddings`, never calls an embedding model, and
+   *   never walks the vault on disk.
+   * - Returns `[]` when the vault is missing, not `kind === 'notes'`, or has
+   *   indexing disabled (`indexMode === 'off'`).
+   * - Excludes hidden, protected, ignored, gitignored, annotation sidecar, ink
+   *   notebook page, non-Markdown, and `excludeRelPath` entries.
+   * - Deterministic ordering (`rank ASC, c.rel_path ASC, c.ordinal ASC, c.id ASC`)
+   *   so identical inputs produce byte-identical prompts.
+   */
+  searchNoteChunksFts(opts: {
+    vaultId: string;
+    query: string;
+    excludeRelPath?: string | undefined;
+    limit?: number | undefined;
+  }): NoteFtsChunkHit[] {
+    const row = this.getWorkspaceRow(opts.vaultId);
+    if (!row || normalizeDocWorkspaceKind(row.kind) !== 'notes') return [];
+    if (indexModeFromInt(row.index_enabled) === 'off') return [];
+
+    const ftsQuery = buildFtsMatchQuery(opts.query);
+    if (!ftsQuery) return [];
+
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(row.path);
+    } catch {
+      return [];
+    }
+    const isGitIgnored = loadWorkspaceGitignoreMatcher(realRoot);
+
+    const limit = Math.max(1, Math.min(10, Math.floor(opts.limit ?? 3)));
+    const fetchLimit = Math.max(limit * 8, 24);
+    const excludeNorm = opts.excludeRelPath
+      ? opts.excludeRelPath
+          .replace(/\\/g, '/')
+          .replace(/^\.\/+/, '')
+          .replace(/^\/+/, '')
+          .replace(/\/+$/, '')
+          .toLowerCase()
+      : '';
+
+    let rows: Array<{
+      id: number;
+      rel_path: string;
+      ordinal: number;
+      location: string;
+      content: string;
+      rank: number;
+    }>;
+    try {
+      rows = this.db
+        .prepare(
+          `SELECT
+             c.id,
+             c.rel_path,
+             c.ordinal,
+             c.location,
+             c.content,
+             bm25(doc_chunks_fts) AS rank
+           FROM doc_chunks_fts
+           JOIN doc_chunks c ON c.id = doc_chunks_fts.rowid
+           WHERE doc_chunks_fts MATCH ? AND c.workspace_id = ?
+           ORDER BY rank ASC, c.rel_path ASC, c.ordinal ASC, c.id ASC
+           LIMIT ?`,
+        )
+        .all(ftsQuery, row.id, fetchLimit) as typeof rows;
+    } catch {
+      // Never propagate FTS syntax edge cases or log raw note query text.
+      return [];
+    }
+
+    const out: NoteFtsChunkHit[] = [];
+    for (const r of rows) {
+      const relPath = r.rel_path
+        .replace(/\\/g, '/')
+        .replace(/^\.\/+/, '')
+        .replace(/^\/+/, '')
+        .replace(/\/+$/, '');
+      if (!relPath) continue;
+      if (excludeNorm && relPath.toLowerCase() === excludeNorm) continue;
+      if (!isMarkdownPath(relPath)) continue;
+      if (
+        isHiddenWorkspacePath(relPath) ||
+        isProtectedWorkspacePath(relPath) ||
+        isObsidianPath(relPath) ||
+        isAnnotationSidecarOrInkPath(relPath) ||
+        parseInkNotebookPageRelPath(relPath) !== null ||
+        relPath.split('/').some((seg) => seg === '..' || seg === '.' || isIgnoredEntryName(seg)) ||
+        isGitIgnored(relPath, false)
+      ) {
+        continue;
+      }
+      out.push({
+        relPath,
+        ordinal: r.ordinal,
+        location: r.location,
+        content: r.content,
+        rank: r.rank,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   /**

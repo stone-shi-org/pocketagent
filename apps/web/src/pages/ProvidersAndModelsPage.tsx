@@ -25,6 +25,7 @@ import {
   type AutocompleteRequestType,
   type AutocompleteStatsResponse,
   type AutocompleteStatsRow,
+  type AutocompleteSurfaceFilter,
   type ClaudeOAuthAuthorizeResponse,
   type ClaudeProviderTemplatePayload,
   type ClaudeProviderUsageResponse,
@@ -32,6 +33,7 @@ import {
   type DiscoverPlannerModelsResponse,
   type DiscoveredPlannerModel,
   type GeminiLiveSettingsDto,
+  type NoteAutocompleteMode,
   type PlannerModel,
   type PlannerModelCapability,
   type PlannerProvider,
@@ -56,6 +58,8 @@ import {
   setCachedAutocompleteContextLevel,
   setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
+  setCachedNoteAutocompleteContextLevel,
+  setCachedNoteAutocompleteMode,
 } from '../agent/prompt-autocomplete.js';
 import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -199,8 +203,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const autocompleteProbeSeqRef = useRef(0);
   const [draggingProviderId, setDraggingProviderId] = useState<string | null>(null);
   const [dragOverProviderId, setDragOverProviderId] = useState<string | null>(null);
-  // PA-246: Autocomplete 7-day metrics & event log actions
+  // PA-246 / PA-313: Autocomplete 7-day metrics, surface filter & event log actions
   const [autocompleteStats, setAutocompleteStats] = useState<AutocompleteStatsResponse | null>(null);
+  const [autocompleteSurface, setAutocompleteSurface] = useState<AutocompleteSurfaceFilter>('all');
+  const autocompleteSurfaceRef = useRef<AutocompleteSurfaceFilter>('all');
+  const autocompleteStatsSeqRef = useRef(0);
   const [downloadingAutocompleteEvents, setDownloadingAutocompleteEvents] = useState(false);
   const [confirmingClearAutocompleteMetrics, setConfirmingClearAutocompleteMetrics] = useState(false);
   const [clearingAutocompleteMetrics, setClearingAutocompleteMetrics] = useState(false);
@@ -214,12 +221,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     try {
       // Flush any buffered client autocomplete metrics before reading the 7-day table.
       await flushAutocompleteMetrics(hostId).catch(() => false);
+      const statsSeq = ++autocompleteStatsSeqRef.current;
       const [pr, mo, se, rt, acStats, liveSettings] = await Promise.all([
         api.listPlannerProviders(),
         api.listPlannerModels(),
         api.getPlannerSettings(),
         api.getSettings(),
-        api.getAutocompleteStats(7).catch(() => null),
+        api.getAutocompleteStats(7, autocompleteSurfaceRef.current).catch(() => null),
         api.getGeminiLiveSettings().catch(() => null),
       ]);
       setProviders(pr.providers);
@@ -229,7 +237,11 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setCachedAutocompleteModelId(hostId, se.autocompleteModelId ?? null);
       setCachedAutocompleteLogText(hostId, Boolean(se.autocompleteLogText));
       setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
-      setAutocompleteStats(acStats);
+      setCachedNoteAutocompleteMode(hostId, se.noteAutocompleteMode ?? 'off');
+      setCachedNoteAutocompleteContextLevel(hostId, se.noteAutocompleteContextLevel ?? 'basic');
+      if (autocompleteStatsSeqRef.current === statsSeq) {
+        setAutocompleteStats(acStats);
+      }
       setGeminiLiveSettings(liveSettings);
       setEmbeddingTestResult(null);
       setRuntimeData(rt);
@@ -255,8 +267,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       let cancelled = false;
       void (async () => {
         await flushAutocompleteMetrics(hostId).catch(() => false);
-        const fresh = await api.getAutocompleteStats(7).catch(() => null);
-        if (!cancelled && fresh) {
+        const statsSeq = ++autocompleteStatsSeqRef.current;
+        const fresh = await api.getAutocompleteStats(7, autocompleteSurfaceRef.current).catch(() => null);
+        if (!cancelled && fresh && autocompleteStatsSeqRef.current === statsSeq) {
           setAutocompleteStats(fresh);
         }
       })();
@@ -577,19 +590,63 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     });
   };
 
-  /** PA-246: download the bounded autocomplete event log as JSONL. */
-  const downloadAutocompleteEvents = (): void => {
-    setDownloadingAutocompleteEvents(true);
-    setError(null);
+  /** PA-311: host-level opt-in mode for model-backed inline note autocomplete. */
+  const saveNoteAutocompleteMode = (value: NoteAutocompleteMode): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ noteAutocompleteMode: value });
+      setCachedNoteAutocompleteMode(hostId, updated.noteAutocompleteMode ?? 'off');
+    });
+  };
+
+  /** PA-312: host-level server-authoritative context level for inline note autocomplete. */
+  const saveNoteAutocompleteContextLevel = (value: AutocompleteContextLevel): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ noteAutocompleteContextLevel: value });
+      setCachedNoteAutocompleteContextLevel(
+        hostId,
+        updated.noteAutocompleteContextLevel ?? 'basic',
+      );
+    });
+  };
+
+  /** PA-313: switch the autocomplete metrics surface filter and reload stats. */
+  const changeAutocompleteSurface = (next: AutocompleteSurfaceFilter): void => {
+    if (next === autocompleteSurfaceRef.current) return;
+    autocompleteSurfaceRef.current = next;
+    setAutocompleteSurface(next);
+    const statsSeq = ++autocompleteStatsSeqRef.current;
     void (async () => {
       try {
         await flushAutocompleteMetrics(hostId).catch(() => false);
-        const ndjson = await api.downloadAutocompleteEvents();
+        const fresh = await api.getAutocompleteStats(7, next);
+        if (autocompleteStatsSeqRef.current === statsSeq) {
+          setAutocompleteStats(fresh);
+        }
+      } catch (err) {
+        if (autocompleteStatsSeqRef.current === statsSeq) {
+          onApiError(err);
+        }
+      }
+    })();
+  };
+
+  /** PA-246 / PA-313: download the bounded autocomplete event log as JSONL. */
+  const downloadAutocompleteEvents = (): void => {
+    setDownloadingAutocompleteEvents(true);
+    setError(null);
+    const surface = autocompleteSurfaceRef.current;
+    void (async () => {
+      try {
+        await flushAutocompleteMetrics(hostId).catch(() => false);
+        const ndjson = await api.downloadAutocompleteEvents(
+          surface !== 'all' ? { surface } : undefined,
+        );
         const blob = new Blob([ndjson], { type: 'application/x-ndjson;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'autocomplete-events.jsonl';
+        a.download =
+          surface === 'all' ? 'autocomplete-events.jsonl' : `autocomplete-events-${surface}.jsonl`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -611,8 +668,13 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     void (async () => {
       try {
         await Promise.all([api.clearAutocompleteMetrics(), api.clearAutocompleteEvents()]);
-        const refreshed = await api.getAutocompleteStats(7).catch(() => null);
-        setAutocompleteStats(refreshed);
+        const statsSeq = ++autocompleteStatsSeqRef.current;
+        const refreshed = await api
+          .getAutocompleteStats(7, autocompleteSurfaceRef.current)
+          .catch(() => null);
+        if (autocompleteStatsSeqRef.current === statsSeq) {
+          setAutocompleteStats(refreshed);
+        }
       } catch (err) {
         onApiError(err);
         setError(err instanceof ApiError ? err.message : 'Could not clear autocomplete metrics.');
@@ -1339,6 +1401,8 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
               requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
               contextLevel={plannerSettings?.autocompleteContextLevel ?? 'basic'}
+              noteAutocompleteMode={plannerSettings?.noteAutocompleteMode ?? 'off'}
+              noteAutocompleteContextLevel={plannerSettings?.noteAutocompleteContextLevel ?? 'basic'}
               effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
               detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
               probing={probingAutocomplete}
@@ -1349,6 +1413,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               )}
               logText={Boolean(plannerSettings?.autocompleteLogText)}
               stats={autocompleteStats}
+              surfaceFilter={autocompleteSurface}
               downloadingEvents={downloadingAutocompleteEvents}
               clearingMetrics={clearingAutocompleteMetrics}
               models={models}
@@ -1357,6 +1422,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               onChange={saveAutocompleteModel}
               onChangeRequestType={saveAutocompleteRequestType}
               onChangeContextLevel={saveAutocompleteContextLevel}
+              onChangeNoteAutocompleteMode={saveNoteAutocompleteMode}
+              onChangeNoteAutocompleteContextLevel={saveNoteAutocompleteContextLevel}
+              onChangeSurfaceFilter={changeAutocompleteSurface}
               onToggleLogText={saveAutocompleteLogText}
               onDownloadEvents={downloadAutocompleteEvents}
               onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
@@ -4225,8 +4293,67 @@ export function formatTokenBreakdownTooltip(opts: {
   return parts.join(' · ');
 }
 
+/** PA-313: Surface filter options for the Autocomplete metrics table. */
+export const AUTOCOMPLETE_SURFACE_OPTIONS: ReadonlyArray<{
+  id: AutocompleteSurfaceFilter;
+  label: string;
+}> = [
+  { id: 'all', label: 'All' },
+  { id: 'prompt', label: 'Prompt' },
+  { id: 'note', label: 'Notes' },
+];
+
 /**
- * PA-244 / PA-245 / PA-246: "Autocomplete model" settings card, modelled on
+ * PA-313: Ensures rendered rows and `totals` match `surfaceFilter` both when
+ * the server returned a filtered response and when given an unfiltered snapshot
+ * (e.g. while switching filters in flight or in component tests).
+ */
+export function filterAutocompleteStats(
+  stats: AutocompleteStatsResponse | null,
+  surfaceFilter: AutocompleteSurfaceFilter,
+): AutocompleteStatsResponse | null {
+  if (stats === null || surfaceFilter === 'all') return stats;
+  if (stats.rows.every((row) => row.surface === surfaceFilter)) return stats;
+  const rows = stats.rows.filter((row) => row.surface === surfaceFilter);
+  const totals: AutocompleteStatsResponse['totals'] = {
+    shown: 0,
+    acceptedFull: 0,
+    acceptedPartial: 0,
+    acceptedChars: 0,
+    dismissed: 0,
+    typedThrough: 0,
+    typedThroughChars: 0,
+    diverged: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    usageRequests: 0,
+    estimatedCostUsd: null,
+  };
+  for (const row of rows) {
+    totals.shown += row.shown;
+    totals.acceptedFull += row.acceptedFull;
+    totals.acceptedPartial += row.acceptedPartial;
+    totals.acceptedChars += row.acceptedChars;
+    totals.dismissed += row.dismissed;
+    totals.typedThrough += row.typedThrough;
+    totals.typedThroughChars += row.typedThroughChars;
+    totals.diverged += row.diverged;
+    totals.promptTokens += row.promptTokens;
+    totals.completionTokens += row.completionTokens;
+    totals.cacheReadTokens += row.cacheReadTokens;
+    totals.cacheWriteTokens += row.cacheWriteTokens;
+    totals.usageRequests += row.usageRequests;
+    if (row.estimatedCostUsd !== null) {
+      totals.estimatedCostUsd = (totals.estimatedCostUsd ?? 0) + row.estimatedCostUsd;
+    }
+  }
+  return { ...stats, rows, totals };
+}
+
+/**
+ * PA-244 / PA-245 / PA-246 / PA-313: "Autocomplete model" settings card, modelled on
  * PA-165's "Chat titles" card right above it. Exported for direct unit testing
  * of picker filtering, request type selector, effective-mode status, privacy/
  * base-URL disclosure, latency rendering, 7-day metrics table, event log
@@ -4236,12 +4363,15 @@ export function AutocompleteModelSection({
   autocompleteModelId,
   requestType = 'auto',
   contextLevel = 'basic',
+  noteAutocompleteMode = 'off',
+  noteAutocompleteContextLevel = 'basic',
   effectiveMode = null,
   detectionReason = null,
   probing = false,
   latencyMs,
   logText = false,
   stats = null,
+  surfaceFilter = 'all',
   downloadingEvents = false,
   clearingMetrics = false,
   models,
@@ -4250,6 +4380,9 @@ export function AutocompleteModelSection({
   onChange,
   onChangeRequestType,
   onChangeContextLevel,
+  onChangeNoteAutocompleteMode,
+  onChangeNoteAutocompleteContextLevel,
+  onChangeSurfaceFilter,
   onToggleLogText,
   onDownloadEvents,
   onClearMetrics,
@@ -4257,12 +4390,15 @@ export function AutocompleteModelSection({
   autocompleteModelId: string | null;
   requestType?: AutocompleteRequestType;
   contextLevel?: AutocompleteContextLevel;
+  noteAutocompleteMode?: NoteAutocompleteMode;
+  noteAutocompleteContextLevel?: AutocompleteContextLevel;
   effectiveMode?: AutocompleteEffectiveMode | null;
   detectionReason?: AutocompleteDetectionReason | null;
   probing?: boolean;
   latencyMs: number | null;
   logText?: boolean;
   stats?: AutocompleteStatsResponse | null;
+  surfaceFilter?: AutocompleteSurfaceFilter;
   downloadingEvents?: boolean;
   clearingMetrics?: boolean;
   models: PlannerModel[] | null;
@@ -4271,6 +4407,9 @@ export function AutocompleteModelSection({
   onChange: (value: string) => void;
   onChangeRequestType?: (value: AutocompleteRequestType) => void;
   onChangeContextLevel?: (value: AutocompleteContextLevel) => void;
+  onChangeNoteAutocompleteMode?: (value: NoteAutocompleteMode) => void;
+  onChangeNoteAutocompleteContextLevel?: (value: AutocompleteContextLevel) => void;
+  onChangeSurfaceFilter?: (surface: AutocompleteSurfaceFilter) => void;
   onToggleLogText?: (enabled: boolean) => void;
   onDownloadEvents?: () => void;
   onClearMetrics?: () => void;
@@ -4298,8 +4437,9 @@ export function AutocompleteModelSection({
     probing,
     isGeminiProvider: selectedProvider?.kind === 'gemini',
   });
-  const hasStatsRows = (stats?.rows.length ?? 0) > 0;
-  const hasEvents = (stats?.eventCount ?? 0) > 0;
+  const displayStats = filterAutocompleteStats(stats, surfaceFilter);
+  const hasStatsRows = (displayStats?.rows.length ?? 0) > 0;
+  const hasEvents = (displayStats?.eventCount ?? 0) > 0;
 
   return (
     <div className="planner-section">
@@ -4375,6 +4515,41 @@ export function AutocompleteModelSection({
             <option value="rich">Rich</option>
           </select>
         </div>
+        {onChangeNoteAutocompleteMode && (
+          <div className="planner-field">
+            <label htmlFor="planner-note-autocomplete-mode">Notes inline</label>
+            <select
+              id="planner-note-autocomplete-mode"
+              data-testid="planner-note-autocomplete-mode"
+              value={noteAutocompleteMode}
+              disabled={disabled || !autocompleteModelId}
+              onChange={(e) =>
+                onChangeNoteAutocompleteMode(e.target.value as NoteAutocompleteMode)
+              }
+            >
+              <option value="off">Off (local only)</option>
+              <option value="manual">Manual (Alt+\)</option>
+              <option value="auto">Auto (after pause)</option>
+            </select>
+          </div>
+        )}
+        {onChangeNoteAutocompleteContextLevel && (
+          <div className="planner-field">
+            <label htmlFor="planner-note-autocomplete-context-level">Notes context</label>
+            <select
+              id="planner-note-autocomplete-context-level"
+              data-testid="planner-note-autocomplete-context-level"
+              value={noteAutocompleteContextLevel}
+              disabled={disabled || !autocompleteModelId}
+              onChange={(e) =>
+                onChangeNoteAutocompleteContextLevel(e.target.value as AutocompleteContextLevel)
+              }
+            >
+              <option value="basic">Basic</option>
+              <option value="rich">Rich</option>
+            </select>
+          </div>
+        )}
       </div>
       {models !== null && eligibleChatModelCount === 0 && (
         <p className="planner-usage-empty-hint" data-testid="autocomplete-model-empty-hint">
@@ -4415,14 +4590,35 @@ export function AutocompleteModelSection({
 
       <div className="autocomplete-metrics-block" data-testid="autocomplete-metrics-section">
         <div className="planner-section-header autocomplete-metrics-header">
-          <h4>Metrics (last {stats?.days ?? 7} days)</h4>
+          <div className="autocomplete-metrics-heading">
+            <h4>Metrics (last {displayStats?.days ?? 7} days)</h4>
+            <div
+              className="planner-filter-pills autocomplete-surface-filter"
+              role="group"
+              aria-label="Filter autocomplete metrics by surface"
+              data-testid="autocomplete-surface-filter"
+            >
+              {AUTOCOMPLETE_SURFACE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`planner-filter-pill${surfaceFilter === opt.id ? ' active' : ''}`}
+                  aria-pressed={surfaceFilter === opt.id}
+                  data-surface={opt.id}
+                  onClick={() => onChangeSurfaceFilter?.(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="planner-section-actions">
             <button
               type="button"
               className="secondary small"
               data-testid="autocomplete-download-events"
-              disabled={disabled || downloadingEvents || (stats !== null && !hasEvents)}
-              title={hasEvents ? `Download ${stats?.eventCount ?? 0} logged events as JSONL` : 'No events recorded yet'}
+              disabled={disabled || downloadingEvents || (displayStats !== null && !hasEvents)}
+              title={hasEvents ? `Download ${displayStats?.eventCount ?? 0} logged events as JSONL` : 'No events recorded yet'}
               onClick={() => onDownloadEvents?.()}
             >
               <Icon name="download" size={14} />
@@ -4432,7 +4628,7 @@ export function AutocompleteModelSection({
               type="button"
               className="danger small"
               data-testid="autocomplete-clear-metrics"
-              disabled={disabled || clearingMetrics || (stats !== null && !hasStatsRows && !hasEvents)}
+              disabled={disabled || clearingMetrics || (displayStats !== null && !hasStatsRows && !hasEvents)}
               onClick={() => onClearMetrics?.()}
             >
               {clearingMetrics ? 'Clearing…' : 'Clear metrics'}
@@ -4440,11 +4636,12 @@ export function AutocompleteModelSection({
           </div>
         </div>
 
-        {stats === null ? (
+        {displayStats === null ? (
           <p className="planner-row-meta">Loading autocomplete metrics…</p>
         ) : !hasStatsRows ? (
           <p className="planner-row-meta" data-testid="autocomplete-metrics-empty">
-            No autocomplete activity recorded in the last {stats.days} days.
+            No{surfaceFilter === 'prompt' ? ' prompt' : surfaceFilter === 'note' ? ' notes' : ''}{' '}
+            autocomplete activity recorded in the last {displayStats.days} days.
           </p>
         ) : (
           <div className="autocomplete-metrics-table-wrap">
@@ -4462,9 +4659,9 @@ export function AutocompleteModelSection({
                 </tr>
               </thead>
               <tbody>
-                {stats.rows.map((row) => {
+                {displayStats.rows.map((row) => {
                   const label = autocompleteSourceLabel(row);
-                  const rowKey = `${row.source}|${row.modelId ?? ''}|${row.wireMode ?? ''}|${row.contextLevel}`;
+                  const rowKey = `${row.surface}|${row.source}|${row.modelId ?? ''}|${row.wireMode ?? ''}|${row.contextLevel}`;
                   const reqBreakdown =
                     row.requests.total > 0 || row.requests.warmup > 0
                       ? `Requests: ${row.requests.total} (answered ${row.requests.answered}, empty ${row.requests.empty}, filtered ${row.requests.filtered}, error ${row.requests.error}, timeout ${row.requests.timeout}, skipped ${row.requests.skipped}${row.requests.warmup > 0 ? `, warmup ${row.requests.warmup}` : ''})`
@@ -4482,12 +4679,24 @@ export function AutocompleteModelSection({
                   return (
                     <tr
                       key={rowKey}
+                      data-surface={row.surface}
                       data-source={row.source}
                       data-model-id={row.modelId ?? ''}
                       data-context-level={row.contextLevel}
                     >
                       <td>
-                        <div className="autocomplete-metrics-source-name">{label.primary}</div>
+                        <div className="autocomplete-metrics-source-name">
+                          <span>{label.primary}</span>
+                          {surfaceFilter === 'all' && (
+                            <span
+                              className="autocomplete-surface-badge"
+                              data-testid="autocomplete-surface-badge"
+                              data-surface={row.surface}
+                            >
+                              {row.surface === 'note' ? 'Notes' : 'Prompt'}
+                            </span>
+                          )}
+                        </div>
                         {label.secondary && (
                           <div className="autocomplete-metrics-source-meta">{label.secondary}</div>
                         )}
@@ -4528,8 +4737,8 @@ export function AutocompleteModelSection({
               </tbody>
               <tfoot>
                 {(() => {
-                  const t = stats.totals;
-                  const aggReq = stats.rows.reduce(
+                  const t = displayStats.totals;
+                  const aggReq = displayStats.rows.reduce(
                     (acc, r) => {
                       acc.total += r.requests.total;
                       acc.answered += r.requests.answered;
@@ -4567,7 +4776,7 @@ export function AutocompleteModelSection({
                     totalRequests.total > 0 || totalRequests.warmup > 0
                       ? `Requests: ${totalRequests.total} (answered ${totalRequests.answered}, empty ${totalRequests.empty}, filtered ${totalRequests.filtered}, error ${totalRequests.error}, timeout ${totalRequests.timeout}, skipped ${totalRequests.skipped}${totalRequests.warmup > 0 ? `, warmup ${totalRequests.warmup}` : ''})`
                       : undefined;
-                  const hasUnpricedModelUsage = stats.rows.some(
+                  const hasUnpricedModelUsage = displayStats.rows.some(
                     (r) => r.source === 'model' && r.usageRequests > 0 && r.estimatedCostUsd === null,
                   );
                   const totalCostLabel = formatEstimatedCostUsd(t.estimatedCostUsd);

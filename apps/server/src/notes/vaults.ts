@@ -483,6 +483,7 @@ export class NotesVaultService {
       ...(worktreeCount !== undefined ? { worktreeCount } : {}),
       autoApproveEdits: ws.autoApproveEdits,
       handwritingRecognitionEnabled: Boolean(ws.handwritingRecognitionEnabled),
+      noteAutocompleteMode: ws.noteAutocompleteMode ?? 'inherit',
       inboxDir: ws.inboxDir,
       versionStoreAvailable: ws.versionStoreAvailable ?? true,
       defaultWorktreeMode: 'none',
@@ -522,6 +523,27 @@ export class NotesVaultService {
       throw new DocWorkspaceNotFoundError(id);
     }
     return ws;
+  }
+
+  /**
+   * PA-311: Validates that `id` is a Notes vault and `relPath` resolves to an
+   * existing, safe (non-hidden, non-`.obsidian`, non-ignored, non-escaping) file
+   * inside that vault without spawning git status or reading file contents.
+   */
+  resolveExistingNotePath(id: string, relPath: string): { workspace: DocWorkspace; relPath: string } {
+    const ws = this.docWorkspaces.getLight(id);
+    if (!ws || ws.kind !== 'notes') {
+      throw new DocWorkspaceNotFoundError(id);
+    }
+    const resolved = this.docWorkspaces.resolveExistingPathLight(ws.id, relPath);
+    if (!resolved.relPath) {
+      throw new DocWorkspaceValidationError('Relative note path is required.');
+    }
+    assertSafeNotePath(resolved.relPath);
+    if (fs.lstatSync(resolved.absPath).isDirectory()) {
+      throw new DocWorkspaceValidationError('Note path must refer to a file, not a directory.');
+    }
+    return { workspace: ws, relPath: resolved.relPath };
   }
 
   private async resolveValidatedParentDir(parentDirInput?: string): Promise<string> {
@@ -762,6 +784,9 @@ export class NotesVaultService {
         ...(patch.autoApproveEdits !== undefined ? { autoApproveEdits: patch.autoApproveEdits } : {}),
         ...(patch.handwritingRecognitionEnabled !== undefined
           ? { handwritingRecognitionEnabled: patch.handwritingRecognitionEnabled }
+          : {}),
+        ...(patch.noteAutocompleteMode !== undefined
+          ? { noteAutocompleteMode: patch.noteAutocompleteMode }
           : {}),
         ...(patch.inboxDir !== undefined ? { inboxDir: patch.inboxDir } : {}),
       },

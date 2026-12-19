@@ -3037,7 +3037,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311, PA-312)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -3356,6 +3356,128 @@ directories, realpath containment, `O_EXCL | O_NOFOLLOW` no-overwrite, and strea
 without writing `.gitignore`, since vault attachments belong in git). Notes 1–2 saving,
 `baseVersion` conflicts, Notes 2 in-place live reload (`applyExternalContent`), and Notes 4 AI chat
 selection chips stay intact.
+
+**Notes inline ghost-text autocomplete (Phase 1, PA-310).** `apps/web/src/notes/cm-inline-completion.ts`
+(mounted inside the lazily-loaded `CodeMirrorNoteEditor` chunk right after `noteAutocompleteExtension`,
+keeping phones free of CodeMirror) renders muted `Decoration.widget` (`side: 1`) ghost text via a
+`StateField` in both Live and Source modes using strictly local, zero-network sources in priority
+order: (1) mid-word vocabulary (`vocabulary.ts`) from current-note identifiers, acronyms, Jira keys,
+and headings plus already-loaded `VaultIndexNoteItem[]` titles/aliases (plain text only, no git
+branches or slash commands), (2) current-note prose n-grams (`ngram.ts`, debounced on edits with
+strict `NOTE_NGRAM_MIN_COUNT = 3` and `NOTE_NGRAM_MIN_SHARE = 0.75`), and (3) the lazily-loaded ASCII
+English dictionary (`dictionary.ts` / `dictionary-loader.ts`) boosted by `countPersonalWords` from the
+current note. Evaluates relative to a collapsed caret at end of line (or before horizontal whitespace
+/ closing punctuation) and suppresses during IME composition, non-empty/multi-cursor selections, open
+`@codemirror/autocomplete` popups (`completionStatus !== null`) or unclosed `[[`/`#` spans, YAML
+frontmatter, fenced/inline code (reusing `cm-helpers.ts`), Markdown URLs, inline/block math, GFM
+tables, empty/marker-only lines, and `Escape` dismissal (until next edit or cursor move). `Prec.high`
+keybindings (`Tab` full accept, `Ctrl/Alt+ArrowRight` next word via `extractNextWord`, `Escape`
+dismiss) are mounted strictly while a ghost is active so `Tab` keeps indenting empty/bullet/code lines.
+Exposes `setNoteModelCompletionEffect` for Phase 2 async continuations (strictly lowest priority) and
+`noteInlineCompletionObserverFacet` for `AutocompleteImpressionTracker`. Controlled per-browser via
+`apps/web/src/notes/inline-completion-pref.ts` (zero CM6 imports, default on, exposed in **Settings →
+Notes** and **Vault Settings → Editor**).
+
+**Notes model-backed inline autocomplete (Phase 2, PA-311).** Opt-in, active-note-only prose/Markdown
+continuation strictly isolated from `POST /api/complete` (prompt-bar autocomplete never receives note
+content). `apps/server/src/prompt-history/autocomplete-transport.ts` (`AutocompleteTransport`) factors
+out the domain-agnostic provider/model resolution, secret decryption, subscription OAuth provider
+refusal, wire-mode auto-probing and 30-minute caching (`/v1/completions`, `/v1/chat/completions`, and
+native Gemini `:generateContent`), `cache_prompt` / `reasoning_effort` / Gemini `thinkingConfig`
+fallbacks, timeout & `AbortController` propagation, and failure-burst log throttling from
+`PromptAutocompleteService` (keeping `POST /api/complete` byte-identical) so both surfaces share one
+probe/param cache in `app.ts`. `apps/server/src/notes/autocomplete.ts` (`NoteAutocompleteService`) and
+`packages/protocol/src/note-complete.ts` back `POST /api/notes/vaults/:id/complete` (guarded by the
+shared `refuseDisallowedPrincipal` in `routes/shared.ts`: browser cookie session or bound Hub `pah_`
+only, rejecting `pam_`/`pan_`/`phm_`/`pax_`/master and in-process MCP principals, never exposed via
+`/mcp` or `isAllowedProvisionRoute`, proxied behind Hub automatically since `/api/notes/` is not in
+`PROXY_DENY_PREFIXES`). Validates vault existence and `relPath` via `NotesVaultService.resolveExistingNotePath`,
+reuses the single operator-configured `autocompleteModelId` (no second picker), caps output at
+`NOTE_AUTOCOMPLETE_MAX_TOKENS = 24` tokens, uses a distinct prose/Markdown system prompt
+(`NOTE_AUTOCOMPLETE_SYSTEM_PROMPT`) with nonce-fenced `<<<NOTE_BEFORE>>>` / `<<<NOTE_AFTER>>>` blocks
+for chat/Gemini and a cache-friendly monotonic `Title:` / `Section:` / prefix layout for plain
+`/v1/completions`, trims at newline/sentence boundaries and trailing overlap with `suffix`, and
+handles CJK / non-space-delimited scripts without collapsing `cutPrefix` or breaking length capping.
+Silently degrades to `{ completion: '', latencyMs: null, wireMode: null }` on error/timeout/abort with
+zero note text, prefix, suffix, title, heading, or completion written to logs. Strictly **OFF by
+default** via two human-only settings (both refused from MCP principals in `routes/planner.ts`,
+`routes/notes.ts`, `routes/doc-workspaces.ts`, `apps/server/src/mcp-server/tools.ts`, and
+`apps/hub/src/mcp/tools.ts`, and omitted from Hub templates): host-level `noteAutocompleteMode`
+(`'off' | 'manual' | 'auto'`, default `'off'`, in **Settings → Notes** and **Settings → Providers and
+Models**; `'off'` is a strict host kill switch) and per-vault `doc_workspaces.note_autocomplete_mode`
+(`'inherit' | 'off' | 'on'`, default `'inherit'`, in **Vault Settings → Editor**). On the client,
+`apps/web/src/notes/note-model-autocomplete.ts` (`NoteModelCompletionController`, zero CM6 imports,
+700 ms default debounce, minimum line prefix length for Latin and CJK, bounded 4,000-char prefix /
+400-char suffix, single in-flight request with immediate abort on edit/cursor move/blur/unmount,
+stale-response discard while keeping a valid continuation alive as the user types into it) and
+`apps/web/src/notes/cm-note-model-completion.ts` (`noteModelCompletionExtension`, plugged into
+`CodeMirrorNoteEditor` via `setNoteModelCompletionEffect` with `Alt+\` manual trigger) send zero
+requests when disabled or unset, zero automatic requests or warm-ups in `manual` mode, and never call
+the model or replace a ghost when Phase 1 local sources produced one.
+
+**Notes opt-in cross-note autocomplete context (Phase 3, PA-312).** Extends `POST /api/notes/vaults/:id/complete`
+with a server-authoritative host setting `noteAutocompleteContextLevel` (`'basic' | 'rich'`, default
+`'basic'`, stored in `planner_note_autocomplete_context_level`, mirroring PA-247's
+`autocompleteContextLevel`; exposed in **Settings → Notes** and **Settings → Providers and Models**,
+refused from MCP principals in `FORBIDDEN_AUTOCOMPLETE_KEYS` in `apps/server/src/mcp-server/tools.ts`
+and `apps/hub/src/mcp/tools.ts` and with `403` in `routes/planner.ts`, `routes/notes.ts`, and
+`routes/doc-workspaces.ts`, and omitted from Hub templates). Any client `contextLevel` hint in
+`NoteCompletionRequest` is ignored server-side; `NoteCompletionResponse.contextLevel` reports the
+authoritative level enforced. In `basic` mode, zero cross-note DB or disk lookups are performed. In
+`rich` mode, `apps/server/src/notes/rich-context.ts` (`NoteRichContextProvider`, attached to
+`NoteAutocompleteService` in `app.ts`) reuses PA-247's budget tiers (`LOCAL` 2,400 chars / 600 tokens,
+`MEDIUM` 4,000 chars, `LARGE` 6,000 chars via `resolveRichContextBudget(contextWindow)`) and places
+pinned, strictly single-vault context *before* the active note (both plain `/v1/completions` and
+chat/Gemini) for KV/prefix cache reuse: 1-hop outgoing links and top backlinks via
+`NotesLinkIndexService.getLocalLinks` (bounded 4 KB `O_NOFOLLOW` lead reads, 150–300 char excerpts,
+titles, headings), yesterday's or the most recent prior daily note when editing a daily note (via
+`.obsidian/daily-notes.json` or same-folder `YYYY-MM-DD.md`), and top 1–3 BM25 chunks from
+`DocWorkspaceService.searchNoteChunksFts` against the existing `doc_chunks_fts` index (skipped when
+`indexMode === 'off'`; never touches `doc_chunk_embeddings` or any embedding endpoint). All entries
+are deterministically ordered, exclude the active note itself plus hidden, protected, ignored,
+gitignored, `.obsidian/`, symlink, annotation sidecar, ink page, and non-Markdown paths, are sanitized
+with `sanitizeUntrustedText` (nonce stripped before fence markers to block split-marker bypass), and
+are wrapped in a stable per-note HMAC-SHA256 fence (`<<<RELATED_NOTES <nonce>>>>` ...
+`<<<END_RELATED_NOTES <nonce>>>>`, shared with `NOTE_BEFORE` / `NOTE_AFTER` in `rich` chat mode), with
+fence-echo filtering in `normalizeNoteCompletion`. Context blocks are pinned in a bounded LRU cache
+keyed by `(vaultId, relPath, sectionKey, budgetTier, nonce)` (where `sectionKey` hashes title, heading
+path, and the immediately preceding completed paragraph only), so consecutive typing pauses and
+autosaves perform zero cross-note lookups and produce byte-identical prompts, refreshing only on note
+open/TTL, heading/paragraph boundary change, or vault/file delete/rename. Zero note content is logged.
+
+**Notes autocomplete metrics (Phase 4, PA-313).** Reuses the PA-246 / PA-308 autocomplete metrics
+pipeline while separating prompt-bar and note-editor statistics via a `surface` dimension
+(`'prompt' | 'note'`, default `'prompt'`, `AutocompleteSurface` and `AutocompleteSurfaceFilter` in
+`packages/protocol/src/autocomplete-metrics.ts`). `openDatabase` in `apps/server/src/db/index.ts`
+performs an idempotent, transactional table-rebuild migration on `autocomplete_metrics` (like
+`active_turns` and `planner_mailbox`) so `surface` joins the composite primary key
+`(day, surface, source, model_id, wire_mode, device, context_level)` with a `CHECK (surface IN ('prompt', 'note'))`
+constraint while preserving all existing rows under `surface = 'prompt'`, and adds `surface TEXT NOT NULL DEFAULT 'prompt'`
+(with the same `CHECK` constraint) to `autocomplete_events`. `AutocompleteMetricsStore` in
+`apps/server/src/prompt-history/metrics-store.ts` groups `getStats` by
+`(surface, source, model_id, wire_mode, context_level)` (so `'all'` never silently merges prompt and
+note rows) and supports optional `surface` filtering (`'all' | 'prompt' | 'note'`) on both `getStats`
+(including `eventCount` and `totals`) and `listEvents`. `GET /api/autocomplete/stats` and
+`GET /api/autocomplete/events` accept optional `?surface=all|prompt|note` (`400` on invalid values)
+under the unchanged cookie / bound Hub `pah_` auth boundary. `NoteAutocompleteService`
+(`apps/server/src/notes/autocomplete.ts`, wired with `autocompleteMetrics` in `app.ts`) records
+server-side request outcomes (`answered`, `empty`, `filtered`, `error`, `timeout`, `skipped`, and
+`warmup` including deduplicated auto-probe calls via `AutocompleteTransport`'s `onProbeResult` hook),
+latency histogram buckets, and PA-308 token/cache usage under `surface: 'note'` (honoring
+`autocompleteLogText`, keeping note drafts and completions `NULL` by default and never logging them).
+On the client, `AutocompleteImpressionTracker` accepts `surface?: AutocompleteSurface` (default
+`'prompt'`), and `apps/web/src/notes/cm-inline-completion.ts` exports
+`createNoteInlineCompletionMetricsObserver` and `noteInlineCompletionMetricsExtension` (subscribed
+via `noteInlineCompletionObserverFacet`, mounted in `CodeMirrorNoteEditor` via a `Compartment`
+against the host's shared `AutocompleteMetricsCollector`) to emit `surface: 'note'` `shown` (300 ms
+dwell), `accepted_full`, `accepted_partial`, `dismissed`, `typed_through`, and `diverged` events
+with the existing 30 s / `visibilitychange` / `pagehide` (`keepalive: true`) batched flush and zero
+requests per keystroke (resetting active impressions across line jumps so unrelated lines sharing a
+prefix never count as `typed_through`). **Settings → Providers and Models**
+(`AutocompleteModelSection`) adds a compact **All / Prompt / Notes** surface filter (backed by
+`GET /api/autocomplete/stats?days=7&surface=...`, `filterAutocompleteStats`, and filtered JSONL
+downloads), displays a per-row `Prompt` / `Notes` badge when viewing **All**, and updates the
+PA-308 `Total` footer row (including token and estimated cost totals) for the active filter.
 
 **Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
 button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes
@@ -7031,23 +7153,26 @@ completion stay in sync across devices:
   and bound Hub credentials (`pah_`; never `/mcp`, `pam_`, `pax_`, or `isAllowedProvisionRoute`),
   and slow/failing endpoints degrade silently with at most one log line per failure burst containing
   zero draft/context/completion text.
-- **Autocomplete metrics & bounded event log (PA-246):** Async quality and latency instrumentation
+- **Autocomplete metrics & bounded event log (PA-246 / PA-308 / PA-313):** Async quality and latency instrumentation
   spanning `packages/protocol/src/autocomplete-metrics.ts`, `apps/server/src/prompt-history/metrics-store.ts`
   (`AutocompleteMetricsStore`), `apps/server/src/routes/autocomplete-metrics.ts`, and
   `apps/web/src/agent/autocomplete-metrics.ts` (`AutocompleteImpressionTracker` +
   `AutocompleteMetricsCollector`):
   - **Storage & retention:** Daily counters live in SQLite `autocomplete_metrics` keyed by
-    `(day, source, model_id, wire_mode, device, context_level)` (with `model_id`/`wire_mode` stored
+    `(day, surface, source, model_id, wire_mode, device, context_level)` (with `surface` added in
+    PA-313 as `'prompt' | 'note'`, default `'prompt'`, via an idempotent transactional table rebuild
+    in `openDatabase` preserving all existing rows under `'prompt'`; `model_id`/`wire_mode` stored
     as `''` inside the composite primary key so SQLite `ON CONFLICT DO UPDATE` never creates NULL-key
-    duplicates, and `context_level` set to `'basic'` now so PA-247's `'rich'` can be measured against
+    duplicates, and `context_level` set to `'basic'` now so PA-247/PA-312 `'rich'` can be measured against
     this baseline), holding `shown`, `accepted_full`, `accepted_partial`, `accepted_chars`,
-    `dismissed`, `typed_through`, `typed_through_chars`, `diverged`, server-side `/api/complete`
+    `dismissed`, `typed_through`, `typed_through_chars`, `diverged`, server-side completion
     request outcome counts (`answered`, `empty`, `filtered`, `error`, `timeout`, `skipped`, plus
     `req_warmup` for warmup/auto-probe calls), a 10-bucket latency histogram (`<= 50..5000 ms` +
     `> 5000 ms`), and PA-308 server-only token counters (`prompt_tokens`, `completion_tokens`,
     `cache_read_tokens`, `cache_write_tokens`, `usage_requests`, all `INTEGER NOT NULL DEFAULT 0`).
     Bounded event rows live in `autocomplete_events` (ring buffer capped at 20,000 rows and 14 days,
-    whichever is smaller), including PA-308 nullable `INTEGER` columns `prompt_tokens`,
+    whichever is smaller), including `surface` (`'prompt' | 'note'`, default `'prompt'`) and PA-308
+    nullable `INTEGER` columns `prompt_tokens`,
     `completion_tokens`, and `cache_read_tokens` for JSONL export. Metrics retain 90 days; both
     tables are pruned at boot and by `app.ts`'s existing periodic sweep.
   - **Server-side request stats & token usage (PA-246 / PA-308):** Non-warmup `POST /api/complete`
@@ -7085,7 +7210,7 @@ completion stay in sync across devices:
     and before loading the Settings stats card — sending nothing when empty and dropping failed
     batches fire-and-forget so metrics never delay or affect typing.
   - **Routes, auth & opt-in text privacy:** `POST /api/autocomplete/metrics` (capped at 200 events
-    and 64 KB), `GET /api/autocomplete/stats?days=7`, `GET /api/autocomplete/events?since=&limit=`
+    and 64 KB), `GET /api/autocomplete/stats?days=7&surface=all|prompt|note`, `GET /api/autocomplete/events?since=&limit=&surface=all|prompt|note`
     (JSONL), `DELETE /api/autocomplete/events`, and `DELETE /api/autocomplete/metrics` share the exact
     same auth boundary as prompt history — browser cookie session or bound Hub credential (`pah_`,
     proxied normally at `/h/<hostId>/api/autocomplete/*`), refusing `pam_`/`phm_`/`pax_` tokens,

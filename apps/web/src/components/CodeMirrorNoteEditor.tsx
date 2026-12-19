@@ -3,6 +3,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -13,15 +14,27 @@ import { Annotation, Compartment, EditorSelection, EditorState, Text } from '@co
 import { drawSelection, EditorView, keymap } from '@codemirror/view';
 import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
-import type {
-  DocFileEntry,
-  NoteAnnotation,
-  NoteAttachmentUploadResponse,
-  NoteSelectionContext,
-  PlainTextIndex,
-  VaultIndexNoteItem,
-  VaultTagItem,
+import {
+  resolveEffectiveNoteAutocompleteMode,
+  type DocFileEntry,
+  type NoteAnnotation,
+  type NoteAttachmentUploadResponse,
+  type NoteSelectionContext,
+  type PlainTextIndex,
+  type VaultIndexNoteItem,
+  type VaultNoteAutocompleteOverride,
+  type VaultTagItem,
 } from '@pocketagent/protocol';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { getAutocompleteMetricsCollector } from '../agent/autocomplete-metrics.js';
+import {
+  getCachedAutocompleteLogText,
+  getCachedAutocompleteModelId,
+  getCachedNoteAutocompleteMode,
+  loadAutocompleteModelId,
+  subscribeAutocompleteModelChanged,
+  subscribeNoteAutocompleteModeChanged,
+} from '../agent/prompt-autocomplete.js';
 import {
   ANNOTATION_HOVER_DELAY_MS,
   shouldTriggerAnnotationHover,
@@ -49,10 +62,24 @@ import {
   type EditorAnnotationsContext,
   type EditorAnnotationsResolutionSummary,
 } from '../notes/cm-annotations.js';
+import { getLoadedEnglishWords, loadEnglishWords } from '../agent/dictionary-loader.js';
 import {
   noteAutocompleteExtension,
   setAutocompleteDataEffect,
 } from '../notes/cm-autocomplete.js';
+import {
+  NOTE_INLINE_COMPLETION_INDEX_DEBOUNCE_MS,
+  createNoteLocalIndexCache,
+  noteInlineCompletionExtension,
+  noteInlineCompletionMetricsExtension,
+  noteInlineCompletionStateField,
+  setNoteInlineCompletionEnabledEffect,
+  setNoteInlineCompletionSourcesEffect,
+  setNoteModelCompletionEffect,
+  type NoteInlineCompletionSources,
+} from '../notes/cm-inline-completion.js';
+import { noteModelCompletionExtension } from '../notes/cm-note-model-completion.js';
+import { NoteModelCompletionController } from '../notes/note-model-autocomplete.js';
 import type { NoteRenderContext } from '../notes/note-markdown.js';
 import {
   buildExternalContentSpecs,
@@ -76,6 +103,10 @@ import {
   subscribeCodeWrapPref,
   toggleCodeWrapPref,
 } from '../notes/code-wrap-pref.js';
+import {
+  loadNoteInlineCompletionPref,
+  subscribeNoteInlineCompletionPref,
+} from '../notes/inline-completion-pref.js';
 import type { ModeRestoreTarget, ModeScrollAnchor } from '../notes/cursor.js';
 import { extractTextareaSelection } from '../notes/note-context.js';
 import { findNextMatchIndexAfter, findTextMatches } from '../notes/note-find.js';
@@ -202,6 +233,8 @@ export interface CodeMirrorNoteEditorProps {
   onOpenInkAnnotationInReadMode?: (annotation: NoteAnnotation) => void;
   /** Optional helper building Read-mode rendered DOM PlainTextIndex for exact rendered-space offsets. */
   buildRenderedPlainTextIndex?: (markdown: string) => PlainTextIndex | null;
+  /** PA-311: Per-vault override for opt-in model-backed inline note autocomplete (`'inherit'` by default). */
+  vaultNoteAutocompleteMode?: VaultNoteAutocompleteOverride;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -265,6 +298,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const viewRef = useRef<EditorView | null>(null);
     const modeCompartmentRef = useRef(new Compartment());
     const lineSepCompartmentRef = useRef(new Compartment());
+    const metricsCompartmentRef = useRef(new Compartment());
     const lastContentRef = useRef<string>(props.content);
     const mountedNotePathRef = useRef<string | null>(null);
     const lastAppliedModeRef = useRef<'live' | 'source'>(props.mode);
@@ -283,6 +317,43 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const [codeWrap, setCodeWrap] = useState<boolean>(() => loadCodeWrapPref());
     const codeWrapRef = useRef(codeWrap);
     codeWrapRef.current = codeWrap;
+    const [inlineCompletionEnabled, setInlineCompletionEnabled] = useState<boolean>(() =>
+      loadNoteInlineCompletionPref(),
+    );
+    const inlineCompletionEnabledRef = useRef(inlineCompletionEnabled);
+    inlineCompletionEnabledRef.current = inlineCompletionEnabled;
+    const inlineCompletionCacheRef = useRef(createNoteLocalIndexCache());
+    const inlineCompletionTimerRef = useRef<number | null>(null);
+    const englishWordsRef = useRef<readonly string[] | null>(getLoadedEnglishWords());
+    const dictionaryLoadPendingRef = useRef(false);
+    const mountedRef = useRef(true);
+    const hostApi = useHostApi();
+    const hostId = useHostEndpoint().id;
+    const hostApiRef = useRef(hostApi);
+    hostApiRef.current = hostApi;
+    const hostIdRef = useRef(hostId);
+    hostIdRef.current = hostId;
+    const metricsCollector = useMemo(
+      () => getAutocompleteMetricsCollector(hostId, hostApi),
+      [hostApi, hostId],
+    );
+    const metricsCollectorRef = useRef(metricsCollector);
+    metricsCollectorRef.current = metricsCollector;
+    const appliedMetricsCollectorRef = useRef<typeof metricsCollector | null>(null);
+    const [autocompleteModelId, setAutocompleteModelId] = useState<string | null>(
+      () => getCachedAutocompleteModelId(hostId) ?? null,
+    );
+    const [noteAutocompleteMode, setNoteAutocompleteMode] = useState(() =>
+      getCachedNoteAutocompleteMode(hostId),
+    );
+    const autocompleteModelIdRef = useRef(autocompleteModelId);
+    autocompleteModelIdRef.current = autocompleteModelId;
+    const noteAutocompleteModeRef = useRef(noteAutocompleteMode);
+    noteAutocompleteModeRef.current = noteAutocompleteMode;
+    const noteModelControllerRef = useRef<NoteModelCompletionController | null>(null);
+    if (noteModelControllerRef.current === null) {
+      noteModelControllerRef.current = new NoteModelCompletionController();
+    }
 
     // Keep latest callbacks in a ref so CM6 listeners never hold stale closures.
     const propsRef = useRef(props);
@@ -663,10 +734,88 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       }
     };
 
+    const buildInlineCompletionSources = (
+      noteText: string,
+      p: CodeMirrorNoteEditorProps,
+    ): NoteInlineCompletionSources =>
+      inlineCompletionCacheRef.current.update({
+        noteText,
+        indexNotes: p.indexNotes,
+        aliasesByPath: p.aliasesByPath,
+        englishWords: englishWordsRef.current,
+      });
+
+    const cancelInlineCompletionRebuild = (): void => {
+      if (inlineCompletionTimerRef.current !== null) {
+        window.clearTimeout(inlineCompletionTimerRef.current);
+        inlineCompletionTimerRef.current = null;
+      }
+    };
+
+    const syncInlineCompletionSourcesNow = (view: EditorView): void => {
+      cancelInlineCompletionRebuild();
+      if (!inlineCompletionEnabledRef.current) return;
+      const noteText = view.state.doc.sliceString(0, view.state.doc.length, '\n');
+      const nextSources = buildInlineCompletionSources(noteText, propsRef.current);
+      const cur = view.state.field(noteInlineCompletionStateField, false);
+      if (
+        cur &&
+        cur.sources.vocabulary === nextSources.vocabulary &&
+        cur.sources.ngramTable === nextSources.ngramTable &&
+        cur.sources.wordDictionary === nextSources.wordDictionary
+      ) {
+        return;
+      }
+      view.dispatch({
+        effects: setNoteInlineCompletionSourcesEffect.of(nextSources),
+      });
+    };
+
+    const scheduleInlineCompletionRebuild = (view: EditorView): void => {
+      cancelInlineCompletionRebuild();
+      if (!inlineCompletionEnabledRef.current) return;
+      inlineCompletionTimerRef.current = window.setTimeout(() => {
+        inlineCompletionTimerRef.current = null;
+        if (!mountedRef.current || viewRef.current !== view || !inlineCompletionEnabledRef.current) {
+          return;
+        }
+        syncInlineCompletionSourcesNow(view);
+      }, NOTE_INLINE_COMPLETION_INDEX_DEBOUNCE_MS);
+    };
+
+    const requestEnglishWordsIfNeeded = (): void => {
+      if (
+        !inlineCompletionEnabledRef.current ||
+        englishWordsRef.current !== null ||
+        dictionaryLoadPendingRef.current
+      ) {
+        return;
+      }
+      dictionaryLoadPendingRef.current = true;
+      loadEnglishWords().then(
+        (words) => {
+          dictionaryLoadPendingRef.current = false;
+          englishWordsRef.current = words;
+          const activeView = viewRef.current;
+          if (!mountedRef.current || !activeView || !inlineCompletionEnabledRef.current) return;
+          syncInlineCompletionSourcesNow(activeView);
+        },
+        () => {
+          dictionaryLoadPendingRef.current = false;
+          // Chunk load failed: keep running without dictionary ghosts until next word typed.
+        },
+      );
+    };
+
     const createEditorState = (p: CodeMirrorNoteEditorProps): EditorState => {
       const lineSep = detectLineSeparator(p.content);
       const modeExt = p.mode === 'live' ? livePreviewDecorationsExtension() : [];
+      cancelInlineCompletionRebuild();
+      const initialInlineSources = inlineCompletionEnabledRef.current
+        ? buildInlineCompletionSources(p.content, p)
+        : {};
 
+      appliedMetricsCollectorRef.current = metricsCollectorRef.current;
       const baseState = EditorState.create({
         doc: p.content,
         extensions: [
@@ -695,6 +844,35 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             entries: p.entries,
             sourcePath: p.notePath,
           }),
+          noteInlineCompletionExtension({
+            enabled: inlineCompletionEnabledRef.current,
+            sources: initialInlineSources,
+            observer: {
+              onNeedDictionary: requestEnglishWordsIfNeeded,
+            },
+          }),
+          metricsCompartmentRef.current.of(
+            noteInlineCompletionMetricsExtension({
+              collector: metricsCollectorRef.current,
+              device: 'desktop',
+              getIncludeText: () => getCachedAutocompleteLogText(hostIdRef.current),
+            }),
+          ),
+          noteModelCompletionExtension({
+            controller: noteModelControllerRef.current!,
+            getConfig: () => ({
+              vaultId: propsRef.current.vaultId,
+              relPath: propsRef.current.notePath,
+              noteName: propsRef.current.noteName,
+              enabled: inlineCompletionEnabledRef.current,
+              autocompleteModelId: autocompleteModelIdRef.current,
+              globalMode: noteAutocompleteModeRef.current,
+              vaultOverride: propsRef.current.vaultNoteAutocompleteMode ?? 'inherit',
+              device: 'desktop',
+            }),
+            completeNote: (vid, body, signal) => hostApiRef.current.completeNote(vid, body, signal),
+            isRemoteTransaction: (tr) => Boolean(tr.annotation(remoteUpdateAnnotation)),
+          }),
           obsidianShortcutsExtension({
             onQuickSwitcher: () => propsRef.current.onQuickSwitcher?.(),
             onToggleReadMode: () => propsRef.current.onToggleReadMode?.(),
@@ -721,6 +899,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               );
               const nextDoc = serializeEditorDoc(update.state);
               lastContentRef.current = nextDoc;
+              scheduleInlineCompletionRebuild(update.view);
               if (!isRemote) {
                 propsRef.current.onChange(nextDoc);
                 if (selBarTimerRef.current !== null) {
@@ -975,10 +1154,14 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     }, [props.notePath]);
 
     // Cleanup on unmount
-    useEffect(
-      () => () => {
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        noteModelControllerRef.current?.resetSession();
         cancelRestoreRefineRef.current?.();
         cancelRestoreRefineRef.current = null;
+        cancelInlineCompletionRebuild();
         if (scrollRafRef.current !== null) {
           cancelAnimationFrame(scrollRafRef.current);
           scrollRafRef.current = null;
@@ -1000,9 +1183,8 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           viewRef.current.destroy();
           viewRef.current = null;
         }
-      },
-      [],
-    );
+      };
+    }, []);
 
     // Toggle Live vs Source decorations smoothly via Compartment (preserves undo, cursor, and scroll).
     useLayoutEffect(() => {
@@ -1034,6 +1216,117 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       }
       applyScrollAnchor(view, anchor, restoreFocus);
     }, [props.mode]);
+
+    // Keep inline ghost-text autocomplete synced with the shared persisted preference.
+    useEffect(() => subscribeNoteInlineCompletionPref(setInlineCompletionEnabled), []);
+
+    // PA-313: Re-bind the metrics tracker if the active host changes while mounted.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view || appliedMetricsCollectorRef.current === metricsCollector) return;
+      appliedMetricsCollectorRef.current = metricsCollector;
+      view.dispatch({
+        effects: metricsCompartmentRef.current.reconfigure(
+          noteInlineCompletionMetricsExtension({
+            collector: metricsCollector,
+            device: 'desktop',
+            getIncludeText: () => getCachedAutocompleteLogText(hostIdRef.current),
+          }),
+        ),
+      });
+    }, [metricsCollector]);
+
+    // PA-311: Sync host-level autocomplete model and note autocomplete mode (read once per host).
+    useEffect(() => {
+      setAutocompleteModelId(getCachedAutocompleteModelId(hostId) ?? null);
+      setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+      const unsubModel = subscribeAutocompleteModelChanged((changedHostId, nextModelId) => {
+        if (changedHostId === hostId) setAutocompleteModelId(nextModelId);
+      });
+      const unsubMode = subscribeNoteAutocompleteModeChanged((changedHostId, nextMode) => {
+        if (changedHostId === hostId) setNoteAutocompleteMode(nextMode);
+      });
+      if (getCachedAutocompleteModelId(hostId) === undefined) {
+        void loadAutocompleteModelId(hostApi, hostId).then((id) => {
+          if (mountedRef.current) {
+            setAutocompleteModelId(id);
+            setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+          }
+        });
+      }
+      return () => {
+        unsubModel();
+        unsubMode();
+      };
+    }, [hostApi, hostId]);
+
+    // Reset note model completion controller on vault/note switch.
+    useEffect(() => {
+      noteModelControllerRef.current?.resetSession();
+    }, [props.vaultId, props.notePath]);
+
+    // Cancel and clear any pending model ghost when disabled globally, per vault, or per browser.
+    const effectiveNoteModelMode =
+      inlineCompletionEnabled && autocompleteModelId
+        ? resolveEffectiveNoteAutocompleteMode(
+            noteAutocompleteMode,
+            props.vaultNoteAutocompleteMode ?? 'inherit',
+          )
+        : 'off';
+    useEffect(() => {
+      if (effectiveNoteModelMode === 'off') {
+        noteModelControllerRef.current?.cancel({ includeWarmup: true });
+        const view = viewRef.current;
+        const field = view?.state.field(noteInlineCompletionStateField, false);
+        if (view && field?.modelCompletion !== null) {
+          view.dispatch({ effects: setNoteModelCompletionEffect.of(null) });
+        }
+      } else if (effectiveNoteModelMode === 'manual') {
+        noteModelControllerRef.current?.cancel({ includeWarmup: true });
+      }
+    }, [effectiveNoteModelMode]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      cancelInlineCompletionRebuild();
+      if (!view) return;
+      if (inlineCompletionEnabled) {
+        const cur = view.state.field(noteInlineCompletionStateField, false);
+        const noteText = view.state.doc.sliceString(0, view.state.doc.length, '\n');
+        const nextSources = buildInlineCompletionSources(noteText, propsRef.current);
+        const unchanged =
+          cur &&
+          cur.enabled &&
+          cur.sources.vocabulary === nextSources.vocabulary &&
+          cur.sources.ngramTable === nextSources.ngramTable &&
+          cur.sources.wordDictionary === nextSources.wordDictionary;
+        if (!unchanged) {
+          view.dispatch({
+            effects: [
+              setNoteInlineCompletionSourcesEffect.of(nextSources),
+              setNoteInlineCompletionEnabledEffect.of(true),
+            ],
+          });
+        }
+        if (view.state.field(noteInlineCompletionStateField, false)?.wantsDictionary) {
+          requestEnglishWordsIfNeeded();
+        }
+      } else {
+        const cur = view.state.field(noteInlineCompletionStateField, false);
+        if (cur && cur.enabled) {
+          view.dispatch({
+            effects: setNoteInlineCompletionEnabledEffect.of(false),
+          });
+        }
+      }
+    }, [inlineCompletionEnabled]);
+
+    // Refresh vault-title vocabulary when already-loaded note metadata updates.
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view || !inlineCompletionEnabledRef.current) return;
+      syncInlineCompletionSourcesNow(view);
+    }, [props.indexNotes, props.aliasesByPath]);
 
     // Keep Live Preview code-block line wrap synced with the shared persisted preference.
     useEffect(() => subscribeCodeWrapPref(setCodeWrap), []);

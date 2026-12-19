@@ -4,6 +4,7 @@ import {
   ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
   CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
+  type AutocompleteStatsResponse,
   type PlannerModel,
   type PlannerProvider,
 } from '@pocketagent/protocol';
@@ -28,6 +29,7 @@ import {
   computeDiscoveredModelSuggestions,
   computeModelSuggestions,
   defaultCapabilitiesForNewModel,
+  filterAutocompleteStats,
   formatCompactTokenCount,
   formatEstimatedCostUsd,
   formatTokenBreakdownTooltip,
@@ -360,6 +362,26 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(configuredHtml).toMatch(/Drafts and recent prompt context are sent to OmniRoute/i);
     expect(configuredHtml).toContain('Last measured latency: 118 ms');
 
+    // PA-311 / PA-312: optional Notes inline mode and context selectors rendered when callbacks provided
+    const withNotesHtml = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-qwen"
+        noteAutocompleteMode="manual"
+        noteAutocompleteContextLevel="rich"
+        latencyMs={118}
+        models={allModels}
+        providers={allProviders}
+        disabled={false}
+        onChange={vi.fn()}
+        onChangeNoteAutocompleteMode={vi.fn()}
+        onChangeNoteAutocompleteContextLevel={vi.fn()}
+      />,
+    );
+    expect(withNotesHtml).toContain('data-testid="planner-note-autocomplete-mode"');
+    expect(withNotesHtml).toContain('Manual (Alt+\\)');
+    expect(withNotesHtml).toContain('data-testid="planner-note-autocomplete-context-level"');
+    expect(withNotesHtml).toContain('Notes context');
+
     // Pure helper checks
     expect(autocompleteModelDisclosure('mod-qwen', allModels, allProviders)).toContain(
       'http://omniroute.local/v1',
@@ -534,6 +556,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
           },
           rows: [
             {
+              surface: 'prompt',
               source: 'history',
               modelId: null,
               modelLabel: null,
@@ -574,6 +597,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
               estimatedCostUsd: null,
             },
             {
+              surface: 'prompt',
               source: 'model',
               modelId: 'mod-ds',
               modelLabel: 'DeepSeek Flash (none)',
@@ -764,6 +788,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
           },
           rows: [
             {
+              surface: 'prompt',
               source: 'history',
               modelId: null,
               modelLabel: null,
@@ -804,6 +829,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
               estimatedCostUsd: null,
             },
             {
+              surface: 'prompt',
               source: 'model',
               modelId: 'mod-1',
               modelLabel: 'Priced Model',
@@ -844,6 +870,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
               estimatedCostUsd: 0.0123,
             },
             {
+              surface: 'prompt',
               source: 'model',
               modelId: 'mod-2',
               modelLabel: 'No-Usage Model',
@@ -928,6 +955,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
           },
           rows: [
             {
+              surface: 'prompt',
               source: 'history',
               modelId: null,
               modelLabel: null,
@@ -976,6 +1004,172 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(htmlNoUsage).not.toContain('autocomplete-metrics-total-cost');
     expect(htmlNoUsage).not.toContain('$0');
     expect(htmlNoUsage).toMatch(/data-testid="autocomplete-metrics-totals"[\s\S]*?autocomplete-metrics-tokens"><div>—<\/div><\/td>/);
+  });
+
+  it('PA-313: switches cleanly between All, Prompt, and Notes with surface badges (only on All) and updated totals/tokens', () => {
+    const emptyReq = {
+      total: 0,
+      answered: 0,
+      empty: 0,
+      filtered: 0,
+      error: 0,
+      timeout: 0,
+      skipped: 0,
+      warmup: 0,
+      emptyRate: null,
+      errorRate: null,
+      emptyOrErrorRate: null,
+    };
+    const combinedStats = {
+      days: 7,
+      sinceDay: '2026-12-12',
+      untilDay: '2026-12-18',
+      eventCount: 9,
+      totals: {
+        shown: 16,
+        acceptedFull: 8,
+        acceptedPartial: 2,
+        acceptedChars: 200,
+        dismissed: 3,
+        typedThrough: 2,
+        typedThroughChars: 30,
+        diverged: 1,
+        promptTokens: 30_000,
+        completionTokens: 1_500,
+        cacheReadTokens: 15_000,
+        cacheWriteTokens: 0,
+        usageRequests: 8,
+        estimatedCostUsd: 0.009,
+      },
+      rows: [
+        {
+          surface: 'prompt' as const,
+          source: 'model' as const,
+          modelId: 'mod-shared',
+          modelLabel: 'Shared Flash',
+          providerLabel: 'Cloud',
+          wireMode: 'chat-completions' as const,
+          contextLevel: 'basic' as const,
+          shown: 10,
+          acceptedFull: 5,
+          acceptedPartial: 1,
+          acceptedChars: 120,
+          dismissed: 2,
+          typedThrough: 1,
+          typedThroughChars: 15,
+          diverged: 1,
+          acceptedRate: 0.6,
+          typedThroughRate: 0.1,
+          dismissedRate: 0.2,
+          requests: { ...emptyReq, total: 5, answered: 5, emptyRate: 0, errorRate: 0, emptyOrErrorRate: 0 },
+          latencyP50Ms: 110,
+          latencyP95Ms: 220,
+          promptTokens: 10_000,
+          completionTokens: 500,
+          cacheReadTokens: 4_000,
+          cacheWriteTokens: 0,
+          usageRequests: 5,
+          estimatedCostUsd: 0.003,
+        },
+        {
+          surface: 'note' as const,
+          source: 'model' as const,
+          modelId: 'mod-shared',
+          modelLabel: 'Shared Flash',
+          providerLabel: 'Cloud',
+          wireMode: 'chat-completions' as const,
+          contextLevel: 'basic' as const,
+          shown: 6,
+          acceptedFull: 3,
+          acceptedPartial: 1,
+          acceptedChars: 80,
+          dismissed: 1,
+          typedThrough: 1,
+          typedThroughChars: 15,
+          diverged: 0,
+          acceptedRate: 4 / 6,
+          typedThroughRate: 1 / 6,
+          dismissedRate: 1 / 6,
+          requests: { ...emptyReq, total: 3, answered: 3, warmup: 1, emptyRate: 0, errorRate: 0, emptyOrErrorRate: 0 },
+          latencyP50Ms: 160,
+          latencyP95Ms: 310,
+          promptTokens: 20_000,
+          completionTokens: 1_000,
+          cacheReadTokens: 11_000,
+          cacheWriteTokens: 0,
+          usageRequests: 3,
+          estimatedCostUsd: 0.006,
+        },
+      ],
+    };
+
+    expect(filterAutocompleteStats(null, 'note')).toBeNull();
+    expect(filterAutocompleteStats(combinedStats, 'all')).toBe(combinedStats);
+    const noteOnly = filterAutocompleteStats(combinedStats, 'note')!;
+    expect(noteOnly.rows).toHaveLength(1);
+    expect(noteOnly.totals).toMatchObject({
+      shown: 6,
+      promptTokens: 20_000,
+      completionTokens: 1_000,
+      cacheReadTokens: 11_000,
+      usageRequests: 3,
+    });
+    expect(noteOnly.totals.estimatedCostUsd).toBeCloseTo(0.006, 6);
+
+    const renderFor = (
+      surfaceFilter: 'all' | 'prompt' | 'note',
+      stats: AutocompleteStatsResponse = combinedStats,
+    ) =>
+      renderToStaticMarkup(
+        <AutocompleteModelSection
+          autocompleteModelId="mod-shared"
+          latencyMs={120}
+          models={[]}
+          providers={[]}
+          stats={stats}
+          surfaceFilter={surfaceFilter}
+          disabled={false}
+          onChange={vi.fn()}
+          onChangeSurfaceFilter={vi.fn()}
+        />,
+      );
+
+    // All: both rows present, surface badges rendered, combined totals shown.
+    const htmlAll = renderFor('all');
+    expect(htmlAll).toContain('data-testid="autocomplete-surface-filter"');
+    expect(htmlAll).toMatch(/aria-pressed="true"[^>]*data-surface="all"/);
+    expect(htmlAll).toContain('data-testid="autocomplete-surface-badge" data-surface="prompt">Prompt<');
+    expect(htmlAll).toContain('data-testid="autocomplete-surface-badge" data-surface="note">Notes<');
+    expect(htmlAll).toMatch(
+      /data-testid="autocomplete-metrics-totals"[\s\S]*?<td class="num">16<\/td>[\s\S]*?30k \/ 1\.5k[\s\S]*?\$0\.0090/,
+    );
+
+    // Prompt: only prompt row, no surface badge, prompt-only totals.
+    const htmlPrompt = renderFor('prompt');
+    expect(htmlPrompt).toMatch(/aria-pressed="true"[^>]*data-surface="prompt"/);
+    expect(htmlPrompt).not.toContain('data-testid="autocomplete-surface-badge"');
+    expect(htmlPrompt).toContain('<tr data-surface="prompt"');
+    expect(htmlPrompt).not.toContain('<tr data-surface="note"');
+    expect(htmlPrompt).toMatch(
+      /data-testid="autocomplete-metrics-totals"[\s\S]*?<td class="num">10<\/td>[\s\S]*?10k \/ 500[\s\S]*?\$0\.0030/,
+    );
+
+    // Notes: only note row, no surface badge, note-only totals.
+    const htmlNote = renderFor('note');
+    expect(htmlNote).toMatch(/aria-pressed="true"[^>]*data-surface="note"/);
+    expect(htmlNote).not.toContain('data-testid="autocomplete-surface-badge"');
+    expect(htmlNote).toContain('<tr data-surface="note"');
+    expect(htmlNote).not.toContain('<tr data-surface="prompt"');
+    expect(htmlNote).toMatch(
+      /data-testid="autocomplete-metrics-totals"[\s\S]*?<td class="num">6<\/td>[\s\S]*?20k \/ 1k[\s\S]*?\$0\.0060/,
+    );
+
+    // Notes filter with only prompt data renders surface-specific empty state.
+    const promptOnlyStats = filterAutocompleteStats(combinedStats, 'prompt')!;
+    const htmlEmptyNote = renderFor('note', promptOnlyStats);
+    expect(htmlEmptyNote).toContain('data-testid="autocomplete-metrics-empty"');
+    expect(htmlEmptyNote).toContain('No notes autocomplete activity recorded in the last 7 days.');
+    expect(htmlEmptyNote).not.toContain('data-testid="autocomplete-metrics-totals"');
   });
 
   it('PA-247: renders Context selector (Basic / Rich) and updates disclosure for rich context', () => {
@@ -1197,6 +1391,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
           },
           rows: [
             {
+              surface: 'prompt',
               source: 'model',
               modelId: 'mod-gem-chat',
               modelLabel: 'Gemini 2.5 Flash-Lite',
@@ -1265,6 +1460,7 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
 
     expect(
       autocompleteSourceLabel({
+        surface: 'prompt',
         source: 'model',
         modelId: 'mod-gem-chat',
         modelLabel: 'Gemini 2.5 Flash-Lite',

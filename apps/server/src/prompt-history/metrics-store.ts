@@ -3,6 +3,7 @@ import {
   AUTOCOMPLETE_EVENTS_RETENTION_DAYS,
   AUTOCOMPLETE_LATENCY_BUCKETS_MS,
   AUTOCOMPLETE_METRICS_RETENTION_DAYS,
+  DEFAULT_AUTOCOMPLETE_SURFACE,
   type AutocompleteContextLevel,
   type AutocompleteDevice,
   type AutocompleteEventLogEntry,
@@ -12,6 +13,8 @@ import {
   type AutocompleteServerOutcome,
   type AutocompleteStatsResponse,
   type AutocompleteStatsRow,
+  type AutocompleteSurface,
+  type AutocompleteSurfaceFilter,
   type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
@@ -30,6 +33,11 @@ const SOURCE_ORDER: Record<AutocompleteMetricSource, number> = {
   vocabulary: 3,
   dictionary: 4,
   model: 5,
+};
+
+const SURFACE_ORDER: Record<AutocompleteSurface, number> = {
+  prompt: 0,
+  note: 1,
 };
 
 /** Formats an epoch millisecond timestamp as UTC `YYYY-MM-DD`. */
@@ -103,6 +111,8 @@ function clampNullableTokenCount(value: number | null | undefined): number | nul
 export interface ServerRequestMetricInput {
   ts?: number;
   requestId: string;
+  /** PA-313: Originating surface (`'prompt'` by default, `'note'` for note editor). */
+  surface?: AutocompleteSurface;
   modelId: string | null;
   wireMode: PromptCompletionWireMode | null;
   device: AutocompleteDevice;
@@ -137,6 +147,7 @@ export interface AutocompleteMetricsStoreOptions {
 }
 
 interface AggregatedMetricsRow {
+  surface: AutocompleteSurface;
   source: AutocompleteMetricSource;
   model_id: string;
   wire_mode: string;
@@ -177,6 +188,7 @@ interface AggregatedMetricsRow {
 interface EventTableRow {
   ts: number;
   request_id: string | null;
+  surface: AutocompleteSurface;
   source: AutocompleteMetricSource;
   model_id: string | null;
   wire_mode: PromptCompletionWireMode | null;
@@ -210,7 +222,7 @@ interface ModelLookupRow {
 
 const UPSERT_METRICS_SQL = `
   INSERT INTO autocomplete_metrics (
-    day, source, model_id, wire_mode, device, context_level,
+    day, surface, source, model_id, wire_mode, device, context_level,
     shown, accepted_full, accepted_partial, accepted_chars,
     dismissed, typed_through, typed_through_chars, diverged,
     req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped, req_warmup,
@@ -218,7 +230,7 @@ const UPSERT_METRICS_SQL = `
     lat_le_600, lat_le_1000, lat_le_2000, lat_le_5000, lat_gt_5000, lat_sum_ms,
     prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_requests
   ) VALUES (
-    @day, @source, @model_id, @wire_mode, @device, @context_level,
+    @day, @surface, @source, @model_id, @wire_mode, @device, @context_level,
     @shown, @accepted_full, @accepted_partial, @accepted_chars,
     @dismissed, @typed_through, @typed_through_chars, @diverged,
     @req_answered, @req_empty, @req_filtered, @req_error, @req_timeout, @req_skipped, @req_warmup,
@@ -226,7 +238,7 @@ const UPSERT_METRICS_SQL = `
     @lat_le_600, @lat_le_1000, @lat_le_2000, @lat_le_5000, @lat_gt_5000, @lat_sum_ms,
     @prompt_tokens, @completion_tokens, @cache_read_tokens, @cache_write_tokens, @usage_requests
   )
-  ON CONFLICT (day, source, model_id, wire_mode, device, context_level) DO UPDATE SET
+  ON CONFLICT (day, surface, source, model_id, wire_mode, device, context_level) DO UPDATE SET
     shown               = autocomplete_metrics.shown               + excluded.shown,
     accepted_full       = autocomplete_metrics.accepted_full       + excluded.accepted_full,
     accepted_partial    = autocomplete_metrics.accepted_partial    + excluded.accepted_partial,
@@ -262,13 +274,13 @@ const UPSERT_METRICS_SQL = `
 
 const INSERT_EVENT_SQL = `
   INSERT INTO autocomplete_events (
-    ts, request_id, source, model_id, wire_mode, device, context_level,
+    ts, request_id, surface, source, model_id, wire_mode, device, context_level,
     outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
     visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
     latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
     typed_text, suggestion_text
   ) VALUES (
-    @ts, @request_id, @source, @model_id, @wire_mode, @device, @context_level,
+    @ts, @request_id, @surface, @source, @model_id, @wire_mode, @device, @context_level,
     @outcome, @suggestion_chars, @suggestion_words, @typed_prefix_chars,
     @visible_ms, @accept_after_ms, @accepted_chars, @typed_through_chars,
     @latency_ms, @prompt_tokens, @completion_tokens, @cache_read_tokens,
@@ -317,6 +329,7 @@ export class AutocompleteMetricsStore {
       for (const ev of events) {
         const ts = Math.min(ev.ts, maxAllowedTs);
         const day = utcDayString(ts);
+        const surface: AutocompleteSurface = ev.surface ?? DEFAULT_AUTOCOMPLETE_SURFACE;
         // Local sources always carry null model_id / wire_mode and 'basic' context_level
         // so switching autocompleteContextLevel never splits local rows in the Settings table.
         const isModel = ev.source === 'model';
@@ -342,6 +355,7 @@ export class AutocompleteMetricsStore {
 
         upsertStmt.run({
           day,
+          surface,
           source: ev.source,
           model_id: modelId ?? '',
           wire_mode: wireMode ?? '',
@@ -384,6 +398,7 @@ export class AutocompleteMetricsStore {
         insertEventStmt.run({
           ts,
           request_id: ev.requestId?.trim() || null,
+          surface,
           source: ev.source,
           model_id: modelId,
           wire_mode: wireMode,
@@ -414,7 +429,8 @@ export class AutocompleteMetricsStore {
   }
 
   /**
-   * Records one server-side `POST /api/complete` request outcome, token usage,
+   * Records one server-side completion (`POST /api/complete` or
+   * `POST /api/notes/vaults/:id/complete`) request outcome, token usage,
    * and latency bucket into `autocomplete_metrics`.
    *
    * - `warmup` records `req_warmup` and token usage while staying out of the
@@ -432,6 +448,7 @@ export class AutocompleteMetricsStore {
   ): void {
     const ts = entry.ts ?? Date.now();
     const day = utcDayString(ts);
+    const surface: AutocompleteSurface = entry.surface ?? DEFAULT_AUTOCOMPLETE_SURFACE;
     const modelId = entry.modelId?.trim() || null;
     const wireMode = entry.wireMode ?? null;
     const logText = opts?.logText ?? readPlannerAutocompleteLogText(this.db);
@@ -458,6 +475,7 @@ export class AutocompleteMetricsStore {
     const tx = this.db.transaction((): void => {
       upsertStmt.run({
         day,
+        surface,
         source: 'model',
         model_id: modelId ?? '',
         wire_mode: wireMode ?? '',
@@ -501,6 +519,7 @@ export class AutocompleteMetricsStore {
         insertEventStmt.run({
           ts,
           request_id: entry.requestId,
+          surface,
           source: 'model',
           model_id: modelId,
           wire_mode: wireMode,
@@ -530,56 +549,110 @@ export class AutocompleteMetricsStore {
 
   /**
    * Returns aggregated stats over the last `days` calendar days (UTC), grouped
-   * per `(source, modelId, wireMode, contextLevel)` for the Settings card.
+   * per `(surface, source, modelId, wireMode, contextLevel)` so prompt and note
+   * metrics never silently merge when `surface` is `'all'`.
    */
-  getStats(days = 7, now = Date.now()): AutocompleteStatsResponse {
+  getStats(
+    days = 7,
+    now = Date.now(),
+    surface: AutocompleteSurfaceFilter = 'all',
+  ): AutocompleteStatsResponse {
     const clampedDays = Math.min(this.retentionDays, Math.max(1, Math.floor(days)));
     const untilDay = utcDayString(now);
     const sinceDay = utcDayString(now - (clampedDays - 1) * DAY_MS);
+    const filterSurface = surface === 'prompt' || surface === 'note' ? surface : null;
 
-    const rawRows = this.db
-      .prepare(
-        `SELECT
-           source,
-           model_id,
-           wire_mode,
-           context_level,
-           SUM(shown)               AS shown,
-           SUM(accepted_full)       AS accepted_full,
-           SUM(accepted_partial)    AS accepted_partial,
-           SUM(accepted_chars)      AS accepted_chars,
-           SUM(dismissed)           AS dismissed,
-           SUM(typed_through)       AS typed_through,
-           SUM(typed_through_chars) AS typed_through_chars,
-           SUM(diverged)            AS diverged,
-           SUM(req_answered)        AS req_answered,
-           SUM(req_empty)           AS req_empty,
-           SUM(req_filtered)        AS req_filtered,
-           SUM(req_error)           AS req_error,
-           SUM(req_timeout)         AS req_timeout,
-           SUM(req_skipped)         AS req_skipped,
-           SUM(req_warmup)          AS req_warmup,
-           SUM(lat_le_50)           AS lat_le_50,
-           SUM(lat_le_100)          AS lat_le_100,
-           SUM(lat_le_150)          AS lat_le_150,
-           SUM(lat_le_250)          AS lat_le_250,
-           SUM(lat_le_400)          AS lat_le_400,
-           SUM(lat_le_600)          AS lat_le_600,
-           SUM(lat_le_1000)         AS lat_le_1000,
-           SUM(lat_le_2000)         AS lat_le_2000,
-           SUM(lat_le_5000)         AS lat_le_5000,
-           SUM(lat_gt_5000)         AS lat_gt_5000,
-           SUM(lat_sum_ms)          AS lat_sum_ms,
-           SUM(prompt_tokens)       AS prompt_tokens,
-           SUM(completion_tokens)   AS completion_tokens,
-           SUM(cache_read_tokens)   AS cache_read_tokens,
-           SUM(cache_write_tokens)  AS cache_write_tokens,
-           SUM(usage_requests)      AS usage_requests
-         FROM autocomplete_metrics
-        WHERE day >= ? AND day <= ?
-        GROUP BY source, model_id, wire_mode, context_level`,
-      )
-      .all(sinceDay, untilDay) as AggregatedMetricsRow[];
+    const rawRows = (
+      filterSurface !== null
+        ? this.db
+            .prepare(
+              `SELECT
+                 surface,
+                 source,
+                 model_id,
+                 wire_mode,
+                 context_level,
+                 SUM(shown)               AS shown,
+                 SUM(accepted_full)       AS accepted_full,
+                 SUM(accepted_partial)    AS accepted_partial,
+                 SUM(accepted_chars)      AS accepted_chars,
+                 SUM(dismissed)           AS dismissed,
+                 SUM(typed_through)       AS typed_through,
+                 SUM(typed_through_chars) AS typed_through_chars,
+                 SUM(diverged)            AS diverged,
+                 SUM(req_answered)        AS req_answered,
+                 SUM(req_empty)           AS req_empty,
+                 SUM(req_filtered)        AS req_filtered,
+                 SUM(req_error)           AS req_error,
+                 SUM(req_timeout)         AS req_timeout,
+                 SUM(req_skipped)         AS req_skipped,
+                 SUM(req_warmup)          AS req_warmup,
+                 SUM(lat_le_50)           AS lat_le_50,
+                 SUM(lat_le_100)          AS lat_le_100,
+                 SUM(lat_le_150)          AS lat_le_150,
+                 SUM(lat_le_250)          AS lat_le_250,
+                 SUM(lat_le_400)          AS lat_le_400,
+                 SUM(lat_le_600)          AS lat_le_600,
+                 SUM(lat_le_1000)         AS lat_le_1000,
+                 SUM(lat_le_2000)         AS lat_le_2000,
+                 SUM(lat_le_5000)         AS lat_le_5000,
+                 SUM(lat_gt_5000)         AS lat_gt_5000,
+                 SUM(lat_sum_ms)          AS lat_sum_ms,
+                 SUM(prompt_tokens)       AS prompt_tokens,
+                 SUM(completion_tokens)   AS completion_tokens,
+                 SUM(cache_read_tokens)   AS cache_read_tokens,
+                 SUM(cache_write_tokens)  AS cache_write_tokens,
+                 SUM(usage_requests)      AS usage_requests
+               FROM autocomplete_metrics
+              WHERE day >= ? AND day <= ? AND surface = ?
+              GROUP BY surface, source, model_id, wire_mode, context_level`,
+            )
+            .all(sinceDay, untilDay, filterSurface)
+        : this.db
+            .prepare(
+              `SELECT
+                 surface,
+                 source,
+                 model_id,
+                 wire_mode,
+                 context_level,
+                 SUM(shown)               AS shown,
+                 SUM(accepted_full)       AS accepted_full,
+                 SUM(accepted_partial)    AS accepted_partial,
+                 SUM(accepted_chars)      AS accepted_chars,
+                 SUM(dismissed)           AS dismissed,
+                 SUM(typed_through)       AS typed_through,
+                 SUM(typed_through_chars) AS typed_through_chars,
+                 SUM(diverged)            AS diverged,
+                 SUM(req_answered)        AS req_answered,
+                 SUM(req_empty)           AS req_empty,
+                 SUM(req_filtered)        AS req_filtered,
+                 SUM(req_error)           AS req_error,
+                 SUM(req_timeout)         AS req_timeout,
+                 SUM(req_skipped)         AS req_skipped,
+                 SUM(req_warmup)          AS req_warmup,
+                 SUM(lat_le_50)           AS lat_le_50,
+                 SUM(lat_le_100)          AS lat_le_100,
+                 SUM(lat_le_150)          AS lat_le_150,
+                 SUM(lat_le_250)          AS lat_le_250,
+                 SUM(lat_le_400)          AS lat_le_400,
+                 SUM(lat_le_600)          AS lat_le_600,
+                 SUM(lat_le_1000)         AS lat_le_1000,
+                 SUM(lat_le_2000)         AS lat_le_2000,
+                 SUM(lat_le_5000)         AS lat_le_5000,
+                 SUM(lat_gt_5000)         AS lat_gt_5000,
+                 SUM(lat_sum_ms)          AS lat_sum_ms,
+                 SUM(prompt_tokens)       AS prompt_tokens,
+                 SUM(completion_tokens)   AS completion_tokens,
+                 SUM(cache_read_tokens)   AS cache_read_tokens,
+                 SUM(cache_write_tokens)  AS cache_write_tokens,
+                 SUM(usage_requests)      AS usage_requests
+               FROM autocomplete_metrics
+              WHERE day >= ? AND day <= ?
+              GROUP BY surface, source, model_id, wire_mode, context_level`,
+            )
+            .all(sinceDay, untilDay)
+    ) as AggregatedMetricsRow[];
 
     const modelRows = this.db
       .prepare(
@@ -682,6 +755,7 @@ export class AutocompleteMetricsStore {
       ];
 
       return {
+        surface: row.surface,
         source: row.source,
         modelId,
         modelLabel: lookup?.label ?? null,
@@ -736,12 +810,18 @@ export class AutocompleteMetricsStore {
       if (modelCmp !== 0) return modelCmp;
       const wireCmp = (a.wireMode ?? '').localeCompare(b.wireMode ?? '');
       if (wireCmp !== 0) return wireCmp;
-      return a.contextLevel.localeCompare(b.contextLevel);
+      const ctxCmp = a.contextLevel.localeCompare(b.contextLevel);
+      if (ctxCmp !== 0) return ctxCmp;
+      return SURFACE_ORDER[a.surface] - SURFACE_ORDER[b.surface];
     });
 
-    const eventCountRow = this.db
-      .prepare('SELECT COUNT(*) AS count FROM autocomplete_events')
-      .get() as { count: number };
+    const eventCountRow = (
+      filterSurface !== null
+        ? this.db
+            .prepare('SELECT COUNT(*) AS count FROM autocomplete_events WHERE surface = ?')
+            .get(filterSurface)
+        : this.db.prepare('SELECT COUNT(*) AS count FROM autocomplete_events').get()
+    ) as { count: number };
 
     return {
       days: clampedDays,
@@ -754,43 +834,48 @@ export class AutocompleteMetricsStore {
   }
 
   /** Reads bounded event log rows (newest first) for JSONL export. */
-  listEvents(opts?: { since?: number; limit?: number }): AutocompleteEventLogEntry[] {
+  listEvents(opts?: {
+    since?: number;
+    limit?: number;
+    surface?: AutocompleteSurfaceFilter;
+  }): AutocompleteEventLogEntry[] {
     const limit = Math.min(
       this.maxEventRows,
       Math.max(1, Math.floor(opts?.limit ?? this.maxEventRows)),
     );
-    const rows = (
-      opts?.since !== undefined
-        ? this.db
-            .prepare(
-              `SELECT ts, request_id, source, model_id, wire_mode, device, context_level,
-                      outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
-                      visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
-                      latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
-                      typed_text, suggestion_text
-                 FROM autocomplete_events
-                WHERE ts >= ?
-                ORDER BY ts DESC, id DESC
-                LIMIT ?`,
-            )
-            .all(opts.since, limit)
-        : this.db
-            .prepare(
-              `SELECT ts, request_id, source, model_id, wire_mode, device, context_level,
-                      outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
-                      visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
-                      latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
-                      typed_text, suggestion_text
-                 FROM autocomplete_events
-                ORDER BY ts DESC, id DESC
-                LIMIT ?`,
-            )
-            .all(limit)
-    ) as EventTableRow[];
+    const filterSurface =
+      opts?.surface === 'prompt' || opts?.surface === 'note' ? opts.surface : null;
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (opts?.since !== undefined) {
+      conditions.push('ts >= ?');
+      params.push(opts.since);
+    }
+    if (filterSurface !== null) {
+      conditions.push('surface = ?');
+      params.push(filterSurface);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT ts, request_id, surface, source, model_id, wire_mode, device, context_level,
+                outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
+                visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
+                latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
+                typed_text, suggestion_text
+           FROM autocomplete_events
+          ${whereClause}
+          ORDER BY ts DESC, id DESC
+          LIMIT ?`,
+      )
+      .all(...params) as EventTableRow[];
 
     return rows.map((row) => ({
       ts: row.ts,
       requestId: row.request_id,
+      surface: row.surface,
       source: row.source,
       modelId: row.model_id,
       wireMode: row.wire_mode,

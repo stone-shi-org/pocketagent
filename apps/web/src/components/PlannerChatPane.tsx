@@ -75,6 +75,8 @@ import {
   setCachedAutocompleteContextLevel,
   setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
+  setCachedNoteAutocompleteContextLevel,
+  setCachedNoteAutocompleteMode,
 } from '../agent/prompt-autocomplete.js';
 import {
   DEFAULT_PINNED_NOTES_HEIGHT,
@@ -836,6 +838,11 @@ export function PlannerChatPane({
           setCachedAutocompleteContextLevel(
             endpoint.id,
             plannerSettings.autocompleteContextLevel ?? 'basic',
+          );
+          setCachedNoteAutocompleteMode(endpoint.id, plannerSettings.noteAutocompleteMode ?? 'off');
+          setCachedNoteAutocompleteContextLevel(
+            endpoint.id,
+            plannerSettings.noteAutocompleteContextLevel ?? 'basic',
           );
         }
       })

@@ -21,6 +21,7 @@ import {
   ManagePdfNotebookPagesRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
+  NoteCompletionRequest,
   NoteRenamePreviewRequest,
   NoteRenameRequest,
   NoteTranslateRequest,
@@ -44,6 +45,8 @@ import {
   UploadCustomIconRequest,
   VaultIconSvgBatchRequest,
   buildTranslateMessages,
+  resolveEffectiveNoteAutocompleteMode,
+  type NoteCompletionResponse,
   type NoteVaultListResponse,
   type RescanVaultResponse,
   type SetNotePinResponse,
@@ -75,7 +78,8 @@ import { NotesVaultError } from '../notes/vaults.js';
 import { NotesWorktreeError } from '../notes/worktrees.js';
 import { attachmentPrincipal, sendAttachmentError } from './attachments.js';
 import { SVG_ICON_CSP } from '../security-headers.js';
-import { auditConfigChange } from './shared.js';
+import { readPlannerNoteAutocompleteMode } from '../planner/store.js';
+import { auditConfigChange, refuseDisallowedPrincipal } from './shared.js';
 import { openSseStream } from './sse.js';
 
 function noStore(reply: FastifyReply): FastifyReply {
@@ -323,6 +327,21 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return reply.code(400).send({
         error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    const hasRawNoteContextLevel =
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
+    if (
+      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      request.mcpPrincipal !== undefined
+    ) {
+      return reply.code(403).send({
+        error: {
+          code: 'forbidden',
+          message: 'An MCP client cannot change note autocomplete settings on this host.',
+        },
       });
     }
     try {
@@ -1301,6 +1320,86 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       return noStore(reply).send(res);
     } catch (err) {
       return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-311 (Notes inline autocomplete, Phase 2): Opt-in model continuation ----
+  app.post('/api/notes/vaults/:id/complete', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Note completion')) return reply;
+    const { id } = request.params as { id: string };
+    const ws = app.pocket.docWorkspaces.getLight(id);
+    if (!ws || ws.kind !== 'notes') {
+      return noStore(reply)
+        .code(404)
+        .send({ error: { code: 'not_found', message: 'Notes vault not found.' } });
+    }
+
+    const parsed = NoteCompletionRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      // Never echo request body or note text in validation errors.
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid completion request.',
+        },
+      });
+    }
+
+    let resolvedVault = ws;
+    let resolvedRelPath = parsed.data.relPath;
+    try {
+      const resolved = app.pocket.notesVaults.resolveExistingNotePath(id, parsed.data.relPath);
+      resolvedVault = resolved.workspace;
+      resolvedRelPath = resolved.relPath;
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+
+    const body = parsed.data;
+    const isWarmup = body.warmup === true;
+    const empty: NoteCompletionResponse = { completion: '', latencyMs: null, wireMode: null };
+
+    const globalMode = readPlannerNoteAutocompleteMode(app.pocket.db);
+    const effectiveMode = resolveEffectiveNoteAutocompleteMode(
+      globalMode,
+      resolvedVault.noteAutocompleteMode ?? 'inherit',
+    );
+    if (effectiveMode === 'off') {
+      return noStore(reply).send(empty);
+    }
+    if (!isWarmup && body.prefix.trim().length === 0) {
+      return noStore(reply).send(empty);
+    }
+
+    const abortController = new AbortController();
+    const onAborted = (): void => abortController.abort();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    };
+    request.raw.on('aborted', onAborted);
+    reply.raw.on('close', onClose);
+
+    try {
+      // PA-312: Intentionally ignore `body.contextLevel` — the server's
+      // `noteAutocompleteContextLevel` setting is strictly authoritative so
+      // clients can never escalate from `'basic'` to `'rich'`.
+      const result = await app.pocket.noteAutocomplete.complete({
+        vaultId: resolvedVault.id,
+        relPath: resolvedRelPath,
+        prefix: body.prefix,
+        ...(body.suffix !== undefined ? { suffix: body.suffix } : {}),
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.headings !== undefined ? { headings: body.headings } : {}),
+        ...(body.device !== undefined ? { device: body.device } : {}),
+        warmup: isWarmup,
+        signal: abortController.signal,
+      });
+      return noStore(reply).send(result);
+    } finally {
+      request.raw.off('aborted', onAborted);
+      reply.raw.off('close', onClose);
     }
   });
 
