@@ -56,6 +56,7 @@ import {
   type UndoTurnResponse,
   type UpdateDocWorkspaceRequest,
   type VaultNoteAutocompleteOverride,
+  type VaultNoteDictationCleanupOverride,
   type VaultWatcherStatus,
 } from '@pocketagent/protocol';
 import { isMarkdownPath } from '../notes/link-parser.js';
@@ -183,6 +184,7 @@ interface DocWorkspaceRow {
   auto_approve_edits: number;
   handwriting_recognition_enabled?: number;
   note_autocomplete_mode?: string;
+  note_dictation_cleanup_mode?: string;
   inbox_dir: string;
 }
 
@@ -302,6 +304,13 @@ export function normalizeVaultNoteAutocompleteOverride(
   return 'inherit';
 }
 
+export function normalizeVaultNoteDictationCleanupOverride(
+  raw: string | null | undefined,
+): VaultNoteDictationCleanupOverride {
+  if (raw === 'off' || raw === 'on-stop' || raw === 'live') return raw;
+  return 'inherit';
+}
+
 function rowToWorkspace(
   row: DocWorkspaceRow,
   versionStoreAvailable = true,
@@ -323,6 +332,9 @@ function rowToWorkspace(
     autoApproveEdits: row.auto_approve_edits === 1,
     handwritingRecognitionEnabled: row.handwriting_recognition_enabled === 1,
     noteAutocompleteMode: normalizeVaultNoteAutocompleteOverride(row.note_autocomplete_mode),
+    noteDictationCleanupMode: normalizeVaultNoteDictationCleanupOverride(
+      row.note_dictation_cleanup_mode,
+    ),
     inboxDir: row.inbox_dir || 'inbox',
     versionStoreAvailable,
   };
@@ -1689,12 +1701,12 @@ export class DocWorkspaceService {
       kind
         ? this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, note_dictation_cleanup_mode, inbox_dir FROM doc_workspaces WHERE kind = ? ORDER BY created_at ASC, name ASC',
             )
             .all(kind)
         : this.db
             .prepare(
-              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
+              'SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, note_dictation_cleanup_mode, inbox_dir FROM doc_workspaces ORDER BY created_at ASC, name ASC',
             )
             .all()
     ) as DocWorkspaceRow[];
@@ -1710,7 +1722,7 @@ export class DocWorkspaceService {
 
   private getWorkspaceRow(id: string): DocWorkspaceRow | null {
     const row = this.db
-      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir FROM doc_workspaces WHERE id = ?')
+      .prepare('SELECT id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, note_dictation_cleanup_mode, inbox_dir FROM doc_workspaces WHERE id = ?')
       .get(id) as DocWorkspaceRow | undefined;
     return row ?? null;
   }
@@ -1876,6 +1888,8 @@ export class DocWorkspaceService {
     const handwritingRecognitionEnabled = false;
     // PA-311: newly registered vaults always inherit the host note autocomplete mode (off by default).
     const noteAutocompleteMode: VaultNoteAutocompleteOverride = 'inherit';
+    // PA-319: newly registered vaults always inherit the host dictation cleanup mode (off by default).
+    const noteDictationCleanupMode: VaultNoteDictationCleanupOverride = 'inherit';
     const kind: DocWorkspaceKind = input.kind === 'notes' ? 'notes' : 'documents';
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1884,10 +1898,10 @@ export class DocWorkspaceService {
 
     this.db
       .prepare(
-        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, inbox_dir)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO doc_workspaces (id, name, path, created_at, kind, index_enabled, auto_approve_edits, handwriting_recognition_enabled, note_autocomplete_mode, note_dictation_cleanup_mode, inbox_dir)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, 0, noteAutocompleteMode, inboxDir);
+      .run(id, name, realPath, createdAt, kind, indexEnabledInt, autoApproveEdits ? 1 : 0, 0, noteAutocompleteMode, noteDictationCleanupMode, inboxDir);
 
     this.seedBaselineFiles(id, realPath);
 
@@ -1911,6 +1925,7 @@ export class DocWorkspaceService {
       autoApproveEdits,
       handwritingRecognitionEnabled,
       noteAutocompleteMode,
+      noteDictationCleanupMode,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };
@@ -1967,6 +1982,10 @@ export class DocWorkspaceService {
       patch.noteAutocompleteMode !== undefined
         ? normalizeVaultNoteAutocompleteOverride(patch.noteAutocompleteMode)
         : normalizeVaultNoteAutocompleteOverride(existing.noteAutocompleteMode);
+    const noteDictationCleanupMode: VaultNoteDictationCleanupOverride =
+      patch.noteDictationCleanupMode !== undefined
+        ? normalizeVaultNoteDictationCleanupOverride(patch.noteDictationCleanupMode)
+        : normalizeVaultNoteDictationCleanupOverride(existing.noteDictationCleanupMode);
     const inboxDir = patch.inboxDir !== undefined ? normalizeInboxDir(patch.inboxDir) : existing.inboxDir;
 
     if (autoApproveEdits && !this.isVersionStoreAvailable(id)) {
@@ -1976,10 +1995,10 @@ export class DocWorkspaceService {
     this.db
       .prepare(
         `UPDATE doc_workspaces
-         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, handwriting_recognition_enabled = ?, note_autocomplete_mode = ?, inbox_dir = ?
+         SET name = ?, path = ?, index_enabled = ?, auto_approve_edits = ?, handwriting_recognition_enabled = ?, note_autocomplete_mode = ?, note_dictation_cleanup_mode = ?, inbox_dir = ?
          WHERE id = ?`,
       )
-      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, handwritingRecognitionEnabled ? 1 : 0, noteAutocompleteMode, inboxDir, id);
+      .run(name, nextPath, indexEnabledInt, autoApproveEdits ? 1 : 0, handwritingRecognitionEnabled ? 1 : 0, noteAutocompleteMode, noteDictationCleanupMode, inboxDir, id);
 
     if (nextMode === 'off') {
       this.db.prepare('DELETE FROM doc_chunks WHERE workspace_id = ?').run(id);
@@ -2017,6 +2036,7 @@ export class DocWorkspaceService {
       autoApproveEdits,
       handwritingRecognitionEnabled,
       noteAutocompleteMode,
+      noteDictationCleanupMode,
       inboxDir,
       versionStoreAvailable: this.isVersionStoreAvailable(id),
     };

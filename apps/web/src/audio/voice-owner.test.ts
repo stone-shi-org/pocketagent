@@ -253,4 +253,68 @@ describe('voice-owner cross-window coordination (PA-191 / PA-263)', () => {
     otherA.release();
     otherB.release();
   });
+
+  it('PA-318: exclusive voice claim pauses AgentPane/PlannerChatPane and yields back on release or preemptExclusive (cross-window)', () => {
+    const clock = 1000;
+    const bus = createMemoryVoiceBus();
+
+    const mainRegistry = new VoiceOwnershipRegistry({
+      windowId: 'win-main',
+      transport: bus.createTransport(),
+      initialWindowState: { visible: true, focused: true, lastActiveAt: 1000 },
+      now: () => clock,
+    });
+    const notesBreakoutRegistry = new VoiceOwnershipRegistry({
+      windowId: 'win-notes',
+      transport: bus.createTransport(),
+      initialWindowState: { visible: true, focused: true, lastActiveAt: 1001 },
+      now: () => clock,
+    });
+
+    const agentNotify = vi.fn();
+    const plannerNotify = vi.fn();
+    const dictationNotify = vi.fn();
+
+    const agentHandle = mainRegistry.register('session:s-1', { active: true, embedded: false }, agentNotify);
+    const plannerHandle = mainRegistry.register('planner:c-1', { active: true, embedded: true }, plannerNotify);
+    expect(agentHandle.ownsVoice()).toBe(true);
+    expect(plannerHandle.ownsVoice()).toBe(true);
+
+    // Notes breakout starts exclusive dictation -> pauses AgentPane & PlannerChatPane across windows.
+    const dictationHandle = notesBreakoutRegistry.register(
+      'note-dictation:local:v-1',
+      { active: true, embedded: false, exclusive: true },
+      dictationNotify,
+    );
+    expect(dictationHandle.ownsVoice()).toBe(true);
+    expect(agentHandle.ownsVoice()).toBe(false);
+    expect(plannerHandle.ownsVoice()).toBe(false);
+    expect(agentNotify).toHaveBeenCalled();
+    expect(plannerNotify).toHaveBeenCalled();
+
+    // Main window starts live-listen -> preemptExclusive() yields Notes dictation across windows!
+    dictationNotify.mockClear();
+    mainRegistry.preemptExclusive();
+    expect(agentHandle.ownsVoice()).toBe(true);
+    expect(plannerHandle.ownsVoice()).toBe(true);
+    expect(dictationHandle.ownsVoice()).toBe(false);
+    expect(dictationNotify).toHaveBeenCalled();
+    dictationHandle.release();
+
+    // Starting exclusive dictation again reclaims priority, and releasing resumes AgentPane.
+    const dictationHandle2 = notesBreakoutRegistry.register(
+      'note-dictation:local:v-1',
+      { active: true, embedded: false, exclusive: true },
+      vi.fn(),
+    );
+    expect(dictationHandle2.ownsVoice()).toBe(true);
+    expect(agentHandle.ownsVoice()).toBe(false);
+
+    dictationHandle2.release();
+    expect(agentHandle.ownsVoice()).toBe(true);
+    expect(plannerHandle.ownsVoice()).toBe(true);
+
+    agentHandle.release();
+    plannerHandle.release();
+  });
 });

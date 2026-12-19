@@ -7,6 +7,10 @@ import { SessionInfo } from './session.js';
 import { PlannerLiveProvider } from './gemini-live.js';
 import { AutocompleteContextLevel } from './prompt-history.js';
 import { NoteAutocompleteMode, VaultNoteAutocompleteOverride } from './note-complete.js';
+import {
+  NoteDictationCleanupMode,
+  VaultNoteDictationCleanupOverride,
+} from './note-dictation-cleanup.js';
 import { NoteSelectionAnchor } from './note-annotations.js';
 
 /**
@@ -691,7 +695,282 @@ export const ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE =
   "This chat uses an Antigravity (Google) subscription OAuth credential directly against Google's Code Assist API, not a Google Cloud / Gemini API key. Using a consumer or enterprise Code Assist token outside the official Antigravity client may violate Google's Terms of Service or your organization's seat policy and carries account risk. Usage counts against your Antigravity model quota rather than per-token billing.";
 
 /**
- * PA-148 / PA-149 / PA-150 / PA-151 / PA-154: one configured LLM provider in `planner_providers`.
+ * PA-316: Transport mode for Speech-to-Text (`stt`) models.
+ * - `'batch'` (default when `null` / omitted): HTTP `POST /v1/audio/transcriptions`.
+ * - `'live_stt_grpc'`: `live-stt` bidirectional gRPC streaming.
+ * - `'openai_realtime'`: OpenAI-compatible WebSocket `/v1/realtime` streaming.
+ */
+export const STT_STREAMING_MODES = ['batch', 'live_stt_grpc', 'openai_realtime'] as const;
+export const SttStreamingMode = z.enum(STT_STREAMING_MODES);
+export type SttStreamingMode = z.infer<typeof SttStreamingMode>;
+
+/** PA-316: Effective STT transport mode (`null` / omitted defaults to `'batch'`). */
+export function effectiveSttStreamingMode(
+  mode: SttStreamingMode | null | undefined,
+): SttStreamingMode {
+  return mode ?? 'batch';
+}
+
+/** PA-316: Default `live-stt` gRPC server port when neither `grpcUrl` nor `/api/config` specifies one. */
+export const DEFAULT_LIVE_STT_GRPC_PORT = 50051;
+
+function isValidPort(port: number | null | undefined): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function formatGrpcHostPort(hostname: string, port: number): string {
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;
+}
+
+export type LiveSttGrpcScheme = 'grpc' | 'grpcs' | 'http' | 'https';
+
+/**
+ * PA-317: Extracts an explicit `grpc://`, `grpcs://`, `http://`, or `https://`
+ * scheme prefix if present, or `null` for bare `host:port` strings.
+ */
+export function extractLiveSttGrpcScheme(
+  address: string | null | undefined,
+): LiveSttGrpcScheme | null {
+  const trimmed = (address ?? '').trim();
+  const match = /^(grpcs?|https?):\/\//i.exec(trimmed);
+  if (!match) return null;
+  return match[1]!.toLowerCase() as LiveSttGrpcScheme;
+}
+
+/**
+ * PA-316 / PA-317: Parses a `host:port` (or optional `grpc://` / `grpcs://` /
+ * `http://` / `https://` prefixed address) into `{ host, port }` suitable for
+ * `net.createConnection` / gRPC channels (scheme stripped).
+ */
+export function parseLiveSttGrpcHostPort(
+  address: string | null | undefined,
+  defaultPort: number = DEFAULT_LIVE_STT_GRPC_PORT,
+): { host: string; port: number } | null {
+  const trimmed = (address ?? '').trim();
+  if (!trimmed) return null;
+  const anySchemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  if (anySchemeMatch && !/^(?:grpcs?|https?)$/i.test(anySchemeMatch[1]!)) {
+    return null;
+  }
+  const withoutScheme = anySchemeMatch ? trimmed.slice(anySchemeMatch[0].length) : trimmed;
+  const authority = withoutScheme.split('/')[0]?.trim() ?? '';
+  if (!authority) return null;
+  const match = /^(\[[^\]]+\]|[^:/\s]+)(?::(\d+))?$/.exec(authority);
+  if (!match) return null;
+  const rawHost = match[1]?.trim() ?? '';
+  const bareHost = rawHost.replace(/^\[|\]$/g, '');
+  if (!bareHost) return null;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!isValidPort(port)) return null;
+    return { host: bareHost, port };
+  }
+  if (!isValidPort(defaultPort)) return null;
+  return { host: bareHost, port: defaultPort };
+}
+
+export interface LiveSttGrpcTargetSpec {
+  /** Dialable `host:port` address with any `grpc://` / `grpcs://` scheme stripped. */
+  address: string;
+  host: string;
+  port: number;
+  /** True when the gRPC channel should use TLS (`grpc.credentials.createSsl()`). */
+  useTls: boolean;
+}
+
+/**
+ * PA-317: Resolves the effective `live-stt` gRPC dial target (`host:port`,
+ * scheme stripped) and transport security (`useTls`):
+ * - Explicit `grpcUrl`: `grpcs://` (or `https://`) -> TLS; bare `host:port`
+ *   and `grpc://` (or `http://`) -> plaintext (insecure).
+ * - Derived from `baseUrl` (when `grpcUrl` is unset): `https://` -> TLS;
+ *   `http://` or schemeless -> plaintext.
+ */
+export function resolveLiveSttGrpcTarget(
+  baseUrl: string | null | undefined,
+  grpcUrl?: string | null,
+  discoveredGrpcPort?: number | null,
+): LiveSttGrpcTargetSpec | null {
+  const fallbackPort = isValidPort(discoveredGrpcPort)
+    ? discoveredGrpcPort
+    : DEFAULT_LIVE_STT_GRPC_PORT;
+
+  const trimmedGrpc = (grpcUrl ?? '').trim();
+  if (trimmedGrpc.length > 0) {
+    const parsed = parseLiveSttGrpcHostPort(trimmedGrpc, fallbackPort);
+    if (!parsed) return null;
+    const scheme = extractLiveSttGrpcScheme(trimmedGrpc);
+    return {
+      address: formatGrpcHostPort(parsed.host, parsed.port),
+      host: parsed.host,
+      port: parsed.port,
+      useTls: scheme === 'grpcs' || scheme === 'https',
+    };
+  }
+
+  const trimmedBase = (baseUrl ?? '').trim();
+  if (!trimmedBase) return null;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedBase)
+    ? trimmedBase
+    : `http://${trimmedBase}`;
+  try {
+    const url = new URL(candidate);
+    if (!url.hostname) return null;
+    const bareHost = url.hostname.replace(/^\[|\]$/g, '');
+    return {
+      address: formatGrpcHostPort(bareHost, fallbackPort),
+      host: bareHost,
+      port: fallbackPort,
+      useTls: url.protocol === 'https:',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * PA-316: Derives the effective `host:port` gRPC target for a `live-stt` provider:
+ * 1. Explicit `grpcUrl` if set (preserves explicit port; falls back to `discoveredGrpcPort` or `50051` if portless).
+ * 2. Hostname from `baseUrl` paired with `discoveredGrpcPort` (if valid) or default `50051`.
+ */
+export function deriveLiveSttGrpcAddress(
+  baseUrl: string | null | undefined,
+  grpcUrl?: string | null,
+  discoveredGrpcPort?: number | null,
+): string | null {
+  return resolveLiveSttGrpcTarget(baseUrl, grpcUrl, discoveredGrpcPort)?.address ?? null;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+    octets.push(num);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function isLocalOrPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  return false;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  // Strip optional zone ID (e.g. fe80::1%eth0).
+  const withoutZone = host.split('%')[0] ?? '';
+  if (!withoutZone.includes(':')) return null;
+  const doubleColonParts = withoutZone.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (allowIpv4Tail && i === tokens.length - 1 && token.includes('.')) {
+        const ipv4 = parseIpv4Octets(token);
+        if (!ipv4) return null;
+        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0]!, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSide(doubleColonParts[0]!, false);
+  const right = parseSide(doubleColonParts[1]!, true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * PA-317: Returns true when `host` is a loopback, RFC1918 / IPv6 ULA private,
+ * link-local, `*.local`, `localhost`, or single-label local hostname where
+ * plaintext gRPC metadata is permitted. Multi-label public hostnames and public
+ * IP addresses return false so bearer API keys are never sent in clear over
+ * untrusted networks.
+ */
+export function isLocalOrPrivateGrpcHost(host: string | null | undefined): boolean {
+  const bare = (host ?? '').trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!bare) return false;
+
+  if (bare === 'localhost' || bare.endsWith('.localhost') || bare.endsWith('.local')) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(bare);
+  if (ipv4) {
+    return isLocalOrPrivateIpv4(ipv4);
+  }
+
+  if (bare.includes(':')) {
+    const groups = parseIpv6Groups(bare);
+    if (!groups) return false;
+    // ::1 loopback
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    ) {
+      return true;
+    }
+    // ::ffff:a.b.c.d IPv4-mapped IPv6
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff
+    ) {
+      const hi = groups[6]!;
+      const lo = groups[7]!;
+      return isLocalOrPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    // fc00::/7 Unique Local Address (IPv6 private)
+    if ((groups[0]! & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 Link-local
+    if ((groups[0]! & 0xffc0) === 0xfe80) return true;
+    return false;
+  }
+
+  // Single-label local hostnames (e.g. `live-stt`, `gpu01`, Docker service names),
+  // excluding numeric/hex integer IP encodings like `2130706433` or `0x08080808`.
+  if (!bare.includes('.') && /^[a-z0-9-]+$/i.test(bare) && !/^(?:\d+|0x[0-9a-f]+)$/i.test(bare)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * PA-148 / PA-149 / PA-150 / PA-151 / PA-154 / PA-316: one configured LLM provider in `planner_providers`.
  * Each provider owns its own `planner_models` rows (`ON DELETE CASCADE`). Secrets
  * live in `secret_ciphertext` encrypted with `POCKETAGENT_SETTINGS_ENC_KEY` and
  * are write-only (never returned or revealed over HTTP).
@@ -701,6 +980,8 @@ export const PlannerProvider = z.object({
   label: z.string(),
   kind: PlannerProviderKind,
   baseUrl: z.string(),
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'` when gRPC differs from `<baseUrl hostname>:50051`. */
+  grpcUrl: z.string().nullable().optional(),
   /** PA-154: enabled wire protocols (`openai`, `anthropic`). */
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   hasApiKey: z.boolean(),
@@ -737,6 +1018,8 @@ export const CreatePlannerProviderRequest = z
     label: z.string().min(1).max(128),
     kind: PlannerProviderKind.optional().default('openai-compatible'),
     baseUrl: z.string().max(2048).optional(),
+    /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'`. */
+    grpcUrl: z.string().max(2048).nullable().optional(),
     /** PA-154: enabled wire protocols (`openai`, `anthropic`). Defaults per `kind`. */
     endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
     /** Optional: a local OpenAI-compatible server (vLLM, Ollama) may need no key. */
@@ -768,6 +1051,8 @@ export type CreatePlannerProviderRequest = z.infer<typeof CreatePlannerProviderR
 export const UpdatePlannerProviderRequest = z.object({
   label: z.string().min(1).max(128).optional(),
   baseUrl: z.string().min(1).max(2048).optional(),
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'` (`null` or `''` clears). */
+  grpcUrl: z.string().max(2048).nullable().optional(),
   /** PA-154: update enabled wire protocols (`openai`, `anthropic`). */
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   /** Omitted or blank keeps the stored key; pass `clearApiKey: true` to clear it. */
@@ -930,6 +1215,17 @@ export const PlannerModel = z.object({
    * `live-stt` `GET /v1/models` discovery metadata for TTS/ASR models.
    */
   sampleRateHz: z.number().int().positive().nullable().optional(),
+  /**
+   * PA-316: STT transport mode (`'batch'`, `'live_stt_grpc'`, `'openai_realtime'`).
+   * `null` / omitted is treated as `'batch'`.
+   */
+  sttStreamingMode: SttStreamingMode.nullable().optional(),
+  /** PA-316: whether the STT model emits `<EOU>` turn boundaries (`null` = unknown). */
+  sttHasEou: z.boolean().nullable().optional(),
+  /** PA-316: whether the STT model emits native punctuation (`null` = unknown). */
+  sttHasPunctuation: z.boolean().nullable().optional(),
+  /** PA-316: whether the STT model supports multiple languages (`null` = unknown). */
+  sttMultilingual: z.boolean().nullable().optional(),
 });
 export type PlannerModel = z.infer<typeof PlannerModel>;
 
@@ -979,6 +1275,10 @@ export const PlannerModelOptionalFields = {
   supportsPdf: z.boolean().nullable().optional(),
   capabilities: PlannerModelCapabilityList.nullable().optional(),
   sampleRateHz: z.number().int().positive().max(384_000).nullable().optional(),
+  sttStreamingMode: SttStreamingMode.nullable().optional(),
+  sttHasEou: z.boolean().nullable().optional(),
+  sttHasPunctuation: z.boolean().nullable().optional(),
+  sttMultilingual: z.boolean().nullable().optional(),
 };
 
 export const PlannerModelListResponse = z.object({
@@ -1041,12 +1341,24 @@ export const DiscoveredPlannerModel = z.object({
   maxOutputTokens: z.number().int().positive().optional(),
   /** PA-305: optional audio sample rate in Hz (e.g. discovered from `live-stt` `GET /v1/models`). */
   sampleRateHz: z.number().int().positive().optional(),
+  /** PA-316: STT transport mode discovered from `live-stt` `GET /v1/models` (`streaming_capable`). */
+  sttStreamingMode: SttStreamingMode.optional(),
+  /** PA-316: whether the discovered STT model emits `<EOU>` turn boundaries (`has_eou`). */
+  sttHasEou: z.boolean().optional(),
+  /** PA-316: whether the discovered STT model emits native punctuation (`has_punctuation`). */
+  sttHasPunctuation: z.boolean().optional(),
+  /** PA-316: whether the discovered STT model supports multiple languages (`multilingual`). */
+  sttMultilingual: z.boolean().optional(),
 });
 export type DiscoveredPlannerModel = z.infer<typeof DiscoveredPlannerModel>;
 
 export const DiscoverPlannerModelsResponse = z.object({
   modelIds: z.array(z.string()),
   models: z.array(DiscoveredPlannerModel).optional(),
+  /** PA-316: best-effort gRPC port discovered from `live-stt` `GET /api/config`. */
+  discoveredGrpcPort: z.number().int().positive().max(65535).optional(),
+  /** PA-316: effective gRPC host:port derived for a `live-stt` provider. */
+  discoveredGrpcAddress: z.string().optional(),
 });
 export type DiscoverPlannerModelsResponse = z.infer<typeof DiscoverPlannerModelsResponse>;
 
@@ -1068,6 +1380,12 @@ export const TestPlannerModelResponse = z.object({
   sampleRateHz: z.number().int().positive().optional(),
   /** PA-305: MIME / encoding hint for `audioBase64` (e.g. `'audio/pcm'`, `'audio/mpeg'`, `'audio/wav'`). */
   audioMimeType: z.string().optional(),
+  /** PA-316: Optional gRPC reachability status when testing a `live_stt_grpc` STT model. */
+  grpcReachable: z.boolean().optional(),
+  /** PA-316: Effective gRPC address checked during `live_stt_grpc` testing. */
+  grpcAddress: z.string().optional(),
+  /** PA-316: Human-readable gRPC reachability summary when testing a `live_stt_grpc` STT model. */
+  grpcMessage: z.string().optional(),
 });
 export type TestPlannerModelResponse = z.infer<typeof TestPlannerModelResponse>;
 
@@ -1245,6 +1563,26 @@ export const PlannerSettingsDto = z.object({
    */
   voiceSttModelId: z.string().nullable().optional(),
   /**
+   * PA-316: optional dedicated speech-to-text model (`PlannerModel.id`,
+   * capability `stt`) for Notes voice dictation. When `null`, inherits
+   * `voiceSttModelId`. Refused from MCP principals and omitted from Hub
+   * templates.
+   */
+  noteDictationSttModelId: z.string().nullable().optional(),
+  /**
+   * PA-316: default language hint for Notes voice dictation (ISO-639-1 /
+   * BCP-47 tag such as `'en'`, `'en-US'`, `'zh-CN'`, or `''` for auto-detect).
+   * Refused from MCP principals and omitted from Hub templates.
+   */
+  noteDictationLanguage: z.string().optional(),
+  /**
+   * PA-319: host-level opt-in LLM error cleanup mode for Notes voice dictation
+   * (`'off' | 'on-stop' | 'live'`, default `'off'` so local STT never silently
+   * sends private notes to an LLM). Refused from MCP principals and omitted
+   * from Hub templates.
+   */
+  noteDictationCleanupMode: NoteDictationCleanupMode.optional(),
+  /**
    * PA-305: catalogued text-to-speech model (`PlannerModel.id`, capability `tts`)
    * used for spoken replies in voice mode.
    */
@@ -1387,6 +1725,20 @@ export const UpdatePlannerSettingsRequest = z.object({
   embeddingModelRowId: z.string().max(200).nullable().optional(),
   /** PA-305: see `PlannerSettingsDto.voiceSttModelId`. Must be a model with the `stt` capability. */
   voiceSttModelId: z.string().max(200).nullable().optional(),
+  /** PA-316: see `PlannerSettingsDto.noteDictationSttModelId`. Must be a model with the `stt` capability (`null` or `''` inherits `voiceSttModelId`; refused from MCP). */
+  noteDictationSttModelId: z.string().max(200).nullable().optional(),
+  /** PA-316: see `PlannerSettingsDto.noteDictationLanguage`. ISO-639-1 / BCP-47 tag, or `''` for auto-detect (refused from MCP). */
+  noteDictationLanguage: z
+    .string()
+    .trim()
+    .max(35)
+    .regex(/^(?:[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8})*)?$/, {
+      message:
+        'Note dictation language must be an ISO-639-1 / BCP-47 tag (e.g. "en", "en-US", "zh-CN") or empty for auto-detect.',
+    })
+    .optional(),
+  /** PA-319: see `PlannerSettingsDto.noteDictationCleanupMode` (`'off' | 'on-stop' | 'live'`, default `'off'`; refused from MCP). */
+  noteDictationCleanupMode: NoteDictationCleanupMode.optional(),
   /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
   voiceTtsModelId: z.string().max(200).nullable().optional(),
   /** PA-305: see `PlannerSettingsDto.geminiLiveModelId`. Must be a model with the `live` capability on a `gemini` provider. */
@@ -2216,6 +2568,8 @@ export const DocWorkspace = z.object({
   handwritingRecognitionEnabled: z.boolean().optional(),
   /** PA-311: Per-vault override for model-backed inline note autocomplete (`'inherit'` by default). */
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  /** PA-319: Per-vault override for Notes voice dictation LLM cleanup (`'inherit' | 'off' | 'on-stop' | 'live'`, default `'inherit'`). */
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string(),
   hasBrief: z.boolean().optional(),
   versionStoreAvailable: z.boolean().optional(),
@@ -2237,6 +2591,7 @@ export const CreateDocWorkspaceRequest = z.object({
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type CreateDocWorkspaceRequest = z.infer<typeof CreateDocWorkspaceRequest>;
@@ -2250,6 +2605,7 @@ export const UpdateDocWorkspaceRequest = z.object({
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type UpdateDocWorkspaceRequest = z.infer<typeof UpdateDocWorkspaceRequest>;

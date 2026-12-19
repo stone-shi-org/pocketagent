@@ -132,7 +132,7 @@ import { pushRoutes } from './routes/push.js';
 import { sessionRoutes } from './routes/sessions.js';
 import { settingsRoutes } from './routes/settings.js';
 import { usageRoutes } from './routes/usage.js';
-import { voiceRoutes } from './routes/voice.js';
+import { voiceRoutes, type VoiceStreamRouteOptions } from './routes/voice.js';
 import { browserRoutes } from './routes/browser.js';
 import { BrowserService, type BrowserServiceOptions } from './browser/service.js';
 import { worktreeRoutes } from './routes/worktrees.js';
@@ -482,6 +482,8 @@ export interface BuildAppOptions {
    * that don't need background ticks.
    */
   sessionExpirySweepIntervalMs?: number;
+  /** PA-317: optional timing/limit overrides for `GET /api/voice/stream` in tests. */
+  voiceStreamOptions?: VoiceStreamRouteOptions;
 }
 
 export interface BuiltApp {
@@ -1616,6 +1618,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...(hostProfileLookupOpts !== undefined ? { hostProfileLookupOpts } : {}),
     findSystemdRunFn,
     getHostProfile,
+    ...(options.voiceStreamOptions ? { voiceStreamOptions: options.voiceStreamOptions } : {}),
     // Replaced just below, once the context it reads from exists.
     mcpServer: null as unknown as McpServerService,
     browserMcpServer: null as unknown as BrowserMcpServerService,

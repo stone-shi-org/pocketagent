@@ -86,6 +86,8 @@ import type {
   PromptCompletionResponse,
   NoteCompletionRequest,
   NoteCompletionResponse,
+  NoteDictationCleanupRequest,
+  NoteDictationCleanupResponse,
   AutocompleteMetricsBatchRequest,
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
@@ -961,11 +963,19 @@ export function createApiClient(endpoint: HostEndpoint) {
         body: JSON.stringify({ audio }),
       }),
 
-    /** PA-195 (Notes 8): sessionless push-to-talk transcription for Notes Quick Capture. */
-    transcribeVoiceStandalone: (audio: VoiceTranscribeRequest['audio']) =>
+    /** PA-195 / PA-318: sessionless transcription for Notes Quick Capture and Notes batch-VAD dictation. */
+    transcribeVoiceStandalone: (
+      audio: VoiceTranscribeRequest['audio'],
+      opts?: Pick<VoiceTranscribeRequest, 'target' | 'language' | 'prompt'>,
+    ) =>
       request<VoiceTranscribeResponse>('/api/voice/transcribe', {
         method: 'POST',
-        body: JSON.stringify({ audio }),
+        body: JSON.stringify({
+          audio,
+          ...(opts?.target !== undefined ? { target: opts.target } : {}),
+          ...(opts?.language !== undefined ? { language: opts.language } : {}),
+          ...(opts?.prompt !== undefined ? { prompt: opts.prompt } : {}),
+        }),
       }),
 
     /** PA-81: lists available ASR and TTS models from the live-stt service. */
@@ -3267,6 +3277,21 @@ export function createApiClient(endpoint: HostEndpoint) {
     completeNote: (vaultId: string, body: NoteCompletionRequest, signal?: AbortSignal) =>
       request<NoteCompletionResponse>(
         `/api/notes/vaults/${encodeURIComponent(vaultId)}/complete`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          ...(signal ? { signal } : {}),
+        },
+      ),
+
+    /** PA-319: Opt-in LLM error cleanup for dictated note spans (cancellable via AbortSignal). */
+    cleanupNoteDictation: (
+      vaultId: string,
+      body: NoteDictationCleanupRequest,
+      signal?: AbortSignal,
+    ) =>
+      request<NoteDictationCleanupResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/dictation/cleanup`,
         {
           method: 'POST',
           body: JSON.stringify(body),

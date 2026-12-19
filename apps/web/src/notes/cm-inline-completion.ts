@@ -60,6 +60,7 @@ import {
   matchVocabularyToken,
   type CompletionVocabulary,
 } from '../agent/vocabulary.js';
+import { isNoteDictationActive } from './cm-dictation.js';
 import {
   findFencedCodeBlocks,
   findFrontmatterSpan,
@@ -147,6 +148,8 @@ export interface NoteInlineCompletionState {
   composing: boolean;
   dismissed: boolean;
   completionOpen: boolean;
+  /** PA-318: True while hands-free voice dictation is active in the editor. */
+  dictating: boolean;
   sources: NoteInlineCompletionSources;
   modelCompletion: NotePendingModelCompletion | null;
   active: NoteInlineCompletion | null;
@@ -1090,11 +1093,12 @@ function resolveNoteInlineCompletion(
     composing: boolean;
     dismissed: boolean;
     completionOpen: boolean;
+    dictating: boolean;
     sources: NoteInlineCompletionSources;
     modelCompletion: NotePendingModelCompletion | null;
   },
 ): ResolveOutcome {
-  if (!opts.enabled || opts.composing || opts.dismissed || opts.completionOpen) {
+  if (!opts.enabled || opts.composing || opts.dismissed || opts.completionOpen || opts.dictating) {
     return { active: null, suppressed: true, wantsDictionary: false };
   }
 
@@ -1281,11 +1285,13 @@ function createInitialState(
   sources: NoteInlineCompletionSources,
 ): NoteInlineCompletionState {
   const completionOpen = completionStatus(editorState) !== null;
+  const dictating = isNoteDictationActive(editorState);
   const resolved = resolveNoteInlineCompletion(editorState.doc, editorState.selection, {
     enabled,
     composing: false,
     dismissed: false,
     completionOpen,
+    dictating,
     sources,
     modelCompletion: null,
   });
@@ -1294,6 +1300,7 @@ function createInitialState(
     composing: false,
     dismissed: false,
     completionOpen,
+    dictating,
     sources,
     modelCompletion: null,
     active: resolved.active,
@@ -1378,8 +1385,19 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
 
     const completionOpen = completionStatus(tr.state) !== null;
     const completionStatusChanged = completionOpen !== value.completionOpen;
+    const dictating = isNoteDictationActive(tr.state);
+    const dictatingChanged = dictating !== value.dictating;
+    if (dictating && modelCompletion !== null) {
+      modelCompletion = null;
+    }
 
-    if (!tr.docChanged && !selectionMoved && !effectApplied && !completionStatusChanged) {
+    if (
+      !tr.docChanged &&
+      !selectionMoved &&
+      !effectApplied &&
+      !completionStatusChanged &&
+      !dictatingChanged
+    ) {
       return value;
     }
 
@@ -1388,6 +1406,7 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
       composing,
       dismissed,
       completionOpen,
+      dictating,
       sources,
       modelCompletion,
     });
@@ -1401,6 +1420,7 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
       composing === value.composing &&
       dismissed === value.dismissed &&
       completionOpen === value.completionOpen &&
+      dictating === value.dictating &&
       sources === value.sources &&
       modelCompletion === value.modelCompletion &&
       nextActive === value.active &&
@@ -1415,6 +1435,7 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
       composing,
       dismissed,
       completionOpen,
+      dictating,
       sources,
       modelCompletion,
       active: nextActive,
@@ -1430,7 +1451,7 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
 function getActionableCompletion(view: EditorView): NoteInlineCompletion | null {
   if (view.composing) return null;
   const field = view.state.field(noteInlineCompletionStateField, false);
-  if (!field || !field.active || field.composing || field.dismissed) return null;
+  if (!field || !field.active || field.composing || field.dismissed || field.dictating) return null;
   if (completionStatus(view.state) !== null) return null;
   const sel = view.state.selection;
   if (sel.ranges.length !== 1 || !sel.main.empty) return null;

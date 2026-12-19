@@ -2,6 +2,7 @@ import type {
   DiscoveredPlannerModel,
   PlannerModelCapability,
   PlannerProviderKind,
+  SttStreamingMode,
 } from '@pocketagent/protocol';
 import { OPENCODE_GO_PROVIDER_DEFAULTS } from '@pocketagent/protocol';
 import { pcm16ToWav } from '../voice/live-stt-client.js';
@@ -298,6 +299,8 @@ export interface PlannerLlmTestOptions {
   capabilities?: readonly PlannerModelCapability[] | null;
   /** PA-305: optional audio sample rate in Hz (e.g. from `planner_models.sample_rate_hz`). */
   sampleRateHz?: number | null;
+  /** PA-316: optional STT transport mode (used by `live-stt` to probe gRPC reachability on `live_stt_grpc`). */
+  sttStreamingMode?: SttStreamingMode | null;
 }
 
 export interface PlannerLlmTestResult {
@@ -307,6 +310,9 @@ export interface PlannerLlmTestResult {
   audioBase64?: string;
   sampleRateHz?: number;
   audioMimeType?: string;
+  grpcReachable?: boolean;
+  grpcAddress?: string;
+  grpcMessage?: string;
 }
 
 /**

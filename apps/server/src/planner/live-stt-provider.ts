@@ -9,7 +9,14 @@
  *   playable base64 PCM metadata (`audioBase64`, `sampleRateHz`, `audioMimeType`).
  */
 
-import type { DiscoveredPlannerModel, PlannerModelCapability } from '@pocketagent/protocol';
+import net from 'node:net';
+import {
+  deriveLiveSttGrpcAddress,
+  parseLiveSttGrpcHostPort,
+  type DiscoveredPlannerModel,
+  type PlannerModelCapability,
+  type SttStreamingMode,
+} from '@pocketagent/protocol';
 import { pcm16ToWav } from '../voice/live-stt-client.js';
 import { getTestUtterancePcm16 } from '../voice/fixtures/test-utterance.js';
 import {
@@ -24,13 +31,44 @@ import {
 import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 
 const LIST_MODELS_TIMEOUT_MS = 10_000;
+const CONFIG_PROBE_TIMEOUT_MS = 5_000;
+const GRPC_PROBE_TIMEOUT_MS = 2_000;
 const AUDIO_TEST_TIMEOUT_MS = 30_000;
 const DEFAULT_TTS_TEST_PHRASE = 'This is a test of the speech synthesis service in Pocket Agent.';
+
+export interface LiveSttConfigProbeResult {
+  grpcPort: number | null;
+}
+
+export interface LiveSttGrpcReachabilityProbeResult {
+  reachable: boolean;
+  error?: string;
+}
 
 export interface LiveSttPlannerProviderOptions {
   baseUrl: string;
   apiKey?: string | null;
+  /** PA-316: optional explicit gRPC host:port override (`planner_providers.grpc_url`). */
+  grpcUrl?: string | null;
   fetchImpl?: typeof fetch;
+  /** PA-316: injectable TCP reachability probe for unit tests. */
+  probeGrpcReachable?: (
+    host: string,
+    port: number,
+    timeoutMs: number,
+  ) => Promise<LiveSttGrpcReachabilityProbeResult>;
+}
+
+/**
+ * Strips trailing slashes and any trailing `/v1` segment from a `live-stt`
+ * base URL so callers can reach both `/v1/...` and `/api/...` routes cleanly.
+ */
+export function liveSttOriginUrl(baseUrl: string, suffix: string): string {
+  let clean = baseUrl.trim().replace(/\/+$/, '');
+  if (clean.endsWith('/v1')) {
+    clean = clean.slice(0, -'/v1'.length);
+  }
+  return `${clean}${suffix}`;
 }
 
 /**
@@ -38,11 +76,28 @@ export interface LiveSttPlannerProviderOptions {
  * `http://127.0.0.1:8000` or `http://127.0.0.1:8000/v1` without doubling `/v1`.
  */
 export function liveSttV1Url(baseUrl: string, suffix: string): string {
-  let clean = baseUrl.trim().replace(/\/+$/, '');
-  if (clean.endsWith('/v1')) {
-    clean = clean.slice(0, -'/v1'.length);
-  }
-  return `${clean}/v1${suffix}`;
+  return liveSttOriginUrl(baseUrl, `/v1${suffix}`);
+}
+
+function defaultProbeTcpReachable(
+  host: string,
+  port: number,
+  timeoutMs: number,
+): Promise<LiveSttGrpcReachabilityProbeResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = net.createConnection({ host, port });
+    const finish = (result: LiveSttGrpcReachabilityProbeResult): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish({ reachable: true }));
+    socket.once('timeout', () => finish({ reachable: false, error: 'connection timed out' }));
+    socket.once('error', (err) => finish({ reachable: false, error: err.message }));
+  });
 }
 
 function summarizeLiveSttError(status: number, bodyText: string): string {
@@ -142,15 +197,73 @@ export class LiveSttPlannerProvider implements PlannerLlmProvider {
           ? rawSampleRate
           : undefined;
 
+      // PA-316: parse streaming & ASR metadata returned by live-stt `GET /v1/models`.
+      const isStt = capabilities.includes('stt');
+      const sttStreamingMode: SttStreamingMode | undefined =
+        isStt && typeof entry.streaming_capable === 'boolean'
+          ? entry.streaming_capable
+            ? 'live_stt_grpc'
+            : 'batch'
+          : undefined;
+      const sttHasEou = isStt && typeof entry.has_eou === 'boolean' ? entry.has_eou : undefined;
+      const sttHasPunctuation =
+        isStt && typeof entry.has_punctuation === 'boolean' ? entry.has_punctuation : undefined;
+      const sttMultilingual =
+        isStt && typeof entry.multilingual === 'boolean' ? entry.multilingual : undefined;
+
       out.push({
         id,
         ...(rawDisplayName && rawDisplayName !== id ? { displayName: rawDisplayName } : {}),
         capabilities,
         ...(sampleRateHz !== undefined ? { sampleRateHz } : {}),
+        ...(sttStreamingMode !== undefined ? { sttStreamingMode } : {}),
+        ...(sttHasEou !== undefined ? { sttHasEou } : {}),
+        ...(sttHasPunctuation !== undefined ? { sttHasPunctuation } : {}),
+        ...(sttMultilingual !== undefined ? { sttMultilingual } : {}),
       });
     }
 
     return out;
+  }
+
+  /**
+   * PA-316: Best-effort probe of `GET /api/config` on a `live-stt` server to
+   * discover its configured `grpc_port`. Non-fatal if absent or unreachable.
+   */
+  async probeConfig(): Promise<LiveSttConfigProbeResult> {
+    const fetchImpl = this.opts.fetchImpl ?? fetch;
+    const url = liveSttOriginUrl(this.opts.baseUrl, '/api/config');
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: this.authHeaders({ accept: 'application/json' }),
+        signal: AbortSignal.timeout(CONFIG_PROBE_TIMEOUT_MS),
+      });
+      if (!res.ok) return { grpcPort: null };
+      const parsed = (await res.json()) as {
+        grpc_port?: unknown;
+        grpcPort?: unknown;
+        grpc?: { port?: unknown };
+      } | null;
+      const rawPort = parsed?.grpc_port ?? parsed?.grpcPort ?? parsed?.grpc?.port;
+      if (
+        typeof rawPort === 'number' &&
+        Number.isInteger(rawPort) &&
+        rawPort >= 1 &&
+        rawPort <= 65535
+      ) {
+        return { grpcPort: rawPort };
+      }
+      if (typeof rawPort === 'string' && /^\d+$/.test(rawPort.trim())) {
+        const parsedPort = Number(rawPort.trim());
+        if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+          return { grpcPort: parsedPort };
+        }
+      }
+      return { grpcPort: null };
+    } catch {
+      return { grpcPort: null };
+    }
   }
 
   async listModels(): Promise<string[]> {
@@ -183,7 +296,7 @@ export class LiveSttPlannerProvider implements PlannerLlmProvider {
       return this.testTts(model, startedAt, opts?.sampleRateHz);
     }
     if (caps.includes('stt')) {
-      return this.testStt(model, startedAt);
+      return this.testStt(model, startedAt, opts?.sttStreamingMode);
     }
     if (caps.includes('tts')) {
       return this.testTts(model, startedAt, opts?.sampleRateHz);
@@ -195,7 +308,45 @@ export class LiveSttPlannerProvider implements PlannerLlmProvider {
     };
   }
 
-  private async testStt(model: string, startedAt: number): Promise<PlannerLlmTestResult> {
+  private async probeGrpcIndicator(): Promise<
+    Pick<PlannerLlmTestResult, 'grpcReachable' | 'grpcAddress' | 'grpcMessage'>
+  > {
+    const discoveredPort = this.opts.grpcUrl?.trim() ? null : (await this.probeConfig()).grpcPort;
+    const grpcAddress = deriveLiveSttGrpcAddress(
+      this.opts.baseUrl,
+      this.opts.grpcUrl,
+      discoveredPort,
+    );
+    if (!grpcAddress) {
+      return {
+        grpcReachable: false,
+        grpcMessage: 'gRPC address could not be derived from provider URL',
+      };
+    }
+    const hostPort = parseLiveSttGrpcHostPort(grpcAddress);
+    if (!hostPort) {
+      return {
+        grpcReachable: false,
+        grpcAddress,
+        grpcMessage: `Invalid gRPC address "${grpcAddress}"`,
+      };
+    }
+    const probeFn = this.opts.probeGrpcReachable ?? defaultProbeTcpReachable;
+    const probe = await probeFn(hostPort.host, hostPort.port, GRPC_PROBE_TIMEOUT_MS);
+    return {
+      grpcReachable: probe.reachable,
+      grpcAddress,
+      grpcMessage: probe.reachable
+        ? `gRPC reachable at ${grpcAddress}`
+        : `gRPC unreachable at ${grpcAddress}${probe.error ? `: ${probe.error}` : ''}`,
+    };
+  }
+
+  private async testStt(
+    model: string,
+    startedAt: number,
+    sttStreamingMode?: SttStreamingMode | null,
+  ): Promise<PlannerLlmTestResult> {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
     const url = liveSttV1Url(this.opts.baseUrl, '/audio/transcriptions');
     const wav = pcm16ToWav(getTestUtterancePcm16());
@@ -206,6 +357,14 @@ export class LiveSttPlannerProvider implements PlannerLlmProvider {
       form.append('model', model.trim());
     }
 
+    const withGrpcIndicator = async (
+      result: PlannerLlmTestResult,
+    ): Promise<PlannerLlmTestResult> => {
+      if (sttStreamingMode !== 'live_stt_grpc') return result;
+      const grpc = await this.probeGrpcIndicator();
+      return { ...result, ...grpc };
+    };
+
     let res: Response;
     try {
       res = await fetchImpl(url, {
@@ -215,48 +374,48 @@ export class LiveSttPlannerProvider implements PlannerLlmProvider {
         signal: AbortSignal.timeout(AUDIO_TEST_TIMEOUT_MS),
       });
     } catch (err) {
-      return {
+      return withGrpcIndicator({
         ok: false,
         message: `Could not reach live-stt transcription endpoint: ${(err as Error).message}`,
         latencyMs: Date.now() - startedAt,
-      };
+      });
     }
 
     const bodyText = await res.text().catch(() => '');
     if (!res.ok) {
-      return {
+      return withGrpcIndicator({
         ok: false,
         message: summarizeLiveSttError(res.status, bodyText),
         latencyMs: Date.now() - startedAt,
-      };
+      });
     }
 
     let parsed: unknown;
     try {
       parsed = bodyText ? JSON.parse(bodyText) : {};
     } catch {
-      return {
+      return withGrpcIndicator({
         ok: false,
         message: 'live-stt transcription endpoint returned an unreadable response.',
         latencyMs: Date.now() - startedAt,
-      };
+      });
     }
 
     const transcript = (parsed as { text?: unknown })?.text;
     if (typeof transcript !== 'string') {
-      return {
+      return withGrpcIndicator({
         ok: false,
         message: 'live-stt transcription response was missing a transcript.',
         latencyMs: Date.now() - startedAt,
-      };
+      });
     }
 
     const trimmed = transcript.trim();
-    return {
+    return withGrpcIndicator({
       ok: true,
       message: trimmed ? `Transcribed: "${trimmed.slice(0, 180)}"` : '(empty transcript)',
       latencyMs: Date.now() - startedAt,
-    };
+    });
   }
 
   private async testTts(

@@ -105,6 +105,7 @@ import { VaultTagsView } from '../components/VaultTagsView.js';
 import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
+import { useNoteDictation } from '../notes/useNoteDictation.js';
 import {
   breakoutDocumentTitle,
   breakoutHostSegment,
@@ -1001,6 +1002,8 @@ export function NotesVaultPage({
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cmEditorRef = useRef<CodeMirrorNoteEditorHandle | null>(null);
+  // PA-318: Ref to cleanly stop & flush active note dictation before leaving a note or switching to Read mode.
+  const stopNoteDictationRef = useRef<() => Promise<void>>(async () => {});
 
   // PA-283: Desktop Live/Source CodeMirror annotation resolution, selection bar, and batched anchor write-back.
   const [editorAnnotationResolution, setEditorAnnotationResolution] =
@@ -2102,6 +2105,8 @@ export function NotesVaultPage({
    */
   const guardBeforeLeavingNote = useCallback(
     async (title: string, proceed: () => void | Promise<void>): Promise<boolean> => {
+      // PA-318: Flush any active hands-free dictation before checking unsaved drafts or navigating away.
+      await stopNoteDictationRef.current();
       const decision = decideLeaveNoteAction(currentUnsavedSnapshot());
       if (decision.kind === 'proceed') {
         await proceed();
@@ -3299,6 +3304,8 @@ export function NotesVaultPage({
       const fromKeyboard = opts?.fromKeyboard === true;
 
       if (nextMode === 'read') {
+        // PA-318: Flush any trailing dictated words before saving and switching back to Read mode.
+        await stopNoteDictationRef.current();
         cancelDebounce();
         if (draftRef.current !== savedContentRef.current) {
           const ok = await runSave();
@@ -6675,6 +6682,53 @@ export function NotesVaultPage({
   showNoteToolbarRef.current = showNoteToolbar;
   const canReplaceNote = Boolean(showNoteToolbar && doc && isEditableNotePath(doc.path));
   canReplaceNoteRef.current = canReplaceNote;
+  const dictationVaultNoteNames = useMemo(
+    () => indexNotes.map((n) => n.title || n.path),
+    [indexNotes],
+  );
+  const dictationVaultTags = useMemo(
+    () => vaultTags.map((t) => t.tag),
+    [vaultTags],
+  );
+  const noteDictation = useNoteDictation({
+    api,
+    endpoint,
+    vaultId,
+    vaultCleanupOverride: vault?.noteDictationCleanupMode ?? 'inherit',
+    notePath: doc?.path ?? null,
+    noteName: doc?.name ?? '',
+    isEditable: canReplaceNote,
+    isDesktop,
+    mode,
+    isSplitActive,
+    draftRef,
+    outlineHeadings,
+    activeHeadingId,
+    vaultNoteNames: dictationVaultNoteNames,
+    vaultTags: dictationVaultTags,
+    cmEditorRef,
+    textareaRef: editorTextareaRef,
+    onDraftChange: handleDraftChange,
+    onSwitchToLiveMode: (target) => {
+      const activeDocPath = activePathRef.current;
+      if (!activeDocPath) return;
+      const nextEditMode: NoteViewMode = isDesktopRef.current ? 'live' : 'source';
+      setPendingModeRestore({
+        seq: ++modeRestoreSeqRef.current,
+        notePath: activeDocPath,
+        anchor: {
+          line: target.lineNumber,
+          offsetPx: 16,
+          atTop: target.lineNumber <= 1,
+        },
+        selection: { anchor: target.offset, head: target.offset },
+        restoreFocus: true,
+      });
+      lastEditModeRef.current = nextEditMode;
+      setMode(nextEditMode);
+    },
+  });
+  stopNoteDictationRef.current = noteDictation.stopDictation;
   const showStatusBar = inkBreakout
     ? Boolean(notePath || watcherStatus)
     : !(breakout && isDesktop && breakoutLayout.zen) &&
@@ -7955,6 +8009,7 @@ export function NotesVaultPage({
                     ? () => setTextStickerTrayOpen((v) => !v)
                     : undefined
                 }
+                dictation={noteDictation.toolbarProps}
               />
             )}
             {doc && !isInkNotebookPath(doc.path) && (
@@ -8819,6 +8874,7 @@ export function NotesVaultPage({
                       onDeleteAnnotation={(ann) => void noteAnnotations.deleteAnnotation(ann)}
                       onOpenInkAnnotationInReadMode={handleOpenInkInReadMode}
                       buildRenderedPlainTextIndex={buildRenderedPlainTextIndex}
+                      onEditorReady={noteDictation.notifyEditorReady}
                     />
                   </Suspense>
                   <AnnotationSelectionBar

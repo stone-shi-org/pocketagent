@@ -484,6 +484,7 @@ export class NotesVaultService {
       autoApproveEdits: ws.autoApproveEdits,
       handwritingRecognitionEnabled: Boolean(ws.handwritingRecognitionEnabled),
       noteAutocompleteMode: ws.noteAutocompleteMode ?? 'inherit',
+      noteDictationCleanupMode: ws.noteDictationCleanupMode ?? 'inherit',
       inboxDir: ws.inboxDir,
       versionStoreAvailable: ws.versionStoreAvailable ?? true,
       defaultWorktreeMode: 'none',
@@ -787,6 +788,9 @@ export class NotesVaultService {
           : {}),
         ...(patch.noteAutocompleteMode !== undefined
           ? { noteAutocompleteMode: patch.noteAutocompleteMode }
+          : {}),
+        ...(patch.noteDictationCleanupMode !== undefined
+          ? { noteDictationCleanupMode: patch.noteDictationCleanupMode }
           : {}),
         ...(patch.inboxDir !== undefined ? { inboxDir: patch.inboxDir } : {}),
       },

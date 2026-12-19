@@ -25,6 +25,13 @@
 export interface VoiceOwnerState {
   active: boolean;
   embedded: boolean;
+  /**
+   * PA-318: When `true`, this entry claims exclusive voice/microphone priority
+   * across ALL keys (e.g. hands-free Notes dictation pausing any active
+   * `AgentPane` / `PlannerChatPane` live-listen session). Cleared on release,
+   * update to `exclusive: false`, or `preemptExclusive()`.
+   */
+  exclusive?: boolean;
 }
 
 export interface VoiceOwnerWindowState {
@@ -53,6 +60,8 @@ export interface VoiceSyncEntrySnapshot {
   id: string;
   active: boolean;
   embedded: boolean;
+  exclusive?: boolean;
+  exclusiveSeq?: number;
 }
 
 export type VoiceSyncMessage =
@@ -62,6 +71,11 @@ export type VoiceSyncMessage =
       windowState: VoiceOwnerWindowState;
       entries: VoiceSyncEntrySnapshot[];
       requestPeers?: boolean;
+    }
+  | {
+      type: 'preempt';
+      windowId: string;
+      seq: number;
     }
   | {
       type: 'bye';
@@ -157,7 +171,7 @@ function createBrowserBroadcastTransport(): VoiceSyncTransport | null {
         const onMessage = (event: MessageEvent): void => {
           const data = event.data as VoiceSyncMessage | null | undefined;
           if (!data || typeof data !== 'object') return;
-          if (data.type !== 'state' && data.type !== 'bye') return;
+          if (data.type !== 'state' && data.type !== 'bye' && data.type !== 'preempt') return;
           if (typeof data.windowId !== 'string' || !data.windowId) return;
           listener(data);
         };
@@ -203,6 +217,8 @@ function readBrowserWindowState(now: number): VoiceOwnerWindowState {
 
 interface InternalEntry extends VoiceOwnerState {
   id: string;
+  exclusive: boolean;
+  exclusiveSeq: number;
   onChange: () => void;
 }
 
@@ -223,6 +239,8 @@ export class VoiceOwnershipRegistry {
   private readonly peerTtlMs: number;
   private readonly windowState: VoiceOwnerWindowState;
   private maxSeenActivityAt = 0;
+  private exclusiveEpoch = 0;
+  private lastPreemptSeq = 0;
   private seq = 0;
 
   private activeTransport: VoiceSyncTransport | null = null;
@@ -296,21 +314,57 @@ export class VoiceOwnershipRegistry {
     if (this.remoteWindows.size === 0) return;
     const cutoff = this.now() - this.peerTtlMs;
     const affectedKeys = new Set<string>();
+    let hadExclusive = false;
     for (const [peerId, record] of this.remoteWindows) {
       if (record.seenAt < cutoff) {
-        for (const e of record.entries) affectedKeys.add(e.key);
+        for (const e of record.entries) {
+          affectedKeys.add(e.key);
+          if (e.exclusive) hadExclusive = true;
+        }
         this.remoteWindows.delete(peerId);
       }
+    }
+    if (hadExclusive) {
+      this.notifyAllKeys();
+      return;
     }
     for (const key of affectedKeys) {
       this.notifyAll(key);
     }
   }
 
+  /**
+   * PA-318: Preempts any active exclusive voice claim (e.g. when a user starts
+   * live-listen or Gemini Live in `AgentPane` / `PlannerChatPane`, yielding an
+   * active Notes dictation session in this window or a peer window).
+   */
+  preemptExclusive(): void {
+    const nextSeq = Math.max(this.lastPreemptSeq, this.exclusiveEpoch) + 1;
+    this.lastPreemptSeq = nextSeq;
+    this.exclusiveEpoch = nextSeq;
+    if (this.activeTransport) {
+      this.activeTransport.post({
+        type: 'preempt',
+        windowId: this.windowId,
+        seq: nextSeq,
+      });
+    }
+    this.notifyAllKeys();
+  }
+
   register(key: string, initial: VoiceOwnerState, onChange: () => void): VoiceOwnerHandle {
     const wasEmpty = this.totalLocalEntryCount() === 0;
     const id = `${this.windowId}:vo_${++this.seq}`;
-    const entry: InternalEntry = { id, active: initial.active, embedded: initial.embedded, onChange };
+    const isExclusive = Boolean(initial.exclusive);
+    const exclusiveSeq = isExclusive ? this.nextExclusiveSeq() : 0;
+    const entry: InternalEntry = {
+      id,
+      active: initial.active,
+      embedded: initial.embedded,
+      exclusive: isExclusive,
+      exclusiveSeq,
+      onChange,
+    };
     let list = this.groups.get(key);
     if (!list) {
       list = [];
@@ -325,24 +379,53 @@ export class VoiceOwnershipRegistry {
       this.touchActivity();
     }
     this.broadcastState(wasEmpty);
-    this.notifyPeers(key, id);
+    if (isExclusive) {
+      this.notifyAllKeysExcept(id);
+    } else {
+      this.notifyPeers(key, id);
+    }
 
     let released = false;
     return {
       update: (next) => {
         if (released) return;
-        if (entry.active === next.active && entry.embedded === next.embedded) return;
+        const nextExclusive = next.exclusive !== undefined ? Boolean(next.exclusive) : entry.exclusive;
+        if (
+          entry.active === next.active &&
+          entry.embedded === next.embedded &&
+          entry.exclusive === nextExclusive
+        ) {
+          return;
+        }
+        const wasExclusive = entry.exclusive;
         const becameActive = next.active && !entry.active;
         entry.active = next.active;
         entry.embedded = next.embedded;
+        entry.exclusive = nextExclusive;
+        if (nextExclusive && (!wasExclusive || becameActive || entry.exclusiveSeq <= this.lastPreemptSeq)) {
+          entry.exclusiveSeq = this.nextExclusiveSeq();
+        } else if (!nextExclusive) {
+          entry.exclusiveSeq = 0;
+        }
         if (becameActive && this.windowState.visible && this.hasCrossWindowSync()) {
           this.touchActivity();
         }
         this.broadcastState(false);
-        this.notifyAll(key);
+        if (wasExclusive || nextExclusive) {
+          this.notifyAllKeys();
+        } else {
+          this.notifyAll(key);
+        }
       },
       ownsVoice: () => {
         if (released) return false;
+        const exclusiveWinner = this.activeExclusiveOwnerId();
+        if (exclusiveWinner !== null) {
+          return exclusiveWinner === id;
+        }
+        if (entry.exclusive && entry.exclusiveSeq <= this.lastPreemptSeq) {
+          return false;
+        }
         const combined = this.combinedEntriesForKey(key);
         if (combined.length === 0) return false;
         return resolveVoiceOwnerId(combined) === id;
@@ -350,6 +433,7 @@ export class VoiceOwnershipRegistry {
       release: () => {
         if (released) return;
         released = true;
+        const wasExclusive = entry.exclusive;
         const current = this.groups.get(key);
         if (!current) return;
         const nextList = current.filter((item) => item.id !== id);
@@ -359,7 +443,9 @@ export class VoiceOwnershipRegistry {
           this.groups.set(key, nextList);
         }
         this.broadcastState(false);
-        if (nextList.length > 0) {
+        if (wasExclusive) {
+          this.notifyAllKeys();
+        } else if (nextList.length > 0) {
           this.notifyAll(key);
         }
         if (this.totalLocalEntryCount() === 0) {
@@ -367,6 +453,72 @@ export class VoiceOwnershipRegistry {
         }
       },
     };
+  }
+
+  private nextExclusiveSeq(): number {
+    const next = Math.max(this.exclusiveEpoch, this.lastPreemptSeq) + 1;
+    this.exclusiveEpoch = next;
+    return next;
+  }
+
+  private activeExclusiveOwnerId(): string | null {
+    type Candidate = { entry: VoiceOwnerEntry; seq: number };
+    const candidates: Candidate[] = [];
+    for (const list of this.groups.values()) {
+      for (const item of list) {
+        if (!item.exclusive || item.exclusiveSeq <= this.lastPreemptSeq) continue;
+        if (item.embedded && !item.active) continue;
+        candidates.push({
+          seq: item.exclusiveSeq,
+          entry: {
+            id: item.id,
+            active: item.active,
+            embedded: item.embedded,
+            windowId: this.windowId,
+            windowVisible: this.windowState.visible,
+            windowFocused: this.windowState.focused,
+            windowLastActiveAt: this.windowState.lastActiveAt,
+          },
+        });
+      }
+    }
+    if (this.remoteWindows.size > 0) {
+      const cutoff = this.now() - this.peerTtlMs;
+      for (const [peerId, record] of this.remoteWindows) {
+        if (record.seenAt < cutoff) continue;
+        for (const item of record.entries) {
+          const seq = item.exclusiveSeq ?? 0;
+          if (!item.exclusive || seq <= this.lastPreemptSeq) continue;
+          if (item.embedded && !item.active) continue;
+          candidates.push({
+            seq,
+            entry: {
+              id: item.id,
+              active: item.active,
+              embedded: item.embedded,
+              windowId: peerId,
+              windowVisible: record.windowState.visible,
+              windowFocused: record.windowState.focused,
+              windowLastActiveAt: record.windowState.lastActiveAt,
+            },
+          });
+        }
+      }
+    }
+    if (candidates.length === 0) return null;
+    let best = candidates[0]!;
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      if (cand.seq !== best.seq) {
+        if (cand.seq > best.seq) best = cand;
+        continue;
+      }
+      const cmp = compareVoiceOwnerEntries(cand.entry, best.entry);
+      if (cmp < 0 || (cmp === 0 && cand.entry.id < best.entry.id)) {
+        best = cand;
+      }
+    }
+    return best.entry.id;
   }
 
   private hasCrossWindowSync(): boolean {
@@ -436,7 +588,13 @@ export class VoiceOwnershipRegistry {
     const out: VoiceSyncEntrySnapshot[] = [];
     for (const [key, list] of this.groups) {
       for (const item of list) {
-        out.push({ key, id: item.id, active: item.active, embedded: item.embedded });
+        out.push({
+          key,
+          id: item.id,
+          active: item.active,
+          embedded: item.embedded,
+          ...(item.exclusive ? { exclusive: true, exclusiveSeq: item.exclusiveSeq } : {}),
+        });
       }
     }
     return out;
@@ -536,10 +694,22 @@ export class VoiceOwnershipRegistry {
   private handleSyncMessage(msg: VoiceSyncMessage): void {
     if (msg.windowId === this.windowId) return;
 
+    if (msg.type === 'preempt') {
+      const seq = Number.isFinite(msg.seq) ? msg.seq : this.exclusiveEpoch + 1;
+      this.lastPreemptSeq = Math.max(this.lastPreemptSeq, seq);
+      this.exclusiveEpoch = Math.max(this.exclusiveEpoch, seq);
+      this.notifyAllKeys();
+      return;
+    }
+
     if (msg.type === 'bye') {
       const existing = this.remoteWindows.get(msg.windowId);
       if (!existing) return;
       this.remoteWindows.delete(msg.windowId);
+      if (existing.entries.some((e) => e.exclusive)) {
+        this.notifyAllKeys();
+        return;
+      }
       const affected = new Set(existing.entries.map((e) => e.key));
       for (const key of affected) this.notifyAll(key);
       return;
@@ -547,10 +717,22 @@ export class VoiceOwnershipRegistry {
 
     const prev = this.remoteWindows.get(msg.windowId);
     const affected = new Set<string>();
+    let touchesExclusive = false;
     if (prev) {
-      for (const e of prev.entries) affected.add(e.key);
+      for (const e of prev.entries) {
+        affected.add(e.key);
+        if (e.exclusive) touchesExclusive = true;
+      }
     }
-    for (const e of msg.entries) affected.add(e.key);
+    for (const e of msg.entries) {
+      affected.add(e.key);
+      if (e.exclusive) {
+        touchesExclusive = true;
+        if (typeof e.exclusiveSeq === 'number' && Number.isFinite(e.exclusiveSeq)) {
+          this.exclusiveEpoch = Math.max(this.exclusiveEpoch, e.exclusiveSeq);
+        }
+      }
+    }
 
     if (Number.isFinite(msg.windowState.lastActiveAt)) {
       this.maxSeenActivityAt = Math.max(this.maxSeenActivityAt, msg.windowState.lastActiveAt);
@@ -574,8 +756,21 @@ export class VoiceOwnershipRegistry {
       this.broadcastState(false);
     }
 
+    if (touchesExclusive) {
+      this.notifyAllKeys();
+      return;
+    }
+
     for (const key of affected) {
       this.notifyAll(key);
+    }
+  }
+
+  private notifyAllKeysExcept(exceptId: string): void {
+    for (const list of this.groups.values()) {
+      for (const item of [...list]) {
+        if (item.id !== exceptId) item.onChange();
+      }
     }
   }
 

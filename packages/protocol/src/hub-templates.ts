@@ -328,6 +328,8 @@ export const PlannerProviderTemplatePayload = z.object({
   /** PA-147 / PA-154 / PA-155 / PA-305: API-key, audio/image, and subscription providers. */
   kind: PlannerProviderKind.optional().default('openai-compatible'),
   baseUrl: BASE_URL,
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'`. */
+  grpcUrl: z.string().max(2048).nullable().optional(),
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   allowUnattended: z.boolean().optional().default(false),
   models: z.array(PlannerProviderTemplateModel).max(50),

@@ -68,6 +68,27 @@ import {
   setAutocompleteDataEffect,
 } from '../notes/cm-autocomplete.js';
 import {
+  applyNoteDictationCleanupReplacements,
+  clearAllNoteDictationPendingMarks,
+  clearNoteDictationSpans,
+  getDictatedSpans,
+  getNoteDictationState,
+  getPendingDictatedSpans,
+  getUncleanedDictatedSpans,
+  insertNoteDictationCommit,
+  insertNoteDictationDelta,
+  noteDictationExtension,
+  registerNoteDictationCleanupRanges,
+  setNoteDictationMarkPending,
+  setNoteDictationPartial,
+  startNoteDictation,
+  stopNoteDictation,
+  undoNoteDictationCleanup,
+  unregisterNoteDictationCleanupRanges,
+  type DictatedSpan,
+} from '../notes/cm-dictation.js';
+import type { DictationCleanupEditorBridge } from '../notes/dictation-cleanup.js';
+import {
   NOTE_INLINE_COMPLETION_INDEX_DEBOUNCE_MS,
   createNoteLocalIndexCache,
   noteInlineCompletionExtension,
@@ -164,6 +185,28 @@ export interface CodeMirrorNoteEditorHandle {
   getAnnotationRect: (annId: string) => AnchoredRect | null;
   /** PA-283: Collapses selection / dismisses the editor selection bar after an action. */
   clearSelectionBar: () => void;
+  /** PA-318 / PA-319: Pins the dictation insertion anchor at `anchor` (or current cursor) and activates dictation decorations. */
+  startDictation: (anchor?: number, opts?: { markPendingCleanup?: boolean }) => number | null;
+  /** PA-318: Stops dictation decorations & clears any partial preview while retaining tracked spans for PA-319. */
+  stopDictation: () => void;
+  /** PA-318: Inserts a zero-separator `live_stt_grpc` delta fragment at the dictation anchor. */
+  appendDictationDelta: (text: string) => boolean;
+  /** PA-318: Inserts a finalized `commit` utterance at the dictation anchor via `mergeDictatedText`. */
+  appendDictationCommit: (text: string) => boolean;
+  /** PA-318: Updates the inline muted partial preview widget at the dictation anchor. */
+  setDictationPartial: (text: string) => void;
+  /** PA-319: Toggles whether newly dictated spans receive `'live'` pending-cleanup marks. */
+  setDictationMarkPending: (markPendingCleanup: boolean) => void;
+  /** PA-318 / PA-319: Returns tracked dictated character ranges and their `userEdited` flags. */
+  getDictatedSpans: () => readonly DictatedSpan[];
+  /** PA-318 / PA-319: Clears tracked dictated spans after cleanup. */
+  clearDictatedSpans: () => void;
+  /** PA-319: Returns an edit-safe bridge for `NoteDictationCleanupController`. */
+  getDictationCleanupBridge: () => DictationCleanupEditorBridge | null;
+  /** PA-319: Undoes the most recent isolated LLM cleanup transaction in CM6 history. */
+  undoDictationCleanup: () => boolean;
+  /** PA-318: Reads up to `maxChars` preceding the dictation anchor for Whisper continuity prompts. */
+  getDictationContextTail: (maxChars?: number) => string;
 }
 
 export interface CodeMirrorNoteEditorProps {
@@ -235,6 +278,8 @@ export interface CodeMirrorNoteEditorProps {
   buildRenderedPlainTextIndex?: (markdown: string) => PlainTextIndex | null;
   /** PA-311: Per-vault override for opt-in model-backed inline note autocomplete (`'inherit'` by default). */
   vaultNoteAutocompleteMode?: VaultNoteAutocompleteOverride;
+  /** PA-318: Fired after the CM6 `EditorView` is mounted or reset for `notePath` (handles lazy Suspense mount). */
+  onEditorReady?: (notePath: string) => void;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -844,6 +889,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             entries: p.entries,
             sourcePath: p.notePath,
           }),
+          noteDictationExtension(),
           noteInlineCompletionExtension({
             enabled: inlineCompletionEnabledRef.current,
             sources: initialInlineSources,
@@ -1120,6 +1166,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           curProps.onRestoreApplied?.(restore.seq);
         }
         scheduleReportTopLine(viewRef.current);
+        curProps.onEditorReady?.(curProps.notePath);
       } else if (mountedNotePathRef.current !== props.notePath) {
         cancelRestoreRefineRef.current?.();
         cancelRestoreRefineRef.current = null;
@@ -1138,6 +1185,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
           curProps.onRestoreApplied?.(restore.seq);
         }
         scheduleReportTopLine(viewRef.current);
+        curProps.onEditorReady?.(curProps.notePath);
       }
     }, [props.notePath]);
 
@@ -1664,6 +1712,99 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
             const head = view.state.selection.main.to;
             view.dispatch({ selection: { anchor: head } });
           }
+        },
+        startDictation: (anchor, opts) => {
+          const view = viewRef.current;
+          if (!view) return null;
+          const pinned = startNoteDictation(view, {
+            ...(anchor !== undefined ? { anchor } : {}),
+            ...(opts?.markPendingCleanup !== undefined
+              ? { markPendingCleanup: opts.markPendingCleanup }
+              : {}),
+          });
+          if (anchor !== undefined) {
+            view.dispatch({
+              selection: EditorSelection.cursor(pinned),
+              effects: EditorView.scrollIntoView(pinned, { y: 'center' }),
+            });
+          } else {
+            view.dispatch({
+              effects: EditorView.scrollIntoView(pinned, { y: 'nearest' }),
+            });
+          }
+          return pinned;
+        },
+        stopDictation: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          stopNoteDictation(view);
+        },
+        appendDictationDelta: (text) => {
+          const view = viewRef.current;
+          if (!view) return false;
+          return insertNoteDictationDelta(view, text);
+        },
+        appendDictationCommit: (text) => {
+          const view = viewRef.current;
+          if (!view) return false;
+          return insertNoteDictationCommit(view, text);
+        },
+        setDictationPartial: (text) => {
+          const view = viewRef.current;
+          if (!view) return;
+          setNoteDictationPartial(view, text);
+        },
+        setDictationMarkPending: (markPendingCleanup) => {
+          const view = viewRef.current;
+          if (!view) return;
+          setNoteDictationMarkPending(view, markPendingCleanup);
+        },
+        getDictatedSpans: () => {
+          const view = viewRef.current;
+          return view ? getDictatedSpans(view.state) : [];
+        },
+        clearDictatedSpans: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          clearNoteDictationSpans(view);
+        },
+        getDictationCleanupBridge: () => {
+          const view = viewRef.current;
+          if (!view) return null;
+          return {
+            getDocText: () => viewRef.current?.state.doc.toString() ?? '',
+            getUncleanedSpans: () =>
+              viewRef.current ? getUncleanedDictatedSpans(viewRef.current.state) : [],
+            getPendingSpans: () =>
+              viewRef.current ? getPendingDictatedSpans(viewRef.current.state) : [],
+            registerCleanupRanges: (ranges) => {
+              if (viewRef.current) registerNoteDictationCleanupRanges(viewRef.current, ranges);
+            },
+            unregisterCleanupRanges: (tokens) => {
+              if (viewRef.current) unregisterNoteDictationCleanupRanges(viewRef.current, tokens);
+            },
+            applyCleanupReplacements: (replacements) =>
+              viewRef.current
+                ? applyNoteDictationCleanupReplacements(viewRef.current, replacements)
+                : { appliedCount: 0, discardedCount: replacements.length, unchangedCount: 0 },
+            clearAllPendingMarks: () => {
+              if (viewRef.current) clearAllNoteDictationPendingMarks(viewRef.current);
+            },
+          };
+        },
+        undoDictationCleanup: () => {
+          const view = viewRef.current;
+          if (!view) return false;
+          return undoNoteDictationCleanup(view);
+        },
+        getDictationContextTail: (maxChars = 200) => {
+          const view = viewRef.current;
+          if (!view) return '';
+          const dState = getNoteDictationState(view.state);
+          const anchor = dState?.anchor ?? view.state.selection.main.head;
+          const end = Math.max(0, Math.min(anchor, view.state.doc.length));
+          const start = Math.max(0, end - Math.max(0, maxChars));
+          return view.state.doc.sliceString(start, end);
         },
       }),
       [],

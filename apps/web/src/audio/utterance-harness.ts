@@ -3,8 +3,10 @@
  * `apps/extension`, and `apps/server` share the exact same utterance harness.
  */
 export {
+  judgeDictationUtterance,
   judgeUtterance,
   normalizeUtterance,
+  type DictationJudgement,
   type HarnessInput,
   type UtteranceJudgement,
   type UtteranceVerdict,

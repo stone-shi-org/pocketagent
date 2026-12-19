@@ -204,22 +204,26 @@ export class LiveListenController {
     }
   }
 
-  private emitUtterance(): void {
+  private emitUtterance(forced = false): void {
     const nativeSampleRate = this.context?.sampleRate ?? TARGET_SAMPLE_RATE;
     const totalLength = this.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    if (totalLength === 0) {
+      this.chunks = [];
+      return;
+    }
     const merged = new Float32Array(totalLength);
     let offset = 0;
     for (const chunk of this.chunks) {
       merged.set(chunk, offset);
       offset += chunk.length;
     }
-    const durationMs = performance.now() - this.speechStartedAtMs;
+    const durationMs = Math.max(0, performance.now() - this.speechStartedAtMs);
     // The endpointer's own measurement, which excludes the hangover it just
     // waited out — see `SpeechEndpointer.lastVoicedMs`. `durationMs` above
     // describes the buffer being uploaded (hangover included, which is
     // harmless to transcribe); this describes the speech inside it, and is
     // the only one of the two a words-per-second check can use.
-    const voicedMs = this.endpointer.lastVoicedMs();
+    const voicedMs = forced ? null : this.endpointer.lastVoicedMs();
     this.chunks = [];
 
     const resampled = resampleLinear(merged, nativeSampleRate, TARGET_SAMPLE_RATE);
@@ -229,6 +233,18 @@ export class LiveListenController {
       durationMs,
       ...(voicedMs !== null ? { voicedMs } : {}),
     });
+  }
+
+  /**
+   * PA-318: Emits any currently buffered speech chunk immediately (e.g. when
+   * stopping hands-free note dictation mid-sentence before `hangoverMs`
+   * expires) so trailing words are not discarded on manual Stop.
+   */
+  flush(): boolean {
+    if (this.chunks.length === 0) return false;
+    this.emitUtterance(true);
+    this.endpointer.reset();
+    return true;
   }
 
   /**

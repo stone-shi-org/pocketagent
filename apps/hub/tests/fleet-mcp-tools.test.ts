@@ -694,6 +694,27 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(badNoteAutocompleteContextLevel.isError).toBe(true);
     expect(badNoteAutocompleteContextLevel.text).toContain('noteAutocompleteContextLevel');
 
+    const badNoteDictationModel = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { noteDictationSttModelId: 'mod-stt-1' },
+    });
+    expect(badNoteDictationModel.isError).toBe(true);
+    expect(badNoteDictationModel.text).toContain('noteDictationSttModelId');
+
+    const badNoteDictationLanguage = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { noteDictationLanguage: 'en-US' },
+    });
+    expect(badNoteDictationLanguage.isError).toBe(true);
+    expect(badNoteDictationLanguage.text).toContain('noteDictationLanguage');
+
+    const badNoteDictationCleanupMode = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { noteDictationCleanupMode: 'live' },
+    });
+    expect(badNoteDictationCleanupMode.isError).toBe(true);
+    expect(badNoteDictationCleanupMode.text).toContain('noteDictationCleanupMode');
+
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',
       id: 'any-id',

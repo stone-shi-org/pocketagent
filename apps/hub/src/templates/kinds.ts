@@ -424,6 +424,7 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
         label: p.label,
         kind: p.kind,
         baseUrl: p.baseUrl,
+        ...(p.grpcUrl !== undefined ? { grpcUrl: p.grpcUrl } : {}),
         ...(sendEndpoints ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
@@ -431,6 +432,7 @@ export function planFor(spec: HubTemplatePayload, secrets: FilledSecrets): Provi
       const updateBody: Record<string, unknown> = {
         label: p.label,
         baseUrl: p.baseUrl,
+        ...(p.grpcUrl !== undefined ? { grpcUrl: p.grpcUrl } : {}),
         ...(sendEndpoints ? { endpoints: p.endpoints } : {}),
         allowUnattended: p.allowUnattended,
         ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),

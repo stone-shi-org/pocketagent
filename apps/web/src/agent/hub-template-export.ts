@@ -108,12 +108,17 @@ export function exportPlannerModelToTemplate(m: PlannerModel): PlannerProviderTe
     ...(m.supportsPdf !== undefined ? { supportsPdf: m.supportsPdf } : {}),
     ...(m.capabilities !== undefined ? { capabilities: m.capabilities } : {}),
     ...(m.sampleRateHz !== undefined ? { sampleRateHz: m.sampleRateHz } : {}),
+    ...(m.sttStreamingMode !== undefined ? { sttStreamingMode: m.sttStreamingMode } : {}),
+    ...(m.sttHasEou !== undefined ? { sttHasEou: m.sttHasEou } : {}),
+    ...(m.sttHasPunctuation !== undefined ? { sttHasPunctuation: m.sttHasPunctuation } : {}),
+    ...(m.sttMultilingual !== undefined ? { sttMultilingual: m.sttMultilingual } : {}),
   };
 }
 
 export function exportPlannerProviderPayload(
   provider: Pick<PlannerProvider, 'id' | 'label' | 'kind' | 'baseUrl' | 'allowUnattended'> & {
     endpoints?: PlannerProvider['endpoints'];
+    grpcUrl?: PlannerProvider['grpcUrl'];
   },
   models: PlannerModel[],
   options?: {
@@ -183,6 +188,7 @@ export function exportPlannerProviderPayload(
     label: provider.label,
     kind: provider.kind,
     baseUrl,
+    ...(provider.grpcUrl ? { grpcUrl: provider.grpcUrl } : {}),
     allowUnattended: provider.allowUnattended,
     ...(provider.endpoints !== undefined && !isFixedEndpointProviderKind(provider.kind)
       ? { endpoints: provider.endpoints }

@@ -2066,6 +2066,8 @@ export function PlannerChatPane({
       } else {
         // Inside the click, so iOS lets the playback context start.
         void unlockAudioContext();
+        // PA-318: Starting Gemini Live yields any active Notes dictation session.
+        voiceOwners.preemptExclusive();
         if (geminiMode) GeminiLiveController.prime();
         // PA-98: Turn off self-made pipeline if user switches to Gemini Live
         setPipelineLiveActive(false);
@@ -2085,6 +2087,8 @@ export function PlannerChatPane({
       } else {
         // Inside the click, so iOS lets the playback context start.
         void unlockAudioContext();
+        // PA-318: Starting live-listen yields any active Notes dictation session.
+        voiceOwners.preemptExclusive();
         // PA-98: Turn off Gemini Live if user switches to self-made pipeline
         setGeminiLiveActive(false);
         if (geminiSelected && geminiAvailable) {

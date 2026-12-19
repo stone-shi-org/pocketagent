@@ -2,13 +2,17 @@ import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   OPENAI_PROVIDER_DEFAULTS,
+  effectiveSttStreamingMode,
   plannerModelHasCapability,
+  resolveLiveSttGrpcTarget,
   type PlannerProviderKind,
+  type SttStreamingMode,
 } from '@pocketagent/protocol';
 import type { Config } from '../config/index.js';
 import type { Db } from '../db/index.js';
 import { readSetting, writeSetting } from '../db/index.js';
 import {
+  PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY,
   PLANNER_VOICE_STT_MODEL_ID_KEY,
   PLANNER_VOICE_TTS_MODEL_ID_KEY,
   decryptPlannerProviderSecret,
@@ -17,15 +21,20 @@ import {
   nextPlannerModelSortOrder,
   nextPlannerProviderSortOrder,
   readPlannerModelById,
+  readPlannerModelByModelId,
+  readPlannerNoteDictationLanguage,
   readPlannerProvider,
   writePlannerVoiceSttModelId,
   writePlannerVoiceTtsModelId,
+  type PlannerModelRow,
+  type PlannerProviderRow,
 } from '../planner/store.js';
 import {
   LiveSttError,
   createLiveSttClient,
   pcm16ToWav,
   type LiveSttModelEntry,
+  type LiveSttTranscribeOptions,
   type LiveSttWord,
   type SynthesizedSpeech,
   type TranscriptionResult,
@@ -66,7 +75,11 @@ export interface ResolvedVoiceTarget {
 }
 
 export interface VoiceSttClient {
-  transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult>;
+  transcribe(
+    pcm16: Buffer,
+    modelOverride?: string | null,
+    opts?: LiveSttTranscribeOptions,
+  ): Promise<TranscriptionResult>;
 }
 
 export interface VoiceTtsClient {
@@ -198,6 +211,371 @@ export function resolveVoiceSttTarget(
   return null;
 }
 
+export interface ResolvedNoteDictationSttCapabilities {
+  hasEou: boolean | null;
+  hasPunctuation: boolean | null;
+  multilingual: boolean | null;
+}
+
+export interface ResolvedNoteDictationSttTarget extends ResolvedVoiceTarget {
+  /** Whether the model came from `noteDictationSttModelId`, inherited `voiceSttModelId`, or legacy `liveSttUrl`. */
+  selectionSource: 'note_dictation' | 'voice_stt' | 'legacy';
+  /** Full catalog model row when resolved from `planner_models`, else `null`. */
+  model: PlannerModelRow | null;
+  /** Full catalog provider row when resolved from `planner_providers`, else `null`. */
+  provider: PlannerProviderRow | null;
+  /** Effective STT transport mode (`'batch'` when unset). */
+  sttStreamingMode: SttStreamingMode;
+  /** Known STT capability hints (`null` when unknown). */
+  capabilities: ResolvedNoteDictationSttCapabilities;
+  /** Explicit provider gRPC override (`provider.grpcUrl`), if set. */
+  grpcUrl: string | null;
+  /**
+   * Effective `host:port` gRPC target (`provider.grpcUrl` -> discovered `grpc_port` -> `<baseUrl hostname>:50051`)
+   * for `live-stt` providers / `live_stt_grpc` models, or `null` otherwise (scheme stripped).
+   */
+  grpcTarget: string | null;
+  /**
+   * PA-317: Whether to dial `grpcTarget` over TLS (`grpc.credentials.createSsl()`):
+   * true when `grpcUrl` uses `grpcs://`/`https://`, or when `grpcUrl` is unset and `baseUrl` uses `https://`.
+   */
+  grpcUseTls: boolean;
+  /** Configured default dictation language (ISO-639-1 / BCP-47 tag, or `''` for auto-detect). */
+  language: string;
+}
+
+export interface ResolveNoteDictationSttOptions {
+  legacyConfig?: LegacyVoiceConfig;
+  /** Optional `grpc_port` discovered from `live-stt` `GET /api/config`. */
+  discoveredGrpcPort?: number | null;
+}
+
+/**
+ * PA-316: Best-effort in-memory cache of `grpc_port` values discovered from
+ * `live-stt` `GET /api/config`, keyed by `planner_providers.id`. Invalidated
+ * whenever a provider's URL/gRPC settings change or the provider is deleted.
+ */
+const discoveredLiveSttGrpcPorts = new Map<string, number>();
+
+export function recordDiscoveredLiveSttGrpcPort(providerId: string, grpcPort: number): void {
+  if (Number.isInteger(grpcPort) && grpcPort >= 1 && grpcPort <= 65535) {
+    discoveredLiveSttGrpcPorts.set(providerId, grpcPort);
+  }
+}
+
+export function getDiscoveredLiveSttGrpcPort(providerId: string): number | null {
+  return discoveredLiveSttGrpcPorts.get(providerId) ?? null;
+}
+
+export function clearDiscoveredLiveSttGrpcPort(providerId?: string): void {
+  if (providerId === undefined) {
+    discoveredLiveSttGrpcPorts.clear();
+  } else {
+    discoveredLiveSttGrpcPorts.delete(providerId);
+  }
+}
+
+function buildCatalogNoteDictationTarget(
+  db: Db,
+  settingsEncKey: Buffer | undefined,
+  model: PlannerModelRow,
+  selectionSource: 'note_dictation' | 'voice_stt',
+  language: string,
+  discoveredGrpcPort?: number | null,
+): ResolvedNoteDictationSttTarget | null {
+  if (!plannerModelHasCapability(model, 'stt')) return null;
+  const provider = readPlannerProvider(db, model.providerId);
+  if (!provider) return null;
+  const baseUrl = provider.baseUrl.trim() || defaultBaseUrlForVoiceProvider(provider.kind);
+  if (baseUrl.length === 0) return null;
+
+  const { apiKey, error } = decryptPlannerProviderSecret(provider, settingsEncKey);
+  const sttStreamingMode = effectiveSttStreamingMode(model.sttStreamingMode);
+  const resolvedDiscoveredPort =
+    discoveredGrpcPort !== undefined
+      ? discoveredGrpcPort
+      : getDiscoveredLiveSttGrpcPort(provider.id);
+  const resolvedGrpc =
+    provider.kind === 'live-stt' || sttStreamingMode === 'live_stt_grpc'
+      ? resolveLiveSttGrpcTarget(baseUrl, provider.grpcUrl, resolvedDiscoveredPort)
+      : null;
+
+  return {
+    source: 'catalog',
+    selectionSource,
+    providerId: provider.id,
+    providerKind: provider.kind,
+    providerLabel: provider.label,
+    modelRowId: model.id,
+    baseUrl,
+    modelId: model.modelId,
+    apiKey,
+    keyError: error,
+    sampleRateHz: model.sampleRateHz,
+    model,
+    provider,
+    sttStreamingMode,
+    capabilities: {
+      hasEou: model.sttHasEou,
+      hasPunctuation: model.sttHasPunctuation,
+      multilingual: model.sttMultilingual,
+    },
+    grpcUrl: provider.grpcUrl,
+    grpcTarget: resolvedGrpc?.address ?? null,
+    grpcUseTls: resolvedGrpc?.useTls ?? false,
+    language,
+  };
+}
+
+function buildLegacyStreamingSttTarget(
+  db: Db,
+  language: string,
+  opts?: ResolveNoteDictationSttOptions,
+): ResolvedNoteDictationSttTarget | null {
+  const legacyConfig = opts?.legacyConfig;
+  const legacyUrl =
+    legacyConfig?.liveSttUrl?.trim() ||
+    (legacyConfig?.liveSttUrl === undefined ? (readSetting(db, 'live_stt_url')?.trim() ?? '') : '');
+  if (!legacyUrl) return null;
+
+  const legacyModel =
+    legacyConfig?.liveSttModel?.trim() ||
+    (legacyConfig?.liveSttModel === undefined
+      ? (readSetting(db, 'live_stt_model')?.trim() ?? '')
+      : '') ||
+    null;
+  const resolvedGrpc = resolveLiveSttGrpcTarget(
+    legacyUrl,
+    null,
+    opts?.discoveredGrpcPort ?? null,
+  );
+  return {
+    source: 'legacy',
+    selectionSource: 'legacy',
+    providerId: null,
+    providerKind: 'live-stt',
+    providerLabel: null,
+    modelRowId: null,
+    baseUrl: legacyUrl,
+    modelId: legacyModel,
+    apiKey: null,
+    keyError: null,
+    sampleRateHz: null,
+    model: null,
+    provider: null,
+    sttStreamingMode: 'batch',
+    capabilities: {
+      hasEou: null,
+      hasPunctuation: null,
+      multilingual: null,
+    },
+    grpcUrl: null,
+    grpcTarget: resolvedGrpc?.address ?? null,
+    grpcUseTls: resolvedGrpc?.useTls ?? false,
+    language,
+  };
+}
+
+/**
+ * PA-316: Resolves the active Speech-to-Text target for Notes voice dictation:
+ * 1. Explicit `noteDictationSttModelId` (must reference a catalogued `stt` model).
+ * 2. Falls back to `voiceSttModelId` when `noteDictationSttModelId` is unset.
+ * 3. Falls back to legacy `liveSttUrl` / `live_stt_url` when neither catalog pointer is set.
+ *
+ * Returns the resolved model, provider, effective `sttStreamingMode`, capability
+ * hints (`hasEou`, `hasPunctuation`, `multilingual`), effective gRPC target
+ * (`provider.grpcUrl` -> discovered `grpc_port` -> `<baseUrl hostname>:50051`),
+ * and configured dictation `language`.
+ */
+export function resolveNoteDictationSttTarget(
+  db: Db,
+  settingsEncKey: Buffer | undefined,
+  opts?: ResolveNoteDictationSttOptions,
+): ResolvedNoteDictationSttTarget | null {
+  const language = readPlannerNoteDictationLanguage(db);
+
+  const tryCatalogRow = (
+    rowId: string | null,
+    selectionSource: 'note_dictation' | 'voice_stt',
+  ): ResolvedNoteDictationSttTarget | null => {
+    if (!rowId) return null;
+    const model = readPlannerModelById(db, rowId);
+    if (!model) return null;
+    return buildCatalogNoteDictationTarget(
+      db,
+      settingsEncKey,
+      model,
+      selectionSource,
+      language,
+      opts?.discoveredGrpcPort,
+    );
+  };
+
+  const noteDictationRowId =
+    readSetting(db, PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY)?.trim() || null;
+  const fromNoteDictation = tryCatalogRow(noteDictationRowId, 'note_dictation');
+  if (fromNoteDictation) return fromNoteDictation;
+
+  const voiceSttRowId = readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY)?.trim() || null;
+  const fromVoiceStt = tryCatalogRow(voiceSttRowId, 'voice_stt');
+  if (fromVoiceStt) return fromVoiceStt;
+
+  return buildLegacyStreamingSttTarget(db, language, opts);
+}
+
+export interface ResolveStreamingSttTargetOptions extends ResolveNoteDictationSttOptions {
+  target: 'note' | 'voice';
+  /** Optional catalog model row ID or upstream model ID override. */
+  modelIdOverride?: string | null;
+  /**
+   * Optional explicit language override:
+   * - `undefined`: inherit Settings default (`noteDictationLanguage` for `note`, `''` for `voice`).
+   * - `''`: explicit auto-detect overriding any non-empty Settings default.
+   * - non-empty BCP-47 / ISO-639-1 tag: use verbatim.
+   */
+  languageOverride?: string;
+}
+
+export type ResolveStreamingSttTargetResult =
+  | { ok: true; target: ResolvedNoteDictationSttTarget }
+  | { ok: false; code: 'not_configured' | 'invalid_model'; message: string };
+
+/**
+ * PA-317: Resolves the streaming STT target for `GET /api/voice/stream`.
+ * - `target === 'note'` uses `resolveNoteDictationSttTarget`.
+ * - `target === 'voice'` uses `voiceSttModelId` (falling back to legacy `liveSttUrl`),
+ *   without consulting `noteDictationSttModelId` or `noteDictationLanguage`.
+ * - `modelIdOverride` accepts either a catalog row ID or an upstream `modelId`.
+ * - `languageOverride` overrides the Settings default even when explicitly `''`.
+ */
+export function resolveStreamingSttTarget(
+  db: Db,
+  settingsEncKey: Buffer | undefined,
+  opts: ResolveStreamingSttTargetOptions,
+): ResolveStreamingSttTargetResult {
+  const baseTarget: ResolvedNoteDictationSttTarget | null =
+    opts.target === 'note'
+      ? resolveNoteDictationSttTarget(db, settingsEncKey, opts)
+      : (() => {
+          const voiceRowId = readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY)?.trim() || null;
+          if (voiceRowId) {
+            const model = readPlannerModelById(db, voiceRowId);
+            if (model) {
+              const resolved = buildCatalogNoteDictationTarget(
+                db,
+                settingsEncKey,
+                model,
+                'voice_stt',
+                '',
+                opts.discoveredGrpcPort,
+              );
+              if (resolved) return resolved;
+            }
+          }
+          return buildLegacyStreamingSttTarget(db, '', opts);
+        })();
+
+  const defaultLanguage =
+    opts.target === 'note'
+      ? (baseTarget?.language ?? readPlannerNoteDictationLanguage(db))
+      : '';
+  const effectiveLanguage =
+    opts.languageOverride !== undefined ? opts.languageOverride : defaultLanguage;
+
+  const rawOverride = opts.modelIdOverride?.trim() ?? '';
+  if (rawOverride.length > 0) {
+    const selectionSource = opts.target === 'note' ? 'note_dictation' : 'voice_stt';
+    const byRowId = readPlannerModelById(db, rawOverride);
+    if (byRowId) {
+      if (!plannerModelHasCapability(byRowId, 'stt')) {
+        return {
+          ok: false,
+          code: 'invalid_model',
+          message: 'The requested model does not support speech-to-text (stt).',
+        };
+      }
+      const resolved = buildCatalogNoteDictationTarget(
+        db,
+        settingsEncKey,
+        byRowId,
+        selectionSource,
+        effectiveLanguage,
+        opts.discoveredGrpcPort,
+      );
+      if (!resolved) {
+        return {
+          ok: false,
+          code: 'not_configured',
+          message: 'The requested STT model provider is not configured.',
+        };
+      }
+      return { ok: true, target: resolved };
+    }
+
+    const byModelId =
+      (baseTarget?.providerId
+        ? readPlannerModelByModelId(db, rawOverride, baseTarget.providerId)
+        : null) ?? readPlannerModelByModelId(db, rawOverride);
+    if (byModelId) {
+      if (!plannerModelHasCapability(byModelId, 'stt')) {
+        return {
+          ok: false,
+          code: 'invalid_model',
+          message: 'The requested model does not support speech-to-text (stt).',
+        };
+      }
+      const resolved = buildCatalogNoteDictationTarget(
+        db,
+        settingsEncKey,
+        byModelId,
+        selectionSource,
+        effectiveLanguage,
+        opts.discoveredGrpcPort,
+      );
+      if (!resolved) {
+        return {
+          ok: false,
+          code: 'not_configured',
+          message: 'The requested STT model provider is not configured.',
+        };
+      }
+      return { ok: true, target: resolved };
+    }
+
+    if (!baseTarget) {
+      return {
+        ok: false,
+        code: 'not_configured',
+        message: 'No STT model is configured on this server.',
+      };
+    }
+    return {
+      ok: true,
+      target: {
+        ...baseTarget,
+        modelId: rawOverride,
+        language: effectiveLanguage,
+      },
+    };
+  }
+
+  if (!baseTarget) {
+    return {
+      ok: false,
+      code: 'not_configured',
+      message: 'No STT model is configured on this server.',
+    };
+  }
+
+  return {
+    ok: true,
+    target: {
+      ...baseTarget,
+      language: effectiveLanguage,
+    },
+  };
+}
+
 /**
  * PA-306: Resolves the active Text-to-Speech (TTS) provider and model from
  * `voiceTtsModelId` (`planner_models` row with `tts` capability), falling back
@@ -307,10 +685,14 @@ export function createVoiceProviderClient(
       baseUrl: target.baseUrl,
       defaultModelId: target.modelId,
       sampleRateHz: target.sampleRateHz,
-      async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+      async transcribe(
+        pcm16: Buffer,
+        modelOverride?: string | null,
+        transcribeOpts?: LiveSttTranscribeOptions,
+      ): Promise<TranscriptionResult> {
         const effectiveRaw = modelOverride !== undefined ? modelOverride : target.modelId;
         const wireModel = normalizeLiveSttWireModel(effectiveRaw);
-        return defaultClient.transcribe(pcm16, wireModel);
+        return defaultClient.transcribe(pcm16, wireModel, transcribeOpts);
       },
       async synthesize(text: string, modelOverride?: string | null): Promise<SynthesizedSpeech> {
         const isExplicitOverride =
@@ -340,13 +722,23 @@ export function createVoiceProviderClient(
     defaultModelId: target.modelId,
     sampleRateHz: target.sampleRateHz,
 
-    async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+    async transcribe(
+      pcm16: Buffer,
+      modelOverride?: string | null,
+      transcribeOpts?: LiveSttTranscribeOptions,
+    ): Promise<TranscriptionResult> {
       const wav = pcm16ToWav(pcm16);
       const effectiveModel = (modelOverride !== undefined ? modelOverride : target.modelId)?.trim() || '';
       const form = new FormData();
       form.append('file', new Blob([wav], { type: 'audio/wav' }), 'utterance.wav');
       if (effectiveModel) {
         form.append('model', effectiveModel);
+      }
+      if (transcribeOpts?.language?.trim()) {
+        form.append('language', transcribeOpts.language.trim());
+      }
+      if (transcribeOpts?.prompt?.trim()) {
+        form.append('prompt', transcribeOpts.prompt.trim());
       }
       form.append('response_format', 'json');
 

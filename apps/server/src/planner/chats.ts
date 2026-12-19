@@ -8,10 +8,12 @@ import type { DesktopHelperService } from '../desktop/service.js';
 import {
   appendSpokenSummaryInstruction,
   DASHBOARD_AGENT_FORMAT_GUIDE,
+  deriveLiveSttGrpcAddress,
   isPlannerChatActive,
   isViewerNavigableUrl,
   parseNoteContextBlock,
   type BrowserHelpPending,
+  type DiscoverPlannerModelsResponse,
   stripSpokenSummary,
   stripSpokenSummaryInstruction,
   type AgentEvent,
@@ -95,6 +97,7 @@ import { AntigravityOAuthPlannerProvider } from './antigravity-oauth.js';
 import { GeminiApiPlannerProvider } from './gemini-api.js';
 import { IdeogramPlannerProvider } from './ideogram-provider.js';
 import { LiveSttPlannerProvider } from './live-stt-provider.js';
+import { recordDiscoveredLiveSttGrpcPort } from '../voice/voice-provider-client.js';
 import { inferCapabilitiesFromModelId } from './model-capabilities.js';
 import {
   AnthropicApiPlannerProvider,
@@ -3614,6 +3617,7 @@ export class PlannerChatService {
       return new LiveSttPlannerProvider({
         baseUrl: provider.baseUrl,
         apiKey,
+        grpcUrl: provider.grpcUrl,
         ...(this.opts.llmFetch ? { fetchImpl: this.opts.llmFetch } : {}),
       });
     }
@@ -3702,7 +3706,7 @@ export class PlannerChatService {
   /** For the settings page's "query models" button — see `listModels`'s doc
       comment. Never touches the model catalog itself; the caller decides
       what to do with the ids. */
-  async discoverModelsDetailed(providerId?: string): Promise<DiscoveredPlannerModel[]> {
+  async discoverProviderModels(providerId?: string): Promise<DiscoverPlannerModelsResponse> {
     const provider =
       providerId !== undefined
         ? readPlannerProvider(this.opts.db, providerId)
@@ -3718,8 +3722,30 @@ export class PlannerChatService {
             id,
             capabilities: inferCapabilitiesFromModelId(id),
           }));
+      let discoveredGrpcPort: number | undefined;
+      let discoveredGrpcAddress: string | undefined;
+      if (provider?.kind === 'live-stt' && client instanceof LiveSttPlannerProvider) {
+        const probe = await client.probeConfig();
+        if (probe.grpcPort !== null) {
+          discoveredGrpcPort = probe.grpcPort;
+          recordDiscoveredLiveSttGrpcPort(provider.id, probe.grpcPort);
+        }
+        const effectiveAddr = deriveLiveSttGrpcAddress(
+          provider.baseUrl,
+          provider.grpcUrl,
+          probe.grpcPort,
+        );
+        if (effectiveAddr) {
+          discoveredGrpcAddress = effectiveAddr;
+        }
+      }
       if (provider) recordPlannerProviderTestResult(this.opts.db, provider.id, { ok: true });
-      return models;
+      return {
+        modelIds: models.map((m) => m.id),
+        models,
+        ...(discoveredGrpcPort !== undefined ? { discoveredGrpcPort } : {}),
+        ...(discoveredGrpcAddress !== undefined ? { discoveredGrpcAddress } : {}),
+      };
     } catch (err) {
       if (provider) {
         const msg = err instanceof PlannerLlmError ? err.message : (err as Error).message;
@@ -3727,6 +3753,11 @@ export class PlannerChatService {
       }
       throw err;
     }
+  }
+
+  async discoverModelsDetailed(providerId?: string): Promise<DiscoveredPlannerModel[]> {
+    const res = await this.discoverProviderModels(providerId);
+    return res.models ?? [];
   }
 
   async discoverModels(providerId?: string): Promise<string[]> {
@@ -4013,6 +4044,7 @@ export class PlannerChatService {
     const result = await client.test(resolved.modelId, {
       capabilities: resolved.row?.capabilities ?? null,
       sampleRateHz: resolved.row?.sampleRateHz ?? null,
+      sttStreamingMode: resolved.row?.sttStreamingMode ?? null,
     });
     if (resolved.provider) {
       recordPlannerProviderTestResult(this.opts.db, resolved.provider.id, {

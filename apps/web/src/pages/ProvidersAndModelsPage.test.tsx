@@ -8,7 +8,9 @@ import {
   type PlannerModel,
   type PlannerProvider,
 } from '@pocketagent/protocol';
-import type { ApiClient } from '../api/client.js';
+import { api, type ApiClient } from '../api/client.js';
+import { exportPlannerProviderPayload } from '../agent/hub-template-export.js';
+import { ProvidersImporter } from '../agent/providers-import.js';
 import {
   AddProviderForm,
   AutocompleteModelSection,
@@ -21,11 +23,15 @@ import {
   PlannerProviderSection,
   ProviderFilterPills,
   ProvidersAndModelsPage,
+  STT_STREAMING_MODE_LABELS,
   TitleModelUsageSection,
   VoiceUsageSection,
   autocompleteModeSummary,
   autocompleteModelDisclosure,
   autocompleteSourceLabel,
+  buildNoteDictationSettingsPatch,
+  buildPlannerProviderSavePatch,
+  buildSttAwareModelPatch,
   computeDiscoveredModelSuggestions,
   computeModelSuggestions,
   defaultCapabilitiesForNewModel,
@@ -2283,6 +2289,606 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
       />,
     );
     expect(noAudioHtml).not.toContain('play-tts-audio');
+  });
+
+  it('PA-316: renders STT transport & capability hint badges, gRPC probe indicator, and sttStreamingMode editor on STT model rows', () => {
+    const eouSttModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-eou',
+      providerId: 'p-live',
+      modelId: 'realtime_eou_120m-v1',
+      label: 'Parakeet EOU',
+      capabilities: ['stt'],
+      sttStreamingMode: 'live_stt_grpc',
+      sttHasEou: true,
+      sttHasPunctuation: false,
+      sttMultilingual: false,
+    };
+    const nemotronSttModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-nemotron',
+      providerId: 'p-live',
+      modelId: 'nemotron-3.5-asr-streaming-0.6b',
+      label: 'Nemotron Streaming',
+      capabilities: ['stt'],
+      sttStreamingMode: 'live_stt_grpc',
+      sttHasEou: false,
+      sttHasPunctuation: true,
+      sttMultilingual: true,
+    };
+    const realtimeSttModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-lfm',
+      providerId: 'p-oai',
+      modelId: 'lfm2.5-audio-1.5b-realtime',
+      label: 'LFM Realtime Audio',
+      capabilities: ['stt'],
+      sttStreamingMode: 'openai_realtime',
+    };
+    const batchSttModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-whisper',
+      providerId: 'p-live',
+      modelId: 'whisper-large-v3-turbo',
+      label: 'Whisper Turbo',
+      capabilities: ['stt'],
+      sttStreamingMode: null,
+      sttMultilingual: true,
+    };
+    const ttsOnlyModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-kokoro',
+      providerId: 'p-live',
+      modelId: 'kokoro-82m-v1',
+      label: 'Kokoro TTS',
+      capabilities: ['tts'],
+    };
+
+    expect(STT_STREAMING_MODE_LABELS).toEqual({
+      live_stt_grpc: 'Streaming (gRPC)',
+      openai_realtime: 'Realtime (WS)',
+      batch: 'Batch',
+    });
+
+    const eouHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={eouSttModel}
+        providerKind="live-stt"
+        busy={false}
+        testResult={{
+          ok: true,
+          message: 'Transcribed: "hello"',
+          latencyMs: 55,
+          grpcReachable: true,
+          grpcAddress: '127.0.0.1:50051',
+          grpcMessage: 'gRPC reachable at 127.0.0.1:50051',
+        }}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(eouHtml).toContain('data-testid="stt-transport-badge-m-eou"');
+    expect(eouHtml).toContain('data-stt-transport="live_stt_grpc"');
+    expect(eouHtml).toContain('>Streaming (gRPC)<');
+    expect(eouHtml).toContain('>No punctuation<');
+    expect(eouHtml).not.toContain('>Multilingual<');
+    expect(eouHtml).toContain('data-testid="stt-grpc-probe-m-eou"');
+    expect(eouHtml).toContain('gRPC reachable at 127.0.0.1:50051');
+
+    const nemotronHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={nemotronSttModel}
+        providerKind="live-stt"
+        busy={false}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(nemotronHtml).toContain('>Streaming (gRPC)<');
+    expect(nemotronHtml).toContain('>Multilingual<');
+    expect(nemotronHtml).not.toContain('>No punctuation<');
+
+    const realtimeHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={realtimeSttModel}
+        providerKind="openai-compatible"
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(realtimeHtml).toContain('data-stt-transport="openai_realtime"');
+    expect(realtimeHtml).toContain('>Realtime (WS)<');
+    expect(realtimeHtml).toContain('data-testid="stt-transport-select-m-lfm"');
+    expect(realtimeHtml).toContain('<option value="openai_realtime" selected="">Realtime (WS)</option>');
+
+    const batchHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={batchSttModel}
+        providerKind="live-stt"
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(batchHtml).toContain('data-stt-transport="batch"');
+    expect(batchHtml).toContain('>Batch<');
+    expect(batchHtml).toContain('>Multilingual<');
+    expect(batchHtml).toContain('data-testid="stt-transport-select-m-whisper"');
+
+    // TTS-only models must not show STT transport badges or STT transport select
+    const ttsHtml = renderToStaticMarkup(
+      <PlannerModelRow
+        model={ttsOnlyModel}
+        providerKind="live-stt"
+        busy={false}
+        initialEditing={true}
+        onSave={vi.fn()}
+        onTest={vi.fn()}
+        onRemove={vi.fn()}
+      />,
+    );
+    expect(ttsHtml).not.toContain('stt-transport-badge');
+    expect(ttsHtml).not.toContain('stt-transport-select');
+
+    // Editing sttStreamingMode produces the expected PATCH payload for both single-purpose & openai-compatible models
+    const patchedLfm = buildSttAwareModelPatch(
+      { label: 'LFM Realtime Audio', capabilities: ['stt'] },
+      'openai_realtime',
+    );
+    expect(patchedLfm).toEqual({
+      label: 'LFM Realtime Audio',
+      capabilities: ['stt'],
+      sttStreamingMode: 'openai_realtime',
+    });
+  });
+
+  it('PA-316: exposes optional gRPC address field on live-stt create/edit forms and saves grpcUrl patches', () => {
+    const stubApi = {} as ApiClient;
+    const onChangeGrpcUrl = vi.fn();
+
+    // Create form shows gRPC address input for live-stt with exact placeholder & derived preview
+    const liveAddProps = {
+      kind: 'live-stt' as const,
+      label: 'Local Live-STT',
+      baseUrl: 'http://10.0.0.5:8000',
+      grpcUrl: '',
+      apiKey: '',
+      endpoints: ['openai' as const],
+      setupToken: '',
+      codexAuthMode: 'device-code' as const,
+      antigravityAuthMode: 'oauth' as const,
+      hasLocalAgyAuth: false,
+      busy: false,
+      onChangeKind: vi.fn(),
+      onChangeLabel: vi.fn(),
+      onChangeBaseUrl: vi.fn(),
+      onChangeGrpcUrl,
+      onChangeApiKey: vi.fn(),
+      onChangeEndpoints: vi.fn(),
+      onChangeSetupToken: vi.fn(),
+      onChangeCodexAuthMode: vi.fn(),
+      onChangeAntigravityAuthMode: vi.fn(),
+      onSubmit: vi.fn(),
+    };
+    const liveAddHtml = renderToStaticMarkup(<AddProviderForm {...liveAddProps} />);
+    expect(liveAddHtml).toContain('data-testid="new-provider-grpc-url"');
+    expect(liveAddHtml).toContain('e.g. 127.0.0.1:50051 — leave blank to derive from URL');
+    expect(liveAddHtml).toContain('Effective gRPC target: <code>10.0.0.5:50051</code>');
+    expect(liveAddHtml).toContain('plaintext');
+    expect(liveAddHtml).toContain('grpcs://');
+
+    // Create form shows TLS transport when baseUrl is https:// or grpcUrl is grpcs://
+    const liveHttpsAddHtml = renderToStaticMarkup(
+      <AddProviderForm {...liveAddProps} baseUrl="https://stt.example.com" grpcUrl="" />,
+    );
+    expect(liveHttpsAddHtml).toContain('Effective gRPC target: <code>stt.example.com:50051</code>');
+    expect(liveHttpsAddHtml).toContain('· TLS');
+
+    const liveGrpcsAddHtml = renderToStaticMarkup(
+      <AddProviderForm {...liveAddProps} grpcUrl="grpcs://stt.example.com:50055" />,
+    );
+    expect(liveGrpcsAddHtml).toContain('Effective gRPC target: <code>stt.example.com:50055</code>');
+    expect(liveGrpcsAddHtml).toContain('· TLS');
+
+    // Non-live-stt create form hides gRPC address
+    const oaiAddHtml = renderToStaticMarkup(
+      <AddProviderForm {...liveAddProps} kind="openai-compatible" />,
+    );
+    expect(oaiAddHtml).not.toContain('new-provider-grpc-url');
+
+    // Edit form shows gRPC address input + effective gRPC target for live-stt
+    const liveProvider: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-live-1',
+      label: 'GPU Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://gpu.lan:8000',
+      grpcUrl: '10.0.0.9:50055',
+      hasApiKey: false,
+    };
+    const editHtml = renderToStaticMarkup(
+      <PlannerProviderSection
+        api={stubApi}
+        provider={liveProvider}
+        hasLocalAgyAuth={false}
+        models={[]}
+        busy={false}
+        testingAll={false}
+        testResults={{}}
+        onSaveProvider={vi.fn()}
+        onReload={vi.fn(async () => {})}
+        onDeleteProvider={vi.fn()}
+        onExportProvider={vi.fn()}
+        onDiscoverModels={vi.fn(async () => ({ modelIds: [] }))}
+        onAddModel={vi.fn()}
+        onSetModelLimit={vi.fn()}
+        onRemoveModel={vi.fn()}
+        onDeleteAllModels={vi.fn()}
+        onTestModel={vi.fn()}
+        onTestAllModels={vi.fn()}
+        onApiError={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(editHtml).toContain('data-testid="provider-grpc-url-p-live-1"');
+    expect(editHtml).toContain('value="10.0.0.9:50055"');
+    expect(editHtml).toContain('Effective gRPC target: <code>10.0.0.9:50055</code>');
+
+    // Save patch builder normalizes grpcUrl (trimmed value vs null when cleared) and omits for non-live-stt
+    expect(
+      buildPlannerProviderSavePatch({
+        kind: 'live-stt',
+        label: 'GPU Live-STT',
+        baseUrl: 'http://gpu.lan:8000',
+        grpcUrl: '  10.0.0.9:50060  ',
+      }),
+    ).toEqual({
+      ok: true,
+      patch: {
+        label: 'GPU Live-STT',
+        baseUrl: 'http://gpu.lan:8000',
+        grpcUrl: '10.0.0.9:50060',
+      },
+    });
+    expect(
+      buildPlannerProviderSavePatch({
+        kind: 'live-stt',
+        label: 'GPU Live-STT',
+        baseUrl: 'http://gpu.lan:8000',
+        grpcUrl: '   ',
+      }),
+    ).toEqual({
+      ok: true,
+      patch: {
+        label: 'GPU Live-STT',
+        baseUrl: 'http://gpu.lan:8000',
+        grpcUrl: null,
+      },
+    });
+    expect(
+      buildPlannerProviderSavePatch({
+        kind: 'openai-compatible',
+        label: 'Gateway',
+        baseUrl: 'http://127.0.0.1:9000/v1',
+        grpcUrl: '10.0.0.9:50060',
+      }),
+    ).toEqual({
+      ok: true,
+      patch: {
+        label: 'Gateway',
+        baseUrl: 'http://127.0.0.1:9000/v1',
+      },
+    });
+  });
+
+  it('PA-316: renders Note dictation model & language controls with active transport display and saves via API', async () => {
+    const liveProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-live',
+      label: 'Local Live-STT',
+      kind: 'live-stt',
+      baseUrl: 'http://127.0.0.1:8000',
+      grpcUrl: '127.0.0.1:50052',
+      hasApiKey: false,
+    };
+    const oaiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-oai',
+      label: 'Realtime Gateway',
+      kind: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:9000/v1',
+      hasApiKey: true,
+    };
+    const eouModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-eou',
+      providerId: 'p-live',
+      modelId: 'realtime_eou_120m-v1',
+      label: 'Parakeet EOU',
+      capabilities: ['stt'],
+      sttStreamingMode: 'live_stt_grpc',
+      sttHasEou: true,
+      sttHasPunctuation: false,
+      sttMultilingual: false,
+    };
+    const realtimeModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-lfm',
+      providerId: 'p-oai',
+      modelId: 'lfm2.5-audio-1.5b-realtime',
+      label: 'LFM Realtime',
+      capabilities: ['stt'],
+      sttStreamingMode: 'openai_realtime',
+      sttMultilingual: true,
+    };
+    const chatModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-chat',
+      providerId: 'p-oai',
+      modelId: 'gpt-4o',
+      label: 'GPT-4o',
+      capabilities: ['chat'],
+    };
+    const baseRuntimeSettings = {
+      liveSttUrl: '',
+      liveSttModel: '',
+      liveSttTtsModel: '',
+      voiceTurnSensitivity: 5,
+      voiceTurnSilenceMs: 1200,
+      voiceSpokenSummaryEnabled: true,
+    } as Parameters<typeof VoiceUsageSection>[0]['runtimeSettings'];
+
+    // 1. Inherited mode (noteDictationSttModelId === null -> inherits voiceSttModelId)
+    const inheritedHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId="m-eou"
+        voiceTtsModelId={null}
+        noteDictationSttModelId={null}
+        noteDictationLanguage="en-US"
+        models={[eouModel, realtimeModel, chatModel]}
+        providers={[liveProv, oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationStt={vi.fn()}
+        onChangeNoteDictationLanguage={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(inheritedHtml).toContain('data-testid="planner-note-dictation-stt-model"');
+    expect(inheritedHtml).toContain('Same as Voice STT (Parakeet EOU)');
+    expect(inheritedHtml).toContain('LFM Realtime (Realtime (WS))');
+    expect(inheritedHtml).not.toContain('GPT-4o');
+    expect(inheritedHtml).toContain('data-testid="note-dictation-transport-indicator"');
+    expect(inheritedHtml).toContain('>Streaming (gRPC)<');
+    expect(inheritedHtml).toContain('<code>127.0.0.1:50052</code>');
+    expect(inheritedHtml).toContain('inherited from Voice STT');
+    expect(inheritedHtml).toContain('No punctuation');
+    expect(inheritedHtml).toContain('EOU turn detection');
+    expect(inheritedHtml).toContain('data-testid="planner-note-dictation-language"');
+    expect(inheritedHtml).toContain('value="en-US"');
+
+    // 2. Explicit Note dictation override (openai_realtime)
+    const explicitHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId="m-eou"
+        voiceTtsModelId={null}
+        noteDictationSttModelId="m-lfm"
+        noteDictationLanguage=""
+        models={[eouModel, realtimeModel, chatModel]}
+        providers={[liveProv, oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationStt={vi.fn()}
+        onChangeNoteDictationLanguage={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(explicitHtml).toContain('>Realtime (WS)<');
+    expect(explicitHtml).toContain('(/v1/realtime WebSocket)');
+    expect(explicitHtml).toContain('Multilingual');
+    expect(explicitHtml).not.toContain('inherited from Voice STT');
+
+    // 3. Patch builders & API wire requests for grpcUrl, sttStreamingMode, noteDictationSttModelId, noteDictationLanguage
+    expect(buildNoteDictationSettingsPatch({ modelId: 'm-lfm' })).toEqual({
+      noteDictationSttModelId: 'm-lfm',
+    });
+    expect(buildNoteDictationSettingsPatch({ modelId: '' })).toEqual({
+      noteDictationSttModelId: null,
+    });
+    expect(buildNoteDictationSettingsPatch({ language: '  zh-CN  ' })).toEqual({
+      noteDictationLanguage: 'zh-CN',
+    });
+
+    const recordedCalls: Array<{ url: string; method: string; body: unknown }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      recordedCalls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      await api.updatePlannerProvider('p-live', { grpcUrl: '10.0.0.9:50055' });
+      await api.updatePlannerModel('m-lfm', { sttStreamingMode: 'openai_realtime' });
+      await api.updatePlannerSettings(buildNoteDictationSettingsPatch({ modelId: 'm-lfm' }));
+      await api.updatePlannerSettings(buildNoteDictationSettingsPatch({ language: 'ja' }));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(recordedCalls).toEqual([
+      {
+        url: '/api/planner/providers/p-live',
+        method: 'PATCH',
+        body: { grpcUrl: '10.0.0.9:50055' },
+      },
+      {
+        url: '/api/planner/models/m-lfm',
+        method: 'PATCH',
+        body: { sttStreamingMode: 'openai_realtime' },
+      },
+      {
+        url: '/api/planner/settings',
+        method: 'PATCH',
+        body: { noteDictationSttModelId: 'm-lfm' },
+      },
+      {
+        url: '/api/planner/settings',
+        method: 'PATCH',
+        body: { noteDictationLanguage: 'ja' },
+      },
+    ]);
+
+    // 4. Export & import round-trip preserves grpcUrl and STT metadata
+    const exported = exportPlannerProviderPayload(liveProv, [eouModel]);
+    expect(exported.grpcUrl).toBe('127.0.0.1:50052');
+    expect(exported.models[0]).toMatchObject({
+      modelId: 'realtime_eou_120m-v1',
+      sttStreamingMode: 'live_stt_grpc',
+      sttHasEou: true,
+      sttHasPunctuation: false,
+      sttMultilingual: false,
+    });
+
+    const createdProviders: unknown[] = [];
+    const createdModels: unknown[] = [];
+    const importer = new ProvidersImporter(
+      {
+        async createPlannerProvider(body) {
+          createdProviders.push(body);
+          return { ...liveProv, id: 'p-new', grpcUrl: body.grpcUrl ?? null };
+        },
+        async updatePlannerProvider(id, body) {
+          return { ...liveProv, id, grpcUrl: body.grpcUrl ?? null };
+        },
+        async createPlannerModel(body) {
+          createdModels.push(body);
+          return { ...eouModel, id: 'm-new', providerId: body.providerId ?? 'p-new' };
+        },
+        async updatePlannerModel(id) {
+          return { ...eouModel, id };
+        },
+        async createCustomClaudeProvider() {
+          throw new Error('unused');
+        },
+        async updateCustomClaudeProvider() {
+          throw new Error('unused');
+        },
+      },
+      [],
+      [],
+      [],
+    );
+    await importer.importProvider(exported);
+    expect(createdProviders[0]).toMatchObject({ grpcUrl: '127.0.0.1:50052' });
+    expect(createdModels[0]).toMatchObject({
+      modelId: 'realtime_eou_120m-v1',
+      sttStreamingMode: 'live_stt_grpc',
+      sttHasEou: true,
+      sttHasPunctuation: false,
+      sttMultilingual: false,
+    });
+  });
+
+  it('PA-319: renders Note dictation LLM cleanup selector (default off), privacy disclosure, and persists cleanupMode patches', () => {
+    const oaiProv: PlannerProvider = {
+      ...sampleProvider,
+      id: 'p-oai',
+      label: 'OpenAI Gateway',
+      kind: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:9000/v1',
+      hasApiKey: true,
+    };
+    const fastChatModel: PlannerModel = {
+      ...sampleModel,
+      id: 'm-fast',
+      providerId: 'p-oai',
+      modelId: 'gpt-4o-mini',
+      label: 'GPT-4o Mini',
+      capabilities: ['chat'],
+    };
+    const baseRuntimeSettings = {
+      liveSttUrl: '',
+      liveSttModel: '',
+      liveSttTtsModel: '',
+      voiceTurnSensitivity: 5,
+      voiceTurnSilenceMs: 1200,
+      voiceSpokenSummaryEnabled: true,
+    } as Parameters<typeof VoiceUsageSection>[0]['runtimeSettings'];
+
+    const offHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId={null}
+        voiceTtsModelId={null}
+        noteDictationCleanupMode="off"
+        titleModelId={fastChatModel.id}
+        models={[fastChatModel]}
+        providers={[oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationCleanupMode={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(offHtml).toContain('data-testid="planner-note-dictation-cleanup-mode"');
+    expect(offHtml).toContain('<option value="off" selected="">');
+    expect(offHtml).toContain('Off by default so local speech-to-text never silently sends private notes');
+
+    const liveHtml = renderToStaticMarkup(
+      <VoiceUsageSection
+        voiceSttModelId={null}
+        voiceTtsModelId={null}
+        noteDictationCleanupMode="live"
+        titleModelId={fastChatModel.id}
+        models={[fastChatModel]}
+        providers={[oaiProv]}
+        runtimeSettings={baseRuntimeSettings}
+        disabled={false}
+        runtimeBusy={() => false}
+        onChangeStt={vi.fn()}
+        onChangeTts={vi.fn()}
+        onChangeNoteDictationCleanupMode={vi.fn()}
+        onSaveRuntimeDebounced={vi.fn()}
+        onSaveRuntimeNow={vi.fn()}
+      />,
+    );
+    expect(liveHtml).toContain('<option value="live" selected="">');
+    expect(liveHtml).toContain('GPT-4o Mini');
+    expect(liveHtml).toContain('OpenAI Gateway (http://127.0.0.1:9000/v1)');
+    expect(liveHtml).toContain('never logged');
+
+    expect(buildNoteDictationSettingsPatch({ cleanupMode: 'on-stop' })).toEqual({
+      noteDictationCleanupMode: 'on-stop',
+    });
+    expect(buildNoteDictationSettingsPatch({ cleanupMode: 'live' })).toEqual({
+      noteDictationCleanupMode: 'live',
+    });
   });
 });
 

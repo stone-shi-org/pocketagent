@@ -7,6 +7,7 @@ import {
   type NoteAutocompleteMode,
   type VaultNoteAutocompleteOverride,
 } from '@pocketagent/protocol';
+import { isNoteDictationActive } from './cm-dictation.js';
 import {
   isNoteCursorSuppressed,
   noteInlineCompletionStateField,
@@ -120,7 +121,9 @@ export function createNoteModelCompletionHandler(
         return;
       }
       const curField = view.state.field(noteInlineCompletionStateField, false);
-      if (!curField || !curField.enabled) return;
+      if (!curField || !curField.enabled || curField.dictating || isNoteDictationActive(view.state)) {
+        return;
+      }
       // Never replace an active Phase 1 local ghost.
       if (curField.active !== null && curField.active.source !== 'model') return;
       view.dispatch({
@@ -133,7 +136,9 @@ export function createNoteModelCompletionHandler(
     const cfg = getConfig();
     if (!cfg.vaultId || !cfg.relPath) return false;
     if (effectiveModeFor(cfg) === 'off') return false;
-    if (view.composing || completionStatus(view.state) !== null) return false;
+    if (view.composing || completionStatus(view.state) !== null || isNoteDictationActive(view.state)) {
+      return false;
+    }
     const cursor = cursorSnapshotFromView(view, cfg.vaultId, cfg.relPath);
     if (!cursor) return false;
     const field = view.state.field(noteInlineCompletionStateField, false);
@@ -156,6 +161,12 @@ export function createNoteModelCompletionHandler(
     const cfg = getConfig();
     const mode = effectiveModeFor(cfg);
     const field = update.state.field(noteInlineCompletionStateField, false);
+
+    const dictating = isNoteDictationActive(update.state);
+    if (dictating) {
+      controller.cancel({ includeWarmup: true });
+      return;
+    }
 
     if (update.focusChanged) {
       if (!view.hasFocus) {

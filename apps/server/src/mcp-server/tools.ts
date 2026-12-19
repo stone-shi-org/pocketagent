@@ -2238,6 +2238,14 @@ const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
   'noteAutocompleteContextLevel',
 ]);
 
+/** PA-316 / PA-319: note dictation model, language, and LLM cleanup mode direct human voice audio and note privacy, so MCP
+    principals cannot change them. */
+const FORBIDDEN_NOTE_DICTATION_KEYS = new Set([
+  'noteDictationSttModelId',
+  'noteDictationLanguage',
+  'noteDictationCleanupMode',
+]);
+
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {
   for (const key of Object.keys(rawPatch)) {
     if (FORBIDDEN_APPROVAL_KEYS.has(key)) {
@@ -2253,6 +2261,11 @@ export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, too
     if (FORBIDDEN_AUTOCOMPLETE_KEYS.has(key)) {
       throw new Error(
         `Refusing: ${key} cannot be changed through ${toolName}. Configure prompt autocomplete from the Settings page.`,
+      );
+    }
+    if (FORBIDDEN_NOTE_DICTATION_KEYS.has(key)) {
+      throw new Error(
+        `Refusing: ${key} cannot be changed through ${toolName}. Configure note dictation from the Settings page.`,
       );
     }
   }

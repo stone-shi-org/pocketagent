@@ -140,6 +140,7 @@ import { ARTIFACT_CSP } from '../security-headers.js';
 import { isContained, WorkspaceError } from '../workspaces/index.js';
 import { treeRootOf } from '../git/worktree-paths.js';
 import {
+  clearDiscoveredLiveSttGrpcPort,
   createVoiceProviderClient,
   resolveVoiceTtsTarget,
 } from '../voice/voice-provider-client.js';
@@ -219,6 +220,9 @@ import {
   writePlannerStickerImageModelId,
   writePlannerEmbeddingModelRowId,
   writePlannerVoiceSttModelId,
+  writePlannerNoteDictationSttModelId,
+  writePlannerNoteDictationLanguage,
+  writePlannerNoteDictationCleanupMode,
   writePlannerVoiceTtsModelId,
   writePlannerGeminiLiveModelId,
   writePlannerAutocompleteModelId,
@@ -767,6 +771,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         label: parsed.data.label.trim(),
         kind,
         baseUrl,
+        grpcUrl: kind === 'live-stt' ? (parsed.data.grpcUrl?.trim() || null) : null,
         endpoints,
         secretCiphertext,
         allowUnattended: parsed.data.allowUnattended ?? false,
@@ -894,6 +899,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       let updated = updatePlannerProvider(db, id, {
         ...(parsed.data.label !== undefined ? { label: parsed.data.label.trim() } : {}),
         ...(parsed.data.baseUrl !== undefined ? { baseUrl: parsed.data.baseUrl.trim() } : {}),
+        ...(parsed.data.grpcUrl !== undefined && existing.kind === 'live-stt'
+          ? { grpcUrl: parsed.data.grpcUrl?.trim() || null }
+          : {}),
         ...(parsed.data.endpoints !== undefined && !isFixedEndpointProviderKind(existing.kind)
           ? { endpoints: parsed.data.endpoints }
           : {}),
@@ -904,6 +912,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         ...resetError,
       });
       if (!updated) return notFound(reply, 'Provider not found.');
+      if (parsed.data.baseUrl !== undefined || parsed.data.grpcUrl !== undefined) {
+        clearDiscoveredLiveSttGrpcPort(id);
+      }
       if (existing.kind === 'antigravity-oauth' && parsed.data.authMode === 'cli-import' && parsed.data.clearApiKey !== true) {
         updated = await importLocalAgyCliTokenForProvider({
           db,
@@ -1195,6 +1206,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const prevEmbModel = prevEmbId ? readPlannerModelById(app.pocket.db, prevEmbId) : null;
     const removed = deletePlannerProvider(app.pocket.db, id);
     if (!removed) return notFound(reply, 'Provider not found.');
+    clearDiscoveredLiveSttGrpcPort(id);
     app.pocket.promptAutocomplete.invalidateProvider(id);
     if (prevEmbModel && prevEmbModel.providerId === id) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
@@ -1208,11 +1220,8 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     const provider = readPlannerProvider(app.pocket.db, id);
     if (!provider) return notFound(reply, 'Provider not found.');
     try {
-      const models = await app.pocket.plannerChats.discoverModelsDetailed(id);
-      const response: DiscoverPlannerModelsResponse = {
-        modelIds: models.map((m) => m.id),
-        models,
-      };
+      const response: DiscoverPlannerModelsResponse =
+        await app.pocket.plannerChats.discoverProviderModels(id);
       return noStore(reply).send(response);
     } catch (err) {
       return mapChatError(reply, err);
@@ -1262,6 +1271,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       supportsPdf: parsed.data.supportsPdf ?? null,
       capabilities: parsed.data.capabilities ?? null,
       sampleRateHz: parsed.data.sampleRateHz ?? null,
+      sttStreamingMode: parsed.data.sttStreamingMode ?? null,
+      sttHasEou: parsed.data.sttHasEou ?? null,
+      sttHasPunctuation: parsed.data.sttHasPunctuation ?? null,
+      sttMultilingual: parsed.data.sttMultilingual ?? null,
       sortOrder: nextPlannerModelSortOrder(db),
       createdAt: Date.now(),
     };
@@ -1364,13 +1377,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
   app.get('/api/planner/models/discover', async (request, reply) => {
     const { providerId } = (request.query ?? {}) as { providerId?: string };
     try {
-      const models = await app.pocket.plannerChats.discoverModelsDetailed(
-        providerId && providerId.length > 0 ? providerId : undefined,
-      );
-      const response: DiscoverPlannerModelsResponse = {
-        modelIds: models.map((m) => m.id),
-        models,
-      };
+      const response: DiscoverPlannerModelsResponse =
+        await app.pocket.plannerChats.discoverProviderModels(
+          providerId && providerId.length > 0 ? providerId : undefined,
+        );
       return noStore(reply).send(response);
     } catch (err) {
       return mapChatError(reply, err);
@@ -1452,6 +1462,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       stickerImageModelId,
       embeddingModelRowId,
       voiceSttModelId,
+      noteDictationSttModelId,
+      noteDictationLanguage,
+      noteDictationCleanupMode,
       voiceTtsModelId,
       geminiLiveModelId,
       autocompleteModelId,
@@ -1462,10 +1475,10 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       noteAutocompleteContextLevel,
       starterPrompts,
     } = parsed.data;
-    // PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312: prompt and note
-    // autocomplete settings direct human draft/note keystrokes, rich context
-    // selection, and opt-in text logging, and are strictly human-configured
-    // (never MCP).
+    // PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312 / PA-316: prompt and note
+    // autocomplete and note dictation settings direct human draft/note keystrokes,
+    // voice audio, rich context selection, and opt-in text logging, and are strictly
+    // human-configured (never MCP).
     if (
       (autocompleteModelId !== undefined ||
         autocompleteRequestType !== undefined ||
@@ -1473,6 +1486,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         autocompleteContextLevel !== undefined ||
         noteAutocompleteMode !== undefined ||
         noteAutocompleteContextLevel !== undefined ||
+        noteDictationSttModelId !== undefined ||
+        noteDictationLanguage !== undefined ||
+        noteDictationCleanupMode !== undefined ||
         handwritingModelId !== undefined ||
         stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
@@ -1481,7 +1497,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         error: {
           code: 'forbidden',
           message:
-            'An MCP client cannot change prompt autocomplete, handwriting, or sticker image model settings on this host.',
+            'An MCP client cannot change prompt autocomplete, note dictation, handwriting, or sticker image model settings on this host.',
         },
       });
     }
@@ -1555,6 +1571,24 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         return badRequest(reply, 'Voice STT model not found. Pick one from Providers and Models.');
       }
       if (!plannerModelHasCapability(sttModel, 'stt')) {
+        return badRequest(
+          reply,
+          'Selected model does not have the `stt` capability. Choose a speech-to-text model.',
+        );
+      }
+    }
+    // PA-316: note dictation STT model pointer (`stt` capability; null inherits `voiceSttModelId`).
+    const noteDictationSttModelRef =
+      noteDictationSttModelId === undefined ? undefined : noteDictationSttModelId?.trim() || null;
+    if (noteDictationSttModelRef) {
+      const dictationModel = readPlannerModelById(db, noteDictationSttModelRef);
+      if (!dictationModel) {
+        return badRequest(
+          reply,
+          'Note dictation STT model not found. Pick one from Providers and Models.',
+        );
+      }
+      if (!plannerModelHasCapability(dictationModel, 'stt')) {
         return badRequest(
           reply,
           'Selected model does not have the `stt` capability. Choose a speech-to-text model.',
@@ -1690,6 +1724,15 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     if (handwritingModelRef !== undefined) writePlannerHandwritingModelId(db, handwritingModelRef);
     if (stickerImageModelRef !== undefined) writePlannerStickerImageModelId(db, stickerImageModelRef);
     if (voiceSttModelRef !== undefined) writePlannerVoiceSttModelId(db, voiceSttModelRef);
+    if (noteDictationSttModelRef !== undefined) {
+      writePlannerNoteDictationSttModelId(db, noteDictationSttModelRef);
+    }
+    if (noteDictationLanguage !== undefined) {
+      writePlannerNoteDictationLanguage(db, noteDictationLanguage);
+    }
+    if (noteDictationCleanupMode !== undefined) {
+      writePlannerNoteDictationCleanupMode(db, noteDictationCleanupMode);
+    }
     if (voiceTtsModelRef !== undefined) writePlannerVoiceTtsModelId(db, voiceTtsModelRef);
     if (geminiLiveModelRef !== undefined) writePlannerGeminiLiveModelId(db, geminiLiveModelRef);
     if (autocompleteModelRef !== undefined) {

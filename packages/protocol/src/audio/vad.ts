@@ -43,6 +43,18 @@ export interface VadOptions {
    */
   maxSpeechMs: number;
   /**
+   * PA-318: optional soft chunk limit (ms) for continuous prose dictation.
+   * Once speech has lasted at least `softMaxSpeechMs`, a brief energy dip of
+   * `softDipMs` (rather than the full `hangoverMs`) cleanly closes the chunk
+   * at a word/breath boundary before `maxSpeechMs` forces a hard cut.
+   */
+  softMaxSpeechMs?: number;
+  /**
+   * PA-318: brief silence/energy-dip duration (ms) used once `softMaxSpeechMs`
+   * has elapsed (defaults to 120 ms when `softMaxSpeechMs` is set).
+   */
+  softDipMs?: number;
+  /**
    * PA-85: how many times the tracked ambient noise floor a frame must
    * exceed to count as speech. Only ever makes the gate *stricter* (the
    * absolute floor is a minimum).
@@ -77,6 +89,20 @@ export const DEFAULT_VAD_OPTIONS: VadOptions = {
 export const PAGE_WATCH_SPEECH_VAD_OPTIONS: VadOptions = {
   ...DEFAULT_VAD_OPTIONS,
   hangoverMs: 500,
+};
+
+/**
+ * PA-318: Hands-free prose dictation VAD preset for batch STT models.
+ * Keeps an 800ms natural-pause hangover while softly splitting continuous
+ * monologues at a brief 120ms energy dip past 12s (and hard-capping at 15s)
+ * so long paragraphs commit steadily without slicing mid-word.
+ */
+export const NOTE_DICTATION_VAD_OPTIONS: VadOptions = {
+  ...DEFAULT_VAD_OPTIONS,
+  hangoverMs: 800,
+  softMaxSpeechMs: 12_000,
+  softDipMs: 120,
+  maxSpeechMs: 15_000,
 };
 
 /**
@@ -173,7 +199,14 @@ export class SpeechEndpointer {
       if (this.silenceSinceMs === null) {
         this.silenceSinceMs = atMs;
       }
-      if (atMs - this.silenceSinceMs >= this.opts.hangoverMs) {
+      const inSoftWindow =
+        this.opts.softMaxSpeechMs !== undefined &&
+        this.speechStartedAtMs !== null &&
+        atMs - this.speechStartedAtMs >= this.opts.softMaxSpeechMs;
+      const effectiveHangoverMs = inSoftWindow
+        ? Math.min(this.opts.hangoverMs, this.opts.softDipMs ?? 120)
+        : this.opts.hangoverMs;
+      if (atMs - this.silenceSinceMs >= effectiveHangoverMs) {
         const longEnough =
           this.speechStartedAtMs !== null &&
           this.silenceSinceMs - this.speechStartedAtMs >= this.opts.minSpeechMs;

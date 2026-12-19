@@ -13,12 +13,14 @@ import {
   PLANNER_MODEL_CAPABILITIES,
   defaultEndpointsForProviderKind,
   effectivePlannerModelCapabilities,
+  effectiveSttStreamingMode,
   isAudioProviderKind,
   isFixedEndpointProviderKind,
   isImageProviderKind,
   isSubscriptionProviderKind,
   parseTemplatePayload,
   plannerModelHasCapability,
+  resolveLiveSttGrpcTarget,
   type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
@@ -34,6 +36,7 @@ import {
   type DiscoveredPlannerModel,
   type GeminiLiveSettingsDto,
   type NoteAutocompleteMode,
+  type NoteDictationCleanupMode,
   type PlannerModel,
   type PlannerModelCapability,
   type PlannerProvider,
@@ -43,6 +46,7 @@ import {
   type PlannerSettingsDto,
   type ProvidersAndModelsExportData,
   type SettingsResponse,
+  type SttStreamingMode,
   type TestPlannerEmbeddingResponse,
   type TestPlannerModelResponse,
   type UpdateGeminiLiveSettingsRequest,
@@ -60,6 +64,7 @@ import {
   setCachedAutocompleteModelId,
   setCachedNoteAutocompleteContextLevel,
   setCachedNoteAutocompleteMode,
+  setCachedNoteDictationCleanupMode,
 } from '../agent/prompt-autocomplete.js';
 import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -91,6 +96,7 @@ import {
   GeminiLiveUsageSection,
   HandwritingModelUsageSection,
   ImageGenerationUsageSection,
+  STT_STREAMING_MODE_LABELS,
   TitleModelUsageSection,
   VoiceUsageSection,
   embeddingModelDisclosure,
@@ -115,6 +121,7 @@ export {
   GeminiLiveUsageSection,
   HandwritingModelUsageSection,
   ImageGenerationUsageSection,
+  STT_STREAMING_MODE_LABELS,
   TitleModelUsageSection,
   VoiceUsageSection,
   embeddingModelDisclosure,
@@ -185,6 +192,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const [newProviderKind, setNewProviderKind] = useState<PlannerProviderKind>('openai-compatible');
   const [newProviderLabel, setNewProviderLabel] = useState('');
   const [newProviderBaseUrl, setNewProviderBaseUrl] = useState('');
+  const [newProviderGrpcUrl, setNewProviderGrpcUrl] = useState('');
   const [newProviderApiKey, setNewProviderApiKey] = useState('');
   const [newProviderEndpoints, setNewProviderEndpoints] = useState<PlannerProviderEndpoint[]>([
     'openai',
@@ -239,6 +247,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
       setCachedNoteAutocompleteMode(hostId, se.noteAutocompleteMode ?? 'off');
       setCachedNoteAutocompleteContextLevel(hostId, se.noteAutocompleteContextLevel ?? 'basic');
+      setCachedNoteDictationCleanupMode(hostId, se.noteDictationCleanupMode ?? 'off');
       if (autocompleteStatsSeqRef.current === statsSeq) {
         setAutocompleteStats(acStats);
       }
@@ -382,6 +391,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     if (!newProviderBaseUrl.trim() || newProviderBaseUrl.trim() === prevDefaults.baseUrl) {
       setNewProviderBaseUrl(nextDefaults.baseUrl);
     }
+    if (nextKind !== 'live-stt') {
+      setNewProviderGrpcUrl('');
+    }
     if (nextKind === 'antigravity-oauth') {
       setNewProviderAntigravityAuthMode(hasLocalAgyAuth ? 'cli-import' : 'oauth');
     }
@@ -390,6 +402,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   const createProvider = (): void => {
     const label = newProviderLabel.trim();
     const baseUrl = newProviderBaseUrl.trim();
+    const grpcUrl = newProviderGrpcUrl.trim();
     const apiKey = newProviderApiKey.trim();
     const setupToken = newProviderSetupToken.trim();
     if (!label) {
@@ -427,6 +440,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
           label,
           kind: newProviderKind,
           ...(baseUrl.length > 0 ? { baseUrl } : {}),
+          ...(newProviderKind === 'live-stt' && grpcUrl.length > 0 ? { grpcUrl } : {}),
           ...(apiKey.length > 0 ? { apiKey } : {}),
         });
       } else {
@@ -442,6 +456,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       }
       setNewProviderLabel('');
       setNewProviderBaseUrl('');
+      setNewProviderGrpcUrl('');
       setNewProviderApiKey('');
       setNewProviderEndpoints(['openai']);
       setNewProviderSetupToken('');
@@ -470,6 +485,31 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
   /** PA-307: Voice input (STT) model assignment (`voiceSttModelId`). */
   const saveVoiceSttModel = (value: string): void => {
     void withBusy(() => api.updatePlannerSettings({ voiceSttModelId: value || null }));
+  };
+
+  /** PA-316: Notes dictation STT model assignment (`noteDictationSttModelId`; null inherits `voiceSttModelId`). */
+  const saveNoteDictationSttModel = (value: string): void => {
+    void withBusy(() =>
+      api.updatePlannerSettings(buildNoteDictationSettingsPatch({ modelId: value })),
+    );
+  };
+
+  /** PA-316: Default language hint for Notes dictation (`noteDictationLanguage`; '' = auto-detect). */
+  const saveNoteDictationLanguage = (value: string): void => {
+    void withBusy(() =>
+      api.updatePlannerSettings(buildNoteDictationSettingsPatch({ language: value })),
+    );
+  };
+
+  /** PA-319: Host-level opt-in LLM cleanup mode for Notes dictation (`'off' | 'on-stop' | 'live'`). */
+  const saveNoteDictationCleanupMode = (mode: NoteDictationCleanupMode): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings(
+        buildNoteDictationSettingsPatch({ cleanupMode: mode }),
+      );
+      setCachedNoteDictationCleanupMode(hostId, updated.noteDictationCleanupMode ?? mode);
+      return updated;
+    });
   };
 
   /** PA-307: Voice talk-back (TTS) model assignment (`voiceTtsModelId`). */
@@ -1251,6 +1291,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                 kind={newProviderKind}
                 label={newProviderLabel}
                 baseUrl={newProviderBaseUrl}
+                grpcUrl={newProviderGrpcUrl}
                 apiKey={newProviderApiKey}
                 endpoints={newProviderEndpoints}
                 setupToken={newProviderSetupToken}
@@ -1261,6 +1302,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                 onChangeKind={handleSelectNewProviderKind}
                 onChangeLabel={setNewProviderLabel}
                 onChangeBaseUrl={setNewProviderBaseUrl}
+                onChangeGrpcUrl={setNewProviderGrpcUrl}
                 onChangeApiKey={setNewProviderApiKey}
                 onChangeEndpoints={setNewProviderEndpoints}
                 onChangeSetupToken={setNewProviderSetupToken}
@@ -1370,6 +1412,16 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
                       ? { maxOutputTokens: input.maxOutputTokens }
                       : {}),
                     ...(input.sampleRateHz !== undefined ? { sampleRateHz: input.sampleRateHz } : {}),
+                    ...(input.sttStreamingMode !== undefined
+                      ? { sttStreamingMode: input.sttStreamingMode }
+                      : {}),
+                    ...(input.sttHasEou !== undefined ? { sttHasEou: input.sttHasEou } : {}),
+                    ...(input.sttHasPunctuation !== undefined
+                      ? { sttHasPunctuation: input.sttHasPunctuation }
+                      : {}),
+                    ...(input.sttMultilingual !== undefined
+                      ? { sttMultilingual: input.sttMultilingual }
+                      : {}),
                   }),
                 )
               }
@@ -1471,6 +1523,10 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
             <VoiceUsageSection
               voiceSttModelId={plannerSettings?.voiceSttModelId ?? null}
               voiceTtsModelId={plannerSettings?.voiceTtsModelId ?? null}
+              noteDictationSttModelId={plannerSettings?.noteDictationSttModelId ?? null}
+              noteDictationLanguage={plannerSettings?.noteDictationLanguage ?? ''}
+              noteDictationCleanupMode={plannerSettings?.noteDictationCleanupMode ?? 'off'}
+              titleModelId={plannerSettings?.titleModelId ?? null}
               models={models}
               providers={providers}
               runtimeSettings={runtimeSettings}
@@ -1478,6 +1534,9 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               runtimeBusy={runtimeBusy}
               onChangeStt={saveVoiceSttModel}
               onChangeTts={saveVoiceTtsModel}
+              onChangeNoteDictationStt={saveNoteDictationSttModel}
+              onChangeNoteDictationLanguage={saveNoteDictationLanguage}
+              onChangeNoteDictationCleanupMode={saveNoteDictationCleanupMode}
               onSaveRuntimeDebounced={saveRuntimeDebounced}
               onSaveRuntimeNow={saveRuntimeNow}
             />
@@ -1535,6 +1594,7 @@ export interface AddProviderFormProps {
   kind: PlannerProviderKind;
   label: string;
   baseUrl: string;
+  grpcUrl?: string;
   apiKey: string;
   endpoints: PlannerProviderEndpoint[];
   setupToken: string;
@@ -1545,6 +1605,7 @@ export interface AddProviderFormProps {
   onChangeKind: (kind: PlannerProviderKind) => void;
   onChangeLabel: (label: string) => void;
   onChangeBaseUrl: (baseUrl: string) => void;
+  onChangeGrpcUrl?: (grpcUrl: string) => void;
   onChangeApiKey: (apiKey: string) => void;
   onChangeEndpoints: (endpoints: PlannerProviderEndpoint[]) => void;
   onChangeSetupToken: (token: string) => void;
@@ -1562,6 +1623,7 @@ export function AddProviderForm({
   kind,
   label,
   baseUrl,
+  grpcUrl = '',
   apiKey,
   endpoints,
   setupToken,
@@ -1572,6 +1634,7 @@ export function AddProviderForm({
   onChangeKind,
   onChangeLabel,
   onChangeBaseUrl,
+  onChangeGrpcUrl,
   onChangeApiKey,
   onChangeEndpoints,
   onChangeSetupToken,
@@ -1727,6 +1790,32 @@ export function AddProviderForm({
             />
           </div>
 
+          {kind === 'live-stt' && (
+            <div className="planner-field" style={{ marginTop: 8 }}>
+              <label htmlFor="new-provider-grpc-url">gRPC address</label>
+              <input
+                id="new-provider-grpc-url"
+                data-testid="new-provider-grpc-url"
+                type="text"
+                placeholder="e.g. 127.0.0.1:50051 — leave blank to derive from URL"
+                value={grpcUrl}
+                disabled={busy}
+                onChange={(e) => onChangeGrpcUrl?.(e.target.value)}
+              />
+              {(() => {
+                const target = resolveLiveSttGrpcTarget(baseUrl, grpcUrl);
+                if (!target) return null;
+                return (
+                  <span className="planner-row-meta">
+                    Effective gRPC target: <code>{target.address}</code> ·{' '}
+                    {target.useTls ? 'TLS' : 'plaintext'} (use <code>grpcs://</code> for TLS or{' '}
+                    <code>grpc://</code> for plaintext)
+                  </span>
+                );
+              })()}
+            </div>
+          )}
+
           {showEndpointToggles && (
             <div className="planner-field" style={{ marginTop: 8 }}>
               <label>Endpoints</label>
@@ -1864,6 +1953,7 @@ export interface PlannerProviderSectionProps {
   onSaveProvider: (patch: {
     label?: string;
     baseUrl?: string;
+    grpcUrl?: string | null;
     apiKey?: string;
     endpoints?: PlannerProviderEndpoint[];
     setupToken?: string;
@@ -1883,6 +1973,10 @@ export interface PlannerProviderSectionProps {
     contextWindow?: number | null;
     maxOutputTokens?: number | null;
     sampleRateHz?: number | null;
+    sttStreamingMode?: SttStreamingMode | null;
+    sttHasEou?: boolean | null;
+    sttHasPunctuation?: boolean | null;
+    sttMultilingual?: boolean | null;
   }) => void;
   onSetModelLimit: (id: string, patch: UpdatePlannerModelRequest) => void;
   onRemoveModel: (id: string) => void;
@@ -1959,6 +2053,9 @@ export function PlannerProviderSection({
   const [modelsExpanded, setModelsExpanded] = useState(initialModelsExpanded);
   const [labelInput, setLabelInput] = useState(provider.label);
   const [baseUrlInput, setBaseUrlInput] = useState(provider.baseUrl);
+  const [grpcUrlInput, setGrpcUrlInput] = useState(provider.grpcUrl ?? '');
+  const [discoveredGrpcPort, setDiscoveredGrpcPort] = useState<number | null>(null);
+  const [discoveredGrpcAddress, setDiscoveredGrpcAddress] = useState<string | null>(null);
   const [endpointsInput, setEndpointsInput] = useState<PlannerProviderEndpoint[]>(
     provider.endpoints?.length
       ? provider.endpoints
@@ -2037,12 +2134,13 @@ export function PlannerProviderSection({
   useEffect(() => {
     setLabelInput(provider.label);
     setBaseUrlInput(provider.baseUrl);
+    setGrpcUrlInput(provider.grpcUrl ?? '');
     setEndpointsInput(
       provider.endpoints?.length
         ? provider.endpoints
         : defaultEndpointsForProviderKind(provider.kind),
     );
-  }, [provider.label, provider.baseUrl, provider.endpoints, provider.kind]);
+  }, [provider.label, provider.baseUrl, provider.grpcUrl, provider.endpoints, provider.kind]);
 
   useEffect(() => {
     return () => {
@@ -2062,27 +2160,20 @@ export function PlannerProviderSection({
   };
 
   const saveProvider = (): void => {
-    const trimmedLabel = labelInput.trim();
-    const trimmedBaseUrl = baseUrlInput.trim();
-    const trimmedKey = apiKeyInput.trim();
-    const trimmedSetupToken = setupTokenInput.trim();
-    if (!trimmedLabel || (!isSubscriptionOAuth && !trimmedBaseUrl)) {
-      onError(
-        isSubscriptionOAuth
-          ? 'Provider label is required.'
-          : 'Provider label and base URL are required.',
-      );
+    const built = buildPlannerProviderSavePatch({
+      kind: provider.kind,
+      label: labelInput,
+      baseUrl: baseUrlInput,
+      grpcUrl: grpcUrlInput,
+      apiKey: apiKeyInput,
+      setupToken: setupTokenInput,
+      endpoints: endpointsInput,
+    });
+    if (!built.ok) {
+      onError(built.error);
       return;
     }
-    onSaveProvider({
-      label: trimmedLabel,
-      ...(trimmedBaseUrl.length > 0 ? { baseUrl: trimmedBaseUrl } : {}),
-      ...(!isSubscriptionOAuth && trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
-      ...(!isSubscriptionOAuth && !isFixedEndpoint && endpointsInput.length > 0
-        ? { endpoints: endpointsInput }
-        : {}),
-      ...(isClaudeOAuth && trimmedSetupToken.length > 0 ? { setupToken: trimmedSetupToken } : {}),
-    });
+    onSaveProvider(built.patch);
     setApiKeyInput('');
     setSetupTokenInput('');
   };
@@ -2354,6 +2445,16 @@ export function PlannerProviderSection({
       ...(ctx !== undefined ? { contextWindow: ctx } : {}),
       ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
       ...(matched?.sampleRateHz !== undefined ? { sampleRateHz: matched.sampleRateHz } : {}),
+      ...(matched?.sttStreamingMode !== undefined
+        ? { sttStreamingMode: matched.sttStreamingMode }
+        : {}),
+      ...(matched?.sttHasEou !== undefined ? { sttHasEou: matched.sttHasEou } : {}),
+      ...(matched?.sttHasPunctuation !== undefined
+        ? { sttHasPunctuation: matched.sttHasPunctuation }
+        : {}),
+      ...(matched?.sttMultilingual !== undefined
+        ? { sttMultilingual: matched.sttMultilingual }
+        : {}),
     });
     setNewModelId('');
     setNewModelLabel('');
@@ -2373,11 +2474,19 @@ export function PlannerProviderSection({
             ? res.models
             : res.modelIds.map((id) => ({ id }));
         setDiscoveredModels(nextModels);
+        if (provider.kind === 'live-stt') {
+          setDiscoveredGrpcPort(res.discoveredGrpcPort ?? null);
+          setDiscoveredGrpcAddress(res.discoveredGrpcAddress ?? null);
+        }
         setSuggestionsOpen(true);
+        const grpcSuffix =
+          provider.kind === 'live-stt' && res.discoveredGrpcAddress
+            ? ` (gRPC: ${res.discoveredGrpcAddress})`
+            : '';
         setDiscoverMessage(
           nextModels.length > 0
-            ? `${nextModels.length} model${nextModels.length === 1 ? '' : 's'} available — start typing an id below to pick one.`
-            : 'The endpoint listed no models.',
+            ? `${nextModels.length} model${nextModels.length === 1 ? '' : 's'} available${grpcSuffix} — start typing an id below to pick one.`
+            : `The endpoint listed no models.${grpcSuffix}`,
         );
       } catch (err) {
         onApiError(err);
@@ -3012,6 +3121,61 @@ export function PlannerProviderSection({
             />
           </div>
 
+          {provider.kind === 'live-stt' && (
+            <div className="planner-field" style={{ marginTop: 8 }}>
+              <label htmlFor={`provider-grpc-url-${provider.id}`}>gRPC address</label>
+              <input
+                id={`provider-grpc-url-${provider.id}`}
+                data-testid={`provider-grpc-url-${provider.id}`}
+                type="text"
+                placeholder="e.g. 127.0.0.1:50051 — leave blank to derive from URL"
+                value={grpcUrlInput}
+                disabled={busy}
+                onChange={(e) => setGrpcUrlInput(e.target.value)}
+              />
+              {(() => {
+                const resolvedTarget = resolveLiveSttGrpcTarget(
+                  baseUrlInput || provider.baseUrl,
+                  grpcUrlInput,
+                  discoveredGrpcPort,
+                );
+                const effectiveAddr = resolvedTarget?.address ?? discoveredGrpcAddress;
+                if (!effectiveAddr) return null;
+                const transportLabel = resolvedTarget?.useTls ? 'TLS' : 'plaintext';
+                return (
+                  <span
+                    className="planner-row-meta"
+                    data-testid={`provider-effective-grpc-${provider.id}`}
+                  >
+                    Effective gRPC target: <code>{effectiveAddr}</code> · {transportLabel}
+                    {!grpcUrlInput.trim() && discoveredGrpcPort !== null
+                      ? ` (discovered port ${discoveredGrpcPort})`
+                      : !grpcUrlInput.trim()
+                        ? ' (derived from URL)'
+                        : ''}
+                    {' — '}use <code>grpcs://</code> for TLS or <code>grpc://</code> for plaintext
+                    {!grpcUrlInput.trim() &&
+                      discoveredGrpcPort !== null &&
+                      discoveredGrpcAddress && (
+                        <>
+                          {' '}
+                          <button
+                            type="button"
+                            className="planner-btn"
+                            style={{ padding: '1px 6px', fontSize: 11 }}
+                            disabled={busy}
+                            onClick={() => setGrpcUrlInput(discoveredGrpcAddress)}
+                          >
+                            Use discovered
+                          </button>
+                        </>
+                      )}
+                  </span>
+                );
+              })()}
+            </div>
+          )}
+
           {!isFixedEndpoint && (
             <div className="planner-field" style={{ marginTop: 8 }}>
               <label>Endpoints</label>
@@ -3308,6 +3472,11 @@ export function PlannerProviderSection({
                 {selectedDiscovered.sampleRateHz
                   ? ` · ${selectedDiscovered.sampleRateHz.toLocaleString()} Hz`
                   : ''}
+                {selectedDiscovered.sttStreamingMode
+                  ? ` · ${STT_STREAMING_MODE_LABELS[selectedDiscovered.sttStreamingMode]}`
+                  : ''}
+                {selectedDiscovered.sttHasPunctuation === false ? ' · No punctuation' : ''}
+                {selectedDiscovered.sttMultilingual === true ? ' · Multilingual' : ''}
               </p>
             )}
 
@@ -3324,13 +3493,22 @@ export function PlannerProviderSection({
                     onClick={() => selectDiscoveredModel(item)}
                   >
                     <span>{item.id}</span>
-                    {item.capabilities && item.capabilities.length > 0 && (
+                    {((item.capabilities && item.capabilities.length > 0) ||
+                      item.sttStreamingMode) && (
                       <span className="planner-model-caps">
-                        {item.capabilities.map((cap) => (
+                        {item.capabilities?.map((cap) => (
                           <span key={cap} className="planner-cap-badge" data-capability={cap}>
                             {CAPABILITY_LABELS[cap]}
                           </span>
                         ))}
+                        {item.sttStreamingMode && (
+                          <span
+                            className="planner-stt-badge"
+                            data-stt-transport={item.sttStreamingMode}
+                          >
+                            {STT_STREAMING_MODE_LABELS[item.sttStreamingMode]}
+                          </span>
+                        )}
                       </span>
                     )}
                   </button>
@@ -3444,6 +3622,9 @@ export function PlannerModelRow({
   const [sampleRateDraft, setSampleRateDraft] = useState(
     model.sampleRateHz != null ? String(model.sampleRateHz) : '',
   );
+  const [sttStreamingModeDraft, setSttStreamingModeDraft] = useState<SttStreamingMode>(() =>
+    effectiveSttStreamingMode(model.sttStreamingMode),
+  );
   const [capabilitiesDraft, setCapabilitiesDraft] = useState<PlannerModelCapability[]>(() => [
     ...effectivePlannerModelCapabilities(model.capabilities),
   ]);
@@ -3461,6 +3642,7 @@ export function PlannerModelRow({
     setCacheReadPriceDraft(model.cacheReadPricePerMTok != null ? String(model.cacheReadPricePerMTok) : '');
     setCacheWritePriceDraft(model.cacheWritePricePerMTok != null ? String(model.cacheWritePricePerMTok) : '');
     setSampleRateDraft(model.sampleRateHz != null ? String(model.sampleRateHz) : '');
+    setSttStreamingModeDraft(effectiveSttStreamingMode(model.sttStreamingMode));
     setCapabilitiesDraft([...effectivePlannerModelCapabilities(model.capabilities)]);
   }, [model]);
 
@@ -3536,15 +3718,22 @@ export function PlannerModelRow({
       }
     }
 
+    const hasSttDraft = capabilitiesDraft.includes('stt');
+
     if (isSinglePurpose) {
       onError?.(null);
       setEditing(false);
-      onSave({
-        label: trimmedLabel,
-        supportsEffort: false,
-        capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
-        ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
-      });
+      onSave(
+        buildSttAwareModelPatch(
+          {
+            label: trimmedLabel,
+            supportsEffort: false,
+            capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
+            ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
+          },
+          hasSttDraft ? sttStreamingModeDraft : undefined,
+        ),
+      );
       return;
     }
 
@@ -3583,24 +3772,31 @@ export function PlannerModelRow({
 
     onError?.(null);
     setEditing(false);
-    onSave({
-      label: trimmedLabel,
-      supportsEffort: supportsEffortDraft,
-      contextWindow: ctxRes.value,
-      ...(!isCodexOAuth ? { maxOutputTokens: maxOutRes.value } : {}),
-      promptCaching: promptCachingDraft === 'auto' ? null : promptCachingDraft === 'on',
-      supportsImages: supportsImagesDraft === 'auto' ? null : supportsImagesDraft === 'on',
-      supportsPdf: supportsPdfDraft === 'on' ? true : model.supportsPdf == null ? null : false,
-      inputPricePerMTok: inPriceRes.value,
-      outputPricePerMTok: outPriceRes.value,
-      cacheReadPricePerMTok: cacheReadRes.value,
-      cacheWritePricePerMTok: cacheWriteRes.value,
-      capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
-      ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
-    });
+    onSave(
+      buildSttAwareModelPatch(
+        {
+          label: trimmedLabel,
+          supportsEffort: supportsEffortDraft,
+          contextWindow: ctxRes.value,
+          ...(!isCodexOAuth ? { maxOutputTokens: maxOutRes.value } : {}),
+          promptCaching: promptCachingDraft === 'auto' ? null : promptCachingDraft === 'on',
+          supportsImages: supportsImagesDraft === 'auto' ? null : supportsImagesDraft === 'on',
+          supportsPdf: supportsPdfDraft === 'on' ? true : model.supportsPdf == null ? null : false,
+          inputPricePerMTok: inPriceRes.value,
+          outputPricePerMTok: outPriceRes.value,
+          cacheReadPricePerMTok: cacheReadRes.value,
+          cacheWritePricePerMTok: cacheWriteRes.value,
+          capabilities: PLANNER_MODEL_CAPABILITIES.filter((cap) => capabilitiesDraft.includes(cap)),
+          ...(sampleRateValue !== undefined ? { sampleRateHz: sampleRateValue } : {}),
+        },
+        hasSttDraft ? sttStreamingModeDraft : undefined,
+      ),
+    );
   };
 
   const effectiveCapabilities = effectivePlannerModelCapabilities(model.capabilities);
+  const hasSttCapability = effectiveCapabilities.includes('stt');
+  const effectiveSttMode = effectiveSttStreamingMode(model.sttStreamingMode);
 
   return (
     <div
@@ -3650,6 +3846,33 @@ export function PlannerModelRow({
               ))}
             </span>
           )}
+          {hasSttCapability && (
+            <span className="planner-stt-meta-badges" data-testid={`stt-meta-badges-${model.id}`}>
+              <span
+                className="planner-stt-badge"
+                data-stt-transport={effectiveSttMode}
+                data-testid={`stt-transport-badge-${model.id}`}
+              >
+                {STT_STREAMING_MODE_LABELS[effectiveSttMode]}
+              </span>
+              {model.sttHasPunctuation === false && (
+                <span
+                  className="planner-stt-badge planner-stt-badge--hint"
+                  data-stt-hint="no-punctuation"
+                >
+                  No punctuation
+                </span>
+              )}
+              {model.sttMultilingual === true && (
+                <span
+                  className="planner-stt-badge planner-stt-badge--hint"
+                  data-stt-hint="multilingual"
+                >
+                  Multilingual
+                </span>
+              )}
+            </span>
+          )}
           {testResult === 'testing' && <span className="planner-row-meta"> — testing…</span>}
           {testResult && testResult !== 'testing' && (
             <>
@@ -3657,6 +3880,15 @@ export function PlannerModelRow({
                 {' '}
                 — {testResult.ok ? `OK (${testResult.latencyMs}ms)` : 'Failed'}: {testResult.message}
               </span>
+              {testResult.grpcReachable !== undefined && (
+                <span
+                  className={testResult.grpcReachable ? 'planner-test-ok' : 'planner-test-fail'}
+                  data-testid={`stt-grpc-probe-${model.id}`}
+                >
+                  {' '}
+                  · {testResult.grpcMessage ?? (testResult.grpcReachable ? 'gRPC reachable' : 'gRPC unreachable')}
+                </span>
+              )}
               {testResult.ok && testResult.audioBase64 && (
                 <button
                   type="button"
@@ -3837,6 +4069,25 @@ export function PlannerModelRow({
                 />
               </label>
             )}
+            {capabilitiesDraft.includes('stt') && (
+              <label
+                className="planner-model-limit"
+                title="Transport used for speech-to-text: Batch HTTP (/v1/audio/transcriptions), live-stt gRPC streaming, or OpenAI-compatible Realtime WebSocket (/v1/realtime)."
+              >
+                <span>STT transport</span>
+                <select
+                  aria-label={`STT transport for ${model.modelId}`}
+                  data-testid={`stt-transport-select-${model.id}`}
+                  value={sttStreamingModeDraft}
+                  disabled={busy}
+                  onChange={(e) => setSttStreamingModeDraft(e.target.value as SttStreamingMode)}
+                >
+                  <option value="batch">Batch</option>
+                  <option value="live_stt_grpc">Streaming (gRPC)</option>
+                  <option value="openai_realtime">Realtime (WS)</option>
+                </select>
+              </label>
+            )}
           </div>
 
           <div
@@ -3941,6 +4192,96 @@ export function PlannerModelRow({
       )}
     </div>
   );
+}
+
+/**
+ * PA-316: Builds the validated `PATCH /api/planner/providers/:id` payload from
+ * the provider editor inputs, including `grpcUrl` normalization for `live-stt`.
+ */
+export function buildPlannerProviderSavePatch(input: {
+  kind: PlannerProviderKind;
+  label: string;
+  baseUrl: string;
+  grpcUrl?: string;
+  apiKey?: string;
+  setupToken?: string;
+  endpoints?: PlannerProviderEndpoint[];
+}):
+  | {
+      ok: true;
+      patch: {
+        label: string;
+        baseUrl?: string;
+        grpcUrl?: string | null;
+        apiKey?: string;
+        endpoints?: PlannerProviderEndpoint[];
+        setupToken?: string;
+      };
+    }
+  | { ok: false; error: string } {
+  const isSubscriptionOAuth = isSubscriptionProviderKind(input.kind);
+  const isFixedEndpoint = isFixedEndpointProviderKind(input.kind);
+  const trimmedLabel = input.label.trim();
+  const trimmedBaseUrl = input.baseUrl.trim();
+  const trimmedKey = (input.apiKey ?? '').trim();
+  const trimmedSetupToken = (input.setupToken ?? '').trim();
+  if (!trimmedLabel || (!isSubscriptionOAuth && !trimmedBaseUrl)) {
+    return {
+      ok: false,
+      error: isSubscriptionOAuth
+        ? 'Provider label is required.'
+        : 'Provider label and base URL are required.',
+    };
+  }
+  const endpoints = input.endpoints ?? [];
+  return {
+    ok: true,
+    patch: {
+      label: trimmedLabel,
+      ...(trimmedBaseUrl.length > 0 ? { baseUrl: trimmedBaseUrl } : {}),
+      ...(input.kind === 'live-stt' ? { grpcUrl: (input.grpcUrl ?? '').trim() || null } : {}),
+      ...(!isSubscriptionOAuth && trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
+      ...(!isSubscriptionOAuth && !isFixedEndpoint && endpoints.length > 0 ? { endpoints } : {}),
+      ...(input.kind === 'claude-oauth' && trimmedSetupToken.length > 0
+        ? { setupToken: trimmedSetupToken }
+        : {}),
+    },
+  };
+}
+
+/**
+ * PA-316: Attaches `sttStreamingMode` to a model update payload when the edited
+ * model carries the `stt` capability.
+ */
+export function buildSttAwareModelPatch(
+  base: UpdatePlannerModelRequest,
+  sttStreamingMode?: SttStreamingMode,
+): UpdatePlannerModelRequest {
+  return sttStreamingMode !== undefined ? { ...base, sttStreamingMode } : base;
+}
+
+/**
+ * PA-316 / PA-319: Normalizes Note dictation Settings PATCH payloads (`''` -> `null` for
+ * `noteDictationSttModelId` so it inherits `voiceSttModelId`; trimmed string for
+ * `noteDictationLanguage` where `''` means auto-detect; explicit `'off' | 'on-stop' | 'live'`
+ * for `noteDictationCleanupMode`).
+ */
+export function buildNoteDictationSettingsPatch(input: {
+  modelId?: string;
+  language?: string;
+  cleanupMode?: NoteDictationCleanupMode;
+}): {
+  noteDictationSttModelId?: string | null;
+  noteDictationLanguage?: string;
+  noteDictationCleanupMode?: NoteDictationCleanupMode;
+} {
+  return {
+    ...(input.modelId !== undefined
+      ? { noteDictationSttModelId: input.modelId.trim() || null }
+      : {}),
+    ...(input.language !== undefined ? { noteDictationLanguage: input.language.trim() } : {}),
+    ...(input.cleanupMode !== undefined ? { noteDictationCleanupMode: input.cleanupMode } : {}),
+  };
 }
 
 /**

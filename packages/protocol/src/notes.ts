@@ -5,6 +5,7 @@ import { ResolvedVaultIcon } from './notes-icons.js';
 import { ObsidianExcalidrawConfig } from './notes-excalidraw.js';
 import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { VaultNoteAutocompleteOverride } from './note-complete.js';
+import { VaultNoteDictationCleanupOverride } from './note-dictation-cleanup.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -263,6 +264,8 @@ export const NoteVaultInfo = z.object({
   handwritingRecognitionEnabled: z.boolean().optional(),
   /** PA-311: Per-vault override for model-backed inline note autocomplete (`'inherit'` by default). */
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  /** PA-319: Per-vault override for Notes voice dictation LLM cleanup (`'inherit'` by default; `'off'` locks cleanup off). */
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string(),
   versionStoreAvailable: z.boolean(),
   /** Vaults edit in place by default; worktrees are opt-in for large reorganizations. */
@@ -354,6 +357,8 @@ export const UpdateVaultRequest = z.object({
   handwritingRecognitionEnabled: z.boolean().optional(),
   /** PA-311: Per-vault override for model-backed inline note autocomplete (`'inherit' | 'off' | 'on'`). */
   noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
+  /** PA-319: Per-vault override for Notes voice dictation LLM cleanup (`'inherit' | 'off' | 'on-stop' | 'live'`). */
+  noteDictationCleanupMode: VaultNoteDictationCleanupOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
   syncPaused: z.boolean().optional(),
   syncIntervalSeconds: z

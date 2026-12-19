@@ -82,6 +82,7 @@ describe('resolveProxyTarget', () => {
       '/api/notes/vaults/v1/annotations?all=1&kind=callout&limit=20',
       '/api/notes/vaults/v1/annotations/01J00000000000000000000001',
       '/api/notes/vaults/v1/translate',
+      '/api/notes/vaults/v1/dictation/cleanup',
     ]) {
       expect(resolveProxyTarget(upstream)).toEqual({
         kind: 'proxy',
