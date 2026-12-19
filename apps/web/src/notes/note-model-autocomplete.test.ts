@@ -8,10 +8,13 @@ import type { EditorView } from '@codemirror/view';
 import type { NoteCompletionRequest, NoteCompletionResponse, PlannerSettingsDto } from '@pocketagent/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  getCachedNoteAutocompleteContextLevel,
   getCachedNoteAutocompleteMode,
   loadAutocompleteModelId,
   resetAutocompleteModelCache,
+  setCachedNoteAutocompleteContextLevel,
   setCachedNoteAutocompleteMode,
+  subscribeNoteAutocompleteContextLevelChanged,
   subscribeNoteAutocompleteModeChanged,
 } from '../agent/prompt-autocomplete.js';
 import { buildCompletionVocabulary } from '../agent/vocabulary.js';
@@ -222,12 +225,20 @@ describe('PA-311: note model autocomplete helpers & cache', () => {
 
   it('caches noteAutocompleteMode per host and notifies subscribers', async () => {
     expect(getCachedNoteAutocompleteMode('h1')).toBe('off');
+    expect(getCachedNoteAutocompleteContextLevel('h1')).toBe('basic');
     const events: Array<[string, string]> = [];
+    const ctxEvents: Array<[string, string]> = [];
     const unsub = subscribeNoteAutocompleteModeChanged((host, mode) => events.push([host, mode]));
+    const unsubCtx = subscribeNoteAutocompleteContextLevelChanged((host, level) =>
+      ctxEvents.push([host, level]),
+    );
 
     setCachedNoteAutocompleteMode('h1', 'manual');
+    setCachedNoteAutocompleteContextLevel('h1', 'rich');
     expect(getCachedNoteAutocompleteMode('h1')).toBe('manual');
+    expect(getCachedNoteAutocompleteContextLevel('h1')).toBe('rich');
     expect(events).toEqual([['h1', 'manual']]);
+    expect(ctxEvents).toEqual([['h1', 'rich']]);
 
     await loadAutocompleteModelId(
       {
@@ -237,16 +248,23 @@ describe('PA-311: note model autocomplete helpers & cache', () => {
             autocompleteLogText: false,
             autocompleteContextLevel: 'basic',
             noteAutocompleteMode: 'auto',
+            noteAutocompleteContextLevel: 'rich',
           }) as PlannerSettingsDto,
       },
       'h2',
     );
     expect(getCachedNoteAutocompleteMode('h2')).toBe('auto');
+    expect(getCachedNoteAutocompleteContextLevel('h2')).toBe('rich');
     expect(events).toEqual([
       ['h1', 'manual'],
       ['h2', 'auto'],
     ]);
+    expect(ctxEvents).toEqual([
+      ['h1', 'rich'],
+      ['h2', 'rich'],
+    ]);
     unsub();
+    unsubCtx();
   });
 });
 

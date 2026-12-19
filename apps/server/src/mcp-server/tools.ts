@@ -2226,7 +2226,7 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'headerValue',
 ]);
 
-/** PA-244 / PA-245 / PA-246 / PA-247 / PA-311: prompt and note autocomplete
+/** PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312: prompt and note autocomplete
     settings direct human draft/note keystrokes, rich context selection, and
     opt-in text logging, so MCP principals cannot change them. */
 const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
@@ -2235,6 +2235,7 @@ const FORBIDDEN_AUTOCOMPLETE_KEYS = new Set([
   'autocompleteLogText',
   'autocompleteContextLevel',
   'noteAutocompleteMode',
+  'noteAutocompleteContextLevel',
 ]);
 
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {

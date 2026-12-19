@@ -1308,6 +1308,15 @@ export const PlannerSettingsDto = z.object({
    */
   noteAutocompleteMode: NoteAutocompleteMode.optional(),
   /**
+   * PA-312: Host-level server-authoritative context level for model-backed
+   * inline completion inside Notes (`'basic' | 'rich'`, default `'basic'`).
+   * `'basic'` sends only the active note; `'rich'` adds bounded, cached
+   * same-vault cross-note context (1-hop links, backlinks, prior daily note,
+   * and pinned FTS5 chunks). Refused from MCP principals and omitted from Hub
+   * templates.
+   */
+  noteAutocompleteContextLevel: AutocompleteContextLevel.optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -1398,6 +1407,9 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-311: see `PlannerSettingsDto.noteAutocompleteMode` (`'off' | 'manual' | 'auto'`,
       default `'off'`; refused from MCP). */
   noteAutocompleteMode: NoteAutocompleteMode.optional(),
+  /** PA-312: see `PlannerSettingsDto.noteAutocompleteContextLevel` (`'basic' | 'rich'`,
+      default `'basic'`; refused from MCP). */
+  noteAutocompleteContextLevel: AutocompleteContextLevel.optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),

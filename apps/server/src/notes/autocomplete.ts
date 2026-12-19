@@ -1,13 +1,20 @@
 import crypto from 'node:crypto';
 import {
+  DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
   NOTE_COMPLETE_MAX_HEADINGS,
   NOTE_COMPLETE_MAX_HEADING_CHARS,
   NOTE_COMPLETE_MAX_TITLE_CHARS,
   sanitizeUntrustedText,
+  type AutocompleteContextLevel,
   type AutocompleteDevice,
   type NoteCompletionResponse,
 } from '@pocketagent/protocol';
 import type { AutocompleteTransport } from '../prompt-history/autocomplete-transport.js';
+import {
+  NOTE_RELATED_FENCE_OPEN,
+  noteAutocompleteFenceNonce,
+  type NoteRichContextProvider,
+} from './rich-context.js';
 
 /**
  * PA-311 (Epic PA-309, Phase 2): Server-side inline prose/Markdown continuation
@@ -79,10 +86,11 @@ function sanitizeFencedBody(text: string, nonce: string): string {
   return text
     .split(nonce)
     .join('')
+    .replaceAll(NOTE_RELATED_FENCE_OPEN, '<<-RELATED_NOTES')
+    .replaceAll('<<<CONVERSATION', '<<-CONVERSATION')
     .replaceAll('<<<NOTE_BEFORE', '<<-NOTE_BEFORE')
-    .replaceAll('<<<END_NOTE_BEFORE', '<<-END_NOTE_BEFORE')
     .replaceAll('<<<NOTE_AFTER', '<<-NOTE_AFTER')
-    .replaceAll('<<<END_NOTE_AFTER', '<<-END_NOTE_AFTER');
+    .replaceAll('<<<END', '<<-END');
 }
 
 function sliceTailSafe(text: string, maxChars: number): string {
@@ -175,26 +183,37 @@ function buildMetadataLines(opts: {
 }
 
 /**
- * Builds the plain `/v1/completions` prompt with stable metadata first (`Title`,
- * `Section`) and the cursor prefix at the end so appending monotonically stays
- * KV-cache-friendly (`cache_prompt: true`).
+ * Builds the plain `/v1/completions` prompt with stable pinned cross-note
+ * context (PA-312) and metadata first (`Title`, `Section`) and the cursor
+ * prefix at the end so appending monotonically stays KV-cache-friendly
+ * (`cache_prompt: true`).
  */
 export function buildNotePlainPrompt(opts: {
+  relatedContext?: string | null;
   title?: string | null;
   headings?: readonly string[] | null;
   cutPrefix: string;
 }): string {
+  const sections: string[] = [];
+  if (opts.relatedContext) {
+    sections.push(opts.relatedContext);
+  }
   const headerLines = buildMetadataLines(opts);
-  if (headerLines.length === 0) return opts.cutPrefix;
-  return `${headerLines.join('\n')}\n\n${opts.cutPrefix}`;
+  if (headerLines.length > 0) {
+    sections.push(headerLines.join('\n'));
+  }
+  if (sections.length === 0) return opts.cutPrefix;
+  return `${sections.join('\n\n')}\n\n${opts.cutPrefix}`;
 }
 
 /**
  * Builds the nonce-fenced user message for `/v1/chat/completions` and native
- * Gemini `:generateContent`, including optional short text after the cursor so
- * the model avoids repeating it.
+ * Gemini `:generateContent`, placing optional pinned cross-note context first
+ * (PA-312) and including optional short text after the cursor so the model
+ * avoids repeating it.
  */
 export function buildNoteChatUserPrompt(opts: {
+  relatedContext?: string | null;
   title?: string | null;
   headings?: readonly string[] | null;
   cutPrefix: string;
@@ -209,12 +228,16 @@ export function buildNoteChatUserPrompt(opts: {
 
   if (opts.isWarmup) {
     const parts: string[] = [];
+    if (opts.relatedContext) parts.push(opts.relatedContext);
     if (headerLines.length > 0) parts.push(headerLines.join('\n'));
     if (safePrefix) parts.push(safePrefix);
     return parts.join('\n\n') || 'Note warm-up';
   }
 
   const sections: string[] = [];
+  if (opts.relatedContext) {
+    sections.push(opts.relatedContext);
+  }
   if (headerLines.length > 0) {
     sections.push(headerLines.join('\n'));
   }
@@ -462,7 +485,9 @@ export function normalizeNoteCompletion(opts: {
   if (
     nonce &&
     (rawAnswer.includes('<<<NOTE_') ||
-      rawAnswer.includes('<<<END_') ||
+      rawAnswer.includes(NOTE_RELATED_FENCE_OPEN) ||
+      rawAnswer.includes('<<<CONVERSATION') ||
+      rawAnswer.includes('<<<END') ||
       (nonce.length >= 8 && rawAnswer.includes(nonce.slice(0, 8))))
   ) {
     return '';
@@ -524,6 +549,10 @@ export function normalizeNoteCompletion(opts: {
 }
 
 export interface RunNoteCompletionInput {
+  /** PA-312: Canonical single-vault id (used only when server context level is `'rich'`). */
+  vaultId?: string;
+  /** PA-312: Canonical vault-relative path of the active note (used only in `'rich'` mode). */
+  relPath?: string;
   prefix: string;
   suffix?: string;
   title?: string;
@@ -534,7 +563,22 @@ export interface RunNoteCompletionInput {
 }
 
 export class NoteAutocompleteService {
-  constructor(private readonly transport: AutocompleteTransport) {}
+  private richContext: NoteRichContextProvider | null;
+
+  constructor(
+    private readonly transport: AutocompleteTransport,
+    richContext?: NoteRichContextProvider | null,
+  ) {
+    this.richContext = richContext ?? null;
+  }
+
+  attachRichContext(provider: NoteRichContextProvider): void {
+    this.richContext = provider;
+  }
+
+  clearRichContextCache(): void {
+    this.richContext?.clearCache();
+  }
 
   async complete(input: RunNoteCompletionInput): Promise<NoteCompletionResponse> {
     const empty: NoteCompletionResponse = { completion: '', latencyMs: null, wireMode: null };
@@ -551,9 +595,12 @@ export class NoteAutocompleteService {
     }
 
     const resolved = this.transport.resolveTarget();
+    // PA-312: Context level is strictly server-authoritative (no client hint).
+    const contextLevel: AutocompleteContextLevel =
+      resolved.settings.noteAutocompleteContextLevel ?? DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL;
     const requestId = isWarmup ? null : crypto.randomUUID();
     if (!resolved.ok) {
-      return isWarmup ? empty : { ...empty, requestId };
+      return isWarmup ? { ...empty, contextLevel } : { ...empty, requestId, contextLevel };
     }
 
     const cleanSuffix = input.suffix
@@ -562,14 +609,42 @@ export class NoteAutocompleteService {
     const { cutPrefix, partialWord } = isWarmup
       ? { cutPrefix: cleanPrefix, partialWord: '' }
       : splitNotePrefixAtBoundary(cleanPrefix);
-    const nonce = crypto.randomBytes(12).toString('hex');
+
+    // In `rich` mode, derive a stable per-note HMAC nonce so consecutive typing
+    // pauses keep the exact same fenced prefix (and `NOTE_BEFORE` tag) for KV
+    // cache reuse. In `basic` mode, perform zero cross-note lookups.
+    const useRich = contextLevel === 'rich' && Boolean(input.vaultId) && Boolean(input.relPath);
+    const nonce = useRich
+      ? noteAutocompleteFenceNonce(input.vaultId!, input.relPath!)
+      : crypto.randomBytes(12).toString('hex');
+
+    let relatedContext: string | null = null;
+    if (useRich && this.richContext) {
+      try {
+        const pinned = this.richContext.getPinnedContext({
+          vaultId: input.vaultId!,
+          relPath: input.relPath!,
+          title: input.title ?? null,
+          headings: input.headings ?? null,
+          prefix: cleanPrefix,
+          contextWindow: resolved.model.contextWindow ?? null,
+          nonce,
+        });
+        relatedContext = pinned.block || null;
+      } catch {
+        // Silently degrade to active-note-only without logging note content.
+        relatedContext = null;
+      }
+    }
 
     const plainPrompt = buildNotePlainPrompt({
+      ...(relatedContext ? { relatedContext } : {}),
       title: input.title ?? null,
       headings: input.headings ?? null,
       cutPrefix,
     });
     const chatUserPrompt = buildNoteChatUserPrompt({
+      ...(relatedContext ? { relatedContext } : {}),
       title: input.title ?? null,
       headings: input.headings ?? null,
       cutPrefix,
@@ -592,12 +667,14 @@ export class NoteAutocompleteService {
     });
 
     if (!gen.ok) {
-      if (gen.reason === 'aborted' || input.signal?.aborted || isWarmup) return empty;
-      return { ...empty, requestId, modelId: resolved.model.id };
+      if (gen.reason === 'aborted' || input.signal?.aborted || isWarmup) {
+        return isWarmup ? { ...empty, contextLevel } : empty;
+      }
+      return { ...empty, requestId, modelId: resolved.model.id, contextLevel };
     }
 
     if (isWarmup) {
-      return { completion: '', latencyMs: gen.latencyMs, wireMode: gen.wireMode };
+      return { completion: '', latencyMs: gen.latencyMs, wireMode: gen.wireMode, contextLevel };
     }
 
     const completion = normalizeNoteCompletion({
@@ -615,6 +692,7 @@ export class NoteAutocompleteService {
       wireMode: gen.wireMode,
       requestId,
       modelId: resolved.model.id,
+      contextLevel,
     };
   }
 }

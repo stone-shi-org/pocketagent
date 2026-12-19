@@ -329,7 +329,14 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
       });
     }
-    if (parsed.data.noteAutocompleteMode !== undefined && request.mcpPrincipal !== undefined) {
+    const hasRawNoteContextLevel =
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
+    if (
+      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      request.mcpPrincipal !== undefined
+    ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',
@@ -1320,7 +1327,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   app.post('/api/notes/vaults/:id/complete', async (request, reply) => {
     if (refuseDisallowedPrincipal(request, reply, 'Note completion')) return reply;
     const { id } = request.params as { id: string };
-    const ws = app.pocket.docWorkspaces.get(id);
+    const ws = app.pocket.docWorkspaces.getLight(id);
     if (!ws || ws.kind !== 'notes') {
       return noStore(reply)
         .code(404)
@@ -1339,9 +1346,11 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
 
     let resolvedVault = ws;
+    let resolvedRelPath = parsed.data.relPath;
     try {
       const resolved = app.pocket.notesVaults.resolveExistingNotePath(id, parsed.data.relPath);
       resolvedVault = resolved.workspace;
+      resolvedRelPath = resolved.relPath;
     } catch (err) {
       return mapNotesError(reply, err);
     }
@@ -1373,7 +1382,12 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     reply.raw.on('close', onClose);
 
     try {
+      // PA-312: Intentionally ignore `body.contextLevel` — the server's
+      // `noteAutocompleteContextLevel` setting is strictly authoritative so
+      // clients can never escalate from `'basic'` to `'rich'`.
       const result = await app.pocket.noteAutocomplete.complete({
+        vaultId: resolvedVault.id,
+        relPath: resolvedRelPath,
         prefix: body.prefix,
         ...(body.suffix !== undefined ? { suffix: body.suffix } : {}),
         ...(body.title !== undefined ? { title: body.title } : {}),

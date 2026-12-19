@@ -20,6 +20,7 @@ import {
   CLAUDE_OAUTH_PROVIDER_DISCLOSURE,
   CODEX_OAUTH_PROVIDER_DISCLOSURE,
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
+  DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_MODE,
   DEFAULT_INLINE_EXTRACT_MAX_TOKENS,
   DEFAULT_INLINE_TEXT_MAX_BYTES,
@@ -1854,6 +1855,11 @@ export const PLANNER_AUTOCOMPLETE_CONTEXT_LEVEL_KEY = 'planner_autocomplete_cont
     `'manual'`, or `'auto'`; stored beside `autocompleteModelId`. */
 export const PLANNER_NOTE_AUTOCOMPLETE_MODE_KEY = 'planner_note_autocomplete_mode';
 
+/** PA-312: see `PlannerSettingsDto.noteAutocompleteContextLevel`. `'basic'` (default)
+    or `'rich'`; stored beside `autocompleteModelId`. */
+export const PLANNER_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL_KEY =
+  'planner_note_autocomplete_context_level';
+
 /** The global starter chips, as `PlannerStarterPrompt[]` JSON. Absent (or
     unparsable) reads as `DEFAULT_PLANNER_STARTER_PROMPTS`. */
 export const PLANNER_STARTER_PROMPTS_KEY = 'planner_starter_prompts';
@@ -1975,6 +1981,7 @@ export interface PlannerSettingsSnapshot {
   autocompleteLogText: boolean;
   autocompleteContextLevel: AutocompleteContextLevel;
   noteAutocompleteMode: NoteAutocompleteMode;
+  noteAutocompleteContextLevel: AutocompleteContextLevel;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -2065,6 +2072,7 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     autocompleteLogText: readPlannerAutocompleteLogText(db),
     autocompleteContextLevel: readPlannerAutocompleteContextLevel(db),
     noteAutocompleteMode: readPlannerNoteAutocompleteMode(db),
+    noteAutocompleteContextLevel: readPlannerNoteAutocompleteContextLevel(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -2249,6 +2257,21 @@ export function readPlannerNoteAutocompleteMode(db: Db): NoteAutocompleteMode {
 /** PA-311: persists `noteAutocompleteMode` (`'off' | 'manual' | 'auto'`). */
 export function writePlannerNoteAutocompleteMode(db: Db, mode: NoteAutocompleteMode): void {
   writeSetting(db, PLANNER_NOTE_AUTOCOMPLETE_MODE_KEY, mode);
+}
+
+/** PA-312: reads `noteAutocompleteContextLevel` (defaults to `'basic'` when absent or unrecognized). */
+export function readPlannerNoteAutocompleteContextLevel(db: Db): AutocompleteContextLevel {
+  const raw = readSetting(db, PLANNER_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL_KEY);
+  if (raw === 'rich') return 'rich';
+  return DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL;
+}
+
+/** PA-312: persists `noteAutocompleteContextLevel` (`'basic' | 'rich'`). */
+export function writePlannerNoteAutocompleteContextLevel(
+  db: Db,
+  level: AutocompleteContextLevel,
+): void {
+  writeSetting(db, PLANNER_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL_KEY, level);
 }
 
 /** PA-244: persists the last measured latency (ms) for the active autocomplete model. */

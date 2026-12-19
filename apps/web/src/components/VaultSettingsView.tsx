@@ -1156,8 +1156,9 @@ export function VaultSettingsView({
                 <p className="transport-hint">
                   Controls whether notes in this vault may send the active note’s text around the
                   cursor to the host’s configured Autocomplete model (Settings → Providers and
-                  Models) when local autocomplete has no suggestion. Only the active note is sent;
-                  never crosses vaults; note text is never logged.
+                  Models) when local autocomplete has no suggestion. In Basic context mode only the
+                  active note is sent; in Rich context mode bounded same-vault links and excerpts
+                  are also included; never crosses vaults; note text is never logged.
                   {!hostAutocompleteModelId
                     ? ' No Autocomplete model is currently configured on this host.'
                     : hostNoteAutocompleteMode === 'off'

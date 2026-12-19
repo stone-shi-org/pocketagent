@@ -75,6 +75,7 @@ import {
   setCachedAutocompleteContextLevel,
   setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
+  setCachedNoteAutocompleteContextLevel,
   setCachedNoteAutocompleteMode,
 } from '../agent/prompt-autocomplete.js';
 import {
@@ -839,6 +840,10 @@ export function PlannerChatPane({
             plannerSettings.autocompleteContextLevel ?? 'basic',
           );
           setCachedNoteAutocompleteMode(endpoint.id, plannerSettings.noteAutocompleteMode ?? 'off');
+          setCachedNoteAutocompleteContextLevel(
+            endpoint.id,
+            plannerSettings.noteAutocompleteContextLevel ?? 'basic',
+          );
         }
       })
       .catch(() => {});

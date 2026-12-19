@@ -10,6 +10,7 @@
 
 import {
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
+  DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
   DEFAULT_NOTE_AUTOCOMPLETE_MODE,
   type AutocompleteContextLevel,
   type AutocompleteDevice,
@@ -31,14 +32,20 @@ const modelIdCache = new Map<string, string | null>();
 const logTextCache = new Map<string, boolean>();
 const contextLevelCache = new Map<string, AutocompleteContextLevel>();
 const noteAutocompleteModeCache = new Map<string, NoteAutocompleteMode>();
+const noteAutocompleteContextLevelCache = new Map<string, AutocompleteContextLevel>();
 const inFlightLoads = new Map<string, Promise<string | null>>();
 
 type ChangeListener = (hostId: string, modelId: string | null) => void;
 type ContextLevelChangeListener = (hostId: string, level: AutocompleteContextLevel) => void;
 type NoteAutocompleteModeChangeListener = (hostId: string, mode: NoteAutocompleteMode) => void;
+type NoteAutocompleteContextLevelChangeListener = (
+  hostId: string,
+  level: AutocompleteContextLevel,
+) => void;
 const changeListeners = new Set<ChangeListener>();
 const contextLevelListeners = new Set<ContextLevelChangeListener>();
 const noteAutocompleteModeListeners = new Set<NoteAutocompleteModeChangeListener>();
+const noteAutocompleteContextLevelListeners = new Set<NoteAutocompleteContextLevelChangeListener>();
 
 function keyFor(hostId: string): string {
   return hostId || DEFAULT_HOST_ID;
@@ -114,6 +121,37 @@ export function subscribeNoteAutocompleteModeChanged(
   };
 }
 
+export function getCachedNoteAutocompleteContextLevel(hostId: string): AutocompleteContextLevel {
+  return (
+    noteAutocompleteContextLevelCache.get(keyFor(hostId)) ?? DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL
+  );
+}
+
+export function setCachedNoteAutocompleteContextLevel(
+  hostId: string,
+  level: AutocompleteContextLevel | null | undefined,
+): void {
+  const k = keyFor(hostId);
+  const normalized: AutocompleteContextLevel =
+    level === 'rich' ? 'rich' : DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL;
+  const prev = noteAutocompleteContextLevelCache.get(k);
+  noteAutocompleteContextLevelCache.set(k, normalized);
+  if (prev !== normalized) {
+    for (const listener of noteAutocompleteContextLevelListeners) {
+      listener(k, normalized);
+    }
+  }
+}
+
+export function subscribeNoteAutocompleteContextLevelChanged(
+  listener: NoteAutocompleteContextLevelChangeListener,
+): () => void {
+  noteAutocompleteContextLevelListeners.add(listener);
+  return () => {
+    noteAutocompleteContextLevelListeners.delete(listener);
+  };
+}
+
 export function setCachedAutocompleteModelId(hostId: string, modelId: string | null): void {
   const k = keyFor(hostId);
   const normalized = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
@@ -155,6 +193,10 @@ export async function loadAutocompleteModelId(
         k,
         settings.noteAutocompleteMode ?? DEFAULT_NOTE_AUTOCOMPLETE_MODE,
       );
+      setCachedNoteAutocompleteContextLevel(
+        k,
+        settings.noteAutocompleteContextLevel ?? DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL,
+      );
       return id;
     })
     .catch(() => null)
@@ -171,6 +213,7 @@ export function resetAutocompleteModelCache(): void {
   logTextCache.clear();
   contextLevelCache.clear();
   noteAutocompleteModeCache.clear();
+  noteAutocompleteContextLevelCache.clear();
   inFlightLoads.clear();
 }
 

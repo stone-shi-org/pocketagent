@@ -151,6 +151,7 @@ import { PromptHistoryStore } from './prompt-history/store.js';
 import { AutocompleteTransport } from './prompt-history/autocomplete-transport.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
 import { NoteAutocompleteService } from './notes/autocomplete.js';
+import { NoteRichContextProvider } from './notes/rich-context.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
 import { HolderService, type HolderServiceOptions } from './holder/index.js';
@@ -992,6 +993,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  // PA-312 (Notes inline autocomplete, Phase 3): Pinned single-vault cross-note
+  // context provider (consulted strictly when `noteAutocompleteContextLevel` is `'rich'`).
+  const noteRichContext = new NoteRichContextProvider({
+    db,
+    docWorkspaces,
+    notesLinks,
+  });
+  noteAutocomplete.attachRichContext(noteRichContext);
 
   // PA-203 (Notes v2): Dedicated `.pocketagent-notes/vault.json` config service
   // and derived SQLite task index.
@@ -2451,6 +2460,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     // point below are preserved in `active_turns` for boot re-activation
     // (parity between graceful restart and SIGKILL).
     durableTurns.stop();
+    noteRichContext.close();
     notesLinks.close();
     notesTasks.close();
     notesVaultConfig.close();

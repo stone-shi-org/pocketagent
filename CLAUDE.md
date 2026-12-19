@@ -3037,7 +3037,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311, PA-312)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -3414,6 +3414,36 @@ stale-response discard while keeping a valid continuation alive as the user type
 `CodeMirrorNoteEditor` via `setNoteModelCompletionEffect` with `Alt+\` manual trigger) send zero
 requests when disabled or unset, zero automatic requests or warm-ups in `manual` mode, and never call
 the model or replace a ghost when Phase 1 local sources produced one.
+
+**Notes opt-in cross-note autocomplete context (Phase 3, PA-312).** Extends `POST /api/notes/vaults/:id/complete`
+with a server-authoritative host setting `noteAutocompleteContextLevel` (`'basic' | 'rich'`, default
+`'basic'`, stored in `planner_note_autocomplete_context_level`, mirroring PA-247's
+`autocompleteContextLevel`; exposed in **Settings → Notes** and **Settings → Providers and Models**,
+refused from MCP principals in `FORBIDDEN_AUTOCOMPLETE_KEYS` in `apps/server/src/mcp-server/tools.ts`
+and `apps/hub/src/mcp/tools.ts` and with `403` in `routes/planner.ts`, `routes/notes.ts`, and
+`routes/doc-workspaces.ts`, and omitted from Hub templates). Any client `contextLevel` hint in
+`NoteCompletionRequest` is ignored server-side; `NoteCompletionResponse.contextLevel` reports the
+authoritative level enforced. In `basic` mode, zero cross-note DB or disk lookups are performed. In
+`rich` mode, `apps/server/src/notes/rich-context.ts` (`NoteRichContextProvider`, attached to
+`NoteAutocompleteService` in `app.ts`) reuses PA-247's budget tiers (`LOCAL` 2,400 chars / 600 tokens,
+`MEDIUM` 4,000 chars, `LARGE` 6,000 chars via `resolveRichContextBudget(contextWindow)`) and places
+pinned, strictly single-vault context *before* the active note (both plain `/v1/completions` and
+chat/Gemini) for KV/prefix cache reuse: 1-hop outgoing links and top backlinks via
+`NotesLinkIndexService.getLocalLinks` (bounded 4 KB `O_NOFOLLOW` lead reads, 150–300 char excerpts,
+titles, headings), yesterday's or the most recent prior daily note when editing a daily note (via
+`.obsidian/daily-notes.json` or same-folder `YYYY-MM-DD.md`), and top 1–3 BM25 chunks from
+`DocWorkspaceService.searchNoteChunksFts` against the existing `doc_chunks_fts` index (skipped when
+`indexMode === 'off'`; never touches `doc_chunk_embeddings` or any embedding endpoint). All entries
+are deterministically ordered, exclude the active note itself plus hidden, protected, ignored,
+gitignored, `.obsidian/`, symlink, annotation sidecar, ink page, and non-Markdown paths, are sanitized
+with `sanitizeUntrustedText` (nonce stripped before fence markers to block split-marker bypass), and
+are wrapped in a stable per-note HMAC-SHA256 fence (`<<<RELATED_NOTES <nonce>>>>` ...
+`<<<END_RELATED_NOTES <nonce>>>>`, shared with `NOTE_BEFORE` / `NOTE_AFTER` in `rich` chat mode), with
+fence-echo filtering in `normalizeNoteCompletion`. Context blocks are pinned in a bounded LRU cache
+keyed by `(vaultId, relPath, sectionKey, budgetTier, nonce)` (where `sectionKey` hashes title, heading
+path, and the immediately preceding completed paragraph only), so consecutive typing pauses and
+autosaves perform zero cross-note lookups and produce byte-identical prompts, refreshing only on note
+open/TTL, heading/paragraph boundary change, or vault/file delete/rename. Zero note content is logged.
 
 **Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
 button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes

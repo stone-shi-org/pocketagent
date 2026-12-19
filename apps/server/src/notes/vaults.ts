@@ -531,8 +531,11 @@ export class NotesVaultService {
    * inside that vault without spawning git status or reading file contents.
    */
   resolveExistingNotePath(id: string, relPath: string): { workspace: DocWorkspace; relPath: string } {
-    const ws = this.requireVaultDocWorkspace(id);
-    const resolved = this.docWorkspaces.resolveExistingPath(ws.id, relPath);
+    const ws = this.docWorkspaces.getLight(id);
+    if (!ws || ws.kind !== 'notes') {
+      throw new DocWorkspaceNotFoundError(id);
+    }
+    const resolved = this.docWorkspaces.resolveExistingPathLight(ws.id, relPath);
     if (!resolved.relPath) {
       throw new DocWorkspaceValidationError('Relative note path is required.');
     }

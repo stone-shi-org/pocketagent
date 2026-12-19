@@ -356,21 +356,25 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(configuredHtml).toMatch(/Drafts and recent prompt context are sent to OmniRoute/i);
     expect(configuredHtml).toContain('Last measured latency: 118 ms');
 
-    // PA-311: optional Notes inline mode selector rendered when callback provided
+    // PA-311 / PA-312: optional Notes inline mode and context selectors rendered when callbacks provided
     const withNotesHtml = renderToStaticMarkup(
       <AutocompleteModelSection
         autocompleteModelId="mod-qwen"
         noteAutocompleteMode="manual"
+        noteAutocompleteContextLevel="rich"
         latencyMs={118}
         models={allModels}
         providers={allProviders}
         disabled={false}
         onChange={vi.fn()}
         onChangeNoteAutocompleteMode={vi.fn()}
+        onChangeNoteAutocompleteContextLevel={vi.fn()}
       />,
     );
     expect(withNotesHtml).toContain('data-testid="planner-note-autocomplete-mode"');
     expect(withNotesHtml).toContain('Manual (Alt+\\)');
+    expect(withNotesHtml).toContain('data-testid="planner-note-autocomplete-context-level"');
+    expect(withNotesHtml).toContain('Notes context');
 
     // Pure helper checks
     expect(autocompleteModelDisclosure('mod-qwen', allModels, allProviders)).toContain(

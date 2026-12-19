@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { AutocompleteDevice, PromptCompletionWireMode } from './prompt-history.js';
+import {
+  AutocompleteContextLevel,
+  AutocompleteDevice,
+  DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
+  PromptCompletionWireMode,
+} from './prompt-history.js';
 
 /**
  * PA-311 (Epic PA-309, Phase 2): Opt-in, model-backed inline prose/Markdown
@@ -21,6 +26,14 @@ import { AutocompleteDevice, PromptCompletionWireMode } from './prompt-history.j
 export const NoteAutocompleteMode = z.enum(['off', 'manual', 'auto']);
 export type NoteAutocompleteMode = z.infer<typeof NoteAutocompleteMode>;
 export const DEFAULT_NOTE_AUTOCOMPLETE_MODE: NoteAutocompleteMode = 'off';
+
+/**
+ * PA-312: Default server-authoritative context level for model-backed inline
+ * note autocomplete (`'basic'` = active note only; `'rich'` = active note plus
+ * pinned same-vault cross-note context). Mirrors `DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL`.
+ */
+export const DEFAULT_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL: AutocompleteContextLevel =
+  DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
 
 /**
  * Per-vault override for model-backed inline note autocomplete (mirrors the
@@ -81,6 +94,13 @@ export const NoteCompletionRequest = z.object({
   device: AutocompleteDevice.optional(),
   /** Lightweight warm-up call (probes/caches wire mode & KV cache; returns empty completion). */
   warmup: z.boolean().optional(),
+  /**
+   * PA-312: Optional client hint accepted for backwards compatibility only.
+   * Ignored server-side — the server's `noteAutocompleteContextLevel` setting
+   * is strictly authoritative so clients can never escalate from `'basic'` to
+   * `'rich'` without the operator's server-side opt-in.
+   */
+  contextLevel: AutocompleteContextLevel.optional(),
 });
 export type NoteCompletionRequest = z.infer<typeof NoteCompletionRequest>;
 
@@ -95,5 +115,7 @@ export const NoteCompletionResponse = z.object({
   requestId: z.string().nullable().optional(),
   /** Model row id (`planner_models.id`) that handled the request, or null when skipped/failed. */
   modelId: z.string().nullable().optional(),
+  /** PA-312: Authoritative context level enforced by the server (`'basic' | 'rich'`). */
+  contextLevel: AutocompleteContextLevel.optional(),
 });
 export type NoteCompletionResponse = z.infer<typeof NoteCompletionResponse>;

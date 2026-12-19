@@ -152,7 +152,15 @@ export const docWorkspaceRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid body.');
     }
-    if (parsed.data.noteAutocompleteMode !== undefined && request.mcpPrincipal !== undefined) {
+    const rawBody = request.body;
+    const hasRawNoteContextLevel =
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      (rawBody as Record<string, unknown>).noteAutocompleteContextLevel !== undefined;
+    if (
+      (parsed.data.noteAutocompleteMode !== undefined || hasRawNoteContextLevel) &&
+      request.mcpPrincipal !== undefined
+    ) {
       return reply.code(403).send({
         error: {
           code: 'forbidden',

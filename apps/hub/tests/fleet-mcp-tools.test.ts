@@ -687,6 +687,13 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(badNoteAutocompleteMode.isError).toBe(true);
     expect(badNoteAutocompleteMode.text).toContain('noteAutocompleteMode');
 
+    const badNoteAutocompleteContextLevel = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { noteAutocompleteContextLevel: 'rich' },
+    });
+    expect(badNoteAutocompleteContextLevel.isError).toBe(true);
+    expect(badNoteAutocompleteContextLevel.text).toContain('noteAutocompleteContextLevel');
+
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',
       id: 'any-id',
