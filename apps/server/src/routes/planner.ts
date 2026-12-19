@@ -203,6 +203,7 @@ import {
   writePlannerCompactionSettings,
   writePlannerMcpEnabled,
   writePlannerMeInstruction,
+  writePlannerNoteAutocompleteMode,
   writePlannerToolsInstruction,
   writePlannerToolApproval,
   writePlannerUrlFetchApiKey,
@@ -1456,6 +1457,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       autocompleteRequestType,
       autocompleteLogText,
       autocompleteContextLevel,
+      noteAutocompleteMode,
       starterPrompts,
     } = parsed.data;
     // PA-244 / PA-245 / PA-246 / PA-247: prompt autocomplete settings direct
@@ -1466,6 +1468,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         autocompleteRequestType !== undefined ||
         autocompleteLogText !== undefined ||
         autocompleteContextLevel !== undefined ||
+        noteAutocompleteMode !== undefined ||
         handwritingModelId !== undefined ||
         stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
@@ -1700,6 +1703,9 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (autocompleteContextLevel !== undefined) {
       writePlannerAutocompleteContextLevel(db, autocompleteContextLevel);
+    }
+    if (noteAutocompleteMode !== undefined) {
+      writePlannerNoteAutocompleteMode(db, noteAutocompleteMode);
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.

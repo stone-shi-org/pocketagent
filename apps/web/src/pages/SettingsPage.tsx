@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   HOST_CAPABILITY_TAG_PATTERN,
   type HostInfo,
+  type NoteAutocompleteMode,
   type SettingsResponse,
   type UpdateSettingsRequest,
 } from '@pocketagent/protocol';
@@ -40,8 +41,17 @@ import {
   saveNoteInlineCompletionPref,
   subscribeNoteInlineCompletionPref,
 } from '../notes/inline-completion-pref.js';
+import {
+  getCachedAutocompleteModelId,
+  getCachedNoteAutocompleteMode,
+  loadAutocompleteModelId,
+  setCachedAutocompleteModelId,
+  setCachedNoteAutocompleteMode,
+  subscribeAutocompleteModelChanged,
+  subscribeNoteAutocompleteModeChanged,
+} from '../agent/prompt-autocomplete.js';
 import { formatBuildInfo } from '../version.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useAudioInputDevices } from '../audio/devices.js';
 import { exportToJsonFile } from '../agent/json-transfer.js';
 import { useJsonImport } from '../hooks/useJsonImport.js';
@@ -83,6 +93,7 @@ interface Props {
  */
 export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): JSX.Element {
   const api = useHostApi();
+  const hostId = useHostEndpoint().id;
   // This host's own build (PA-107). `/api/hosts` rather than `/health`: behind
   // a Hub the default host is mounted at `/api/*` only, so a bare `/health`
   // there is the Hub's, not this host's.
@@ -120,6 +131,56 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
     loadNoteInlineCompletionPref(),
   );
   useEffect(() => subscribeNoteInlineCompletionPref(setNoteInlineCompletion), []);
+  const [autocompleteModelId, setAutocompleteModelId] = useState<string | null>(
+    () => getCachedAutocompleteModelId(hostId) ?? null,
+  );
+  const [noteAutocompleteMode, setNoteAutocompleteMode] = useState<NoteAutocompleteMode>(() =>
+    getCachedNoteAutocompleteMode(hostId),
+  );
+  const [noteAutocompleteBusy, setNoteAutocompleteBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setAutocompleteModelId(getCachedAutocompleteModelId(hostId) ?? null);
+    setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+    const unsubModel = subscribeAutocompleteModelChanged((changedHostId, next) => {
+      if (changedHostId === hostId) setAutocompleteModelId(next);
+    });
+    const unsubMode = subscribeNoteAutocompleteModeChanged((changedHostId, next) => {
+      if (changedHostId === hostId) setNoteAutocompleteMode(next);
+    });
+    if (getCachedAutocompleteModelId(hostId) === undefined) {
+      void loadAutocompleteModelId(api, hostId).then((id) => {
+        if (!cancelled) {
+          setAutocompleteModelId(id);
+          setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+      unsubModel();
+      unsubMode();
+    };
+  }, [api, hostId]);
+  const saveNoteAutocompleteMode = useCallback(
+    async (next: NoteAutocompleteMode) => {
+      setNoteAutocompleteBusy(true);
+      try {
+        const updated = await api.updatePlannerSettings({ noteAutocompleteMode: next });
+        setCachedAutocompleteModelId(hostId, updated.autocompleteModelId ?? null);
+        setCachedNoteAutocompleteMode(hostId, updated.noteAutocompleteMode ?? 'off');
+        setAutocompleteModelId(updated.autocompleteModelId ?? null);
+        setNoteAutocompleteMode(updated.noteAutocompleteMode ?? 'off');
+        setError(null);
+      } catch (err) {
+        onApiError(err);
+        setError(err instanceof ApiError ? err.message : 'Could not update note autocomplete mode.');
+      } finally {
+        setNoteAutocompleteBusy(false);
+      }
+    },
+    [api, hostId, onApiError],
+  );
   const { devices: audioDevices, selectedDeviceId: micDeviceId, selectDevice: selectMicDevice } =
     useAudioInputDevices();
   const micOptions = useMemo(() => {
@@ -621,6 +682,23 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           onChange={(v) => {
             setNoteInlineCompletion(saveNoteInlineCompletionPref(v));
           }}
+        />
+        <SelectRow
+          label="Notes model autocomplete"
+          help={
+            autocompleteModelId
+              ? 'Opt-in model-backed prose/Markdown continuation inside the active note when local autocomplete has no suggestion. Reuses the Autocomplete model from Settings → Providers and Models. Only the active note around the cursor is sent; note text is never logged. Can be overridden to Off per vault in Vault Settings → Editor.'
+              : 'Opt-in model-backed prose/Markdown continuation inside the active note. Off by default. Configure an Autocomplete model in Settings → Providers and Models first — zero requests are sent while no model is selected.'
+          }
+          value={noteAutocompleteMode}
+          options={[
+            { value: 'off', label: 'Off (local only)' },
+            { value: 'manual', label: 'Manual (Alt+\\ only)' },
+            { value: 'auto', label: 'Auto (after brief pause)' },
+          ]}
+          busy={noteAutocompleteBusy}
+          testId="settings-note-autocomplete-mode"
+          onChange={(v) => void saveNoteAutocompleteMode(v as NoteAutocompleteMode)}
         />
       </SectionCard>
 
@@ -1561,6 +1639,7 @@ export function SelectRow({
   busy,
   disabled,
   restart,
+  testId,
   onChange,
 }: {
   label: string;
@@ -1570,6 +1649,7 @@ export function SelectRow({
   busy: boolean;
   disabled?: boolean;
   restart?: boolean;
+  testId?: string;
   onChange: (value: string) => void;
 }): JSX.Element {
   return (
@@ -1585,6 +1665,7 @@ export function SelectRow({
         <div className="settings-row-control settings-select-control">
           <select
             className="settings-select"
+            data-testid={testId}
             value={value}
             disabled={busy || disabled}
             onChange={(e) => onChange(e.target.value)}

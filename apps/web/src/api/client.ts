@@ -84,6 +84,8 @@ import type {
   DeletePromptHistoryResponse,
   PromptCompletionRequest,
   PromptCompletionResponse,
+  NoteCompletionRequest,
+  NoteCompletionResponse,
   AutocompleteMetricsBatchRequest,
   AutocompleteMetricsBatchResponse,
   AutocompleteStatsResponse,
@@ -3259,6 +3261,17 @@ export function createApiClient(endpoint: HostEndpoint) {
         body: JSON.stringify(body),
         ...(signal ? { signal } : {}),
       }),
+
+    /** PA-311: Opt-in model-backed inline note continuation (cancellable via AbortSignal). */
+    completeNote: (vaultId: string, body: NoteCompletionRequest, signal?: AbortSignal) =>
+      request<NoteCompletionResponse>(
+        `/api/notes/vaults/${encodeURIComponent(vaultId)}/complete`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+          ...(signal ? { signal } : {}),
+        },
+      ),
 
     /** PA-246: Fire-and-forget async autocomplete metrics batch upload. */
     postAutocompleteMetrics: (

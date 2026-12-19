@@ -6,6 +6,7 @@ import { AttachmentIdList, MAX_INLINE_EXTRACT_MAX_TOKENS, MAX_INLINE_TEXT_MAX_BY
 import { SessionInfo } from './session.js';
 import { PlannerLiveProvider } from './gemini-live.js';
 import { AutocompleteContextLevel } from './prompt-history.js';
+import { NoteAutocompleteMode, VaultNoteAutocompleteOverride } from './note-complete.js';
 import { NoteSelectionAnchor } from './note-annotations.js';
 
 /**
@@ -1300,6 +1301,13 @@ export const PlannerSettingsDto = z.object({
    */
   autocompleteContextLevel: AutocompleteContextLevel.optional(),
   /**
+   * PA-311: Host-level opt-in mode for model-backed inline completion inside
+   * Notes (`'off' | 'manual' | 'auto'`, default `'off'`). Reuses
+   * `autocompleteModelId`, refused from MCP principals, and omitted from Hub
+   * templates.
+   */
+  noteAutocompleteMode: NoteAutocompleteMode.optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -1387,6 +1395,9 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-247: see `PlannerSettingsDto.autocompleteContextLevel` (`'basic' | 'rich'`,
       default `'basic'`; refused from MCP). */
   autocompleteContextLevel: AutocompleteContextLevel.optional(),
+  /** PA-311: see `PlannerSettingsDto.noteAutocompleteMode` (`'off' | 'manual' | 'auto'`,
+      default `'off'`; refused from MCP). */
+  noteAutocompleteMode: NoteAutocompleteMode.optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),
@@ -2191,6 +2202,8 @@ export const DocWorkspace = z.object({
   autoApproveEdits: z.boolean(),
   /** PA-298: Per-vault opt-in for ink handwriting recognition (OFF by default). */
   handwritingRecognitionEnabled: z.boolean().optional(),
+  /** PA-311: Per-vault override for model-backed inline note autocomplete (`'inherit'` by default). */
+  noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
   inboxDir: z.string(),
   hasBrief: z.boolean().optional(),
   versionStoreAvailable: z.boolean().optional(),
@@ -2211,6 +2224,7 @@ export const CreateDocWorkspaceRequest = z.object({
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
+  noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type CreateDocWorkspaceRequest = z.infer<typeof CreateDocWorkspaceRequest>;
@@ -2223,6 +2237,7 @@ export const UpdateDocWorkspaceRequest = z.object({
   indexMode: DocWorkspaceIndexMode.optional(),
   autoApproveEdits: z.boolean().optional(),
   handwritingRecognitionEnabled: z.boolean().optional(),
+  noteAutocompleteMode: VaultNoteAutocompleteOverride.optional(),
   inboxDir: z.string().trim().min(1).max(120).optional(),
 });
 export type UpdateDocWorkspaceRequest = z.infer<typeof UpdateDocWorkspaceRequest>;

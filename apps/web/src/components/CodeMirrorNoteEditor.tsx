@@ -13,15 +13,25 @@ import { Annotation, Compartment, EditorSelection, EditorState, Text } from '@co
 import { drawSelection, EditorView, keymap } from '@codemirror/view';
 import { tags as lezerTags } from '@lezer/highlight';
 import { GFM } from '@lezer/markdown';
-import type {
-  DocFileEntry,
-  NoteAnnotation,
-  NoteAttachmentUploadResponse,
-  NoteSelectionContext,
-  PlainTextIndex,
-  VaultIndexNoteItem,
-  VaultTagItem,
+import {
+  resolveEffectiveNoteAutocompleteMode,
+  type DocFileEntry,
+  type NoteAnnotation,
+  type NoteAttachmentUploadResponse,
+  type NoteSelectionContext,
+  type PlainTextIndex,
+  type VaultIndexNoteItem,
+  type VaultNoteAutocompleteOverride,
+  type VaultTagItem,
 } from '@pocketagent/protocol';
+import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import {
+  getCachedAutocompleteModelId,
+  getCachedNoteAutocompleteMode,
+  loadAutocompleteModelId,
+  subscribeAutocompleteModelChanged,
+  subscribeNoteAutocompleteModeChanged,
+} from '../agent/prompt-autocomplete.js';
 import {
   ANNOTATION_HOVER_DELAY_MS,
   shouldTriggerAnnotationHover,
@@ -61,8 +71,11 @@ import {
   noteInlineCompletionStateField,
   setNoteInlineCompletionEnabledEffect,
   setNoteInlineCompletionSourcesEffect,
+  setNoteModelCompletionEffect,
   type NoteInlineCompletionSources,
 } from '../notes/cm-inline-completion.js';
+import { noteModelCompletionExtension } from '../notes/cm-note-model-completion.js';
+import { NoteModelCompletionController } from '../notes/note-model-autocomplete.js';
 import type { NoteRenderContext } from '../notes/note-markdown.js';
 import {
   buildExternalContentSpecs,
@@ -216,6 +229,8 @@ export interface CodeMirrorNoteEditorProps {
   onOpenInkAnnotationInReadMode?: (annotation: NoteAnnotation) => void;
   /** Optional helper building Read-mode rendered DOM PlainTextIndex for exact rendered-space offsets. */
   buildRenderedPlainTextIndex?: (markdown: string) => PlainTextIndex | null;
+  /** PA-311: Per-vault override for opt-in model-backed inline note autocomplete (`'inherit'` by default). */
+  vaultNoteAutocompleteMode?: VaultNoteAutocompleteOverride;
 }
 
 const remoteUpdateAnnotation = Annotation.define<boolean>();
@@ -307,6 +322,24 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
     const englishWordsRef = useRef<readonly string[] | null>(getLoadedEnglishWords());
     const dictionaryLoadPendingRef = useRef(false);
     const mountedRef = useRef(true);
+    const hostApi = useHostApi();
+    const hostId = useHostEndpoint().id;
+    const hostApiRef = useRef(hostApi);
+    hostApiRef.current = hostApi;
+    const [autocompleteModelId, setAutocompleteModelId] = useState<string | null>(
+      () => getCachedAutocompleteModelId(hostId) ?? null,
+    );
+    const [noteAutocompleteMode, setNoteAutocompleteMode] = useState(() =>
+      getCachedNoteAutocompleteMode(hostId),
+    );
+    const autocompleteModelIdRef = useRef(autocompleteModelId);
+    autocompleteModelIdRef.current = autocompleteModelId;
+    const noteAutocompleteModeRef = useRef(noteAutocompleteMode);
+    noteAutocompleteModeRef.current = noteAutocompleteMode;
+    const noteModelControllerRef = useRef<NoteModelCompletionController | null>(null);
+    if (noteModelControllerRef.current === null) {
+      noteModelControllerRef.current = new NoteModelCompletionController();
+    }
 
     // Keep latest callbacks in a ref so CM6 listeners never hold stale closures.
     const propsRef = useRef(props);
@@ -803,6 +836,21 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
               onNeedDictionary: requestEnglishWordsIfNeeded,
             },
           }),
+          noteModelCompletionExtension({
+            controller: noteModelControllerRef.current!,
+            getConfig: () => ({
+              vaultId: propsRef.current.vaultId,
+              relPath: propsRef.current.notePath,
+              noteName: propsRef.current.noteName,
+              enabled: inlineCompletionEnabledRef.current,
+              autocompleteModelId: autocompleteModelIdRef.current,
+              globalMode: noteAutocompleteModeRef.current,
+              vaultOverride: propsRef.current.vaultNoteAutocompleteMode ?? 'inherit',
+              device: 'desktop',
+            }),
+            completeNote: (vid, body, signal) => hostApiRef.current.completeNote(vid, body, signal),
+            isRemoteTransaction: (tr) => Boolean(tr.annotation(remoteUpdateAnnotation)),
+          }),
           obsidianShortcutsExtension({
             onQuickSwitcher: () => propsRef.current.onQuickSwitcher?.(),
             onToggleReadMode: () => propsRef.current.onToggleReadMode?.(),
@@ -1088,6 +1136,7 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
       mountedRef.current = true;
       return () => {
         mountedRef.current = false;
+        noteModelControllerRef.current?.resetSession();
         cancelRestoreRefineRef.current?.();
         cancelRestoreRefineRef.current = null;
         cancelInlineCompletionRebuild();
@@ -1148,6 +1197,56 @@ export const CodeMirrorNoteEditor = forwardRef<CodeMirrorNoteEditorHandle, CodeM
 
     // Keep inline ghost-text autocomplete synced with the shared persisted preference.
     useEffect(() => subscribeNoteInlineCompletionPref(setInlineCompletionEnabled), []);
+
+    // PA-311: Sync host-level autocomplete model and note autocomplete mode (read once per host).
+    useEffect(() => {
+      setAutocompleteModelId(getCachedAutocompleteModelId(hostId) ?? null);
+      setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+      const unsubModel = subscribeAutocompleteModelChanged((changedHostId, nextModelId) => {
+        if (changedHostId === hostId) setAutocompleteModelId(nextModelId);
+      });
+      const unsubMode = subscribeNoteAutocompleteModeChanged((changedHostId, nextMode) => {
+        if (changedHostId === hostId) setNoteAutocompleteMode(nextMode);
+      });
+      if (getCachedAutocompleteModelId(hostId) === undefined) {
+        void loadAutocompleteModelId(hostApi, hostId).then((id) => {
+          if (mountedRef.current) {
+            setAutocompleteModelId(id);
+            setNoteAutocompleteMode(getCachedNoteAutocompleteMode(hostId));
+          }
+        });
+      }
+      return () => {
+        unsubModel();
+        unsubMode();
+      };
+    }, [hostApi, hostId]);
+
+    // Reset note model completion controller on vault/note switch.
+    useEffect(() => {
+      noteModelControllerRef.current?.resetSession();
+    }, [props.vaultId, props.notePath]);
+
+    // Cancel and clear any pending model ghost when disabled globally, per vault, or per browser.
+    const effectiveNoteModelMode =
+      inlineCompletionEnabled && autocompleteModelId
+        ? resolveEffectiveNoteAutocompleteMode(
+            noteAutocompleteMode,
+            props.vaultNoteAutocompleteMode ?? 'inherit',
+          )
+        : 'off';
+    useEffect(() => {
+      if (effectiveNoteModelMode === 'off') {
+        noteModelControllerRef.current?.cancel({ includeWarmup: true });
+        const view = viewRef.current;
+        const field = view?.state.field(noteInlineCompletionStateField, false);
+        if (view && field?.modelCompletion !== null) {
+          view.dispatch({ effects: setNoteModelCompletionEffect.of(null) });
+        }
+      } else if (effectiveNoteModelMode === 'manual') {
+        noteModelControllerRef.current?.cancel({ includeWarmup: true });
+      }
+    }, [effectiveNoteModelMode]);
 
     useEffect(() => {
       const view = viewRef.current;

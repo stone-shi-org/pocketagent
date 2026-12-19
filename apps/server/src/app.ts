@@ -148,7 +148,9 @@ import { promptHistoryRoutes } from './routes/prompt-history.js';
 import { autocompleteMetricsRoutes } from './routes/autocomplete-metrics.js';
 import { clientErrorsRoutes } from './routes/client-errors.js';
 import { PromptHistoryStore } from './prompt-history/store.js';
+import { AutocompleteTransport } from './prompt-history/autocomplete-transport.js';
 import { PromptAutocompleteService } from './prompt-history/autocomplete.js';
+import { NoteAutocompleteService } from './notes/autocomplete.js';
 import { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import { AdminService } from './admin/index.js';
 import { HolderService, type HolderServiceOptions } from './holder/index.js';
@@ -563,13 +565,21 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // PA-246: prune expired autocomplete metrics (90d) and events (14d / 20k rows) at boot.
   let lastAutocompletePruneAt = (options.authClock ?? Date.now)();
   autocompleteMetrics.prune(lastAutocompletePruneAt);
+  const autocompleteTransport = new AutocompleteTransport({
+    db,
+    encKey: config.settingsEncKey,
+    ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
+    logger: app.log,
+  });
   const promptAutocomplete = new PromptAutocompleteService({
     db,
     encKey: config.settingsEncKey,
     ...(options.plannerLlmFetch ? { fetchImpl: options.plannerLlmFetch } : {}),
     logger: app.log,
     metrics: autocompleteMetrics,
+    transport: autocompleteTransport,
   });
+  const noteAutocomplete = new NoteAutocompleteService(autocompleteTransport);
   auth.onSessionRevoked((sessionId) => {
     codeServerSockets.closeSession(sessionId);
   });
@@ -1585,6 +1595,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     codeServerSockets,
     promptHistory,
     promptAutocomplete,
+    noteAutocomplete,
     autocompleteMetrics,
     ci,
     clientErrors,

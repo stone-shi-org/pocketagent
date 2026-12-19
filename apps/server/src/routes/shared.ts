@@ -135,3 +135,31 @@ export function auditConfigChange(
   if (hub || mcp) request.log.warn(fields, event);
   else request.log.info(fields, event);
 }
+
+/**
+ * PA-242 / PA-311: Rejects requests from principals other than a human browser
+ * cookie session or a bound Hub credential (`pah_`). External `pam_` / `pan_` /
+ * `phm_` / `pax_` bearer tokens are rejected with 401 by `app.ts`'s `onRequest`
+ * hook; this guard additionally refuses in-process MCP principals
+ * (`InternalApiClient`) and Page Watch principals with 403.
+ */
+export function refuseDisallowedPrincipal(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  subject = 'Prompt history',
+): boolean {
+  if (
+    request.mcpPrincipal !== undefined ||
+    request.pageWatchPrincipal !== undefined ||
+    (!request.authSession && !request.hubPrincipal)
+  ) {
+    void reply.code(403).send({
+      error: {
+        code: 'forbidden',
+        message: `${subject} is only reachable with a browser session or bound Hub credential.`,
+      },
+    });
+    return true;
+  }
+  return false;
+}

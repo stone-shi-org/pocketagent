@@ -2,11 +2,8 @@ import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL,
-  isSubscriptionProviderKind,
   type AutocompleteContextLevel,
-  type AutocompleteDetectionReason,
   type AutocompleteDevice,
-  type AutocompleteEffectiveMode,
   type AutocompleteRequestType,
   type AutocompleteServerOutcome,
   type PromptCompletionResponse,
@@ -15,13 +12,9 @@ import {
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import {
-  decryptPlannerProviderSecret,
-  readPlannerModelById,
-  readPlannerProvider,
-  readPlannerSettings,
-  writePlannerAutocompleteModelLatencyMs,
-} from '../planner/store.js';
-import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
+  AutocompleteTransport,
+  type AutocompleteEffectiveStatus,
+} from './autocomplete-transport.js';
 import type { AutocompleteMetricsStore } from './metrics-store.js';
 import {
   buildRichAutocompleteContextPrompt,
@@ -30,154 +23,37 @@ import {
 } from './rich-context.js';
 import { collectProjectVocabulary } from './vocabulary.js';
 
+export {
+  AUTOCOMPLETE_PROBE_PROMPT,
+  AutocompleteTransport,
+  PROBE_TOKEN_CONSTANT_SLACK,
+  PROBE_TOKEN_RATIO_THRESHOLD,
+  estimatePromptTokens,
+  isAssistantStyleReply,
+  isPromptTokensSuspiciouslyHigh,
+  type AutocompleteEffectiveStatus,
+  type AutocompleteTransportOptions,
+} from './autocomplete-transport.js';
+
 const MAX_RECENT_PROMPTS = 5;
 const MAX_RECENT_PROMPT_CHARS = 200;
 const MAX_ASSISTANT_REPLY_CHARS = 600;
 const MAX_COMPLETION_TOKENS = 8;
 const MAX_COMPLETION_WORDS = 8;
-const DEFAULT_COMPLETION_TIMEOUT_MS = 5_000;
-const DEFAULT_WARMUP_TIMEOUT_MS = 10_000;
-const FAILURE_LOG_COOLDOWN_MS = 60_000;
-const WIRE_CACHE_TTL_MS = 30 * 60_000;
 const VOCAB_CACHE_TTL_MS = 60_000;
 const VOCAB_CACHE_MAX_ENTRIES = 64;
 const CHAT_TAIL_CACHE_MAX_ENTRIES = 64;
 const SESSION_TAIL_CACHE_MAX_ENTRIES = 64;
 
-/**
- * PA-245: Short fixed plain-completion probe prompt.
- *
- * Kept intentionally tiny (~2-3 tokens on standard BPE/SPM tokenizers) so a
- * gateway that wraps `/v1/completions` into a chat template (e.g. OmniRoute,
- * measured 31 prompt tokens vs 2 direct on llama.cpp) stands out unambiguously
- * in `usage.prompt_tokens`. Uses `MAX_COMPLETION_TOKENS` (8) rather than 1 so
- * an assistant-style reply ("I'm sorry...", "Sure!...") is also visible when
- * `usage` is omitted.
- */
-export const AUTOCOMPLETE_PROBE_PROMPT = 'commit and ';
-export const PROBE_TOKEN_RATIO_THRESHOLD = 3;
-export const PROBE_TOKEN_CONSTANT_SLACK = 8;
-
 const CHAT_SYSTEM_PROMPT =
   "You are an inline prompt autocomplete engine. Continue the user's partial prompt with 3 to 8 words. " +
   'Output ONLY the continuation text with no quotes, no preamble, and no explanation. Stop at a single line.';
-
-/**
- * PA-245: Patterns matching assistant-style conversational replies returned by
- * gateways that rewrite plain `/v1/completions` requests into chat messages.
- *
- * Lowercase mid-sentence continuations like `"sure all tests pass"` or
- * `"here is where it fails"` deliberately do NOT match; conversational
- * preambles (`"I'm sorry..."`, `"Sure!..."`, `"Here's..."`, `"I can..."`, ...)
- * do.
- */
-const ASSISTANT_REPLY_PATTERNS: readonly RegExp[] = [
-  /^(?:i['’]m|i am)\s+(?:sorry|afraid|unable|not sure|happy to|glad to)\b/i,
-  /^sorry\s*[!,.:]/i,
-  /^(?:i\s+apologize|apologies\s*[!,.:]|unfortunately\s*,)/i,
-  /^(?:i\s+cannot|i\s+can['’]t|i\s+don['’]t\s+have|i\s+do\s+not\s+have)\b/i,
-  /^I\s+can\b/,
-  /^I(?:'d|’d|\s+would)\s+(?:be\s+(?:happy|glad)|need|recommend|suggest)\b/,
-  /^(?:Sure|Certainly|Absolutely|Of course)(?:\b|[!,.:])/,
-  /^(?:sure|certainly|absolutely|of course)\s*[!,.:]/i,
-  /^Here(?:'s|’s|\s+is|\s+are)\b/,
-  /^(?:As an AI|How can I (?:help|assist)|Hello\s*[!,]|Hi(?:\s+there)?\s*[!,])/i,
-  /^(?:Please provide|Could you (?:please\s+)?(?:provide|clarify|share|specify))\b/,
-  /^(?:It (?:looks|seems) like (?:you|your))\b/,
-];
-
-type AutoDetectionReason = Exclude<AutocompleteDetectionReason, 'manual'>;
-
-interface AutoProbeResult {
-  mode: PromptCompletionWireMode;
-  reason: AutoDetectionReason;
-  updatedAt: number;
-}
-
-type GeminiThinkingMode = 'budget_zero' | 'level_minimal' | 'omit';
-
-interface EndpointParamFlags {
-  sendCachePrompt: boolean;
-  sendReasoningEffort: boolean;
-  geminiThinkingMode: GeminiThinkingMode;
-  updatedAt: number;
-}
-
-type ProbeOutcome =
-  | {
-      ok: true;
-      mode: PromptCompletionWireMode;
-      reason: AutoDetectionReason;
-      latencyMs: number;
-    }
-  | {
-      ok: false;
-      status?: number;
-      errorCode?: string;
-    };
-
-interface InFlightProbe {
-  promise: Promise<ProbeOutcome>;
-  controller: AbortController;
-  waiters: Set<symbol>;
-}
 
 export interface SplitPromptResult {
   /** Typed text up to and including the last whitespace boundary (or '' if no whitespace yet). */
   cutPrompt: string;
   /** Trailing partial word after the last whitespace boundary (or '' if typed text ends with space). */
   partialWord: string;
-}
-
-/**
- * Estimates a generous token count for a short plain-completion probe prompt.
- */
-export function estimatePromptTokens(prompt: string): number {
-  const trimmed = prompt.trim();
-  if (!trimmed) return 1;
-  const words = trimmed.split(/\s+/).length;
-  const byChars = Math.ceil(prompt.length / 4);
-  return Math.max(words, byChars, 1);
-}
-
-/**
- * PA-245: Returns true when `usage.prompt_tokens` is far above what `prompt`
- * alone can account for (> 3x expected + small constant), indicating the
- * gateway wrapped the plain prompt in a chat template.
- */
-export function isPromptTokensSuspiciouslyHigh(
-  prompt: string,
-  reportedPromptTokens: number | null | undefined,
-): boolean {
-  if (
-    typeof reportedPromptTokens !== 'number' ||
-    !Number.isFinite(reportedPromptTokens) ||
-    reportedPromptTokens <= 0
-  ) {
-    return false;
-  }
-  const expected = estimatePromptTokens(prompt);
-  const threshold = expected * PROBE_TOKEN_RATIO_THRESHOLD + PROBE_TOKEN_CONSTANT_SLACK;
-  return reportedPromptTokens > threshold;
-}
-
-/**
- * PA-245: Returns true when a plain-completion response opens like a chat
- * assistant ("I'm sorry...", "Sure!...", "Here's...", "I can...") rather than
- * continuing the partial prompt.
- */
-export function isAssistantStyleReply(rawAnswer: string): boolean {
-  if (!rawAnswer) return false;
-  const cleaned = rawAnswer
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
-    .trimStart()
-    .replace(/^["'`]+/, '')
-    .trimStart();
-  if (!cleaned) return false;
-  const newlineIdx = cleaned.search(/[\r\n]/);
-  const firstLine = newlineIdx === -1 ? cleaned : cleaned.slice(0, newlineIdx);
-  if (!firstLine) return false;
-  return ASSISTANT_REPLY_PATTERNS.some((pattern) => pattern.test(firstLine));
 }
 
 /**
@@ -356,54 +232,6 @@ export function extractCompletionSuffix(opts: {
   return extractCompletionSuffixWithReason(opts).completion;
 }
 
-function joinUrl(base: string, suffix: string): string {
-  return base.replace(/\/+$/, '') + suffix;
-}
-
-function classifyNetworkError(err: unknown): string {
-  if (!err || typeof err !== 'object') return 'unknown';
-  const e = err as { name?: string; code?: string; cause?: { code?: string } };
-  if (e.name === 'AbortError') return 'aborted';
-  if (typeof e.code === 'string' && e.code) return e.code;
-  if (typeof e.cause?.code === 'string' && e.cause.code) return e.cause.code;
-  return e.name || 'network_error';
-}
-
-function isCachePromptRejection(status: number, bodyText: string): boolean {
-  if (status !== 400 && status !== 422) return false;
-  return /cache_prompt|additional properties|extra inputs|unrecognized|unknown field/i.test(bodyText);
-}
-
-/**
- * PA-245: Why a plain-completion attempt fell back to chat. A 200 whose body
- * is not OpenAI-shaped (`missing_choices` / `invalid_json`) is not "the endpoint
- * lacks completions": it is usually a base URL missing `/v1`, where llama.cpp
- * answers its own native `/completions` route with `{ content }`. Naming it
- * separately keeps the Settings card from sending the operator the wrong way.
- */
-function completionsFallbackReason(res: { errorCode?: string }): 'unsupported_endpoint' | 'unrecognized_response' {
-  return res.errorCode === 'missing_choices' || res.errorCode === 'invalid_json'
-    ? 'unrecognized_response'
-    : 'unsupported_endpoint';
-}
-
-function isCompletionsUnsupportedStatus(status: number): boolean {
-  return status === 404 || status === 405 || status === 501 || status === 400 || status === 422;
-}
-
-function readPromptTokensFromJson(json: unknown): number | null {
-  if (!json || typeof json !== 'object') return null;
-  const usage = (json as { usage?: { prompt_tokens?: unknown; input_tokens?: unknown } }).usage;
-  if (!usage || typeof usage !== 'object') return null;
-  if (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)) {
-    return usage.prompt_tokens;
-  }
-  if (typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)) {
-    return usage.input_tokens;
-  }
-  return null;
-}
-
 export interface PromptAutocompleteServiceOptions {
   db: Db;
   encKey?: Buffer;
@@ -412,6 +240,8 @@ export interface PromptAutocompleteServiceOptions {
   metrics?: AutocompleteMetricsStore;
   completionTimeoutMs?: number;
   warmupTimeoutMs?: number;
+  /** Optional shared transport instance so probe caches are shared with note autocomplete. */
+  transport?: AutocompleteTransport;
 }
 
 export interface RunCompletionRichContext {
@@ -439,28 +269,22 @@ export interface RunCompletionInput {
   signal?: AbortSignal;
 }
 
-export interface AutocompleteEffectiveStatus {
-  effectiveMode: AutocompleteEffectiveMode | null;
-  detectionReason: AutocompleteDetectionReason | null;
-}
-
 /**
  * PA-244 / PA-245: Server-side model continuation service for `POST /api/complete`.
  *
  * Security & privacy invariants:
  * - Resolves `autocompleteModelId` from `planner_models` + `planner_providers`
- *   server-side; the browser never sees provider keys or upstream URLs.
+ *   server-side via the shared `AutocompleteTransport`; the browser never sees
+ *   provider keys or upstream URLs.
  * - Refuses subscription providers (`claude-oauth`, `codex-oauth`,
  *   `antigravity-oauth`, `gemini-oauth`).
+ * - Never touches note content.
  * - Never logs draft text, context, prompts, replies, completions, or keys.
  * - Degrades silently to `{ completion: '', latencyMs: null, wireMode: null }`
  *   on error/timeout, emitting at most one warning log line per failure burst.
  */
 export class PromptAutocompleteService {
-  private readonly autoProbeCache = new Map<string, AutoProbeResult>();
-  private readonly paramFlagsCache = new Map<string, EndpointParamFlags>();
-  private readonly inFlightProbes = new Map<string, InFlightProbe>();
-  private readonly testLatencyCache = new Map<string, number>();
+  readonly transport: AutocompleteTransport;
   private readonly projectVocabCache = new Map<
     string,
     { vocab: PromptVocabularyResponse; expiresAt: number }
@@ -473,71 +297,41 @@ export class PromptAutocompleteService {
     string,
     { lastSeq: number; tail: RichConversationTail }
   >();
-  private inFailureBurst = false;
-  private lastFailureLogAt = 0;
 
-  constructor(private readonly opts: PromptAutocompleteServiceOptions) {}
+  constructor(private readonly opts: PromptAutocompleteServiceOptions) {
+    this.transport =
+      opts.transport ??
+      new AutocompleteTransport({
+        db: opts.db,
+        ...(opts.encKey !== undefined ? { encKey: opts.encKey } : {}),
+        ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+        logger: opts.logger,
+        ...(opts.completionTimeoutMs !== undefined
+          ? { completionTimeoutMs: opts.completionTimeoutMs }
+          : {}),
+        ...(opts.warmupTimeoutMs !== undefined ? { warmupTimeoutMs: opts.warmupTimeoutMs } : {}),
+      });
+  }
 
-  /**
-   * Called after `POST /api/planner/models/:id/test` succeeds so the
-   * Autocomplete model settings card displays the measured latency right away
-   * (and remembers it if the operator picks that model right after testing).
-   */
   recordTestLatency(modelRowId: string, latencyMs: number): void {
-    const rounded = Math.max(0, Math.round(latencyMs));
-    this.testLatencyCache.set(modelRowId, rounded);
-    const settings = readPlannerSettings(this.opts.db);
-    if (settings.autocompleteModelId === modelRowId) {
-      writePlannerAutocompleteModelLatencyMs(this.opts.db, rounded);
-    }
+    this.transport.recordTestLatency(modelRowId, latencyMs);
   }
 
-  /**
-   * Called when `autocompleteModelId` changes in settings. Clears cached auto
-   * probe results so the newly selected model is probed fresh, resets failure
-   * burst throttling, and seeds latency if this model was already tested.
-   */
   onAutocompleteModelChanged(modelRowId: string | null): void {
-    this.inFailureBurst = false;
-    this.lastFailureLogAt = 0;
-    this.autoProbeCache.clear();
-    if (modelRowId) {
-      const cached = this.testLatencyCache.get(modelRowId);
-      if (cached !== undefined) {
-        writePlannerAutocompleteModelLatencyMs(this.opts.db, cached);
-      }
-    }
+    this.transport.onAutocompleteModelChanged(modelRowId);
   }
 
-  /**
-   * Called when `autocompleteRequestType` is changed in settings. Keeps any
-   * cached probe result for the current `(provider, baseUrl, model)` intact so
-   * switching Auto -> Chat -> Auto does not waste a duplicate probe, while
-   * clearing failure-burst suppression.
-   */
-  onAutocompleteRequestTypeChanged(_requestType: AutocompleteRequestType): void {
-    this.inFailureBurst = false;
-    this.lastFailureLogAt = 0;
+  onAutocompleteRequestTypeChanged(requestType: AutocompleteRequestType): void {
+    this.transport.onAutocompleteRequestTypeChanged(requestType);
   }
 
-  /**
-   * Clears cached auto-probe results and optional-param flags for a provider
-   * (e.g. when its base URL, credentials, or endpoints change, or it is deleted).
-   */
   invalidateProvider(providerId: string): void {
-    const prefix = `${providerId}|`;
-    for (const key of this.autoProbeCache.keys()) {
-      if (key.startsWith(prefix)) this.autoProbeCache.delete(key);
-    }
-    for (const key of this.paramFlagsCache.keys()) {
-      if (key.startsWith(prefix)) this.paramFlagsCache.delete(key);
-    }
+    this.transport.invalidateProvider(providerId);
   }
 
   /** Clears all cached probe results, optional-param flags, and rich-context caches. */
   invalidateAll(): void {
-    this.autoProbeCache.clear();
-    this.paramFlagsCache.clear();
+    this.transport.invalidateAll();
     this.projectVocabCache.clear();
     this.chatTailCache.clear();
     this.sessionTailCache.clear();
@@ -604,618 +398,8 @@ export class PromptAutocompleteService {
     this.sessionTailCache.set(sessionId, { lastSeq, tail });
   }
 
-  /**
-   * PA-245: Returns the currently active wire mode and why it was chosen so the
-   * Settings card can display it (e.g. "Using: Chat. This endpoint converts
-   * plain completions to chat.").
-   */
   getEffectiveStatus(): AutocompleteEffectiveStatus {
-    const settings = readPlannerSettings(this.opts.db);
-    const configuredId = settings.autocompleteModelId;
-    if (!configuredId) {
-      return { effectiveMode: null, detectionReason: null };
-    }
-    const model = readPlannerModelById(this.opts.db, configuredId);
-    if (!model) {
-      return { effectiveMode: null, detectionReason: null };
-    }
-    const provider = readPlannerProvider(this.opts.db, model.providerId);
-    if (!provider || !provider.baseUrl || isSubscriptionProviderKind(provider.kind)) {
-      return { effectiveMode: null, detectionReason: null };
-    }
-    if (provider.kind === 'gemini') {
-      return { effectiveMode: 'gemini', detectionReason: null };
-    }
-    if (settings.autocompleteRequestType === 'completions') {
-      return { effectiveMode: 'completions', detectionReason: 'manual' };
-    }
-    if (settings.autocompleteRequestType === 'chat') {
-      return { effectiveMode: 'chat', detectionReason: 'manual' };
-    }
-    const cacheKey = this.wireKey(provider.id, provider.baseUrl, model.modelId);
-    const cached = this.getAutoProbe(cacheKey);
-    if (!cached) {
-      return { effectiveMode: null, detectionReason: null };
-    }
-    return {
-      effectiveMode: cached.mode === 'completions' ? 'completions' : 'chat',
-      detectionReason: cached.reason,
-    };
-  }
-
-  private wireKey(providerId: string, baseUrl: string, modelId: string): string {
-    return `${providerId}|${baseUrl}|${modelId}`;
-  }
-
-  private getAutoProbe(key: string): AutoProbeResult | null {
-    const cached = this.autoProbeCache.get(key);
-    if (cached && Date.now() - cached.updatedAt < WIRE_CACHE_TTL_MS) {
-      return cached;
-    }
-    return null;
-  }
-
-  private setAutoProbe(key: string, mode: PromptCompletionWireMode, reason: AutoDetectionReason): void {
-    this.autoProbeCache.set(key, { mode, reason, updatedAt: Date.now() });
-  }
-
-  private getParamFlags(key: string): EndpointParamFlags {
-    const cached = this.paramFlagsCache.get(key);
-    if (cached && Date.now() - cached.updatedAt < WIRE_CACHE_TTL_MS) {
-      return cached;
-    }
-    return {
-      sendCachePrompt: true,
-      sendReasoningEffort: true,
-      geminiThinkingMode: 'budget_zero',
-      updatedAt: 0,
-    };
-  }
-
-  private setParamFlags(
-    key: string,
-    patch: Partial<Pick<EndpointParamFlags, 'sendCachePrompt' | 'sendReasoningEffort' | 'geminiThinkingMode'>>,
-  ): void {
-    const prev = this.getParamFlags(key);
-    this.paramFlagsCache.set(key, {
-      sendCachePrompt: patch.sendCachePrompt ?? prev.sendCachePrompt,
-      sendReasoningEffort: patch.sendReasoningEffort ?? prev.sendReasoningEffort,
-      geminiThinkingMode: patch.geminiThinkingMode ?? prev.geminiThinkingMode,
-      updatedAt: Date.now(),
-    });
-  }
-
-  private logFailureBurst(meta: {
-    providerId: string;
-    modelId: string;
-    wireMode: PromptCompletionWireMode;
-    status?: number;
-    errorCode?: string;
-  }): void {
-    const now = Date.now();
-    if (!this.inFailureBurst || now - this.lastFailureLogAt >= FAILURE_LOG_COOLDOWN_MS) {
-      this.inFailureBurst = true;
-      this.lastFailureLogAt = now;
-      this.opts.logger.warn(
-        {
-          providerId: meta.providerId,
-          modelId: meta.modelId,
-          wireMode: meta.wireMode,
-          ...(meta.status !== undefined ? { status: meta.status } : {}),
-          ...(meta.errorCode !== undefined ? { errorCode: meta.errorCode } : {}),
-        },
-        'autocomplete model request failed; degrading silently to local completion',
-      );
-    }
-  }
-
-  private clearFailureBurst(): void {
-    this.inFailureBurst = false;
-  }
-
-  private async postCompletions(opts: {
-    baseUrl: string;
-    headers: Record<string, string>;
-    modelId: string;
-    prompt: string;
-    maxTokens: number;
-    sendCachePrompt: boolean;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
-  > {
-    const fetchImpl = this.opts.fetchImpl ?? fetch;
-    const startedAt = Date.now();
-    const body: Record<string, unknown> = {
-      model: opts.modelId,
-      prompt: opts.prompt,
-      max_tokens: opts.maxTokens,
-      temperature: 0,
-      stop: ['\n', '\r'],
-      ...(opts.sendCachePrompt ? { cache_prompt: true } : {}),
-    };
-    let res: Response;
-    try {
-      res = await fetchImpl(joinUrl(opts.baseUrl, '/completions'), {
-        method: 'POST',
-        headers: opts.headers,
-        body: JSON.stringify(body),
-        signal: opts.signal,
-      });
-    } catch (err) {
-      return { ok: false, errorCode: opts.wasTimedOut() ? 'timeout' : classifyNetworkError(err) };
-    }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      return {
-        ok: false,
-        status: res.status,
-        bodyText,
-        fallback: isCompletionsUnsupportedStatus(res.status),
-      };
-    }
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      return { ok: false, status: res.status, fallback: true, errorCode: 'invalid_json' };
-    }
-    const promptTokens = readPromptTokensFromJson(json);
-    const choice = (json as { choices?: Array<{ text?: unknown; message?: { content?: unknown } }> })
-      ?.choices?.[0];
-    if (typeof choice?.text === 'string') {
-      return { ok: true, text: choice.text, promptTokens, latencyMs };
-    }
-    if (typeof choice?.message?.content === 'string') {
-      return { ok: true, text: choice.message.content, promptTokens, latencyMs };
-    }
-    return { ok: false, status: res.status, fallback: true, errorCode: 'missing_choices' };
-  }
-
-  private async postChatCompletions(opts: {
-    baseUrl: string;
-    headers: Record<string, string>;
-    modelId: string;
-    contextPrompt: string;
-    isWarmup: boolean;
-    maxTokens: number;
-    sendReasoningEffort: boolean;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
-  > {
-    const fetchImpl = this.opts.fetchImpl ?? fetch;
-    const startedAt = Date.now();
-    const userContent = opts.isWarmup
-      ? `${opts.contextPrompt}`
-      : `${opts.contextPrompt}\n\nContinue the "Next user prompt:" line directly with 3 to 8 words:`;
-    const body: Record<string, unknown> = {
-      model: opts.modelId,
-      messages: [
-        { role: 'system', content: CHAT_SYSTEM_PROMPT },
-        { role: 'user', content: userContent },
-      ],
-      max_tokens: opts.maxTokens,
-      temperature: 0,
-      stop: ['\n', '\r'],
-      ...(opts.sendReasoningEffort ? { reasoning_effort: 'none' } : {}),
-    };
-    let res: Response;
-    try {
-      res = await fetchImpl(joinUrl(opts.baseUrl, '/chat/completions'), {
-        method: 'POST',
-        headers: opts.headers,
-        body: JSON.stringify(body),
-        signal: opts.signal,
-      });
-    } catch (err) {
-      return { ok: false, errorCode: opts.wasTimedOut() ? 'timeout' : classifyNetworkError(err) };
-    }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      return { ok: false, status: res.status, bodyText };
-    }
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      return { ok: false, status: res.status, errorCode: 'invalid_json' };
-    }
-    const choice = (json as { choices?: Array<{ message?: { content?: unknown }; text?: unknown }> })
-      ?.choices?.[0];
-    const text =
-      typeof choice?.message?.content === 'string'
-        ? choice.message.content
-        : typeof choice?.text === 'string'
-          ? choice.text
-          : '';
-    return { ok: true, text, latencyMs };
-  }
-
-  private async postGeminiGenerateContent(opts: {
-    baseUrl: string;
-    apiKey: string | null;
-    modelId: string;
-    contextPrompt: string;
-    isWarmup: boolean;
-    thinkingMode: GeminiThinkingMode;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
-  > {
-    const fetchImpl = this.opts.fetchImpl ?? fetch;
-    const startedAt = Date.now();
-    const bareModel = stripGeminiModelPrefix(opts.modelId);
-    const url = geminiV1BetaUrl(
-      opts.baseUrl,
-      `/models/${encodeURIComponent(bareModel)}:generateContent`,
-    );
-    const userContent = opts.isWarmup
-      ? `${opts.contextPrompt}`
-      : `${opts.contextPrompt}\n\nContinue the "Next user prompt:" line directly with 3 to 8 words:`;
-
-    // Give extra token headroom when thinking cannot be completely disabled
-    // (e.g. Gemini 3 Flash-Lite with `thinkingLevel: 'minimal'`), while
-    // `extractCompletionSuffixWithReason` still caps output at `MAX_COMPLETION_WORDS = 8`.
-    const maxOutputTokens =
-      opts.thinkingMode === 'budget_zero'
-        ? opts.isWarmup
-          ? 1
-          : 16
-        : opts.isWarmup
-          ? 32
-          : 128;
-
-    const generationConfig: Record<string, unknown> = {
-      temperature: 0,
-      stopSequences: ['\n', '\r'],
-      maxOutputTokens,
-      ...(opts.thinkingMode === 'budget_zero'
-        ? { thinkingConfig: { thinkingBudget: 0 } }
-        : opts.thinkingMode === 'level_minimal'
-          ? { thinkingConfig: { thinkingLevel: 'minimal' } }
-          : {}),
-    };
-
-    const body = {
-      systemInstruction: {
-        parts: [{ text: CHAT_SYSTEM_PROMPT }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: userContent }],
-        },
-      ],
-      generationConfig,
-    };
-
-    let res: Response;
-    try {
-      res = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(opts.apiKey ? { 'x-goog-api-key': opts.apiKey } : {}),
-        },
-        body: JSON.stringify(body),
-        signal: opts.signal,
-      });
-    } catch (err) {
-      return { ok: false, errorCode: opts.wasTimedOut() ? 'timeout' : classifyNetworkError(err) };
-    }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      return { ok: false, status: res.status, bodyText };
-    }
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      return { ok: false, status: res.status, errorCode: 'invalid_json' };
-    }
-    const candidates = (
-      json as {
-        candidates?: Array<{
-          content?: {
-            parts?: Array<{ text?: unknown; thought?: unknown }>;
-          };
-        }>;
-      }
-    )?.candidates;
-    const parts = candidates?.[0]?.content?.parts;
-    const textChunks: string[] = [];
-    if (Array.isArray(parts)) {
-      for (const part of parts) {
-        if (part && part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
-          textChunks.push(part.text);
-        }
-      }
-    }
-    return { ok: true, text: textChunks.join(''), latencyMs };
-  }
-
-  /**
-   * PA-253: Calls native Gemini `:generateContent` with `thinkingBudget: 0` by
-   * default, falling back to `thinkingLevel: 'minimal'` and then omitting
-   * `thinkingConfig` when a model rejects the parameter, caching the working
-   * mode per `(provider, baseUrl, model)`.
-   */
-  private async callGeminiWithThinkingFallback(opts: {
-    cacheKey: string;
-    baseUrl: string;
-    apiKey: string | null;
-    modelId: string;
-    contextPrompt: string;
-    isWarmup: boolean;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
-  > {
-    const initialMode = this.getParamFlags(opts.cacheKey).geminiThinkingMode;
-    let res = await this.postGeminiGenerateContent({ ...opts, thinkingMode: initialMode });
-    if (res.ok) {
-      this.setParamFlags(opts.cacheKey, { geminiThinkingMode: initialMode });
-      return res;
-    }
-
-    if ((res.status === 400 || res.status === 422) && !opts.signal.aborted) {
-      const bodyText = res.bodyText ?? '';
-      const thinkingUnsupported =
-        /unknown name\s*["']?thinkingconfig|thinking is not supported/i.test(bodyText);
-
-      if (initialMode === 'budget_zero') {
-        if (!thinkingUnsupported) {
-          const minimalRes = await this.postGeminiGenerateContent({
-            ...opts,
-            thinkingMode: 'level_minimal',
-          });
-          if (minimalRes.ok) {
-            this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'level_minimal' });
-            return minimalRes;
-          }
-          res = minimalRes;
-          if ((minimalRes.status !== 400 && minimalRes.status !== 422) || opts.signal.aborted) {
-            return res;
-          }
-        }
-        const omitRes = await this.postGeminiGenerateContent({ ...opts, thinkingMode: 'omit' });
-        if (omitRes.ok) {
-          this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'omit' });
-        }
-        return omitRes;
-      }
-
-      if (initialMode === 'level_minimal') {
-        const omitRes = await this.postGeminiGenerateContent({ ...opts, thinkingMode: 'omit' });
-        if (omitRes.ok) {
-          this.setParamFlags(opts.cacheKey, { geminiThinkingMode: 'omit' });
-        }
-        return omitRes;
-      }
-    }
-
-    return res;
-  }
-
-  /**
-   * Calls `/v1/completions` with automatic `cache_prompt` rejection fallback
-   * (persisting `sendCachePrompt: false` when the endpoint rejects the extra field).
-   */
-  private async callCompletionsWithParamFallback(opts: {
-    cacheKey: string;
-    baseUrl: string;
-    headers: Record<string, string>;
-    modelId: string;
-    prompt: string;
-    maxTokens: number;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
-  > {
-    let sendCachePrompt = this.getParamFlags(opts.cacheKey).sendCachePrompt;
-    let res = await this.postCompletions({ ...opts, sendCachePrompt });
-    if (
-      !res.ok &&
-      sendCachePrompt &&
-      res.status !== undefined &&
-      isCachePromptRejection(res.status, res.bodyText ?? '') &&
-      !opts.signal.aborted
-    ) {
-      sendCachePrompt = false;
-      this.setParamFlags(opts.cacheKey, { sendCachePrompt: false });
-      res = await this.postCompletions({ ...opts, sendCachePrompt: false });
-    } else if (res.ok) {
-      this.setParamFlags(opts.cacheKey, { sendCachePrompt });
-    }
-    return res;
-  }
-
-  /**
-   * Calls `/v1/chat/completions` with `reasoning_effort: "none"` (PA-245),
-   * dropping it on a 400/422 the same way `cache_prompt` is dropped on
-   * `/v1/completions` and remembering the capability per `(provider, baseUrl, model)`.
-   */
-  private async callChatWithParamFallback(opts: {
-    cacheKey: string;
-    baseUrl: string;
-    headers: Record<string, string>;
-    modelId: string;
-    contextPrompt: string;
-    isWarmup: boolean;
-    maxTokens: number;
-    signal: AbortSignal;
-    wasTimedOut: () => boolean;
-  }): Promise<
-    | { ok: true; text: string; latencyMs: number }
-    | { ok: false; status?: number; bodyText?: string; errorCode?: string }
-  > {
-    const sendReasoningEffort = this.getParamFlags(opts.cacheKey).sendReasoningEffort;
-    let res = await this.postChatCompletions({ ...opts, sendReasoningEffort });
-    if (
-      !res.ok &&
-      sendReasoningEffort &&
-      (res.status === 400 || res.status === 422) &&
-      !opts.signal.aborted
-    ) {
-      const retry = await this.postChatCompletions({ ...opts, sendReasoningEffort: false });
-      if (retry.ok) {
-        this.setParamFlags(opts.cacheKey, { sendReasoningEffort: false });
-      }
-      res = retry;
-    } else if (res.ok) {
-      this.setParamFlags(opts.cacheKey, { sendReasoningEffort });
-    }
-    return res;
-  }
-
-  /**
-   * PA-245: Runs (or joins an in-flight) short fixed plain-completion probe for
-   * `(provider, baseUrl, model)` and caches the detected wire mode & reason.
-   */
-  private async runAutoProbe(opts: {
-    cacheKey: string;
-    baseUrl: string;
-    headers: Record<string, string>;
-    modelId: string;
-    timeoutMs: number;
-    signal?: AbortSignal;
-  }): Promise<ProbeOutcome> {
-    const cached = this.getAutoProbe(opts.cacheKey);
-    if (cached) {
-      return { ok: true, mode: cached.mode, reason: cached.reason, latencyMs: 0 };
-    }
-    if (opts.signal?.aborted) {
-      return { ok: false, errorCode: 'aborted' };
-    }
-
-    let entry = this.inFlightProbes.get(opts.cacheKey);
-    if (!entry) {
-      const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, opts.timeoutMs);
-
-      const promise = (async (): Promise<ProbeOutcome> => {
-        try {
-          const res = await this.callCompletionsWithParamFallback({
-            cacheKey: opts.cacheKey,
-            baseUrl: opts.baseUrl,
-            headers: opts.headers,
-            modelId: opts.modelId,
-            prompt: AUTOCOMPLETE_PROBE_PROMPT,
-            maxTokens: MAX_COMPLETION_TOKENS,
-            signal: controller.signal,
-            wasTimedOut: () => timedOut,
-          });
-          if (res.ok) {
-            // Rule 2: bloated `usage.prompt_tokens` exposes chat-template wrapping.
-            if (isPromptTokensSuspiciouslyHigh(AUTOCOMPLETE_PROBE_PROMPT, res.promptTokens)) {
-              this.setAutoProbe(opts.cacheKey, 'chat-completions', 'rewritten_to_chat');
-              return {
-                ok: true,
-                mode: 'chat-completions',
-                reason: 'rewritten_to_chat',
-                latencyMs: res.latencyMs,
-              };
-            }
-            // Rule 3: assistant-style opening fallback when `usage` is absent/low.
-            if (isAssistantStyleReply(res.text)) {
-              this.setAutoProbe(opts.cacheKey, 'chat-completions', 'assistant_reply');
-              return {
-                ok: true,
-                mode: 'chat-completions',
-                reason: 'assistant_reply',
-                latencyMs: res.latencyMs,
-              };
-            }
-            this.setAutoProbe(opts.cacheKey, 'completions', 'probe_plain');
-            return {
-              ok: true,
-              mode: 'completions',
-              reason: 'probe_plain',
-              latencyMs: res.latencyMs,
-            };
-          }
-          if (controller.signal.aborted) {
-            return { ok: false, errorCode: timedOut ? 'timeout' : 'aborted' };
-          }
-          // Rule 1: 404/405/501/400/422 (or non-completions response) -> chat.
-          if (res.fallback) {
-            const fallbackReason = completionsFallbackReason(res);
-            this.setAutoProbe(opts.cacheKey, 'chat-completions', fallbackReason);
-            return {
-              ok: true,
-              mode: 'chat-completions',
-              reason: fallbackReason,
-              latencyMs: 0,
-            };
-          }
-          // Transient error (5xx, 401/403/429, network) -> do not cache a mode.
-          return {
-            ok: false,
-            ...(res.status !== undefined ? { status: res.status } : {}),
-            ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
-          };
-        } finally {
-          clearTimeout(timer);
-          if (this.inFlightProbes.get(opts.cacheKey) === entry) {
-            this.inFlightProbes.delete(opts.cacheKey);
-          }
-        }
-      })();
-
-      entry = { promise, controller, waiters: new Set<symbol>() };
-      this.inFlightProbes.set(opts.cacheKey, entry);
-    }
-
-    const waiterId = Symbol('probe-waiter');
-    entry.waiters.add(waiterId);
-
-    const callerSignal = opts.signal;
-    if (!callerSignal) {
-      try {
-        return await entry.promise;
-      } finally {
-        entry.waiters.delete(waiterId);
-      }
-    }
-
-    return new Promise<ProbeOutcome>((resolve) => {
-      const cleanup = (): void => {
-        entry.waiters.delete(waiterId);
-        callerSignal.removeEventListener('abort', onCallerAbort);
-      };
-      const onCallerAbort = (): void => {
-        cleanup();
-        if (entry.waiters.size === 0) {
-          entry.controller.abort();
-        }
-        resolve({ ok: false, errorCode: 'aborted' });
-      };
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      void entry.promise.then((outcome) => {
-        if (!callerSignal.aborted) {
-          cleanup();
-          resolve(outcome);
-        }
-      });
-    });
+    return this.transport.getEffectiveStatus();
   }
 
   async complete(input: RunCompletionInput): Promise<PromptCompletionResponse> {
@@ -1225,14 +409,10 @@ export class PromptAutocompleteService {
     const isWarmup = input.warmup === true;
     const typedText = isWarmup ? '' : input.text;
     const device: AutocompleteDevice = input.device ?? 'desktop';
-    const settings = readPlannerSettings(this.opts.db);
-    // PA-247: The server's stored `autocompleteContextLevel` setting is strictly
-    // authoritative — callers can never opt into `'rich'` without server opt-in
-    // and stale tabs on other devices cannot override a Settings change.
+    const resolved = this.transport.resolveTarget();
     const contextLevel: AutocompleteContextLevel =
-      settings.autocompleteContextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
+      resolved.settings.autocompleteContextLevel ?? DEFAULT_AUTOCOMPLETE_CONTEXT_LEVEL;
     const requestId = isWarmup ? null : crypto.randomUUID();
-    const requestStartedAt = Date.now();
 
     const recordMetric = (
       outcome: AutocompleteServerOutcome,
@@ -1266,51 +446,22 @@ export class PromptAutocompleteService {
       }
     };
 
-    const configuredId = settings.autocompleteModelId;
-    if (!configuredId) {
+    if (!resolved.ok) {
+      if (resolved.reason === 'secret_unreadable') {
+        recordMetric('error', {
+          modelId: resolved.model.id,
+          wireMode: resolved.wireMode,
+          latencyMs: null,
+        });
+        return isWarmup
+          ? { ...empty, contextLevel }
+          : { ...empty, requestId, modelId: resolved.model.id, contextLevel };
+      }
       if (!isWarmup && typedText.trim().length > 0) {
         recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
         return { ...empty, requestId, contextLevel };
       }
       return { ...empty, contextLevel };
-    }
-
-    const model = readPlannerModelById(this.opts.db, configuredId);
-    if (!model) {
-      if (!isWarmup && typedText.trim().length > 0) {
-        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
-        return { ...empty, requestId, contextLevel };
-      }
-      return { ...empty, contextLevel };
-    }
-    const provider = readPlannerProvider(this.opts.db, model.providerId);
-    if (!provider || !provider.baseUrl || isSubscriptionProviderKind(provider.kind)) {
-      if (!isWarmup && typedText.trim().length > 0) {
-        recordMetric('skipped', { modelId: null, wireMode: null, latencyMs: null });
-        return { ...empty, requestId, contextLevel };
-      }
-      return { ...empty, contextLevel };
-    }
-
-    const requestType = settings.autocompleteRequestType;
-    const { apiKey, error: secretError } = decryptPlannerProviderSecret(provider, this.opts.encKey);
-    if (secretError !== null) {
-      const secretWireMode: PromptCompletionWireMode =
-        provider.kind === 'gemini'
-          ? 'gemini'
-          : requestType === 'chat'
-            ? 'chat-completions'
-            : 'completions';
-      this.logFailureBurst({
-        providerId: provider.id,
-        modelId: model.modelId,
-        wireMode: secretWireMode,
-        errorCode: 'secret_unreadable',
-      });
-      recordMetric('error', { modelId: model.id, wireMode: secretWireMode, latencyMs: null });
-      return isWarmup
-        ? { ...empty, contextLevel }
-        : { ...empty, requestId, modelId: model.id, contextLevel };
     }
 
     if (!isWarmup && typedText.trim().length === 0) return { ...empty, contextLevel };
@@ -1326,7 +477,7 @@ export class PromptAutocompleteService {
               lastAssistantReply: input.lastAssistantReply ?? null,
             },
             cutPrompt,
-            contextWindow: model.contextWindow ?? null,
+            contextWindow: resolved.model.contextWindow ?? null,
             ...(input.richContext?.nonceSeed !== undefined
               ? { nonceSeed: input.richContext.nonceSeed }
               : {}),
@@ -1343,326 +494,70 @@ export class PromptAutocompleteService {
             lastAssistantReply: input.lastAssistantReply,
             cutPrompt,
           });
+    const chatUserPrompt = isWarmup
+      ? `${contextPrompt}`
+      : `${contextPrompt}\n\nContinue the "Next user prompt:" line directly with 3 to 8 words:`;
 
-    const timeoutMs = isWarmup
-      ? (this.opts.warmupTimeoutMs ?? DEFAULT_WARMUP_TIMEOUT_MS)
-      : (this.opts.completionTimeoutMs ?? DEFAULT_COMPLETION_TIMEOUT_MS);
-    const controller = new AbortController();
-    let timedOut = false;
-    const onParentAbort = (): void => controller.abort();
-    if (input.signal) {
-      if (input.signal.aborted) return empty;
-      input.signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
+    const gen = await this.transport.generate({
+      plainPrompt: contextPrompt,
+      systemPrompt: CHAT_SYSTEM_PROMPT,
+      chatUserPrompt,
+      maxTokens: isWarmup ? 1 : MAX_COMPLETION_TOKENS,
+      isWarmup,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      target: resolved,
+    });
 
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
-    };
-    const cacheKey = this.wireKey(provider.id, provider.baseUrl, model.modelId);
-    const maxTokens = isWarmup ? 1 : MAX_COMPLETION_TOKENS;
-
-    const recordUpstreamFailure = (
-      failedWireMode: PromptCompletionWireMode,
-      errorCode?: string,
-    ): PromptCompletionResponse => {
-      if (input.signal?.aborted) return empty;
-      const isTimeout = timedOut || errorCode === 'timeout';
-      recordMetric(isTimeout ? 'timeout' : 'error', {
-        modelId: model.id,
-        wireMode: failedWireMode,
-        latencyMs: Math.max(0, Date.now() - requestStartedAt),
+    if (!gen.ok) {
+      if (gen.reason === 'aborted' || input.signal?.aborted) return empty;
+      recordMetric(gen.reason === 'timeout' ? 'timeout' : 'error', {
+        modelId: resolved.model.id,
+        wireMode: gen.wireMode,
+        latencyMs: gen.latencyMs,
       });
       return isWarmup
         ? { ...empty, contextLevel }
-        : { ...empty, requestId, modelId: model.id, contextLevel };
-    };
-
-    try {
-      let wireMode: PromptCompletionWireMode;
-      let rawText = '';
-      let latencyMs: number | null = null;
-
-      if (provider.kind === 'gemini') {
-        // PA-253: Native Gemini `:generateContent` — skip `/completions` auto-probe.
-        wireMode = 'gemini';
-        const geminiRes = await this.callGeminiWithThinkingFallback({
-          cacheKey,
-          baseUrl: provider.baseUrl,
-          apiKey,
-          modelId: model.modelId,
-          contextPrompt,
-          isWarmup,
-          signal: controller.signal,
-          wasTimedOut: () => timedOut,
-        });
-        if (!geminiRes.ok) {
-          if (!input.signal?.aborted) {
-            this.logFailureBurst({
-              providerId: provider.id,
-              modelId: model.modelId,
-              wireMode: 'gemini',
-              ...(geminiRes.status !== undefined ? { status: geminiRes.status } : {}),
-              ...(geminiRes.errorCode !== undefined ? { errorCode: geminiRes.errorCode } : {}),
-            });
-          }
-          return recordUpstreamFailure('gemini', geminiRes.errorCode);
-        }
-        rawText = geminiRes.text;
-        latencyMs = geminiRes.latencyMs;
-      } else if (requestType === 'completions') {
-        // Explicit Plain completion: always /v1/completions, no probing, no fallback.
-        wireMode = 'completions';
-        const res = await this.callCompletionsWithParamFallback({
-          cacheKey,
-          baseUrl: provider.baseUrl,
-          headers,
-          modelId: model.modelId,
-          prompt: contextPrompt,
-          maxTokens,
-          signal: controller.signal,
-          wasTimedOut: () => timedOut,
-        });
-        if (!res.ok) {
-          if (!input.signal?.aborted) {
-            this.logFailureBurst({
-              providerId: provider.id,
-              modelId: model.modelId,
-              wireMode: 'completions',
-              ...(res.status !== undefined ? { status: res.status } : {}),
-              ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
-            });
-          }
-          return recordUpstreamFailure('completions', res.errorCode);
-        }
-        rawText = res.text;
-        latencyMs = res.latencyMs;
-      } else if (requestType === 'chat') {
-        // Explicit Chat: always /v1/chat/completions, no probing.
-        wireMode = 'chat-completions';
-        const chatRes = await this.callChatWithParamFallback({
-          cacheKey,
-          baseUrl: provider.baseUrl,
-          headers,
-          modelId: model.modelId,
-          contextPrompt,
-          isWarmup,
-          maxTokens,
-          signal: controller.signal,
-          wasTimedOut: () => timedOut,
-        });
-        if (!chatRes.ok) {
-          if (!input.signal?.aborted) {
-            this.logFailureBurst({
-              providerId: provider.id,
-              modelId: model.modelId,
-              wireMode: 'chat-completions',
-              ...(chatRes.status !== undefined ? { status: chatRes.status } : {}),
-              ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
-            });
-          }
-          return recordUpstreamFailure('chat-completions', chatRes.errorCode);
-        }
-        rawText = chatRes.text;
-        latencyMs = chatRes.latencyMs;
-      } else {
-        // Auto mode: probe once per (provider, baseUrl, model), then use cached mode.
-        const cached = this.getAutoProbe(cacheKey);
-        if (!cached) {
-          const probe = await this.runAutoProbe({
-            cacheKey,
-            baseUrl: provider.baseUrl,
-            headers,
-            modelId: model.modelId,
-            timeoutMs,
-            signal: controller.signal,
-          });
-          if (!probe.ok) {
-            if (!input.signal?.aborted) {
-              this.logFailureBurst({
-                providerId: provider.id,
-                modelId: model.modelId,
-                wireMode: 'completions',
-                ...(probe.status !== undefined ? { status: probe.status } : {}),
-                ...(probe.errorCode !== undefined ? { errorCode: probe.errorCode } : {}),
-              });
-            }
-            return recordUpstreamFailure('completions', probe.errorCode);
-          }
-          if (isWarmup && probe.mode === 'completions') {
-            this.clearFailureBurst();
-            writePlannerAutocompleteModelLatencyMs(this.opts.db, probe.latencyMs);
-            return { completion: '', latencyMs: probe.latencyMs, wireMode: 'completions', contextLevel };
-          }
-          wireMode = probe.mode;
-        } else {
-          wireMode = cached.mode;
-        }
-
-        if (wireMode === 'completions') {
-          const res = await this.callCompletionsWithParamFallback({
-            cacheKey,
-            baseUrl: provider.baseUrl,
-            headers,
-            modelId: model.modelId,
-            prompt: contextPrompt,
-            maxTokens,
-            signal: controller.signal,
-            wasTimedOut: () => timedOut,
-          });
-          if (res.ok) {
-            if (!isWarmup && isAssistantStyleReply(res.text)) {
-              // PA-245: During normal typing, an assistant-style plain reply
-              // flips the cached mode to chat and retries via /v1/chat/completions.
-              this.setAutoProbe(cacheKey, 'chat-completions', 'assistant_reply');
-              wireMode = 'chat-completions';
-              const chatRes = await this.callChatWithParamFallback({
-                cacheKey,
-                baseUrl: provider.baseUrl,
-                headers,
-                modelId: model.modelId,
-                contextPrompt,
-                isWarmup: false,
-                maxTokens,
-                signal: controller.signal,
-                wasTimedOut: () => timedOut,
-              });
-              if (!chatRes.ok) {
-                if (!input.signal?.aborted) {
-                  this.logFailureBurst({
-                    providerId: provider.id,
-                    modelId: model.modelId,
-                    wireMode: 'chat-completions',
-                    ...(chatRes.status !== undefined ? { status: chatRes.status } : {}),
-                    ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
-                  });
-                }
-                return recordUpstreamFailure('chat-completions', chatRes.errorCode);
-              }
-              rawText = chatRes.text;
-              latencyMs = chatRes.latencyMs;
-            } else {
-              rawText = res.text;
-              latencyMs = res.latencyMs;
-            }
-          } else if (input.signal?.aborted) {
-            return empty;
-          } else if (res.fallback) {
-            this.setAutoProbe(cacheKey, 'chat-completions', completionsFallbackReason(res));
-            wireMode = 'chat-completions';
-            const chatRes = await this.callChatWithParamFallback({
-              cacheKey,
-              baseUrl: provider.baseUrl,
-              headers,
-              modelId: model.modelId,
-              contextPrompt,
-              isWarmup,
-              maxTokens,
-              signal: controller.signal,
-              wasTimedOut: () => timedOut,
-            });
-            if (!chatRes.ok) {
-              if (!input.signal?.aborted) {
-                this.logFailureBurst({
-                  providerId: provider.id,
-                  modelId: model.modelId,
-                  wireMode: 'chat-completions',
-                  ...(chatRes.status !== undefined ? { status: chatRes.status } : {}),
-                  ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
-                });
-              }
-              return recordUpstreamFailure('chat-completions', chatRes.errorCode);
-            }
-            rawText = chatRes.text;
-            latencyMs = chatRes.latencyMs;
-          } else {
-            this.logFailureBurst({
-              providerId: provider.id,
-              modelId: model.modelId,
-              wireMode: 'completions',
-              ...(res.status !== undefined ? { status: res.status } : {}),
-              ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
-            });
-            return recordUpstreamFailure('completions', res.errorCode);
-          }
-        } else {
-          const chatRes = await this.callChatWithParamFallback({
-            cacheKey,
-            baseUrl: provider.baseUrl,
-            headers,
-            modelId: model.modelId,
-            contextPrompt,
-            isWarmup,
-            maxTokens,
-            signal: controller.signal,
-            wasTimedOut: () => timedOut,
-          });
-          if (!chatRes.ok) {
-            if (!input.signal?.aborted) {
-              this.logFailureBurst({
-                providerId: provider.id,
-                modelId: model.modelId,
-                wireMode: 'chat-completions',
-                ...(chatRes.status !== undefined ? { status: chatRes.status } : {}),
-                ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
-              });
-            }
-            return recordUpstreamFailure('chat-completions', chatRes.errorCode);
-          }
-          rawText = chatRes.text;
-          latencyMs = chatRes.latencyMs;
-        }
-      }
-
-      this.clearFailureBurst();
-      if (isWarmup && latencyMs !== null) {
-        writePlannerAutocompleteModelLatencyMs(this.opts.db, latencyMs);
-        return { completion: '', latencyMs, wireMode, contextLevel };
-      }
-
-      const rawContainsFenceEcho =
-        builtRich !== null &&
-        (rawText.includes('<<<CONVERSATION') ||
-          rawText.includes('<<<END') ||
-          (builtRich.nonce.length >= 8 && rawText.includes(builtRich.nonce.slice(0, 8))));
-      const extracted = rawContainsFenceEcho
-        ? ({ completion: '', reason: 'filtered' } as const)
-        : extractCompletionSuffixWithReason({
-            typedText,
-            cutPrompt,
-            partialWord,
-            rawAnswer: rawText,
-          });
-      recordMetric(extracted.reason, {
-        modelId: model.id,
-        wireMode,
-        latencyMs,
-        ...(extracted.reason === 'answered'
-          ? {
-              suggestionChars: extracted.completion.length,
-              suggestionWords: countSuggestionWords(extracted.completion),
-            }
-          : extracted.reason === 'filtered'
-            ? { suggestionText: rawText }
-            : {}),
-      });
-      return {
-        completion: extracted.completion,
-        latencyMs,
-        wireMode,
-        requestId,
-        modelId: model.id,
-        contextLevel,
-      };
-    } finally {
-      clearTimeout(timer);
-      if (input.signal) {
-        input.signal.removeEventListener('abort', onParentAbort);
-      }
+        : { ...empty, requestId, modelId: resolved.model.id, contextLevel };
     }
+
+    if (isWarmup) {
+      return { completion: '', latencyMs: gen.latencyMs, wireMode: gen.wireMode, contextLevel };
+    }
+
+    const rawText = gen.text;
+    const rawContainsFenceEcho =
+      builtRich !== null &&
+      (rawText.includes('<<<CONVERSATION') ||
+        rawText.includes('<<<END') ||
+        (builtRich.nonce.length >= 8 && rawText.includes(builtRich.nonce.slice(0, 8))));
+    const extracted = rawContainsFenceEcho
+      ? ({ completion: '', reason: 'filtered' } as const)
+      : extractCompletionSuffixWithReason({
+          typedText,
+          cutPrompt,
+          partialWord,
+          rawAnswer: rawText,
+        });
+    recordMetric(extracted.reason, {
+      modelId: resolved.model.id,
+      wireMode: gen.wireMode,
+      latencyMs: gen.latencyMs,
+      ...(extracted.reason === 'answered'
+        ? {
+            suggestionChars: extracted.completion.length,
+            suggestionWords: countSuggestionWords(extracted.completion),
+          }
+        : extracted.reason === 'filtered'
+          ? { suggestionText: rawText }
+          : {}),
+    });
+    return {
+      completion: extracted.completion,
+      latencyMs: gen.latencyMs,
+      wireMode: gen.wireMode,
+      requestId,
+      modelId: resolved.model.id,
+      contextLevel,
+    };
   }
 }

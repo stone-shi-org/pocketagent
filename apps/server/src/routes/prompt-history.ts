@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyPluginAsync } from 'fastify';
 import {
   PromptCompletionRequest,
   RecordPromptHistoryRequest,
@@ -28,7 +28,7 @@ import {
 } from '../prompt-history/store.js';
 import { collectProjectVocabulary } from '../prompt-history/vocabulary.js';
 import { WorkspaceError } from '../workspaces/index.js';
-import { auditConfigChange } from './shared.js';
+import { auditConfigChange, refuseDisallowedPrincipal } from './shared.js';
 
 interface PromptHistoryQuery {
   scope?: string;
@@ -37,34 +37,7 @@ interface PromptHistoryQuery {
   projectPath?: string;
 }
 
-/**
- * PA-242: Prompt history is strictly for human browser sessions (and bound
- * Hubs proxying a browser session). External `pam_` / `pan_` / `pax_` tokens
- * are already rejected with 401 by `app.ts`'s `onRequest` hook; this guard
- * also refuses in-process MCP principals (`InternalApiClient`).
- */
-function refuseDisallowedPrincipal(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  subject = 'Prompt history',
-): boolean {
-  if (
-    request.mcpPrincipal !== undefined ||
-    request.pageWatchPrincipal !== undefined ||
-    (!request.authSession && !request.hubPrincipal)
-  ) {
-    void reply.code(403).send({
-      error: {
-        code: 'forbidden',
-        message: `${subject} is only reachable with a browser session or bound Hub credential.`,
-      },
-    });
-    return true;
-  }
-  return false;
-}
-
-function sendScopeError(reply: FastifyReply, err: unknown): boolean {
+function sendScopeError(reply: { code: (status: number) => { send: (body: unknown) => unknown } }, err: unknown): boolean {
   if (err instanceof PromptHistoryScopeError) {
     void reply.code(err.status).send({
       error: { code: err.code, message: err.message },

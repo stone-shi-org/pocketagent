@@ -32,6 +32,7 @@ import {
   type DiscoverPlannerModelsResponse,
   type DiscoveredPlannerModel,
   type GeminiLiveSettingsDto,
+  type NoteAutocompleteMode,
   type PlannerModel,
   type PlannerModelCapability,
   type PlannerProvider,
@@ -56,6 +57,7 @@ import {
   setCachedAutocompleteContextLevel,
   setCachedAutocompleteLogText,
   setCachedAutocompleteModelId,
+  setCachedNoteAutocompleteMode,
 } from '../agent/prompt-autocomplete.js';
 import { flushAutocompleteMetrics } from '../agent/autocomplete-metrics.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -229,6 +231,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
       setCachedAutocompleteModelId(hostId, se.autocompleteModelId ?? null);
       setCachedAutocompleteLogText(hostId, Boolean(se.autocompleteLogText));
       setCachedAutocompleteContextLevel(hostId, se.autocompleteContextLevel ?? 'basic');
+      setCachedNoteAutocompleteMode(hostId, se.noteAutocompleteMode ?? 'off');
       setAutocompleteStats(acStats);
       setGeminiLiveSettings(liveSettings);
       setEmbeddingTestResult(null);
@@ -574,6 +577,14 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
     void withBusy(async () => {
       const updated = await api.updatePlannerSettings({ autocompleteContextLevel: value });
       setCachedAutocompleteContextLevel(hostId, updated.autocompleteContextLevel ?? 'basic');
+    });
+  };
+
+  /** PA-311: host-level opt-in mode for model-backed inline note autocomplete. */
+  const saveNoteAutocompleteMode = (value: NoteAutocompleteMode): void => {
+    void withBusy(async () => {
+      const updated = await api.updatePlannerSettings({ noteAutocompleteMode: value });
+      setCachedNoteAutocompleteMode(hostId, updated.noteAutocompleteMode ?? 'off');
     });
   };
 
@@ -1339,6 +1350,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               autocompleteModelId={plannerSettings?.autocompleteModelId ?? null}
               requestType={plannerSettings?.autocompleteRequestType ?? 'auto'}
               contextLevel={plannerSettings?.autocompleteContextLevel ?? 'basic'}
+              noteAutocompleteMode={plannerSettings?.noteAutocompleteMode ?? 'off'}
               effectiveMode={plannerSettings?.autocompleteEffectiveMode ?? null}
               detectionReason={plannerSettings?.autocompleteDetectionReason ?? null}
               probing={probingAutocomplete}
@@ -1357,6 +1369,7 @@ export function ProvidersAndModelsPage({ onApiError, onBack, active = true }: Pr
               onChange={saveAutocompleteModel}
               onChangeRequestType={saveAutocompleteRequestType}
               onChangeContextLevel={saveAutocompleteContextLevel}
+              onChangeNoteAutocompleteMode={saveNoteAutocompleteMode}
               onToggleLogText={saveAutocompleteLogText}
               onDownloadEvents={downloadAutocompleteEvents}
               onClearMetrics={() => setConfirmingClearAutocompleteMetrics(true)}
@@ -4159,6 +4172,7 @@ export function AutocompleteModelSection({
   autocompleteModelId,
   requestType = 'auto',
   contextLevel = 'basic',
+  noteAutocompleteMode = 'off',
   effectiveMode = null,
   detectionReason = null,
   probing = false,
@@ -4173,6 +4187,7 @@ export function AutocompleteModelSection({
   onChange,
   onChangeRequestType,
   onChangeContextLevel,
+  onChangeNoteAutocompleteMode,
   onToggleLogText,
   onDownloadEvents,
   onClearMetrics,
@@ -4180,6 +4195,7 @@ export function AutocompleteModelSection({
   autocompleteModelId: string | null;
   requestType?: AutocompleteRequestType;
   contextLevel?: AutocompleteContextLevel;
+  noteAutocompleteMode?: NoteAutocompleteMode;
   effectiveMode?: AutocompleteEffectiveMode | null;
   detectionReason?: AutocompleteDetectionReason | null;
   probing?: boolean;
@@ -4194,6 +4210,7 @@ export function AutocompleteModelSection({
   onChange: (value: string) => void;
   onChangeRequestType?: (value: AutocompleteRequestType) => void;
   onChangeContextLevel?: (value: AutocompleteContextLevel) => void;
+  onChangeNoteAutocompleteMode?: (value: NoteAutocompleteMode) => void;
   onToggleLogText?: (enabled: boolean) => void;
   onDownloadEvents?: () => void;
   onClearMetrics?: () => void;
@@ -4298,6 +4315,24 @@ export function AutocompleteModelSection({
             <option value="rich">Rich</option>
           </select>
         </div>
+        {onChangeNoteAutocompleteMode && (
+          <div className="planner-field">
+            <label htmlFor="planner-note-autocomplete-mode">Notes inline</label>
+            <select
+              id="planner-note-autocomplete-mode"
+              data-testid="planner-note-autocomplete-mode"
+              value={noteAutocompleteMode}
+              disabled={disabled || !autocompleteModelId}
+              onChange={(e) =>
+                onChangeNoteAutocompleteMode(e.target.value as NoteAutocompleteMode)
+              }
+            >
+              <option value="off">Off (local only)</option>
+              <option value="manual">Manual (Alt+\)</option>
+              <option value="auto">Auto (after pause)</option>
+            </select>
+          </div>
+        )}
       </div>
       {models !== null && eligibleChatModelCount === 0 && (
         <p className="planner-usage-empty-hint" data-testid="autocomplete-model-empty-hint">

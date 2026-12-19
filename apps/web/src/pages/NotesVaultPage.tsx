@@ -8743,6 +8743,7 @@ export function NotesVaultPage({
                     <CodeMirrorNoteEditor
                       ref={cmEditorRef}
                       vaultId={vaultId}
+                      vaultNoteAutocompleteMode={vault?.noteAutocompleteMode ?? 'inherit'}
                       notePath={doc.path}
                       noteName={doc.name}
                       content={draft}

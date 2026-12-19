@@ -1358,6 +1358,9 @@ export const noteInlineCompletionStateField = StateField.define<NoteInlineComple
         effectApplied = true;
       } else if (effect.is(setNoteModelCompletionEffect)) {
         modelCompletion = effect.value;
+        if (effect.value !== null) {
+          dismissed = false;
+        }
         effectApplied = true;
       } else if (effect.is(dismissNoteInlineCompletionEffect)) {
         dismissed = true;

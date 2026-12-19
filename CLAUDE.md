@@ -3037,7 +3037,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by
@@ -3377,6 +3377,43 @@ Exposes `setNoteModelCompletionEffect` for Phase 2 async continuations (strictly
 `noteInlineCompletionObserverFacet` for `AutocompleteImpressionTracker`. Controlled per-browser via
 `apps/web/src/notes/inline-completion-pref.ts` (zero CM6 imports, default on, exposed in **Settings →
 Notes** and **Vault Settings → Editor**).
+
+**Notes model-backed inline autocomplete (Phase 2, PA-311).** Opt-in, active-note-only prose/Markdown
+continuation strictly isolated from `POST /api/complete` (prompt-bar autocomplete never receives note
+content). `apps/server/src/prompt-history/autocomplete-transport.ts` (`AutocompleteTransport`) factors
+out the domain-agnostic provider/model resolution, secret decryption, subscription OAuth provider
+refusal, wire-mode auto-probing and 30-minute caching (`/v1/completions`, `/v1/chat/completions`, and
+native Gemini `:generateContent`), `cache_prompt` / `reasoning_effort` / Gemini `thinkingConfig`
+fallbacks, timeout & `AbortController` propagation, and failure-burst log throttling from
+`PromptAutocompleteService` (keeping `POST /api/complete` byte-identical) so both surfaces share one
+probe/param cache in `app.ts`. `apps/server/src/notes/autocomplete.ts` (`NoteAutocompleteService`) and
+`packages/protocol/src/note-complete.ts` back `POST /api/notes/vaults/:id/complete` (guarded by the
+shared `refuseDisallowedPrincipal` in `routes/shared.ts`: browser cookie session or bound Hub `pah_`
+only, rejecting `pam_`/`pan_`/`phm_`/`pax_`/master and in-process MCP principals, never exposed via
+`/mcp` or `isAllowedProvisionRoute`, proxied behind Hub automatically since `/api/notes/` is not in
+`PROXY_DENY_PREFIXES`). Validates vault existence and `relPath` via `NotesVaultService.resolveExistingNotePath`,
+reuses the single operator-configured `autocompleteModelId` (no second picker), caps output at
+`NOTE_AUTOCOMPLETE_MAX_TOKENS = 24` tokens, uses a distinct prose/Markdown system prompt
+(`NOTE_AUTOCOMPLETE_SYSTEM_PROMPT`) with nonce-fenced `<<<NOTE_BEFORE>>>` / `<<<NOTE_AFTER>>>` blocks
+for chat/Gemini and a cache-friendly monotonic `Title:` / `Section:` / prefix layout for plain
+`/v1/completions`, trims at newline/sentence boundaries and trailing overlap with `suffix`, and
+handles CJK / non-space-delimited scripts without collapsing `cutPrefix` or breaking length capping.
+Silently degrades to `{ completion: '', latencyMs: null, wireMode: null }` on error/timeout/abort with
+zero note text, prefix, suffix, title, heading, or completion written to logs. Strictly **OFF by
+default** via two human-only settings (both refused from MCP principals in `routes/planner.ts`,
+`routes/notes.ts`, `routes/doc-workspaces.ts`, `apps/server/src/mcp-server/tools.ts`, and
+`apps/hub/src/mcp/tools.ts`, and omitted from Hub templates): host-level `noteAutocompleteMode`
+(`'off' | 'manual' | 'auto'`, default `'off'`, in **Settings → Notes** and **Settings → Providers and
+Models**; `'off'` is a strict host kill switch) and per-vault `doc_workspaces.note_autocomplete_mode`
+(`'inherit' | 'off' | 'on'`, default `'inherit'`, in **Vault Settings → Editor**). On the client,
+`apps/web/src/notes/note-model-autocomplete.ts` (`NoteModelCompletionController`, zero CM6 imports,
+700 ms default debounce, minimum line prefix length for Latin and CJK, bounded 4,000-char prefix /
+400-char suffix, single in-flight request with immediate abort on edit/cursor move/blur/unmount,
+stale-response discard while keeping a valid continuation alive as the user types into it) and
+`apps/web/src/notes/cm-note-model-completion.ts` (`noteModelCompletionExtension`, plugged into
+`CodeMirrorNoteEditor` via `setNoteModelCompletionEffect` with `Alt+\` manual trigger) send zero
+requests when disabled or unset, zero automatic requests or warm-ups in `manual` mode, and never call
+the model or replace a ghost when Phase 1 local sources produced one.
 
 **Phone quick capture to daily note or inbox (PA-195).** `NotesSection.tsx` adds a one-tap **Capture**
 button on Notes home (both phone `ProjectsPage` and desktop `DesktopShell`, usable even when Notes
