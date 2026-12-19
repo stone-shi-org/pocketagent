@@ -458,4 +458,69 @@ describe('NoteContentToolbar', () => {
     expect(undoToastHtml).toContain('data-testid="notes-dictation-cleanup-undo-btn"');
     expect(undoToastHtml).toContain('>Undo<');
   });
+
+  it('keeps Stickers and Dictation actions in a sibling container outside .notes-content-toolbar-find', () => {
+    const htmlWithActions = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+        canReplace
+        onToggleReplace={vi.fn()}
+        onToggleStickerTray={vi.fn()}
+        dictation={{
+          available: true,
+          active: false,
+          status: 'stopped',
+          level: 0,
+          modelLabel: 'Parakeet 120M',
+          transportLabel: 'Live Stream',
+          multilingual: true,
+          language: '',
+          onChangeLanguage: vi.fn(),
+          cleanupMode: 'off',
+          onChangeCleanupMode: vi.fn(),
+          onToggle: vi.fn(),
+          onSelectMic: vi.fn(),
+        }}
+      />,
+    );
+
+    const findStart = htmlWithActions.indexOf('class="notes-content-toolbar-find"');
+    const actionsStart = htmlWithActions.indexOf('data-testid="notes-toolbar-actions"');
+    const stickersIdx = htmlWithActions.indexOf('data-testid="notes-toolbar-stickers-btn"');
+    const dictateIdx = htmlWithActions.indexOf('data-testid="notes-toolbar-dictate-btn"');
+    const replaceToggleIdx = htmlWithActions.indexOf('data-testid="notes-toolbar-replace-toggle"');
+
+    expect(findStart).toBeGreaterThan(-1);
+    expect(actionsStart).toBeGreaterThan(replaceToggleIdx);
+    // Find container closes before the sibling actions container opens.
+    expect(htmlWithActions.slice(replaceToggleIdx, actionsStart)).toContain('</div></div><div class="notes-content-toolbar-actions"');
+    expect(stickersIdx).toBeGreaterThan(actionsStart);
+    expect(dictateIdx).toBeGreaterThan(actionsStart);
+
+    // Without Stickers or available Dictation, the sibling actions wrapper is omitted.
+    const htmlWithoutActions = renderToStaticMarkup(
+      <NoteContentToolbar
+        headings={[]}
+        activeHeadingId={null}
+        onSelectHeading={vi.fn()}
+        findQuery=""
+        findMatchCount={0}
+        findActiveIndex={-1}
+        onFindQueryChange={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrev={vi.fn()}
+        onFindClear={vi.fn()}
+      />,
+    );
+    expect(htmlWithoutActions).not.toContain('data-testid="notes-toolbar-actions"');
+  });
 });

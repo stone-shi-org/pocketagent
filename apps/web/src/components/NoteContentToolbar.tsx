@@ -574,135 +574,142 @@ export function NoteContentToolbar({
             </button>
           )}
         </div>
-        {onToggleStickerTray && (
-          <button
-            type="button"
-            className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
-            aria-pressed={stickerTrayOpen}
-            title="Insert sticker inline"
-            data-testid="notes-toolbar-stickers-btn"
-            onClick={onToggleStickerTray}
-          >
-            <Icon name="sparkles" size={13} />
-            <span>Stickers</span>
-          </button>
-        )}
-        {showDictateButton && dictation && (
-          <div className="notes-content-toolbar-dictate-group">
+      </div>
+      {(onToggleStickerTray || (showDictateButton && dictation)) && (
+        <div
+          className="notes-content-toolbar-actions"
+          data-testid="notes-toolbar-actions"
+        >
+          {onToggleStickerTray && (
             <button
               type="button"
-              className={`notes-btn small notes-dictate-btn${dictation.active ? ' active is-dictating' : ''}`}
-              aria-pressed={dictation.active}
-              title={
-                dictation.active
-                  ? 'Stop hands-free dictation'
-                  : `Start hands-free dictation (${dictation.modelLabel || dictation.transportLabel})`
-              }
-              data-testid="notes-toolbar-dictate-btn"
-              onClick={dictation.onToggle}
+              className={`notes-btn small${stickerTrayOpen ? ' active' : ''}`}
+              aria-pressed={stickerTrayOpen}
+              title="Insert sticker inline"
+              data-testid="notes-toolbar-stickers-btn"
+              onClick={onToggleStickerTray}
             >
-              {dictation.active ? (
-                <>
-                  <span className="notes-dictation-pulse-dot" aria-hidden="true" />
-                  <Icon name="stop" size={11} />
-                  <span>{dictation.status === 'stopping' ? 'Stopping…' : 'Stop'}</span>
-                </>
-              ) : (
-                <>
-                  <Icon name="mic" size={13} />
-                  <span>Dictate</span>
-                </>
-              )}
+              <Icon name="sparkles" size={13} />
+              <span>Stickers</span>
             </button>
-            {showManualCleanupBtn && dictation.onManualCleanup && (
+          )}
+          {showDictateButton && dictation && (
+            <div className="notes-content-toolbar-dictate-group">
               <button
                 type="button"
-                className="notes-btn small notes-dictation-cleanup-btn"
-                title="Clean up dictated text with fast AI"
-                data-testid="notes-toolbar-dictate-cleanup-btn"
-                onClick={dictation.onManualCleanup}
+                className={`notes-btn small notes-dictate-btn${dictation.active ? ' active is-dictating' : ''}`}
+                aria-pressed={dictation.active}
+                title={
+                  dictation.active
+                    ? 'Stop hands-free dictation'
+                    : `Start hands-free dictation (${dictation.modelLabel || dictation.transportLabel})`
+                }
+                data-testid="notes-toolbar-dictate-btn"
+                onClick={dictation.onToggle}
               >
-                <Icon name="sparkles" size={12} />
-                <span>Clean up</span>
+                {dictation.active ? (
+                  <>
+                    <span className="notes-dictation-pulse-dot" aria-hidden="true" />
+                    <Icon name="stop" size={11} />
+                    <span>{dictation.status === 'stopping' ? 'Stopping…' : 'Stop'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Icon name="mic" size={13} />
+                    <span>Dictate</span>
+                  </>
+                )}
               </button>
-            )}
-            {cleanupMode !== undefined && !dictation.active && (
-              vaultCleanupLockedOff ? (
-                <span
-                  className="notes-dictation-cleanup-locked"
-                  title="Dictation LLM cleanup is locked off in Vault Settings."
-                  data-testid="notes-toolbar-dictate-cleanup-mode"
-                  data-vault-locked="true"
-                >
-                  Cleanup: Off (Vault)
-                </span>
-              ) : dictation.onChangeCleanupMode ? (
-                <select
-                  className="notes-dictation-cleanup-select"
-                  value={cleanupMode}
-                  onChange={(e) =>
-                    dictation.onChangeCleanupMode?.(e.target.value as NoteDictationCleanupMode)
-                  }
-                  aria-label="Dictation cleanup mode"
-                  title="Dictation LLM cleanup mode"
-                  data-testid="notes-toolbar-dictate-cleanup-mode"
-                >
-                  <option value="off">Cleanup: Off</option>
-                  <option value="on-stop">Cleanup: On stop</option>
-                  <option value="live">Cleanup: Live</option>
-                </select>
-              ) : null
-            )}
-            {dictation.multilingual && !dictation.active && dictation.onChangeLanguage && (
-              <select
-                className="notes-dictation-lang-select"
-                value={dictation.language}
-                onChange={(e) => dictation.onChangeLanguage?.(e.target.value)}
-                aria-label="Dictation language"
-                title="Dictation language"
-                data-testid="notes-toolbar-dictate-lang"
-              >
-                {dictationLangOptions.map((opt) => (
-                  <option key={opt.value || 'auto'} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            )}
-            {dictation.onSelectMic && (
-              <div className="notes-dictation-mic-anchor">
+              {showManualCleanupBtn && dictation.onManualCleanup && (
                 <button
                   type="button"
-                  className={`notes-nav-btn notes-content-toolbar-step-btn notes-dictation-mic-btn${micPickerOpen ? ' active' : ''}`}
-                  aria-label="Choose microphone"
-                  aria-haspopup="listbox"
-                  aria-expanded={micPickerOpen}
-                  title="Choose microphone"
-                  data-testid="notes-toolbar-dictate-mic-btn"
-                  onClick={() => {
-                    setMicPickerOpen((open) => {
-                      const next = !open;
-                      if (next) dictation.onRefreshMics?.();
-                      return next;
-                    });
-                  }}
+                  className="notes-btn small notes-dictation-cleanup-btn"
+                  title="Clean up dictated text with fast AI"
+                  data-testid="notes-toolbar-dictate-cleanup-btn"
+                  onClick={dictation.onManualCleanup}
                 >
-                  <Icon name="chevron-down" size={12} />
+                  <Icon name="sparkles" size={12} />
+                  <span>Clean up</span>
                 </button>
-                {micPickerOpen && (
-                  <MicPicker
-                    devices={dictation.micDevices ?? []}
-                    selectedDeviceId={dictation.selectedMicId ?? ''}
-                    onSelect={(deviceId) => dictation.onSelectMic?.(deviceId)}
-                    onClose={() => setMicPickerOpen(false)}
-                    align="right"
-                  />
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+              )}
+              {cleanupMode !== undefined && !dictation.active && (
+                vaultCleanupLockedOff ? (
+                  <span
+                    className="notes-dictation-cleanup-locked"
+                    title="Dictation LLM cleanup is locked off in Vault Settings."
+                    data-testid="notes-toolbar-dictate-cleanup-mode"
+                    data-vault-locked="true"
+                  >
+                    Cleanup: Off (Vault)
+                  </span>
+                ) : dictation.onChangeCleanupMode ? (
+                  <select
+                    className="notes-dictation-cleanup-select"
+                    value={cleanupMode}
+                    onChange={(e) =>
+                      dictation.onChangeCleanupMode?.(e.target.value as NoteDictationCleanupMode)
+                    }
+                    aria-label="Dictation cleanup mode"
+                    title="Dictation LLM cleanup mode"
+                    data-testid="notes-toolbar-dictate-cleanup-mode"
+                  >
+                    <option value="off">Cleanup: Off</option>
+                    <option value="on-stop">Cleanup: On stop</option>
+                    <option value="live">Cleanup: Live</option>
+                  </select>
+                ) : null
+              )}
+              {dictation.multilingual && !dictation.active && dictation.onChangeLanguage && (
+                <select
+                  className="notes-dictation-lang-select"
+                  value={dictation.language}
+                  onChange={(e) => dictation.onChangeLanguage?.(e.target.value)}
+                  aria-label="Dictation language"
+                  title="Dictation language"
+                  data-testid="notes-toolbar-dictate-lang"
+                >
+                  {dictationLangOptions.map((opt) => (
+                    <option key={opt.value || 'auto'} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {dictation.onSelectMic && (
+                <div className="notes-dictation-mic-anchor">
+                  <button
+                    type="button"
+                    className={`notes-nav-btn notes-content-toolbar-step-btn notes-dictation-mic-btn${micPickerOpen ? ' active' : ''}`}
+                    aria-label="Choose microphone"
+                    aria-haspopup="listbox"
+                    aria-expanded={micPickerOpen}
+                    title="Choose microphone"
+                    data-testid="notes-toolbar-dictate-mic-btn"
+                    onClick={() => {
+                      setMicPickerOpen((open) => {
+                        const next = !open;
+                        if (next) dictation.onRefreshMics?.();
+                        return next;
+                      });
+                    }}
+                  >
+                    <Icon name="chevron-down" size={12} />
+                  </button>
+                  {micPickerOpen && (
+                    <MicPicker
+                      devices={dictation.micDevices ?? []}
+                      selectedDeviceId={dictation.selectedMicId ?? ''}
+                      onSelect={(deviceId) => dictation.onSelectMic?.(deviceId)}
+                      onClose={() => setMicPickerOpen(false)}
+                      align="right"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       </div>
       {showDictationStrip && dictation && (
         <div

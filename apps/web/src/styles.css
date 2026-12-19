@@ -31004,8 +31004,8 @@ mark.pa-ann-mark:focus-visible {
 .notes-content-toolbar-main {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   width: 100%;
   min-width: 0;
 }
@@ -31014,9 +31014,12 @@ mark.pa-ann-mark:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex: 1 1 260px;
-  max-width: 440px;
+  min-width: 140px;
+  flex: 1 1 160px;
+  max-width: 380px;
+  /* Push Find + Actions flush right on single-row layouts without
+     right-aligning Find awkwardly if it wraps onto its own row. */
+  margin-right: auto;
 }
 
 .notes-content-toolbar-heading-anchor {
@@ -31222,17 +31225,17 @@ mark.pa-ann-mark:focus-visible {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 0 1 320px;
-  min-width: 160px;
-  margin-left: auto;
+  flex: 1 1 220px;
+  min-width: 190px;
+  max-width: 300px;
 }
 
 .notes-content-toolbar-find-field {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 130px;
+  min-width: 100px;
   height: 26px;
   padding: 0 6px 0 8px;
   border: 1px solid var(--border);
@@ -31320,8 +31323,8 @@ mark.pa-ann-mark:focus-visible {
 }
 
 .notes-content-toolbar-step-btn {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
 }
 
 .notes-content-toolbar-step-btn:disabled {
@@ -31373,9 +31376,35 @@ mark.pa-ann-mark:focus-visible {
 }
 
 .notes-content-toolbar-replace-btn {
-  height: 24px;
+  height: 26px;
   padding: 0 8px;
+  border-radius: 6px;
   font-size: 11.5px;
+}
+
+.notes-content-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: none;
+  max-width: 100%;
+}
+
+.notes-content-toolbar-actions .notes-btn.small {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.notes-content-toolbar-actions .notes-btn.small:not(.active):not(.is-dictating) {
+  border-color: var(--border);
+}
+
+.notes-content-toolbar-actions .notes-btn.small:not(.active):not(.is-dictating):hover:not(:disabled) {
+  border-color: var(--border-strong);
 }
 
 /* PA-318: Hands-free dictation button & inline status strip in NoteContentToolbar */
@@ -31383,8 +31412,10 @@ mark.pa-ann-mark:focus-visible {
 .notes-content-toolbar-dictate-group {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  flex-wrap: wrap;
+  gap: 4px;
   flex: none;
+  max-width: 100%;
 }
 
 .notes-dictate-btn.is-dictating {
@@ -31406,50 +31437,59 @@ mark.pa-ann-mark:focus-visible {
   color: var(--accent);
 }
 
-.notes-dictation-lang-select {
-  height: 24px;
-  padding: 0 18px 0 6px;
+select.notes-dictation-lang-select {
+  width: auto;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
   color: var(--text);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
   flex: none;
 }
 
-.notes-dictation-lang-select.is-locked,
-.notes-dictation-lang-select:disabled {
+select.notes-dictation-lang-select.is-locked,
+select.notes-dictation-lang-select:disabled {
   opacity: 0.65;
   cursor: not-allowed;
 }
 
-.notes-dictation-cleanup-select {
-  height: 24px;
-  padding: 0 18px 0 6px;
+select.notes-dictation-cleanup-select {
+  width: auto;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
   color: var(--text);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   flex: none;
 }
 
+select.notes-dictation-lang-select:focus-visible,
+select.notes-dictation-cleanup-select:focus-visible {
+  border-color: var(--accent);
+}
+
 .notes-dictation-cleanup-locked {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  height: 26px;
   padding: 0 7px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: color-mix(in srgb, var(--bg-elev) 70%, var(--bg));
   color: var(--text-dim);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   flex: none;
@@ -31703,8 +31743,10 @@ mark.notes-find-mark--active,
   }
 
   .notes-content-toolbar-heading-group {
-    flex: 1 1 150px;
-    max-width: 56%;
+    flex: 1 1 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin-right: 0;
     gap: 4px;
   }
 
@@ -31718,8 +31760,13 @@ mark.notes-find-mark--active,
   }
 
   .notes-content-toolbar-find {
-    flex: 1 1 140px;
+    flex: 1 1 180px;
     min-width: 0;
+    max-width: 100%;
+  }
+
+  .notes-content-toolbar-actions {
+    flex: 0 1 auto;
   }
 
   .notes-content-toolbar-find-field input.notes-content-toolbar-find-input {
