@@ -80,6 +80,9 @@ function parseDaysQuery(raw: string | undefined): { ok: true; value: number } | 
  *   200-event batch cap.
  * - Prompt/suggestion text is never logged and is dropped unconditionally by
  *   `AutocompleteMetricsStore` whenever `autocompleteLogText` is off.
+ * - Token/usage fields are strictly server-only (PA-308); any client-supplied
+ *   token fields on `POST /api/autocomplete/metrics` are stripped by Zod and
+ *   ignored by `recordClientBatch`.
  */
 export const autocompleteMetricsRoutes: FastifyPluginAsync = async (app) => {
   app.post(

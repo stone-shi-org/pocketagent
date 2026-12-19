@@ -15,6 +15,8 @@ import {
   type PromptCompletionWireMode,
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
+import { roundTripCostUsd, type PlannerModelPrices } from '../planner/cost.js';
+import type { PlannerLlmUsage } from '../planner/llm-client.js';
 import { readPlannerAutocompleteLogText } from '../planner/store.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -88,6 +90,16 @@ function clampStoredText(text: string | null | undefined): string | null {
   return text.slice(0, MAX_STORED_TEXT_CHARS);
 }
 
+function clampTokenCount(value: number | null | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.round(value);
+}
+
+function clampNullableTokenCount(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return Math.round(value);
+}
+
 export interface ServerRequestMetricInput {
   ts?: number;
   requestId: string;
@@ -102,6 +114,14 @@ export interface ServerRequestMetricInput {
   suggestionWords?: number;
   typedText?: string | null;
   suggestionText?: string | null;
+  /** PA-308: Normalized upstream token usage (strictly server-side). */
+  usage?: PlannerLlmUsage | null;
+  /**
+   * PA-308: Number of upstream calls that returned a usage payload for this record.
+   * Defaults to `1` when `usage` is provided (`0` otherwise); pass `2` when an
+   * `auto`-mode `assistant_reply` retry combines two calls that both reported usage.
+   */
+  usageRequests?: number;
 }
 
 export interface AutocompleteMetricsPruneResult {
@@ -135,6 +155,7 @@ interface AggregatedMetricsRow {
   req_error: number;
   req_timeout: number;
   req_skipped: number;
+  req_warmup: number;
   lat_le_50: number;
   lat_le_100: number;
   lat_le_150: number;
@@ -146,6 +167,11 @@ interface AggregatedMetricsRow {
   lat_le_5000: number;
   lat_gt_5000: number;
   lat_sum_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  usage_requests: number;
 }
 
 interface EventTableRow {
@@ -165,6 +191,9 @@ interface EventTableRow {
   accepted_chars: number;
   typed_through_chars: number;
   latency_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  cache_read_tokens: number | null;
   typed_text: string | null;
   suggestion_text: string | null;
 }
@@ -173,6 +202,10 @@ interface ModelLookupRow {
   id: string;
   label: string;
   provider_label: string | null;
+  price_input: number | null;
+  price_output: number | null;
+  price_cache_read: number | null;
+  price_cache_write: number | null;
 }
 
 const UPSERT_METRICS_SQL = `
@@ -180,16 +213,18 @@ const UPSERT_METRICS_SQL = `
     day, source, model_id, wire_mode, device, context_level,
     shown, accepted_full, accepted_partial, accepted_chars,
     dismissed, typed_through, typed_through_chars, diverged,
-    req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped,
+    req_answered, req_empty, req_filtered, req_error, req_timeout, req_skipped, req_warmup,
     lat_le_50, lat_le_100, lat_le_150, lat_le_250, lat_le_400,
-    lat_le_600, lat_le_1000, lat_le_2000, lat_le_5000, lat_gt_5000, lat_sum_ms
+    lat_le_600, lat_le_1000, lat_le_2000, lat_le_5000, lat_gt_5000, lat_sum_ms,
+    prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_requests
   ) VALUES (
     @day, @source, @model_id, @wire_mode, @device, @context_level,
     @shown, @accepted_full, @accepted_partial, @accepted_chars,
     @dismissed, @typed_through, @typed_through_chars, @diverged,
-    @req_answered, @req_empty, @req_filtered, @req_error, @req_timeout, @req_skipped,
+    @req_answered, @req_empty, @req_filtered, @req_error, @req_timeout, @req_skipped, @req_warmup,
     @lat_le_50, @lat_le_100, @lat_le_150, @lat_le_250, @lat_le_400,
-    @lat_le_600, @lat_le_1000, @lat_le_2000, @lat_le_5000, @lat_gt_5000, @lat_sum_ms
+    @lat_le_600, @lat_le_1000, @lat_le_2000, @lat_le_5000, @lat_gt_5000, @lat_sum_ms,
+    @prompt_tokens, @completion_tokens, @cache_read_tokens, @cache_write_tokens, @usage_requests
   )
   ON CONFLICT (day, source, model_id, wire_mode, device, context_level) DO UPDATE SET
     shown               = autocomplete_metrics.shown               + excluded.shown,
@@ -206,6 +241,7 @@ const UPSERT_METRICS_SQL = `
     req_error           = autocomplete_metrics.req_error           + excluded.req_error,
     req_timeout         = autocomplete_metrics.req_timeout         + excluded.req_timeout,
     req_skipped         = autocomplete_metrics.req_skipped         + excluded.req_skipped,
+    req_warmup          = autocomplete_metrics.req_warmup          + excluded.req_warmup,
     lat_le_50           = autocomplete_metrics.lat_le_50           + excluded.lat_le_50,
     lat_le_100          = autocomplete_metrics.lat_le_100          + excluded.lat_le_100,
     lat_le_150          = autocomplete_metrics.lat_le_150          + excluded.lat_le_150,
@@ -216,7 +252,12 @@ const UPSERT_METRICS_SQL = `
     lat_le_2000         = autocomplete_metrics.lat_le_2000         + excluded.lat_le_2000,
     lat_le_5000         = autocomplete_metrics.lat_le_5000         + excluded.lat_le_5000,
     lat_gt_5000         = autocomplete_metrics.lat_gt_5000         + excluded.lat_gt_5000,
-    lat_sum_ms          = autocomplete_metrics.lat_sum_ms          + excluded.lat_sum_ms
+    lat_sum_ms          = autocomplete_metrics.lat_sum_ms          + excluded.lat_sum_ms,
+    prompt_tokens       = autocomplete_metrics.prompt_tokens       + excluded.prompt_tokens,
+    completion_tokens   = autocomplete_metrics.completion_tokens   + excluded.completion_tokens,
+    cache_read_tokens   = autocomplete_metrics.cache_read_tokens   + excluded.cache_read_tokens,
+    cache_write_tokens  = autocomplete_metrics.cache_write_tokens  + excluded.cache_write_tokens,
+    usage_requests      = autocomplete_metrics.usage_requests      + excluded.usage_requests
 `;
 
 const INSERT_EVENT_SQL = `
@@ -224,12 +265,14 @@ const INSERT_EVENT_SQL = `
     ts, request_id, source, model_id, wire_mode, device, context_level,
     outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
     visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
-    latency_ms, typed_text, suggestion_text
+    latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
+    typed_text, suggestion_text
   ) VALUES (
     @ts, @request_id, @source, @model_id, @wire_mode, @device, @context_level,
     @outcome, @suggestion_chars, @suggestion_words, @typed_prefix_chars,
     @visible_ms, @accept_after_ms, @accepted_chars, @typed_through_chars,
-    @latency_ms, @typed_text, @suggestion_text
+    @latency_ms, @prompt_tokens, @completion_tokens, @cache_read_tokens,
+    @typed_text, @suggestion_text
   )
 `;
 
@@ -318,6 +361,7 @@ export class AutocompleteMetricsStore {
           req_error: 0,
           req_timeout: 0,
           req_skipped: 0,
+          req_warmup: 0,
           lat_le_50: 0,
           lat_le_100: 0,
           lat_le_150: 0,
@@ -329,6 +373,12 @@ export class AutocompleteMetricsStore {
           lat_le_5000: 0,
           lat_gt_5000: 0,
           lat_sum_ms: 0,
+          // PA-308: Token counts are strictly server-only; never accept them from clients.
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          usage_requests: 0,
         });
 
         insertEventStmt.run({
@@ -348,6 +398,9 @@ export class AutocompleteMetricsStore {
           accepted_chars: acceptedCharsDelta,
           typed_through_chars: typedThroughCharsDelta,
           latency_ms: ev.latencyMs ?? null,
+          prompt_tokens: null,
+          completion_tokens: null,
+          cache_read_tokens: null,
           typed_text: logText ? clampStoredText(ev.typedText) : null,
           suggestion_text: logText ? clampStoredText(ev.suggestionText) : null,
         });
@@ -361,10 +414,17 @@ export class AutocompleteMetricsStore {
   }
 
   /**
-   * Records one server-side `POST /api/complete` request outcome and latency
-   * bucket into `autocomplete_metrics`. Non-answered outcomes (`empty`,
-   * `filtered`, `error`, `timeout`, `skipped`) also append an event row so
-   * failures and partial-word rejections can be inspected in the event log.
+   * Records one server-side `POST /api/complete` request outcome, token usage,
+   * and latency bucket into `autocomplete_metrics`.
+   *
+   * - `warmup` records `req_warmup` and token usage while staying out of the
+   *   latency histogram, `requests.total`, and `attempted` / `emptyOrErrorRate`.
+   * - Non-answered/non-warmup outcomes (`empty`, `filtered`, `error`, `timeout`,
+   *   `skipped`) always append an event row so failures and partial-word
+   *   rejections can be inspected in the JSONL export.
+   * - `answered` and `warmup` emit a correlated server usage event row keyed by
+   *   `request_id` only when upstream returned a `usage` payload (without
+   *   double-counting `autocomplete_metrics`, which is upserted once here).
    */
   recordServerRequest(
     entry: ServerRequestMetricInput,
@@ -375,11 +435,22 @@ export class AutocompleteMetricsStore {
     const modelId = entry.modelId?.trim() || null;
     const wireMode = entry.wireMode ?? null;
     const logText = opts?.logText ?? readPlannerAutocompleteLogText(this.db);
+    const isWarmup = entry.outcome === 'warmup';
 
     const hasLatency =
       typeof entry.latencyMs === 'number' && Number.isFinite(entry.latencyMs) && entry.latencyMs >= 0;
     const roundedLatency = hasLatency ? Math.round(entry.latencyMs!) : null;
-    const bucketIdx = roundedLatency !== null ? latencyBucketIndex(roundedLatency) : -1;
+    // Exclude warmup/probe calls from latency percentiles so cold-start loads
+    // and tiny probes do not skew interactive p50/p95.
+    const bucketIdx = !isWarmup && roundedLatency !== null ? latencyBucketIndex(roundedLatency) : -1;
+    const latSumDelta = !isWarmup ? (roundedLatency ?? 0) : 0;
+
+    const hasUsage = entry.usage !== null && entry.usage !== undefined;
+    const promptTokens = hasUsage ? clampTokenCount(entry.usage!.promptTokens) : 0;
+    const completionTokens = hasUsage ? clampTokenCount(entry.usage!.completionTokens) : 0;
+    const cacheReadTokens = hasUsage ? clampTokenCount(entry.usage!.cacheReadTokens) : 0;
+    const cacheWriteTokens = hasUsage ? clampTokenCount(entry.usage!.cacheWriteTokens) : 0;
+    const usageRequestsDelta = hasUsage ? Math.max(1, Math.floor(entry.usageRequests ?? 1)) : 0;
 
     const upsertStmt = this.db.prepare(UPSERT_METRICS_SQL);
     const insertEventStmt = this.db.prepare(INSERT_EVENT_SQL);
@@ -406,6 +477,7 @@ export class AutocompleteMetricsStore {
         req_error: entry.outcome === 'error' ? 1 : 0,
         req_timeout: entry.outcome === 'timeout' ? 1 : 0,
         req_skipped: entry.outcome === 'skipped' ? 1 : 0,
+        req_warmup: isWarmup ? 1 : 0,
         lat_le_50: bucketIdx === 0 ? 1 : 0,
         lat_le_100: bucketIdx === 1 ? 1 : 0,
         lat_le_150: bucketIdx === 2 ? 1 : 0,
@@ -416,10 +488,16 @@ export class AutocompleteMetricsStore {
         lat_le_2000: bucketIdx === 7 ? 1 : 0,
         lat_le_5000: bucketIdx === 8 ? 1 : 0,
         lat_gt_5000: bucketIdx === 9 ? 1 : 0,
-        lat_sum_ms: roundedLatency ?? 0,
+        lat_sum_ms: latSumDelta,
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        cache_read_tokens: cacheReadTokens,
+        cache_write_tokens: cacheWriteTokens,
+        usage_requests: usageRequestsDelta,
       });
 
-      if (entry.outcome !== 'answered') {
+      const shouldInsertEvent = (entry.outcome !== 'answered' && !isWarmup) || hasUsage;
+      if (shouldInsertEvent) {
         insertEventStmt.run({
           ts,
           request_id: entry.requestId,
@@ -437,6 +515,9 @@ export class AutocompleteMetricsStore {
           accepted_chars: 0,
           typed_through_chars: 0,
           latency_ms: roundedLatency,
+          prompt_tokens: hasUsage ? promptTokens : null,
+          completion_tokens: hasUsage ? completionTokens : null,
+          cache_read_tokens: hasUsage ? clampNullableTokenCount(entry.usage!.cacheReadTokens) : null,
           typed_text: logText ? clampStoredText(entry.typedText) : null,
           suggestion_text: logText ? clampStoredText(entry.suggestionText) : null,
         });
@@ -477,6 +558,7 @@ export class AutocompleteMetricsStore {
            SUM(req_error)           AS req_error,
            SUM(req_timeout)         AS req_timeout,
            SUM(req_skipped)         AS req_skipped,
+           SUM(req_warmup)          AS req_warmup,
            SUM(lat_le_50)           AS lat_le_50,
            SUM(lat_le_100)          AS lat_le_100,
            SUM(lat_le_150)          AS lat_le_150,
@@ -487,7 +569,12 @@ export class AutocompleteMetricsStore {
            SUM(lat_le_2000)         AS lat_le_2000,
            SUM(lat_le_5000)         AS lat_le_5000,
            SUM(lat_gt_5000)         AS lat_gt_5000,
-           SUM(lat_sum_ms)          AS lat_sum_ms
+           SUM(lat_sum_ms)          AS lat_sum_ms,
+           SUM(prompt_tokens)       AS prompt_tokens,
+           SUM(completion_tokens)   AS completion_tokens,
+           SUM(cache_read_tokens)   AS cache_read_tokens,
+           SUM(cache_write_tokens)  AS cache_write_tokens,
+           SUM(usage_requests)      AS usage_requests
          FROM autocomplete_metrics
         WHERE day >= ? AND day <= ?
         GROUP BY source, model_id, wire_mode, context_level`,
@@ -496,7 +583,13 @@ export class AutocompleteMetricsStore {
 
     const modelRows = this.db
       .prepare(
-        `SELECT m.id AS id, m.label AS label, p.label AS provider_label
+        `SELECT m.id AS id,
+                m.label AS label,
+                p.label AS provider_label,
+                m.price_input AS price_input,
+                m.price_output AS price_output,
+                m.price_cache_read AS price_cache_read,
+                m.price_cache_write AS price_cache_write
            FROM planner_models m
            LEFT JOIN planner_providers p ON p.id = m.provider_id`,
       )
@@ -504,7 +597,7 @@ export class AutocompleteMetricsStore {
     const modelMap = new Map<string, ModelLookupRow>();
     for (const m of modelRows) modelMap.set(m.id, m);
 
-    const totals = {
+    const totals: AutocompleteStatsResponse['totals'] = {
       shown: 0,
       acceptedFull: 0,
       acceptedPartial: 0,
@@ -513,12 +606,40 @@ export class AutocompleteMetricsStore {
       typedThrough: 0,
       typedThroughChars: 0,
       diverged: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      usageRequests: 0,
+      estimatedCostUsd: null,
     };
 
     const rows: AutocompleteStatsRow[] = rawRows.map((row) => {
       const modelId = row.model_id || null;
       const wireMode = (row.wire_mode || null) as PromptCompletionWireMode | null;
       const lookup = modelId ? modelMap.get(modelId) : undefined;
+
+      const prices: PlannerModelPrices | null =
+        lookup && lookup.price_input !== null && lookup.price_output !== null
+          ? {
+              inputPricePerMTok: lookup.price_input,
+              outputPricePerMTok: lookup.price_output,
+              cacheReadPricePerMTok: lookup.price_cache_read,
+              cacheWritePricePerMTok: lookup.price_cache_write,
+            }
+          : null;
+      const estimatedCostUsd =
+        row.source === 'model' && row.usage_requests > 0
+          ? roundTripCostUsd(
+              {
+                promptTokens: row.prompt_tokens,
+                completionTokens: row.completion_tokens,
+                cacheReadTokens: row.cache_read_tokens > 0 ? row.cache_read_tokens : null,
+                cacheWriteTokens: row.cache_write_tokens > 0 ? row.cache_write_tokens : null,
+              },
+              prices,
+            )
+          : null;
 
       totals.shown += row.shown;
       totals.acceptedFull += row.accepted_full;
@@ -528,6 +649,14 @@ export class AutocompleteMetricsStore {
       totals.typedThrough += row.typed_through;
       totals.typedThroughChars += row.typed_through_chars;
       totals.diverged += row.diverged;
+      totals.promptTokens += row.prompt_tokens;
+      totals.completionTokens += row.completion_tokens;
+      totals.cacheReadTokens += row.cache_read_tokens;
+      totals.cacheWriteTokens += row.cache_write_tokens;
+      totals.usageRequests += row.usage_requests;
+      if (estimatedCostUsd !== null) {
+        totals.estimatedCostUsd = (totals.estimatedCostUsd ?? 0) + estimatedCostUsd;
+      }
 
       const reqTotal =
         row.req_answered +
@@ -579,6 +708,7 @@ export class AutocompleteMetricsStore {
           error: row.req_error,
           timeout: row.req_timeout,
           skipped: row.req_skipped,
+          warmup: row.req_warmup,
           emptyRate: attempted > 0 ? (row.req_empty + row.req_filtered) / attempted : null,
           errorRate: attempted > 0 ? (row.req_error + row.req_timeout) / attempted : null,
           emptyOrErrorRate:
@@ -588,6 +718,12 @@ export class AutocompleteMetricsStore {
         },
         latencyP50Ms: computeHistogramPercentile(buckets, 0.5, row.lat_sum_ms),
         latencyP95Ms: computeHistogramPercentile(buckets, 0.95, row.lat_sum_ms),
+        promptTokens: row.prompt_tokens,
+        completionTokens: row.completion_tokens,
+        cacheReadTokens: row.cache_read_tokens,
+        cacheWriteTokens: row.cache_write_tokens,
+        usageRequests: row.usage_requests,
+        estimatedCostUsd,
       };
     });
 
@@ -630,7 +766,8 @@ export class AutocompleteMetricsStore {
               `SELECT ts, request_id, source, model_id, wire_mode, device, context_level,
                       outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
                       visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
-                      latency_ms, typed_text, suggestion_text
+                      latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
+                      typed_text, suggestion_text
                  FROM autocomplete_events
                 WHERE ts >= ?
                 ORDER BY ts DESC, id DESC
@@ -642,7 +779,8 @@ export class AutocompleteMetricsStore {
               `SELECT ts, request_id, source, model_id, wire_mode, device, context_level,
                       outcome, suggestion_chars, suggestion_words, typed_prefix_chars,
                       visible_ms, accept_after_ms, accepted_chars, typed_through_chars,
-                      latency_ms, typed_text, suggestion_text
+                      latency_ms, prompt_tokens, completion_tokens, cache_read_tokens,
+                      typed_text, suggestion_text
                  FROM autocomplete_events
                 ORDER BY ts DESC, id DESC
                 LIMIT ?`,
@@ -667,6 +805,9 @@ export class AutocompleteMetricsStore {
       acceptedChars: row.accepted_chars,
       typedThroughChars: row.typed_through_chars,
       latencyMs: row.latency_ms,
+      promptTokens: row.prompt_tokens,
+      completionTokens: row.completion_tokens,
+      cacheReadTokens: row.cache_read_tokens,
       typedText: row.typed_text,
       suggestionText: row.suggestion_text,
     }));

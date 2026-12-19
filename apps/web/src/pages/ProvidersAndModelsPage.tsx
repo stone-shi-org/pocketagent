@@ -4148,6 +4148,83 @@ export function formatLatencyP50P95(p50: number | null, p95: number | null): str
   return `${p50} / ${p95} ms`;
 }
 
+/** PA-308: Formats a non-negative token count compactly (e.g. `142k`, `3.8k`, `1.2M`). */
+export function formatCompactTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count < 1_000) return String(Math.round(count));
+  if (count < 10_000) {
+    const k = count / 1_000;
+    return k >= 9.95 ? '10k' : `${k.toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  if (count < 999_500) return `${Math.round(count / 1_000)}k`;
+  if (count < 10_000_000) {
+    const m = count / 1_000_000;
+    return m >= 9.95 ? '10M' : `${m.toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (count < 999_500_000) return `${Math.round(count / 1_000_000)}M`;
+  return `${(count / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
+}
+
+/** PA-308: Formats an optional estimated USD cost; returns `null` when unpriced. */
+export function formatEstimatedCostUsd(costUsd: number | null): string | null {
+  if (costUsd === null || !Number.isFinite(costUsd) || costUsd < 0) return null;
+  if (costUsd > 0 && costUsd < 0.0001) return '<$0.0001';
+  return `$${costUsd.toFixed(4)}`;
+}
+
+/** PA-308: Compact `in / out` token cell; renders `—` for local sources or omitted usage. */
+export function formatTokenInOut(
+  promptTokens: number,
+  completionTokens: number,
+  usageRequests: number,
+  source?: AutocompleteStatsRow['source'],
+): string {
+  if ((source !== undefined && source !== 'model') || usageRequests <= 0) return '—';
+  return `${formatCompactTokenCount(promptTokens)} / ${formatCompactTokenCount(completionTokens)}`;
+}
+
+/** PA-308: Builds the native tooltip breakdown for the `Tokens (in / out)` column. */
+export function formatTokenBreakdownTooltip(opts: {
+  promptTokens: number;
+  completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  usageRequests: number;
+  warmup: number;
+  estimatedCostUsd: number | null;
+  source?: AutocompleteStatsRow['source'];
+  partialCost?: boolean;
+}): string | undefined {
+  if (opts.source !== undefined && opts.source !== 'model') return undefined;
+  if (opts.usageRequests <= 0) {
+    if (opts.warmup > 0) {
+      return `No token usage reported by upstream · Warmup/probe: ${opts.warmup.toLocaleString()}`;
+    }
+    return undefined;
+  }
+  const cacheHitPct =
+    opts.promptTokens > 0
+      ? Math.round((Math.min(opts.cacheReadTokens, opts.promptTokens) / opts.promptTokens) * 100)
+      : 0;
+  const avgIn = Math.round(opts.promptTokens / opts.usageRequests);
+  const avgOut = Math.round(opts.completionTokens / opts.usageRequests);
+  const cachePart =
+    opts.cacheWriteTokens > 0
+      ? `Cached input: ${opts.cacheReadTokens.toLocaleString()} (${cacheHitPct}% hit), cache write: ${opts.cacheWriteTokens.toLocaleString()}`
+      : `Cached input: ${opts.cacheReadTokens.toLocaleString()} (${cacheHitPct}% hit)`;
+  const parts = [
+    `Prompt: ${opts.promptTokens.toLocaleString()}, Generated: ${opts.completionTokens.toLocaleString()}`,
+    cachePart,
+    `Avg/req: ${avgIn.toLocaleString()} in / ${avgOut.toLocaleString()} out (${opts.usageRequests.toLocaleString()} calls)`,
+    `Warmup/probe: ${opts.warmup.toLocaleString()}`,
+  ];
+  const costLabel = formatEstimatedCostUsd(opts.estimatedCostUsd);
+  if (costLabel !== null) {
+    parts.push(`${opts.partialCost ? 'Est. cost (priced models)' : 'Est. cost'}: ${costLabel}`);
+  }
+  return parts.join(' · ');
+}
+
 /**
  * PA-244 / PA-245 / PA-246: "Autocomplete model" settings card, modelled on
  * PA-165's "Chat titles" card right above it. Exported for direct unit testing
@@ -4381,6 +4458,7 @@ export function AutocompleteModelSection({
                   <th className="num">Dismissed</th>
                   <th className="num">Empty / Error</th>
                   <th className="num">Latency p50 / p95</th>
+                  <th className="num">Tokens (in / out)</th>
                 </tr>
               </thead>
               <tbody>
@@ -4388,9 +4466,19 @@ export function AutocompleteModelSection({
                   const label = autocompleteSourceLabel(row);
                   const rowKey = `${row.source}|${row.modelId ?? ''}|${row.wireMode ?? ''}|${row.contextLevel}`;
                   const reqBreakdown =
-                    row.requests.total > 0
-                      ? `Requests: ${row.requests.total} (answered ${row.requests.answered}, empty ${row.requests.empty}, filtered ${row.requests.filtered}, error ${row.requests.error}, timeout ${row.requests.timeout}, skipped ${row.requests.skipped})`
+                    row.requests.total > 0 || row.requests.warmup > 0
+                      ? `Requests: ${row.requests.total} (answered ${row.requests.answered}, empty ${row.requests.empty}, filtered ${row.requests.filtered}, error ${row.requests.error}, timeout ${row.requests.timeout}, skipped ${row.requests.skipped}${row.requests.warmup > 0 ? `, warmup ${row.requests.warmup}` : ''})`
                       : undefined;
+                  const tokenBreakdown = formatTokenBreakdownTooltip({
+                    promptTokens: row.promptTokens,
+                    completionTokens: row.completionTokens,
+                    cacheReadTokens: row.cacheReadTokens,
+                    cacheWriteTokens: row.cacheWriteTokens,
+                    usageRequests: row.usageRequests,
+                    warmup: row.requests.warmup,
+                    estimatedCostUsd: row.estimatedCostUsd,
+                    source: row.source,
+                  });
                   return (
                     <tr
                       key={rowKey}
@@ -4426,10 +4514,117 @@ export function AutocompleteModelSection({
                       <td className="num">
                         {formatLatencyP50P95(row.latencyP50Ms, row.latencyP95Ms)}
                       </td>
+                      <td className="num autocomplete-metrics-tokens" title={tokenBreakdown}>
+                        {formatTokenInOut(
+                          row.promptTokens,
+                          row.completionTokens,
+                          row.usageRequests,
+                          row.source,
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
+              <tfoot>
+                {(() => {
+                  const t = stats.totals;
+                  const aggReq = stats.rows.reduce(
+                    (acc, r) => {
+                      acc.total += r.requests.total;
+                      acc.answered += r.requests.answered;
+                      acc.empty += r.requests.empty;
+                      acc.filtered += r.requests.filtered;
+                      acc.error += r.requests.error;
+                      acc.timeout += r.requests.timeout;
+                      acc.skipped += r.requests.skipped;
+                      acc.warmup += r.requests.warmup;
+                      return acc;
+                    },
+                    {
+                      total: 0,
+                      answered: 0,
+                      empty: 0,
+                      filtered: 0,
+                      error: 0,
+                      timeout: 0,
+                      skipped: 0,
+                      warmup: 0,
+                    },
+                  );
+                  const aggAttempted =
+                    aggReq.answered + aggReq.empty + aggReq.filtered + aggReq.error + aggReq.timeout;
+                  const totalRequests: AutocompleteStatsRow['requests'] = {
+                    ...aggReq,
+                    emptyRate: aggAttempted > 0 ? (aggReq.empty + aggReq.filtered) / aggAttempted : null,
+                    errorRate: aggAttempted > 0 ? (aggReq.error + aggReq.timeout) / aggAttempted : null,
+                    emptyOrErrorRate:
+                      aggAttempted > 0
+                        ? (aggReq.empty + aggReq.filtered + aggReq.error + aggReq.timeout) / aggAttempted
+                        : null,
+                  };
+                  const totalReqBreakdown =
+                    totalRequests.total > 0 || totalRequests.warmup > 0
+                      ? `Requests: ${totalRequests.total} (answered ${totalRequests.answered}, empty ${totalRequests.empty}, filtered ${totalRequests.filtered}, error ${totalRequests.error}, timeout ${totalRequests.timeout}, skipped ${totalRequests.skipped}${totalRequests.warmup > 0 ? `, warmup ${totalRequests.warmup}` : ''})`
+                      : undefined;
+                  const hasUnpricedModelUsage = stats.rows.some(
+                    (r) => r.source === 'model' && r.usageRequests > 0 && r.estimatedCostUsd === null,
+                  );
+                  const totalCostLabel = formatEstimatedCostUsd(t.estimatedCostUsd);
+                  const totalTokenBreakdown = formatTokenBreakdownTooltip({
+                    promptTokens: t.promptTokens,
+                    completionTokens: t.completionTokens,
+                    cacheReadTokens: t.cacheReadTokens,
+                    cacheWriteTokens: t.cacheWriteTokens,
+                    usageRequests: t.usageRequests,
+                    warmup: totalRequests.warmup,
+                    estimatedCostUsd: t.estimatedCostUsd,
+                    partialCost: totalCostLabel !== null && hasUnpricedModelUsage,
+                  });
+                  return (
+                    <tr data-testid="autocomplete-metrics-totals">
+                      <td>Total</td>
+                      <td className="num">{t.shown.toLocaleString()}</td>
+                      <td
+                        className="num"
+                        title={`Full: ${t.acceptedFull}, Partial: ${t.acceptedPartial}, Chars: ${t.acceptedChars}`}
+                      >
+                        {formatMetricPercent(
+                          t.shown > 0 ? Math.min(1, (t.acceptedFull + t.acceptedPartial) / t.shown) : null,
+                        )}
+                      </td>
+                      <td
+                        className="num"
+                        title={`Typed-through: ${t.typedThrough} (${t.typedThroughChars} chars)`}
+                      >
+                        {formatMetricPercent(
+                          t.shown > 0 ? Math.min(1, t.typedThrough / t.shown) : null,
+                        )}
+                      </td>
+                      <td className="num" title={`Dismissed: ${t.dismissed}, Diverged: ${t.diverged}`}>
+                        {formatMetricPercent(t.shown > 0 ? Math.min(1, t.dismissed / t.shown) : null)}
+                      </td>
+                      <td className="num" title={totalReqBreakdown}>
+                        {formatRequestEmptyErrorRate(totalRequests)}
+                      </td>
+                      <td className="num">—</td>
+                      <td className="num autocomplete-metrics-tokens" title={totalTokenBreakdown}>
+                        <div>
+                          {formatTokenInOut(t.promptTokens, t.completionTokens, t.usageRequests)}
+                        </div>
+                        {totalCostLabel !== null && (
+                          <div
+                            className="autocomplete-metrics-source-meta"
+                            data-testid="autocomplete-metrics-total-cost"
+                          >
+                            {totalCostLabel}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })()}
+              </tfoot>
             </table>
           </div>
         )}

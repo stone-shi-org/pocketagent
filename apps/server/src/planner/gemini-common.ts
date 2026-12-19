@@ -663,6 +663,34 @@ function nonNegativeInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
 }
 
+/**
+ * Normalizes Gemini's `usageMetadata` object into `PlannerLlmUsage`, rolling
+ * `thoughtsTokenCount` into `completionTokens` (billed as output) and returning
+ * `null` when absent or carrying no numeric token counters.
+ */
+export function parseGeminiUsageMetadata(raw: unknown): PlannerLlmUsage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  const promptTokens = nonNegativeInt(u.promptTokenCount);
+  const candidatesTokens = nonNegativeInt(u.candidatesTokenCount);
+  const thoughtsTokens = nonNegativeInt(u.thoughtsTokenCount);
+  const cachedTokens = nonNegativeInt(u.cachedContentTokenCount);
+  if (
+    promptTokens === null &&
+    candidatesTokens === null &&
+    thoughtsTokens === null &&
+    cachedTokens === null
+  ) {
+    return null;
+  }
+  return {
+    promptTokens: promptTokens ?? 0,
+    completionTokens: (candidatesTokens ?? 0) + (thoughtsTokens ?? 0),
+    cacheReadTokens: cachedTokens,
+    cacheWriteTokens: null,
+  };
+}
+
 function parseDurationStringMs(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -871,18 +899,9 @@ export class GeminiSseParser {
         ? (parsed.response as Record<string, unknown>)
         : parsed;
 
-    if (inner.usageMetadata && typeof inner.usageMetadata === 'object') {
-      const u = inner.usageMetadata as Record<string, unknown>;
-      const promptTokens = nonNegativeInt(u.promptTokenCount) ?? 0;
-      const candidatesTokens = nonNegativeInt(u.candidatesTokenCount) ?? 0;
-      const thoughtsTokens = nonNegativeInt(u.thoughtsTokenCount) ?? 0;
-      const cachedTokens = nonNegativeInt(u.cachedContentTokenCount);
-      this.usage = {
-        promptTokens,
-        completionTokens: candidatesTokens + thoughtsTokens,
-        cacheReadTokens: cachedTokens,
-        cacheWriteTokens: null,
-      };
+    const parsedUsage = parseGeminiUsageMetadata(inner.usageMetadata);
+    if (parsedUsage) {
+      this.usage = parsedUsage;
     }
 
     const candidates = Array.isArray(inner.candidates) ? inner.candidates : [];

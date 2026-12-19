@@ -22,6 +22,8 @@ import {
   writePlannerAutocompleteModelLatencyMs,
 } from '../planner/store.js';
 import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
+import { parseGeminiUsageMetadata } from '../planner/gemini-common.js';
+import { parseUsage, type PlannerLlmUsage } from '../planner/llm-client.js';
 import type { AutocompleteMetricsStore } from './metrics-store.js';
 import {
   buildRichAutocompleteContextPrompt,
@@ -391,17 +393,50 @@ function isCompletionsUnsupportedStatus(status: number): boolean {
   return status === 404 || status === 405 || status === 501 || status === 400 || status === 422;
 }
 
-function readPromptTokensFromJson(json: unknown): number | null {
+function readUsageFromJson(json: unknown): PlannerLlmUsage | null {
   if (!json || typeof json !== 'object') return null;
-  const usage = (json as { usage?: { prompt_tokens?: unknown; input_tokens?: unknown } }).usage;
-  if (!usage || typeof usage !== 'object') return null;
-  if (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)) {
-    return usage.prompt_tokens;
-  }
-  if (typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)) {
-    return usage.input_tokens;
-  }
-  return null;
+  const raw = (json as { usage?: unknown }).usage;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  const details =
+    u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object'
+      ? (u.prompt_tokens_details as Record<string, unknown>)
+      : null;
+  // Require at least one finite non-negative token counter so an empty `{}`
+  // or `{ prompt_tokens: null }` placeholder does not bump `usage_requests`.
+  const hasAnyTokenField = [
+    u.prompt_tokens,
+    u.input_tokens,
+    u.completion_tokens,
+    u.output_tokens,
+    u.cache_read_input_tokens,
+    u.cache_creation_input_tokens,
+    details?.cached_tokens,
+    details?.cache_write_tokens,
+  ].some((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (!hasAnyTokenField) return null;
+  return parseUsage(raw);
+}
+
+function addNullableTokens(
+  a: number | null | undefined,
+  b: number | null | undefined,
+): number | null {
+  const hasA = a !== null && a !== undefined;
+  const hasB = b !== null && b !== undefined;
+  if (!hasA && !hasB) return null;
+  return (hasA ? a : 0) + (hasB ? b : 0);
+}
+
+function sumUsage(a: PlannerLlmUsage | null, b: PlannerLlmUsage | null): PlannerLlmUsage | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    cacheReadTokens: addNullableTokens(a.cacheReadTokens, b.cacheReadTokens),
+    cacheWriteTokens: addNullableTokens(a.cacheWriteTokens, b.cacheWriteTokens),
+  };
 }
 
 export interface PromptAutocompleteServiceOptions {
@@ -723,7 +758,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -763,14 +798,14 @@ export class PromptAutocompleteService {
     } catch {
       return { ok: false, status: res.status, fallback: true, errorCode: 'invalid_json' };
     }
-    const promptTokens = readPromptTokensFromJson(json);
+    const usage = readUsageFromJson(json);
     const choice = (json as { choices?: Array<{ text?: unknown; message?: { content?: unknown } }> })
       ?.choices?.[0];
     if (typeof choice?.text === 'string') {
-      return { ok: true, text: choice.text, promptTokens, latencyMs };
+      return { ok: true, text: choice.text, usage, latencyMs };
     }
     if (typeof choice?.message?.content === 'string') {
-      return { ok: true, text: choice.message.content, promptTokens, latencyMs };
+      return { ok: true, text: choice.message.content, usage, latencyMs };
     }
     return { ok: false, status: res.status, fallback: true, errorCode: 'missing_choices' };
   }
@@ -786,7 +821,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -827,6 +862,7 @@ export class PromptAutocompleteService {
     } catch {
       return { ok: false, status: res.status, errorCode: 'invalid_json' };
     }
+    const usage = readUsageFromJson(json);
     const choice = (json as { choices?: Array<{ message?: { content?: unknown }; text?: unknown }> })
       ?.choices?.[0];
     const text =
@@ -835,7 +871,7 @@ export class PromptAutocompleteService {
         : typeof choice?.text === 'string'
           ? choice.text
           : '';
-    return { ok: true, text, latencyMs };
+    return { ok: true, text, usage, latencyMs };
   }
 
   private async postGeminiGenerateContent(opts: {
@@ -848,7 +884,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -941,7 +977,8 @@ export class PromptAutocompleteService {
         }
       }
     }
-    return { ok: true, text: textChunks.join(''), latencyMs };
+    const usage = parseGeminiUsageMetadata((json as { usageMetadata?: unknown })?.usageMetadata);
+    return { ok: true, text: textChunks.join(''), usage, latencyMs };
   }
 
   /**
@@ -960,7 +997,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const initialMode = this.getParamFlags(opts.cacheKey).geminiThinkingMode;
@@ -1023,7 +1060,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
   > {
     let sendCachePrompt = this.getParamFlags(opts.cacheKey).sendCachePrompt;
@@ -1060,7 +1097,7 @@ export class PromptAutocompleteService {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const sendReasoningEffort = this.getParamFlags(opts.cacheKey).sendReasoningEffort;
@@ -1091,6 +1128,9 @@ export class PromptAutocompleteService {
     baseUrl: string;
     headers: Record<string, string>;
     modelId: string;
+    modelRowId: string;
+    device: AutocompleteDevice;
+    contextLevel: AutocompleteContextLevel;
     timeoutMs: number;
     signal?: AbortSignal;
   }): Promise<ProbeOutcome> {
@@ -1124,8 +1164,27 @@ export class PromptAutocompleteService {
             wasTimedOut: () => timedOut,
           });
           if (res.ok) {
+            // PA-308: Record the probe once inside the deduplicated flight so
+            // concurrent callers sharing this probe never double-count tokens.
+            if (this.opts.metrics) {
+              try {
+                this.opts.metrics.recordServerRequest({
+                  requestId: crypto.randomUUID(),
+                  modelId: opts.modelRowId,
+                  wireMode: 'completions',
+                  device: opts.device,
+                  contextLevel: opts.contextLevel,
+                  outcome: 'warmup',
+                  latencyMs: res.latencyMs,
+                  typedPrefixChars: 0,
+                  usage: res.usage,
+                });
+              } catch {
+                // Metrics failures must never affect completion responses or typing.
+              }
+            }
             // Rule 2: bloated `usage.prompt_tokens` exposes chat-template wrapping.
-            if (isPromptTokensSuspiciouslyHigh(AUTOCOMPLETE_PROBE_PROMPT, res.promptTokens)) {
+            if (isPromptTokensSuspiciouslyHigh(AUTOCOMPLETE_PROBE_PROMPT, res.usage?.promptTokens)) {
               this.setAutoProbe(opts.cacheKey, 'chat-completions', 'rewritten_to_chat');
               return {
                 ok: true,
@@ -1243,12 +1302,19 @@ export class PromptAutocompleteService {
         suggestionChars?: number;
         suggestionWords?: number;
         suggestionText?: string | null;
+        usage?: PlannerLlmUsage | null;
+        usageRequests?: number;
       },
     ): void => {
-      if (isWarmup || !requestId || !this.opts.metrics) return;
+      if (!this.opts.metrics) return;
+      // PA-308: Warmup requests only record `warmup` (token spend + req_warmup),
+      // never `error`/`timeout`, so they cannot inflate `emptyOrErrorRate`.
+      if (isWarmup && outcome !== 'warmup') return;
+      const metricRequestId = requestId ?? (outcome === 'warmup' ? crypto.randomUUID() : null);
+      if (!metricRequestId) return;
       try {
         this.opts.metrics.recordServerRequest({
-          requestId,
+          requestId: metricRequestId,
           modelId: meta.modelId,
           wireMode: meta.wireMode,
           device,
@@ -1260,6 +1326,8 @@ export class PromptAutocompleteService {
           ...(meta.suggestionWords !== undefined ? { suggestionWords: meta.suggestionWords } : {}),
           typedText,
           ...(meta.suggestionText !== undefined ? { suggestionText: meta.suggestionText } : {}),
+          ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+          ...(meta.usageRequests !== undefined ? { usageRequests: meta.usageRequests } : {}),
         });
       } catch {
         // Metrics failures must never affect completion responses or typing.
@@ -1369,13 +1437,19 @@ export class PromptAutocompleteService {
     const recordUpstreamFailure = (
       failedWireMode: PromptCompletionWireMode,
       errorCode?: string,
+      partialUsage?: PlannerLlmUsage | null,
+      partialUsageRequests?: number,
     ): PromptCompletionResponse => {
+      // Client-aborted requests (`AbortController`) have no upstream `usage`
+      // response; reported token totals are therefore a lower bound for cloud APIs.
       if (input.signal?.aborted) return empty;
       const isTimeout = timedOut || errorCode === 'timeout';
       recordMetric(isTimeout ? 'timeout' : 'error', {
         modelId: model.id,
         wireMode: failedWireMode,
         latencyMs: Math.max(0, Date.now() - requestStartedAt),
+        ...(partialUsage !== undefined ? { usage: partialUsage } : {}),
+        ...(partialUsageRequests !== undefined ? { usageRequests: partialUsageRequests } : {}),
       });
       return isWarmup
         ? { ...empty, contextLevel }
@@ -1386,6 +1460,8 @@ export class PromptAutocompleteService {
       let wireMode: PromptCompletionWireMode;
       let rawText = '';
       let latencyMs: number | null = null;
+      let usage: PlannerLlmUsage | null = null;
+      let usageRequests = 0;
 
       if (provider.kind === 'gemini') {
         // PA-253: Native Gemini `:generateContent` — skip `/completions` auto-probe.
@@ -1414,6 +1490,8 @@ export class PromptAutocompleteService {
         }
         rawText = geminiRes.text;
         latencyMs = geminiRes.latencyMs;
+        usage = geminiRes.usage;
+        usageRequests = geminiRes.usage ? 1 : 0;
       } else if (requestType === 'completions') {
         // Explicit Plain completion: always /v1/completions, no probing, no fallback.
         wireMode = 'completions';
@@ -1441,6 +1519,8 @@ export class PromptAutocompleteService {
         }
         rawText = res.text;
         latencyMs = res.latencyMs;
+        usage = res.usage;
+        usageRequests = res.usage ? 1 : 0;
       } else if (requestType === 'chat') {
         // Explicit Chat: always /v1/chat/completions, no probing.
         wireMode = 'chat-completions';
@@ -1469,6 +1549,8 @@ export class PromptAutocompleteService {
         }
         rawText = chatRes.text;
         latencyMs = chatRes.latencyMs;
+        usage = chatRes.usage;
+        usageRequests = chatRes.usage ? 1 : 0;
       } else {
         // Auto mode: probe once per (provider, baseUrl, model), then use cached mode.
         const cached = this.getAutoProbe(cacheKey);
@@ -1478,6 +1560,9 @@ export class PromptAutocompleteService {
             baseUrl: provider.baseUrl,
             headers,
             modelId: model.modelId,
+            modelRowId: model.id,
+            device,
+            contextLevel,
             timeoutMs,
             signal: controller.signal,
           });
@@ -1515,9 +1600,12 @@ export class PromptAutocompleteService {
             wasTimedOut: () => timedOut,
           });
           if (res.ok) {
+            usage = res.usage;
+            usageRequests = res.usage ? 1 : 0;
             if (!isWarmup && isAssistantStyleReply(res.text)) {
-              // PA-245: During normal typing, an assistant-style plain reply
-              // flips the cached mode to chat and retries via /v1/chat/completions.
+              // PA-245 / PA-308: During normal typing, an assistant-style plain reply
+              // flips the cached mode to chat and retries via /v1/chat/completions;
+              // sum usage from both calls so the first call's tokens are not dropped.
               this.setAutoProbe(cacheKey, 'chat-completions', 'assistant_reply');
               wireMode = 'chat-completions';
               const chatRes = await this.callChatWithParamFallback({
@@ -1541,10 +1629,12 @@ export class PromptAutocompleteService {
                     ...(chatRes.errorCode !== undefined ? { errorCode: chatRes.errorCode } : {}),
                   });
                 }
-                return recordUpstreamFailure('chat-completions', chatRes.errorCode);
+                return recordUpstreamFailure('chat-completions', chatRes.errorCode, usage, usageRequests);
               }
               rawText = chatRes.text;
               latencyMs = chatRes.latencyMs;
+              usage = sumUsage(usage, chatRes.usage);
+              usageRequests += chatRes.usage ? 1 : 0;
             } else {
               rawText = res.text;
               latencyMs = res.latencyMs;
@@ -1579,6 +1669,8 @@ export class PromptAutocompleteService {
             }
             rawText = chatRes.text;
             latencyMs = chatRes.latencyMs;
+            usage = chatRes.usage;
+            usageRequests = chatRes.usage ? 1 : 0;
           } else {
             this.logFailureBurst({
               providerId: provider.id,
@@ -1615,12 +1707,23 @@ export class PromptAutocompleteService {
           }
           rawText = chatRes.text;
           latencyMs = chatRes.latencyMs;
+          usage = chatRes.usage;
+          usageRequests = chatRes.usage ? 1 : 0;
         }
       }
 
       this.clearFailureBurst();
-      if (isWarmup && latencyMs !== null) {
-        writePlannerAutocompleteModelLatencyMs(this.opts.db, latencyMs);
+      if (isWarmup) {
+        recordMetric('warmup', {
+          modelId: model.id,
+          wireMode,
+          latencyMs,
+          usage,
+          usageRequests,
+        });
+        if (latencyMs !== null) {
+          writePlannerAutocompleteModelLatencyMs(this.opts.db, latencyMs);
+        }
         return { completion: '', latencyMs, wireMode, contextLevel };
       }
 
@@ -1641,6 +1744,8 @@ export class PromptAutocompleteService {
         modelId: model.id,
         wireMode,
         latencyMs,
+        usage,
+        usageRequests,
         ...(extracted.reason === 'answered'
           ? {
               suggestionChars: extracted.completion.length,

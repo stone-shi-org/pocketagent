@@ -55,6 +55,7 @@ export const AutocompleteServerOutcome = z.enum([
   'error',
   'timeout',
   'skipped',
+  'warmup',
 ]);
 export type AutocompleteServerOutcome = z.infer<typeof AutocompleteServerOutcome>;
 
@@ -71,9 +72,15 @@ export const AutocompleteEventOutcome = z.enum([
   'error',
   'timeout',
   'skipped',
+  'warmup',
 ]);
 export type AutocompleteEventOutcome = z.infer<typeof AutocompleteEventOutcome>;
 
+/**
+ * Note (PA-308): Token/usage counts are strictly server-only and deliberately
+ * omitted from this schema (Zod strips any unknown client-supplied token fields,
+ * and `AutocompleteMetricsStore.recordClientBatch` always writes 0/null).
+ */
 export const AutocompleteMetricEventInput = z.object({
   ts: z.number().int().nonnegative(),
   requestId: z.string().max(128).nullable().optional(),
@@ -129,12 +136,19 @@ export const AutocompleteEventLogEntry = z.object({
   acceptedChars: z.number().int().nonnegative(),
   typedThroughChars: z.number().int().nonnegative(),
   latencyMs: z.number().int().nonnegative().nullable(),
+  /** PA-308: Total input tokens (including cached input); strictly server-recorded. */
+  promptTokens: z.number().int().nonnegative().nullable(),
+  /** PA-308: Total generated output tokens (including thinking/reasoning tokens); strictly server-recorded. */
+  completionTokens: z.number().int().nonnegative().nullable(),
+  /** PA-308: Cached input tokens read when reported upstream; strictly server-recorded. */
+  cacheReadTokens: z.number().int().nonnegative().nullable(),
   typedText: z.string().nullable(),
   suggestionText: z.string().nullable(),
 });
 export type AutocompleteEventLogEntry = z.infer<typeof AutocompleteEventLogEntry>;
 
 export const AutocompleteRequestStats = z.object({
+  /** Sum of non-warmup outcomes (`answered + empty + filtered + error + timeout + skipped`). */
   total: z.number().int().nonnegative(),
   answered: z.number().int().nonnegative(),
   empty: z.number().int().nonnegative(),
@@ -142,6 +156,8 @@ export const AutocompleteRequestStats = z.object({
   error: z.number().int().nonnegative(),
   timeout: z.number().int().nonnegative(),
   skipped: z.number().int().nonnegative(),
+  /** PA-308: Warmup and auto-probe upstream calls; excluded from `total`, `attempted`, and rates. */
+  warmup: z.number().int().nonnegative(),
   /** `(empty + filtered) / attempted`, or `null` when no request was attempted. */
   emptyRate: z.number().nullable(),
   /** `(error + timeout) / attempted`, or `null` when no request was attempted. */
@@ -172,6 +188,18 @@ export const AutocompleteStatsRow = z.object({
   requests: AutocompleteRequestStats,
   latencyP50Ms: z.number().int().nonnegative().nullable(),
   latencyP95Ms: z.number().int().nonnegative().nullable(),
+  /** PA-308: Total prompt/input tokens (including cached input). */
+  promptTokens: z.number().int().nonnegative(),
+  /** PA-308: Total generated completion/output tokens (including reasoning/thinking). */
+  completionTokens: z.number().int().nonnegative(),
+  /** PA-308: Cached input tokens read. */
+  cacheReadTokens: z.number().int().nonnegative(),
+  /** PA-308: Cached input tokens written. */
+  cacheWriteTokens: z.number().int().nonnegative(),
+  /** PA-308: Upstream calls that returned a usage payload (0 distinguishes omitted usage from 0 tokens). */
+  usageRequests: z.number().int().nonnegative(),
+  /** PA-308: Estimated USD cost from Settings → Models prices, or `null` when unpriced / no usage. */
+  estimatedCostUsd: z.number().nonnegative().nullable(),
 });
 export type AutocompleteStatsRow = z.infer<typeof AutocompleteStatsRow>;
 
@@ -190,6 +218,12 @@ export const AutocompleteStatsResponse = z.object({
     typedThrough: z.number().int().nonnegative(),
     typedThroughChars: z.number().int().nonnegative(),
     diverged: z.number().int().nonnegative(),
+    promptTokens: z.number().int().nonnegative(),
+    completionTokens: z.number().int().nonnegative(),
+    cacheReadTokens: z.number().int().nonnegative(),
+    cacheWriteTokens: z.number().int().nonnegative(),
+    usageRequests: z.number().int().nonnegative(),
+    estimatedCostUsd: z.number().nonnegative().nullable(),
   }),
 });
 export type AutocompleteStatsResponse = z.infer<typeof AutocompleteStatsResponse>;

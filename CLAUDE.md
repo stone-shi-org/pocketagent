@@ -7042,15 +7042,39 @@ completion stay in sync across devices:
     duplicates, and `context_level` set to `'basic'` now so PA-247's `'rich'` can be measured against
     this baseline), holding `shown`, `accepted_full`, `accepted_partial`, `accepted_chars`,
     `dismissed`, `typed_through`, `typed_through_chars`, `diverged`, server-side `/api/complete`
-    request outcome counts (`answered`, `empty`, `filtered`, `error`, `timeout`, `skipped`), and a
-    10-bucket latency histogram (`<= 50..5000 ms` + `> 5000 ms`). Bounded event rows live in
-    `autocomplete_events` (ring buffer capped at 20,000 rows and 14 days, whichever is smaller).
-    Metrics retain 90 days; both tables are pruned at boot and by `app.ts`'s existing periodic sweep.
-  - **Server-side request stats:** Non-warmup `POST /api/complete` calls record one server outcome
-    (`answered`, `empty`, `filtered` for partial-word rule rejections, `error`, `timeout`, or
-    `skipped` when unconfigured) plus latency and wire mode, and return a `requestId` (and `modelId`)
-    so browser impression events correlate back to the request that produced them. Client-aborted
-    keystroke cancellations and `warmup: true` calls never pollute error/empty counts.
+    request outcome counts (`answered`, `empty`, `filtered`, `error`, `timeout`, `skipped`, plus
+    `req_warmup` for warmup/auto-probe calls), a 10-bucket latency histogram (`<= 50..5000 ms` +
+    `> 5000 ms`), and PA-308 server-only token counters (`prompt_tokens`, `completion_tokens`,
+    `cache_read_tokens`, `cache_write_tokens`, `usage_requests`, all `INTEGER NOT NULL DEFAULT 0`).
+    Bounded event rows live in `autocomplete_events` (ring buffer capped at 20,000 rows and 14 days,
+    whichever is smaller), including PA-308 nullable `INTEGER` columns `prompt_tokens`,
+    `completion_tokens`, and `cache_read_tokens` for JSONL export. Metrics retain 90 days; both
+    tables are pruned at boot and by `app.ts`'s existing periodic sweep.
+  - **Server-side request stats & token usage (PA-246 / PA-308):** Non-warmup `POST /api/complete`
+    calls record one server outcome (`answered`, `empty`, `filtered` for partial-word rule
+    rejections, `error`, `timeout`, or `skipped` when unconfigured) plus latency and wire mode, and
+    return a `requestId` (and `modelId`) so browser impression events correlate back to the request
+    that produced them. Client-aborted keystroke cancellations never pollute error/empty counts (and
+    have no upstream `usage` response, making reported token totals a lower bound for cloud APIs).
+    Warmup (`warmup: true`) and deduplicated `auto`-mode probe calls record `outcome: 'warmup'`
+    (`req_warmup` + token spend) while staying excluded from `requests.total`, `attempted`,
+    `emptyOrErrorRate`, `shown`, and latency percentiles. `postCompletions` and `postChatCompletions`
+    reuse `parseUsage` (`planner/llm-client.ts`, normalizing Anthropic-style cache fields into the
+    inclusive `promptTokens` convention); `postGeminiGenerateContent` reuses
+    `parseGeminiUsageMetadata` (`planner/gemini-common.ts`, rolling `thoughtsTokenCount` into
+    `completionTokens`). Usage is recorded exclusively server-side (any client-supplied token fields
+    on `POST /api/autocomplete/metrics` are stripped/ignored), includes `answered`, `empty`, and
+    `filtered` outcomes, and sums both upstream calls when an `auto`-mode `assistant_reply` on
+    `/v1/completions` retries via `/v1/chat/completions` (incrementing `usage_requests` per upstream
+    call that returned a usage payload so `0` tokens is distinguishable from omitted `usage`).
+    `answered` and `warmup` emit a correlated `autocomplete_events` row keyed by `request_id` only
+    when upstream returned `usage`, without double-counting `autocomplete_metrics`.
+    `GET /api/autocomplete/stats` computes optional per-row and `totals.estimatedCostUsd` via
+    `roundTripCostUsd` (`planner/cost.ts`) using the per-model prices configured in
+    **Settings → Models** (returning `null` when unpriced or when `usageRequests === 0` — never a
+    fake `$0.00`). The Settings table renders a compact `Tokens (in / out)` column (`—` for local
+    sources or `usageRequests === 0`, tooltip with cached input / cache-hit % / avg tokens per
+    request / warmup count / optional est. cost) and a `Total` footer row summarizing `stats.totals`.
   - **Client collector & zero-keystroke-network invariant:** `AutocompleteImpressionTracker` counts
     `shown` only after ~300 ms dwell (or explicit accept/dismiss/typed-through) and emits one
     impression per distinct suggestion across matching keystrokes; tracks full accepts (`Tab`,
