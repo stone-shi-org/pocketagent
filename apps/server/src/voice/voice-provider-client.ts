@@ -34,6 +34,7 @@ import {
   createLiveSttClient,
   pcm16ToWav,
   type LiveSttModelEntry,
+  type LiveSttTranscribeOptions,
   type LiveSttWord,
   type SynthesizedSpeech,
   type TranscriptionResult,
@@ -74,7 +75,11 @@ export interface ResolvedVoiceTarget {
 }
 
 export interface VoiceSttClient {
-  transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult>;
+  transcribe(
+    pcm16: Buffer,
+    modelOverride?: string | null,
+    opts?: LiveSttTranscribeOptions,
+  ): Promise<TranscriptionResult>;
 }
 
 export interface VoiceTtsClient {
@@ -668,10 +673,14 @@ export function createVoiceProviderClient(
       baseUrl: target.baseUrl,
       defaultModelId: target.modelId,
       sampleRateHz: target.sampleRateHz,
-      async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+      async transcribe(
+        pcm16: Buffer,
+        modelOverride?: string | null,
+        transcribeOpts?: LiveSttTranscribeOptions,
+      ): Promise<TranscriptionResult> {
         const effectiveRaw = modelOverride !== undefined ? modelOverride : target.modelId;
         const wireModel = normalizeLiveSttWireModel(effectiveRaw);
-        return defaultClient.transcribe(pcm16, wireModel);
+        return defaultClient.transcribe(pcm16, wireModel, transcribeOpts);
       },
       async synthesize(text: string, modelOverride?: string | null): Promise<SynthesizedSpeech> {
         const isExplicitOverride =
@@ -701,13 +710,23 @@ export function createVoiceProviderClient(
     defaultModelId: target.modelId,
     sampleRateHz: target.sampleRateHz,
 
-    async transcribe(pcm16: Buffer, modelOverride?: string | null): Promise<TranscriptionResult> {
+    async transcribe(
+      pcm16: Buffer,
+      modelOverride?: string | null,
+      transcribeOpts?: LiveSttTranscribeOptions,
+    ): Promise<TranscriptionResult> {
       const wav = pcm16ToWav(pcm16);
       const effectiveModel = (modelOverride !== undefined ? modelOverride : target.modelId)?.trim() || '';
       const form = new FormData();
       form.append('file', new Blob([wav], { type: 'audio/wav' }), 'utterance.wav');
       if (effectiveModel) {
         form.append('model', effectiveModel);
+      }
+      if (transcribeOpts?.language?.trim()) {
+        form.append('language', transcribeOpts.language.trim());
+      }
+      if (transcribeOpts?.prompt?.trim()) {
+        form.append('prompt', transcribeOpts.prompt.trim());
       }
       form.append('response_format', 'json');
 

@@ -42,6 +42,20 @@ const HALLUCINATION_PHRASES: ReadonlySet<string> = new Set([
   'you', 'the', 'a',
 ]);
 
+/**
+ * PA-318: Prose-safe non-speech hallucination set for Notes dictation.
+ * Deliberately excludes real conversational words like "thank you", "thanks",
+ * "right", "okay", "bye", "you", "the", "a" so normal dictated prose is never
+ * dropped or parked.
+ */
+const DICTATION_NON_SPEECH_PHRASES: ReadonlySet<string> = new Set([
+  'blank audio', 'blank_audio', 'silence', 'music', 'inaudible',
+  'foreign', 'applause', 'laughter', 'noise', 'beep', 'no speech', 'nospeech',
+  'background noise', 'sigh', 'cough', 'snoring', 'footsteps', 'cheering',
+  'clapping', 'thanks for watching', 'thank you for watching',
+  'please subscribe', 'subscribe', 'subtitles by', 'amara org',
+]);
+
 const DROP_BELOW_MEAN_CONFIDENCE = 0.35;
 const REVIEW_BELOW_MEAN_CONFIDENCE = 0.6;
 const MAX_PLAUSIBLE_WORDS_PER_SECOND = 7;
@@ -155,4 +169,47 @@ export function judgeUtterance(input: HarnessInput): UtteranceJudgement {
   }
 
   return { verdict: 'send', reason: 'passed', normalized };
+}
+
+export interface DictationJudgement {
+  keep: boolean;
+  reason: string;
+  normalized: string;
+}
+
+/**
+ * PA-318: Loosened prose-safe filter for batch Notes dictation.
+ *
+ * Drops only empty transcripts, Whisper/blank-audio non-speech hallucinations
+ * (e.g. `[BLANK_AUDIO]`, `(music)`, `thanks for watching`), and utterances whose
+ * reported mean per-word confidence is `<= 0.35`. Unlike agent-command mode's
+ * `judgeUtterance`, never drops `"thank you"` or parks `"right"` / `"okay"`.
+ */
+export function judgeDictationUtterance(input: HarnessInput): DictationJudgement {
+  const normalized = normalizeUtterance(input.text);
+  if (!normalized) {
+    return { keep: false, reason: 'nothing intelligible', normalized };
+  }
+
+  if (DICTATION_NON_SPEECH_PHRASES.has(normalized)) {
+    return { keep: false, reason: `non-speech artifact ("${normalized}")`, normalized };
+  }
+
+  const lexical = input.words?.filter((w) => isLexicalWord(w.word)) ?? [];
+  const confidences = lexical
+    .map((w) => w.confidence)
+    .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0 && c <= 1);
+
+  if (confidences.length > 0) {
+    const mean = confidences.reduce((sum, c) => sum + c, 0) / confidences.length;
+    if (mean <= DROP_BELOW_MEAN_CONFIDENCE) {
+      return {
+        keep: false,
+        reason: `very low confidence (${mean.toFixed(2)})`,
+        normalized,
+      };
+    }
+  }
+
+  return { keep: true, reason: 'passed', normalized };
 }

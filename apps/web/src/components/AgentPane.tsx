@@ -2101,6 +2101,8 @@ export function AgentPane({
       connRef.current?.sendStopSpeech();
     } else {
       void unlockAudioContext();
+      // PA-318: Starting agent live-listen yields any active Notes dictation session.
+      voiceOwners.preemptExclusive();
     }
     connRef.current?.sendVoiceMode(enabled);
   }, []);

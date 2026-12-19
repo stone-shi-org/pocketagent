@@ -15,6 +15,7 @@ import { EffortLevel, SessionTransport } from './agent-events.js';
 import { LIMITS } from './limits.js';
 import { ProtocolRange } from './protocol-negotiation.js';
 import { TranscriptWord, VoiceAudioUpload } from './voice-audio.js';
+import { VoiceStreamTarget } from './voice-stream.js';
 import { HostCapabilityTag } from './capabilities.js';
 import { BrowserTreeEntry } from './browser.js';
 
@@ -186,6 +187,24 @@ export type CreateWorktreeResponse = z.infer<typeof CreateWorktreeResponse>;
  */
 export const VoiceTranscribeRequest = z.object({
   audio: VoiceAudioUpload,
+  /** PA-318: Optional STT target (`'note'` resolves `noteDictationSttModelId` -> `voiceSttModelId` -> legacy; default `'voice'`). */
+  target: VoiceStreamTarget.optional(),
+  /**
+   * PA-318: Optional ISO-639-1 / BCP-47 language hint. When `target === 'note'`,
+   * omitted (`undefined`) inherits `noteDictationLanguage`, while `''` forces
+   * auto-detect.
+   */
+  language: z
+    .string()
+    .trim()
+    .max(35)
+    .regex(/^(?:[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8})*)?$/, {
+      message:
+        'Language must be an ISO-639-1 / BCP-47 tag (e.g. "en", "en-US", "zh-CN") or empty for auto-detect.',
+    })
+    .optional(),
+  /** PA-318: Optional short continuity hint (note title + recent dictated tail) for Whisper-compatible endpoints. Never logged or persisted. */
+  prompt: z.string().max(500).optional(),
 });
 export type VoiceTranscribeRequest = z.infer<typeof VoiceTranscribeRequest>;
 

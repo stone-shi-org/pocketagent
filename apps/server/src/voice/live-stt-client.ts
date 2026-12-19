@@ -145,9 +145,20 @@ export interface TranscriptionResult {
   durationSec?: number;
 }
 
+export interface LiveSttTranscribeOptions {
+  /** Optional ISO-639-1 / BCP-47 language hint forwarded to `/v1/audio/transcriptions`. */
+  language?: string;
+  /** Optional short continuity prompt for Whisper-compatible endpoints. Never logged or persisted. */
+  prompt?: string;
+}
+
 export interface LiveSttClient {
   /** Transcribes one buffered utterance. Throws `LiveSttError` on any failure. */
-  transcribe(pcm16: Buffer, model?: string | null): Promise<TranscriptionResult>;
+  transcribe(
+    pcm16: Buffer,
+    model?: string | null,
+    opts?: LiveSttTranscribeOptions,
+  ): Promise<TranscriptionResult>;
   /** Synthesizes one already-chunked sentence. Throws `LiveSttError` on any failure. */
   synthesize(text: string, model?: string | null): Promise<SynthesizedSpeech>;
   /** Fetches available model list from `GET /v1/models`. */
@@ -183,7 +194,11 @@ export function createLiveSttClient(
     ...extra,
   });
   return {
-    async transcribe(pcm16: Buffer, model?: string | null): Promise<TranscriptionResult> {
+    async transcribe(
+      pcm16: Buffer,
+      model?: string | null,
+      transcribeOpts?: LiveSttTranscribeOptions,
+    ): Promise<TranscriptionResult> {
       const wav = pcm16ToWav(pcm16);
       const form = new FormData();
       form.append('file', new Blob([wav], { type: 'audio/wav' }), 'utterance.wav');
@@ -196,6 +211,12 @@ export function createLiveSttClient(
       form.append('response_format', 'verbose_json');
       if (model?.trim()) {
         form.append('model', model.trim());
+      }
+      if (transcribeOpts?.language?.trim()) {
+        form.append('language', transcribeOpts.language.trim());
+      }
+      if (transcribeOpts?.prompt?.trim()) {
+        form.append('prompt', transcribeOpts.prompt.trim());
       }
 
       let response: Response;

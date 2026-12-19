@@ -5,6 +5,7 @@
  */
 export {
   DEFAULT_VAD_OPTIONS,
+  NOTE_DICTATION_VAD_OPTIONS,
   PAGE_WATCH_SPEECH_VAD_OPTIONS,
   SpeechEndpointer,
   rms,

@@ -553,3 +553,108 @@ describe('POST /api/sessions/:id/voice/transcribe — harness evidence (PA-85)',
     }
   });
 });
+
+describe('PA-318: POST /api/voice/transcribe with target=note, language, and prompt', () => {
+  it('resolves noteDictationSttModelId, inherits noteDictationLanguage, and forwards optional prompt/language to multipart form', async () => {
+    const receivedBodies: string[] = [];
+    const liveStt = await startFakeLiveStt((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        receivedBodies.push(Buffer.concat(chunks).toString('utf8'));
+        res
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ text: 'Dictated paragraph.' }));
+      });
+    });
+    const t = await createTestApp();
+    try {
+      const providerRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/providers',
+        headers: { cookie: t.cookie },
+        payload: {
+          kind: 'live-stt',
+          label: 'Local STT',
+          baseUrl: liveStt.url,
+        },
+      });
+      expect(providerRes.statusCode).toBe(201);
+      const providerId = providerRes.json().id as string;
+
+      const voiceModelRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: { cookie: t.cookie },
+        payload: {
+          providerId,
+          modelId: 'whisper-tiny',
+          label: 'Voice Tiny',
+          capabilities: ['stt'],
+        },
+      });
+      const noteModelRes = await t.app.inject({
+        method: 'POST',
+        url: '/api/planner/models',
+        headers: { cookie: t.cookie },
+        payload: {
+          providerId,
+          modelId: 'parakeet-tdt-0.6b-v3',
+          label: 'Notes Parakeet',
+          capabilities: ['stt'],
+          sttStreamingMode: 'batch',
+          sttMultilingual: true,
+        },
+      });
+      expect(voiceModelRes.statusCode).toBe(201);
+      expect(noteModelRes.statusCode).toBe(201);
+
+      const settingsRes = await t.app.inject({
+        method: 'PATCH',
+        url: '/api/planner/settings',
+        headers: { cookie: t.cookie },
+        payload: {
+          voiceSttModelId: voiceModelRes.json().id,
+          noteDictationSttModelId: noteModelRes.json().id,
+          noteDictationLanguage: 'zh-CN',
+        },
+      });
+      expect(settingsRes.statusCode).toBe(200);
+
+      // 1. target='note' with omitted language inherits noteDictationLanguage ('zh-CN') + uses note model + forwards prompt.
+      const res1 = await t.app.inject({
+        method: 'POST',
+        url: '/api/voice/transcribe',
+        headers: { cookie: t.cookie },
+        payload: {
+          audio: { data: SOME_AUDIO_BASE64, durationMs: 800 },
+          target: 'note',
+          prompt: 'Design Doc: previous sentence',
+        },
+      });
+      expect(res1.statusCode).toBe(200);
+      expect(res1.json().text).toBe('Dictated paragraph.');
+      expect(receivedBodies[0]).toContain('parakeet-tdt-0.6b-v3');
+      expect(receivedBodies[0]).toContain('name="language"\r\n\r\nzh-CN');
+      expect(receivedBodies[0]).toContain('name="prompt"\r\n\r\nDesign Doc: previous sentence');
+
+      // 2. Explicit empty language overrides noteDictationLanguage to auto-detect (omits language field).
+      const res2 = await t.app.inject({
+        method: 'POST',
+        url: '/api/voice/transcribe',
+        headers: { cookie: t.cookie },
+        payload: {
+          audio: { data: SOME_AUDIO_BASE64, durationMs: 800 },
+          target: 'note',
+          language: '',
+        },
+      });
+      expect(res2.statusCode).toBe(200);
+      expect(receivedBodies[1]).toContain('parakeet-tdt-0.6b-v3');
+      expect(receivedBodies[1]).not.toContain('name="language"');
+    } finally {
+      await t.cleanup();
+      await liveStt.close();
+    }
+  });
+});

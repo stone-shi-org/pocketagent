@@ -29,6 +29,7 @@ import {
 } from '../voice/openai-realtime-stream.js';
 import {
   createVoiceProviderClient,
+  resolveNoteDictationSttTarget,
   resolveStreamingSttTarget,
   resolveVoiceSttTarget,
   resolveVoiceTtsTarget,
@@ -86,28 +87,42 @@ export type VoiceTranscribeContext =
 
 function resolveTranscribeClient(
   ctx: VoiceTranscribeContext,
+  targetKind: 'note' | 'voice',
   fetchImpl?: typeof fetch,
-) {
+): { client: ReturnType<typeof createVoiceProviderClient>; defaultLanguage: string } | null {
   if ('db' in ctx) {
+    if (targetKind === 'note') {
+      const target = resolveNoteDictationSttTarget(ctx.db, ctx.settingsEncKey, {
+        ...(ctx.config ? { legacyConfig: ctx.config } : {}),
+      });
+      return target
+        ? { client: createVoiceProviderClient(target, fetchImpl), defaultLanguage: target.language }
+        : null;
+    }
     const target = resolveVoiceSttTarget(ctx.db, ctx.settingsEncKey, ctx.config);
-    return target ? createVoiceProviderClient(target, fetchImpl) : null;
+    return target
+      ? { client: createVoiceProviderClient(target, fetchImpl), defaultLanguage: '' }
+      : null;
   }
   return ctx.liveSttUrl
-    ? createVoiceProviderClient(
-        {
-          source: 'legacy',
-          providerId: null,
-          providerKind: 'live-stt',
-          providerLabel: null,
-          modelRowId: null,
-          baseUrl: ctx.liveSttUrl,
-          modelId: ctx.liveSttModel ?? null,
-          apiKey: null,
-          keyError: null,
-          sampleRateHz: null,
-        },
-        fetchImpl,
-      )
+    ? {
+        client: createVoiceProviderClient(
+          {
+            source: 'legacy',
+            providerId: null,
+            providerKind: 'live-stt',
+            providerLabel: null,
+            modelRowId: null,
+            baseUrl: ctx.liveSttUrl,
+            modelId: ctx.liveSttModel ?? null,
+            apiKey: null,
+            keyError: null,
+            sampleRateHz: null,
+          },
+          fetchImpl,
+        ),
+        defaultLanguage: '',
+      }
     : null;
 }
 
@@ -116,18 +131,23 @@ function resolveTranscribeClient(
  * `/api/sessions/:id/voice/transcribe`, `/api/planner/chats/:id/voice/transcribe`,
  * and PA-216's `POST /api/page-watch/:id/audio`.
  *
- * Resolves the assigned `voiceSttModelId` (falling back to legacy `liveSttUrl`)
- * fresh on every call so live Settings updates take effect without a restart.
- * Decoded PCM16 bytes live only in memory for the duration of the request —
- * never stored or logged.
+ * Resolves the assigned `voiceSttModelId` (or `noteDictationSttModelId` when
+ * `target === 'note'`, falling back to legacy `liveSttUrl`) fresh on every call
+ * so live Settings updates take effect without a restart. Decoded PCM16 bytes,
+ * continuity prompts, and transcripts live only in memory for the duration of
+ * the request — never stored or logged.
  */
 export async function transcribeVoiceAudioInput(
   ctx: VoiceTranscribeContext,
   rawBody: unknown,
   fetchImpl?: typeof fetch,
 ): Promise<TranscribeAudioOutcome> {
-  const client = resolveTranscribeClient(ctx, fetchImpl);
-  if (!client) {
+  const rawTarget =
+    rawBody && typeof rawBody === 'object' && (rawBody as { target?: unknown }).target === 'note'
+      ? 'note'
+      : 'voice';
+  const resolved = resolveTranscribeClient(ctx, rawTarget, fetchImpl);
+  if (!resolved) {
     return {
       ok: false,
       statusCode: 503,
@@ -155,8 +175,23 @@ export async function transcribeVoiceAudioInput(
     return { ok: false, statusCode: 400, code: 'bad_request', message: 'Audio is empty.' };
   }
 
+  const effectiveLanguage =
+    parsed.data.language !== undefined
+      ? parsed.data.language
+      : parsed.data.target === 'note'
+        ? resolved.defaultLanguage
+        : '';
+  const prompt = parsed.data.prompt?.trim() ?? '';
+  const transcribeOpts =
+    effectiveLanguage || prompt
+      ? {
+          ...(effectiveLanguage ? { language: effectiveLanguage } : {}),
+          ...(prompt ? { prompt } : {}),
+        }
+      : undefined;
+
   try {
-    const result = await client.transcribe(pcm16);
+    const result = await resolved.client.transcribe(pcm16, undefined, transcribeOpts);
     return {
       ok: true,
       result,
