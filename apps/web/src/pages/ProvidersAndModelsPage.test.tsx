@@ -28,6 +28,10 @@ import {
   computeDiscoveredModelSuggestions,
   computeModelSuggestions,
   defaultCapabilitiesForNewModel,
+  formatCompactTokenCount,
+  formatEstimatedCostUsd,
+  formatTokenBreakdownTooltip,
+  formatTokenInOut,
   inferAudioRoleFromModelId,
   providerKindRequiresBaseUrl,
   providerMatchesFilter,
@@ -541,6 +545,12 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
             typedThrough: 3,
             typedThroughChars: 42,
             diverged: 1,
+            promptTokens: 142_000,
+            completionTokens: 3_800,
+            cacheReadTokens: 85_200,
+            cacheWriteTokens: 1_000,
+            usageRequests: 10,
+            estimatedCostUsd: 0.0142,
           },
           rows: [
             {
@@ -569,12 +579,19 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
                 error: 0,
                 timeout: 0,
                 skipped: 0,
+                warmup: 0,
                 emptyRate: null,
                 errorRate: null,
                 emptyOrErrorRate: null,
               },
               latencyP50Ms: null,
               latencyP95Ms: null,
+              promptTokens: 0,
+              completionTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              usageRequests: 0,
+              estimatedCostUsd: null,
             },
             {
               source: 'model',
@@ -602,12 +619,19 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
                 error: 1,
                 timeout: 0,
                 skipped: 0,
+                warmup: 2,
                 emptyRate: 0.2,
                 errorRate: 0.1,
                 emptyOrErrorRate: 0.3,
               },
               latencyP50Ms: 125,
               latencyP95Ms: 410,
+              promptTokens: 142_000,
+              completionTokens: 3_800,
+              cacheReadTokens: 85_200,
+              cacheWriteTokens: 1_000,
+              usageRequests: 10,
+              estimatedCostUsd: 0.0142,
             },
           ],
         }}
@@ -653,6 +677,325 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(statsHtml).toContain('autocomplete-log-text-toggle');
     expect(statsHtml).toContain('autocomplete-log-text-disclosure');
     expect(statsHtml).toContain('never in server logs');
+    expect(statsHtml).toContain('Tokens (in / out)');
+    expect(statsHtml).toContain('142k / 3.8k');
+    expect(statsHtml).toContain('autocomplete-metrics-totals');
+    expect(statsHtml).toContain('$0.0142');
+  });
+
+  it('PA-308: formats Tokens (in / out) column, placeholders, tooltips, and totals footer row (with and without cost)', () => {
+    expect(formatCompactTokenCount(0)).toBe('0');
+    expect(formatCompactTokenCount(512)).toBe('512');
+    expect(formatCompactTokenCount(1_000)).toBe('1k');
+    expect(formatCompactTokenCount(3_800)).toBe('3.8k');
+    expect(formatCompactTokenCount(9_950)).toBe('10k');
+    expect(formatCompactTokenCount(142_000)).toBe('142k');
+    expect(formatCompactTokenCount(999_500)).toBe('1M');
+    expect(formatCompactTokenCount(1_250_000)).toBe('1.3M');
+
+    expect(formatEstimatedCostUsd(null)).toBeNull();
+    expect(formatEstimatedCostUsd(0)).toBe('$0.0000');
+    expect(formatEstimatedCostUsd(0.00002)).toBe('<$0.0001');
+    expect(formatEstimatedCostUsd(0.0142)).toBe('$0.0142');
+
+    expect(formatTokenInOut(142_000, 3_800, 10, 'model')).toBe('142k / 3.8k');
+    expect(formatTokenInOut(0, 0, 1, 'model')).toBe('0 / 0');
+    expect(formatTokenInOut(0, 0, 0, 'model')).toBe('—');
+    expect(formatTokenInOut(100, 20, 5, 'history')).toBe('—');
+
+    expect(
+      formatTokenBreakdownTooltip({
+        promptTokens: 100,
+        completionTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        usageRequests: 1,
+        warmup: 0,
+        estimatedCostUsd: null,
+        source: 'history',
+      }),
+    ).toBeUndefined();
+    expect(
+      formatTokenBreakdownTooltip({
+        promptTokens: 0,
+        completionTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        usageRequests: 0,
+        warmup: 0,
+        estimatedCostUsd: null,
+        source: 'model',
+      }),
+    ).toBeUndefined();
+    expect(
+      formatTokenBreakdownTooltip({
+        promptTokens: 142_000,
+        completionTokens: 3_800,
+        cacheReadTokens: 85_200,
+        cacheWriteTokens: 1_000,
+        usageRequests: 100,
+        warmup: 4,
+        estimatedCostUsd: 0.0142,
+        source: 'model',
+      }),
+    ).toBe(
+      'Prompt: 142,000, Generated: 3,800 · Cached input: 85,200 (60% hit), cache write: 1,000 · Avg/req: 1,420 in / 38 out (100 calls) · Warmup/probe: 4 · Est. cost: $0.0142',
+    );
+    const partialTooltip = formatTokenBreakdownTooltip({
+      promptTokens: 10_000,
+      completionTokens: 500,
+      cacheReadTokens: 2_000,
+      cacheWriteTokens: 0,
+      usageRequests: 5,
+      warmup: 1,
+      estimatedCostUsd: 0.005,
+      partialCost: true,
+    });
+    expect(partialTooltip).toContain('Est. cost (priced models): $0.0050');
+    expect(partialTooltip).not.toContain('cache write');
+
+    // Render table with: local source, priced model with usage, unpriced model without usage
+    const htmlWithCost = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId="mod-1"
+        latencyMs={90}
+        models={[]}
+        providers={[]}
+        stats={{
+          days: 7,
+          sinceDay: '2026-12-12',
+          untilDay: '2026-12-18',
+          eventCount: 2,
+          totals: {
+            shown: 10,
+            acceptedFull: 5,
+            acceptedPartial: 0,
+            acceptedChars: 50,
+            dismissed: 2,
+            typedThrough: 1,
+            typedThroughChars: 5,
+            diverged: 0,
+            promptTokens: 142_000,
+            completionTokens: 3_800,
+            cacheReadTokens: 71_000,
+            cacheWriteTokens: 0,
+            usageRequests: 10,
+            estimatedCostUsd: 0.0123,
+          },
+          rows: [
+            {
+              source: 'history',
+              modelId: null,
+              modelLabel: null,
+              providerLabel: null,
+              wireMode: null,
+              contextLevel: 'basic',
+              shown: 5,
+              acceptedFull: 3,
+              acceptedPartial: 0,
+              acceptedChars: 30,
+              dismissed: 1,
+              typedThrough: 0,
+              typedThroughChars: 0,
+              diverged: 0,
+              acceptedRate: 0.6,
+              typedThroughRate: 0,
+              dismissedRate: 0.2,
+              requests: {
+                total: 0,
+                answered: 0,
+                empty: 0,
+                filtered: 0,
+                error: 0,
+                timeout: 0,
+                skipped: 0,
+                warmup: 0,
+                emptyRate: null,
+                errorRate: null,
+                emptyOrErrorRate: null,
+              },
+              latencyP50Ms: null,
+              latencyP95Ms: null,
+              promptTokens: 0,
+              completionTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              usageRequests: 0,
+              estimatedCostUsd: null,
+            },
+            {
+              source: 'model',
+              modelId: 'mod-1',
+              modelLabel: 'Priced Model',
+              providerLabel: 'Cloud',
+              wireMode: 'chat-completions',
+              contextLevel: 'basic',
+              shown: 5,
+              acceptedFull: 2,
+              acceptedPartial: 0,
+              acceptedChars: 20,
+              dismissed: 1,
+              typedThrough: 1,
+              typedThroughChars: 5,
+              diverged: 0,
+              acceptedRate: 0.4,
+              typedThroughRate: 0.2,
+              dismissedRate: 0.2,
+              requests: {
+                total: 10,
+                answered: 8,
+                empty: 1,
+                filtered: 0,
+                error: 1,
+                timeout: 0,
+                skipped: 0,
+                warmup: 3,
+                emptyRate: 0.1,
+                errorRate: 0.1,
+                emptyOrErrorRate: 0.2,
+              },
+              latencyP50Ms: 100,
+              latencyP95Ms: 200,
+              promptTokens: 142_000,
+              completionTokens: 3_800,
+              cacheReadTokens: 71_000,
+              cacheWriteTokens: 0,
+              usageRequests: 10,
+              estimatedCostUsd: 0.0123,
+            },
+            {
+              source: 'model',
+              modelId: 'mod-2',
+              modelLabel: 'No-Usage Model',
+              providerLabel: 'Local',
+              wireMode: 'completions',
+              contextLevel: 'basic',
+              shown: 0,
+              acceptedFull: 0,
+              acceptedPartial: 0,
+              acceptedChars: 0,
+              dismissed: 0,
+              typedThrough: 0,
+              typedThroughChars: 0,
+              diverged: 0,
+              acceptedRate: null,
+              typedThroughRate: null,
+              dismissedRate: null,
+              requests: {
+                total: 2,
+                answered: 2,
+                empty: 0,
+                filtered: 0,
+                error: 0,
+                timeout: 0,
+                skipped: 0,
+                warmup: 0,
+                emptyRate: 0,
+                errorRate: 0,
+                emptyOrErrorRate: 0,
+              },
+              latencyP50Ms: 50,
+              latencyP95Ms: 60,
+              promptTokens: 0,
+              completionTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              usageRequests: 0,
+              estimatedCostUsd: null,
+            },
+          ],
+        }}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(htmlWithCost).toMatch(/data-source="history"[\s\S]*?autocomplete-metrics-tokens">—<\/td>/);
+    expect(htmlWithCost).toMatch(/data-model-id="mod-2"[\s\S]*?autocomplete-metrics-tokens">—<\/td>/);
+    expect(htmlWithCost).toContain('142k / 3.8k');
+    expect(htmlWithCost).toContain('Cached input: 71,000 (50% hit)');
+    expect(htmlWithCost).toContain('Avg/req: 14,200 in / 380 out (10 calls)');
+    expect(htmlWithCost).toContain('Warmup/probe: 3');
+    expect(htmlWithCost).toContain('Est. cost: $0.0123');
+    expect(htmlWithCost).toMatch(/data-testid="autocomplete-metrics-totals"[\s\S]*?Total[\s\S]*?142k \/ 3\.8k[\s\S]*?autocomplete-metrics-total-cost">\$0\.0123</);
+
+    // Unpriced / no-usage totals footer omits cost sub-line (never a fake $0.00) and renders —
+    const htmlNoUsage = renderToStaticMarkup(
+      <AutocompleteModelSection
+        autocompleteModelId={null}
+        latencyMs={null}
+        models={[]}
+        providers={[]}
+        stats={{
+          days: 7,
+          sinceDay: '2026-12-12',
+          untilDay: '2026-12-18',
+          eventCount: 0,
+          totals: {
+            shown: 2,
+            acceptedFull: 1,
+            acceptedPartial: 0,
+            acceptedChars: 10,
+            dismissed: 0,
+            typedThrough: 0,
+            typedThroughChars: 0,
+            diverged: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            usageRequests: 0,
+            estimatedCostUsd: null,
+          },
+          rows: [
+            {
+              source: 'history',
+              modelId: null,
+              modelLabel: null,
+              providerLabel: null,
+              wireMode: null,
+              contextLevel: 'basic',
+              shown: 2,
+              acceptedFull: 1,
+              acceptedPartial: 0,
+              acceptedChars: 10,
+              dismissed: 0,
+              typedThrough: 0,
+              typedThroughChars: 0,
+              diverged: 0,
+              acceptedRate: 0.5,
+              typedThroughRate: 0,
+              dismissedRate: 0,
+              requests: {
+                total: 0,
+                answered: 0,
+                empty: 0,
+                filtered: 0,
+                error: 0,
+                timeout: 0,
+                skipped: 0,
+                warmup: 0,
+                emptyRate: null,
+                errorRate: null,
+                emptyOrErrorRate: null,
+              },
+              latencyP50Ms: null,
+              latencyP95Ms: null,
+              promptTokens: 0,
+              completionTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              usageRequests: 0,
+              estimatedCostUsd: null,
+            },
+          ],
+        }}
+        disabled={false}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(htmlNoUsage).not.toContain('autocomplete-metrics-total-cost');
+    expect(htmlNoUsage).not.toContain('$0');
+    expect(htmlNoUsage).toMatch(/data-testid="autocomplete-metrics-totals"[\s\S]*?autocomplete-metrics-tokens"><div>—<\/div><\/td>/);
   });
 
   it('PA-247: renders Context selector (Basic / Rich) and updates disclosure for rich context', () => {
@@ -865,6 +1208,12 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
             typedThrough: 0,
             typedThroughChars: 0,
             diverged: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            usageRequests: 0,
+            estimatedCostUsd: null,
           },
           rows: [
             {
@@ -893,12 +1242,19 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
                 error: 0,
                 timeout: 0,
                 skipped: 0,
+                warmup: 0,
                 emptyRate: 0.2,
                 errorRate: 0,
                 emptyOrErrorRate: 0.2,
               },
               latencyP50Ms: 92,
               latencyP95Ms: 160,
+              promptTokens: 0,
+              completionTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              usageRequests: 0,
+              estimatedCostUsd: null,
             },
           ],
         }}
@@ -954,12 +1310,19 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
           error: 0,
           timeout: 0,
           skipped: 0,
+          warmup: 0,
           emptyRate: 0,
           errorRate: 0,
           emptyOrErrorRate: 0,
         },
         latencyP50Ms: 80,
         latencyP95Ms: 80,
+        promptTokens: 0,
+        completionTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        usageRequests: 0,
+        estimatedCostUsd: null,
       }),
     ).toEqual({
       primary: 'Gemini 2.5 Flash-Lite',

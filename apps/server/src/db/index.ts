@@ -2815,6 +2815,18 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_push_routing
     ON webhook_deliveries (webhook_id, session_id, routed_to_pushing_session, received_at DESC);
   `,
+  // PA-308: Autocomplete token usage, warmup counter, and nullable event token columns.
+  `
+  ALTER TABLE autocomplete_metrics ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_metrics ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_metrics ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_metrics ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_metrics ADD COLUMN usage_requests INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_metrics ADD COLUMN req_warmup INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE autocomplete_events ADD COLUMN prompt_tokens INTEGER;
+  ALTER TABLE autocomplete_events ADD COLUMN completion_tokens INTEGER;
+  ALTER TABLE autocomplete_events ADD COLUMN cache_read_tokens INTEGER;
+  `,
 ];
 
 /**
@@ -3811,6 +3823,34 @@ export function openDatabase(databasePath: string): Db {
   // PA-246, same positional-migration hazard: ensure autocomplete metrics tables exist.
   db.exec(AUTOCOMPLETE_METRICS_DDL);
   db.exec(AUTOCOMPLETE_EVENTS_DDL);
+  // PA-308, same positional-migration hazard: ensure token usage & warmup columns exist.
+  const acMetricsColsPa308 = new Set(
+    (db.prepare('PRAGMA table_info(autocomplete_metrics)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (acMetricsColsPa308.size > 0) {
+    for (const col of [
+      'prompt_tokens',
+      'completion_tokens',
+      'cache_read_tokens',
+      'cache_write_tokens',
+      'usage_requests',
+      'req_warmup',
+    ] as const) {
+      if (!acMetricsColsPa308.has(col)) {
+        db.exec(`ALTER TABLE autocomplete_metrics ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      }
+    }
+  }
+  const acEventsColsPa308 = new Set(
+    (db.prepare('PRAGMA table_info(autocomplete_events)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (acEventsColsPa308.size > 0) {
+    for (const col of ['prompt_tokens', 'completion_tokens', 'cache_read_tokens'] as const) {
+      if (!acEventsColsPa308.has(col)) {
+        db.exec(`ALTER TABLE autocomplete_events ADD COLUMN ${col} INTEGER`);
+      }
+    }
+  }
   // PA-259, same positional-migration hazard: ensure CI build watch tables exist.
   db.exec(CI_CONNECTIONS_DDL);
   db.exec(CI_WATCHES_DDL);

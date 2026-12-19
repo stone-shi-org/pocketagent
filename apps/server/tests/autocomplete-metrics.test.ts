@@ -8,12 +8,16 @@ import {
   AUTOCOMPLETE_EVENTS_MAX_ROWS,
   AUTOCOMPLETE_METRICS_MAX_BATCH_BYTES,
   AUTOCOMPLETE_METRICS_MAX_BATCH_EVENTS,
-  type AutocompleteEventLogEntry,
+  AutocompleteEventLogEntry,
   type AutocompleteMetricEventInput,
   type AutocompleteStatsResponse,
 } from '@pocketagent/protocol';
 import { buildApp } from '../src/app.js';
-import { openDatabase } from '../src/db/index.js';
+import {
+  AUTOCOMPLETE_EVENTS_DDL,
+  AUTOCOMPLETE_METRICS_DDL,
+  openDatabase,
+} from '../src/db/index.js';
 import { isAllowedProvisionRoute, rejectForbiddenConfigKeys } from '../src/mcp-server/tools.js';
 import {
   AutocompleteMetricsStore,
@@ -80,7 +84,17 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
 
   async function createProviderAndModel(
     t: TestApp,
-    opts: { label?: string; baseUrl?: string; modelId?: string } = {},
+    opts: {
+      label?: string;
+      kind?: 'openai-compatible' | 'gemini';
+      baseUrl?: string;
+      modelId?: string;
+      modelLabel?: string;
+      inputPricePerMTok?: number | null;
+      outputPricePerMTok?: number | null;
+      cacheReadPricePerMTok?: number | null;
+      cacheWritePricePerMTok?: number | null;
+    } = {},
   ): Promise<{ providerId: string; modelRowId: string }> {
     const provRes = await t.app.inject({
       method: 'POST',
@@ -88,7 +102,7 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       headers: { cookie: t.cookie },
       payload: {
         label: opts.label ?? 'Local Llama',
-        kind: 'openai-compatible',
+        kind: opts.kind ?? 'openai-compatible',
         baseUrl: opts.baseUrl ?? 'http://llama.fake/v1',
       },
     });
@@ -102,7 +116,15 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       payload: {
         providerId,
         modelId: opts.modelId ?? 'qwen2.5-0.5b',
-        label: 'Qwen 2.5 0.5B',
+        label: opts.modelLabel ?? 'Qwen 2.5 0.5B',
+        ...(opts.inputPricePerMTok !== undefined ? { inputPricePerMTok: opts.inputPricePerMTok } : {}),
+        ...(opts.outputPricePerMTok !== undefined ? { outputPricePerMTok: opts.outputPricePerMTok } : {}),
+        ...(opts.cacheReadPricePerMTok !== undefined
+          ? { cacheReadPricePerMTok: opts.cacheReadPricePerMTok }
+          : {}),
+        ...(opts.cacheWritePricePerMTok !== undefined
+          ? { cacheWritePricePerMTok: opts.cacheWritePricePerMTok }
+          : {}),
       },
     });
     expect(modRes.statusCode).toBe(201);
@@ -1151,7 +1173,14 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       error: 1,
       timeout: 1,
       skipped: 0,
+      warmup: 1,
     });
+    // PA-308: warmup + answered + filtered + empty all returned usage (2 in / 4 out each);
+    // error and timeout did not. Unpriced model returns null estimatedCostUsd.
+    expect(modelRow!.promptTokens).toBe(8);
+    expect(modelRow!.completionTokens).toBe(16);
+    expect(modelRow!.usageRequests).toBe(4);
+    expect(modelRow!.estimatedCostUsd).toBeNull();
     expect(modelRow!.requests.emptyRate).toBeCloseTo(2 / 5, 5);
     expect(modelRow!.requests.errorRate).toBeCloseTo(2 / 5, 5);
     expect(modelRow!.requests.emptyOrErrorRate).toBeCloseTo(4 / 5, 5);
@@ -1183,5 +1212,635 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
     expect(events.some((e) => e.outcome === 'skipped')).toBe(true);
     // Toggle is off -> all text fields strictly null
     expect(events.every((e) => e.typedText === null && e.suggestionText === null)).toBe(true);
+    // Correlated server usage rows exist for answered & warmup with token counts, while client row has nulls
+    expect(
+      events.some(
+        (e) =>
+          e.requestId === answeredRequestId &&
+          e.outcome === 'answered' &&
+          e.promptTokens === 2 &&
+          e.completionTokens === 4 &&
+          e.cacheReadTokens === null,
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.outcome === 'warmup' && e.promptTokens === 2)).toBe(true);
+    const clientAcceptEvent = events.find(
+      (e) => e.requestId === answeredRequestId && e.outcome === 'accepted_full',
+    );
+    expect(clientAcceptEvent?.promptTokens).toBeNull();
+    expect(clientAcceptEvent?.completionTokens).toBeNull();
+    expect(clientAcceptEvent?.cacheReadTokens).toBeNull();
+  });
+
+  it('PA-308: captures OpenAI completions/chat, Anthropic cache normalization, Gemini usageMetadata (incl. thoughts), missing vs zero usage, and estimatedCostUsd', async () => {
+    const queue: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async () => {
+      const next = queue.shift();
+      if (!next) throw new Error('Unexpected fetch call');
+      return new Response(JSON.stringify(next), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const t = await boot({ plannerLlmFetch: mockFetch });
+
+    // 1. OpenAI-compatible priced model (completions + chat-completions)
+    const openai = await createProviderAndModel(t, {
+      label: 'OpenAI Proxy',
+      baseUrl: 'https://proxy.example/v1',
+      modelId: 'gpt-4o-mini',
+      modelLabel: 'GPT-4o mini',
+      inputPricePerMTok: 1.0,
+      outputPricePerMTok: 4.0,
+      cacheReadPricePerMTok: 0.25,
+      cacheWritePricePerMTok: 1.25,
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: openai.modelRowId, autocompleteRequestType: 'completions' },
+    });
+
+    // OpenAI completions with prompt_tokens_details.cached_tokens (inclusive convention)
+    queue.push({
+      choices: [{ text: 'all unit tests' }],
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 400 },
+      },
+    });
+    const compRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'run ', device: 'desktop' },
+    });
+    expect(compRes.statusCode).toBe(200);
+    expect(compRes.json().completion).toBe('all unit tests');
+
+    // Switch to explicit chat-completions: test Anthropic-style cache normalization
+    // input_tokens (200) + cache_read (600) + cache_creation (200) = 1000 prompt tokens
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteRequestType: 'chat' },
+    });
+    queue.push({
+      choices: [{ message: { content: 'the integration suite' } }],
+      usage: {
+        input_tokens: 200,
+        output_tokens: 50,
+        cache_read_input_tokens: 600,
+        cache_creation_input_tokens: 200,
+      },
+    });
+    // Also test OpenAI prompt_tokens smaller than cache_read (normalized to inclusive: 100 + 300 = 400)
+    queue.push({
+      choices: [{ message: { content: '   ' } }], // empty outcome still captures usage!
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        cache_read_input_tokens: 300,
+      },
+    });
+    // Also test filtered outcome captures usage
+    queue.push({
+      choices: [{ message: { content: 'unrelated continuation' } }],
+      usage: { prompt_tokens: 300, completion_tokens: 10 },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'run ', device: 'desktop' },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'run ', device: 'desktop' },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'run xyz', device: 'desktop' },
+    });
+
+    // 2. Gemini native provider (unpriced -> estimatedCostUsd must stay null)
+    const gemini = await createProviderAndModel(t, {
+      label: 'Gemini Studio',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      modelId: 'gemini-2.5-flash-lite',
+      modelLabel: 'Gemini 2.5 Flash-Lite',
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: gemini.modelRowId },
+    });
+    queue.push({
+      candidates: [{ content: { parts: [{ text: 'now please' }] } }],
+      usageMetadata: {
+        promptTokenCount: 500,
+        candidatesTokenCount: 12,
+        thoughtsTokenCount: 28,
+        cachedContentTokenCount: 350,
+      },
+    });
+    const gemRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'deploy ', device: 'desktop' },
+    });
+    expect(gemRes.statusCode).toBe(200);
+    expect(gemRes.json().completion).toBe('now please');
+
+    // 3. Provider omitting usage or returning empty `{}` leaves usageRequests = 0 (and cost = null even if priced!)
+    const noUsage = await createProviderAndModel(t, {
+      label: 'No Usage Proxy',
+      baseUrl: 'https://nousage.example/v1',
+      modelId: 'opaque-1',
+      modelLabel: 'Opaque',
+      inputPricePerMTok: 2.0,
+      outputPricePerMTok: 8.0,
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: noUsage.modelRowId, autocompleteRequestType: 'completions' },
+    });
+    queue.push({ choices: [{ text: 'first' }] });
+    queue.push({ choices: [{ text: 'second' }], usage: {} });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'do ', device: 'desktop' },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'do ', device: 'desktop' },
+    });
+
+    // 4. Provider explicitly reporting 0 tokens increments usageRequests to 1 (distinguished from omitted)
+    const zeroUsage = await createProviderAndModel(t, {
+      label: 'Zero Usage Proxy',
+      baseUrl: 'https://zero.example/v1',
+      modelId: 'zero-1',
+      modelLabel: 'Zero',
+      inputPricePerMTok: 1.0,
+      outputPricePerMTok: 2.0,
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: zeroUsage.modelRowId, autocompleteRequestType: 'completions' },
+    });
+    queue.push({ choices: [{ text: 'ok' }], usage: { prompt_tokens: 0, completion_tokens: 0 } });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'say ', device: 'desktop' },
+    });
+
+    const stats = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/stats?days=7',
+        headers: { cookie: t.cookie },
+      })
+    ).json() as AutocompleteStatsResponse;
+
+    const compRow = stats.rows.find(
+      (r) => r.modelId === openai.modelRowId && r.wireMode === 'completions',
+    )!;
+    expect(compRow.promptTokens).toBe(1000);
+    expect(compRow.completionTokens).toBe(100);
+    expect(compRow.cacheReadTokens).toBe(400);
+    expect(compRow.cacheWriteTokens).toBe(0);
+    expect(compRow.usageRequests).toBe(1);
+    // (600 * 1 + 400 * 0.25 + 100 * 4) / 1e6 = 1100 / 1e6 = 0.0011
+    expect(compRow.estimatedCostUsd).toBeCloseTo(0.0011, 8);
+
+    const chatRow = stats.rows.find(
+      (r) => r.modelId === openai.modelRowId && r.wireMode === 'chat-completions',
+    )!;
+    expect(chatRow.promptTokens).toBe(1000 + 400 + 300);
+    expect(chatRow.completionTokens).toBe(50 + 20 + 10);
+    expect(chatRow.cacheReadTokens).toBe(600 + 300);
+    expect(chatRow.cacheWriteTokens).toBe(200);
+    expect(chatRow.usageRequests).toBe(3);
+    // uncached = 1700 - 900 - 200 = 600; (600*1 + 900*0.25 + 200*1.25 + 80*4) / 1e6 = 1395 / 1e6
+    expect(chatRow.estimatedCostUsd).toBeCloseTo(0.001395, 8);
+
+    const gemRow = stats.rows.find((r) => r.modelId === gemini.modelRowId)!;
+    expect(gemRow.wireMode).toBe('gemini');
+    expect(gemRow.promptTokens).toBe(500);
+    expect(gemRow.completionTokens).toBe(40); // 12 candidates + 28 thoughts
+    expect(gemRow.cacheReadTokens).toBe(350);
+    expect(gemRow.cacheWriteTokens).toBe(0);
+    expect(gemRow.usageRequests).toBe(1);
+    expect(gemRow.estimatedCostUsd).toBeNull();
+
+    const noUsageRow = stats.rows.find((r) => r.modelId === noUsage.modelRowId)!;
+    expect(noUsageRow.requests.answered).toBe(2);
+    expect(noUsageRow.usageRequests).toBe(0);
+    expect(noUsageRow.promptTokens).toBe(0);
+    expect(noUsageRow.completionTokens).toBe(0);
+    expect(noUsageRow.estimatedCostUsd).toBeNull();
+
+    const zeroRow = stats.rows.find((r) => r.modelId === zeroUsage.modelRowId)!;
+    expect(zeroRow.usageRequests).toBe(1);
+    expect(zeroRow.promptTokens).toBe(0);
+    expect(zeroRow.completionTokens).toBe(0);
+    expect(zeroRow.estimatedCostUsd).toBe(0);
+
+    // Totals aggregate all tokens and sum priced models' estimated costs
+    expect(stats.totals.promptTokens).toBe(1000 + 1700 + 500);
+    expect(stats.totals.completionTokens).toBe(100 + 80 + 40);
+    expect(stats.totals.cacheReadTokens).toBe(400 + 900 + 350);
+    expect(stats.totals.cacheWriteTokens).toBe(200);
+    expect(stats.totals.usageRequests).toBe(6);
+    expect(stats.totals.estimatedCostUsd).toBeCloseTo(0.0011 + 0.001395, 8);
+  });
+
+  it('PA-308: sums usage on auto-mode assistant_reply retry, records probe/warmup once without inflating emptyOrErrorRate or latency, and exports JSONL without double-counting', async () => {
+    const calls: string[] = [];
+    let releaseProbe: (() => void) | null = null;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      // 1. First /completions call is the auto-probe (returns normal plain completion so mode caches as 'completions')
+      if (calls.length === 1) {
+        await probeGate;
+        return new Response(
+          JSON.stringify({
+            choices: [{ text: 'push' }],
+            usage: { prompt_tokens: 3, completion_tokens: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // 2. Subsequent /completions call returns an assistant-style reply -> triggers retry to /chat/completions
+      if (url.endsWith('/completions') && calls.length === 2) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ text: "Sure! I'd be happy to help." }],
+            usage: { prompt_tokens: 40, completion_tokens: 9 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // 3. Retry /chat/completions succeeds
+      if (url.endsWith('/chat/completions') && calls.length === 3) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'the migration script' } }],
+            usage: {
+              prompt_tokens: 110,
+              completion_tokens: 5,
+              prompt_tokens_details: { cached_tokens: 60 },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // 4. Subsequent warmup on cached chat-completions
+      if (url.endsWith('/chat/completions') && calls.length === 4) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '' } }],
+            usage: { prompt_tokens: 25, completion_tokens: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // 5. Failed warmup (500) must NOT increment error/emptyOrErrorRate
+      return new Response('boom', { status: 500 });
+    };
+
+    const t = await boot({ plannerLlmFetch: mockFetch });
+    const { modelRowId } = await createProviderAndModel(t, {
+      label: 'Auto Proxy',
+      baseUrl: 'https://auto.example/v1',
+      modelId: 'auto-1',
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: { cookie: t.cookie },
+      payload: { autocompleteModelId: modelRowId, autocompleteRequestType: 'auto' },
+    });
+
+    // Fire two concurrent warmups while probe is in flight -> probe must be recorded ONCE
+    const w1 = t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: '', warmup: true },
+    });
+    const w2 = t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: '', warmup: true },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    releaseProbe!();
+    const [warm1, warm2] = await Promise.all([w1, w2]);
+    expect(warm1.statusCode).toBe(200);
+    expect(warm2.statusCode).toBe(200);
+    expect(calls).toHaveLength(1);
+
+    // Warmup-only completions row: warmup=1, tokens=3/1, rates & latency null, total=0, shown=0
+    let stats = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/stats?days=7',
+        headers: { cookie: t.cookie },
+      })
+    ).json() as AutocompleteStatsResponse;
+    const probeRow = stats.rows.find((r) => r.modelId === modelRowId && r.wireMode === 'completions')!;
+    expect(probeRow.requests.warmup).toBe(1);
+    expect(probeRow.requests.total).toBe(0);
+    expect(probeRow.requests.emptyOrErrorRate).toBeNull();
+    expect(probeRow.shown).toBe(0);
+    expect(probeRow.latencyP50Ms).toBeNull();
+    expect(probeRow.promptTokens).toBe(3);
+    expect(probeRow.completionTokens).toBe(1);
+    expect(probeRow.usageRequests).toBe(1);
+
+    // Real request: /completions returns assistant_reply (40/9), retries on /chat/completions (110/5, 60 cached)
+    const retryRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: 'run ', device: 'desktop' },
+    });
+    expect(retryRes.statusCode).toBe(200);
+    expect(retryRes.json().completion).toBe('the migration script');
+    expect(retryRes.json().wireMode).toBe('chat-completions');
+    const retryRequestId = retryRes.json().requestId as string;
+
+    // Warmup on chat-completions (25/1) + failing warmup (500)
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: '', warmup: true },
+    });
+    await t.app.inject({
+      method: 'POST',
+      url: '/api/complete',
+      headers: { cookie: t.cookie },
+      payload: { text: '', warmup: true },
+    });
+
+    stats = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/stats?days=7',
+        headers: { cookie: t.cookie },
+      })
+    ).json() as AutocompleteStatsResponse;
+
+    const chatRow = stats.rows.find(
+      (r) => r.modelId === modelRowId && r.wireMode === 'chat-completions',
+    )!;
+    // answered=1 (NOT 2), warmup=1 (500 warmup did not record error), emptyOrErrorRate=0
+    expect(chatRow.requests).toMatchObject({
+      total: 1,
+      answered: 1,
+      error: 0,
+      timeout: 0,
+      warmup: 1,
+      emptyOrErrorRate: 0,
+    });
+    expect(chatRow.promptTokens).toBe(40 + 110 + 25);
+    expect(chatRow.completionTokens).toBe(9 + 5 + 1);
+    expect(chatRow.cacheReadTokens).toBe(60);
+    // 2 upstream calls in retry + 1 chat warmup = 3
+    expect(chatRow.usageRequests).toBe(3);
+
+    // JSONL export: every line validates against AutocompleteEventLogEntry, answered row has summed tokens
+    const eventsBody = (
+      await t.app.inject({
+        method: 'GET',
+        url: '/api/autocomplete/events',
+        headers: { cookie: t.cookie },
+      })
+    ).body;
+    const events = eventsBody
+      .trim()
+      .split('\n')
+      .map((line) => AutocompleteEventLogEntry.parse(JSON.parse(line)));
+    const answeredEvents = events.filter((e) => e.requestId === retryRequestId);
+    expect(answeredEvents).toHaveLength(1);
+    expect(answeredEvents[0]).toMatchObject({
+      outcome: 'answered',
+      wireMode: 'chat-completions',
+      promptTokens: 150,
+      completionTokens: 14,
+      cacheReadTokens: 60,
+    });
+    // Warmup events also exported with token counts
+    expect(events.filter((e) => e.outcome === 'warmup')).toHaveLength(2);
+  });
+
+  it('PA-308: strips/ignores client-supplied token fields on POST /api/autocomplete/metrics and direct recordClientBatch calls', async () => {
+    const t = await boot();
+    const { modelRowId } = await createProviderAndModel(t);
+    const now = Date.now();
+
+    const postRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now,
+            requestId: 'forged-req',
+            source: 'model',
+            modelId: modelRowId,
+            wireMode: 'chat-completions',
+            device: 'desktop',
+            contextLevel: 'basic',
+            outcome: 'accepted_full',
+            suggestionChars: 10,
+            suggestionWords: 2,
+            typedPrefixChars: 4,
+            acceptedChars: 10,
+            promptTokens: 999_999,
+            completionTokens: 888_888,
+            cacheReadTokens: 777_777,
+            cacheWriteTokens: 666_666,
+            usageRequests: 500,
+            prompt_tokens: 123_456,
+            usage: { promptTokens: 42_000, completionTokens: 9_000 },
+          },
+        ],
+      },
+    });
+    expect(postRes.statusCode).toBe(200);
+
+    // Client also cannot submit server-only 'warmup' outcome
+    const forgedOutcome = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now,
+            source: 'model',
+            device: 'desktop',
+            outcome: 'warmup',
+          },
+        ],
+      },
+    });
+    expect(forgedOutcome.statusCode).toBe(400);
+
+    // Direct store call with extra properties also writes 0 / null
+    t.context.autocompleteMetrics.recordClientBatch([
+      {
+        ts: now - 100,
+        source: 'model',
+        modelId: modelRowId,
+        wireMode: 'chat-completions',
+        device: 'desktop',
+        contextLevel: 'basic',
+        outcome: 'shown',
+        suggestionChars: 5,
+        suggestionWords: 1,
+        typedPrefixChars: 2,
+        acceptedChars: 0,
+        typedThroughChars: 0,
+        promptTokens: 55_555,
+        completionTokens: 44_444,
+      } as AutocompleteMetricEventInput,
+    ]);
+
+    const stats = t.context.autocompleteMetrics.getStats(7, now);
+    const row = stats.rows.find((r) => r.modelId === modelRowId)!;
+    expect(row.promptTokens).toBe(0);
+    expect(row.completionTokens).toBe(0);
+    expect(row.cacheReadTokens).toBe(0);
+    expect(row.cacheWriteTokens).toBe(0);
+    expect(row.usageRequests).toBe(0);
+    expect(row.requests.warmup).toBe(0);
+    expect(row.estimatedCostUsd).toBeNull();
+    expect(stats.totals.promptTokens).toBe(0);
+    expect(stats.totals.estimatedCostUsd).toBeNull();
+
+    const events = t.context.autocompleteMetrics.listEvents();
+    expect(events.every((e) => e.promptTokens === null && e.completionTokens === null && e.cacheReadTokens === null)).toBe(true);
+  });
+
+  it('PA-308: migrates existing pre-PA-308 DB (both schema_version migration and idempotent PRAGMA repair) preserving existing rows', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ac-mig-'));
+    try {
+      for (const mode of ['version_step', 'same_version_probe'] as const) {
+        const dbPath = path.join(dir, `${mode}.db`);
+        const initial = openDatabase(dbPath);
+        const version = (initial.prepare('SELECT version FROM schema_version').get() as { version: number }).version;
+        const today = utcDayString(Date.now());
+        // Recreate pre-PA-308 tables and seed legacy rows
+        initial.exec('DROP TABLE autocomplete_metrics; DROP TABLE autocomplete_events;');
+        initial.exec(AUTOCOMPLETE_METRICS_DDL);
+        initial.exec(AUTOCOMPLETE_EVENTS_DDL);
+        initial
+          .prepare(
+            `INSERT INTO autocomplete_metrics (day, source, model_id, wire_mode, device, context_level, shown, req_answered)
+             VALUES (?, 'model', 'legacy-m', 'completions', 'desktop', 'basic', 5, 7)`,
+          )
+          .run(today);
+        initial
+          .prepare(
+            `INSERT INTO autocomplete_events (ts, source, device, context_level, outcome)
+             VALUES (?, 'history', 'desktop', 'basic', 'shown')`,
+          )
+          .run(Date.now());
+        if (mode === 'version_step') {
+          initial.prepare('UPDATE schema_version SET version = ?').run(version - 1);
+        }
+        initial.close();
+
+        const migrated = openDatabase(dbPath);
+        const metricCols = (
+          migrated.prepare('PRAGMA table_info(autocomplete_metrics)').all() as Array<{ name: string }>
+        ).map((c) => c.name);
+        for (const col of [
+          'prompt_tokens',
+          'completion_tokens',
+          'cache_read_tokens',
+          'cache_write_tokens',
+          'usage_requests',
+          'req_warmup',
+        ]) {
+          expect(metricCols).toContain(col);
+        }
+        const eventCols = (
+          migrated.prepare('PRAGMA table_info(autocomplete_events)').all() as Array<{ name: string }>
+        ).map((c) => c.name);
+        for (const col of ['prompt_tokens', 'completion_tokens', 'cache_read_tokens']) {
+          expect(eventCols).toContain(col);
+        }
+
+        const store = new AutocompleteMetricsStore(migrated);
+        const before = store.getStats(7);
+        const legacyRow = before.rows.find((r) => r.modelId === 'legacy-m')!;
+        expect(legacyRow.shown).toBe(5);
+        expect(legacyRow.requests.answered).toBe(7);
+        expect(legacyRow.requests.warmup).toBe(0);
+        expect(legacyRow.promptTokens).toBe(0);
+        expect(legacyRow.completionTokens).toBe(0);
+        expect(legacyRow.usageRequests).toBe(0);
+        expect(legacyRow.estimatedCostUsd).toBeNull();
+
+        const legacyEvents = store.listEvents();
+        expect(legacyEvents).toHaveLength(1);
+        expect(legacyEvents[0]!.promptTokens).toBeNull();
+
+        // Subsequent upsert adds token counts onto the migrated legacy row
+        store.recordServerRequest({
+          requestId: 'post-mig',
+          modelId: 'legacy-m',
+          wireMode: 'completions',
+          device: 'desktop',
+          contextLevel: 'basic',
+          outcome: 'answered',
+          latencyMs: 80,
+          typedPrefixChars: 4,
+          usage: { promptTokens: 120, completionTokens: 15, cacheReadTokens: 30, cacheWriteTokens: 5 },
+        });
+        const after = store.getStats(7).rows.find((r) => r.modelId === 'legacy-m')!;
+        expect(after.requests.answered).toBe(8);
+        expect(after.promptTokens).toBe(120);
+        expect(after.completionTokens).toBe(15);
+        expect(after.cacheReadTokens).toBe(30);
+        expect(after.cacheWriteTokens).toBe(5);
+        expect(after.usageRequests).toBe(1);
+        migrated.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

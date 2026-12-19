@@ -11,6 +11,7 @@ import {
   type PromptVocabularyResponse,
 } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
+import type { PlannerLlmUsage } from '../planner/llm-client.js';
 import {
   AutocompleteTransport,
   type AutocompleteEffectiveStatus,
@@ -423,12 +424,19 @@ export class PromptAutocompleteService {
         suggestionChars?: number;
         suggestionWords?: number;
         suggestionText?: string | null;
+        usage?: PlannerLlmUsage | null;
+        usageRequests?: number;
       },
     ): void => {
-      if (isWarmup || !requestId || !this.opts.metrics) return;
+      if (!this.opts.metrics) return;
+      // PA-308: Warmup requests only record `warmup` (token spend + req_warmup),
+      // never `error`/`timeout`, so they cannot inflate `emptyOrErrorRate`.
+      if (isWarmup && outcome !== 'warmup') return;
+      const metricRequestId = requestId ?? (outcome === 'warmup' ? crypto.randomUUID() : null);
+      if (!metricRequestId) return;
       try {
         this.opts.metrics.recordServerRequest({
-          requestId,
+          requestId: metricRequestId,
           modelId: meta.modelId,
           wireMode: meta.wireMode,
           device,
@@ -440,6 +448,8 @@ export class PromptAutocompleteService {
           ...(meta.suggestionWords !== undefined ? { suggestionWords: meta.suggestionWords } : {}),
           typedText,
           ...(meta.suggestionText !== undefined ? { suggestionText: meta.suggestionText } : {}),
+          ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+          ...(meta.usageRequests !== undefined ? { usageRequests: meta.usageRequests } : {}),
         });
       } catch {
         // Metrics failures must never affect completion responses or typing.
@@ -506,6 +516,20 @@ export class PromptAutocompleteService {
       isWarmup,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
       target: resolved,
+      onProbeResult: (probe) => {
+        if (!this.opts.metrics) return;
+        this.opts.metrics.recordServerRequest({
+          requestId: crypto.randomUUID(),
+          modelId: resolved.model.id,
+          wireMode: probe.wireMode,
+          device,
+          contextLevel,
+          outcome: 'warmup',
+          latencyMs: probe.latencyMs,
+          typedPrefixChars: 0,
+          usage: probe.usage,
+        });
+      },
     });
 
     if (!gen.ok) {
@@ -514,6 +538,8 @@ export class PromptAutocompleteService {
         modelId: resolved.model.id,
         wireMode: gen.wireMode,
         latencyMs: gen.latencyMs,
+        ...(gen.usage !== undefined ? { usage: gen.usage } : {}),
+        ...(gen.usageRequests !== undefined ? { usageRequests: gen.usageRequests } : {}),
       });
       return isWarmup
         ? { ...empty, contextLevel }
@@ -521,6 +547,15 @@ export class PromptAutocompleteService {
     }
 
     if (isWarmup) {
+      if (!gen.warmupProbeOnly) {
+        recordMetric('warmup', {
+          modelId: resolved.model.id,
+          wireMode: gen.wireMode,
+          latencyMs: gen.latencyMs,
+          usage: gen.usage,
+          usageRequests: gen.usageRequests,
+        });
+      }
       return { completion: '', latencyMs: gen.latencyMs, wireMode: gen.wireMode, contextLevel };
     }
 
@@ -542,6 +577,8 @@ export class PromptAutocompleteService {
       modelId: resolved.model.id,
       wireMode: gen.wireMode,
       latencyMs: gen.latencyMs,
+      usage: gen.usage,
+      usageRequests: gen.usageRequests,
       ...(extracted.reason === 'answered'
         ? {
             suggestionChars: extracted.completion.length,

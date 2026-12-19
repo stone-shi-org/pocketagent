@@ -16,6 +16,8 @@ import {
   type PlannerSettingsSnapshot,
 } from '../planner/store.js';
 import { geminiV1BetaUrl, stripGeminiModelPrefix } from '../planner/gemini-api.js';
+import { parseGeminiUsageMetadata } from '../planner/gemini-common.js';
+import { parseUsage, type PlannerLlmUsage } from '../planner/llm-client.js';
 
 const PROBE_MAX_TOKENS = 8;
 const DEFAULT_COMPLETION_TIMEOUT_MS = 5_000;
@@ -182,17 +184,50 @@ function isCompletionsUnsupportedStatus(status: number): boolean {
   return status === 404 || status === 405 || status === 501 || status === 400 || status === 422;
 }
 
-function readPromptTokensFromJson(json: unknown): number | null {
+function readUsageFromJson(json: unknown): PlannerLlmUsage | null {
   if (!json || typeof json !== 'object') return null;
-  const usage = (json as { usage?: { prompt_tokens?: unknown; input_tokens?: unknown } }).usage;
-  if (!usage || typeof usage !== 'object') return null;
-  if (typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens)) {
-    return usage.prompt_tokens;
-  }
-  if (typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)) {
-    return usage.input_tokens;
-  }
-  return null;
+  const raw = (json as { usage?: unknown }).usage;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  const details =
+    u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object'
+      ? (u.prompt_tokens_details as Record<string, unknown>)
+      : null;
+  // Require at least one finite non-negative token counter so an empty `{}`
+  // or `{ prompt_tokens: null }` placeholder does not bump `usage_requests`.
+  const hasAnyTokenField = [
+    u.prompt_tokens,
+    u.input_tokens,
+    u.completion_tokens,
+    u.output_tokens,
+    u.cache_read_input_tokens,
+    u.cache_creation_input_tokens,
+    details?.cached_tokens,
+    details?.cache_write_tokens,
+  ].some((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (!hasAnyTokenField) return null;
+  return parseUsage(raw);
+}
+
+function addNullableTokens(
+  a: number | null | undefined,
+  b: number | null | undefined,
+): number | null {
+  const hasA = a !== null && a !== undefined;
+  const hasB = b !== null && b !== undefined;
+  if (!hasA && !hasB) return null;
+  return (hasA ? a : 0) + (hasB ? b : 0);
+}
+
+function sumUsage(a: PlannerLlmUsage | null, b: PlannerLlmUsage | null): PlannerLlmUsage | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    cacheReadTokens: addNullableTokens(a.cacheReadTokens, b.cacheReadTokens),
+    cacheWriteTokens: addNullableTokens(a.cacheWriteTokens, b.cacheWriteTokens),
+  };
 }
 
 export type ResolvedAutocompleteModel = NonNullable<ReturnType<typeof readPlannerModelById>>;
@@ -259,6 +294,16 @@ export interface AutocompleteGenerateInput {
   signal?: AbortSignal;
   /** Pre-resolved target from `resolveTarget()` so callers need not re-read/decrypt twice. */
   target?: ResolvedAutocompleteTarget;
+  /**
+   * PA-308: Invoked once inside a deduplicated auto-probe flight when the probe
+   * returns an HTTP 200 payload, so concurrent callers sharing the probe never
+   * double-count probe tokens.
+   */
+  onProbeResult?: (probe: {
+    wireMode: 'completions';
+    latencyMs: number;
+    usage: PlannerLlmUsage | null;
+  }) => void;
 }
 
 export type AutocompleteGenerateResult =
@@ -268,6 +313,10 @@ export type AutocompleteGenerateResult =
       latencyMs: number;
       wireMode: PromptCompletionWireMode;
       model: ResolvedAutocompleteModel;
+      /** PA-308: Normalized upstream token usage (summed across auto-mode retry calls). */
+      usage: PlannerLlmUsage | null;
+      /** PA-308: Number of upstream calls that returned a usage payload (0, 1, or 2). */
+      usageRequests: number;
       /** True when a warm-up call completed during the initial plain-completion probe. */
       warmupProbeOnly?: boolean;
     }
@@ -277,6 +326,9 @@ export type AutocompleteGenerateResult =
       model: ResolvedAutocompleteModel | null;
       wireMode: PromptCompletionWireMode | null;
       latencyMs: number | null;
+      /** PA-308: Partial usage from an earlier upstream call before a retry failed. */
+      usage?: PlannerLlmUsage | null;
+      usageRequests?: number;
       status?: number;
       errorCode?: string;
     };
@@ -523,7 +575,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -563,14 +615,14 @@ export class AutocompleteTransport {
     } catch {
       return { ok: false, status: res.status, fallback: true, errorCode: 'invalid_json' };
     }
-    const promptTokens = readPromptTokensFromJson(json);
+    const usage = readUsageFromJson(json);
     const choice = (json as { choices?: Array<{ text?: unknown; message?: { content?: unknown } }> })
       ?.choices?.[0];
     if (typeof choice?.text === 'string') {
-      return { ok: true, text: choice.text, promptTokens, latencyMs };
+      return { ok: true, text: choice.text, usage, latencyMs };
     }
     if (typeof choice?.message?.content === 'string') {
-      return { ok: true, text: choice.message.content, promptTokens, latencyMs };
+      return { ok: true, text: choice.message.content, usage, latencyMs };
     }
     return { ok: false, status: res.status, fallback: true, errorCode: 'missing_choices' };
   }
@@ -588,7 +640,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -626,6 +678,7 @@ export class AutocompleteTransport {
     } catch {
       return { ok: false, status: res.status, errorCode: 'invalid_json' };
     }
+    const usage = readUsageFromJson(json);
     const choice = (json as { choices?: Array<{ message?: { content?: unknown }; text?: unknown }> })
       ?.choices?.[0];
     const text =
@@ -634,7 +687,7 @@ export class AutocompleteTransport {
         : typeof choice?.text === 'string'
           ? choice.text
           : '';
-    return { ok: true, text, latencyMs };
+    return { ok: true, text, usage, latencyMs };
   }
 
   private async postGeminiGenerateContent(opts: {
@@ -651,7 +704,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const fetchImpl = this.opts.fetchImpl ?? fetch;
@@ -736,7 +789,8 @@ export class AutocompleteTransport {
         }
       }
     }
-    return { ok: true, text: textChunks.join(''), latencyMs };
+    const usage = parseGeminiUsageMetadata((json as { usageMetadata?: unknown })?.usageMetadata);
+    return { ok: true, text: textChunks.join(''), usage, latencyMs };
   }
 
   private async callGeminiWithThinkingFallback(opts: {
@@ -753,7 +807,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const initialMode = this.getParamFlags(opts.cacheKey).geminiThinkingMode;
@@ -814,7 +868,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; promptTokens: number | null; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string; fallback?: boolean }
   > {
     let sendCachePrompt = this.getParamFlags(opts.cacheKey).sendCachePrompt;
@@ -848,7 +902,7 @@ export class AutocompleteTransport {
     signal: AbortSignal;
     wasTimedOut: () => boolean;
   }): Promise<
-    | { ok: true; text: string; latencyMs: number }
+    | { ok: true; text: string; usage: PlannerLlmUsage | null; latencyMs: number }
     | { ok: false; status?: number; bodyText?: string; errorCode?: string }
   > {
     const sendReasoningEffort = this.getParamFlags(opts.cacheKey).sendReasoningEffort;
@@ -877,6 +931,11 @@ export class AutocompleteTransport {
     modelId: string;
     timeoutMs: number;
     signal?: AbortSignal;
+    onProbeResult?: (probe: {
+      wireMode: 'completions';
+      latencyMs: number;
+      usage: PlannerLlmUsage | null;
+    }) => void;
   }): Promise<ProbeOutcome> {
     const cached = this.getAutoProbe(opts.cacheKey);
     if (cached) {
@@ -910,7 +969,18 @@ export class AutocompleteTransport {
             wasTimedOut: () => timedOut,
           });
           if (res.ok) {
-            if (isPromptTokensSuspiciouslyHigh(AUTOCOMPLETE_PROBE_PROMPT, res.promptTokens)) {
+            // PA-308: Notify once inside the deduplicated flight so concurrent callers
+            // sharing this probe never double-count tokens.
+            try {
+              opts.onProbeResult?.({
+                wireMode: 'completions',
+                latencyMs: res.latencyMs,
+                usage: res.usage,
+              });
+            } catch {
+              // Metrics failures must never affect completion responses or typing.
+            }
+            if (isPromptTokensSuspiciouslyHigh(AUTOCOMPLETE_PROBE_PROMPT, res.usage?.promptTokens)) {
               this.setAutoProbe(opts.cacheKey, 'chat-completions', 'rewritten_to_chat');
               return {
                 ok: true,
@@ -1061,7 +1131,11 @@ export class AutocompleteTransport {
     const fail = (
       failedWireMode: PromptCompletionWireMode,
       meta: { status?: number; errorCode?: string },
+      partialUsage?: PlannerLlmUsage | null,
+      partialUsageRequests?: number,
     ): AutocompleteGenerateResult => {
+      // Client-aborted requests (`AbortController`) have no upstream `usage`
+      // response; reported token totals are therefore a lower bound for cloud APIs.
       if (input.signal?.aborted) {
         return { ok: false, reason: 'aborted', model, wireMode: null, latencyMs: null };
       }
@@ -1079,6 +1153,8 @@ export class AutocompleteTransport {
         model,
         wireMode: failedWireMode,
         latencyMs: Math.max(0, Date.now() - requestStartedAt),
+        ...(partialUsage !== undefined ? { usage: partialUsage } : {}),
+        ...(partialUsageRequests !== undefined ? { usageRequests: partialUsageRequests } : {}),
         ...(meta.status !== undefined ? { status: meta.status } : {}),
         ...(meta.errorCode !== undefined ? { errorCode: meta.errorCode } : {}),
       };
@@ -1088,6 +1164,8 @@ export class AutocompleteTransport {
       let wireMode: PromptCompletionWireMode;
       let rawText = '';
       let latencyMs = 0;
+      let usage: PlannerLlmUsage | null = null;
+      let usageRequests = 0;
 
       if (provider.kind === 'gemini') {
         wireMode = 'gemini';
@@ -1108,6 +1186,8 @@ export class AutocompleteTransport {
         if (!geminiRes.ok) return fail('gemini', geminiRes);
         rawText = geminiRes.text;
         latencyMs = geminiRes.latencyMs;
+        usage = geminiRes.usage;
+        usageRequests = geminiRes.usage ? 1 : 0;
       } else if (requestType === 'completions') {
         wireMode = 'completions';
         const res = await this.callCompletionsWithParamFallback({
@@ -1125,6 +1205,8 @@ export class AutocompleteTransport {
         if (!res.ok) return fail('completions', res);
         rawText = res.text;
         latencyMs = res.latencyMs;
+        usage = res.usage;
+        usageRequests = res.usage ? 1 : 0;
       } else if (requestType === 'chat') {
         wireMode = 'chat-completions';
         const chatRes = await this.callChatWithParamFallback({
@@ -1143,6 +1225,8 @@ export class AutocompleteTransport {
         if (!chatRes.ok) return fail('chat-completions', chatRes);
         rawText = chatRes.text;
         latencyMs = chatRes.latencyMs;
+        usage = chatRes.usage;
+        usageRequests = chatRes.usage ? 1 : 0;
       } else {
         const cached = this.getAutoProbe(cacheKey);
         if (!cached) {
@@ -1153,6 +1237,7 @@ export class AutocompleteTransport {
             modelId: model.modelId,
             timeoutMs,
             signal: controller.signal,
+            ...(input.onProbeResult ? { onProbeResult: input.onProbeResult } : {}),
           });
           if (!probe.ok) return fail('completions', probe);
           if (isWarmup && probe.mode === 'completions') {
@@ -1164,6 +1249,8 @@ export class AutocompleteTransport {
               latencyMs: probe.latencyMs,
               wireMode: 'completions',
               model,
+              usage: null,
+              usageRequests: 0,
               warmupProbeOnly: true,
             };
           }
@@ -1186,7 +1273,11 @@ export class AutocompleteTransport {
             wasTimedOut: () => timedOut,
           });
           if (res.ok) {
+            usage = res.usage;
+            usageRequests = res.usage ? 1 : 0;
             if (!isWarmup && isAssistantStyleReply(res.text)) {
+              // PA-245 / PA-308: Sum usage from both calls so the first call's
+              // tokens are not dropped when flipping from plain to chat.
               this.setAutoProbe(cacheKey, 'chat-completions', 'assistant_reply');
               wireMode = 'chat-completions';
               const chatRes = await this.callChatWithParamFallback({
@@ -1202,9 +1293,11 @@ export class AutocompleteTransport {
                 signal: controller.signal,
                 wasTimedOut: () => timedOut,
               });
-              if (!chatRes.ok) return fail('chat-completions', chatRes);
+              if (!chatRes.ok) return fail('chat-completions', chatRes, usage, usageRequests);
               rawText = chatRes.text;
               latencyMs = chatRes.latencyMs;
+              usage = sumUsage(usage, chatRes.usage);
+              usageRequests += chatRes.usage ? 1 : 0;
             } else {
               rawText = res.text;
               latencyMs = res.latencyMs;
@@ -1230,6 +1323,8 @@ export class AutocompleteTransport {
             if (!chatRes.ok) return fail('chat-completions', chatRes);
             rawText = chatRes.text;
             latencyMs = chatRes.latencyMs;
+            usage = chatRes.usage;
+            usageRequests = chatRes.usage ? 1 : 0;
           } else {
             return fail('completions', res);
           }
@@ -1250,6 +1345,8 @@ export class AutocompleteTransport {
           if (!chatRes.ok) return fail('chat-completions', chatRes);
           rawText = chatRes.text;
           latencyMs = chatRes.latencyMs;
+          usage = chatRes.usage;
+          usageRequests = chatRes.usage ? 1 : 0;
         }
       }
 
@@ -1257,7 +1354,7 @@ export class AutocompleteTransport {
       if (isWarmup) {
         writePlannerAutocompleteModelLatencyMs(this.opts.db, latencyMs);
       }
-      return { ok: true, text: rawText, latencyMs, wireMode, model };
+      return { ok: true, text: rawText, latencyMs, wireMode, model, usage, usageRequests };
     } finally {
       clearTimeout(timer);
       if (input.signal) {

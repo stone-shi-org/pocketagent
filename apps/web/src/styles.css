@@ -10006,6 +10006,17 @@ button.chat-rate-limit-badge {
   color: var(--text-dim);
 }
 
+.autocomplete-metrics-table tfoot td {
+  font-weight: 600;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: none;
+  background: var(--bg-elev-2);
+}
+
+.autocomplete-metrics-table tfoot .autocomplete-metrics-source-meta {
+  font-weight: 400;
+}
+
 .autocomplete-log-text-row {
   margin-top: 10px;
   padding-top: 10px;
