@@ -1017,7 +1017,15 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     if (!info) {
       return reply.code(404).send({ error: { code: 'not_found', message: 'No such session.' } });
     }
-    return reply.send(info);
+    const git = await projects.gitInfoForCwd(info.cwd);
+    if (!git) return reply.send(info);
+    return reply.send({
+      ...info,
+      gitBranch: git.gitBranch,
+      gitStatus: git.gitStatus,
+      gitCommit: git.gitCommit,
+      worktreeName: git.worktreeName,
+    });
   });
 
   app.post<{ Params: { id: string } }>('/api/sessions/:id/continue-after-limit', async (request, reply) => {

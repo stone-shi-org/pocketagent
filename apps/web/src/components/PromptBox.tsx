@@ -11,10 +11,8 @@ import {
 } from 'react';
 import {
   appendNoteContextToPrompt,
-  isAutoApprovingAgentMode,
   isNoContextSlashCommand,
   LIMITS,
-  type AgentModeInfo,
   type AutocompleteContextLevel,
   type CoderPadStatusSummary,
   type DetectedBrowserQuestion,
@@ -43,7 +41,7 @@ import {
 import { buildEffectiveNotePromptContext, type ActiveNoteContext } from '../notes/note-context.js';
 import { CoderPadContextChip, PendingFileChips, PendingNoteContextChips } from './FileChips.js';
 import { DetectedQuestionChips } from './DetectedQuestionChips.js';
-import { resolveCurrentMode, resolveCurrentModel } from '../agent/transcript.js';
+import { resolveCurrentModel } from '../agent/transcript.js';
 import { getVoiceDirectSendPref } from '../agent/voice-prefs.js';
 import type { RecordedUtterance } from '../audio/capture.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -385,15 +383,6 @@ interface Props {
   effort?: EffortLevel | null;
   /** Switch effort level. Same next-prompt timing as `onSetModel`. */
   onSetEffort?: (effort: EffortLevel | null) => void;
-  /**
-   * PA-184: operating modes this agent advertises (`default`, `plan`,
-   * `accept-edits`, `auto`). Undefined/empty hides the mode picker.
-   */
-  modes?: AgentModeInfo[];
-  /** Currently active mode id, if known yet. */
-  currentMode?: string | null;
-  /** Switch the session's operating mode live without respawning. */
-  onSetMode?: (mode: string) => void;
   /**
    * PA-113: Whether reasoning/thinking is enabled.
    */
@@ -805,9 +794,6 @@ export function PromptBox({
   onSetModel,
   effort = null,
   onSetEffort,
-  modes = [],
-  currentMode = null,
-  onSetMode,
   thinking = true,
   onToggleThinking,
   busy = false,
@@ -1305,9 +1291,6 @@ export function PromptBox({
   // immediately reopen it, a no-op that looks like the picker is stuck).
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const modelChipRef = useRef<HTMLButtonElement>(null);
-  const [modePickerOpen, setModePickerOpen] = useState(false);
-  const modePickerRef = useRef<HTMLDivElement>(null);
-  const modeChipRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     try {
@@ -1558,11 +1541,10 @@ export function PromptBox({
   // (the chip button, a picker row, or nothing) — the textarea's own
   // `onKeyDown` only ever saw Escape while the textarea itself was focused.
   useEffect(() => {
-    if (!modelPickerOpen && !modePickerOpen && !historyPickerOpen) return;
+    if (!modelPickerOpen && !historyPickerOpen) return;
     function onKeyDown(event: globalThis.KeyboardEvent): void {
       if (event.key === 'Escape') {
         setModelPickerOpen(false);
-        setModePickerOpen(false);
         setHistoryPickerOpen(false);
       }
     }
@@ -1574,13 +1556,6 @@ export function PromptBox({
         !modelChipRef.current?.contains(target)
       ) {
         setModelPickerOpen(false);
-      }
-      if (
-        modePickerOpen &&
-        !modePickerRef.current?.contains(target) &&
-        !modeChipRef.current?.contains(target)
-      ) {
-        setModePickerOpen(false);
       }
       if (
         historyPickerOpen &&
@@ -1596,7 +1571,7 @@ export function PromptBox({
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [modelPickerOpen, modePickerOpen, historyPickerOpen]);
+  }, [modelPickerOpen, historyPickerOpen]);
 
   useEffect(() => {
     if (disabled || isVoiceRecording || isTranscribing) {
@@ -1902,11 +1877,6 @@ export function PromptBox({
     setModelPickerOpen(false);
   }
 
-  function pickMode(mode: AgentModeInfo): void {
-    onSetMode?.(mode.id);
-    setModePickerOpen(false);
-  }
-
   /**
    * Inserts a completion suffix (`remainder` or next word) using
    * `execCommand('insertText')` so the browser's native Ctrl+Z undo stack
@@ -1931,7 +1901,6 @@ export function PromptBox({
     }
     setCompletionDismissedForText(null);
     setModelPickerOpen(false);
-    setModePickerOpen(false);
     setHistoryPickerOpen(false);
     historyIndexRef.current = -1;
 
@@ -1974,7 +1943,6 @@ export function PromptBox({
 
   function toggleHistoryPicker(): void {
     setModelPickerOpen(false);
-    setModePickerOpen(false);
     setMicPickerOpen(false);
     setHistoryPickerOpen((wasOpen) => {
       const next = !wasOpen;
@@ -2038,14 +2006,9 @@ export function PromptBox({
   const currentModelInfo = resolveCurrentModel(models, currentModel);
   const currentModelLabel = currentModelInfo?.displayName ?? null;
   const effortLevels = currentModelInfo?.supportsEffort ? currentModelInfo.supportedEffortLevels : [];
-  const currentModeInfo = resolveCurrentMode(modes, currentMode);
-  const currentModeLabel = currentModeInfo?.name ?? currentMode ?? null;
-  const currentModeId = currentModeInfo?.id ?? currentMode ?? null;
-  const currentModeAutoApproves = isAutoApprovingAgentMode(currentModeId);
   // The slash picker is text-triggered and spans the full width; showing both
   // at once would overlap it, so a `/` in progress wins.
   const modelPickerVisible = modelPickerOpen && !pickerOpen && !mentionOpen && models.length > 0;
-  const modePickerVisible = modePickerOpen && !pickerOpen && !mentionOpen && modes.length > 0;
   const filteredHistory = useMemo(
     () => (historyPickerOpen ? filterPromptHistory(historyEntries, historyQuery) : []),
     [historyPickerOpen, historyEntries, historyQuery],
@@ -2292,36 +2255,6 @@ export function PromptBox({
               );
             })
           )}
-        </div>
-      )}
-      {modePickerVisible && (
-        <div className="model-picker mode-picker" role="listbox" aria-label="Agent modes" ref={modePickerRef}>
-          {modes.map((mode) => {
-            const isCurrent = mode.id === currentModeId;
-            const autoApproves = isAutoApprovingAgentMode(mode.id);
-            return (
-              <button
-                key={mode.id}
-                type="button"
-                role="option"
-                aria-selected={isCurrent}
-                className={isCurrent ? 'active' : ''}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  pickMode(mode);
-                }}
-              >
-                <span className="model-row">
-                  <span className="mode-name-group">
-                    <span className="model-name">{mode.name}</span>
-                    {autoApproves && <span className="mode-auto-tag">Auto-approves</span>}
-                  </span>
-                  {isCurrent && <Icon name="check" size={14} />}
-                </span>
-                {mode.description && <span className="model-desc">{mode.description}</span>}
-              </button>
-            );
-          })}
         </div>
       )}
       {modelPickerVisible && (
@@ -2593,7 +2526,6 @@ export function PromptBox({
                 }
                 setCompletionDismissedForText(null);
                 setModelPickerOpen(false);
-                setModePickerOpen(false);
                 setHistoryPickerOpen(false);
                 historyIndexRef.current = -1;
               }}
@@ -2844,31 +2776,11 @@ export function PromptBox({
           </div>
         ) : (
           <div className="promptbar-tools-right">
-            {modes.length > 0 && (
-              <button
-                type="button"
-                className={`mode-chip${currentModeAutoApproves ? ' mode-chip--warn' : currentModeId === 'plan' ? ' mode-chip--plan' : ''}`}
-                onClick={() => {
-                  setModelPickerOpen(false);
-                  setHistoryPickerOpen(false);
-                  setModePickerOpen((v) => !v);
-                }}
-                disabled={disabled}
-                aria-haspopup="listbox"
-                aria-expanded={modePickerOpen}
-                aria-label={`Mode: ${currentModeLabel ?? 'default'}. Choose a different mode.`}
-                ref={modeChipRef}
-              >
-                <span>{currentModeLabel ?? 'Default'}</span>
-                <Icon name="chevron-down" size={14} />
-              </button>
-            )}
             {models.length > 0 && (
               <button
                 type="button"
                 className={`model-chip${currentModelInfo?.imageOnly ? ' image-mode' : ''}`}
                 onClick={() => {
-                  setModePickerOpen(false);
                   setHistoryPickerOpen(false);
                   setModelPickerOpen((v) => !v);
                 }}

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1693,5 +1693,140 @@ describe('removing and hiding over HTTP', () => {
       const res = await t.app.inject({ method: 'POST', url, payload: { cwd: '/tmp' } });
       expect(res.statusCode, url).toBe(401);
     }
+  });
+});
+
+describe('PA-314 GET /api/sessions/:id optional git metadata', () => {
+  let t: TestApp;
+
+  beforeEach(async () => {
+    t = await createTestApp();
+  });
+
+  afterEach(async () => {
+    await t.cleanup();
+  });
+
+  const authHeaders = () => ({ cookie: t.cookie, origin: 'http://localhost' });
+
+  function runGit(cwd: string, args: string[]): string {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    }).trim();
+  }
+
+  function insertSessionRow(id: string, cwd: string): void {
+    t.db
+      .prepare(
+        `INSERT INTO sessions
+           (id, title, agent, command, args_json, cwd, env_keys_json, status, pid,
+            cols, rows, created_at, started_at, transport)
+         VALUES (?, ?, 'claude', '', '[]', ?, '[]', 'exited', NULL, 80, 24, 1000, 1000, 'structured')`,
+      )
+      .run(id, `Session ${id}`, cwd);
+  }
+
+  it('returns cached gitBranch, gitStatus, gitCommit, and worktreeName for git and worktree sessions without scanning unrelated projects', async () => {
+    // Set up a bare origin + main git repo + linked worktree + unrelated sibling folder.
+    const bareOrigin = path.join(t.projectDir, 'origin.git');
+    const repoDir = path.join(t.projectDir, 'my-repo');
+    const unrelatedDir = path.join(t.projectDir, 'unrelated-non-git');
+    fs.mkdirSync(bareOrigin, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+
+    runGit(bareOrigin, ['init', '--bare']);
+    runGit(repoDir, ['init', '-b', 'main']);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.worktrees/\n');
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\n');
+    runGit(repoDir, ['add', '.gitignore', 'README.md']);
+    runGit(repoDir, ['commit', '-m', 'init']);
+    runGit(repoDir, ['remote', 'add', 'origin', bareOrigin]);
+    runGit(repoDir, ['push', '-u', 'origin', 'main']);
+
+    const expectedCommit = runGit(repoDir, ['rev-parse', '--short=7', 'HEAD']);
+
+    // Create a linked git worktree with an uncommitted modification (dirty).
+    const wtDir = path.join(repoDir, '.worktrees', 'epic-pa-314');
+    runGit(repoDir, ['worktree', 'add', '-b', 'feat/header-pill', wtDir]);
+    fs.writeFileSync(path.join(wtDir, 'dirty.txt'), 'wip\n');
+
+    // Also test a subdirectory inside the main repo.
+    const subDir = path.join(repoDir, 'apps', 'web');
+    fs.mkdirSync(subDir, { recursive: true });
+
+    insertSessionRow('sess-main', repoDir);
+    insertSessionRow('sess-wt', wtDir);
+    insertSessionRow('sess-sub', subDir);
+    insertSessionRow('sess-plain', unrelatedDir);
+
+    const listProjectsSpy = vi.spyOn(t.app.pocket.projects, 'list');
+    const listWorkspacesSpy = vi.spyOn(t.app.pocket.workspaces, 'list');
+    const listConversationsSpy = vi.spyOn(t.app.pocket.conversations, 'list');
+
+    // 1. Main checkout: clean, worktreeName null.
+    const mainRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/sessions/sess-main',
+      headers: authHeaders(),
+    });
+    expect(mainRes.statusCode).toBe(200);
+    const mainBody = mainRes.json() as SessionInfo;
+    expect(mainBody.gitBranch).toBe('main');
+    expect(mainBody.gitStatus).toBe('clean');
+    expect(mainBody.gitCommit).toBe(expectedCommit);
+    expect(mainBody.worktreeName).toBeNull();
+
+    // 2. Linked worktree: dirty, worktreeName matches worktree folder basename.
+    const wtRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/sessions/sess-wt',
+      headers: authHeaders(),
+    });
+    expect(wtRes.statusCode).toBe(200);
+    const wtBody = wtRes.json() as SessionInfo;
+    expect(wtBody.gitBranch).toBe('feat/header-pill');
+    expect(wtBody.gitStatus).toBe('dirty');
+    expect(wtBody.gitCommit).toBe(expectedCommit);
+    expect(wtBody.worktreeName).toBe('epic-pa-314');
+
+    // 3. Subdirectory inside main checkout: rolls up to main repo root and reuses cached status.
+    const subRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/sessions/sess-sub',
+      headers: authHeaders(),
+    });
+    expect(subRes.statusCode).toBe(200);
+    const subBody = subRes.json() as SessionInfo;
+    expect(subBody.gitBranch).toBe('main');
+    expect(subBody.gitStatus).toBe('clean');
+    expect(subBody.gitCommit).toBe(expectedCommit);
+    expect(subBody.worktreeName).toBeNull();
+
+    // 4. Non-git directory: omits git metadata.
+    const plainRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/sessions/sess-plain',
+      headers: authHeaders(),
+    });
+    expect(plainRes.statusCode).toBe(200);
+    const plainBody = plainRes.json() as SessionInfo;
+    expect(plainBody.gitBranch).toBeUndefined();
+    expect(plainBody.gitStatus).toBeUndefined();
+    expect(plainBody.gitCommit).toBeUndefined();
+    expect(plainBody.worktreeName).toBeUndefined();
+
+    // 5. Never scans all projects, workspaces, or conversations.
+    expect(listProjectsSpy).not.toHaveBeenCalled();
+    expect(listWorkspacesSpy).not.toHaveBeenCalled();
+    expect(listConversationsSpy).not.toHaveBeenCalled();
   });
 });

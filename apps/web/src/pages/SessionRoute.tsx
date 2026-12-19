@@ -1,4 +1,5 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
+import type { ProjectInfo, SessionInfo } from '@pocketagent/protocol';
 import { AgentPage } from './AgentPage.js';
 import { TerminalPage } from '../lazy-pages.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -16,6 +17,7 @@ export function SessionRoute({
   onApiError,
   onResumed,
   active = true,
+  projects,
 }: {
   sessionId: string;
   onBack: () => void;
@@ -23,9 +25,16 @@ export function SessionRoute({
   onResumed: (sessionId: string) => void;
   /** PA-165: see `AgentPage`'s `active`. */
   active?: boolean;
+  /**
+   * PA-314: Desktop host project slice already polled by `useHostFleet`.
+   * Passed down so session headers resolve git branch/status with zero extra
+   * network requests; omitted on mobile / standalone where `GET /api/sessions/:id`
+   * provides optional git metadata.
+   */
+  projects?: readonly ProjectInfo[] | null;
 }): JSX.Element {
   const api = useHostApi();
-  const [transport, setTransport] = useState<'terminal' | 'structured' | null>(null);
+  const [resolved, setResolved] = useState<SessionInfo | null>(null);
   const [missing, setMissing] = useState(false);
   // Keep callback props in refs so inline lambdas passed by App / DesktopShell
   // do not re-trigger the transport lookup and remount AgentPane on every poller tick.
@@ -36,13 +45,13 @@ export function SessionRoute({
 
   useEffect(() => {
     let cancelled = false;
-    setTransport(null);
+    setResolved(null);
     setMissing(false);
     api
       .getSession(sessionId)
       .then((info) => {
         if (cancelled) return;
-        setTransport(info.transport);
+        setResolved(info);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -77,15 +86,18 @@ export function SessionRoute({
       </div>
     );
   }
-  if (transport === null) return <div className="spinner">Opening session…</div>;
-  if (transport === 'structured') {
+  if (resolved === null) return <div className="spinner">Opening session…</div>;
+  const projectProps = projects !== undefined ? { projects } : {};
+  if (resolved.transport === 'structured') {
     return (
       <AgentPage
         sessionId={sessionId}
+        initialSession={resolved}
         onBack={onBack}
         onApiError={onApiError}
         onResumed={onResumed}
         active={active}
+        {...projectProps}
       />
     );
   }
@@ -93,10 +105,12 @@ export function SessionRoute({
     <Suspense fallback={<div className="spinner">Opening terminal…</div>}>
       <TerminalPage
         sessionId={sessionId}
+        initialSession={resolved}
         onBack={onBack}
         onApiError={onApiError}
         onResumed={onResumed}
         active={active}
+        {...projectProps}
       />
     </Suspense>
   );

@@ -6,6 +6,7 @@ import type {
   ChatSummary,
   CronJobSummary,
   CronRunStatus,
+  GitStatus,
   HostCapabilityDesktopControl,
   HostHolderStatus,
   HostInfo,
@@ -66,6 +67,17 @@ import {
  */
 
 export const VIRTUAL_WEBHOOKS_CWD = 'virtual:webhooks';
+
+/**
+ * PA-314: Single-directory git metadata returned by `ProjectService.gitInfoForCwd`
+ * for `GET /api/sessions/:id` without scanning unrelated workspace projects.
+ */
+export interface SessionGitInfo {
+  gitBranch: string | null;
+  gitStatus: GitStatus | null;
+  gitCommit: string | null;
+  worktreeName: string | null;
+}
 
 /**
  * The agent id every shell session runs under (`agents/shell.ts`).
@@ -243,6 +255,56 @@ export class ProjectService {
   /** Record an explicit decision about a directory, overriding the defaults. */
   setHidden(cwd: string, hidden: boolean): void {
     setProjectVisibility(this.db, cwd, hidden);
+  }
+
+  /**
+   * PA-314: Resolve git branch, commit, working-tree status (via the shared
+   * TTL-cached `GitStatusTracker`), and linked worktree name for a single
+   * session directory — never scanning conversations or unrelated projects.
+   *
+   * Walks up from a subdirectory within a configured workspace root so a
+   * session started inside `<repo>/apps/server` shares the exact same cache
+   * entry as `<repo>`, without ever walking outside configured roots (e.g.
+   * into an unrelated `$HOME/.git`).
+   */
+  async gitInfoForCwd(cwd: string): Promise<SessionGitInfo | null> {
+    if (!cwd || cwd.startsWith('virtual:')) return null;
+    const startDir = findWorktreeRoot(cwd) ?? cwd;
+    const roots = this.workspaces.getRoots();
+    const rootKeys = new Set(roots.map((r) => canonicalPathKey(r)));
+    const inWorkspace = (dir: string): boolean =>
+      rootKeys.has(canonicalPathKey(dir)) || roots.some((root) => isContained(root, dir));
+    const canWalkParents = inWorkspace(startDir);
+
+    let candidate = startDir;
+    let resolved: { gitDir: string; commonDir: string; mainRepoCwd: string | null } | null = null;
+    let repoRoot: string | null = null;
+
+    for (let depth = 0; depth < 32; depth += 1) {
+      const info = await resolveGitDir(candidate);
+      if (info) {
+        resolved = info;
+        repoRoot = candidate;
+        break;
+      }
+      if (!canWalkParents) break;
+      const parent = path.dirname(candidate);
+      if (parent === candidate || !inWorkspace(parent)) break;
+      candidate = parent;
+    }
+
+    if (!resolved || !repoRoot) return null;
+    const [gitBranch, gitCommit, gitStatus] = await Promise.all([
+      readGitBranch(repoRoot),
+      readGitCommit(repoRoot),
+      this.gitStatus.get(repoRoot),
+    ]);
+    return {
+      gitBranch,
+      gitStatus,
+      gitCommit,
+      worktreeName: resolved.mainRepoCwd ? path.basename(repoRoot) || null : null,
+    };
   }
 
   /**
