@@ -2001,6 +2001,7 @@ export function DesktopShell({
                     <SessionRoute
                       sessionId={tab.route.sessionId}
                       active={tab.id === activeTabId}
+                      projects={fleet.stateFor(tab.hostId).projects}
                       onBack={() => closeTab(tab.id)}
                       onApiError={onApiError}
                       onResumed={(sessionId) => {

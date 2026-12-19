@@ -70,12 +70,15 @@ export function SelectorRow({
 
 export function PickerSheet({
   title,
+  note,
   value,
   options,
   onPick,
   onCancel,
 }: {
   title: string;
+  /** Optional standing context note shown above the options (e.g. PA-314 auto-approve warning in mode picker). */
+  note?: string | null;
   value: string | null;
   options: SelectorOption[];
   onPick: (value: string) => void;
@@ -103,6 +106,12 @@ export function PickerSheet({
         aria-label={title}
       >
         <div className="sheet-title">{title}</div>
+        {note && (
+          <div className="sheet-note" role="note">
+            <Icon name="shield" size={13} />
+            <span>{note}</span>
+          </div>
+        )}
         <div className="sheet-options">
           {options.map((option) => (
             <button

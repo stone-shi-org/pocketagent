@@ -1083,9 +1083,17 @@ input[type='number']::-webkit-outer-spin-button {
   color: var(--text-dim);
 }
 
+.topbar > .row {
+  flex: 0 0 auto;
+}
+
 .topbar .title {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .topbar .title strong {
@@ -1098,13 +1106,126 @@ input[type='number']::-webkit-outer-spin-button {
   text-overflow: ellipsis;
 }
 
-.topbar .title span {
+.topbar .title > span {
   display: block;
   font-size: 12px;
   color: var(--text-dim);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* PA-314: Compact session header subtitle — tinted agent icon, optional git
+   branch/worktree pill with status dot, and model pill. Uses a dedicated flex
+   row rather than `.topbar .title > span` so nested pill `<span>`s stay inline
+   and shrink gracefully without clipping disclosure pills or Stop. */
+.topbar-subtitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+}
+
+.topbar-subtitle-loading {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-subtitle .topbar-agent-icon {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+}
+
+.topbar-subtitle .topbar-agent-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 16px;
+}
+
+.topbar-subtitle .project-git-badge {
+  min-width: 0;
+  max-width: 260px;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.topbar-subtitle .project-git-badge--short {
+  min-width: auto;
+  max-width: none;
+  flex: 0 0 auto;
+}
+
+.topbar-git-worktree {
+  color: var(--text-dim);
+  opacity: 0.85;
+}
+
+.topbar-subtitle .agent-chip--model {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 300px;
+}
+
+@media (max-width: 600px) {
+  .topbar {
+    gap: 6px;
+    padding-left: calc(8px + var(--safe-left));
+    padding-right: calc(8px + var(--safe-right));
+  }
+
+  .topbar-subtitle {
+    gap: 4px;
+  }
+
+  .topbar-subtitle .topbar-agent-icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+  }
+
+  .topbar-subtitle .project-git-badge,
+  .topbar-subtitle .project-git-badge--short {
+    flex: 0 1 auto;
+    min-width: 44px;
+    max-width: 140px;
+    padding: 1px 5px;
+    gap: 3px;
+    font-size: 10.5px;
+  }
+
+  .topbar-subtitle .project-git-badge--short .project-git-branch {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-subtitle .agent-chip--model {
+    max-width: 150px;
+    padding: 1px 5px;
+    font-size: 10.5px;
+  }
+
+  .topbar-subtitle .topbar-agent-tag {
+    max-width: 96px;
+    padding: 1px 5px;
+    font-size: 10.5px;
+  }
 }
 
 .icon-btn {
@@ -1794,65 +1915,39 @@ input[type='number']::-webkit-outer-spin-button {
   opacity: 0.6;
 }
 
-/* PA-184: Composer mode chip next to `.model-chip` (e.g. agy Default/Plan/Accept edits/Auto). */
-.mode-chip {
-  flex: none;
-  align-self: flex-end;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  max-width: 112px;
-  padding: 6px 6px 6px 8px;
-  margin-bottom: 2px;
-  border: 1px solid transparent;
-  border-radius: 14px;
-  background: none;
-  color: var(--text-dim);
-  font-size: 12px;
-  cursor: pointer;
+/* PA-184 / PA-314: Mode popover anchored beneath `.mode-header-chip` on desktop. */
+.mode-popover {
+  position: fixed;
+  bottom: auto;
+  right: auto;
+  z-index: 60;
+  width: min(320px, calc(100vw - 16px));
+  max-height: min(360px, calc(100vh - 24px));
 }
 
-.mode-chip span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mode-chip:hover:not(:disabled),
-.mode-chip[aria-expanded='true'] {
+.mode-popover button:hover:not(:disabled) {
   background: var(--bg-elev);
-  color: var(--text);
 }
 
-.mode-chip--warn {
+.mode-picker-note,
+.sheet-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 9px;
   background: #fdeceb;
-  border-color: #f6c9c6;
+  border: 1px solid #f6c9c6;
   color: #a3221a;
-  font-weight: 600;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
-.mode-chip--warn:hover:not(:disabled),
-.mode-chip--warn[aria-expanded='true'] {
-  background: #fbd8d5;
-  color: #a3221a;
-}
-
-.mode-chip--plan {
-  background: #eef4fc;
-  border-color: #c5daf4;
-  color: #1f4f85;
-  font-weight: 600;
-}
-
-.mode-chip--plan:hover:not(:disabled),
-.mode-chip--plan[aria-expanded='true'] {
-  background: #e1ecfb;
-  color: #1f4f85;
-}
-
-.mode-chip:disabled {
-  opacity: 0.6;
-  cursor: default;
+.mode-picker-note svg,
+.sheet-note svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 .mode-name-group {
@@ -2767,13 +2862,6 @@ input[type='number']::-webkit-outer-spin-button {
     font-size: 11.5px;
     margin-bottom: 0;
     align-self: center;
-  }
-
-  /* AgentPane already shows `Mode: <label> ▾` in the top `.agent-strip`;
-     hiding the duplicate bottom chip on mobile keeps voice and history
-     buttons unobstructed. */
-  .promptbar .mode-chip {
-    display: none;
   }
 
   /* Icon-only thinking toggle on narrow viewports so the right cluster
@@ -5740,6 +5828,10 @@ button.chat-rate-limit-badge {
   font-weight: 600;
   color: var(--text-dim);
   padding: 2px 12px 8px;
+}
+
+.sheet-note {
+  margin: 0 8px 8px;
 }
 
 .sheet-options {
@@ -17697,8 +17789,23 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   font-size: 13.5px;
 }
 
-.agent-pane-topbar--embedded .title span {
+.agent-pane-topbar--embedded .title > span {
   font-size: 11.5px;
+}
+
+.agent-pane-topbar--embedded .topbar-subtitle {
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.agent-pane-topbar--embedded .topbar-agent-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+}
+
+.agent-pane-topbar--embedded .topbar-subtitle .agent-chip--model {
+  max-width: 200px;
 }
 
 .planner-chat-pane--embedded .planner-chat-header--embedded {
@@ -21499,13 +21606,8 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   max-width: 104px;
 }
 
-/* Vault chat embeds AgentPane (which already shows Mode in `.agent-strip`),
-   so hide the duplicate bottom chip and compact Thinking to an icon to avoid
-   overlapping the voice/history cluster in narrow docked side panels. */
-.vault-chat-panel .promptbar .mode-chip {
-  display: none;
-}
-
+/* Vault chat compacts Thinking to an icon to avoid overlapping the
+   voice/history cluster in narrow docked side panels. */
 .vault-chat-panel .promptbar .thinking-chip {
   width: 30px;
   height: 30px;

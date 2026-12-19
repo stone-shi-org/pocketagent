@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentBuildWatch,
+  AgentModeInfo,
   AskUserQuestionAnswer,
   CoderPadStatusSummary,
   ConversationInfo,
@@ -10,6 +11,7 @@ import type {
   NoteSelectionAnchor,
   PermissionDecision,
   PermissionRequestEvent,
+  ProjectInfo,
   PromptImage,
   AgentInfo,
   SendCiFailureResponse,
@@ -103,6 +105,13 @@ import {
   type BackgroundTaskItem,
 } from './BackgroundTasksBar.js';
 import { Icon } from './Icon.js';
+import { AgentModePicker, type ModePopoverAnchorRect } from './AgentModePicker.js';
+import {
+  mergeSessionGitMeta,
+  resolveSessionGitContext,
+  SessionHeaderSubtitle,
+} from './SessionHeaderSubtitle.js';
+import { useMediaQuery } from '../hooks/useMediaQuery.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
@@ -147,6 +156,14 @@ export interface AgentPaneProps {
   active?: boolean;
   /** PA-191: compact embedded layout for the Notes vault side panel. */
   embedded?: boolean;
+  /** PA-314: Desktop host project slice from `useHostFleet` (zero extra network requests). */
+  projects?: readonly ProjectInfo[] | null;
+  /** Optional `SessionInfo` already fetched by `SessionRoute` (also used by SSR tests). */
+  initialSession?: SessionInfo;
+  /** @internal Test-only seed for advertised agent modes (PA-314 SSR tests). */
+  initialModes?: AgentModeInfo[];
+  /** @internal Test-only initial open state for the mode picker (PA-314 SSR tests). */
+  initialPickingMode?: boolean;
   /** PA-191: vault file paths for `@note` mention autocomplete. */
   workspaceFiles?: readonly string[];
   /** PA-191: live IDE-style current-note and selection context chips. */
@@ -226,6 +243,10 @@ export function AgentPane({
   onResumed,
   active = true,
   embedded = false,
+  projects,
+  initialSession,
+  initialModes,
+  initialPickingMode = false,
   workspaceFiles,
   noteContext = null,
   onDismissNoteChip,
@@ -321,9 +342,18 @@ export function AgentPane({
    * an echo of this one.
    */
   const stoppedHereRef = useRef(false);
-  const [transcript, setTranscript] = useState<TranscriptState>(emptyTranscript);
-  const [session, setSession] = useState<SessionInfo | null>(null);
-  const [status, setStatus] = useState<SessionStatus>('starting');
+  const coarsePointer = useMediaQuery('(pointer: coarse)');
+  const [transcript, setTranscript] = useState<TranscriptState>(() =>
+    initialModes && initialModes.length > 0
+      ? { ...emptyTranscript(), modes: initialModes }
+      : emptyTranscript(),
+  );
+  const [session, setSession] = useState<SessionInfo | null>(() =>
+    initialSession && initialSession.id === sessionId ? initialSession : null,
+  );
+  const [status, setStatus] = useState<SessionStatus>(() =>
+    initialSession && initialSession.id === sessionId ? initialSession.status : 'starting',
+  );
   const ciBuilds = useCiBuilds({
     endpoint,
     enabled: active && !embedded,
@@ -461,7 +491,9 @@ export function AgentPane({
     noticeTimerRef.current = setTimeout(() => setLiveListenNotice(null), LIVE_LISTEN_NOTICE_MS);
   }
   const [pickingAgent, setPickingAgent] = useState(false);
-  const [pickingMode, setPickingMode] = useState(false);
+  const [pickingMode, setPickingMode] = useState(initialPickingMode);
+  const [modeAnchorRect, setModeAnchorRect] = useState<ModePopoverAnchorRect | null>(null);
+  const modeChipRef = useRef<HTMLButtonElement | null>(null);
   /** PA-235: `/models` model picker sheet state. */
   const [pickingModel, setPickingModel] = useState(false);
   const [modelPickerOptions, setModelPickerOptions] = useState<SelectorOption[]>([]);
@@ -907,7 +939,7 @@ export function AgentPane({
         onConnectionState: setConnection,
         onAttached: (info) => {
           latestTitle = info.title;
-          setSession(info);
+          setSession((prev) => mergeSessionGitMeta(prev, info));
           setStatus(info.status);
           setFatal(null);
           setMissing(false);
@@ -927,7 +959,7 @@ export function AgentPane({
           if (isTerminalStatus(next)) ttsQueue.stop();
           if (info) {
             latestTitle = info.title;
-            setSession(info);
+            setSession((prev) => mergeSessionGitMeta(prev, info));
             serverVoiceModeEnabled = info.voiceModeEnabled;
             setLiveListenActive(info.voiceModeEnabled);
             void syncLiveListen(shouldCaptureAgentVoice(voiceOwnedRef.current, info.voiceModeEnabled), {
@@ -1101,7 +1133,11 @@ export function AgentPane({
     };
   }, [sessionId]);
 
+  const initialSessionRef = useRef(initialSession);
+  initialSessionRef.current = initialSession;
   useEffect(() => {
+    const seed = initialSessionRef.current;
+    if (seed && seed.id === sessionId) return;
     let cancelled = false;
     api
       .getSession(sessionId)
@@ -1121,7 +1157,29 @@ export function AgentPane({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, onApiError]);
+  }, [sessionId, api, onApiError]);
+
+  // PA-314: On mobile / standalone (no desktop fleet `projects` prop supplied),
+  // refresh single-session metadata after each completed turn so the header's
+  // git branch/status badge stays fresh without polling `/api/projects`.
+  const hasParentProjects = projects !== undefined;
+  useEffect(() => {
+    if (hasParentProjects || embedded || turnsFinished === 0) return;
+    let cancelled = false;
+    api
+      .getSession(sessionId)
+      .then((info) => {
+        if (cancelled) return;
+        setSession(info);
+        setStatus(info.status);
+      })
+      .catch(() => {
+        /* non-fatal: keep last known git metadata */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, sessionId, hasParentProjects, embedded, turnsFinished]);
 
   // PA-85: a pending notice timer must not outlive the page — it would fire
   // `setLiveListenNotice` on an unmounted component.
@@ -1476,6 +1534,20 @@ export function AgentPane({
       }),
     [transcript.commands, transcript.commandsLive, alive, bootResuming, switchingResumeAgent, cachedCommands],
   );
+  const openModePickerUi = useCallback(() => {
+    const rect = modeChipRef.current?.getBoundingClientRect();
+    setModeAnchorRect(rect ? { left: rect.left, bottom: rect.bottom, width: rect.width } : null);
+    setPickingMode(true);
+  }, []);
+
+  const toggleModePickerUi = useCallback(() => {
+    if (pickingMode) {
+      setPickingMode(false);
+      return;
+    }
+    openModePickerUi();
+  }, [pickingMode, openModePickerUi]);
+
   const openModePicker = useCallback(
     (query = ''): boolean => {
       if (!alive || transcript.modes.length === 0) return false;
@@ -1490,10 +1562,10 @@ export function AgentPane({
         }
         return false;
       }
-      setPickingMode(true);
+      openModePickerUi();
       return true;
     },
-    [alive, setMode, transcript.modes],
+    [alive, openModePickerUi, setMode, transcript.modes],
   );
 
   const openModelPicker = useCallback(
@@ -2214,7 +2286,17 @@ export function AgentPane({
     () => resolveCurrentModel(effectiveModels, effectiveModel),
     [effectiveModels, effectiveModel],
   );
-  const modelLabel = currentModelInfo?.displayName ?? null;
+  const modelLabel =
+    currentModelInfo?.displayName ?? (switchingResumeAgent ? null : (session?.model ?? null));
+  const gitContext = useMemo(
+    () => (embedded ? null : resolveSessionGitContext(session, projects)),
+    [embedded, session, projects],
+  );
+  const titleTooltip = session
+    ? gitContext === null && !embedded && session.workspaceLabel
+      ? `${session.title} · ${session.workspaceLabel}`
+      : session.title
+    : undefined;
   const supportsEffort = Boolean(currentModelInfo?.supportsEffort);
   const thinkingEnabled = effectiveEffort !== 'off';
   const toggleThinking = useCallback(() => {
@@ -2234,17 +2316,6 @@ export function AgentPane({
   const currentModeId = currentModeInfo?.id ?? effectiveMode;
   const currentModeLabel = currentModeInfo?.name ?? effectiveMode;
   const modeAutoApproves = isAutoApprovingAgentMode(currentModeId);
-  const modeOptions = useMemo<SelectorOption[]>(
-    () =>
-      transcript.modes.map((m) => ({
-        value: m.id,
-        label: m.name,
-        detail: isAutoApprovingAgentMode(m.id)
-          ? `${m.description ? `${m.description} · ` : ''}Auto-approves without asking`
-          : m.description || undefined,
-      })),
-    [transcript.modes],
-  );
   const contextUsageView = useMemo(
     () => (transcript.contextUsage ? formatContextUsage(transcript.contextUsage) : null),
     [transcript.contextUsage],
@@ -2392,11 +2463,13 @@ export function AgentPane({
           </button>
         )}
         <div className="title">
-          <strong>{session?.title ?? sessionId}</strong>
-          <span>
-            {session ? `${session.agentDisplayName}${embedded ? '' : ` · ${session.workspaceLabel}`}` : 'Loading…'}
-            {modelLabel ? ` · ${modelLabel}` : ''}
-          </span>
+          <strong title={titleTooltip}>{session?.title ?? sessionId}</strong>
+          <SessionHeaderSubtitle
+            session={session}
+            git={gitContext}
+            modelLabel={modelLabel}
+            embedded={embedded}
+          />
         </div>
         <DisclosurePillButton
           items={disclosures}
@@ -2454,10 +2527,13 @@ export function AgentPane({
         />
         {alive && transcript.modes.length > 0 && (
           <button
+            ref={modeChipRef}
             type="button"
             className={`chip mode-header-chip${modeAutoApproves ? ' mode-header-chip--warn' : currentModeId === 'plan' ? ' mode-header-chip--plan' : ''}`}
-            onClick={() => setPickingMode(true)}
+            onClick={toggleModePickerUi}
             disabled={connection !== 'connected'}
+            aria-haspopup="listbox"
+            aria-expanded={pickingMode}
             aria-label={`Agent mode: ${currentModeLabel ?? 'Default'}. Switch mode.`}
           >
             <span>Mode: {currentModeLabel ?? 'Default'}</span>
@@ -2797,11 +2873,14 @@ export function AgentPane({
         />
       )}
 
-      {pickingMode && modeOptions.length > 0 && (
-        <PickerSheet
-          title="Agent mode"
-          value={currentModeId}
-          options={modeOptions}
+      {pickingMode && transcript.modes.length > 0 && (
+        <AgentModePicker
+          modes={transcript.modes}
+          currentModeId={currentModeId}
+          skipPermissionsEnabled={Boolean(session?.skipPermissionsEnabled)}
+          anchorRect={modeAnchorRect}
+          coarsePointer={coarsePointer}
+          triggerRef={modeChipRef}
           onPick={(value) => {
             setMode(value);
             setPickingMode(false);
@@ -2895,9 +2974,6 @@ export function AgentPane({
         onSetModel={setModel}
         effort={effectiveEffort}
         onSetEffort={setEffort}
-        modes={alive ? transcript.modes : []}
-        currentMode={effectiveMode}
-        onSetMode={setMode}
         thinking={supportsEffort ? thinkingEnabled : undefined}
         onToggleThinking={supportsEffort ? toggleThinking : undefined}
         busy={transcript.busy}

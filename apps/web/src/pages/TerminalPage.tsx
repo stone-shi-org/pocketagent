@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { SessionInfo, SessionStatus, TerminalHintKind } from '@pocketagent/protocol';
+import type { ProjectInfo, SessionInfo, SessionStatus, TerminalHintKind } from '@pocketagent/protocol';
 import { isTerminalStatus } from '@pocketagent/protocol';
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
@@ -15,6 +15,11 @@ import {
   type DisclosureItem,
 } from '../components/TopbarDisclosureBadge.js';
 import { Icon } from '../components/Icon.js';
+import {
+  mergeSessionGitMeta,
+  resolveSessionGitContext,
+  SessionHeaderSubtitle,
+} from '../components/SessionHeaderSubtitle.js';
 import { notifyIdle, ensureNotificationPermission } from '../agent/notifications.js';
 import { getTakeOverSizePref, setTakeOverSizePref } from '../agent/adopted-size-prefs.js';
 import {
@@ -39,6 +44,10 @@ interface Props {
   onResumed: (sessionId: string) => void;
   /** False while hidden in an inactive DesktopShell tab so visualViewport listeners stay dormant. */
   active?: boolean;
+  /** PA-314: Desktop host project slice from `useHostFleet` (zero extra network requests). */
+  projects?: readonly ProjectInfo[] | null;
+  /** Optional `SessionInfo` already fetched by `SessionRoute` (also used by SSR tests). */
+  initialSession?: SessionInfo;
 }
 
 const RESIZE_DEBOUNCE_MS = 150;
@@ -60,7 +69,15 @@ function hasStoredTakeOver(info: SessionInfo): boolean {
   return info.adopted && !!info.adoptTargetId && getTakeOverSizePref(info.adoptTargetId);
 }
 
-export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active = true }: Props): JSX.Element {
+export function TerminalPage({
+  sessionId,
+  onBack,
+  onApiError,
+  onResumed,
+  active = true,
+  projects,
+  initialSession,
+}: Props): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
   const [coarse] = useState(
@@ -83,8 +100,12 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
    */
   const stoppedHereRef = useRef(false);
 
-  const [session, setSession] = useState<SessionInfo | null>(null);
-  const [status, setStatus] = useState<SessionStatus>('starting');
+  const [session, setSession] = useState<SessionInfo | null>(() =>
+    initialSession && initialSession.id === sessionId ? initialSession : null,
+  );
+  const [status, setStatus] = useState<SessionStatus>(() =>
+    initialSession && initialSession.id === sessionId ? initialSession.status : 'starting',
+  );
   const [connection, setConnection] = useState<ConnectionState>('connecting');
   const [notice, setNotice] = useState<string | null>(null);
   const truncatedFromSeqRef = useRef<number | null>(null);
@@ -119,7 +140,9 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
    * this is `true`, `adoptedRef.current` is a real answer and safe to act on.
    */
   const knowsAdoptedRef = useRef(false);
-  const [takeOverSize, setTakeOverSize] = useState(false);
+  const [takeOverSize, setTakeOverSize] = useState(() =>
+    initialSession && initialSession.id === sessionId ? hasStoredTakeOver(initialSession) : false,
+  );
   /**
    * Whether the server has confirmed an attach for the session currently being
    * shown. The REST metadata fetch below deliberately runs ahead of the socket,
@@ -225,7 +248,7 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
 
         onAttached: (info) => {
           latestTitle = info.title;
-          setSession(info);
+          setSession((prev) => mergeSessionGitMeta(prev, info));
           setStatus(info.status);
           setFatal(null);
           setMissing(false);
@@ -261,7 +284,7 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
           setStatus(next);
           if (info) {
             latestTitle = info.title;
-            setSession(info);
+            setSession((prev) => mergeSessionGitMeta(prev, info));
           }
         },
 
@@ -370,7 +393,17 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
   }, [sessionId]);
 
   // ---- Metadata (title, workspace) even before the socket attaches ---------
+  const initialSessionRef = useRef(initialSession);
+  initialSessionRef.current = initialSession;
   useEffect(() => {
+    const seed = initialSessionRef.current;
+    if (seed && seed.id === sessionId) {
+      if (hasStoredTakeOver(seed)) {
+        takeOverSizeRef.current = true;
+        setTakeOverSize(true);
+      }
+      return;
+    }
     let cancelled = false;
     api
       .getSession(sessionId)
@@ -398,7 +431,7 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
     return () => {
       cancelled = true;
     };
-  }, [sessionId, onApiError]);
+  }, [sessionId, api, onApiError]);
 
   // PA-36: same auto-close as `AgentPage`'s identical effect — closes this
   // tab (desktop) or navigates back to the list (phone) as soon as the
@@ -631,6 +664,16 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
     }
   }, [vvBox, mirroringAdoptedPane]);
 
+  const gitContext = useMemo(
+    () => resolveSessionGitContext(session, projects),
+    [session, projects],
+  );
+  const titleTooltip = session
+    ? gitContext === null && session.workspaceLabel
+      ? `${session.title} · ${session.workspaceLabel}`
+      : session.title
+    : undefined;
+
   const disclosuresDrawerId = `terminal-disclosures-${sessionId}`;
 
   return (
@@ -654,10 +697,8 @@ export function TerminalPage({ sessionId, onBack, onApiError, onResumed, active 
           <Icon name="chevron-left" size={20} />
         </button>
         <div className="title">
-          <strong>{session?.title ?? sessionId}</strong>
-          <span>
-            {session ? `${session.agentDisplayName} · ${session.workspaceLabel}` : 'Loading…'}
-          </span>
+          <strong title={titleTooltip}>{session?.title ?? sessionId}</strong>
+          <SessionHeaderSubtitle session={session} git={gitContext} />
         </div>
         <DisclosurePillButton
           items={disclosures}

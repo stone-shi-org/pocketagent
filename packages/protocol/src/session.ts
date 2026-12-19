@@ -91,6 +91,19 @@ export const SessionHolderDirectReason = z.enum([
 ]);
 export type SessionHolderDirectReason = z.infer<typeof SessionHolderDirectReason>;
 
+/**
+ * Working-tree/ahead-behind state for a project or worktree directory.
+ *
+ * `unpushed` covers both "no upstream configured" and "local commits ahead of
+ * it" — both mean the same thing to someone glancing at a folder icon: this
+ * work only exists on this machine. A repo that is only *behind* its upstream
+ * (nothing local to lose) reports `clean`, since nothing here is unpushed;
+ * that is a deliberate simplification, not an oversight — "needs a pull" is a
+ * different concern from "has changes only I have".
+ */
+export const GitStatus = z.enum(['clean', 'unpushed', 'dirty']);
+export type GitStatus = z.infer<typeof GitStatus>;
+
 /** Session metadata as exposed to clients. Never includes env or resolved argv. */
 export const SessionInfo = z.object({
   id: z.string(),
@@ -316,6 +329,17 @@ export const SessionInfo = z.object({
   resuming: z.boolean().optional(),
   /** PA-199: short human-readable boot-gate status (e.g. waiting for a free session slot). */
   resumingReason: z.string().nullable().optional(),
+  /**
+   * PA-314: Optional git metadata for the session's working directory,
+   * populated on `GET /api/sessions/:id` from the server's TTL-cached
+   * `GitStatusTracker` so standalone/mobile session headers can render the git
+   * badge without polling `/api/projects`. Optional so older servers and WS
+   * `attached`/`status` frames remain backward-compatible.
+   */
+  gitBranch: z.string().nullable().optional(),
+  gitStatus: GitStatus.nullable().optional(),
+  gitCommit: z.string().nullable().optional(),
+  worktreeName: z.string().nullable().optional(),
 });
 export type SessionInfo = z.infer<typeof SessionInfo>;
 
@@ -603,19 +627,6 @@ export const AgentCommandsResponse = z.object({
   commands: z.array(SlashCommandInfo),
 });
 export type AgentCommandsResponse = z.infer<typeof AgentCommandsResponse>;
-
-/**
- * Working-tree/ahead-behind state for a project or worktree directory.
- *
- * `unpushed` covers both "no upstream configured" and "local commits ahead of
- * it" — both mean the same thing to someone glancing at a folder icon: this
- * work only exists on this machine. A repo that is only *behind* its upstream
- * (nothing local to lose) reports `clean`, since nothing here is unpushed;
- * that is a deliberate simplification, not an oversight — "needs a pull" is a
- * different concern from "has changes only I have".
- */
-export const GitStatus = z.enum(['clean', 'unpushed', 'dirty']);
-export type GitStatus = z.infer<typeof GitStatus>;
 
 export const WorkspaceEntry = z.object({
   /** Absolute, canonicalized path. */

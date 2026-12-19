@@ -148,16 +148,19 @@ describe('SessionRoute (PA-199 regression — Fix 1)', () => {
     expect(el2.type).toBe(AgentPageStub);
     expect(mockApi.getSession).toHaveBeenCalledTimes(1);
 
-    // Several more renders with brand-new inline callbacks must keep AgentPage mounted
+    // Several more renders with brand-new inline callbacks and refreshed `projects`
+    // slices (simulating DesktopShell's 5 s fleet poll) must keep AgentPage mounted
     // and never call `getSession` again or reset transport back to null.
     for (let i = 0; i < 4; i++) {
       const el = renderRoute({
         sessionId: 'sess-1',
+        projects: [],
         onBack: () => {},
         onApiError: () => {},
         onResumed: () => {},
       });
       expect(el.type).toBe(AgentPageStub);
+      expect(el.props.projects).toEqual([]);
     }
     expect(mockApi.getSession).toHaveBeenCalledTimes(1);
   });
