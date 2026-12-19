@@ -51,6 +51,7 @@ import type { GeminiLiveService } from './planner/gemini-live.js';
 import type { TelegramLinksStore } from './telegram/links-store.js';
 import type { AdminService } from './admin/index.js';
 import type { VoiceTtsService } from './voice/tts-service.js';
+import type { VoiceStreamRouteOptions } from './routes/voice.js';
 import type { AttachmentStaging } from './attachments/index.js';
 import type { AttachmentRetentionService } from './attachments/retention.js';
 import type { DocWorkspaceService } from './doc-workspaces/index.js';
@@ -238,6 +239,8 @@ export interface PocketContext {
   hostProfileLookupOpts?: ExecutableLookupOptions;
   findSystemdRunFn: () => string | null;
   getHostProfile: (tmuxBin?: string) => HostProfileCapabilities;
+  /** PA-317: optional timing/limit overrides for `GET /api/voice/stream` (tests). */
+  voiceStreamOptions?: VoiceStreamRouteOptions;
 }
 
 declare module 'fastify' {

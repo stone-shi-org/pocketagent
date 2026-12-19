@@ -170,6 +170,8 @@ export async function createTestApp(
     /** PA-299: inject fake Iconify/Openclipart & image generation test seams. */
     clipartRemoteOptions?: BuildAppOptions['clipartRemoteOptions'];
     clipartGenerateFetch?: BuildAppOptions['clipartGenerateFetch'];
+    /** PA-317: inject timing/limit overrides for `/api/voice/stream` tests. */
+    voiceStreamOptions?: BuildAppOptions['voiceStreamOptions'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -225,6 +227,7 @@ export async function createTestApp(
     ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),
     ...(extra.clipartRemoteOptions ? { clipartRemoteOptions: extra.clipartRemoteOptions } : {}),
     ...(extra.clipartGenerateFetch ? { clipartGenerateFetch: extra.clipartGenerateFetch } : {}),
+    ...(extra.voiceStreamOptions ? { voiceStreamOptions: extra.voiceStreamOptions } : {}),
     durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),

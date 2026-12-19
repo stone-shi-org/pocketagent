@@ -12,6 +12,7 @@ export * from './client-errors.js';
 export * from './protocol-negotiation.js';
 export * from './version-drift.js';
 export * from './voice-audio.js';
+export * from './voice-stream.js';
 export * from './spoken-text.js';
 export * from './ws.js';
 export * from './http.js';
