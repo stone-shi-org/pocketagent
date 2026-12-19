@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   OPENAI_PROVIDER_DEFAULTS,
-  deriveLiveSttGrpcAddress,
   effectiveSttStreamingMode,
   plannerModelHasCapability,
+  resolveLiveSttGrpcTarget,
   type PlannerProviderKind,
   type SttStreamingMode,
 } from '@pocketagent/protocol';
@@ -232,9 +232,14 @@ export interface ResolvedNoteDictationSttTarget extends ResolvedVoiceTarget {
   grpcUrl: string | null;
   /**
    * Effective `host:port` gRPC target (`provider.grpcUrl` -> discovered `grpc_port` -> `<baseUrl hostname>:50051`)
-   * for `live-stt` providers / `live_stt_grpc` models, or `null` otherwise.
+   * for `live-stt` providers / `live_stt_grpc` models, or `null` otherwise (scheme stripped).
    */
   grpcTarget: string | null;
+  /**
+   * PA-317: Whether to dial `grpcTarget` over TLS (`grpc.credentials.createSsl()`):
+   * true when `grpcUrl` uses `grpcs://`/`https://`, or when `grpcUrl` is unset and `baseUrl` uses `https://`.
+   */
+  grpcUseTls: boolean;
   /** Configured default dictation language (ISO-639-1 / BCP-47 tag, or `''` for auto-detect). */
   language: string;
 }
@@ -290,9 +295,9 @@ function buildCatalogNoteDictationTarget(
     discoveredGrpcPort !== undefined
       ? discoveredGrpcPort
       : getDiscoveredLiveSttGrpcPort(provider.id);
-  const grpcTarget =
+  const resolvedGrpc =
     provider.kind === 'live-stt' || sttStreamingMode === 'live_stt_grpc'
-      ? deriveLiveSttGrpcAddress(baseUrl, provider.grpcUrl, resolvedDiscoveredPort)
+      ? resolveLiveSttGrpcTarget(baseUrl, provider.grpcUrl, resolvedDiscoveredPort)
       : null;
 
   return {
@@ -316,7 +321,8 @@ function buildCatalogNoteDictationTarget(
       multilingual: model.sttMultilingual,
     },
     grpcUrl: provider.grpcUrl,
-    grpcTarget,
+    grpcTarget: resolvedGrpc?.address ?? null,
+    grpcUseTls: resolvedGrpc?.useTls ?? false,
     language,
   };
 }
@@ -338,6 +344,11 @@ function buildLegacyStreamingSttTarget(
       ? (readSetting(db, 'live_stt_model')?.trim() ?? '')
       : '') ||
     null;
+  const resolvedGrpc = resolveLiveSttGrpcTarget(
+    legacyUrl,
+    null,
+    opts?.discoveredGrpcPort ?? null,
+  );
   return {
     source: 'legacy',
     selectionSource: 'legacy',
@@ -359,7 +370,8 @@ function buildLegacyStreamingSttTarget(
       multilingual: null,
     },
     grpcUrl: null,
-    grpcTarget: deriveLiveSttGrpcAddress(legacyUrl, null, opts?.discoveredGrpcPort ?? null),
+    grpcTarget: resolvedGrpc?.address ?? null,
+    grpcUseTls: resolvedGrpc?.useTls ?? false,
     language,
   };
 }

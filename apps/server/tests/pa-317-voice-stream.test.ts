@@ -10,8 +10,10 @@ import {
   VoiceStreamCloseCode,
   VoiceStreamQuery,
   VoiceStreamServerMessage,
+  isLocalOrPrivateGrpcHost,
   parseVoiceStreamClientMessage,
   parseVoiceStreamServerMessage,
+  resolveLiveSttGrpcTarget,
   type VoiceStreamServerMessage as VoiceStreamServerMessageType,
 } from '@pocketagent/protocol';
 import { encryptSecret } from '@pocketagent/node-kit';
@@ -23,9 +25,17 @@ import {
   writePlannerVoiceSttModelId,
 } from '../src/planner/store.js';
 import {
+  LanguageTagStripper,
+  createLiveSttGrpcChannelCredentials,
   loadLiveSttGrpcPackage,
+  startLiveSttGrpcStream,
   stripLanguageTag,
 } from '../src/voice/live-stt-grpc-stream.js';
+import {
+  clearDiscoveredLiveSttGrpcPort,
+  recordDiscoveredLiveSttGrpcPort,
+  resolveNoteDictationSttTarget,
+} from '../src/voice/voice-provider-client.js';
 import {
   buildOpenAiRealtimeUrl,
   buildTranscriptionSessionUpdate,
@@ -294,6 +304,133 @@ describe('PA-317: Protocol schemas and pure streaming helpers', () => {
     expect(stripLanguageTag('check the <DIV> tag')).toBe('check the <DIV> tag');
     expect(stripLanguageTag(' sen')).toBe(' sen');
     expect(['her eyes.', stripLanguageTag(' <en-US>'), ' It is'].join('')).toBe('her eyes. It is');
+
+    // Cross-delta carry-over stripper handles tags split across consecutive deltas
+    // while preserving SentencePiece leading whitespace and non-tag '<' text.
+    const s1 = new LanguageTagStripper();
+    expect([s1.feed(' sen'), s1.feed('ior man'), s1.feed('age'), s1.flush()].join('')).toBe(
+      ' senior manage',
+    );
+
+    const s2 = new LanguageTagStripper();
+    expect([s2.feed('her eyes. <en'), s2.feed('-US> It is'), s2.flush()].join('')).toBe(
+      'her eyes. It is',
+    );
+
+    const s3 = new LanguageTagStripper();
+    expect(
+      [s3.feed('hello'), s3.feed(' <'), s3.feed('en-'), s3.feed('US>'), s3.feed(' world'), s3.flush()].join(''),
+    ).toBe('hello world');
+
+    const s4 = new LanguageTagStripper();
+    expect([s4.feed('check <'), s4.feed('DIV> tag'), s4.flush()].join('')).toBe('check <DIV> tag');
+
+    const s5 = new LanguageTagStripper();
+    expect([s5.feed('x <'), s5.feed(' 5'), s5.flush()].join('')).toBe('x < 5');
+
+    const s6 = new LanguageTagStripper();
+    expect([s6.feed('a <en'), s6.flush()].join('')).toBe('a <en');
+  });
+
+  it('resolves gRPC TLS vs plaintext schemes, local/private hosts, and real gRPC channel credentials', () => {
+    expect(resolveLiveSttGrpcTarget('http://127.0.0.1:8000', null, null)).toEqual({
+      address: '127.0.0.1:50051',
+      host: '127.0.0.1',
+      port: 50051,
+      useTls: false,
+    });
+    expect(resolveLiveSttGrpcTarget('https://stt.example.com:8443/v1', null, null)).toEqual({
+      address: 'stt.example.com:50051',
+      host: 'stt.example.com',
+      port: 50051,
+      useTls: true,
+    });
+    expect(resolveLiveSttGrpcTarget('https://stt.example.com', null, 50056)).toEqual({
+      address: 'stt.example.com:50056',
+      host: 'stt.example.com',
+      port: 50056,
+      useTls: true,
+    });
+    expect(
+      resolveLiveSttGrpcTarget('http://127.0.0.1:8000', 'grpcs://stt.example.com:50051', null),
+    ).toEqual({
+      address: 'stt.example.com:50051',
+      host: 'stt.example.com',
+      port: 50051,
+      useTls: true,
+    });
+    expect(
+      resolveLiveSttGrpcTarget('https://stt.example.com', 'grpc://10.0.0.5:50051', null),
+    ).toEqual({
+      address: '10.0.0.5:50051',
+      host: '10.0.0.5',
+      port: 50051,
+      useTls: false,
+    });
+    expect(
+      resolveLiveSttGrpcTarget('https://stt.example.com', '10.0.0.5:50051', null),
+    ).toEqual({
+      address: '10.0.0.5:50051',
+      host: '10.0.0.5',
+      port: 50051,
+      useTls: false,
+    });
+    expect(
+      resolveLiveSttGrpcTarget('http://127.0.0.1:8000', 'grpcs://[::1]:50060', null),
+    ).toEqual({
+      address: '[::1]:50060',
+      host: '::1',
+      port: 50060,
+      useTls: true,
+    });
+    expect(resolveLiveSttGrpcTarget('http://127.0.0.1:8000', 'ftp://bad.host:50051', null)).toBeNull();
+
+    // Local / private hosts allowed for plaintext metadata
+    for (const host of [
+      '127.0.0.1',
+      '127.1.2.3',
+      '::1',
+      '[::1]',
+      'localhost',
+      'api.localhost',
+      '10.0.0.5',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.168.1.50',
+      '169.254.1.10',
+      'fc00::1',
+      'fd12:3456::1',
+      'fe80::1',
+      '::ffff:127.0.0.1',
+      '::ffff:10.0.0.5',
+      'voice.local',
+      'voice.local.',
+      'live-stt',
+      'gpu01',
+    ]) {
+      expect(isLocalOrPrivateGrpcHost(host), host).toBe(true);
+    }
+
+    // Non-local / public hosts where plaintext API key must be refused
+    for (const host of [
+      '',
+      'stt.example.com',
+      'voice.lan',
+      '8.8.8.8',
+      '172.15.0.1',
+      '172.32.0.1',
+      '203.0.113.10',
+      '2001:4860:4860::8888',
+      '::ffff:8.8.8.8',
+      '2130706433',
+      '0x7f000001',
+    ]) {
+      expect(isLocalOrPrivateGrpcHost(host), host).toBe(false);
+    }
+
+    // Real @grpc/grpc-js ChannelCredentials security check
+    expect(createLiveSttGrpcChannelCredentials(true)._isSecure()).toBe(true);
+    expect(createLiveSttGrpcChannelCredentials(false)._isSecure()).toBe(false);
   });
 
   it('derives OpenAI /v1/realtime WS URLs and session.update payloads cleanly', () => {
@@ -485,8 +622,9 @@ describe('PA-317: GET /api/voice/stream — live-stt gRPC relay', () => {
             call.write({ delta: { text: ' sen' } });
             call.write({ delta: { text: 'ior man' } });
             call.write({ delta: { text: 'age' } });
-            // Nemotron leaked BCP-47 tags:
-            call.write({ delta: { text: ' her eyes. <en-US> It is' } });
+            // Nemotron leaked BCP-47 tags (both inline and split across deltas):
+            call.write({ delta: { text: ' her eyes. <en' } });
+            call.write({ delta: { text: '-US> It is' } });
             call.write({ delta: { text: ' <en-US>' } });
             call.write({ delta: { text: ` ${SECRET_DELTA_TAIL}` } });
             // Non-fatal worker rotation (must keep stream open & log metadata only):
@@ -1411,6 +1549,351 @@ describe('PA-317: GET /api/voice/stream — auth, Hub pah_, batch rejection, and
       await waitFor(() => mockGrpc.calls[1]!.cancelled === true);
     } finally {
       await mockGrpc.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. gRPC TLS credential selection & insecure non-local API key refusal
+// ---------------------------------------------------------------------------
+
+describe('PA-317: live-stt gRPC TLS transport and insecure API key guard', () => {
+  afterEach(() => {
+    clearDiscoveredLiveSttGrpcPort();
+  });
+
+  it('selects TLS credentials for https:// baseUrl and grpcs:// grpcUrl (stripping scheme) and plaintext for bare host:port and grpc://', async () => {
+    const mockGrpc = await startMockLiveSttGrpcServer((call, recorded) => {
+      call.on('data', (req: any) => {
+        if (req.config) {
+          recorded.config = req.config;
+          call.write({
+            ready: {
+              model: 'realtime_eou_120m-v1',
+              supports_turn_detection: true,
+              has_punctuation: false,
+            },
+          });
+        }
+      });
+      call.on('end', () => {
+        call.write({ final: { text: '' } });
+        call.end();
+      });
+    });
+
+    const recordedCreds: Array<{ useTls: boolean; dialAddress: string }> = [];
+    const t = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: ENC_KEY_B64 },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        voiceStreamOptions: {
+          // Spy on `(useTls, dialAddress)` while returning insecure creds so the
+          // local plaintext mock server completes the RPC cleanly.
+          createGrpcChannelCredentials: (useTls, dialAddress) => {
+            recordedCreds.push({ useTls, dialAddress });
+            return grpc.credentials.createInsecure();
+          },
+        },
+      },
+    );
+
+    try {
+      await t.app.listen({ host: '127.0.0.1', port: 0 });
+      const wsBaseUrl = `ws://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+      const mockPort = Number(mockGrpc.address.split(':')[1]);
+
+      const seedProviderModel = (opts: {
+        baseUrl: string;
+        grpcUrl: string | null;
+        apiKey: string | null;
+        discoveredPort?: number;
+      }) => {
+        const providerId = crypto.randomUUID();
+        const modelRowId = crypto.randomUUID();
+        insertPlannerProvider(t.db, {
+          id: providerId,
+          label: 'TLS Check Live-STT',
+          kind: 'live-stt',
+          baseUrl: opts.baseUrl,
+          grpcUrl: opts.grpcUrl,
+          endpoints: ['openai'],
+          secretCiphertext: opts.apiKey ? encryptSecret(opts.apiKey, ENC_KEY_BUF) : null,
+          allowUnattended: false,
+          sortOrder: 1,
+          createdAt: Date.now(),
+        });
+        insertPlannerModel(t.db, {
+          id: modelRowId,
+          providerId,
+          modelId: 'realtime_eou_120m-v1',
+          label: 'Parakeet EOU',
+          supportsEffort: false,
+          defaultEffort: null,
+          capabilities: ['stt'],
+          sttStreamingMode: 'live_stt_grpc',
+          sortOrder: 1,
+          createdAt: Date.now(),
+        });
+        if (opts.discoveredPort !== undefined) {
+          recordDiscoveredLiveSttGrpcPort(providerId, opts.discoveredPort);
+        }
+        writePlannerNoteDictationSttModelId(t.db, modelRowId);
+        return { providerId, modelRowId };
+      };
+
+      // Case 1: https:// baseUrl with blank grpcUrl -> TLS=true, bare host:port dialAddress
+      seedProviderModel({
+        baseUrl: 'https://127.0.0.1:8443',
+        grpcUrl: null,
+        apiKey: 'https-derived-key',
+        discoveredPort: mockPort,
+      });
+      const resolvedHttps = resolveNoteDictationSttTarget(t.db, ENC_KEY_BUF);
+      expect(resolvedHttps?.grpcTarget).toBe(`127.0.0.1:${mockPort}`);
+      expect(resolvedHttps?.grpcUseTls).toBe(true);
+
+      const c1 = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+      await waitFor(() => c1.messages.some((m) => m.type === 'info'));
+      c1.sendStop();
+      expect((await c1.closed).code).toBe(1000);
+      expect(recordedCreds[0]).toEqual({ useTls: true, dialAddress: `127.0.0.1:${mockPort}` });
+      expect(mockGrpc.calls[0]!.metadata.authorization).toBe('https-derived-key');
+
+      // Case 2: http:// baseUrl with explicit grpcs:// grpcUrl -> TLS=true, scheme stripped before dialing
+      seedProviderModel({
+        baseUrl: 'http://127.0.0.1:8000',
+        grpcUrl: `grpcs://127.0.0.1:${mockPort}`,
+        apiKey: 'grpcs-explicit-key',
+      });
+      const resolvedGrpcs = resolveNoteDictationSttTarget(t.db, ENC_KEY_BUF);
+      expect(resolvedGrpcs?.grpcTarget).toBe(`127.0.0.1:${mockPort}`);
+      expect(resolvedGrpcs?.grpcUseTls).toBe(true);
+
+      const c2 = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+      await waitFor(() => c2.messages.some((m) => m.type === 'info'));
+      c2.sendStop();
+      expect((await c2.closed).code).toBe(1000);
+      expect(recordedCreds[1]).toEqual({ useTls: true, dialAddress: `127.0.0.1:${mockPort}` });
+      expect(mockGrpc.calls[1]!.metadata.authorization).toBe('grpcs-explicit-key');
+
+      // Case 3: https:// baseUrl with explicit grpc:// loopback override -> TLS=false, API key still sent on loopback
+      seedProviderModel({
+        baseUrl: 'https://stt.example.com',
+        grpcUrl: `grpc://127.0.0.1:${mockPort}`,
+        apiKey: 'loopback-plaintext-key',
+      });
+      const c3 = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+      await waitFor(() => c3.messages.some((m) => m.type === 'info'));
+      c3.sendStop();
+      expect((await c3.closed).code).toBe(1000);
+      expect(recordedCreds[2]).toEqual({ useTls: false, dialAddress: `127.0.0.1:${mockPort}` });
+      expect(mockGrpc.calls[2]!.metadata.authorization).toBe('loopback-plaintext-key');
+
+      // Case 4: http:// baseUrl with bare host:port -> TLS=false, API key still sent on loopback
+      seedProviderModel({
+        baseUrl: 'http://127.0.0.1:8000',
+        grpcUrl: `127.0.0.1:${mockPort}`,
+        apiKey: 'bare-loopback-key',
+      });
+      const c4 = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+      await waitFor(() => c4.messages.some((m) => m.type === 'info'));
+      c4.sendStop();
+      expect((await c4.closed).code).toBe(1000);
+      expect(recordedCreds[3]).toEqual({ useTls: false, dialAddress: `127.0.0.1:${mockPort}` });
+      expect(mockGrpc.calls[3]!.metadata.authorization).toBe('bare-loopback-key');
+    } finally {
+      await t.cleanup();
+      await mockGrpc.close();
+    }
+  });
+
+  it('uses real grpc.credentials.createSsl() on grpcs:// so plaintext servers never receive cleartext audio or API key', async () => {
+    const mockPlaintextGrpc = await startMockLiveSttGrpcServer((call) => {
+      call.on('data', () => {
+        call.write({ ready: { model: 'realtime_eou_120m-v1' } });
+      });
+    });
+
+    const t = await createTestApp({ POCKETAGENT_SETTINGS_ENC_KEY: ENC_KEY_B64 });
+    try {
+      await t.app.listen({ host: '127.0.0.1', port: 0 });
+      const wsBaseUrl = `ws://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+      const providerId = crypto.randomUUID();
+      const modelRowId = crypto.randomUUID();
+      insertPlannerProvider(t.db, {
+        id: providerId,
+        label: 'Real TLS Live-STT',
+        kind: 'live-stt',
+        baseUrl: 'http://127.0.0.1:8000',
+        grpcUrl: `grpcs://${mockPlaintextGrpc.address}`,
+        endpoints: ['openai'],
+        secretCiphertext: encryptSecret('never-plaintext-secret', ENC_KEY_BUF),
+        allowUnattended: false,
+        sortOrder: 1,
+        createdAt: Date.now(),
+      });
+      insertPlannerModel(t.db, {
+        id: modelRowId,
+        providerId,
+        modelId: 'realtime_eou_120m-v1',
+        label: 'Parakeet EOU',
+        supportsEffort: false,
+        defaultEffort: null,
+        capabilities: ['stt'],
+        sttStreamingMode: 'live_stt_grpc',
+        sortOrder: 1,
+        createdAt: Date.now(),
+      });
+      writePlannerNoteDictationSttModelId(t.db, modelRowId);
+
+      // No credential mock: real createSsl() attempts TLS handshake against plaintext mock -> fails TLS handshake,
+      // and the plaintext server never sees a Transcribe RPC or authorization metadata.
+      const client = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+      const closeEv = await client.closed;
+      expect([VoiceStreamCloseCode.UNAVAILABLE, VoiceStreamCloseCode.UPSTREAM_ERROR]).toContain(
+        closeEv.code,
+      );
+      expect(client.messages.some((m) => m.type === 'warning')).toBe(true);
+      expect(mockPlaintextGrpc.calls).toHaveLength(0);
+    } finally {
+      await t.cleanup();
+      await mockPlaintextGrpc.close();
+    }
+  });
+
+  it('refuses to send API key over insecure gRPC to non-local targets with warning + close, while permitting loopback and RFC1918/private/local targets', async () => {
+    const SECRET_API_KEY = 'super-secret-remote-grpc-key-pa317';
+    let logs = '';
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        logs += chunk.toString('utf8');
+        cb();
+      },
+    });
+    const dialedTargets: Array<{ useTls: boolean; dialAddress: string }> = [];
+
+    const t = await createTestApp(
+      { POCKETAGENT_SETTINGS_ENC_KEY: ENC_KEY_B64 },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      loggerStream,
+      undefined,
+      undefined,
+      undefined,
+      {
+        voiceStreamOptions: {
+          createGrpcChannelCredentials: (useTls, dialAddress) => {
+            dialedTargets.push({ useTls, dialAddress });
+            return grpc.credentials.createInsecure();
+          },
+        },
+      },
+    );
+
+    try {
+      await t.app.listen({ host: '127.0.0.1', port: 0 });
+      const wsBaseUrl = `ws://127.0.0.1:${(t.app.server.address() as AddressInfo).port}`;
+
+      const nonLocalInsecureCases: Array<{ baseUrl: string; grpcUrl: string | null }> = [
+        // Plain http:// public domain derived to plaintext gRPC
+        { baseUrl: 'http://stt.example.com:8000', grpcUrl: null },
+        // Explicit bare host:port on public domain (even when baseUrl is https://)
+        { baseUrl: 'https://stt.example.com', grpcUrl: 'stt.example.com:50051' },
+        // Explicit grpc:// on public IPv4
+        { baseUrl: 'http://127.0.0.1:8000', grpcUrl: 'grpc://203.0.113.10:50051' },
+      ];
+
+      for (const tc of nonLocalInsecureCases) {
+        const providerId = crypto.randomUUID();
+        const modelRowId = crypto.randomUUID();
+        insertPlannerProvider(t.db, {
+          id: providerId,
+          label: 'Remote Plaintext Live-STT',
+          kind: 'live-stt',
+          baseUrl: tc.baseUrl,
+          grpcUrl: tc.grpcUrl,
+          endpoints: ['openai'],
+          secretCiphertext: encryptSecret(SECRET_API_KEY, ENC_KEY_BUF),
+          allowUnattended: false,
+          sortOrder: 1,
+          createdAt: Date.now(),
+        });
+        insertPlannerModel(t.db, {
+          id: modelRowId,
+          providerId,
+          modelId: 'realtime_eou_120m-v1',
+          label: 'Parakeet EOU',
+          supportsEffort: false,
+          defaultEffort: null,
+          capabilities: ['stt'],
+          sttStreamingMode: 'live_stt_grpc',
+          sortOrder: 1,
+          createdAt: Date.now(),
+        });
+        writePlannerNoteDictationSttModelId(t.db, modelRowId);
+
+        const client = await openVoiceStream(wsBaseUrl, 'target=note', authHeaders(t.cookie));
+        const closeEv = await client.closed;
+        expect(closeEv.code).toBe(VoiceStreamCloseCode.UPSTREAM_ERROR);
+        expect(closeEv.reason).toContain('tls required');
+        expect(client.messages).toContainEqual({
+          type: 'warning',
+          message: expect.stringMatching(/plaintext gRPC.*non-local/i),
+        });
+      }
+
+      // Zero channels were ever constructed or dialed for any non-local insecure target!
+      expect(dialedTargets).toHaveLength(0);
+      expect(logs).not.toContain(SECRET_API_KEY);
+
+      // Conversely, private / local targets (RFC1918, link-local, *.local, single-label)
+      // ARE permitted with an API key over plaintext gRPC (never tripped by the non-local guard).
+      for (const localTarget of [
+        '10.0.0.5:50051',
+        '192.168.1.20:50051',
+        '169.254.1.10:50051',
+        'voice.local:50051',
+        'live-stt:50051',
+      ]) {
+        const warnings: string[] = [];
+        let credCalledWith: { useTls: boolean; dialAddress: string } | null = null;
+        const stream = startLiveSttGrpcStream({
+          grpcTarget: localTarget,
+          useTls: false,
+          model: 'realtime_eou_120m-v1',
+          language: '',
+          apiKey: SECRET_API_KEY,
+          send: (msg) => {
+            if (msg.type === 'warning') warnings.push(msg.message);
+          },
+          close: () => {},
+          logger: { info() {}, warn() {}, debug() {} },
+          createChannelCredentials: (useTls, dialAddress) => {
+            credCalledWith = { useTls, dialAddress };
+            return grpc.credentials.createInsecure();
+          },
+        });
+        expect(credCalledWith, localTarget).toEqual({ useTls: false, dialAddress: localTarget });
+        expect(warnings, localTarget).toEqual([]);
+        stream.abort();
+      }
+    } finally {
+      await t.cleanup();
     }
   });
 });

@@ -2481,6 +2481,21 @@ describe('ProvidersAndModelsPage (PA-132, PA-148, PA-152)', () => {
     expect(liveAddHtml).toContain('data-testid="new-provider-grpc-url"');
     expect(liveAddHtml).toContain('e.g. 127.0.0.1:50051 — leave blank to derive from URL');
     expect(liveAddHtml).toContain('Effective gRPC target: <code>10.0.0.5:50051</code>');
+    expect(liveAddHtml).toContain('plaintext');
+    expect(liveAddHtml).toContain('grpcs://');
+
+    // Create form shows TLS transport when baseUrl is https:// or grpcUrl is grpcs://
+    const liveHttpsAddHtml = renderToStaticMarkup(
+      <AddProviderForm {...liveAddProps} baseUrl="https://stt.example.com" grpcUrl="" />,
+    );
+    expect(liveHttpsAddHtml).toContain('Effective gRPC target: <code>stt.example.com:50051</code>');
+    expect(liveHttpsAddHtml).toContain('· TLS');
+
+    const liveGrpcsAddHtml = renderToStaticMarkup(
+      <AddProviderForm {...liveAddProps} grpcUrl="grpcs://stt.example.com:50055" />,
+    );
+    expect(liveGrpcsAddHtml).toContain('Effective gRPC target: <code>stt.example.com:50055</code>');
+    expect(liveGrpcsAddHtml).toContain('· TLS');
 
     // Non-live-stt create form hides gRPC address
     const oaiAddHtml = renderToStaticMarkup(

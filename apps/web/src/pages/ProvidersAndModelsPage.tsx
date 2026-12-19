@@ -12,7 +12,6 @@ import {
   OPENCODE_ZEN_PROVIDER_DEFAULTS,
   PLANNER_MODEL_CAPABILITIES,
   defaultEndpointsForProviderKind,
-  deriveLiveSttGrpcAddress,
   effectivePlannerModelCapabilities,
   effectiveSttStreamingMode,
   isAudioProviderKind,
@@ -21,6 +20,7 @@ import {
   isSubscriptionProviderKind,
   parseTemplatePayload,
   plannerModelHasCapability,
+  resolveLiveSttGrpcTarget,
   type AutocompleteContextLevel,
   type AutocompleteDetectionReason,
   type AutocompleteEffectiveMode,
@@ -1802,11 +1802,17 @@ export function AddProviderForm({
                 disabled={busy}
                 onChange={(e) => onChangeGrpcUrl?.(e.target.value)}
               />
-              {deriveLiveSttGrpcAddress(baseUrl, grpcUrl) && (
-                <span className="planner-row-meta">
-                  Effective gRPC target: <code>{deriveLiveSttGrpcAddress(baseUrl, grpcUrl)}</code>
-                </span>
-              )}
+              {(() => {
+                const target = resolveLiveSttGrpcTarget(baseUrl, grpcUrl);
+                if (!target) return null;
+                return (
+                  <span className="planner-row-meta">
+                    Effective gRPC target: <code>{target.address}</code> ·{' '}
+                    {target.useTls ? 'TLS' : 'plaintext'} (use <code>grpcs://</code> for TLS or{' '}
+                    <code>grpc://</code> for plaintext)
+                  </span>
+                );
+              })()}
             </div>
           )}
 
@@ -3128,24 +3134,26 @@ export function PlannerProviderSection({
                 onChange={(e) => setGrpcUrlInput(e.target.value)}
               />
               {(() => {
-                const effectiveAddr =
-                  deriveLiveSttGrpcAddress(
-                    baseUrlInput || provider.baseUrl,
-                    grpcUrlInput,
-                    discoveredGrpcPort,
-                  ) ?? discoveredGrpcAddress;
+                const resolvedTarget = resolveLiveSttGrpcTarget(
+                  baseUrlInput || provider.baseUrl,
+                  grpcUrlInput,
+                  discoveredGrpcPort,
+                );
+                const effectiveAddr = resolvedTarget?.address ?? discoveredGrpcAddress;
                 if (!effectiveAddr) return null;
+                const transportLabel = resolvedTarget?.useTls ? 'TLS' : 'plaintext';
                 return (
                   <span
                     className="planner-row-meta"
                     data-testid={`provider-effective-grpc-${provider.id}`}
                   >
-                    Effective gRPC target: <code>{effectiveAddr}</code>
+                    Effective gRPC target: <code>{effectiveAddr}</code> · {transportLabel}
                     {!grpcUrlInput.trim() && discoveredGrpcPort !== null
                       ? ` (discovered port ${discoveredGrpcPort})`
                       : !grpcUrlInput.trim()
                         ? ' (derived from URL)'
                         : ''}
+                    {' — '}use <code>grpcs://</code> for TLS or <code>grpc://</code> for plaintext
                     {!grpcUrlInput.trim() &&
                       discoveredGrpcPort !== null &&
                       discoveredGrpcAddress && (

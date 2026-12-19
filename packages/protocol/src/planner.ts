@@ -723,9 +723,25 @@ function formatGrpcHostPort(hostname: string, port: number): string {
   return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;
 }
 
+export type LiveSttGrpcScheme = 'grpc' | 'grpcs' | 'http' | 'https';
+
 /**
- * PA-316: Parses a `host:port` (or optional `grpc://host:port` / `http://host:port`)
- * address into `{ host, port }` suitable for `net.createConnection` / gRPC channels.
+ * PA-317: Extracts an explicit `grpc://`, `grpcs://`, `http://`, or `https://`
+ * scheme prefix if present, or `null` for bare `host:port` strings.
+ */
+export function extractLiveSttGrpcScheme(
+  address: string | null | undefined,
+): LiveSttGrpcScheme | null {
+  const trimmed = (address ?? '').trim();
+  const match = /^(grpcs?|https?):\/\//i.exec(trimmed);
+  if (!match) return null;
+  return match[1]!.toLowerCase() as LiveSttGrpcScheme;
+}
+
+/**
+ * PA-316 / PA-317: Parses a `host:port` (or optional `grpc://` / `grpcs://` /
+ * `http://` / `https://` prefixed address) into `{ host, port }` suitable for
+ * `net.createConnection` / gRPC channels (scheme stripped).
  */
 export function parseLiveSttGrpcHostPort(
   address: string | null | undefined,
@@ -733,7 +749,11 @@ export function parseLiveSttGrpcHostPort(
 ): { host: string; port: number } | null {
   const trimmed = (address ?? '').trim();
   if (!trimmed) return null;
-  const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  const anySchemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  if (anySchemeMatch && !/^(?:grpcs?|https?)$/i.test(anySchemeMatch[1]!)) {
+    return null;
+  }
+  const withoutScheme = anySchemeMatch ? trimmed.slice(anySchemeMatch[0].length) : trimmed;
   const authority = withoutScheme.split('/')[0]?.trim() ?? '';
   if (!authority) return null;
   const match = /^(\[[^\]]+\]|[^:/\s]+)(?::(\d+))?$/.exec(authority);
@@ -750,16 +770,28 @@ export function parseLiveSttGrpcHostPort(
   return { host: bareHost, port: defaultPort };
 }
 
+export interface LiveSttGrpcTargetSpec {
+  /** Dialable `host:port` address with any `grpc://` / `grpcs://` scheme stripped. */
+  address: string;
+  host: string;
+  port: number;
+  /** True when the gRPC channel should use TLS (`grpc.credentials.createSsl()`). */
+  useTls: boolean;
+}
+
 /**
- * PA-316: Derives the effective `host:port` gRPC target for a `live-stt` provider:
- * 1. Explicit `grpcUrl` if set (preserves explicit port; falls back to `discoveredGrpcPort` or `50051` if portless).
- * 2. Hostname from `baseUrl` paired with `discoveredGrpcPort` (if valid) or default `50051`.
+ * PA-317: Resolves the effective `live-stt` gRPC dial target (`host:port`,
+ * scheme stripped) and transport security (`useTls`):
+ * - Explicit `grpcUrl`: `grpcs://` (or `https://`) -> TLS; bare `host:port`
+ *   and `grpc://` (or `http://`) -> plaintext (insecure).
+ * - Derived from `baseUrl` (when `grpcUrl` is unset): `https://` -> TLS;
+ *   `http://` or schemeless -> plaintext.
  */
-export function deriveLiveSttGrpcAddress(
+export function resolveLiveSttGrpcTarget(
   baseUrl: string | null | undefined,
   grpcUrl?: string | null,
   discoveredGrpcPort?: number | null,
-): string | null {
+): LiveSttGrpcTargetSpec | null {
   const fallbackPort = isValidPort(discoveredGrpcPort)
     ? discoveredGrpcPort
     : DEFAULT_LIVE_STT_GRPC_PORT;
@@ -767,7 +799,14 @@ export function deriveLiveSttGrpcAddress(
   const trimmedGrpc = (grpcUrl ?? '').trim();
   if (trimmedGrpc.length > 0) {
     const parsed = parseLiveSttGrpcHostPort(trimmedGrpc, fallbackPort);
-    return parsed ? formatGrpcHostPort(parsed.host, parsed.port) : null;
+    if (!parsed) return null;
+    const scheme = extractLiveSttGrpcScheme(trimmedGrpc);
+    return {
+      address: formatGrpcHostPort(parsed.host, parsed.port),
+      host: parsed.host,
+      port: parsed.port,
+      useTls: scheme === 'grpcs' || scheme === 'https',
+    };
   }
 
   const trimmedBase = (baseUrl ?? '').trim();
@@ -778,10 +817,156 @@ export function deriveLiveSttGrpcAddress(
   try {
     const url = new URL(candidate);
     if (!url.hostname) return null;
-    return formatGrpcHostPort(url.hostname, fallbackPort);
+    const bareHost = url.hostname.replace(/^\[|\]$/g, '');
+    return {
+      address: formatGrpcHostPort(bareHost, fallbackPort),
+      host: bareHost,
+      port: fallbackPort,
+      useTls: url.protocol === 'https:',
+    };
   } catch {
     return null;
   }
+}
+
+/**
+ * PA-316: Derives the effective `host:port` gRPC target for a `live-stt` provider:
+ * 1. Explicit `grpcUrl` if set (preserves explicit port; falls back to `discoveredGrpcPort` or `50051` if portless).
+ * 2. Hostname from `baseUrl` paired with `discoveredGrpcPort` (if valid) or default `50051`.
+ */
+export function deriveLiveSttGrpcAddress(
+  baseUrl: string | null | undefined,
+  grpcUrl?: string | null,
+  discoveredGrpcPort?: number | null,
+): string | null {
+  return resolveLiveSttGrpcTarget(baseUrl, grpcUrl, discoveredGrpcPort)?.address ?? null;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+    octets.push(num);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function isLocalOrPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  return false;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  // Strip optional zone ID (e.g. fe80::1%eth0).
+  const withoutZone = host.split('%')[0] ?? '';
+  if (!withoutZone.includes(':')) return null;
+  const doubleColonParts = withoutZone.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (allowIpv4Tail && i === tokens.length - 1 && token.includes('.')) {
+        const ipv4 = parseIpv4Octets(token);
+        if (!ipv4) return null;
+        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0]!, true);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSide(doubleColonParts[0]!, false);
+  const right = parseSide(doubleColonParts[1]!, true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * PA-317: Returns true when `host` is a loopback, RFC1918 / IPv6 ULA private,
+ * link-local, `*.local`, `localhost`, or single-label local hostname where
+ * plaintext gRPC metadata is permitted. Multi-label public hostnames and public
+ * IP addresses return false so bearer API keys are never sent in clear over
+ * untrusted networks.
+ */
+export function isLocalOrPrivateGrpcHost(host: string | null | undefined): boolean {
+  const bare = (host ?? '').trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!bare) return false;
+
+  if (bare === 'localhost' || bare.endsWith('.localhost') || bare.endsWith('.local')) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(bare);
+  if (ipv4) {
+    return isLocalOrPrivateIpv4(ipv4);
+  }
+
+  if (bare.includes(':')) {
+    const groups = parseIpv6Groups(bare);
+    if (!groups) return false;
+    // ::1 loopback
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    ) {
+      return true;
+    }
+    // ::ffff:a.b.c.d IPv4-mapped IPv6
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff
+    ) {
+      const hi = groups[6]!;
+      const lo = groups[7]!;
+      return isLocalOrPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    // fc00::/7 Unique Local Address (IPv6 private)
+    if ((groups[0]! & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 Link-local
+    if ((groups[0]! & 0xffc0) === 0xfe80) return true;
+    return false;
+  }
+
+  // Single-label local hostnames (e.g. `live-stt`, `gpu01`, Docker service names),
+  // excluding numeric/hex integer IP encodings like `2130706433` or `0x08080808`.
+  if (!bare.includes('.') && /^[a-z0-9-]+$/i.test(bare) && !/^(?:\d+|0x[0-9a-f]+)$/i.test(bare)) {
+    return true;
+  }
+
+  return false;
 }
 
 /**

@@ -2,13 +2,23 @@
  * PA-317: `live-stt` bidirectional gRPC streaming worker (`livestt.v1.StreamingASR/Transcribe`).
  *
  * Bridges raw 16 kHz mono PCM16 frames from the browser WebSocket to a `live-stt`
- * gRPC server over an insecure channel (`@grpc/grpc-js` + `@grpc/proto-loader`,
- * pure JS with zero native addons), so browsers never need gRPC-Web or upstream
- * API keys.
+ * gRPC server (`@grpc/grpc-js` + `@grpc/proto-loader`, pure JS with zero native
+ * addons), so browsers never need gRPC-Web or upstream API keys.
+ *
+ * Transport security:
+ * - Uses TLS (`grpc.credentials.createSsl()`) when `useTls` is true (derived from
+ *   an `https://` provider `baseUrl` or an explicit `grpcs://` `grpcUrl`), and
+ *   plaintext (`grpc.credentials.createInsecure()`) for bare `host:port` / `grpc://`
+ *   / `http://`.
+ * - Refuses to send `authorization` metadata over a plaintext channel to any
+ *   non-loopback, non-private host (loopback, RFC1918, IPv6 ULA, link-local,
+ *   `*.local`, and single-label local hostnames count as local), surfacing a
+ *   `warning` + close rather than leaking credentials in clear or silently
+ *   dropping them.
  *
  * Epic PA-315 invariant: audio bytes and transcript text are NEVER written to
  * disk or server logs. Only structural metadata (gRPC status codes, recycle
- * metrics, warning codes) may be logged.
+ * metrics, warning codes, TLS booleans) may be logged.
  */
 
 import crypto from 'node:crypto';
@@ -20,6 +30,9 @@ import type { FastifyBaseLogger } from 'fastify';
 import {
   VOICE_STREAM_SAMPLE_RATE_HZ,
   VoiceStreamCloseCode,
+  extractLiveSttGrpcScheme,
+  isLocalOrPrivateGrpcHost,
+  parseLiveSttGrpcHostPort,
   type VoiceStreamServerMessage,
   type VoiceStreamStatusState,
 } from '@pocketagent/protocol';
@@ -66,8 +79,13 @@ export interface VoiceUpstreamStream {
 }
 
 export interface LiveSttGrpcStreamOptions {
-  /** Effective `host:port` gRPC target (e.g. `127.0.0.1:50051`). */
+  /** Effective `host:port` gRPC target (or optional `grpc://`/`grpcs://` URI, stripped before dialing). */
   grpcTarget: string;
+  /**
+   * Whether to dial `grpcTarget` over TLS (`grpc.credentials.createSsl()`).
+   * Defaults to `true` when `grpcTarget` itself carries `grpcs://`/`https://`, else `false`.
+   */
+  useTls?: boolean;
   /** Upstream model key, or `null`/`''`/`'default'`/`'default-stt'` for server default. */
   model: string | null;
   /** ISO-639-1 / BCP-47 language hint, or `''` for model default / auto-detect. */
@@ -82,6 +100,16 @@ export interface LiveSttGrpcStreamOptions {
   logger: Pick<FastifyBaseLogger, 'info' | 'warn' | 'debug'>;
   /** Bounded timeout waiting for `Final` after client `{ type: 'stop' }`. */
   finalizeTimeoutMs?: number;
+  /** Optional channel-credentials factory seam for unit tests. */
+  createChannelCredentials?: (useTls: boolean, dialAddress: string) => grpc.ChannelCredentials;
+}
+
+/**
+ * Creates the `@grpc/grpc-js` channel credentials for a `live-stt` stream:
+ * TLS (`createSsl()`) when `useTls` is true, plaintext (`createInsecure()`) otherwise.
+ */
+export function createLiveSttGrpcChannelCredentials(useTls: boolean): grpc.ChannelCredentials {
+  return useTls ? grpc.credentials.createSsl() : grpc.credentials.createInsecure();
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +234,43 @@ export function stripLanguageTag(text: string): string {
   );
 }
 
+/**
+ * Matches a trailing partial BCP-47 language tag prefix (e.g. `" <"`, `" <en"`,
+ * `" <en-U"`) at the end of a streaming delta so a Nemotron `<en-US>` tag split
+ * across two consecutive deltas is still stripped without injecting spaces or
+ * breaking SentencePiece word boundaries.
+ */
+const TRAILING_PARTIAL_TAG_RE = /(\s*<(?:[a-z]{1,3}(?:-[A-Za-z0-9]{0,8})*)?)$/;
+
+export class LanguageTagStripper {
+  private carry = '';
+
+  feed(chunk: string): string {
+    if (!chunk) return '';
+    const combined = this.carry + chunk;
+    this.carry = '';
+    const stripped = stripLanguageTag(combined);
+    const partialMatch = TRAILING_PARTIAL_TAG_RE.exec(stripped);
+    if (partialMatch?.[1]) {
+      this.carry = partialMatch[1];
+      return stripped.slice(0, stripped.length - partialMatch[1].length);
+    }
+    return stripped;
+  }
+
+  flush(trailing = ''): string {
+    const combined = this.carry + trailing;
+    this.carry = '';
+    return stripLanguageTag(combined);
+  }
+}
+
+const NOOP_UPSTREAM_STREAM: VoiceUpstreamStream = {
+  pushAudio() {},
+  stop() {},
+  abort() {},
+};
+
 function normalizeWireModel(model: string | null | undefined): string {
   const trimmed = (model ?? '').trim();
   if (!trimmed || trimmed === 'default' || trimmed === LIVE_STT_DEFAULT_STT_MODEL_ID) {
@@ -235,12 +300,51 @@ function mapGrpcErrorCloseCode(code: number): { code: number; reason: string } {
  * initial `StreamConfig`, and relays events to the browser WebSocket callbacks.
  */
 export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): VoiceUpstreamStream {
+  const parsedTarget = parseLiveSttGrpcHostPort(options.grpcTarget);
+  if (!parsedTarget) {
+    options.send({
+      type: 'warning',
+      message: 'Invalid live-stt gRPC target address.',
+    });
+    options.close(VoiceStreamCloseCode.BAD_REQUEST, 'invalid grpc target');
+    return NOOP_UPSTREAM_STREAM;
+  }
+
+  const dialAddress = parsedTarget.host.includes(':')
+    ? `[${parsedTarget.host}]:${parsedTarget.port}`
+    : `${parsedTarget.host}:${parsedTarget.port}`;
+  const explicitScheme = extractLiveSttGrpcScheme(options.grpcTarget);
+  const useTls =
+    options.useTls !== undefined
+      ? options.useTls
+      : explicitScheme === 'grpcs' || explicitScheme === 'https';
+
+  const trimmedKey = options.apiKey?.trim() ?? '';
+  if (!useTls && trimmedKey.length > 0 && !isLocalOrPrivateGrpcHost(parsedTarget.host)) {
+    options.logger.warn(
+      { useTls: false, hasApiKey: true, localHost: false },
+      'refused to send live-stt API key over insecure gRPC to non-local host',
+    );
+    options.send({
+      type: 'warning',
+      message:
+        'Refusing to send API key over plaintext gRPC to a non-local host. Use a grpcs:// address or https:// provider URL for TLS.',
+    });
+    options.close(
+      VoiceStreamCloseCode.UPSTREAM_ERROR,
+      'tls required for non-local grpc api key',
+    );
+    return NOOP_UPSTREAM_STREAM;
+  }
+
   const { StreamingASR } = loadLiveSttGrpcPackage().livestt.v1;
   const finalizeTimeoutMs = options.finalizeTimeoutMs ?? DEFAULT_GRPC_FINALIZE_TIMEOUT_MS;
   const wireModel = normalizeWireModel(options.model);
 
-  const client = new StreamingASR(options.grpcTarget, grpc.credentials.createInsecure());
-  const trimmedKey = options.apiKey?.trim() ?? '';
+  const credentials = options.createChannelCredentials
+    ? options.createChannelCredentials(useTls, dialAddress)
+    : createLiveSttGrpcChannelCredentials(useTls);
+  const client = new StreamingASR(dialAddress, credentials);
   let call: grpc.ClientDuplexStream<LiveSttTranscriptionRequest, LiveSttTranscriptionEvent>;
   if (trimmedKey.length > 0) {
     const metadata = new grpc.Metadata();
@@ -250,6 +354,7 @@ export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): Voice
     call = client.Transcribe();
   }
 
+  const tagStripper = new LanguageTagStripper();
   let closed = false;
   let stopping = false;
   let aborted = false;
@@ -337,7 +442,7 @@ export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): Voice
 
       case 'delta': {
         const raw = typeof event.delta?.text === 'string' ? event.delta.text : '';
-        const cleaned = stripLanguageTag(raw);
+        const cleaned = tagStripper.feed(raw);
         if (cleaned.length > 0) {
           emitStatus('calling');
           // Leading whitespace is preserved verbatim as the sole word-boundary
@@ -348,6 +453,11 @@ export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): Voice
       }
 
       case 'eou': {
+        const held = tagStripper.flush();
+        if (held.length > 0) {
+          emitStatus('calling');
+          options.send({ type: 'delta', text: held });
+        }
         options.send({ type: 'eou' });
         emitStatus('idle');
         break;
@@ -392,7 +502,7 @@ export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): Voice
 
       case 'final': {
         const raw = typeof event.final?.text === 'string' ? event.final.text : '';
-        const cleaned = stripLanguageTag(raw);
+        const cleaned = tagStripper.flush(raw);
         finalSent = true;
         options.send({ type: 'final', text: cleaned });
         emitStatus('idle');
@@ -420,9 +530,12 @@ export function startLiveSttGrpcStream(options: LiveSttGrpcStreamOptions): Voice
       teardownGrpc(false);
       return;
     }
+    const held = tagStripper.flush();
     if (stopping && !finalSent) {
       finalSent = true;
-      options.send({ type: 'final', text: '' });
+      options.send({ type: 'final', text: held });
+    } else if (held.length > 0) {
+      options.send({ type: 'delta', text: held });
     }
     emitStatus('idle');
     finishClose(1000, 'stream finished', false);

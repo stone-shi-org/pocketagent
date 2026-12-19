@@ -19,6 +19,7 @@ import { createLiveSttClient, LiveSttError, type TranscriptionResult } from '../
 import {
   DEFAULT_GRPC_FINALIZE_TIMEOUT_MS,
   startLiveSttGrpcStream,
+  type LiveSttGrpcStreamOptions,
   type VoiceUpstreamStream,
 } from '../voice/live-stt-grpc-stream.js';
 import {
@@ -61,6 +62,8 @@ export interface VoiceStreamRouteOptions {
   realtimeCommitIntervalMs?: number;
   /** OpenAI `/v1/realtime` handshake timeout in ms (default 10_000). */
   realtimeOpenTimeoutMs?: number;
+  /** Optional gRPC channel-credentials factory override for unit tests. */
+  createGrpcChannelCredentials?: LiveSttGrpcStreamOptions['createChannelCredentials'];
 }
 
 function rawDataToBuffer(raw: RawData): Buffer {
@@ -656,6 +659,7 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
           mode,
           principal,
           hasApiKey: Boolean(target.apiKey),
+          ...(mode === 'live_stt_grpc' ? { grpcUseTls: target.grpcUseTls } : {}),
         },
         'voice stream opened',
       );
@@ -663,6 +667,7 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
       if (mode === 'live_stt_grpc') {
         upstream = startLiveSttGrpcStream({
           grpcTarget: target.grpcTarget!,
+          useTls: target.grpcUseTls,
           model: target.modelId,
           language: target.language,
           apiKey: target.apiKey,
@@ -671,6 +676,9 @@ export const voiceRoutes: FastifyPluginAsync = async (app) => {
           logger: request.log,
           finalizeTimeoutMs:
             voiceStreamOptions?.finalizeTimeoutMs ?? DEFAULT_GRPC_FINALIZE_TIMEOUT_MS,
+          ...(voiceStreamOptions?.createGrpcChannelCredentials
+            ? { createChannelCredentials: voiceStreamOptions.createGrpcChannelCredentials }
+            : {}),
         });
       } else {
         upstream = startOpenAiRealtimeStream({
