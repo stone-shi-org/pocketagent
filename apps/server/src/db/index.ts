@@ -786,6 +786,7 @@ export const PLANNER_PROVIDERS_DDL = `
     label             TEXT NOT NULL,
     kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'ideogram', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
     base_url          TEXT NOT NULL,
+    grpc_url          TEXT,
     endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
     secret_ciphertext TEXT,
     allow_unattended  INTEGER NOT NULL DEFAULT 0,
@@ -2938,6 +2939,7 @@ function migratePlannerProvidersSchema(db: Db): void {
     ),
   );
   const hasEndpointsJson = providerCols.has('endpoints_json');
+  const hasGrpcUrl = providerCols.has('grpc_url');
   const requiredProviderKinds = [
     "'openai'",
     "'anthropic'",
@@ -2962,12 +2964,14 @@ function migratePlannerProvidersSchema(db: Db): void {
                WHEN kind IN ('anthropic', 'claude-oauth') THEN '["anthropic"]'
                ELSE '["openai"]'
              END`;
+        const grpcUrlSelect = hasGrpcUrl ? 'grpc_url' : 'NULL';
         db.exec(`
           CREATE TABLE planner_providers_new (
             id                TEXT PRIMARY KEY,
             label             TEXT NOT NULL,
             kind              TEXT NOT NULL DEFAULT 'openai-compatible' CHECK (kind IN ('openai-compatible', 'openai', 'anthropic', 'deepseek', 'opencode-zen', 'opencode-go', 'gemini', 'live-stt', 'audio-openai', 'image-openai', 'ideogram', 'claude-oauth', 'codex-oauth', 'gemini-oauth', 'antigravity-oauth')),
             base_url          TEXT NOT NULL,
+            grpc_url          TEXT,
             endpoints_json    TEXT NOT NULL DEFAULT '["openai"]',
             secret_ciphertext TEXT,
             allow_unattended  INTEGER NOT NULL DEFAULT 0,
@@ -2977,11 +2981,11 @@ function migratePlannerProvidersSchema(db: Db): void {
             last_error        TEXT
           );
           INSERT INTO planner_providers_new (
-            id, label, kind, base_url, endpoints_json, secret_ciphertext, allow_unattended,
+            id, label, kind, base_url, grpc_url, endpoints_json, secret_ciphertext, allow_unattended,
             sort_order, created_at, last_tested_at, last_error
           )
           SELECT
-            id, label, kind, base_url, ${endpointsSelect}, secret_ciphertext, allow_unattended,
+            id, label, kind, base_url, ${grpcUrlSelect}, ${endpointsSelect}, secret_ciphertext, allow_unattended,
             sort_order, created_at, last_tested_at, last_error
           FROM planner_providers;
           DROP TABLE planner_providers;
@@ -2994,6 +2998,9 @@ function migratePlannerProvidersSchema(db: Db): void {
     } finally {
       db.pragma('foreign_keys = ON');
     }
+  } else if (providerCols.size > 0 && !hasGrpcUrl) {
+    // PA-316: additive nullable gRPC override column for `live-stt` providers.
+    db.exec('ALTER TABLE planner_providers ADD COLUMN grpc_url TEXT');
   }
   const modelCols = new Set(
     (db.prepare('PRAGMA table_info(planner_models)').all() as { name: string }[]).map(
@@ -3042,20 +3049,26 @@ function migratePlannerProvidersSchema(db: Db): void {
         supports_images   INTEGER,
         supports_pdf      INTEGER,
         capabilities_json TEXT,
-        sample_rate_hz    INTEGER
+        sample_rate_hz    INTEGER,
+        stt_streaming_mode  TEXT,
+        stt_has_eou         INTEGER,
+        stt_has_punctuation INTEGER,
+        stt_multilingual    INTEGER
       );
 
       INSERT INTO planner_models_new (
         id, provider_id, model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz
+        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz,
+        stt_streaming_mode, stt_has_eou, stt_has_punctuation, stt_multilingual
       )
       SELECT
         id, 'default', model_id, label, sort_order, created_at,
         supports_effort, default_effort, context_window, max_output_tokens,
         prompt_caching, price_input, price_output, price_cache_read,
-        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz
+        price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz,
+        stt_streaming_mode, stt_has_eou, stt_has_punctuation, stt_multilingual
       FROM planner_models;
 
       DROP TABLE planner_models;
@@ -3439,6 +3452,19 @@ export function openDatabase(databasePath: string): Db {
   // PA-305: optional audio sample rate in Hz (e.g. discovered from live-stt GET /v1/models).
   if (plannerModelColumns.size > 0 && !plannerModelColumns.has('sample_rate_hz')) {
     db.exec('ALTER TABLE planner_models ADD COLUMN sample_rate_hz INTEGER');
+  }
+  // PA-316: optional STT transport & capability metadata (nullable for backward compatibility).
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('stt_streaming_mode')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN stt_streaming_mode TEXT');
+  }
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('stt_has_eou')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN stt_has_eou INTEGER');
+  }
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('stt_has_punctuation')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN stt_has_punctuation INTEGER');
+  }
+  if (plannerModelColumns.size > 0 && !plannerModelColumns.has('stt_multilingual')) {
+    db.exec('ALTER TABLE planner_models ADD COLUMN stt_multilingual INTEGER');
   }
   for (const column of ['price_input', 'price_output', 'price_cache_read', 'price_cache_write']) {
     if (plannerModelColumns.size > 0 && !plannerModelColumns.has(column)) {

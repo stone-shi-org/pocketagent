@@ -691,7 +691,97 @@ export const ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE =
   "This chat uses an Antigravity (Google) subscription OAuth credential directly against Google's Code Assist API, not a Google Cloud / Gemini API key. Using a consumer or enterprise Code Assist token outside the official Antigravity client may violate Google's Terms of Service or your organization's seat policy and carries account risk. Usage counts against your Antigravity model quota rather than per-token billing.";
 
 /**
- * PA-148 / PA-149 / PA-150 / PA-151 / PA-154: one configured LLM provider in `planner_providers`.
+ * PA-316: Transport mode for Speech-to-Text (`stt`) models.
+ * - `'batch'` (default when `null` / omitted): HTTP `POST /v1/audio/transcriptions`.
+ * - `'live_stt_grpc'`: `live-stt` bidirectional gRPC streaming.
+ * - `'openai_realtime'`: OpenAI-compatible WebSocket `/v1/realtime` streaming.
+ */
+export const STT_STREAMING_MODES = ['batch', 'live_stt_grpc', 'openai_realtime'] as const;
+export const SttStreamingMode = z.enum(STT_STREAMING_MODES);
+export type SttStreamingMode = z.infer<typeof SttStreamingMode>;
+
+/** PA-316: Effective STT transport mode (`null` / omitted defaults to `'batch'`). */
+export function effectiveSttStreamingMode(
+  mode: SttStreamingMode | null | undefined,
+): SttStreamingMode {
+  return mode ?? 'batch';
+}
+
+/** PA-316: Default `live-stt` gRPC server port when neither `grpcUrl` nor `/api/config` specifies one. */
+export const DEFAULT_LIVE_STT_GRPC_PORT = 50051;
+
+function isValidPort(port: number | null | undefined): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function formatGrpcHostPort(hostname: string, port: number): string {
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  return bare.includes(':') ? `[${bare}]:${port}` : `${bare}:${port}`;
+}
+
+/**
+ * PA-316: Parses a `host:port` (or optional `grpc://host:port` / `http://host:port`)
+ * address into `{ host, port }` suitable for `net.createConnection` / gRPC channels.
+ */
+export function parseLiveSttGrpcHostPort(
+  address: string | null | undefined,
+  defaultPort: number = DEFAULT_LIVE_STT_GRPC_PORT,
+): { host: string; port: number } | null {
+  const trimmed = (address ?? '').trim();
+  if (!trimmed) return null;
+  const withoutScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  const authority = withoutScheme.split('/')[0]?.trim() ?? '';
+  if (!authority) return null;
+  const match = /^(\[[^\]]+\]|[^:/\s]+)(?::(\d+))?$/.exec(authority);
+  if (!match) return null;
+  const rawHost = match[1]?.trim() ?? '';
+  const bareHost = rawHost.replace(/^\[|\]$/g, '');
+  if (!bareHost) return null;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!isValidPort(port)) return null;
+    return { host: bareHost, port };
+  }
+  if (!isValidPort(defaultPort)) return null;
+  return { host: bareHost, port: defaultPort };
+}
+
+/**
+ * PA-316: Derives the effective `host:port` gRPC target for a `live-stt` provider:
+ * 1. Explicit `grpcUrl` if set (preserves explicit port; falls back to `discoveredGrpcPort` or `50051` if portless).
+ * 2. Hostname from `baseUrl` paired with `discoveredGrpcPort` (if valid) or default `50051`.
+ */
+export function deriveLiveSttGrpcAddress(
+  baseUrl: string | null | undefined,
+  grpcUrl?: string | null,
+  discoveredGrpcPort?: number | null,
+): string | null {
+  const fallbackPort = isValidPort(discoveredGrpcPort)
+    ? discoveredGrpcPort
+    : DEFAULT_LIVE_STT_GRPC_PORT;
+
+  const trimmedGrpc = (grpcUrl ?? '').trim();
+  if (trimmedGrpc.length > 0) {
+    const parsed = parseLiveSttGrpcHostPort(trimmedGrpc, fallbackPort);
+    return parsed ? formatGrpcHostPort(parsed.host, parsed.port) : null;
+  }
+
+  const trimmedBase = (baseUrl ?? '').trim();
+  if (!trimmedBase) return null;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedBase)
+    ? trimmedBase
+    : `http://${trimmedBase}`;
+  try {
+    const url = new URL(candidate);
+    if (!url.hostname) return null;
+    return formatGrpcHostPort(url.hostname, fallbackPort);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * PA-148 / PA-149 / PA-150 / PA-151 / PA-154 / PA-316: one configured LLM provider in `planner_providers`.
  * Each provider owns its own `planner_models` rows (`ON DELETE CASCADE`). Secrets
  * live in `secret_ciphertext` encrypted with `POCKETAGENT_SETTINGS_ENC_KEY` and
  * are write-only (never returned or revealed over HTTP).
@@ -701,6 +791,8 @@ export const PlannerProvider = z.object({
   label: z.string(),
   kind: PlannerProviderKind,
   baseUrl: z.string(),
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'` when gRPC differs from `<baseUrl hostname>:50051`. */
+  grpcUrl: z.string().nullable().optional(),
   /** PA-154: enabled wire protocols (`openai`, `anthropic`). */
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   hasApiKey: z.boolean(),
@@ -737,6 +829,8 @@ export const CreatePlannerProviderRequest = z
     label: z.string().min(1).max(128),
     kind: PlannerProviderKind.optional().default('openai-compatible'),
     baseUrl: z.string().max(2048).optional(),
+    /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'`. */
+    grpcUrl: z.string().max(2048).nullable().optional(),
     /** PA-154: enabled wire protocols (`openai`, `anthropic`). Defaults per `kind`. */
     endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
     /** Optional: a local OpenAI-compatible server (vLLM, Ollama) may need no key. */
@@ -768,6 +862,8 @@ export type CreatePlannerProviderRequest = z.infer<typeof CreatePlannerProviderR
 export const UpdatePlannerProviderRequest = z.object({
   label: z.string().min(1).max(128).optional(),
   baseUrl: z.string().min(1).max(2048).optional(),
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'` (`null` or `''` clears). */
+  grpcUrl: z.string().max(2048).nullable().optional(),
   /** PA-154: update enabled wire protocols (`openai`, `anthropic`). */
   endpoints: z.array(PlannerProviderEndpoint).min(1).optional(),
   /** Omitted or blank keeps the stored key; pass `clearApiKey: true` to clear it. */
@@ -930,6 +1026,17 @@ export const PlannerModel = z.object({
    * `live-stt` `GET /v1/models` discovery metadata for TTS/ASR models.
    */
   sampleRateHz: z.number().int().positive().nullable().optional(),
+  /**
+   * PA-316: STT transport mode (`'batch'`, `'live_stt_grpc'`, `'openai_realtime'`).
+   * `null` / omitted is treated as `'batch'`.
+   */
+  sttStreamingMode: SttStreamingMode.nullable().optional(),
+  /** PA-316: whether the STT model emits `<EOU>` turn boundaries (`null` = unknown). */
+  sttHasEou: z.boolean().nullable().optional(),
+  /** PA-316: whether the STT model emits native punctuation (`null` = unknown). */
+  sttHasPunctuation: z.boolean().nullable().optional(),
+  /** PA-316: whether the STT model supports multiple languages (`null` = unknown). */
+  sttMultilingual: z.boolean().nullable().optional(),
 });
 export type PlannerModel = z.infer<typeof PlannerModel>;
 
@@ -979,6 +1086,10 @@ export const PlannerModelOptionalFields = {
   supportsPdf: z.boolean().nullable().optional(),
   capabilities: PlannerModelCapabilityList.nullable().optional(),
   sampleRateHz: z.number().int().positive().max(384_000).nullable().optional(),
+  sttStreamingMode: SttStreamingMode.nullable().optional(),
+  sttHasEou: z.boolean().nullable().optional(),
+  sttHasPunctuation: z.boolean().nullable().optional(),
+  sttMultilingual: z.boolean().nullable().optional(),
 };
 
 export const PlannerModelListResponse = z.object({
@@ -1041,12 +1152,24 @@ export const DiscoveredPlannerModel = z.object({
   maxOutputTokens: z.number().int().positive().optional(),
   /** PA-305: optional audio sample rate in Hz (e.g. discovered from `live-stt` `GET /v1/models`). */
   sampleRateHz: z.number().int().positive().optional(),
+  /** PA-316: STT transport mode discovered from `live-stt` `GET /v1/models` (`streaming_capable`). */
+  sttStreamingMode: SttStreamingMode.optional(),
+  /** PA-316: whether the discovered STT model emits `<EOU>` turn boundaries (`has_eou`). */
+  sttHasEou: z.boolean().optional(),
+  /** PA-316: whether the discovered STT model emits native punctuation (`has_punctuation`). */
+  sttHasPunctuation: z.boolean().optional(),
+  /** PA-316: whether the discovered STT model supports multiple languages (`multilingual`). */
+  sttMultilingual: z.boolean().optional(),
 });
 export type DiscoveredPlannerModel = z.infer<typeof DiscoveredPlannerModel>;
 
 export const DiscoverPlannerModelsResponse = z.object({
   modelIds: z.array(z.string()),
   models: z.array(DiscoveredPlannerModel).optional(),
+  /** PA-316: best-effort gRPC port discovered from `live-stt` `GET /api/config`. */
+  discoveredGrpcPort: z.number().int().positive().max(65535).optional(),
+  /** PA-316: effective gRPC host:port derived for a `live-stt` provider. */
+  discoveredGrpcAddress: z.string().optional(),
 });
 export type DiscoverPlannerModelsResponse = z.infer<typeof DiscoverPlannerModelsResponse>;
 
@@ -1068,6 +1191,12 @@ export const TestPlannerModelResponse = z.object({
   sampleRateHz: z.number().int().positive().optional(),
   /** PA-305: MIME / encoding hint for `audioBase64` (e.g. `'audio/pcm'`, `'audio/mpeg'`, `'audio/wav'`). */
   audioMimeType: z.string().optional(),
+  /** PA-316: Optional gRPC reachability status when testing a `live_stt_grpc` STT model. */
+  grpcReachable: z.boolean().optional(),
+  /** PA-316: Effective gRPC address checked during `live_stt_grpc` testing. */
+  grpcAddress: z.string().optional(),
+  /** PA-316: Human-readable gRPC reachability summary when testing a `live_stt_grpc` STT model. */
+  grpcMessage: z.string().optional(),
 });
 export type TestPlannerModelResponse = z.infer<typeof TestPlannerModelResponse>;
 
@@ -1245,6 +1374,19 @@ export const PlannerSettingsDto = z.object({
    */
   voiceSttModelId: z.string().nullable().optional(),
   /**
+   * PA-316: optional dedicated speech-to-text model (`PlannerModel.id`,
+   * capability `stt`) for Notes voice dictation. When `null`, inherits
+   * `voiceSttModelId`. Refused from MCP principals and omitted from Hub
+   * templates.
+   */
+  noteDictationSttModelId: z.string().nullable().optional(),
+  /**
+   * PA-316: default language hint for Notes voice dictation (ISO-639-1 /
+   * BCP-47 tag such as `'en'`, `'en-US'`, `'zh-CN'`, or `''` for auto-detect).
+   * Refused from MCP principals and omitted from Hub templates.
+   */
+  noteDictationLanguage: z.string().optional(),
+  /**
    * PA-305: catalogued text-to-speech model (`PlannerModel.id`, capability `tts`)
    * used for spoken replies in voice mode.
    */
@@ -1387,6 +1529,18 @@ export const UpdatePlannerSettingsRequest = z.object({
   embeddingModelRowId: z.string().max(200).nullable().optional(),
   /** PA-305: see `PlannerSettingsDto.voiceSttModelId`. Must be a model with the `stt` capability. */
   voiceSttModelId: z.string().max(200).nullable().optional(),
+  /** PA-316: see `PlannerSettingsDto.noteDictationSttModelId`. Must be a model with the `stt` capability (`null` or `''` inherits `voiceSttModelId`; refused from MCP). */
+  noteDictationSttModelId: z.string().max(200).nullable().optional(),
+  /** PA-316: see `PlannerSettingsDto.noteDictationLanguage`. ISO-639-1 / BCP-47 tag, or `''` for auto-detect (refused from MCP). */
+  noteDictationLanguage: z
+    .string()
+    .trim()
+    .max(35)
+    .regex(/^(?:[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8})*)?$/, {
+      message:
+        'Note dictation language must be an ISO-639-1 / BCP-47 tag (e.g. "en", "en-US", "zh-CN") or empty for auto-detect.',
+    })
+    .optional(),
   /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
   voiceTtsModelId: z.string().max(200).nullable().optional(),
   /** PA-305: see `PlannerSettingsDto.geminiLiveModelId`. Must be a model with the `live` capability on a `gemini` provider. */

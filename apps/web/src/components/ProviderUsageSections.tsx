@@ -4,18 +4,40 @@ import {
   GEMINI_PROVIDER_DEFAULTS,
   IDEOGRAM_PROVIDER_DEFAULTS,
   OPENAI_PROVIDER_DEFAULTS,
+  deriveLiveSttGrpcAddress,
+  effectiveSttStreamingMode,
   plannerModelHasCapability,
   plannerModelSupportsImages,
   type GeminiLiveSettingsDto,
   type PlannerModel,
   type PlannerProvider,
   type SettingsResponse,
+  type SttStreamingMode,
   type TestPlannerEmbeddingResponse,
   type UpdateGeminiLiveSettingsRequest,
   type UpdateSettingsRequest,
 } from '@pocketagent/protocol';
 import { GEMINI_LIVE_PREBUILT_VOICES } from './ProviderCatalogHelpers.js';
 import { Icon } from './Icon.js';
+
+/** PA-316: Human-readable transport labels for catalogued STT models. */
+export const STT_STREAMING_MODE_LABELS: Readonly<Record<SttStreamingMode, string>> = {
+  live_stt_grpc: 'Streaming (gRPC)',
+  openai_realtime: 'Realtime (WS)',
+  batch: 'Batch',
+};
+
+const NOTE_DICTATION_LANGUAGE_SUGGESTIONS: readonly string[] = [
+  'en',
+  'en-US',
+  'zh',
+  'zh-CN',
+  'ja',
+  'ko',
+  'es',
+  'fr',
+  'de',
+];
 
 type RuntimeSettings = SettingsResponse['settings'];
 
@@ -516,6 +538,8 @@ export function EmbeddingsUsageSection({
 export function VoiceUsageSection({
   voiceSttModelId,
   voiceTtsModelId,
+  noteDictationSttModelId = null,
+  noteDictationLanguage = '',
   models,
   providers,
   runtimeSettings,
@@ -523,11 +547,15 @@ export function VoiceUsageSection({
   runtimeBusy,
   onChangeStt,
   onChangeTts,
+  onChangeNoteDictationStt,
+  onChangeNoteDictationLanguage,
   onSaveRuntimeDebounced,
   onSaveRuntimeNow,
 }: {
   voiceSttModelId: string | null;
   voiceTtsModelId: string | null;
+  noteDictationSttModelId?: string | null;
+  noteDictationLanguage?: string;
   models: PlannerModel[] | null;
   providers: PlannerProvider[] | null;
   runtimeSettings: RuntimeSettings | undefined;
@@ -535,14 +563,28 @@ export function VoiceUsageSection({
   runtimeBusy: (key: string) => boolean;
   onChangeStt: (value: string) => void;
   onChangeTts: (value: string) => void;
+  onChangeNoteDictationStt?: (value: string) => void;
+  onChangeNoteDictationLanguage?: (value: string) => void;
   onSaveRuntimeDebounced: (key: keyof UpdateSettingsRequest, value: unknown) => void;
   onSaveRuntimeNow: (key: keyof UpdateSettingsRequest, value: unknown) => void;
 }): JSX.Element {
+  const [dictationLanguageDraft, setDictationLanguageDraft] = useState(noteDictationLanguage);
+
+  useEffect(() => {
+    setDictationLanguageDraft(noteDictationLanguage);
+  }, [noteDictationLanguage]);
+
   const sttPicker = groupEligibleModels(
     providers,
     models,
     (m) => plannerModelHasCapability(m, 'stt'),
     voiceSttModelId,
+  );
+  const noteDictationPicker = groupEligibleModels(
+    providers,
+    models,
+    (m) => plannerModelHasCapability(m, 'stt'),
+    noteDictationSttModelId,
   );
   const ttsPicker = groupEligibleModels(
     providers,
@@ -558,6 +600,34 @@ export function VoiceUsageSection({
     ? ((providers ?? []).find((p) => p.id === selectedSttModel.providerId) ?? null)
     : null;
   const isBackedByLiveStt = selectedSttProvider?.kind === 'live-stt';
+
+  const explicitNoteDictationModel = noteDictationSttModelId
+    ? ((models ?? []).find((m) => m.id === noteDictationSttModelId) ?? null)
+    : null;
+  const effectiveNoteDictationModel = explicitNoteDictationModel ?? selectedSttModel;
+  const effectiveNoteDictationProvider = effectiveNoteDictationModel
+    ? ((providers ?? []).find((p) => p.id === effectiveNoteDictationModel.providerId) ?? null)
+    : null;
+  const effectiveNoteDictationMode: SttStreamingMode | null = effectiveNoteDictationModel
+    ? effectiveSttStreamingMode(effectiveNoteDictationModel.sttStreamingMode)
+    : null;
+  const effectiveNoteDictationGrpcTarget =
+    effectiveNoteDictationModel &&
+    effectiveNoteDictationProvider &&
+    (effectiveNoteDictationProvider.kind === 'live-stt' ||
+      effectiveNoteDictationMode === 'live_stt_grpc')
+      ? deriveLiveSttGrpcAddress(
+          effectiveNoteDictationProvider.baseUrl,
+          effectiveNoteDictationProvider.grpcUrl,
+        )
+      : null;
+
+  const commitDictationLanguage = (): void => {
+    const trimmed = dictationLanguageDraft.trim();
+    if (trimmed !== noteDictationLanguage.trim()) {
+      onChangeNoteDictationLanguage?.(trimmed);
+    }
+  };
 
   const selectedTtsModel = voiceTtsModelId
     ? ((models ?? []).find((m) => m.id === voiceTtsModelId) ?? null)
@@ -649,6 +719,93 @@ export function VoiceUsageSection({
             Spoken replies synthesized via {providerTargetLabel(selectedTtsProvider)}.
           </p>
         )}
+      </div>
+
+      <div className="planner-subsection-divider" data-testid="note-dictation-settings-section">
+        <h4 className="planner-subsection-title">Notes Voice Dictation</h4>
+        <div className="planner-field">
+          <label htmlFor="planner-note-dictation-stt-model">Note dictation model</label>
+          <select
+            id="planner-note-dictation-stt-model"
+            data-testid="planner-note-dictation-stt-model"
+            value={noteDictationSttModelId ?? ''}
+            disabled={disabled}
+            onChange={(e) => onChangeNoteDictationStt?.(e.target.value)}
+          >
+            <option value="">
+              Same as Voice STT{selectedSttModel ? ` (${selectedSttModel.label})` : ''}
+            </option>
+            {noteDictationPicker.groups.map(({ provider, models: pModels }) => (
+              <optgroup key={provider.id} label={provider.label}>
+                {pModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} ({STT_STREAMING_MODE_LABELS[effectiveSttStreamingMode(m.sttStreamingMode)]})
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+          {effectiveNoteDictationModel && effectiveNoteDictationMode ? (
+            <div
+              className="planner-row-meta"
+              style={{ marginTop: 6 }}
+              data-testid="note-dictation-transport-indicator"
+            >
+              Active transport:{' '}
+              <span
+                className="planner-stt-badge"
+                data-stt-transport={effectiveNoteDictationMode}
+              >
+                {STT_STREAMING_MODE_LABELS[effectiveNoteDictationMode]}
+              </span>
+              {effectiveNoteDictationMode === 'live_stt_grpc' && effectiveNoteDictationGrpcTarget
+                ? <> via <code>{effectiveNoteDictationGrpcTarget}</code></>
+                : effectiveNoteDictationMode === 'openai_realtime'
+                  ? ' (/v1/realtime WebSocket)'
+                  : ' (/v1/audio/transcriptions HTTP)'}
+              {!explicitNoteDictationModel && selectedSttModel ? ' · inherited from Voice STT' : ''}
+              {effectiveNoteDictationModel.sttHasPunctuation === false ? ' · No punctuation' : ''}
+              {effectiveNoteDictationModel.sttMultilingual === true ? ' · Multilingual' : ''}
+              {effectiveNoteDictationModel.sttHasEou === true ? ' · EOU turn detection' : ''}
+            </div>
+          ) : (
+            <p
+              className="planner-row-meta"
+              style={{ marginTop: 6 }}
+              data-testid="note-dictation-transport-indicator"
+            >
+              No STT model assigned — pick one here or assign Voice input (STT) above.
+            </p>
+          )}
+        </div>
+
+        <div className="planner-field" style={{ marginTop: 10 }}>
+          <label htmlFor="planner-note-dictation-language">Default dictation language</label>
+          <input
+            id="planner-note-dictation-language"
+            data-testid="planner-note-dictation-language"
+            type="text"
+            list="note-dictation-language-suggestions"
+            placeholder="Auto-detect (e.g. en, en-US, zh-CN)"
+            value={dictationLanguageDraft}
+            disabled={disabled}
+            onChange={(e) => setDictationLanguageDraft(e.target.value)}
+            onBlur={commitDictationLanguage}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          <datalist id="note-dictation-language-suggestions">
+            {NOTE_DICTATION_LANGUAGE_SUGGESTIONS.map((lang) => (
+              <option key={lang} value={lang} />
+            ))}
+          </datalist>
+          <span className="planner-row-meta">
+            ISO-639-1 or BCP-47 tag (leave blank for automatic language detection).
+          </span>
+        </div>
       </div>
 
       <div style={{ marginTop: 12 }}>

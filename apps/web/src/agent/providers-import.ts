@@ -154,6 +154,7 @@ export class ProvidersImporter {
           label: imported.label,
           // A subscription provider exports an empty address; the update schema rejects blank.
           ...(imported.baseUrl.trim() ? { baseUrl: imported.baseUrl } : {}),
+          ...(imported.grpcUrl !== undefined ? { grpcUrl: imported.grpcUrl } : {}),
           allowUnattended: imported.allowUnattended,
           ...(endpoints ? { endpoints: endpoints as PlannerProviderEndpoint[] } : {}),
         });
@@ -163,6 +164,7 @@ export class ProvidersImporter {
           label: imported.label,
           kind,
           ...(imported.baseUrl.trim() ? { baseUrl: imported.baseUrl } : {}),
+          ...(imported.grpcUrl !== undefined ? { grpcUrl: imported.grpcUrl } : {}),
           allowUnattended: imported.allowUnattended,
           ...(!isFixedEndpointProviderKind(kind) && imported.endpoints !== undefined
             ? { endpoints: imported.endpoints }

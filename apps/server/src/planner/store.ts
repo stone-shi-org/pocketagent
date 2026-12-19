@@ -14,6 +14,7 @@ import type {
   PlannerProviderEndpoint,
   PlannerProviderKind,
   PlannerStarterPrompt,
+  SttStreamingMode,
 } from '@pocketagent/protocol';
 import {
   ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
@@ -407,6 +408,8 @@ export interface PlannerProviderRow {
   label: string;
   kind: PlannerProviderKind;
   baseUrl: string;
+  /** PA-316: optional explicit gRPC host:port override for `kind: 'live-stt'`. */
+  grpcUrl: string | null;
   endpoints: PlannerProviderEndpoint[];
   secretCiphertext: string | null;
   allowUnattended: boolean;
@@ -421,6 +424,7 @@ interface PlannerProviderDbRow {
   label: string;
   kind: string;
   base_url: string;
+  grpc_url?: string | null;
   endpoints_json?: string | null;
   secret_ciphertext: string | null;
   allow_unattended: number;
@@ -509,6 +513,7 @@ function providerFromDbRow(row: PlannerProviderDbRow): PlannerProviderRow {
     label: row.label,
     kind,
     baseUrl: row.base_url,
+    grpcUrl: row.grpc_url?.trim() || null,
     endpoints: parseProviderEndpoints(row.endpoints_json, kind),
     secretCiphertext: row.secret_ciphertext ?? null,
     allowUnattended: row.allow_unattended === 1,
@@ -799,6 +804,7 @@ export function toPlannerProviderDto(row: PlannerProviderRow, encKey?: Buffer): 
       label: row.label,
       kind: row.kind,
       baseUrl: row.baseUrl,
+      grpcUrl: row.grpcUrl,
       endpoints: row.endpoints,
       hasApiKey: row.secretCiphertext !== null && row.secretCiphertext.length > 0,
       keyUnreadable: error !== null,
@@ -826,6 +832,7 @@ export function toPlannerProviderDto(row: PlannerProviderRow, encKey?: Buffer): 
         label: row.label,
         kind: row.kind,
         baseUrl: row.baseUrl,
+        grpcUrl: row.grpcUrl,
         endpoints: row.endpoints,
         hasApiKey: Boolean(cli.accessToken && !cli.expired),
         keyUnreadable: false,
@@ -849,6 +856,7 @@ export function toPlannerProviderDto(row: PlannerProviderRow, encKey?: Buffer): 
       label: row.label,
       kind: row.kind,
       baseUrl: row.baseUrl,
+      grpcUrl: row.grpcUrl,
       endpoints: row.endpoints,
       hasApiKey: Boolean(credentials?.accessToken),
       keyUnreadable: error !== null,
@@ -876,6 +884,7 @@ export function toPlannerProviderDto(row: PlannerProviderRow, encKey?: Buffer): 
       label: row.label,
       kind: row.kind,
       baseUrl: row.baseUrl,
+      grpcUrl: row.grpcUrl,
       endpoints: row.endpoints,
       hasApiKey: Boolean(credentials?.accessToken || credentials?.refreshToken),
       keyUnreadable: error !== null,
@@ -902,6 +911,7 @@ export function toPlannerProviderDto(row: PlannerProviderRow, encKey?: Buffer): 
     label: row.label,
     kind: row.kind,
     baseUrl: row.baseUrl,
+    grpcUrl: row.grpcUrl,
     endpoints: row.endpoints,
     hasApiKey: row.secretCiphertext !== null && row.secretCiphertext.length > 0,
     keyUnreadable: decryptStatus.error !== null,
@@ -954,12 +964,12 @@ export function insertPlannerProvider(
   db: Db,
   row: Omit<
     PlannerProviderRow,
-    'kind' | 'endpoints' | 'allowUnattended' | 'lastTestedAt' | 'lastError'
+    'kind' | 'grpcUrl' | 'endpoints' | 'allowUnattended' | 'lastTestedAt' | 'lastError'
   > &
     Partial<
       Pick<
         PlannerProviderRow,
-        'kind' | 'endpoints' | 'allowUnattended' | 'lastTestedAt' | 'lastError'
+        'kind' | 'grpcUrl' | 'endpoints' | 'allowUnattended' | 'lastTestedAt' | 'lastError'
       >
     >,
 ): PlannerProviderRow {
@@ -974,6 +984,7 @@ export function insertPlannerProvider(
     label: row.label,
     kind,
     baseUrl: row.baseUrl,
+    grpcUrl: row.grpcUrl?.trim() || null,
     endpoints,
     secretCiphertext: row.secretCiphertext ?? null,
     allowUnattended: row.allowUnattended ?? false,
@@ -984,13 +995,14 @@ export function insertPlannerProvider(
   };
   db.prepare(
     `INSERT INTO planner_providers
-       (id, label, kind, base_url, endpoints_json, secret_ciphertext, allow_unattended, sort_order, created_at, last_tested_at, last_error)
-     VALUES (@id, @label, @kind, @baseUrl, @endpointsJson, @secretCiphertext, @allowUnattended, @sortOrder, @createdAt, @lastTestedAt, @lastError)`,
+       (id, label, kind, base_url, grpc_url, endpoints_json, secret_ciphertext, allow_unattended, sort_order, created_at, last_tested_at, last_error)
+     VALUES (@id, @label, @kind, @baseUrl, @grpcUrl, @endpointsJson, @secretCiphertext, @allowUnattended, @sortOrder, @createdAt, @lastTestedAt, @lastError)`,
   ).run({
     id: full.id,
     label: full.label,
     kind: full.kind,
     baseUrl: full.baseUrl,
+    grpcUrl: full.grpcUrl,
     endpointsJson: JSON.stringify(full.endpoints),
     secretCiphertext: full.secretCiphertext,
     allowUnattended: full.allowUnattended ? 1 : 0,
@@ -1024,6 +1036,7 @@ export function updatePlannerProvider(
     label?: string;
     kind?: PlannerProviderKind;
     baseUrl?: string;
+    grpcUrl?: string | null;
     endpoints?: PlannerProviderEndpoint[];
     secretCiphertext?: string | null;
     allowUnattended?: boolean;
@@ -1045,6 +1058,10 @@ export function updatePlannerProvider(
   if (patch.baseUrl !== undefined) {
     assignments.push('base_url = @baseUrl');
     params.baseUrl = patch.baseUrl;
+  }
+  if (patch.grpcUrl !== undefined) {
+    assignments.push('grpc_url = @grpcUrl');
+    params.grpcUrl = patch.grpcUrl?.trim() || null;
   }
   if (patch.endpoints !== undefined) {
     assignments.push('endpoints_json = @endpointsJson');
@@ -1094,6 +1111,7 @@ export function deletePlannerProvider(db: Db, id: string): boolean {
     { key: PLANNER_STICKER_IMAGE_MODEL_ID_KEY, clear: (d) => writePlannerStickerImageModelId(d, null) },
     { key: PLANNER_EMBEDDING_MODEL_ROW_ID_KEY, clear: (d) => writePlannerEmbeddingModelRowId(d, null) },
     { key: PLANNER_VOICE_STT_MODEL_ID_KEY, clear: (d) => writePlannerVoiceSttModelId(d, null) },
+    { key: PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY, clear: (d) => writePlannerNoteDictationSttModelId(d, null) },
     { key: PLANNER_VOICE_TTS_MODEL_ID_KEY, clear: (d) => writePlannerVoiceTtsModelId(d, null) },
     { key: PLANNER_GEMINI_LIVE_MODEL_ID_KEY, clear: (d) => writePlannerGeminiLiveModelId(d, null) },
   ];
@@ -1260,6 +1278,14 @@ export interface PlannerModelRow {
   capabilities: PlannerModelCapability[] | null;
   /** PA-305: optional audio sample rate in Hz (e.g. discovered from `live-stt` `GET /v1/models`). */
   sampleRateHz: number | null;
+  /** PA-316: STT transport mode (`null` treated as `'batch'`). */
+  sttStreamingMode: SttStreamingMode | null;
+  /** PA-316: whether the STT model emits `<EOU>` turn boundaries (`null` = unknown). */
+  sttHasEou: boolean | null;
+  /** PA-316: whether the STT model emits native punctuation (`null` = unknown). */
+  sttHasPunctuation: boolean | null;
+  /** PA-316: whether the STT model supports multiple languages (`null` = unknown). */
+  sttMultilingual: boolean | null;
 }
 
 /** PA-122: the price columns, camelCase → column name. */
@@ -1282,7 +1308,18 @@ type OptionalModelColumns =
   | 'supportsPdf'
   | 'capabilities'
   | 'sampleRateHz'
+  | 'sttStreamingMode'
+  | 'sttHasEou'
+  | 'sttHasPunctuation'
+  | 'sttMultilingual'
   | PriceField;
+
+function parseSttStreamingMode(raw: string | null | undefined): SttStreamingMode | null {
+  if (raw === 'batch' || raw === 'live_stt_grpc' || raw === 'openai_realtime') {
+    return raw;
+  }
+  return null;
+}
 
 function parseModelCapabilities(
   raw: string | null | undefined,
@@ -1336,6 +1373,10 @@ interface PlannerModelDbRow {
   supports_pdf?: number | null;
   capabilities_json?: string | null;
   sample_rate_hz?: number | null;
+  stt_streaming_mode?: string | null;
+  stt_has_eou?: number | null;
+  stt_has_punctuation?: number | null;
+  stt_multilingual?: number | null;
 }
 
 function modelFromDbRow(row: PlannerModelDbRow): PlannerModelRow {
@@ -1359,6 +1400,10 @@ function modelFromDbRow(row: PlannerModelDbRow): PlannerModelRow {
     supportsPdf: nullableBool(row.supports_pdf),
     capabilities: parseModelCapabilities(row.capabilities_json, row.model_id),
     sampleRateHz: row.sample_rate_hz ?? null,
+    sttStreamingMode: parseSttStreamingMode(row.stt_streaming_mode),
+    sttHasEou: nullableBool(row.stt_has_eou),
+    sttHasPunctuation: nullableBool(row.stt_has_punctuation),
+    sttMultilingual: nullableBool(row.stt_multilingual),
   };
 }
 
@@ -1390,10 +1435,12 @@ export function insertPlannerModel(
   db.prepare(
     `INSERT INTO planner_models
        (id, provider_id, model_id, label, sort_order, created_at, supports_effort, default_effort, context_window, max_output_tokens,
-        prompt_caching, price_input, price_output, price_cache_read, price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz)
+        prompt_caching, price_input, price_output, price_cache_read, price_cache_write, supports_images, supports_pdf, capabilities_json, sample_rate_hz,
+        stt_streaming_mode, stt_has_eou, stt_has_punctuation, stt_multilingual)
      VALUES (@id, @providerId, @modelId, @label, @sortOrder, @createdAt, @supportsEffort, @defaultEffort, @contextWindow, @maxOutputTokens,
         @promptCaching, @inputPricePerMTok, @outputPricePerMTok, @cacheReadPricePerMTok, @cacheWritePricePerMTok,
-        @supportsImages, @supportsPdf, @capabilitiesJson, @sampleRateHz)`,
+        @supportsImages, @supportsPdf, @capabilitiesJson, @sampleRateHz,
+        @sttStreamingMode, @sttHasEou, @sttHasPunctuation, @sttMultilingual)`,
   ).run({
     id: row.id,
     providerId,
@@ -1414,6 +1461,10 @@ export function insertPlannerModel(
     supportsPdf: boolParam(row.supportsPdf),
     capabilitiesJson: serializeModelCapabilities(row.capabilities),
     sampleRateHz: row.sampleRateHz ?? null,
+    sttStreamingMode: row.sttStreamingMode ?? null,
+    sttHasEou: boolParam(row.sttHasEou),
+    sttHasPunctuation: boolParam(row.sttHasPunctuation),
+    sttMultilingual: boolParam(row.sttMultilingual),
   });
   return readPlannerModelById(db, row.id)!;
 }
@@ -1546,6 +1597,10 @@ export function updatePlannerModel(
     supportsPdf?: boolean | null;
     capabilities?: PlannerModelCapability[] | null;
     sampleRateHz?: number | null;
+    sttStreamingMode?: SttStreamingMode | null;
+    sttHasEou?: boolean | null;
+    sttHasPunctuation?: boolean | null;
+    sttMultilingual?: boolean | null;
   } & Partial<Record<PriceField, number | null>>,
 ): PlannerModelRow | null {
   const assignments: string[] = [];
@@ -1590,6 +1645,22 @@ export function updatePlannerModel(
     assignments.push('sample_rate_hz = @sampleRateHz');
     params.sampleRateHz = patch.sampleRateHz;
   }
+  if (patch.sttStreamingMode !== undefined) {
+    assignments.push('stt_streaming_mode = @sttStreamingMode');
+    params.sttStreamingMode = patch.sttStreamingMode;
+  }
+  if (patch.sttHasEou !== undefined) {
+    assignments.push('stt_has_eou = @sttHasEou');
+    params.sttHasEou = boolParam(patch.sttHasEou);
+  }
+  if (patch.sttHasPunctuation !== undefined) {
+    assignments.push('stt_has_punctuation = @sttHasPunctuation');
+    params.sttHasPunctuation = boolParam(patch.sttHasPunctuation);
+  }
+  if (patch.sttMultilingual !== undefined) {
+    assignments.push('stt_multilingual = @sttMultilingual');
+    params.sttMultilingual = boolParam(patch.sttMultilingual);
+  }
   for (const field of Object.keys(PRICE_COLUMNS) as PriceField[]) {
     if (patch[field] === undefined) continue;
     assignments.push(`${PRICE_COLUMNS[field]} = @${field}`);
@@ -1619,6 +1690,9 @@ export function deletePlannerModel(db: Db, id: string): boolean {
   if (readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY) === id) {
     writePlannerVoiceSttModelId(db, null);
   }
+  if (readSetting(db, PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY) === id) {
+    writePlannerNoteDictationSttModelId(db, null);
+  }
   if (readSetting(db, PLANNER_VOICE_TTS_MODEL_ID_KEY) === id) {
     writePlannerVoiceTtsModelId(db, null);
   }
@@ -1639,6 +1713,7 @@ export function deleteAllPlannerModels(db: Db, providerId?: string): number {
     { key: PLANNER_STICKER_IMAGE_MODEL_ID_KEY, clear: (d) => writePlannerStickerImageModelId(d, null) },
     { key: PLANNER_EMBEDDING_MODEL_ROW_ID_KEY, clear: (d) => writePlannerEmbeddingModelRowId(d, null) },
     { key: PLANNER_VOICE_STT_MODEL_ID_KEY, clear: (d) => writePlannerVoiceSttModelId(d, null) },
+    { key: PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY, clear: (d) => writePlannerNoteDictationSttModelId(d, null) },
     { key: PLANNER_VOICE_TTS_MODEL_ID_KEY, clear: (d) => writePlannerVoiceTtsModelId(d, null) },
     { key: PLANNER_GEMINI_LIVE_MODEL_ID_KEY, clear: (d) => writePlannerGeminiLiveModelId(d, null) },
   ];
@@ -1823,6 +1898,12 @@ export const PLANNER_EMBEDDING_MODEL_ROW_ID_KEY = 'planner_embedding_model_row_i
 /** PA-305: see `PlannerSettingsDto.voiceSttModelId`. Must be a model with the `stt` capability. */
 export const PLANNER_VOICE_STT_MODEL_ID_KEY = 'planner_voice_stt_model_id';
 
+/** PA-316: see `PlannerSettingsDto.noteDictationSttModelId`. When empty/absent, inherits `voiceSttModelId`. */
+export const PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY = 'planner_note_dictation_stt_model_id';
+
+/** PA-316: see `PlannerSettingsDto.noteDictationLanguage`. ISO-639-1 / BCP-47 tag, or `''` for auto-detect. */
+export const PLANNER_NOTE_DICTATION_LANGUAGE_KEY = 'planner_note_dictation_language';
+
 /** PA-305: see `PlannerSettingsDto.voiceTtsModelId`. Must be a model with the `tts` capability. */
 export const PLANNER_VOICE_TTS_MODEL_ID_KEY = 'planner_voice_tts_model_id';
 
@@ -1973,6 +2054,8 @@ export interface PlannerSettingsSnapshot {
   stickerImageModelId: string | null;
   embeddingModelRowId: string | null;
   voiceSttModelId: string | null;
+  noteDictationSttModelId: string | null;
+  noteDictationLanguage: string;
   voiceTtsModelId: string | null;
   geminiLiveModelId: string | null;
   autocompleteModelId: string | null;
@@ -2064,6 +2147,8 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     stickerImageModelId: readSetting(db, PLANNER_STICKER_IMAGE_MODEL_ID_KEY) || null,
     embeddingModelRowId: readSetting(db, PLANNER_EMBEDDING_MODEL_ROW_ID_KEY) || null,
     voiceSttModelId: readSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY) || null,
+    noteDictationSttModelId: readSetting(db, PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY) || null,
+    noteDictationLanguage: readPlannerNoteDictationLanguage(db),
     voiceTtsModelId: readSetting(db, PLANNER_VOICE_TTS_MODEL_ID_KEY) || null,
     geminiLiveModelId: readSetting(db, PLANNER_GEMINI_LIVE_MODEL_ID_KEY) || null,
     autocompleteModelId: readSetting(db, PLANNER_AUTOCOMPLETE_MODEL_ID_KEY) || null,
@@ -2180,6 +2265,22 @@ export function writePlannerEmbeddingModelRowId(db: Db, modelId: string | null):
 export function writePlannerVoiceSttModelId(db: Db, modelId: string | null): void {
   const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
   writeSetting(db, PLANNER_VOICE_STT_MODEL_ID_KEY, next ?? '');
+}
+
+/** PA-316: see `PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY`. */
+export function writePlannerNoteDictationSttModelId(db: Db, modelId: string | null): void {
+  const next = modelId && modelId.trim().length > 0 ? modelId.trim() : null;
+  writeSetting(db, PLANNER_NOTE_DICTATION_STT_MODEL_ID_KEY, next ?? '');
+}
+
+/** PA-316: reads `noteDictationLanguage` (`''` for auto-detect when absent). */
+export function readPlannerNoteDictationLanguage(db: Db): string {
+  return (readSetting(db, PLANNER_NOTE_DICTATION_LANGUAGE_KEY) ?? '').trim();
+}
+
+/** PA-316: persists `noteDictationLanguage` (`''` clears back to auto-detect). */
+export function writePlannerNoteDictationLanguage(db: Db, language: string): void {
+  writeSetting(db, PLANNER_NOTE_DICTATION_LANGUAGE_KEY, language.trim());
 }
 
 /** PA-305: see `PLANNER_VOICE_TTS_MODEL_ID_KEY`. */

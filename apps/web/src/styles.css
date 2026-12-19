@@ -13001,6 +13001,14 @@ button.hub-cap-chip.hub-cap-more:hover {
 .planner-cap-badge[data-capability="live"] { border-color: var(--ok); color: var(--ok); }
 .planner-cap-badge[data-capability="stt"] { border-color: var(--accent); color: var(--accent); }
 .planner-cap-badge[data-capability="tts"] { border-color: var(--ok); color: var(--ok); }
+/* PA-316: STT transport mode & capability hint badges */
+.planner-stt-meta-badges { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: 4px; vertical-align: middle; }
+.planner-stt-badge { display: inline-block; padding: 1px 6px; font-size: 11px; line-height: 1.4; font-family: inherit; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text-dim); }
+.planner-stt-badge[data-stt-transport="live_stt_grpc"] { border-color: var(--ok); color: var(--ok); }
+.planner-stt-badge[data-stt-transport="openai_realtime"] { border-color: var(--accent); color: var(--accent); }
+.planner-stt-badge--hint { border-style: dashed; }
+.planner-subsection-divider { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.planner-subsection-title { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text); }
 .planner-model-capabilities-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 
 /* PA-307: Provider catalog filter pills, usage category headers, live-stt badge & inline TTS test playback */

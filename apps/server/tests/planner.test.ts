@@ -774,6 +774,8 @@ describe('planner routes over HTTP', () => {
       stickerImageModelId: null,
       embeddingModelRowId: null,
       voiceSttModelId: null,
+      noteDictationSttModelId: null,
+      noteDictationLanguage: '',
       voiceTtsModelId: null,
       geminiLiveModelId: null,
       autocompleteModelId: null,
