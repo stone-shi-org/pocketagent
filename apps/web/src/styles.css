@@ -24454,10 +24454,46 @@ input.notes-icon-color-hex {
   box-shadow: var(--shadow-md);
 }
 
+.dp-create-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .dp-create-composer-time {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent);
+}
+
+.dp-create-composer-kind {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elev);
+  padding: 1px;
+  gap: 1px;
+}
+
+.dp-create-kind-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.dp-create-kind-btn.active {
+  background: var(--bg);
+  color: var(--accent);
+  box-shadow: var(--shadow-sm);
 }
 
 .dp-create-composer-input {

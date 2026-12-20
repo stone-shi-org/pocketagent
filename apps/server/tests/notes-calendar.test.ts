@@ -742,4 +742,134 @@ describe('PA-207: Calendar HTTP API, fixture vault integration, templates, and t
     });
     expect(tokyo.today).toBe('2026-12-04');
   });
+
+  it('defaults new Day Planner blocks to plain bullets without Obsidian config and supports vault.json + per-block format overrides', async () => {
+    // 1. Fresh vault with NO `.obsidian/plugins/obsidian-day-planner/data.json`
+    const t = await createTestApp({ enableNotesSync: false });
+    apps.push(t);
+    const createVaultRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(t.cookie),
+      payload: { mode: 'new', name: 'PlainCalVault', parentDir: t.workspaceRoot, folderName: 'plain-cal' },
+    });
+    expect(createVaultRes.statusCode).toBe(201);
+    const plainVault = createVaultRes.json<NoteVaultInfo>();
+
+    const initialCalRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${plainVault.id}/calendar?from=2026-12-05&to=2026-12-05&includeBlocks=true`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(initialCalRes.statusCode).toBe(200);
+    expect(initialCalRes.json<CalendarRangeResponse>().dayPlanner.eventFormatOnCreation).toBe('bullet');
+
+    // Creating a block without explicit format produces a plain bullet (not a `- [ ]` task)
+    const bulletCreateRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${plainVault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-05',
+        startMinutes: 9 * 60,
+        endMinutes: 10 * 60,
+        title: 'Team standup',
+      },
+    });
+    expect(bulletCreateRes.statusCode).toBe(201);
+    const bulletCreated = bulletCreateRes.json<CreateDayPlannerBlockResponse>();
+    expect(bulletCreated.block.isTask).toBe(false);
+    expect(bulletCreated.block.rawLine).toBe('- 09:00 - 10:00 Team standup');
+
+    // Per-block `format: 'task'` override creates a checkable task line
+    const taskCreateRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${plainVault.id}/calendar/blocks`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        date: '2026-12-05',
+        startMinutes: 10 * 60,
+        endMinutes: 11 * 60,
+        title: 'Write release notes',
+        format: 'task',
+        baseVersion: bulletCreated.version,
+      },
+    });
+    expect(taskCreateRes.statusCode).toBe(201);
+    const taskCreated = taskCreateRes.json<CreateDayPlannerBlockResponse>();
+    expect(taskCreated.block.isTask).toBe(true);
+    expect(taskCreated.block.rawLine).toBe('- [ ] 10:00 - 11:00 Write release notes');
+
+    // Only the task block (not the plain calendar bullet) enters the vault Tasks index
+    const tasksRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${plainVault.id}/tasks?q=${encodeURIComponent('not done')}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(tasksRes.statusCode).toBe(200);
+    const taskTexts = tasksRes.json<{ tasks: Array<{ text: string }> }>().tasks.map((item) => item.text);
+    expect(taskTexts.some((txt) => txt.includes('Write release notes'))).toBe(true);
+    expect(taskTexts.some((txt) => txt.includes('Team standup'))).toBe(false);
+
+    // 2. Fixture vault whose `.obsidian/` has `eventFormatOnCreation: 'task'` can be overridden to `'bullet'` via vault.json
+    const { t: t2, vault: fixtureVault } = await setupFixtureVault();
+    const dpObsidianPath = path.join(fixtureVault.path, '.obsidian', 'plugins', 'obsidian-day-planner', 'data.json');
+    const dpObsidianBefore = fs.readFileSync(dpObsidianPath, 'utf8');
+
+    const cfgRes = await t2.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${fixtureVault.id}/config`,
+      headers: authHeaders(t2.cookie),
+    });
+    const cfg = cfgRes.json<VaultConfigResponse>();
+
+    // Reject invalid dayPlannerEventFormat value
+    const badPatchRes = await t2.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${fixtureVault.id}/config`,
+      headers: authHeaders(t2.cookie),
+      payload: {
+        baseVersion: cfg.version,
+        patch: { calendar: { dayPlannerEventFormat: 'checkbox' } },
+      },
+    });
+    expect(badPatchRes.statusCode).toBe(400);
+
+    // Set vault.json override to 'bullet'
+    const patchRes = await t2.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${fixtureVault.id}/config`,
+      headers: authHeaders(t2.cookie),
+      payload: {
+        baseVersion: cfg.version,
+        patch: { calendar: { dayPlannerEventFormat: 'bullet' } },
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+
+    const overriddenCal = await t2.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${fixtureVault.id}/calendar?from=2026-12-06&to=2026-12-06&includeBlocks=true`,
+      headers: authHeaders(t2.cookie),
+    });
+    expect(overriddenCal.json<CalendarRangeResponse>().dayPlanner.eventFormatOnCreation).toBe('bullet');
+
+    const overriddenCreate = await t2.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${fixtureVault.id}/calendar/blocks`,
+      headers: authHeaders(t2.cookie),
+      payload: {
+        date: '2026-12-06',
+        startMinutes: 14 * 60,
+        endMinutes: 15 * 60,
+        title: '1:1 sync',
+      },
+    });
+    expect(overriddenCreate.statusCode).toBe(201);
+    expect(overriddenCreate.json<CreateDayPlannerBlockResponse>().block.isTask).toBe(false);
+    expect(overriddenCreate.json<CreateDayPlannerBlockResponse>().block.rawLine).toBe('- 14:00 - 15:00 1:1 sync');
+
+    // `.obsidian/` remains untouched
+    expect(fs.readFileSync(dpObsidianPath, 'utf8')).toBe(dpObsidianBefore);
+  });
 });

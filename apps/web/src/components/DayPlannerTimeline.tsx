@@ -10,6 +10,7 @@ import {
   formatDayPlannerTime,
   formatDayPlannerTimeRange,
   type DayPlannerBlock,
+  type DayPlannerEventFormat,
   type ObsidianDayPlannerConfig,
 } from '@pocketagent/protocol';
 import { Icon } from './Icon.js';
@@ -154,6 +155,7 @@ export interface DayPlannerTimelineProps {
     startMinutes: number,
     endMinutes: number,
     title: string,
+    format?: DayPlannerEventFormat,
   ) => Promise<void>;
   onOpenBlockNote?: (path: string) => void;
 }
@@ -187,6 +189,9 @@ export function DayPlannerTimeline({
 
   const [pendingCreate, setPendingCreate] = useState<PendingCreateSlot | null>(null);
   const [newBlockTitle, setNewBlockTitle] = useState('');
+  const [newBlockFormat, setNewBlockFormat] = useState<DayPlannerEventFormat>(
+    dayPlanner.eventFormatOnCreation,
+  );
   const [creating, setCreating] = useState(false);
 
   const snapStep = Math.max(5, dayPlanner.snapStepMinutes || 10);
@@ -260,6 +265,7 @@ export function DayPlannerTimeline({
           : clamp(start + defaultDur, start + minDur, MINUTES_PER_DAY);
         setPendingCreate({ date: cur.date, startMinutes: start, endMinutes: end });
         setNewBlockTitle('');
+        setNewBlockFormat(dayPlanner.eventFormatOnCreation);
       }
     };
 
@@ -279,7 +285,7 @@ export function DayPlannerTimeline({
       window.removeEventListener('pointercancel', handleUp);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [drag !== null, snapStep, minDur, defaultDur, onMoveOrResizeBlock]);
+  }, [drag !== null, snapStep, minDur, defaultDur, dayPlanner.eventFormatOnCreation, onMoveOrResizeBlock]);
 
   const positionedByDate = useMemo(() => {
     const out = new Map<string, PositionedDayPlannerBlock[]>();
@@ -348,6 +354,7 @@ export function DayPlannerTimeline({
         pendingCreate.startMinutes,
         pendingCreate.endMinutes,
         title,
+        newBlockFormat,
       );
       setPendingCreate(null);
       setNewBlockTitle('');
@@ -444,10 +451,11 @@ export function DayPlannerTimeline({
                   return (
                     <div
                       key={block.id}
-                      className={`dp-block${block.completed ? ' completed' : ''}${activeEdit ? ' active-drag' : ''}${isBusy ? ' busy' : ''}`}
+                      className={`dp-block${block.isTask ? ' is-task' : ' is-event'}${block.completed ? ' completed' : ''}${activeEdit ? ' active-drag' : ''}${isBusy ? ' busy' : ''}`}
                       data-block-id={block.id}
                       data-block-line={block.line}
                       data-block-date={block.date}
+                      data-block-kind={block.isTask ? 'task' : 'event'}
                       style={{
                         top: `${topPx}px`,
                         height: `${heightPx}px`,
@@ -466,20 +474,22 @@ export function DayPlannerTimeline({
                       )}
 
                       <div className="dp-block-body">
-                        <button
-                          type="button"
-                          className={`dp-block-check${block.completed ? ' checked' : ''}`}
-                          aria-label={block.completed ? `Uncheck ${block.title}` : `Check off ${block.title}`}
-                          aria-pressed={block.completed}
-                          disabled={isBusy}
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            void onToggleBlock(block);
-                          }}
-                        >
-                          {block.completed && <Icon name="check" size={11} />}
-                        </button>
+                        {block.isTask && (
+                          <button
+                            type="button"
+                            className={`dp-block-check${block.completed ? ' checked' : ''}`}
+                            aria-label={block.completed ? `Uncheck ${block.title}` : `Check off ${block.title}`}
+                            aria-pressed={block.completed}
+                            disabled={isBusy}
+                            onPointerDown={(ev) => ev.stopPropagation()}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void onToggleBlock(block);
+                            }}
+                          >
+                            {block.completed && <Icon name="check" size={11} />}
+                          </button>
+                        )}
                         <div className="dp-block-text" title={`${timeLabel} · ${block.title}`}>
                           <span className="dp-block-time">{timeLabel}</span>
                           <span
@@ -542,17 +552,45 @@ export function DayPlannerTimeline({
                     onPointerDown={(ev) => ev.stopPropagation()}
                     onSubmit={(ev) => void handleSubmitCreate(ev)}
                   >
-                    <div className="dp-create-composer-time">
-                      {formatDayPlannerTimeRange(
-                        slotComposer.startMinutes,
-                        slotComposer.endMinutes,
-                        dayPlanner.timestampFormat,
-                      )}
+                    <div className="dp-create-composer-head">
+                      <div className="dp-create-composer-time">
+                        {formatDayPlannerTimeRange(
+                          slotComposer.startMinutes,
+                          slotComposer.endMinutes,
+                          dayPlanner.timestampFormat,
+                        )}
+                      </div>
+                      <div
+                        className="dp-create-composer-kind"
+                        role="group"
+                        aria-label="Block type"
+                      >
+                        <button
+                          type="button"
+                          className={`dp-create-kind-btn${newBlockFormat === 'bullet' ? ' active' : ''}`}
+                          aria-pressed={newBlockFormat === 'bullet'}
+                          disabled={creating}
+                          title="Plain calendar event (- HH:mm - HH:mm ...)"
+                          onClick={() => setNewBlockFormat('bullet')}
+                        >
+                          Event
+                        </button>
+                        <button
+                          type="button"
+                          className={`dp-create-kind-btn${newBlockFormat === 'task' ? ' active' : ''}`}
+                          aria-pressed={newBlockFormat === 'task'}
+                          disabled={creating}
+                          title="Checkable task (- [ ] HH:mm - HH:mm ...)"
+                          onClick={() => setNewBlockFormat('task')}
+                        >
+                          Task
+                        </button>
+                      </div>
                     </div>
                     <input
                       type="text"
                       className="dp-create-composer-input"
-                      placeholder="Block title…"
+                      placeholder={newBlockFormat === 'task' ? 'Task title…' : 'Event title…'}
                       aria-label="New Day Planner block title"
                       value={newBlockTitle}
                       onChange={(ev) => setNewBlockTitle(ev.target.value)}

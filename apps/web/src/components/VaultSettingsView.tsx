@@ -3,6 +3,7 @@ import {
   DEFAULT_HOLIDAY_REGIONS,
   resolveVaultPeriodicNoteRules,
   type CalendarTaskDragDateField,
+  type DayPlannerEventFormat,
   type DocWorkspaceIndexMode,
   type InkRecognitionStatusResponse,
   type NoteAutocompleteMode,
@@ -418,6 +419,7 @@ export function VaultSettingsView({
 
   const periodicRules = resolveVaultPeriodicNoteRules(vaultConfig?.config.calendar);
   const taskDragField: CalendarTaskDragDateField = periodicRules.taskDragDateField;
+  const dayPlannerEventFormat: DayPlannerEventFormat = periodicRules.dayPlannerEventFormat ?? 'bullet';
 
   const holidayRegions = vaultConfig?.config.holidays?.regions ?? [...DEFAULT_HOLIDAY_REGIONS];
   const includeObservances = vaultConfig?.config.holidays?.includeObservances ?? true;
@@ -463,6 +465,25 @@ export function VaultSettingsView({
       const updated = await api.patchVaultConfig(activeVault.id, {
         baseVersion: vaultConfig?.version ?? null,
         patch: { calendar: { taskDragDateField: next } },
+      });
+      onVaultConfigUpdated?.(updated);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not update calendar settings.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDayPlannerFormatChange = async (next: DayPlannerEventFormat): Promise<void> => {
+    if (!activeVault || vaultConfig?.readOnly) return;
+    setBusyKey('calendarBlockFormat');
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.patchVaultConfig(activeVault.id, {
+        baseVersion: vaultConfig?.version ?? null,
+        patch: { calendar: { dayPlannerEventFormat: next } },
       });
       onVaultConfigUpdated?.(updated);
     } catch (err) {
@@ -1062,6 +1083,33 @@ export function VaultSettingsView({
                 >
                   <option value="due">Due date (📅)</option>
                   <option value="scheduled">Scheduled date (⏳)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-main">
+              <div className="settings-row-info">
+                <label className="settings-row-label" htmlFor="vault-settings-day-planner-format">
+                  New Day Planner blocks
+                </label>
+                <p className="transport-hint">
+                  Whether time blocks created on the timeline are saved as plain calendar events (no checkbox) or checkable tasks.
+                </p>
+              </div>
+              <div className="settings-row-control settings-select-control">
+                <select
+                  id="vault-settings-day-planner-format"
+                  className="settings-select"
+                  value={dayPlannerEventFormat}
+                  disabled={busyKey === 'calendarBlockFormat' || Boolean(vaultConfig?.readOnly)}
+                  onChange={(e) =>
+                    void handleDayPlannerFormatChange(e.target.value as DayPlannerEventFormat)
+                  }
+                >
+                  <option value="bullet">Event (plain bullet, no checkbox)</option>
+                  <option value="task">Task (checkbox: - [ ])</option>
                 </select>
               </div>
             </div>

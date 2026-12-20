@@ -316,6 +316,14 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
               400,
             );
           }
+        } else if (entryKey === 'dayPlannerEventFormat') {
+          if (entryVal !== 'bullet' && entryVal !== 'task') {
+            throw new VaultConfigError(
+              'calendar.dayPlannerEventFormat must be "bullet", "task", or null.',
+              'bad_request',
+              400,
+            );
+          }
         } else if (entryKey === 'monthlyNote' || entryKey === 'yearlyNote') {
           if (!isPlainObject(entryVal)) {
             throw new VaultConfigError(

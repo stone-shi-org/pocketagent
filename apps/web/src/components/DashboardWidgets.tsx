@@ -26,6 +26,7 @@ import {
   type CalendarDaySummary,
   type CalendarRangeResponse,
   type DayPlannerBlock,
+  type DayPlannerEventFormat,
   type DocFileEntry,
   type NoteBacklinksResponse,
   type NoteCaptureTarget,
@@ -442,6 +443,7 @@ function DayPlannerWidgetBody({
         path: block.path,
         line: block.line,
         baseVersion: block.fileVersion,
+        date: block.date,
         startMinutes: nextStartMinutes,
         endMinutes: nextEndMinutes,
       });
@@ -453,13 +455,18 @@ function DayPlannerWidgetBody({
     }
   };
 
+  const daySummary = calData?.days.find((d) => d.date === targetDate) ?? null;
+
   const handleToggleBlock = async (block: DayPlannerBlock): Promise<void> => {
+    if (!block.isTask) return;
     setBusyBlockId(block.id);
     try {
-      await api.toggleVaultTask(ctx.vaultId, {
+      await api.updateDayPlannerBlock(ctx.vaultId, {
         path: block.path,
         line: block.line,
         baseVersion: block.fileVersion,
+        date: block.date,
+        toggleCompleted: true,
       });
       await loadDay();
     } catch (err) {
@@ -474,6 +481,7 @@ function DayPlannerWidgetBody({
     startMinutes: number,
     endMinutes: number,
     title: string,
+    format?: DayPlannerEventFormat,
   ): Promise<void> => {
     try {
       const tz = getBrowserTzParams();
@@ -482,6 +490,8 @@ function DayPlannerWidgetBody({
         startMinutes,
         endMinutes,
         title,
+        ...(format ? { format } : {}),
+        baseVersion: daySummary?.dailyNoteExists ? (daySummary.dailyNoteVersion ?? undefined) : null,
         ...tz,
       });
       await loadDay();
@@ -489,8 +499,6 @@ function DayPlannerWidgetBody({
       setError(err instanceof ApiError ? err.message : 'Could not create Day Planner block.');
     }
   };
-
-  const daySummary = calData?.days.find((d) => d.date === targetDate) ?? null;
 
   return (
     <div className="pa-widget-day-planner" data-widget-type="day-planner">

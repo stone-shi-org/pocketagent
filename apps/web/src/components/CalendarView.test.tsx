@@ -81,8 +81,8 @@ describe('PA-207: Calendar virtual route, view registry, and Day Planner timelin
     expect(afternoon.col).toBe(0);
   });
 
-  it('renders DayPlannerTimeline with resize handles on desktop and without drag handles on phone', () => {
-    const block: DayPlannerBlock = {
+  it('renders DayPlannerTimeline with resize handles on desktop, without drag handles on phone, and checkboxes only on task blocks', () => {
+    const eventBlock: DayPlannerBlock = {
       id: 'Daily/2026-12-03.md:5',
       path: 'Daily/2026-12-03.md',
       date: '2026-12-03',
@@ -101,12 +101,30 @@ describe('PA-207: Calendar virtual route, view registry, and Day Planner timelin
       rawLine: '-   09:00 - 10:30 Architecture review',
       fileVersion: 'sha-abc',
     };
-    const blocksByDate = new Map([['2026-12-03', [block]]]);
+    const taskBlock: DayPlannerBlock = {
+      id: 'Daily/2026-12-03.md:6',
+      path: 'Daily/2026-12-03.md',
+      date: '2026-12-03',
+      line: 6,
+      startMinutes: 11 * 60,
+      endMinutes: 12 * 60,
+      durationMinutes: 60,
+      hasExplicitEnd: true,
+      rawTimeRange: '11:00 - 12:00',
+      timeStartCol: 6,
+      timeEndCol: 19,
+      isTask: true,
+      statusChar: ' ',
+      completed: false,
+      title: 'Deep focus task',
+      rawLine: '- [ ] 11:00 - 12:00 Deep focus task',
+      fileVersion: 'sha-abc',
+    };
 
-    const desktopHtml = renderToStaticMarkup(
+    const eventOnlyHtml = renderToStaticMarkup(
       <DayPlannerTimeline
         columns={[{ date: '2026-12-03' }]}
-        blocksByDate={blocksByDate}
+        blocksByDate={new Map([['2026-12-03', [eventBlock]]])}
         dayPlanner={DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG}
         todayIso="2026-12-03"
         nowMinutes={10 * 60}
@@ -116,15 +134,36 @@ describe('PA-207: Calendar virtual route, view registry, and Day Planner timelin
         onCreateBlock={vi.fn(async () => undefined)}
       />,
     );
-    expect(desktopHtml).toContain('Architecture review');
-    expect(desktopHtml).toContain('09:00 - 10:30');
-    expect(desktopHtml).toContain('data-resize="bottom"');
-    expect(desktopHtml).toContain('dp-now-needle');
+    expect(eventOnlyHtml).toContain('Architecture review');
+    expect(eventOnlyHtml).toContain('09:00 - 10:30');
+    expect(eventOnlyHtml).toContain('data-resize="bottom"');
+    expect(eventOnlyHtml).toContain('dp-now-needle');
+    expect(eventOnlyHtml).toContain('data-block-kind="event"');
+    // Plain bullet calendar events must not show a task checkbox.
+    expect(eventOnlyHtml).not.toContain('dp-block-check');
+
+    const mixedHtml = renderToStaticMarkup(
+      <DayPlannerTimeline
+        columns={[{ date: '2026-12-03' }]}
+        blocksByDate={new Map([['2026-12-03', [eventBlock, taskBlock]]])}
+        dayPlanner={DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG}
+        todayIso="2026-12-03"
+        nowMinutes={10 * 60}
+        isDesktop={true}
+        onMoveOrResizeBlock={vi.fn(async () => undefined)}
+        onToggleBlock={vi.fn(async () => undefined)}
+        onCreateBlock={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(mixedHtml).toContain('data-block-kind="event"');
+    expect(mixedHtml).toContain('data-block-kind="task"');
+    expect(mixedHtml).toContain('aria-label="Check off Deep focus task"');
+    expect(mixedHtml).not.toContain('aria-label="Check off Architecture review"');
 
     const phoneHtml = renderToStaticMarkup(
       <DayPlannerTimeline
         columns={[{ date: '2026-12-03' }]}
-        blocksByDate={blocksByDate}
+        blocksByDate={new Map([['2026-12-03', [eventBlock]]])}
         dayPlanner={DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG}
         todayIso="2026-12-03"
         nowMinutes={10 * 60}
@@ -136,6 +175,7 @@ describe('PA-207: Calendar virtual route, view registry, and Day Planner timelin
     );
     expect(phoneHtml).toContain('Architecture review');
     expect(phoneHtml).not.toContain('data-resize="bottom"');
+    expect(phoneHtml).not.toContain('dp-block-check');
   });
 
   it('renders CalendarView toolbar with Month/Day on narrow viewport', () => {

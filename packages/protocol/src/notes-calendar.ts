@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { CalendarTaskDragDateField, type VaultCalendarConfig } from './notes-config.js';
+import {
+  CalendarTaskDragDateField,
+  DayPlannerEventFormat,
+  type VaultCalendarConfig,
+} from './notes-config.js';
 import {
   DEFAULT_DAILY_NOTE_FORMAT,
   formatMomentDate,
@@ -70,9 +74,6 @@ export const DEFAULT_OBSIDIAN_CALENDAR_PLUGIN_CONFIG: ObsidianCalendarPluginConf
   localeOverride: 'system-default',
 };
 
-export const DayPlannerEventFormat = z.enum(['task', 'bullet']);
-export type DayPlannerEventFormat = z.infer<typeof DayPlannerEventFormat>;
-
 export const DayPlannerFirstDayOfWeek = z.enum(['monday', 'sunday', 'saturday', 'friday']);
 export type DayPlannerFirstDayOfWeek = z.infer<typeof DayPlannerFirstDayOfWeek>;
 
@@ -107,7 +108,11 @@ export const DEFAULT_OBSIDIAN_DAY_PLANNER_CONFIG: ObsidianDayPlannerConfig = {
   minimalDurationMinutes: 10,
   snapStepMinutes: 10,
   extendDurationUntilNext: false,
-  eventFormatOnCreation: 'task',
+  // Default new timeline blocks to plain calendar bullets (`- HH:mm - HH:mm ...`)
+  // so meetings/events do not require checking off or pollute the Tasks view;
+  // vaults with an explicit Obsidian Day Planner config or vault.json override
+  // can still opt into `'task'`.
+  eventFormatOnCreation: 'bullet',
   taskStatusOnCreation: ' ',
   showCompletedTasks: true,
   firstDayOfWeek: 'monday',
@@ -231,6 +236,8 @@ export const CreateDayPlannerBlockRequest = z.object({
   startMinutes: z.number().int().min(0).max(1439),
   endMinutes: z.number().int().min(1).max(1440),
   title: z.string().trim().min(1).max(1000),
+  /** Optional per-block creation format override (`'bullet'` = event, `'task'` = checkbox). */
+  format: DayPlannerEventFormat.optional(),
   /**
    * Required SHA-256 of the daily note when it already exists (missing or stale
    * values return 409). May only be `null`/omitted when creating a missing daily note.
@@ -501,9 +508,11 @@ export function resolveVaultPeriodicNoteRules(calendarConfig: VaultCalendarConfi
   monthlyNote: CalendarPeriodicNoteRule;
   yearlyNote: CalendarPeriodicNoteRule;
   taskDragDateField: CalendarTaskDragDateField;
+  dayPlannerEventFormat: DayPlannerEventFormat | null;
 } {
   const monthly = calendarConfig?.monthlyNote;
   const yearly = calendarConfig?.yearlyNote;
+  const rawBlockFmt = calendarConfig?.dayPlannerEventFormat;
   return {
     monthlyNote: {
       enabled: monthly?.enabled === true,
@@ -518,6 +527,8 @@ export function resolveVaultPeriodicNoteRules(calendarConfig: VaultCalendarConfi
       template: yearly?.template?.trim() || '',
     },
     taskDragDateField: calendarConfig?.taskDragDateField === 'scheduled' ? 'scheduled' : 'due',
+    dayPlannerEventFormat:
+      rawBlockFmt === 'bullet' || rawBlockFmt === 'task' ? rawBlockFmt : null,
   };
 }
 

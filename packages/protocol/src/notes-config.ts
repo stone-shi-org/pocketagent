@@ -152,6 +152,9 @@ export type VaultQuickTaskConfig = z.infer<typeof VaultQuickTaskConfig>;
 export const CalendarTaskDragDateField = z.enum(['due', 'scheduled']);
 export type CalendarTaskDragDateField = z.infer<typeof CalendarTaskDragDateField>;
 
+export const DayPlannerEventFormat = z.enum(['task', 'bullet']);
+export type DayPlannerEventFormat = z.infer<typeof DayPlannerEventFormat>;
+
 export const VaultPeriodicNoteConfig = z
   .object({
     enabled: z.boolean().optional(),
@@ -167,6 +170,8 @@ export const VaultCalendarConfig = z
     monthlyNote: VaultPeriodicNoteConfig.optional(),
     yearlyNote: VaultPeriodicNoteConfig.optional(),
     taskDragDateField: CalendarTaskDragDateField.optional(),
+    /** Optional vault-level override for new Day Planner blocks (`'bullet'` = plain calendar event, `'task'` = `- [ ]`). */
+    dayPlannerEventFormat: DayPlannerEventFormat.optional(),
   })
   .passthrough();
 export type VaultCalendarConfig = z.infer<typeof VaultCalendarConfig>;

@@ -212,9 +212,13 @@ export class NotesCalendarService {
     const rawDailyFolder = readRawObsidianDailyNotesFolder(vaultRealPath);
     const dailyNotes = normalizeDailyNotesConfig(obsidianVault.dailyNotes, rawDailyFolder);
     const calendarPlugin = readObsidianCalendarPluginConfig(vaultRealPath);
-    const dayPlanner = readObsidianDayPlannerConfig(vaultRealPath);
+    const obsidianDayPlanner = readObsidianDayPlannerConfig(vaultRealPath);
     const vaultCfgResp = this.notesVaultConfig.getConfig(vaultId);
     const periodicRules = resolveVaultPeriodicNoteRules(vaultCfgResp.config.calendar);
+    const dayPlanner =
+      periodicRules.dayPlannerEventFormat !== null
+        ? { ...obsidianDayPlanner, eventFormatOnCreation: periodicRules.dayPlannerEventFormat }
+        : obsidianDayPlanner;
     const weekStartDow = resolveCalendarWeekStartDow(
       calendarPlugin.weekStart,
       calendarPlugin.localeOverride,
@@ -634,6 +638,10 @@ export class NotesCalendarService {
     const daily = dailyCheck.resolved;
     this.assertEditableNotePath(daily.relPath);
 
+    const blockSettings = request.format
+      ? { ...configs.dayPlanner, eventFormatOnCreation: request.format }
+      : configs.dayPlanner;
+
     return this.runUnderSyncLock(vaultId, async () => {
       const creatable = this.docWorkspaces.resolveCreatablePath(vaultId, daily.relPath);
       const existsNow = fs.existsSync(creatable.absPath);
@@ -657,7 +665,7 @@ export class NotesCalendarService {
           startMinutes: request.startMinutes,
           endMinutes: request.endMinutes,
           title: request.title,
-          settings: configs.dayPlanner,
+          settings: blockSettings,
         });
         const created = await this.docWorkspaces.createTextFile(
           vaultId,
@@ -705,7 +713,7 @@ export class NotesCalendarService {
         startMinutes: request.startMinutes,
         endMinutes: request.endMinutes,
         title: request.title,
-        settings: configs.dayPlanner,
+        settings: blockSettings,
       });
       const saved = await this.docWorkspaces.saveTextFile(
         vaultId,

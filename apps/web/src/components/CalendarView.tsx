@@ -24,6 +24,7 @@ import {
   type CalendarRangeResponse,
   type CalendarTaskDragDateField,
   type DayPlannerBlock,
+  type DayPlannerEventFormat,
   type NoteDocumentResponse,
   type NoteTaskItem,
 } from '@pocketagent/protocol';
@@ -421,6 +422,7 @@ export default function CalendarView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsDragField, setSettingsDragField] = useState<CalendarTaskDragDateField>('due');
+  const [settingsBlockFormat, setSettingsBlockFormat] = useState<DayPlannerEventFormat>('bullet');
   const [monthlyEnabled, setMonthlyEnabled] = useState(false);
   const [monthlyFormat, setMonthlyFormat] = useState(DEFAULT_MONTHLY_NOTE_FORMAT);
   const [monthlyFolder, setMonthlyFolder] = useState('');
@@ -495,6 +497,7 @@ export default function CalendarView({
   useEffect(() => {
     if (!data) return;
     setSettingsDragField(data.taskDragDateField);
+    setSettingsBlockFormat(data.dayPlanner.eventFormatOnCreation);
     setMonthlyEnabled(data.monthlyNote.enabled);
     setMonthlyFormat(data.monthlyNote.format);
     setMonthlyFolder(data.monthlyNote.folder);
@@ -830,6 +833,7 @@ export default function CalendarView({
 
   const handleToggleBlock = useCallback(
     async (block: DayPlannerBlock) => {
+      if (!block.isTask) return;
       setBusyKey(block.id);
       setNotice(null);
       try {
@@ -857,7 +861,13 @@ export default function CalendarView({
   );
 
   const handleCreateBlock = useCallback(
-    async (date: string, startMinutes: number, endMinutes: number, title: string) => {
+    async (
+      date: string,
+      startMinutes: number,
+      endMinutes: number,
+      title: string,
+      format?: DayPlannerEventFormat,
+    ) => {
       const key = `create:${date}:${startMinutes}`;
       setBusyKey(key);
       setNotice(null);
@@ -868,6 +878,7 @@ export default function CalendarView({
           startMinutes,
           endMinutes,
           title,
+          ...(format ? { format } : {}),
           baseVersion: daySummary?.dailyNoteExists ? (daySummary.dailyNoteVersion ?? undefined) : null,
           ...getBrowserTzParams(),
         });
@@ -902,6 +913,7 @@ export default function CalendarView({
         patch: {
           calendar: {
             taskDragDateField: settingsDragField,
+            dayPlannerEventFormat: settingsBlockFormat,
             monthlyNote: {
               enabled: monthlyEnabled,
               format: monthlyFormat.trim() || DEFAULT_MONTHLY_NOTE_FORMAT,
@@ -1150,6 +1162,18 @@ export default function CalendarView({
                 >
                   <option value="due">due:: (Due date)</option>
                   <option value="scheduled">scheduled:: (Scheduled date)</option>
+                </select>
+              </label>
+
+              <label className="cal-settings-row">
+                <span>New Day Planner blocks</span>
+                <select
+                  value={settingsBlockFormat}
+                  onChange={(ev) => setSettingsBlockFormat(ev.target.value as DayPlannerEventFormat)}
+                  disabled={vaultConfig?.readOnly}
+                >
+                  <option value="bullet">Event (plain bullet, no checkbox)</option>
+                  <option value="task">Task (checkbox: - [ ])</option>
                 </select>
               </label>
 
