@@ -100,6 +100,8 @@
     0 1px 2px rgb(15 23 42 / 4%);
   --prompt-pill-docked-bg: color-mix(in srgb, var(--accent) 11%, rgb(255 255 255 / 38%));
   --prompt-pill-docked-border: color-mix(in srgb, var(--accent) 26%, rgb(255 255 255 / 55%));
+  --prompt-pill-docked-bg-hover: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 48%));
+  --prompt-pill-docked-border-hover: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 58%));
   --prompt-pill-docked-highlight: inset 0 1px 0 rgb(255 255 255 / 72%);
 
   /* The one dark surface: a terminal. ANSI palettes are drawn for dark
@@ -3636,11 +3638,37 @@ input[type='number']::-webkit-outer-spin-button {
   background: var(--prompt-pill-docked-bg);
   border-color: var(--prompt-pill-docked-border);
   box-shadow: var(--prompt-pill-docked-highlight);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .turn-header.pinned.docked:hover {
+    background: var(--prompt-pill-docked-bg-hover);
+    border-color: var(--prompt-pill-docked-border-hover);
+  }
+}
+
+.turn-header.pinned.docked:active {
+  background: var(--prompt-pill-docked-bg-hover);
+  border-color: var(--prompt-pill-docked-border-hover);
+}
+
+.turn-header.pinned.docked .prompt-text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .turn-header.pinned.docked {
     background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  }
+
+  @media (hover: hover) {
+    .turn-header.pinned.docked:hover {
+      background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+    }
   }
 }
 
