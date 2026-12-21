@@ -17,6 +17,7 @@ import {
   HubNotesSearchPage,
   HubTemplateEditorPage,
   HubTemplatesPage,
+  HubTranscriptSearchPage,
   PlannerAgentEditorPage,
   PlannerChatPage,
   PlannerPage,
@@ -511,6 +512,32 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     );
   }
 
+  // PA-324 (Epic PA-320): `#/hub/chats` cross-machine chat transcript search page (Hub-only, host-less).
+  if (route.name === 'hub-chats-search') {
+    if (directory.source !== 'hub') {
+      return <NoHub onHome={() => nav.goToHost(null)} />;
+    }
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <HubTranscriptSearchPage
+          hosts={hosts}
+          {...(route.query !== undefined ? { initialQuery: route.query } : {})}
+          onOpenHit={(routingHostId, targetRoute) => nav.openOn(routingHostId, targetRoute)}
+          onQuerySubmitted={(nextQuery) =>
+            navigate(
+              nextQuery
+                ? { name: 'hub-chats-search', query: nextQuery }
+                : { name: 'hub-chats-search' },
+              { hostId: null },
+            )
+          }
+          onBack={() => navigate({ name: 'list' }, { hostId: null })}
+          onApiError={handleApiError}
+        />
+      </Suspense>
+    );
+  }
+
   // PA-251 (Epic PA-249): `#/hub/agents` live fleet Agents dashboard (Hub-only, host-less).
   if (route.name === 'hub-agents') {
     if (directory.source !== 'hub') {
@@ -548,6 +575,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           onOpenTemplates={() => navigate({ name: 'hub-templates' }, { hostId: null })}
           onOpenTemplate={(templateId) => navigate({ name: 'hub-template', templateId }, { hostId: null })}
           onOpenNotesSearch={() => navigate({ name: 'hub-notes-search' }, { hostId: null })}
+          onOpenChatsSearch={() => navigate({ name: 'hub-chats-search' }, { hostId: null })}
           onApiError={handleApiError}
           onLogout={logout}
           liveStatus={phoneLiveStatus}
@@ -603,6 +631,14 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
           onOpenHubNotesSearch={(query) =>
             navigate(
               query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' },
+              { hostId: null },
+            )
+          }
+          onOpenHubChatsSearch={(query) =>
+            navigate(
+              query && query.trim()
+                ? { name: 'hub-chats-search', query: query.trim() }
+                : { name: 'hub-chats-search' },
               { hostId: null },
             )
           }

@@ -76,6 +76,11 @@ export type Route =
    */
   | { name: 'hub-notes-search'; query?: string }
   /**
+   * PA-324 (Epic PA-320): Hub-level chat transcript search across all bound machines.
+   * Host-less like `#/hub`, `#/hub/templates`, and `#/hub/notes`.
+   */
+  | { name: 'hub-chats-search'; query?: string }
+  /**
    * PA-251 (Epic PA-249): Hub live Agents dashboard showing fleet totals and
    * one row per host. Host-less like `#/hub` and `#/hub/templates`.
    */
@@ -274,6 +279,12 @@ function parse(hash: string): Route {
     return query ? { name: 'hub-notes-search', query } : { name: 'hub-notes-search' };
   }
 
+  const hubChatsSearch = /^#\/hub\/chats(?:\/(.*))?$/.exec(hash);
+  if (hubChatsSearch) {
+    const query = hubChatsSearch[1] ? safeDecodeURIComponent(hubChatsSearch[1]) : '';
+    return query ? { name: 'hub-chats-search', query } : { name: 'hub-chats-search' };
+  }
+
   // PA-251: before the bare `#/hub` check, same detail-before-generic ordering.
   if (/^#\/hub\/agents$/.exec(hash)) return { name: 'hub-agents' };
 
@@ -425,6 +436,8 @@ function toHash(route: Route): string {
       return '#/hub/agents';
     case 'hub-notes-search':
       return route.query ? `#/hub/notes/${encodeURIComponent(route.query)}` : '#/hub/notes';
+    case 'hub-chats-search':
+      return route.query ? `#/hub/chats/${encodeURIComponent(route.query)}` : '#/hub/chats';
     case 'hub-templates':
       return '#/hub/templates';
     case 'hub-template':

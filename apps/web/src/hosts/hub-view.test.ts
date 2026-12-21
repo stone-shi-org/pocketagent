@@ -7,6 +7,7 @@ const HUB_ONLY: MenuItemId[] = [
   'hub-add-host',
   'hub-templates',
   'hub-notes-search',
+  'hub-chats-search',
 ];
 const SERVER_ONLY: MenuItemId[] = [
   'search-chats',
@@ -48,6 +49,8 @@ describe('hub view (PA-110)', () => {
     expect(hubViewActive('hub', 2, { name: 'hub-agents' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-notes-search' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-notes-search', query: 'roadmap' })).toBe(true);
+    expect(hubViewActive('hub', 2, { name: 'hub-chats-search' })).toBe(true);
+    expect(hubViewActive('hub', 2, { name: 'hub-chats-search', query: 'oauth' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-templates' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'hub-template', templateId: 'x' })).toBe(true);
     expect(hubViewActive('hub', 2, { name: 'list' })).toBe(false);
@@ -58,6 +61,8 @@ describe('hub view (PA-110)', () => {
     expect(isHubRoute({ name: 'hub' })).toBe(true);
     expect(isHubRoute({ name: 'hub-agents' })).toBe(true);
     expect(isHubRoute({ name: 'hub-notes-search' })).toBe(true);
+    expect(isHubRoute({ name: 'hub-chats-search' })).toBe(true);
+    expect(isHubRoute({ name: 'hub-chats-search', query: 'nebula' })).toBe(true);
     expect(isHubRoute({ name: 'settings' })).toBe(false);
   });
 });
@@ -124,12 +129,14 @@ describe('overflow menu (PA-110)', () => {
     }
   });
 
-  it('offers "Search chats…" in host overflow menus for both desktop and phone, never in Hub-only menu (PA-323)', () => {
+  it('offers "Search chats…" in host overflow menus for both desktop and phone, and Hub-wide "Search chats…" in Hub menu (PA-323 / PA-324)', () => {
     for (const layout of ['phone', 'desktop'] as const) {
       const hostItems = overflowMenuItems({ view: 'host', source: 'local', layout });
       expect(hostItems).toContainEqual({ id: 'search-chats', label: 'Search chats…' });
+      expect(ids(hostItems)).not.toContain('hub-chats-search');
       const hubItems = overflowMenuItems({ view: 'hub', source: 'hub', layout });
       expect(ids(hubItems)).not.toContain('search-chats');
+      expect(hubItems).toContainEqual({ id: 'hub-chats-search', label: 'Search chats…' });
     }
   });
 });

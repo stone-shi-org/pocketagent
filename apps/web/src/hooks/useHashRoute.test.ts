@@ -45,6 +45,8 @@ const ROUTES: { hash: string; route: Route }[] = [
   { hash: '#/hub/agents', route: { name: 'hub-agents' } },
   { hash: '#/hub/notes', route: { name: 'hub-notes-search' } },
   { hash: '#/hub/notes/nebula%20sync', route: { name: 'hub-notes-search', query: 'nebula sync' } },
+  { hash: '#/hub/chats', route: { name: 'hub-chats-search' } },
+  { hash: '#/hub/chats/nebula%20cutover', route: { name: 'hub-chats-search', query: 'nebula cutover' } },
   { hash: '#/hub/templates', route: { name: 'hub-templates' } },
   { hash: '#/hub/templates/tpl-1', route: { name: 'hub-template', templateId: 'tpl-1' } },
 ];
@@ -326,6 +328,19 @@ describe('hashForCurrentHost', () => {
     });
     expect(parseLocation('#/h/dev02/planner/pchat-1?turn=5&event=msg-9')).toEqual({
       hostId: 'dev02',
+      route: { name: 'planner-chat', chatId: 'pchat-1', turn: 5, event: 'msg-9' },
+    });
+    // PA-324: Hub-origin chat transcript search deep links for all three chat kinds
+    expect(parseLocation('#/h/dev01/s/sess-1?turn=3&event=ev_42')).toEqual({
+      hostId: 'dev01',
+      route: { name: 'terminal', sessionId: 'sess-1', turn: 3, event: 'ev_42' },
+    });
+    expect(parseLocation('#/h/dev01/chat/conv-9?turn=2&event=hist_2')).toEqual({
+      hostId: 'dev01',
+      route: { name: 'chat', conversationId: 'conv-9', turn: 2, event: 'hist_2' },
+    });
+    expect(parseLocation('#/h/mac01/planner/pchat-1?turn=5&event=msg-9')).toEqual({
+      hostId: 'mac01',
       route: { name: 'planner-chat', chatId: 'pchat-1', turn: 5, event: 'msg-9' },
     });
     expect(

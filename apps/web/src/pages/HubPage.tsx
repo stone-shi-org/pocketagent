@@ -49,6 +49,8 @@ interface Props {
   onOpenTemplate: (templateId: string) => void;
   /** PA-196: open the Hub cross-machine Notes search page (`#/hub/notes`). */
   onOpenNotesSearch?: () => void;
+  /** PA-324: opens the Hub cross-machine chat transcript search page (`#/hub/chats`). */
+  onOpenChatsSearch?: () => void;
   /** PA-134: open a Pocket Agent chat on a host (routing id), for the Fleet agent. */
   onOpenFleetChat: (hostId: string, chatId: string) => void;
   onApiError: (error: unknown) => void;
@@ -87,6 +89,7 @@ export function HubPage({
   onOpenTemplates,
   onOpenTemplate,
   onOpenNotesSearch,
+  onOpenChatsSearch,
   onOpenFleetChat,
   onApiError,
 }: Props): JSX.Element {
@@ -331,6 +334,26 @@ export function HubPage({
             <div className="hub-row-actions">
               <button type="button" className="primary" onClick={onOpenNotesSearch}>
                 Search notes
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {onOpenChatsSearch && (
+        <section className="hub-section" aria-labelledby="hub-chats-search-heading">
+          <h2 id="hub-chats-search-heading">Chat search</h2>
+          <div className="hub-row-card">
+            <Icon name="search" size={20} className="hub-row-icon" />
+            <div className="hub-row-main">
+              <strong>Search chats across machines</strong>
+              <span>
+                Read-only search across Coding Agents and Pocket Agents on every bound host, with direct turn links through the Hub proxy.
+              </span>
+            </div>
+            <div className="hub-row-actions">
+              <button type="button" className="primary" onClick={onOpenChatsSearch}>
+                Search chats
               </button>
             </div>
           </div>

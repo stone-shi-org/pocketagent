@@ -24,6 +24,7 @@ export type HubRoute = Extract<
   | { name: 'hub-templates' }
   | { name: 'hub-template' }
   | { name: 'hub-notes-search' }
+  | { name: 'hub-chats-search' }
 >;
 
 export function isHubRoute(route: Route): route is HubRoute {
@@ -32,7 +33,8 @@ export function isHubRoute(route: Route): route is HubRoute {
     route.name === 'hub-agents' ||
     route.name === 'hub-templates' ||
     route.name === 'hub-template' ||
-    route.name === 'hub-notes-search'
+    route.name === 'hub-notes-search' ||
+    route.name === 'hub-chats-search'
   );
 }
 
@@ -71,6 +73,7 @@ export type MenuItemId =
   | 'hub-add-host'
   | 'hub-templates'
   | 'hub-notes-search'
+  | 'hub-chats-search'
   | 'layout'
   | 'signout';
 
@@ -124,6 +127,7 @@ export function overflowMenuItems(context: MenuContext): MenuItem[] {
       { id: 'hub-add-host', label: 'Add host…' },
       { id: 'hub-templates', label: 'Config templates…' },
       { id: 'hub-notes-search', label: 'Search notes…' },
+      { id: 'hub-chats-search', label: 'Search chats…' },
       layoutItem,
       SIGN_OUT,
     ];

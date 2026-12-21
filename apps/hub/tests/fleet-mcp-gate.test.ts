@@ -94,6 +94,12 @@ describe('the Hub /mcp gate', () => {
       body: JSON.stringify({ query: 'roadmap' }),
     });
     expect(notesSearch.status).toBe(401);
+    const transcriptSearch = await fetch(`${hub.baseUrl}/api/hub/transcripts/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...bearer(token) },
+      body: JSON.stringify({ query: 'roadmap' }),
+    });
+    expect(transcriptSearch.status).toBe(401);
     const ciBuildsSeen = await fetch(`${hub.baseUrl}/api/hub/ci/agent-builds/seen`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...bearer(token) },

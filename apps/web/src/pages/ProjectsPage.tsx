@@ -13,6 +13,7 @@ import { Icon } from '../components/Icon.js';
 import {
   HostChip,
   HostCompatibilityNotice,
+  HubAllHostsChatsLink,
   ProjectList,
   SearchField,
   SearchTranscriptsAction,
@@ -74,6 +75,8 @@ interface Props {
   onOpenNote?: (hostId: string, vaultId: string, notePath: string) => void;
   /** PA-196: opens the full Hub Notes search page (`#/hub/notes`). */
   onOpenHubNotesSearch?: (query?: string) => void;
+  /** PA-324: opens the full Hub chat transcript search page (`#/hub/chats[/<query>]`). */
+  onOpenHubChatsSearch?: (query?: string) => void;
   /** PA-323: opens standalone Chat Transcript Search (`#/search/chats[/<query>]`). */
   onOpenSearchChats?: (query?: string) => void;
   onApiError: (error: unknown) => void;
@@ -123,6 +126,7 @@ export function ProjectsPage({
   onOpenBreakout,
   onOpenNote,
   onOpenHubNotesSearch,
+  onOpenHubChatsSearch,
   onOpenSearchChats,
   onApiError,
   onLogout,
@@ -291,6 +295,11 @@ export function ProjectsPage({
           pinnedOnly={pinnedOnly}
           onPinnedOnlyChange={setPinnedOnly}
         />
+        {directory.source === 'hub' && visible.length > 1 && onOpenHubChatsSearch && !liveOnly && !pinnedOnly && (
+          <div className="hub-home-chats-entry">
+            <HubAllHostsChatsLink query={search} onOpen={onOpenHubChatsSearch} />
+          </div>
+        )}
         {directory.source === 'hub' && visible.length > 1 && onOpenNote && !liveOnly && !pinnedOnly && (
           <div className="hub-notes-home-card">
             <HubNotesSearch
@@ -423,6 +432,9 @@ export function ProjectsPage({
         <SearchTranscriptsAction
           query={search}
           onSelect={(q) => onOpenSearchChats(q)}
+          {...(directory.source === 'hub' && hosts.length > 1 && onOpenHubChatsSearch
+            ? { onSearchAllHosts: (q) => onOpenHubChatsSearch(q) }
+            : {})}
           className="home-dock-search-action"
         />
       )}

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { HubHostId } from './hub-registry.js';
 
 /**
  * PA-320 / PA-321: Chat transcript search across coding agents (claude, agy,
@@ -157,3 +158,67 @@ export const TranscriptSearchReindexResponse = z.object({
   status: TranscriptSearchStatus,
 });
 export type TranscriptSearchReindexResponse = z.infer<typeof TranscriptSearchReindexResponse>;
+
+/**
+ * PA-324 (Epic PA-320): Hub-level cross-machine chat transcript search DTOs,
+ * shared between `apps/hub` (`POST /api/hub/transcripts/search` and Phase 5's
+ * `fleet_search_transcripts`) and `apps/web` (`#/hub/chats`). Strictly
+ * read-only and stateless — the Hub never persists transcripts or embeddings.
+ */
+export const HubTranscriptSearchRequest = TranscriptSearchRequest.extend({
+  /** Optional subset of Hub host ids; omitted/empty searches every enabled host. */
+  hosts: z.array(HubHostId).max(50).optional(),
+});
+export type HubTranscriptSearchRequest = z.infer<typeof HubTranscriptSearchRequest>;
+export type HubTranscriptSearchRequestInput = z.input<typeof HubTranscriptSearchRequest>;
+
+export const HubTranscriptSearchHit = TranscriptSearchHit.extend({
+  /** Hub registry host id (e.g. `dev01`). */
+  host: z.string(),
+  /** Human-readable host label registered on the Hub. */
+  hostLabel: z.string(),
+  /**
+   * Hub-origin deep link opening the matched chat on its host through the Hub
+   * proxy with turn/event anchor params:
+   * - Live/saved coding session: `/#/h/<hostId>/s/<sessionId>?turn=...&event=...`
+   * - Disk-only Claude conversation: `/#/h/<hostId>/chat/<conversationId>?turn=...&event=...`
+   * - Pocket Agent chat: `/#/h/<hostId>/planner/<chatId>?turn=...&event=...`
+   */
+  deepLink: z.string(),
+});
+export type HubTranscriptSearchHit = z.infer<typeof HubTranscriptSearchHit>;
+
+export const HubTranscriptSearchUnsupportedHost = z.object({
+  host: z.string(),
+  label: z.string(),
+  reason: z.string(),
+});
+export type HubTranscriptSearchUnsupportedHost = z.infer<
+  typeof HubTranscriptSearchUnsupportedHost
+>;
+
+export const HubTranscriptSearchErrorHost = z.object({
+  host: z.string(),
+  label: z.string(),
+  error: z.string(),
+});
+export type HubTranscriptSearchErrorHost = z.infer<typeof HubTranscriptSearchErrorHost>;
+
+export const HubTranscriptSearchHostStatus = z.object({
+  host: z.string(),
+  label: z.string(),
+  status: z.enum(['ok', 'unsupported', 'error']),
+  hitCount: z.number().int().nonnegative(),
+  searchMode: TranscriptSearchExecutionMode.optional(),
+  reason: z.string().optional(),
+});
+export type HubTranscriptSearchHostStatus = z.infer<typeof HubTranscriptSearchHostStatus>;
+
+export const HubTranscriptSearchResponse = z.object({
+  query: z.string(),
+  hits: z.array(HubTranscriptSearchHit),
+  unsupported: z.array(HubTranscriptSearchUnsupportedHost),
+  errors: z.array(HubTranscriptSearchErrorHost),
+  hostsSearched: z.array(HubTranscriptSearchHostStatus),
+});
+export type HubTranscriptSearchResponse = z.infer<typeof HubTranscriptSearchResponse>;

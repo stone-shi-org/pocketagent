@@ -23,6 +23,7 @@ import { Icon } from '../components/Icon.js';
 import {
   HostChip,
   HostCompatibilityNotice,
+  HubAllHostsChatsLink,
   ProjectList,
   SearchField,
   HomeFilterToggles,
@@ -107,6 +108,7 @@ import {
   HubPage,
   HubTemplateEditorPage,
   HubTemplatesPage,
+  HubTranscriptSearchPage,
   PlannerAgentEditorPage,
   PlannerChatPage,
   PlannerPage,
@@ -436,6 +438,18 @@ export function DesktopShell({
         query && query.trim() ? { name: 'hub-notes-search', query: query.trim() } : { name: 'hub-notes-search' },
         { hostId: null },
       ),
+    [onNavigate],
+  );
+  const openHubChatsSearch = useCallback(
+    (query?: string): void => {
+      onNavigate(
+        query && query.trim()
+          ? { name: 'hub-chats-search', query: query.trim() }
+          : { name: 'hub-chats-search' },
+        { hostId: null },
+      );
+      setSearchChatsFocusSeq((seq) => seq + 1);
+    },
     [onNavigate],
   );
   // PA-134: the Fleet agent's entry, in the Hub sidebar and the host sheet.
@@ -1378,20 +1392,26 @@ export function DesktopShell({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isDrawerSidebar, menuOpen]);
 
-  // PA-323: Desktop keyboard shortcut Cmd/Ctrl+Shift+F opens Chat Transcript Search
-  // without hijacking CodeMirror editors, terminals, or focused inputs.
+  // PA-323 / PA-324: Desktop keyboard shortcut Cmd/Ctrl+Shift+F opens Chat Transcript Search
+  // (Hub-wide `#/hub/chats` when in Hub view, per-host tab otherwise) without hijacking
+  // CodeMirror editors, terminals, or focused inputs.
   useEffect(() => {
-    if (hubView) return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (!shouldTriggerTranscriptSearchShortcut(e)) return;
       e.preventDefault();
+      if (hubView && directory.source === 'hub') {
+        const existingHubQuery =
+          routeRef.current.name === 'hub-chats-search' ? routeRef.current.query : undefined;
+        openHubChatsSearch(existingHubQuery);
+        return;
+      }
       const existingSearchTab =
         routeRef.current.name === 'search-chats' ? routeRef.current.query : undefined;
       openSearchChats(existingSearchTab ?? (search.trim() || undefined));
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hubView, openSearchChats, search]);
+  }, [directory.source, hubView, openHubChatsSearch, openSearchChats, search]);
 
   const handleCollapseOrCloseSidebar = useCallback(() => {
     setMenuOpen(false);
@@ -1656,6 +1676,7 @@ export function DesktopShell({
                       'hub-add-host': () => setShowAddHost(true),
                       'hub-templates': () => onNavigate({ name: 'hub-templates' }, { hostId: null }),
                       'hub-notes-search': () => openHubNotesSearch(),
+                      'hub-chats-search': () => openHubChatsSearch(),
                       layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'desktop')),
                       signout: onLogout,
                     }
@@ -1756,7 +1777,13 @@ export function DesktopShell({
                 value={search}
                 onChange={setSearch}
                 onSearchTranscripts={(q) => openSearchChats(q)}
+                {...(hubMode && hosts.length > 1
+                  ? { onSearchAllHosts: (q) => openHubChatsSearch(q) }
+                  : {})}
               />
+              {hubMode && visible.length > 1 && (
+                <HubAllHostsChatsLink query={search} onOpen={(q) => openHubChatsSearch(q)} />
+              )}
               <HomeFilterToggles
                 liveOnly={liveOnly}
                 onLiveOnlyChange={setLiveOnly}
@@ -1777,6 +1804,7 @@ export function DesktopShell({
             onAgentsDashboard={openHubAgents}
             onTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
             onNotesSearch={() => openHubNotesSearch()}
+            onChatsSearch={() => openHubChatsSearch()}
             onOpenHost={(hostId) => nav.goToHost(hostId)}
             onAddHost={() => setShowAddHost(true)}
             canManage={directory.canManage}
@@ -1989,6 +2017,7 @@ export function DesktopShell({
           onHubAgentsDashboard={openHubAgents}
           onHubTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
           onHubNotesSearch={() => openHubNotesSearch()}
+          onHubChatsSearch={() => openHubChatsSearch()}
           onOpenHost={(hostId) => nav.goToHost(hostId)}
           onMinimize={() => setFloatingSidebarMinimized(true)}
           liveDock={
@@ -2408,6 +2437,19 @@ export function DesktopShell({
             />
           </Suspense>
           </ErrorBoundary>
+        ) : route.name === 'hub-chats-search' && directory.source === 'hub' ? (
+          <ErrorBoundary boundary="desktop-pane:hub-chats-search" resetKey={route.query ?? ''} variant="inline">
+          <Suspense fallback={<PageFallback />}>
+            <HubTranscriptSearchPage
+              hosts={hosts}
+              {...(route.query !== undefined ? { initialQuery: route.query } : {})}
+              onOpenHit={(routingHostId, targetRoute) => openSearchHit(routingHostId, targetRoute)}
+              onQuerySubmitted={(nextQuery) => openHubChatsSearch(nextQuery)}
+              focusSignal={searchChatsFocusSeq}
+              onApiError={onApiError}
+            />
+          </Suspense>
+          </ErrorBoundary>
         ) : route.name === 'hub-agents' && directory.source === 'hub' ? (
           <ErrorBoundary boundary="desktop-pane:hub-agents" variant="inline">
           <Suspense fallback={<PageFallback />}>
@@ -2430,6 +2472,7 @@ export function DesktopShell({
               onOpenTemplates={() => onNavigate({ name: 'hub-templates' }, { hostId: null })}
               onOpenTemplate={(templateId) => onNavigate({ name: 'hub-template', templateId }, { hostId: null })}
               onOpenNotesSearch={() => openHubNotesSearch()}
+              onOpenChatsSearch={() => openHubChatsSearch()}
               onOpenFleetChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
               onApiError={onApiError}
             />
@@ -2667,7 +2710,7 @@ function WelcomePane({ onCompose }: { onCompose: () => void }): JSX.Element {
  * way *out* of the Hub view: choosing a host goes to that host, exactly as its
  * rail tile does.
  */
-function HubSidebar({
+export function HubSidebar({
   route,
   hosts,
   fleet,
@@ -2675,6 +2718,7 @@ function HubSidebar({
   onAgentsDashboard,
   onTemplates,
   onNotesSearch,
+  onChatsSearch,
   onOpenHost,
   onAddHost,
   canManage,
@@ -2687,6 +2731,7 @@ function HubSidebar({
   onAgentsDashboard: () => void;
   onTemplates: () => void;
   onNotesSearch: () => void;
+  onChatsSearch: () => void;
   onOpenHost: (hostId: string) => void;
   onAddHost: () => void;
   canManage: boolean;
@@ -2698,9 +2743,10 @@ function HubSidebar({
   const agentsDashboard = route.name === 'hub-agents';
   const templates = route.name === 'hub-templates' || route.name === 'hub-template';
   const notesSearch = route.name === 'hub-notes-search';
+  const chatsSearch = route.name === 'hub-chats-search';
   // Anything else is the overview — including a host route on a Hub with no
   // hosts, which renders the Hub page whatever the URL said.
-  const overview = !agentsDashboard && !templates && !notesSearch;
+  const overview = !agentsDashboard && !templates && !notesSearch && !chatsSearch;
   return (
     <div className="sidebar-scroll hub-sidebar">
       <nav className="hub-nav" aria-label="Hub">
@@ -2723,6 +2769,15 @@ function HubSidebar({
         <button type="button" className={`hub-nav-item${notesSearch ? ' active' : ''}`} onClick={onNotesSearch}>
           <Icon name="search" size={17} />
           Search notes
+        </button>
+        <button
+          type="button"
+          className={`hub-nav-item${chatsSearch ? ' active' : ''}`}
+          data-testid="hub-nav-search-chats"
+          onClick={onChatsSearch}
+        >
+          <Icon name="search" size={17} />
+          Search chats
         </button>
         {fleet && (
           <button

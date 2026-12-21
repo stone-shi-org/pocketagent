@@ -36,6 +36,11 @@ import {
   runFleetNotesSearch,
   searchHostWithVaultSubset,
 } from '../notes/search.js';
+import {
+  HUB_MAX_CONCURRENT_TRANSCRIPT_SEARCHES,
+  HUB_MAX_TRANSCRIPT_SEARCHES_PER_HOST,
+  HUB_TRANSCRIPT_SEARCH_MAX_QUEUED,
+} from '../transcripts/search.js';
 
 /**
  * PA-134 / PA-135: the Hub `/mcp` catalog — the Fleet agent's tools.
@@ -79,6 +84,11 @@ export interface FleetToolDeps {
    * dispatches (and in-flight dispatches never fail healthy search hosts).
    */
   readonly notesSearchLimiter?: DispatchLimiter;
+  /**
+   * PA-324: separate `DispatchLimiter` for chat transcript search fan-out,
+   * isolated from both `dispatch_*`/`wait` and Notes search slots.
+   */
+  readonly transcriptSearchLimiter?: DispatchLimiter;
   readonly latestRelease?: string | null;
   readonly pushRelay?: PushNotificationRelay;
   readonly templates?: TemplateStore;
@@ -95,6 +105,8 @@ export interface FleetToolDeps {
   readonly dispatchOriginFor?: (principalId: string) => McpDispatchOrigin | null;
   /** PA-196: override for the per-host Notes search short timeout (default 5s). */
   readonly notesSearchTimeoutMs?: number;
+  /** PA-324: override for the per-host chat transcript search short timeout (default 5s). */
+  readonly transcriptSearchTimeoutMs?: number;
   readonly log?: FastifyBaseLogger;
 }
 
@@ -255,6 +267,15 @@ export function createNotesSearchLimiter(): DispatchLimiter {
     maxPerHost: HUB_MAX_NOTES_SEARCHES_PER_HOST,
     maxQueued: HUB_NOTES_SEARCH_MAX_QUEUED,
     kindLabel: 'notes search',
+  });
+}
+
+export function createTranscriptSearchLimiter(): DispatchLimiter {
+  return new DispatchLimiter({
+    maxTotal: HUB_MAX_CONCURRENT_TRANSCRIPT_SEARCHES,
+    maxPerHost: HUB_MAX_TRANSCRIPT_SEARCHES_PER_HOST,
+    maxQueued: HUB_TRANSCRIPT_SEARCH_MAX_QUEUED,
+    kindLabel: 'chat transcript search',
   });
 }
 

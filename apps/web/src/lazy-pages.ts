@@ -157,3 +157,12 @@ export const TranscriptSearchPage = lazyWithRetry(
     })),
   'TranscriptSearchPage',
 );
+
+/** PA-324 (Epic PA-320): Hub cross-machine chat transcript search page — fetched only behind a Hub. */
+export const HubTranscriptSearchPage = lazyWithRetry(
+  () =>
+    import('./pages/HubTranscriptSearchPage.js').then((m) => ({
+      default: m.HubTranscriptSearchPage,
+    })),
+  'HubTranscriptSearchPage',
+);
