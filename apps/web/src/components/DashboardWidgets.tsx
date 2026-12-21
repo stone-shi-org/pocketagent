@@ -1589,6 +1589,8 @@ function CaptureWidgetBody({
           initialDailyHeading={dailyHeading}
           onClose={() => setOpen(false)}
           onCaptured={(res) => setLastCapturedPath(res.path)}
+          onClipped={({ clip }) => setLastCapturedPath(clip.path)}
+          onOpenNote={(_vaultId, notePath) => ctx.onNavigateNote?.(notePath)}
           onApiError={() => undefined}
         />
       )}

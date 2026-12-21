@@ -4,6 +4,7 @@ import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BatchUpdateNoteAnnotationsRequest,
+  ClipUrlRequest,
   ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
   CreateInkNotebookRequest,
@@ -71,6 +72,7 @@ import { InkNotebookError } from '../notes/ink-notebooks.js';
 import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
+import { ClipperError } from '../notes/clipper.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -148,6 +150,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof KnowledgeScaffoldError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ClipperError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -588,6 +598,31 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         principal: attachmentPrincipal(request),
       });
       return noStore(reply).code(result.created && !result.deduplicated ? 201 : 200).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper
+   * clipper landing clean, deduplicated Markdown with YAML frontmatter into
+   * `raw/`. Restricted strictly to browser cookie sessions and bound Hub
+   * credentials (`pah_`) — never reachable by `pam_`/`pan_`/`pax_`/`phm_`
+   * tokens, in-process MCP principals, or `isAllowedProvisionRoute`.
+   * Clipped page contents are never written to server logs.
+   */
+  app.post('/api/notes/vaults/:id/clip', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'URL clipping')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ClipUrlRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesClipper.clipUrlToVault(id, parsed.data);
+      return noStore(reply).code(result.deduplicated ? 200 : 201).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }

@@ -1,9 +1,12 @@
 import {
   buildInboxCaptureRelPath,
   DEFAULT_QUICK_TASK_DAILY_HEADING,
+  DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
   resolveLocalDateParts,
   validateDailyNoteDestination,
   validateInboxCaptureFolder,
+  type ClipUrlExtractor,
+  type ClipUrlResponse,
   type NoteCaptureTarget,
   type NoteCaptureTaskDestination,
   type NoteVaultInfo,
@@ -12,11 +15,14 @@ import {
 import { DEFAULT_HOST_ID } from '../api/host.js';
 
 /**
- * PA-195 (Notes 8) & PA-206 (Notes v2 4): Per-host Quick Capture preferences
- * (last-used vault, target, and per-vault Quick Task destination cache) and
- * pure formatting helpers for the live destination preview, push-to-talk
- * transcript merging, and post-capture sync summary.
+ * PA-195 (Notes 8), PA-206 (Notes v2 4), & PA-330 (Knowledge Studio Phase 4):
+ * Per-host Quick Capture preferences (last-used vault, target, and per-vault
+ * Quick Task destination cache) and pure formatting helpers for the live
+ * destination preview, URL detection, push-to-talk transcript merging, and
+ * post-capture sync summary.
  */
+
+export type QuickCaptureMode = NoteCaptureTarget | 'clip';
 
 const KEY_PREFIX = 'pocketagent:notes-capture-pref:';
 
@@ -29,7 +35,7 @@ export interface VaultQuickTaskPref {
 
 export interface NotesCapturePref {
   vaultId?: string;
-  target?: NoteCaptureTarget;
+  target?: QuickCaptureMode;
   taskByVault?: Record<string, VaultQuickTaskPref>;
 }
 
@@ -68,8 +74,11 @@ export function loadCapturePref(hostId: string): NotesCapturePref {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const obj = parsed as Record<string, unknown>;
     const vaultId = typeof obj.vaultId === 'string' && obj.vaultId.trim() ? obj.vaultId.trim() : undefined;
-    const target: NoteCaptureTarget | undefined =
-      obj.target === 'daily' || obj.target === 'inbox' || obj.target === 'task'
+    const target: QuickCaptureMode | undefined =
+      obj.target === 'daily' ||
+      obj.target === 'inbox' ||
+      obj.target === 'task' ||
+      obj.target === 'clip'
         ? obj.target
         : undefined;
     const taskByVault = sanitizeTaskByVault(obj.taskByVault);
@@ -151,12 +160,17 @@ export interface TaskDestinationPreviewOptions {
 
 export function resolveCaptureDestinationPreview(
   vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
-  target: NoteCaptureTarget,
+  target: QuickCaptureMode,
   title = '',
   now: Date = new Date(),
   taskOpts?: TaskDestinationPreviewOptions,
+  clipRawFolder?: string,
 ): CaptureDestinationPreview | null {
   if (!vault) return null;
+  if (target === 'clip') {
+    const folder = (clipRawFolder ?? '').trim() || DEFAULT_VAULT_KNOWLEDGE_FOLDERS.raw;
+    return { ok: true, path: `${folder}/` };
+  }
   const parts = resolveLocalDateParts(now);
   if (target === 'daily') {
     const daily = validateDailyNoteDestination(vault.obsidianConfig.dailyNotes, parts);
@@ -208,13 +222,57 @@ export function resolveCaptureDestinationPreview(
  */
 export function formatCaptureDestinationPreview(
   vault: Pick<NoteVaultInfo, 'inboxDir' | 'obsidianConfig'> | undefined,
-  target: NoteCaptureTarget,
+  target: QuickCaptureMode,
   title = '',
   now: Date = new Date(),
 ): string {
   const resolved = resolveCaptureDestinationPreview(vault, target, title, now);
   if (!resolved) return '';
   return resolved.ok ? resolved.path : resolved.error;
+}
+
+/**
+ * PA-330: Detects when pasted or typed text is a single `http://` or `https://`
+ * URL (with no surrounding prose or whitespace) so Quick Capture can offer or
+ * auto-select the Clip URL → `raw/` flow.
+ */
+export function detectSingleHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
+  return trimmed;
+}
+
+/**
+ * PA-330: Concise badge label for the extraction pipeline that produced a clip.
+ */
+export function formatClipExtractorLabel(extractor: ClipUrlExtractor): string {
+  switch (extractor) {
+    case 'arxiv_pdf':
+      return 'arXiv / PDF';
+    case 'firecrawl':
+      return 'Firecrawl';
+    case 'readability':
+      return 'Readability';
+  }
+}
+
+/**
+ * PA-330: Builds the Pocket Agent prompt used by the post-clip "Ingest in AI Chat" action.
+ */
+export function buildClipIngestPrompt(clip: Pick<ClipUrlResponse, 'path' | 'title'>): string {
+  const cleanTitle = clip.title.trim();
+  return cleanTitle
+    ? `Ingest the clipped source at \`${clip.path}\` ("${cleanTitle}") into the wiki following the Knowledge Studio workflow.`
+    : `Ingest the clipped source at \`${clip.path}\` into the wiki following the Knowledge Studio workflow.`;
 }
 
 /**

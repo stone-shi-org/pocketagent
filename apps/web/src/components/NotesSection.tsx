@@ -9,6 +9,7 @@ import {
   isInkNotebookPath,
   normalizeVaultDashboardsConfig,
   VAULT_SETTINGS_VIRTUAL_PATH,
+  type ClipUrlResponse,
   type DocFileEntry,
   type DocWorkspaceIndexMode,
   type NoteCaptureResponse,
@@ -24,7 +25,10 @@ import {
   saveCollapsedVaults,
   saveNotesCollapsed,
 } from '../hosts/tree-pref.js';
-import { describeCaptureSyncOutcome } from '../notes/capture-pref.js';
+import {
+  buildClipIngestPrompt,
+  describeCaptureSyncOutcome,
+} from '../notes/capture-pref.js';
 import {
   breakoutHostSegment,
   openBreakoutWindow,
@@ -136,6 +140,7 @@ export function NotesSection({
     vaultId: null,
   });
   const [lastCapture, setLastCapture] = useState<NoteCaptureResponse | null>(null);
+  const [lastClip, setLastClip] = useState<{ vaultId: string; clip: ClipUrlResponse } | null>(null);
   const [openMenu, setOpenMenu] = useState<{ vaultId: string; pos: ContextMenuPosition } | null>(
     null,
   );
@@ -312,6 +317,33 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not start Pocket Agent chat.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleIngestClipInChat = async (
+    targetVaultId: string,
+    clip: ClipUrlResponse,
+  ): Promise<void> => {
+    const defaultAgent = plannerWorkspaces?.find((w) => w.isDefault) ?? plannerWorkspaces?.[0];
+    setBusyId(targetVaultId);
+    setError(null);
+    try {
+      const chat = await api.createPlannerChat({
+        ...(defaultAgent ? { workspaceId: defaultAgent.id } : {}),
+        docWorkspaceId: targetVaultId,
+      });
+      await api.queuePlannerPrompt(chat.id, {
+        content: buildClipIngestPrompt(clip),
+      });
+      setLastClip(null);
+      await onRefresh();
+      onOpenPlannerChat(chat.id);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not start Pocket Agent chat.');
+      throw err;
     } finally {
       setBusyId(null);
     }
@@ -530,6 +562,7 @@ export function NotesSection({
             className="notes-capture-btn"
             onClick={() => {
               setLastCapture(null);
+              setLastClip(null);
               setCaptureModal({ open: true, vaultId: null });
             }}
             aria-label="Quick capture to Notes"
@@ -620,6 +653,67 @@ export function NotesSection({
               className="notes-capture-banner-dismiss"
               onClick={() => setLastCapture(null)}
               aria-label="Dismiss capture confirmation"
+            >
+              <Icon name="close" size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {lastClip && (
+        <div className="notes-capture-banner" role="status" aria-live="polite">
+          <div className="notes-capture-banner-main">
+            <span className="notes-capture-banner-path">
+              {lastClip.clip.deduplicated ? (
+                <>
+                  Already clipped — <strong>{lastClip.clip.path}</strong>
+                </>
+              ) : (
+                <>
+                  Clipped to <strong>{lastClip.clip.path}</strong>
+                </>
+              )}
+            </span>
+            {lastClip.clip.syncStatus && (() => {
+              const syncInfo = describeCaptureSyncOutcome(lastClip.clip.syncStatus);
+              return (
+                <span className={`notes-capture-banner-sync tone-${syncInfo.tone}`}>
+                  {syncInfo.label}
+                </span>
+              );
+            })()}
+          </div>
+          <div className="notes-capture-banner-actions">
+            <button
+              type="button"
+              className="notes-link-btn"
+              onClick={() => {
+                const targetVaultId = lastClip.vaultId;
+                const targetPath = lastClip.clip.path;
+                setLastClip(null);
+                emitVaultNoteOpenIntent({
+                  hostId,
+                  vaultId: targetVaultId,
+                  path: targetPath,
+                  mode: 'permanent',
+                });
+                onOpenVault(targetVaultId, targetPath);
+              }}
+            >
+              Open note
+            </button>
+            <button
+              type="button"
+              className="notes-link-btn"
+              onClick={() => void handleIngestClipInChat(lastClip.vaultId, lastClip.clip).catch(() => undefined)}
+            >
+              Ingest in AI Chat
+            </button>
+            <button
+              type="button"
+              className="notes-capture-banner-dismiss"
+              onClick={() => setLastClip(null)}
+              aria-label="Dismiss clip confirmation"
             >
               <Icon name="close" size={13} />
             </button>
@@ -1051,9 +1145,20 @@ export function NotesSection({
           initialVaultId={captureModal.vaultId}
           onClose={() => setCaptureModal({ open: false, vaultId: null })}
           onCaptured={(result) => {
+            setLastClip(null);
             setLastCapture(result);
             void onRefresh();
           }}
+          onClipped={(result) => {
+            setLastCapture(null);
+            setLastClip(result);
+            void onRefresh();
+          }}
+          onOpenNote={(targetVaultId, targetPath) => {
+            setLastClip(null);
+            onOpenVault(targetVaultId, targetPath);
+          }}
+          onIngestInChat={handleIngestClipInChat}
           onApiError={onApiError}
         />
       )}

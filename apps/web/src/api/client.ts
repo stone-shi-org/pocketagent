@@ -316,6 +316,8 @@ import type {
   UndoVaultChangeRequest,
   UndoVaultChangeResponse,
   NoteAttachmentUploadResponse,
+  ClipUrlRequest,
+  ClipUrlResponse,
   NoteCaptureRequest,
   NoteCaptureResponse,
   VaultKanbanBoardsResponse,
@@ -3143,6 +3145,16 @@ export function createApiClient(endpoint: HostEndpoint) {
      */
     captureNote: (id: string, body: NoteCaptureRequest) =>
       request<NoteCaptureResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/capture`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+    /**
+     * PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper
+     * clipper landing clean, deduplicated Markdown with YAML frontmatter into `raw/`.
+     */
+    clipUrl: (id: string, body: ClipUrlRequest) =>
+      request<ClipUrlResponse>(`/api/notes/vaults/${encodeURIComponent(id)}/clip`, {
         method: 'POST',
         body: JSON.stringify(body),
       }),

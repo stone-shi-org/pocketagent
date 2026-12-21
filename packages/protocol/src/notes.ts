@@ -6,6 +6,7 @@ import { ObsidianExcalidrawConfig } from './notes-excalidraw.js';
 import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { VaultNoteAutocompleteOverride } from './note-complete.js';
 import { VaultNoteDictationCleanupOverride } from './note-dictation-cleanup.js';
+import { validateVaultKnowledgeFolderPath } from './notes-config.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -1152,3 +1153,80 @@ export const ScaffoldKnowledgeVaultResponse = z.object({
   commitSha: z.string().nullable(),
 });
 export type ScaffoldKnowledgeVaultResponse = z.infer<typeof ScaffoldKnowledgeVaultResponse>;
+
+/**
+ * PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper clipper
+ * DTOs for `POST /api/notes/vaults/:id/clip`.
+ */
+export const ClipUrlSourceTier = z.enum(['primary', 'commentary']);
+export type ClipUrlSourceTier = z.infer<typeof ClipUrlSourceTier>;
+
+export const ClipUrlExtractor = z.enum(['firecrawl', 'arxiv_pdf', 'readability']);
+export type ClipUrlExtractor = z.infer<typeof ClipUrlExtractor>;
+
+export const ClipUrlRequest = z.object({
+  url: z
+    .string()
+    .trim()
+    .min(1, 'URL is required.')
+    .max(2048, 'URL exceeds maximum length of 2048 characters.')
+    .superRefine((raw, ctx) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'URL must be a valid http:// or https:// URL.',
+        });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Only http:// and https:// URLs are supported.',
+        });
+        return;
+      }
+      if (!parsed.hostname) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'URL must include a hostname.',
+        });
+      }
+    }),
+  /** Optional vault-relative target folder (overrides `vault.json` `knowledge.folders.raw` / `'raw'`). */
+  folder: z
+    .string()
+    .superRefine((raw, ctx) => {
+      const check = validateVaultKnowledgeFolderPath(raw, 'folder');
+      if (!check.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: check.error,
+        });
+      }
+    })
+    .optional(),
+  /** Source authority classification written into YAML frontmatter (`source_tier`). */
+  sourceTier: ClipUrlSourceTier.optional(),
+  /** Optional short user note ("why I saved this") included in the clipped Markdown note. */
+  note: z.string().trim().max(2000).optional(),
+});
+export type ClipUrlRequest = z.infer<typeof ClipUrlRequest>;
+
+export const ClipUrlResponse = z.object({
+  /** Vault-relative POSIX path where the clipped (or deduplicated existing) note lives. */
+  path: z.string(),
+  /** Extracted or existing note title. */
+  title: z.string(),
+  /** True when the canonical URL already existed in the vault and no duplicate file was written. */
+  deduplicated: z.boolean(),
+  /** Word count of the clipped Markdown body. */
+  wordCount: z.number().int().nonnegative(),
+  /** Extraction pipeline that produced the clipped note. */
+  extractor: ClipUrlExtractor,
+  /** Optional snapshot of vault git sync status after triggering post-clip sync. */
+  syncStatus: VaultSyncStatus.optional(),
+});
+export type ClipUrlResponse = z.infer<typeof ClipUrlResponse>;

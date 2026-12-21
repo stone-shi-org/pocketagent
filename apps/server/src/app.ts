@@ -182,6 +182,7 @@ import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
+import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -345,6 +346,22 @@ export interface BuildAppOptions {
   notesSyncGitEnv?: Record<string, string>;
   /** PA-195: override bounded pre-pull / post-capture sync wait timeouts (test seam). */
   notesVaultOptions?: Pick<NotesVaultServiceOptions, 'captureSyncWaitMs' | 'capturePrePullWaitMs'>;
+  /** PA-330: optional test seams for URL/arXiv clipper (fetch, DNS, Firecrawl, pdftotext, clock). */
+  notesClipperOptions?: Partial<
+    Pick<
+      NotesClipperServiceOptions,
+      | 'safeFetchImpl'
+      | 'dnsLookup'
+      | 'firecrawlFetchImpl'
+      | 'getUrlFetchConfig'
+      | 'pdftotextBin'
+      | 'pdftotextRunner'
+      | 'pdftotextTimeoutMs'
+      | 'fetchTimeoutMs'
+      | 'syncWaitMs'
+      | 'now'
+    >
+  >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
   clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
   clipartGenerateFetch?: typeof fetch;
@@ -1020,6 +1037,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesVaultConfig,
     logger: app.log,
   });
+  const notesClipper = new NotesClipperService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+    ...(options.notesClipperOptions ?? {}),
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1388,6 +1412,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesLinks.attachSyncService(notesSync);
   notesVaultConfig.attachSyncService(notesSync);
   notesKnowledgeScaffold.attachSyncService(notesSync);
+  notesClipper.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
@@ -1571,6 +1596,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesLinks,
     notesVaultConfig,
     notesKnowledgeScaffold,
+    notesClipper,
     notesIcons,
     notesTasks,
     notesCalendar,
