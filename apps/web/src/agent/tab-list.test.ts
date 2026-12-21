@@ -40,6 +40,10 @@ describe('tabIdFor', () => {
     // Agents Kanban view is a dedicated singleton tab per host, separate from Settings.
     expect(tabIdFor({ name: 'agents' }, H)).toBe('a:agents:local');
     expect(tabIdFor({ name: 'agents' }, 'dev02')).toBe('a:agents:dev02');
+    // PA-323: Chat Transcript Search is a dedicated singleton tab per host, separate from Settings & Agents.
+    expect(tabIdFor({ name: 'search-chats' }, H)).toBe('q:search-chats:local');
+    expect(tabIdFor({ name: 'search-chats', query: 'oauth' }, H)).toBe('q:search-chats:local');
+    expect(tabIdFor({ name: 'search-chats' }, 'dev02')).toBe('q:search-chats:dev02');
     // PA-178: a shared browser is its own tab, one per browser per host.
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, H)).toBe('b:local:pocket-a1');
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, 'dev02')).toBe('b:dev02:pocket-a1');
@@ -150,6 +154,22 @@ describe('tabListReducer: sync', () => {
     // Closing the Agents tab removes only that host's Agents tab.
     tabs = tabListReducer(tabs, { type: 'close', id: tabAgents.id });
     expect(tabs.map((t) => t.id)).toEqual(['t:local:a', 's:settings:local', 'a:agents:dev02']);
+  });
+
+  it('opens Chat Transcript Search in its own per-host singleton tab and updates query in place (PA-323)', () => {
+    let tabs = tabListReducer([tabA, tabS], {
+      type: 'sync',
+      route: { name: 'search-chats', query: 'alpha' },
+      hostId: H,
+    });
+    expect(tabs.map((t) => t.id)).toEqual(['t:local:a', 's:settings:local', 'q:search-chats:local']);
+    tabs = tabListReducer(tabs, {
+      type: 'sync',
+      route: { name: 'search-chats', query: 'beta' },
+      hostId: H,
+    });
+    expect(tabs).toHaveLength(3);
+    expect(tabs[2]?.route).toEqual({ name: 'search-chats', query: 'beta' });
   });
 
   it('appends a Pocket Agent chat opened some other way (e.g. a webhook editor link)', () => {

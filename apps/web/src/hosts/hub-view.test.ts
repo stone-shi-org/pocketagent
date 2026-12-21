@@ -9,6 +9,7 @@ const HUB_ONLY: MenuItemId[] = [
   'hub-notes-search',
 ];
 const SERVER_ONLY: MenuItemId[] = [
+  'search-chats',
   'shell',
   'hidden',
   'running',
@@ -120,6 +121,15 @@ describe('overflow menu (PA-110)', () => {
         const items = overflowMenuItems({ view, source: view === 'hub' ? 'hub' : 'local', layout });
         expect(items[1]).toEqual({ id: 'approve-device', label: 'Approve a device…' });
       }
+    }
+  });
+
+  it('offers "Search chats…" in host overflow menus for both desktop and phone, never in Hub-only menu (PA-323)', () => {
+    for (const layout of ['phone', 'desktop'] as const) {
+      const hostItems = overflowMenuItems({ view: 'host', source: 'local', layout });
+      expect(hostItems).toContainEqual({ id: 'search-chats', label: 'Search chats…' });
+      const hubItems = overflowMenuItems({ view: 'hub', source: 'hub', layout });
+      expect(ids(hubItems)).not.toContain('search-chats');
     }
   });
 });

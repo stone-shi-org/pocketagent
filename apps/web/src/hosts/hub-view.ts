@@ -53,6 +53,7 @@ export function hubViewActive(source: HostSource, hostCount: number, route: Rout
 export type MenuItemId =
   | 'refresh'
   | 'approve-device'
+  | 'search-chats'
   | 'shell'
   | 'hidden'
   | 'running'
@@ -131,6 +132,7 @@ export function overflowMenuItems(context: MenuContext): MenuItem[] {
   return [
     { id: 'refresh', label: 'Refresh' },
     { id: 'approve-device', label: 'Approve a device…' },
+    { id: 'search-chats', label: 'Search chats…' },
     { id: 'shell', label: 'Shell (Tmux sessions)…' },
     { id: 'hidden', label: 'Hidden projects…' },
     { id: 'running', label: `Active sessions${running > 0 ? ` (${running})` : ''}…` },

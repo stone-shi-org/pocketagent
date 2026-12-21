@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import type { ProjectInfo, SessionInfo } from '@pocketagent/protocol';
 import { AgentPage } from './AgentPage.js';
+import type { TranscriptJumpTarget } from '../components/Transcript.js';
 import { TerminalPage } from '../lazy-pages.js';
 import { useHostApi } from '../hosts/HostContext.js';
 
@@ -17,6 +18,7 @@ export function SessionRoute({
   onApiError,
   onResumed,
   active = true,
+  jumpTarget,
   projects,
 }: {
   sessionId: string;
@@ -25,6 +27,8 @@ export function SessionRoute({
   onResumed: (sessionId: string) => void;
   /** PA-165: see `AgentPage`'s `active`. */
   active?: boolean;
+  /** PA-323: Optional jump-to-turn target when opened from Chat Transcript Search. */
+  jumpTarget?: TranscriptJumpTarget | null;
   /**
    * PA-314: Desktop host project slice already polled by `useHostFleet`.
    * Passed down so session headers resolve git branch/status with zero extra
@@ -97,6 +101,7 @@ export function SessionRoute({
         onApiError={onApiError}
         onResumed={onResumed}
         active={active}
+        {...(jumpTarget !== undefined ? { jumpTarget } : {})}
         {...projectProps}
       />
     );

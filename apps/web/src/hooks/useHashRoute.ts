@@ -3,14 +3,16 @@ import { resolveHostEndpoint, type HostEndpoint } from '../api/host.js';
 
 export type Route =
   | { name: 'list' }
-  | { name: 'terminal'; sessionId: string }
+  | { name: 'terminal'; sessionId: string; turn?: number; event?: string }
   /** A finished chat, opened to read — not yet resumed into a session. See
       `ChatPreviewPage`. */
-  | { name: 'chat'; conversationId: string }
+  | { name: 'chat'; conversationId: string; turn?: number; event?: string }
   /** `cwd` preselects a workspace, e.g. when composing from a project header. */
   | { name: 'compose'; cwd?: string }
   /** The "Agents" fleet overview — every running agent, at a glance. */
   | { name: 'agents' }
+  /** PA-323 (Epic PA-320): Standalone chat transcript search across coding agents and Pocket Agents. */
+  | { name: 'search-chats'; query?: string }
   /** The full settings page — see `SettingsPage`. */
   | { name: 'settings' }
   /** Providers and Models settings (LLM endpoint, models, TTS/STT, Gemini Live) — see `ProvidersAndModelsPage`. */
@@ -26,7 +28,7 @@ export type Route =
   /** The list of planner chats and agents — see `PlannerPage`. */
   | { name: 'planner' }
   /** One planner chat — see `PlannerChatPage`. */
-  | { name: 'planner-chat'; chatId: string }
+  | { name: 'planner-chat'; chatId: string; turn?: number; event?: string }
   /** One agent's own editor (name, default model, tool subset, directory) —
       see `PlannerAgentEditorPage`. Always an existing agent's id; creating a
       new one is still the quick inline form on `PlannerPage` itself. */
@@ -150,12 +152,67 @@ export function hashForCurrentHost(route: Route): string {
   return locationToHash(route, hostId);
 }
 
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseJumpParams(hash: string): { turn?: number; event?: string } {
+  const qIndex = hash.indexOf('?');
+  if (qIndex === -1) return {};
+  const qs = new URLSearchParams(hash.slice(qIndex + 1));
+  const rawTurn = qs.get('turn');
+  const turn =
+    rawTurn !== null && /^\d+$/.test(rawTurn.trim())
+      ? Number.parseInt(rawTurn.trim(), 10)
+      : undefined;
+  const event = qs.get('event')?.trim() || undefined;
+  return {
+    ...(turn !== undefined && Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {}),
+    ...(event ? { event } : {}),
+  };
+}
+
+function appendJumpParams(base: string, route: { turn?: number; event?: string }): string {
+  const qs = new URLSearchParams();
+  if (route.turn !== undefined && Number.isInteger(route.turn) && route.turn >= 0) {
+    qs.set('turn', String(route.turn));
+  }
+  if (route.event && route.event.trim().length > 0) {
+    qs.set('event', route.event.trim());
+  }
+  const suffix = qs.toString();
+  return suffix ? `${base}?${suffix}` : base;
+}
+
 function parse(hash: string): Route {
   const session = /^#\/s\/([^/?]+)/.exec(hash);
-  if (session?.[1]) return { name: 'terminal', sessionId: decodeURIComponent(session[1]) };
+  if (session?.[1]) {
+    return {
+      name: 'terminal',
+      sessionId: decodeURIComponent(session[1]),
+      ...parseJumpParams(hash),
+    };
+  }
 
-  const chat = /^#\/c\/([^/?]+)/.exec(hash);
-  if (chat?.[1]) return { name: 'chat', conversationId: decodeURIComponent(chat[1]) };
+  // Canonical form is `#/c/<id>`; accept `#/chat/<id>` as a deep-link alias (PA-323).
+  const chat = /^#\/(?:c|chat)\/([^/?]+)/.exec(hash);
+  if (chat?.[1]) {
+    return {
+      name: 'chat',
+      conversationId: decodeURIComponent(chat[1]),
+      ...parseJumpParams(hash),
+    };
+  }
+
+  const searchChats = /^#\/search\/chats(?:\/(.*))?$/.exec(hash);
+  if (searchChats) {
+    const query = searchChats[1] ? safeDecodeURIComponent(searchChats[1]) : '';
+    return query ? { name: 'search-chats', query } : { name: 'search-chats' };
+  }
 
   const compose = /^#\/new(?:\/(.*))?$/.exec(hash);
   if (compose) {
@@ -190,7 +247,13 @@ function parse(hash: string): Route {
 
   // Before the bare `#/planner` check, same reason as `cronJob` above.
   const plannerChat = /^#\/planner\/([^/?]+)/.exec(hash);
-  if (plannerChat?.[1]) return { name: 'planner-chat', chatId: decodeURIComponent(plannerChat[1]) };
+  if (plannerChat?.[1]) {
+    return {
+      name: 'planner-chat',
+      chatId: decodeURIComponent(plannerChat[1]),
+      ...parseJumpParams(hash),
+    };
+  }
 
   if (/^#\/planner$/.exec(hash)) return { name: 'planner' };
 
@@ -292,13 +355,15 @@ function parse(hash: string): Route {
 function toHash(route: Route): string {
   switch (route.name) {
     case 'terminal':
-      return `#/s/${encodeURIComponent(route.sessionId)}`;
+      return appendJumpParams(`#/s/${encodeURIComponent(route.sessionId)}`, route);
     case 'chat':
-      return `#/c/${encodeURIComponent(route.conversationId)}`;
+      return appendJumpParams(`#/c/${encodeURIComponent(route.conversationId)}`, route);
     case 'compose':
       return route.cwd ? `#/new/${encodeURIComponent(route.cwd)}` : '#/new';
     case 'agents':
       return '#/agents';
+    case 'search-chats':
+      return route.query ? `#/search/chats/${encodeURIComponent(route.query)}` : '#/search/chats';
     case 'settings':
       return '#/settings';
     case 'providers':
@@ -314,7 +379,7 @@ function toHash(route: Route): string {
     case 'planner':
       return '#/planner';
     case 'planner-chat':
-      return `#/planner/${encodeURIComponent(route.chatId)}`;
+      return appendJumpParams(`#/planner/${encodeURIComponent(route.chatId)}`, route);
     case 'planner-agent':
       return `#/planner/agent/${encodeURIComponent(route.agentId)}`;
     case 'browser':

@@ -13,6 +13,8 @@ const ROUTES: { hash: string; route: Route }[] = [
   { hash: '#/new', route: { name: 'compose' } },
   { hash: '#/new/%2Fhome%2Fme%2Fsrc', route: { name: 'compose', cwd: '/home/me/src' } },
   { hash: '#/agents', route: { name: 'agents' } },
+  { hash: '#/search/chats', route: { name: 'search-chats' } },
+  { hash: '#/search/chats/auth%20token', route: { name: 'search-chats', query: 'auth token' } },
   { hash: '#/settings', route: { name: 'settings' } },
   { hash: '#/providers', route: { name: 'providers' } },
   { hash: '#/cron', route: { name: 'cron' } },
@@ -306,5 +308,34 @@ describe('hashForCurrentHost', () => {
     expect(locationToHash({ name: 'ink-breakout', vaultId: 'v-1' }, null)).toBe(
       '#/breakout/ink/v-1',
     );
+  });
+
+  it('parses and formats ?turn= and ?event= jump params on session, chat, and planner routes (PA-323)', () => {
+    expect(parseLocation('#/s/sess-1?turn=3&event=ev_42')).toEqual({
+      hostId: null,
+      route: { name: 'terminal', sessionId: 'sess-1', turn: 3, event: 'ev_42' },
+    });
+    expect(parseLocation('#/c/conv-9?turn=0&event=hist_1')).toEqual({
+      hostId: null,
+      route: { name: 'chat', conversationId: 'conv-9', turn: 0, event: 'hist_1' },
+    });
+    // `#/chat/<id>` alias parses cleanly into the `chat` route
+    expect(parseLocation('#/chat/conv-9?turn=2&event=hist_2')).toEqual({
+      hostId: null,
+      route: { name: 'chat', conversationId: 'conv-9', turn: 2, event: 'hist_2' },
+    });
+    expect(parseLocation('#/h/dev02/planner/pchat-1?turn=5&event=msg-9')).toEqual({
+      hostId: 'dev02',
+      route: { name: 'planner-chat', chatId: 'pchat-1', turn: 5, event: 'msg-9' },
+    });
+    expect(
+      locationToHash({ name: 'terminal', sessionId: 'sess-1', turn: 3, event: 'ev_42' }, null),
+    ).toBe('#/s/sess-1?turn=3&event=ev_42');
+    expect(
+      locationToHash({ name: 'chat', conversationId: 'conv-9', turn: 0, event: 'hist_1' }, 'dev02'),
+    ).toBe('#/h/dev02/c/conv-9?turn=0&event=hist_1');
+    expect(
+      locationToHash({ name: 'planner-chat', chatId: 'pchat-1', turn: 5, event: 'msg-9' }, null),
+    ).toBe('#/planner/pchat-1?turn=5&event=msg-9');
   });
 });

@@ -72,9 +72,113 @@ const MAX_STICKY_LAYOUT_PASSES = 3;
     never allocates a fresh `[]` per render and retriggers layout effects. */
 const EMPTY_HISTORY: TranscriptItem[] = [];
 
+/** Duration of the jump-to-turn highlight pulse before auto-clearing (matches CSS animation). */
+export const JUMP_HIGHLIGHT_DURATION_MS = 3000;
+
+export interface TranscriptJumpTarget {
+  turnIndex?: number;
+  eventId?: string;
+  /** Optional monotonic token so jumping to the same turn twice still scrolls and pulses. */
+  nonce?: number;
+}
+
+export function turnMatchesEventId(turn: TurnNode, rawEventId: string): boolean {
+  const id = rawEventId.trim();
+  if (!id) return false;
+  if (turn.prompt && (turn.prompt.key === id || turn.prompt.key === `u_${id}`)) {
+    return true;
+  }
+  for (const leaf of turn.leaves) {
+    if (leaf.key === id) return true;
+    switch (leaf.type) {
+      case 'text':
+        if (leaf.key === `t_${id}`) return true;
+        break;
+      case 'tool':
+        if (leaf.toolUseId === id || leaf.key === `x_${id}`) return true;
+        break;
+      case 'thinking':
+        if (leaf.key === `k_${id}`) return true;
+        break;
+      case 'turn':
+        if (leaf.turnId === id) return true;
+        break;
+      case 'compaction':
+        if (leaf.key === `cc_${id}`) return true;
+        break;
+      case 'command_output':
+        if (leaf.key === `co_${id}`) return true;
+        break;
+      case 'page_delta':
+        if (leaf.key === `pd_${id}`) return true;
+        break;
+    }
+  }
+  return false;
+}
+
+function turnHasSearchableContent(turn: TurnNode): boolean {
+  if (
+    turn.prompt &&
+    (turn.prompt.text.trim().length > 0 ||
+      Boolean(turn.prompt.image) ||
+      (turn.prompt.files?.length ?? 0) > 0)
+  ) {
+    return true;
+  }
+  return turn.leaves.some(
+    (leaf) =>
+      (leaf.type === 'text' && leaf.text.trim().length > 0) ||
+      leaf.type === 'tool',
+  );
+}
+
+/**
+ * Resolves a search hit's `eventId` / `turnIndex` to an index inside
+ * `Transcript`'s combined `allTurns` list.
+ *
+ * Matches `eventId` first so a history window sliced around an early turn
+ * still lands on the exact matched turn even though relative indices shifted.
+ * Falls back to `turnIndex` aligned with `chunker.ts`'s searchable turn
+ * numbering, then to raw turn index as a last resort.
+ */
+export function findJumpTargetTurnIndex(
+  turns: readonly { key: string; turn: TurnNode }[],
+  target: TranscriptJumpTarget | null | undefined,
+): number {
+  if (!target) return -1;
+  const hasEvent = typeof target.eventId === 'string' && target.eventId.trim().length > 0;
+  const hasTurn =
+    typeof target.turnIndex === 'number' &&
+    Number.isInteger(target.turnIndex) &&
+    target.turnIndex >= 0;
+  if (!hasEvent && !hasTurn) return -1;
+
+  if (hasEvent) {
+    const byEvent = turns.findIndex((entry) => turnMatchesEventId(entry.turn, target.eventId!));
+    if (byEvent !== -1) return byEvent;
+  }
+
+  if (hasTurn) {
+    let searchableIdx = 0;
+    for (let i = 0; i < turns.length; i++) {
+      if (turnHasSearchableContent(turns[i]!.turn)) {
+        if (searchableIdx === target.turnIndex) return i;
+        searchableIdx += 1;
+      }
+    }
+    if (target.turnIndex! < turns.length) {
+      return target.turnIndex!;
+    }
+  }
+
+  return -1;
+}
+
 export function Transcript({
   state,
   history,
+  jumpTarget,
   starterPrompts,
   onSelectPrompt,
   onUndoTurn,
@@ -97,6 +201,8 @@ export function Transcript({
   state: TranscriptState;
   /** Messages from the conversation being resumed, shown above this session. */
   history?: TranscriptItem[];
+  /** PA-323: Optional turn/event deep-link target from Chat Transcript Search. */
+  jumpTarget?: TranscriptJumpTarget | null;
   /** Clickable prompt chips shown when the conversation is empty. The chip
       shows `label`; tapping it sends `prompt`, which may be much longer. */
   starterPrompts?: readonly { label: string; prompt: string }[];
@@ -182,6 +288,44 @@ export function Transcript({
 
   const allKeys = useMemo(() => allTurns.map((t) => t.key), [allTurns]);
   const { heights, getHeaderRef, headerElementsRef, recompute } = useStackedOffsets(allKeys, scrollRef);
+
+  // Per-turn `.turn-body` element map so jump-to-turn works even for turns
+  // without a user prompt header (e.g. leading assistant/tool turns).
+  const bodyElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const bodyCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+  const getBodyRef = useCallback((turnKey: string) => {
+    let cb = bodyCallbacksRef.current.get(turnKey);
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        if (el) bodyElementsRef.current.set(turnKey, el);
+        else bodyElementsRef.current.delete(turnKey);
+      };
+      bodyCallbacksRef.current.set(turnKey, cb);
+    }
+    return cb;
+  }, []);
+
+  const jumpSignature =
+    jumpTarget &&
+    ((typeof jumpTarget.eventId === 'string' && jumpTarget.eventId.trim().length > 0) ||
+      (typeof jumpTarget.turnIndex === 'number' &&
+        Number.isInteger(jumpTarget.turnIndex) &&
+        jumpTarget.turnIndex >= 0))
+      ? `${jumpTarget.eventId?.trim() ?? ''}::${jumpTarget.turnIndex ?? ''}::${jumpTarget.nonce ?? 0}`
+      : null;
+  const appliedJumpSigRef = useRef<string | null>(null);
+  const [highlightedTurnKey, setHighlightedTurnKey] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearHighlight = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedTurnKey(null);
+  }, []);
+
+  const hasPendingJump = jumpSignature !== null && appliedJumpSigRef.current !== jumpSignature;
 
   // Fall back to live header geometry on any transient render where state
   // hasn't caught up yet so sticky pills can never collapse onto `top: 0`.
@@ -339,19 +483,76 @@ export function Transcript({
   // Follow the tail when new items/history arrive, without hijacking manual
   // scrolls near the bottom (never depend on `pinned`, and set `scrollTop`
   // directly instead of `scrollIntoView` which also scrolls outer iOS viewports).
+  // Suppressed while a jump-to-turn target is pending so opening a search hit
+  // never snaps to the bottom before the target turn arrives.
   useEffect(() => {
-    if (!pinnedRef.current) return;
+    if (!pinnedRef.current || hasPendingJump) return;
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     stickyLayoutPassesRef.current = 0;
     syncScrollOverlay();
-  }, [state.items.length, history?.length, syncScrollOverlay]);
+  }, [state.items.length, history?.length, hasPendingJump, syncScrollOverlay]);
+
+  // PA-323: Scroll smoothly to the matched turn/event when opened from Chat
+  // Transcript Search and apply a temporary highlight pulse cleared after the
+  // animation or on user interaction.
+  useEffect(() => {
+    if (!jumpSignature) {
+      appliedJumpSigRef.current = null;
+      return;
+    }
+    if (appliedJumpSigRef.current === jumpSignature) return;
+    if (allTurns.length === 0) return;
+
+    const targetIdx = findJumpTargetTurnIndex(allTurns, jumpTarget);
+    if (targetIdx === -1) return;
+
+    const targetEntry = allTurns[targetIdx]!;
+    appliedJumpSigRef.current = jumpSignature;
+    pinnedRef.current = false;
+    setPinned(false);
+
+    const container = scrollRef.current;
+    const targetEl =
+      headerElementsRef.current.get(targetEntry.key) ??
+      bodyElementsRef.current.get(targetEntry.key);
+
+    if (container && targetEl) {
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const hasMeasuredRects = containerRect.height > 0 || targetRect.height > 0;
+      const relativeTop = hasMeasuredRects
+        ? targetRect.top - containerRect.top + container.scrollTop
+        : targetEl.offsetTop;
+      const desiredTop = Math.max(0, Math.round(relativeTop - 72));
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: desiredTop, behavior: 'smooth' });
+      } else {
+        container.scrollTop = desiredTop;
+      }
+      stickyLayoutPassesRef.current = 0;
+      syncScrollOverlay();
+    } else if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+    setHighlightedTurnKey(targetEntry.key);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedTurnKey(null);
+    }, JUMP_HIGHLIGHT_DURATION_MS);
+  }, [jumpSignature, jumpTarget, allTurns, headerElementsRef, syncScrollOverlay]);
 
   useEffect(() => {
     return () => {
       if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(scrollRafRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
       }
     };
   }, []);
@@ -386,6 +587,10 @@ export function Transcript({
       className="transcript"
       ref={scrollRef}
       onScroll={onScroll}
+      onPointerDown={highlightedTurnKey ? clearHighlight : undefined}
+      onWheel={highlightedTurnKey ? clearHighlight : undefined}
+      onTouchStart={highlightedTurnKey ? clearHighlight : undefined}
+      onKeyDown={highlightedTurnKey ? clearHighlight : undefined}
       role="log"
       aria-label="Conversation transcript"
     >
@@ -422,11 +627,15 @@ export function Transcript({
         return (
           <TurnPanel
             key={turnKey}
+            turnKey={turnKey}
+            turnIndex={turnIdx}
             turn={turn}
             sticky={sticky}
             docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={getHeaderRef(turnKey)}
+            setBodyRef={getBodyRef(turnKey)}
+            jumpHighlighted={highlightedTurnKey === turnKey}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -461,11 +670,15 @@ export function Transcript({
         return (
           <TurnPanel
             key={turnKey}
+            turnKey={turnKey}
+            turnIndex={turnIdx}
             turn={turn}
             sticky={sticky}
             docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={getHeaderRef(turnKey)}
+            setBodyRef={getBodyRef(turnKey)}
+            jumpHighlighted={highlightedTurnKey === turnKey}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -738,11 +951,15 @@ function isTextNodeClipped(el: HTMLElement): boolean {
 }
 
 function TurnPanel({
+  turnKey,
+  turnIndex,
   turn,
   sticky,
   docked,
   top,
   setHeaderRef,
+  setBodyRef,
+  jumpHighlighted = false,
   onHeightChange,
   onSelectPrompt,
   onUndoTurn,
@@ -762,11 +979,15 @@ function TurnPanel({
   busy,
   isLatestTurn,
 }: {
+  turnKey: string;
+  turnIndex: number;
   turn: TurnNode;
   sticky: boolean;
   docked: boolean;
   top: number | undefined;
   setHeaderRef: ((el: HTMLElement | null) => void) | undefined;
+  setBodyRef: ((el: HTMLElement | null) => void) | undefined;
+  jumpHighlighted?: boolean;
   onHeightChange?: () => void;
   onSelectPrompt?: (prompt: string) => void;
   onUndoTurn?: (turnId: string) => void;
@@ -857,7 +1078,10 @@ function TurnPanel({
       {turn.prompt && (
         <header
           ref={setHeaderRef}
-          className={`turn-header${sticky ? ' pinned' : ''}${sticky && docked ? ' docked' : ''}${expanded ? ' expanded' : ''}`}
+          className={`turn-header${sticky ? ' pinned' : ''}${sticky && docked ? ' docked' : ''}${expanded ? ' expanded' : ''}${jumpHighlighted ? ' jump-highlight' : ''}`}
+          data-turn-key={turnKey}
+          data-turn-index={String(turnIndex)}
+          data-jump-highlighted={jumpHighlighted ? 'true' : undefined}
           style={sticky ? { top: (top ?? 0) + TOP_INSET } : undefined}
         >
           <div
@@ -916,7 +1140,13 @@ function TurnPanel({
       {turn.prompt?.noteContext && (
         <SentNoteContextChips context={turn.prompt.noteContext} onOpenNote={onOpenChangedFileNote} />
       )}
-      <div className="turn-body">
+      <div
+        ref={setBodyRef}
+        className={`turn-body${jumpHighlighted ? ' jump-highlight' : ''}`}
+        data-turn-key={turnKey}
+        data-turn-index={String(turnIndex)}
+        data-jump-highlighted={jumpHighlighted ? 'true' : undefined}
+      >
         {turn.leaves.map((leaf) => (
           <Item
             key={leaf.key}

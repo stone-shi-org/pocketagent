@@ -246,3 +246,56 @@ describe('api.getPlannerChat (PA-106)', () => {
     expect(res.title).toBe('Test Chat');
   });
 });
+
+describe('transcript search client & history window params (PA-323)', () => {
+  it('posts /api/transcripts/search with body and AbortSignal', async () => {
+    const controller = new AbortController();
+    const { calls } = mockFetch(200, {
+      query: 'oauth',
+      mode: 'keyword',
+      degradedReason: null,
+      status: { mode: 'keyword', state: 'idle' },
+      hits: [],
+    });
+
+    await api.searchTranscripts(
+      { query: 'oauth', kind: 'coding', agents: ['claude'], sort: 'recent' },
+      controller.signal,
+    );
+
+    expect(calls[0]?.url).toBe('/api/transcripts/search');
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(calls[0]?.init?.signal).toBe(controller.signal);
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      query: 'oauth',
+      kind: 'coding',
+      agents: ['claude'],
+      sort: 'recent',
+    });
+  });
+
+  it('fetches /api/transcripts/search/status and posts /api/transcripts/search/reindex', async () => {
+    const { calls } = mockFetch(200, { ok: true, mode: 'full', status: { state: 'idle' } });
+    await api.getTranscriptSearchStatus();
+    await api.reindexTranscripts('full');
+
+    expect(calls[0]?.url).toBe('/api/transcripts/search/status');
+    expect(calls[1]?.url).toBe('/api/transcripts/search/reindex');
+    expect(calls[1]?.init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ mode: 'full' });
+  });
+
+  it('appends history-window query params to sessionHistory and conversationHistory', async () => {
+    const { calls } = mockFetch(200, { events: [] });
+
+    await api.sessionHistory('sess-1');
+    await api.sessionHistory('sess-1', { aroundEventId: 'ev_1', aroundTurnIndex: 2 });
+    await api.conversationHistory('conv-1', { aroundTurnIndex: 0, maxEvents: 200 });
+    await api.conversationHistory('conv-1', { all: true });
+
+    expect(calls[0]?.url).toBe('/api/sessions/sess-1/history');
+    expect(calls[1]?.url).toBe('/api/sessions/sess-1/history?aroundEventId=ev_1&aroundTurnIndex=2');
+    expect(calls[2]?.url).toBe('/api/conversations/conv-1/history?aroundTurnIndex=0&maxEvents=200');
+    expect(calls[3]?.url).toBe('/api/conversations/conv-1/history?all=1');
+  });
+});

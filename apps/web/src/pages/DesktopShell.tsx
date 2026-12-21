@@ -57,7 +57,9 @@ import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref
 import type { HostDirectory } from '../hosts/directory.js';
 import { buildRemoteHostLinks } from '../hosts/webhook-remote.js';
 import type { HostRecord } from '../hosts/host-status.js';
-import type { HostNav } from '../hosts/HostNav.js';
+import { hostSegmentFor, type HostNav } from '../hosts/HostNav.js';
+import { shouldTriggerTranscriptSearchShortcut } from '../components/TranscriptSearch.js';
+import type { TranscriptJumpTarget } from '../components/Transcript.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
 import { PocketAgentsSection } from '../components/PocketAgentsSection.js';
 import { ShellSection } from '../components/ShellSection.js';
@@ -111,6 +113,7 @@ import {
   ProvidersAndModelsPage,
   SessionRoute,
   SettingsPage,
+  TranscriptSearchPage,
   WebhookEditorPage,
   WebhooksPage,
   BrowserPage,
@@ -174,6 +177,10 @@ function storedToRoute(stored: StoredTabRoute): TabRoute {
       return { name: 'planner-chat', chatId: stored.chatId };
     case 'agents':
       return { name: 'agents' };
+    case 'search-chats':
+      return stored.query !== undefined
+        ? { name: 'search-chats', query: stored.query }
+        : { name: 'search-chats' };
     case 'settings':
       return { name: 'settings' };
     case 'providers':
@@ -211,6 +218,10 @@ function routeToStored(route: TabRoute): StoredRouteShape {
       return { name: 'planner-chat', chatId: route.chatId };
     case 'agents':
       return { name: 'agents' };
+    case 'search-chats':
+      return route.query !== undefined
+        ? { name: 'search-chats', query: route.query }
+        : { name: 'search-chats' };
     case 'settings':
       return { name: 'settings' };
     case 'providers':
@@ -244,6 +255,7 @@ type UtilityTabRoute = Exclude<
   | { name: 'chat' }
   | { name: 'planner-chat' }
   | { name: 'agents' }
+  | { name: 'search-chats' }
   | { name: 'browser' }
   | { name: 'notes-vault' }
 >;
@@ -368,6 +380,8 @@ export function DesktopShell({
   const [bindHostId, setBindHostId] = useState<string | null>(null);
   const [editHostId, setEditHostId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsedHosts);
+  const [searchChatsFocusSeq, setSearchChatsFocusSeq] = useState(0);
+  const [jumpNonceByTabId, setJumpNonceByTabId] = useState<Record<string, number>>({});
 
   const hosts = directory.hosts;
   const selectedHostId = nav.selection.mode === 'one' ? nav.selection.hostId : null;
@@ -714,6 +728,35 @@ export function DesktopShell({
       navOn(hostId, tabRoute);
     },
     [navOn],
+  );
+
+  const openSearchChats = useCallback(
+    (query?: string, targetHostId?: string) => {
+      const hostId = targetHostId ?? hereRef.current;
+      const trimmed = query?.trim();
+      const targetRoute: TabRoute = trimmed
+        ? { name: 'search-chats', query: trimmed }
+        : { name: 'search-chats' };
+      openPermanentTab(hostId, targetRoute);
+      setSearchChatsFocusSeq((seq) => seq + 1);
+    },
+    [openPermanentTab],
+  );
+
+  const openSearchHit = useCallback(
+    (hostId: string, targetRoute: Route) => {
+      if (isTabRoute(targetRoute)) {
+        const targetTabId = tabIdFor(targetRoute, hostId);
+        setJumpNonceByTabId((prev) => ({
+          ...prev,
+          [targetTabId]: (prev[targetTabId] ?? 0) + 1,
+        }));
+        openPermanentTab(hostId, targetRoute);
+        return;
+      }
+      nav.openOn(hostId, targetRoute);
+    },
+    [nav, openPermanentTab],
   );
 
   const openBuildChat = useCallback(
@@ -1172,6 +1215,17 @@ export function DesktopShell({
         hostLabel: hostLabelFor(tab.hostId),
       };
     }
+    if (tab.route.name === 'search-chats') {
+      return {
+        id: tab.id,
+        title: tab.route.query ? `Search: ${tab.route.query}` : 'Search chats',
+        status: null,
+        preview: tab.preview ?? false,
+        pinned,
+        hostLabel: hostLabelFor(tab.hostId),
+        icon: <Icon name="search" size={14} className="tab-icon" />,
+      };
+    }
     if (tab.route.name === 'browser') {
       return {
         id: tab.id,
@@ -1323,6 +1377,21 @@ export function DesktopShell({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isDrawerSidebar, menuOpen]);
+
+  // PA-323: Desktop keyboard shortcut Cmd/Ctrl+Shift+F opens Chat Transcript Search
+  // without hijacking CodeMirror editors, terminals, or focused inputs.
+  useEffect(() => {
+    if (hubView) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (!shouldTriggerTranscriptSearchShortcut(e)) return;
+      e.preventDefault();
+      const existingSearchTab =
+        routeRef.current.name === 'search-chats' ? routeRef.current.query : undefined;
+      openSearchChats(existingSearchTab ?? (search.trim() || undefined));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hubView, openSearchChats, search]);
 
   const handleCollapseOrCloseSidebar = useCallback(() => {
     setMenuOpen(false);
@@ -1599,6 +1668,10 @@ export function DesktopShell({
                         setDrawerOpen(false);
                         setShowApproveDevice(true);
                       },
+                      'search-chats': () => {
+                        setDrawerOpen(false);
+                        openSearchChats();
+                      },
                       shell: () => {
                         setDrawerOpen(false);
                         setShowShell(here);
@@ -1679,7 +1752,11 @@ export function DesktopShell({
             </div>
 
             <div className="sidebar-search">
-              <SearchField value={search} onChange={setSearch} />
+              <SearchField
+                value={search}
+                onChange={setSearch}
+                onSearchTranscripts={(q) => openSearchChats(q)}
+              />
               <HomeFilterToggles
                 liveOnly={liveOnly}
                 onLiveOnlyChange={setLiveOnly}
@@ -1997,48 +2074,126 @@ export function DesktopShell({
                   backLabel="Close tab"
                 >
                 {tab.route.name === 'terminal' ? (
-                  <Suspense fallback={<div className="spinner">Loading…</div>}>
-                    <SessionRoute
-                      sessionId={tab.route.sessionId}
-                      active={tab.id === activeTabId}
-                      projects={fleet.stateFor(tab.hostId).projects}
-                      onBack={() => closeTab(tab.id)}
-                      onApiError={onApiError}
-                      onResumed={(sessionId) => {
-                        // PA-46: "promoting" a preview/dead session to a live session replaces
-                        // the superseded tab in place with the live one.
-                        replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                      }}
-                    />
-                  </Suspense>
+                  (() => {
+                    const jumpTarget: TranscriptJumpTarget | null =
+                      tab.route.turn !== undefined || tab.route.event !== undefined
+                        ? {
+                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
+                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
+                            ...(jumpNonceByTabId[tab.id] !== undefined
+                              ? { nonce: jumpNonceByTabId[tab.id] }
+                              : {}),
+                          }
+                        : null;
+                    return (
+                      <Suspense fallback={<div className="spinner">Loading…</div>}>
+                        <SessionRoute
+                          sessionId={tab.route.sessionId}
+                          active={tab.id === activeTabId}
+                          jumpTarget={jumpTarget}
+                          projects={fleet.stateFor(tab.hostId).projects}
+                          onBack={() => closeTab(tab.id)}
+                          onApiError={onApiError}
+                          onResumed={(sessionId) => {
+                            // PA-46: "promoting" a preview/dead session to a live session replaces
+                            // the superseded tab in place with the live one.
+                            replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                          }}
+                        />
+                      </Suspense>
+                    );
+                  })()
                 ) : tab.route.name === 'chat' ? (
-                  <Suspense fallback={<div className="spinner">Loading…</div>}>
-                    <ChatPreviewPage
-                      conversationId={tab.route.conversationId}
-                      onBack={() => closeTab(tab.id)}
-                      onApiError={onApiError}
-                      onStarted={(sessionId) => {
-                        // PA-36 / PA-46: "promoting" a preview to a live session replaces
-                        // the preview tab in place with the live one.
-                        replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                      }}
-                    />
-                  </Suspense>
+                  (() => {
+                    const jumpTarget: TranscriptJumpTarget | null =
+                      tab.route.turn !== undefined || tab.route.event !== undefined
+                        ? {
+                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
+                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
+                            ...(jumpNonceByTabId[tab.id] !== undefined
+                              ? { nonce: jumpNonceByTabId[tab.id] }
+                              : {}),
+                          }
+                        : null;
+                    return (
+                      <Suspense fallback={<div className="spinner">Loading…</div>}>
+                        <ChatPreviewPage
+                          conversationId={tab.route.conversationId}
+                          jumpTarget={jumpTarget}
+                          onBack={() => closeTab(tab.id)}
+                          onApiError={onApiError}
+                          onStarted={(sessionId) => {
+                            // PA-36 / PA-46: "promoting" a preview to a live session replaces
+                            // the preview tab in place with the live one.
+                            replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                          }}
+                        />
+                      </Suspense>
+                    );
+                  })()
                 ) : tab.route.name === 'planner-chat' ? (
                   // PA-36: same "onBack closes this tab" wiring as the other
                   // two kinds — `PlannerChatPage` auto-fires it once it
                   // discovers the chat is gone (see its own `missing` effect),
                   // which is the fix for stale tabs surviving a restart.
-                  <Suspense fallback={<PageFallback />}>
-                    <PlannerChatPage
-                      chatId={tab.route.chatId}
-                      active={tab.id === activeTabId}
-                      onBack={() => closeTab(tab.id)}
-                      onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
+                  (() => {
+                    const jumpTarget: TranscriptJumpTarget | null =
+                      tab.route.turn !== undefined || tab.route.event !== undefined
+                        ? {
+                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
+                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
+                            ...(jumpNonceByTabId[tab.id] !== undefined
+                              ? { nonce: jumpNonceByTabId[tab.id] }
+                              : {}),
+                          }
+                        : null;
+                    return (
+                      <Suspense fallback={<PageFallback />}>
+                        <PlannerChatPage
+                          chatId={tab.route.chatId}
+                          active={tab.id === activeTabId}
+                          jumpTarget={jumpTarget}
+                          onBack={() => closeTab(tab.id)}
+                          onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                          onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                          onApiError={onApiError}
+                        />
+                      </Suspense>
+                    );
+                  })()
+                ) : tab.route.name === 'search-chats' ? (
+                  (() => {
+                    const hostProjects = fleet.stateFor(tab.hostId).projects;
+                    const hostPlanner = fleet.plannerFor(tab.hostId);
+                    const projectOptions = hostProjects
+                      ? hostProjects.map((p) => ({ cwd: p.cwd, label: p.name || p.cwd }))
+                      : undefined;
+                    const workspaceOptions = hostPlanner.workspaces
+                      ? hostPlanner.workspaces.map((w) => ({ id: w.id, name: w.name }))
+                      : undefined;
+                    return (
+                      <Suspense fallback={<PageFallback />}>
+                        <TranscriptSearchPage
+                          {...(tab.route.query !== undefined ? { initialQuery: tab.route.query } : {})}
+                          hostId={hostSegmentFor(hosts, tab.hostId, tab.route)}
+                          {...(projectOptions !== undefined ? { projects: projectOptions } : {})}
+                          {...(workspaceOptions !== undefined ? { plannerWorkspaces: workspaceOptions } : {})}
+                          focusSignal={searchChatsFocusSeq}
+                          onOpenHit={(targetRoute) => openSearchHit(tab.hostId, targetRoute)}
+                          onQuerySubmitted={(nextQuery) =>
+                            navOn(
+                              tab.hostId,
+                              nextQuery
+                                ? { name: 'search-chats', query: nextQuery }
+                                : { name: 'search-chats' },
+                            )
+                          }
+                          onOpenSettings={() => openPermanentTab(tab.hostId, { name: 'settings' })}
+                          onApiError={onApiError}
+                        />
+                      </Suspense>
+                    );
+                  })()
                 ) : tab.route.name === 'agents' ? (
                   // Dedicated per-host singleton tab so the Kanban board stays
                   // open beside chat and admin tabs; `active` pauses polling and

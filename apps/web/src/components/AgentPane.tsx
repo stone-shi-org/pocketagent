@@ -57,7 +57,7 @@ import {
   type ResolvedTurnSelectionAnchor,
 } from './annotations/ask-ai-helpers.js';
 import type { AnchoredRect } from './annotations/helpers.js';
-import { Transcript } from './Transcript.js';
+import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
 import { matchSessionArtifact } from '../agent/session-artifacts-command.js';
@@ -154,6 +154,8 @@ export interface AgentPaneProps {
    * vault side panel, so it does not mark the session read prematurely.
    */
   active?: boolean;
+  /** PA-323: Optional jump-to-turn target when opened from Chat Transcript Search. */
+  jumpTarget?: TranscriptJumpTarget | null;
   /** PA-191: compact embedded layout for the Notes vault side panel. */
   embedded?: boolean;
   /** PA-314: Desktop host project slice from `useHostFleet` (zero extra network requests). */
@@ -242,6 +244,7 @@ export function AgentPane({
   onApiError,
   onResumed,
   active = true,
+  jumpTarget = null,
   embedded = false,
   projects,
   initialSession,
@@ -1207,11 +1210,21 @@ export function AgentPane({
    * rather than merged: these events happened before anything on this socket,
    * and they are the only ones that can be out of order with the live stream.
    */
+  const jumpEventId = jumpTarget?.eventId;
+  const jumpTurnIndex = jumpTarget?.turnIndex;
+
   useEffect(() => {
     let cancelled = false;
     setHistory([]);
+    const historyOpts =
+      jumpEventId || jumpTurnIndex !== undefined
+        ? {
+            ...(jumpEventId ? { aroundEventId: jumpEventId } : {}),
+            ...(jumpTurnIndex !== undefined ? { aroundTurnIndex: jumpTurnIndex } : {}),
+          }
+        : undefined;
     api
-      .sessionHistory(sessionId)
+      .sessionHistory(sessionId, historyOpts)
       .then(({ events }) => {
         if (cancelled || events.length === 0) return;
         setHistory(applyEvents(emptyTranscript(), events).items);
@@ -1222,7 +1235,7 @@ export function AgentPane({
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [api, sessionId, jumpEventId, jumpTurnIndex]);
 
   const sessionImageHref = useCallback(
     (filePath: string) => api.sessionFileUrl(sessionId, filePath),
@@ -2753,6 +2766,7 @@ export function AgentPane({
         <Transcript
           state={transcript}
           history={history}
+          jumpTarget={jumpTarget}
           starterPrompts={starterPrompts}
           vaultRootPath={vaultRootPath}
           sessionCwd={session?.cwd ?? undefined}

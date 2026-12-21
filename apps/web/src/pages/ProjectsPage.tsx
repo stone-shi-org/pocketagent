@@ -15,6 +15,7 @@ import {
   HostCompatibilityNotice,
   ProjectList,
   SearchField,
+  SearchTranscriptsAction,
   HomeFilterToggles,
 } from '../components/ProjectList.js';
 import { UsageBar } from '../components/UsageBar.js';
@@ -73,6 +74,8 @@ interface Props {
   onOpenNote?: (hostId: string, vaultId: string, notePath: string) => void;
   /** PA-196: opens the full Hub Notes search page (`#/hub/notes`). */
   onOpenHubNotesSearch?: (query?: string) => void;
+  /** PA-323: opens standalone Chat Transcript Search (`#/search/chats[/<query>]`). */
+  onOpenSearchChats?: (query?: string) => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
@@ -120,6 +123,7 @@ export function ProjectsPage({
   onOpenBreakout,
   onOpenNote,
   onOpenHubNotesSearch,
+  onOpenSearchChats,
   onApiError,
   onLogout,
   onOpenHub,
@@ -260,6 +264,7 @@ export function ProjectsPage({
                 directory.refresh();
               },
               'approve-device': () => setShowApproveDevice(true),
+              ...(onOpenSearchChats ? { 'search-chats': () => onOpenSearchChats() } : {}),
               shell: () => setShowShell(here),
               hidden: () => setShowHidden(here),
               running: () => setShowRunning(here),
@@ -414,8 +419,20 @@ export function ProjectsPage({
         <UsageBar hostLabel={singleHost ? null : (hosts.find((h) => h.endpoint.id === here)?.label ?? here)} />
       </HostProvider>
 
+      {onOpenSearchChats && (
+        <SearchTranscriptsAction
+          query={search}
+          onSelect={(q) => onOpenSearchChats(q)}
+          className="home-dock-search-action"
+        />
+      )}
+
       <div className="home-dock">
-        <SearchField value={search} onChange={setSearch} />
+        <SearchField
+          value={search}
+          onChange={setSearch}
+          {...(onOpenSearchChats ? { onSearchTranscripts: (q) => onOpenSearchChats(q), hideActionRow: true } : {})}
+        />
         <PushToggle compact />
         <button
           type="button"

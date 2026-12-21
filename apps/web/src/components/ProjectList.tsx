@@ -2506,25 +2506,69 @@ export function HomeFilterToggles({
   );
 }
 
+/**
+ * Compact action row offering a one-click jump from instant client-side title
+ * filtering into full server-side Chat Transcript Search (`#/search/chats/<q>`).
+ */
+export function SearchTranscriptsAction({
+  query,
+  onSelect,
+  className,
+}: {
+  query: string;
+  onSelect: (query: string) => void;
+  className?: string;
+}): JSX.Element | null {
+  const trimmed = query.trim();
+  if (!trimmed) return null;
+  return (
+    <button
+      type="button"
+      className={`search-transcripts-action${className ? ` ${className}` : ''}`}
+      data-testid="search-transcripts-action"
+      onClick={() => onSelect(trimmed)}
+    >
+      <Icon name="search" size={14} />
+      <span className="search-transcripts-action-text">
+        Search inside transcripts for “{trimmed}”
+      </span>
+      <Icon name="chevron-right" size={14} />
+    </button>
+  );
+}
+
 /** Search field. Same control in the dock and in the sidebar. */
 export function SearchField({
   value,
   onChange,
+  onSearchTranscripts,
+  hideActionRow = false,
 }: {
   value: string;
   onChange: (value: string) => void;
+  /** PA-323: Pressing Enter or clicking the compact action row opens full transcript search. */
+  onSearchTranscripts?: (query: string) => void;
+  /** Set when the parent renders `SearchTranscriptsAction` in a separate slot (e.g. above phone dock). */
+  hideActionRow?: boolean;
 }): JSX.Element {
-  return (
+  const trimmed = value.trim();
+  const pill = (
     <div className="search-pill">
       <Icon name="search" size={18} />
       <input
         type="search"
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && trimmed.length > 0 && onSearchTranscripts) {
+            e.preventDefault();
+            onSearchTranscripts(trimmed);
+          }
+        }}
         placeholder="Search chats"
         aria-label="Search chats"
       />
-      {value.trim().length > 0 && (
+      {trimmed.length > 0 && (
         <button
           type="button"
           className="search-clear"
@@ -2534,6 +2578,15 @@ export function SearchField({
           <Icon name="close" size={13} />
         </button>
       )}
+    </div>
+  );
+
+  if (!onSearchTranscripts || hideActionRow) return pill;
+
+  return (
+    <div className="search-field-group">
+      {pill}
+      <SearchTranscriptsAction query={value} onSelect={onSearchTranscripts} />
     </div>
   );
 }

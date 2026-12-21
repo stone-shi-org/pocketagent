@@ -23,6 +23,7 @@ import {
   ProvidersAndModelsPage,
   SessionRoute,
   SettingsPage,
+  TranscriptSearchPage,
   WebhookEditorPage,
   WebhooksPage,
   BrowserPage,
@@ -605,6 +606,13 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
               { hostId: null },
             )
           }
+          onOpenSearchChats={(query) =>
+            navigate(
+              query && query.trim()
+                ? { name: 'search-chats', query: query.trim() }
+                : { name: 'search-chats' },
+            )
+          }
           onApiError={handleApiError}
           onLogout={logout}
           onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
@@ -633,6 +641,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       >
         <PhoneRoute
           route={route}
+          hashHostId={hashHostId}
           navigate={navigate}
           remoteHosts={remoteHosts}
           onApiError={handleApiError}
@@ -653,12 +662,14 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
  */
 function PhoneRoute({
   route,
+  hashHostId,
   navigate,
   remoteHosts,
   onApiError,
   hubVersion,
 }: {
   route: Route;
+  hashHostId: string | null;
   navigate: (route: Route, opts?: { hostId?: string | null }) => void;
   remoteHosts: RemoteHostLinks;
   onApiError: (error: unknown) => void;
@@ -668,10 +679,18 @@ function PhoneRoute({
   const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
 
   if (route.name === 'terminal') {
+    const jumpTarget =
+      route.turn !== undefined || route.event !== undefined
+        ? {
+            ...(route.turn !== undefined ? { turnIndex: route.turn } : {}),
+            ...(route.event !== undefined ? { eventId: route.event } : {}),
+          }
+        : null;
     return (
       <Suspense fallback={<PageFallback />}>
         <SessionRoute
           sessionId={route.sessionId}
+          jumpTarget={jumpTarget}
           onBack={() => navigate({ name: 'list' })}
           onApiError={onApiError}
           onResumed={(sessionId) => navigate({ name: 'terminal', sessionId })}
@@ -681,13 +700,41 @@ function PhoneRoute({
   }
 
   if (route.name === 'chat') {
+    const jumpTarget =
+      route.turn !== undefined || route.event !== undefined
+        ? {
+            ...(route.turn !== undefined ? { turnIndex: route.turn } : {}),
+            ...(route.event !== undefined ? { eventId: route.event } : {}),
+          }
+        : null;
     return (
       <Suspense fallback={<PageFallback />}>
         <ChatPreviewPage
           conversationId={route.conversationId}
+          jumpTarget={jumpTarget}
           onBack={() => navigate({ name: 'list' })}
           onApiError={onApiError}
           onStarted={(sessionId) => navigate({ name: 'terminal', sessionId })}
+        />
+      </Suspense>
+    );
+  }
+
+  if (route.name === 'search-chats') {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <TranscriptSearchPage
+          {...(route.query !== undefined ? { initialQuery: route.query } : {})}
+          hostId={hashHostId}
+          onOpenHit={(targetRoute) => navigate(targetRoute)}
+          onQuerySubmitted={(nextQuery) =>
+            navigate(
+              nextQuery ? { name: 'search-chats', query: nextQuery } : { name: 'search-chats' },
+            )
+          }
+          onOpenSettings={() => navigate({ name: 'settings' })}
+          onBack={() => navigate({ name: 'list' })}
+          onApiError={onApiError}
         />
       </Suspense>
     );
@@ -860,11 +907,19 @@ function PhoneRoute({
   }
 
   if (route.name === 'planner-chat') {
+    const jumpTarget =
+      route.turn !== undefined || route.event !== undefined
+        ? {
+            ...(route.turn !== undefined ? { turnIndex: route.turn } : {}),
+            ...(route.event !== undefined ? { eventId: route.event } : {}),
+          }
+        : null;
     return (
       <Suspense fallback={<PageFallback />}>
         <PlannerChatPage
           key={route.chatId}
           chatId={route.chatId}
+          jumpTarget={jumpTarget}
           onBack={() => navigate({ name: 'list' })}
           onOpenSession={(sessionId) => navigate({ name: 'terminal', sessionId })}
           onOpenPlannerChat={(chatId) => navigate({ name: 'planner-chat', chatId })}

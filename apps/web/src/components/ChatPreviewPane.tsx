@@ -14,7 +14,7 @@ import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/tran
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
 import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
-import { Transcript } from './Transcript.js';
+import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import {
   PromptBox,
@@ -49,6 +49,8 @@ export interface ChatPreviewPaneProps {
   onApiError: (error: unknown) => void;
   /** Navigates to the session created once the first prompt actually starts one. */
   onStarted: (sessionId: string) => void;
+  /** PA-323: Optional jump-to-turn target when opened from Chat Transcript Search. */
+  jumpTarget?: TranscriptJumpTarget | null;
   /** PA-191: compact embedded layout for the Notes vault side panel. */
   embedded?: boolean;
   /** PA-191: vault file paths for `@note` mention autocomplete. */
@@ -88,6 +90,7 @@ export function ChatPreviewPane({
   onBack,
   onApiError,
   onStarted,
+  jumpTarget = null,
   embedded = false,
   workspaceFiles,
   noteContext = null,
@@ -176,13 +179,23 @@ export function ChatPreviewPane({
     [api, conversationId],
   );
 
+  const jumpEventId = jumpTarget?.eventId;
+  const jumpTurnIndex = jumpTarget?.turnIndex;
+
   useEffect(() => {
     let cancelled = false;
     setConversation(null);
     setHistory([]);
     setMissing(false);
+    const historyOpts =
+      jumpEventId || jumpTurnIndex !== undefined
+        ? {
+            ...(jumpEventId ? { aroundEventId: jumpEventId } : {}),
+            ...(jumpTurnIndex !== undefined ? { aroundTurnIndex: jumpTurnIndex } : {}),
+          }
+        : undefined;
     api
-      .conversationHistory(conversationId)
+      .conversationHistory(conversationId, historyOpts)
       .then(({ conversation: info, events }) => {
         if (cancelled) return;
         setConversation(info);
@@ -196,7 +209,7 @@ export function ChatPreviewPane({
     return () => {
       cancelled = true;
     };
-  }, [conversationId, onApiError]);
+  }, [api, conversationId, jumpEventId, jumpTurnIndex, onApiError]);
 
   // PA-36: same auto-close as `SessionRoute`'s own effect — a conversation
   // found to be gone closes its own tab (desktop) or navigates back to the
@@ -409,6 +422,7 @@ export function ChatPreviewPane({
         <Transcript
           state={liveState}
           history={history}
+          jumpTarget={jumpTarget}
           vaultRootPath={vaultRootPath}
           sessionCwd={conversation?.cwd ?? initialCwd}
           onOpenChangedFileNote={onOpenChangedFileNote}
