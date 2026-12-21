@@ -8903,9 +8903,46 @@ button.chat-rate-limit-badge {
 .cron-row-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   font-size: 15px;
   font-weight: 550;
+}
+
+.cron-vault-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-dim);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  max-width: 24ch;
+  min-width: 0;
+}
+
+.cron-vault-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cron-vault-badge-icon {
+  flex: none;
+  color: var(--accent);
+}
+
+.cron-vault-badge--missing {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.cron-vault-badge--missing .cron-vault-badge-icon {
+  color: var(--danger);
 }
 
 .cron-row-icon {

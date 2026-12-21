@@ -2113,7 +2113,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     title: 'Update a scheduled job',
     description:
       'Update an existing scheduled job (PATCH /api/cron/jobs/:id) — e.g. enabled, name, preset, cronExpr, timeZone, ' +
-      'cwd, agent, worktreeMode, model, effort, prompt, overlapPolicy, or retentionDays. ' +
+      'cwd, agent, docWorkspaceId (nullable; pocketagent only), worktreeMode, model, effort, prompt, overlapPolicy, ' +
+      'or retentionDays. ' +
       'Never accepts secrets or skip-permissions flags, and cannot create or delete a scheduled job.',
     input: {
       id: z.string().min(1).max(200).describe('The scheduled job id from list_cron_jobs.'),

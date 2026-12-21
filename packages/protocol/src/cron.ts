@@ -117,6 +117,17 @@ export const CronJob = z.object({
   workspaceLabel: z.string(),
   agent: z.string(),
   agentDisplayName: z.string(),
+  /**
+   * PA-328: Attached document workspace / Notes vault id (`doc_workspaces.id`),
+   * or null when unattached. Only valid when `agent === 'pocketagent'`.
+   */
+  docWorkspaceId: z.string().nullable().optional(),
+  /**
+   * PA-328: Attached document workspace / Notes vault display name, composed
+   * server-side so cron job rows render a vault badge without a second lookup
+   * (null when unattached or when the referenced workspace has been deleted).
+   */
+  docWorkspaceName: z.string().nullable().optional(),
   worktreeMode: CronWorktreeMode,
   model: z.string().nullable(),
   /**
@@ -210,6 +221,14 @@ const CronJobFields = z
     timeZone: z.string().min(1).max(64),
     cwd: z.string().max(4096),
     agent: z.string().min(1).max(64),
+    /**
+     * PA-328: Optional attached document workspace / Notes vault id
+     * (`doc_workspaces.id`). Only valid when `agent === 'pocketagent'` — coding
+     * agents already point `cwd` directly at the project or vault directory.
+     * Nullable so a PATCH can explicitly clear it back to `null` while omitting
+     * the key leaves the current attachment untouched.
+     */
+    docWorkspaceId: z.string().min(1).max(200).nullable(),
     worktreeMode: CronWorktreeMode,
     /**
      * Nullable, not merely optional: absence in a PATCH means "leave it
@@ -227,6 +246,7 @@ const CronJobFields = z
     preset: true,
     cronExpr: true,
     timeZone: true,
+    docWorkspaceId: true,
     model: true,
     effort: true,
     retentionDays: true,
@@ -237,6 +257,22 @@ const notBothSchedules = (v: { preset?: unknown; cronExpr?: unknown }): boolean 
 
 const cronExprValid = (v: { cronExpr?: string }): boolean =>
   v.cronExpr === undefined || isValidCron(v.cronExpr);
+
+/**
+ * PA-328: `docWorkspaceId` attaches a Pocket Agent chat to a Notes vault or
+ * document workspace (`doc_workspaces.id`). Coding agents already run with
+ * `cwd` inside that directory, so supplying `docWorkspaceId` for any non-
+ * `pocketagent` agent is rejected at schema parse time (and re-checked against
+ * the persisted `agent` on PATCH in `resolveCronJobUpdatePatch`).
+ */
+const docWorkspaceOnlyForPocketAgent = (v: {
+  agent?: string;
+  docWorkspaceId?: string | null;
+}): boolean =>
+  v.docWorkspaceId === undefined ||
+  v.docWorkspaceId === null ||
+  v.agent === undefined ||
+  v.agent === 'pocketagent';
 
 export const CreateCronJobRequest = CronJobFields.extend({
   enabled: z.boolean().default(true),
@@ -273,6 +309,10 @@ export const CreateCronJobRequest = CronJobFields.extend({
   .refine(cronExprValid, {
     message: 'That is not a valid five-field cron expression.',
     path: ['cronExpr'],
+  })
+  .refine(docWorkspaceOnlyForPocketAgent, {
+    message: 'docWorkspaceId is only supported for Pocket Agent (pocketagent) scheduled jobs.',
+    path: ['docWorkspaceId'],
   });
 export type CreateCronJobRequest = z.infer<typeof CreateCronJobRequest>;
 
@@ -284,6 +324,10 @@ export const UpdateCronJobRequest = CronJobFields.partial()
   .refine(cronExprValid, {
     message: 'That is not a valid five-field cron expression.',
     path: ['cronExpr'],
+  })
+  .refine(docWorkspaceOnlyForPocketAgent, {
+    message: 'docWorkspaceId is only supported for Pocket Agent (pocketagent) scheduled jobs.',
+    path: ['docWorkspaceId'],
   });
 export type UpdateCronJobRequest = z.infer<typeof UpdateCronJobRequest>;
 

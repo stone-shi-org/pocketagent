@@ -2829,6 +2829,14 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE autocomplete_events ADD COLUMN completion_tokens INTEGER;
   ALTER TABLE autocomplete_events ADD COLUMN cache_read_tokens INTEGER;
   `,
+  // PA-328: Allow scheduled Pocket Agent cron jobs to attach directly to a
+  // Notes vault / document workspace (`doc_workspaces.id`). Deliberately not
+  // `ON DELETE SET NULL`: deleting a vault must leave `doc_workspace_id` in
+  // place so future runs fail cleanly with a descriptive `last_error` instead
+  // of silently detaching into an unattached Pocket Agent run.
+  `
+  ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id TEXT NULL;
+  `,
 ];
 
 /**
@@ -3209,6 +3217,9 @@ export function openDatabase(databasePath: string): Db {
   }
   if (!cronColumns.has('retention_days')) {
     db.exec('ALTER TABLE cron_jobs ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 10');
+  }
+  if (!cronColumns.has('doc_workspace_id')) {
+    db.exec('ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id TEXT NULL');
   }
   // Same positional-migration hazard as above, but for `webhooks`: the
   // `auto_select_agent_model` migration was inserted mid-array (between the
@@ -4416,6 +4427,8 @@ export interface CronJobRow {
   preset_json: string | null;
   cwd: string;
   agent: string;
+  /** PA-328: Attached `doc_workspaces.id` (valid only when `agent === 'pocketagent'`). */
+  doc_workspace_id: string | null;
   /** `'none' | 'new-branch' | 'current-branch'`. */
   worktree_mode: string;
   model: string | null;
@@ -4484,12 +4497,12 @@ export function insertCronJob(
   db.prepare(
     `INSERT INTO cron_jobs (
        id, name, enabled, cron_expr, time_zone, schedule_kind, preset_json,
-       cwd, agent, worktree_mode, model, effort, effort_set, skip_permissions,
+       cwd, agent, doc_workspace_id, worktree_mode, model, effort, effort_set, skip_permissions,
        prompt, overlap_policy, retention_days, created_at, updated_at, next_run_at, last_run_at,
        last_run_status, last_error, resume_agent_session_id, delete_after_run
      ) VALUES (
        @id, @name, @enabled, @cron_expr, @time_zone, @schedule_kind, @preset_json,
-       @cwd, @agent, @worktree_mode, @model, @effort, @effort_set, @skip_permissions,
+       @cwd, @agent, @doc_workspace_id, @worktree_mode, @model, @effort, @effort_set, @skip_permissions,
        @prompt, @overlap_policy, @retention_days, @created_at, @updated_at, @next_run_at, @last_run_at,
        @last_run_status, @last_error, @resume_agent_session_id, @delete_after_run
      )`,
@@ -4506,6 +4519,7 @@ export function insertCronJob(
     last_run_status: null,
     last_error: null,
     ...row,
+    doc_workspace_id: row.doc_workspace_id ?? null,
     resume_agent_session_id: row.resume_agent_session_id ?? null,
     delete_after_run: row.delete_after_run ?? 0,
     retention_days: row.retention_days ?? 10,

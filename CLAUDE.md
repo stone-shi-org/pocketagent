@@ -908,6 +908,27 @@ Known limitation: per-run worktrees are **not** garbage-collected. A nightly job
 tree per run under `<project>/.worktrees/`. Deleting them after a run would destroy the very
 output the job was scheduled to produce, so the editor says so instead.
 
+**Vault-attached Pocket Agent cron jobs (PA-328).** A scheduled `pocketagent` job may optionally
+carry `docWorkspaceId` (`cron_jobs.doc_workspace_id TEXT NULL`, repaired idempotently in
+`openDatabase`) referencing a Notes vault or document workspace (`doc_workspaces.id`). Protocol
+refinements (`packages/protocol/src/cron.ts`), `POST`/`PATCH /api/cron/jobs`, `resolveCronJobUpdatePatch`
+(shared with the `update_cron_job` planner/MCP tools), and `CronService` enforce that
+`docWorkspaceId` is only valid when `agent === 'pocketagent'` (returning 400 for coding agents,
+whose `cwd` already points at the project/vault directory), that the referenced workspace exists
+(404 otherwise) and passes `WorkspaceRegistry` containment (400 otherwise), and that patching a
+job from `pocketagent` to a coding agent clears any lingering `docWorkspaceId`. The column is
+deliberately **not** an `ON DELETE SET NULL` foreign key: if the operator deletes a vault after
+scheduling a job against it, `CronService.startPlannerRun` re-verifies existence and containment
+right before creating the chat and fails the run cleanly with a descriptive `last_error` rather
+than throwing or silently detaching into an unattached run. When valid, `startPlannerRun` passes
+`docWorkspaceId` to `plannerChats.create(...)` so each scheduled turn injects `<vault>/WORKSPACE.md`
+via `readBriefForPrompt`, defaults vault file/search/annotation tools to that vault, appears in
+`GET /api/notes/vaults/:id/chats` (`VaultChatPanel`), and registers in `plannerChats.busyDocWorkspaceIds()`
+so `NotesSyncService` defers git sync mid-turn and commits with Pocket Agent attribution on turn end.
+`CronJobEditorPage` exposes the optional selector via `useHostApi().listDocWorkspaces()` only when
+`agent === 'pocketagent'` (clearing it when switching agents), and `CronJobsPage` surfaces a compact
+`CronJobVaultBadge` (`docWorkspaceName` composed server-side in `CronService.toJob`).
+
 ### Inbound webhooks
 
 `webhooks/index.ts` (`WebhookService`) is the second thing that starts agent work with no
@@ -3037,7 +3058,7 @@ another machine while still typechecking. `navigate` preserves the current host 
 given one; a call site with no `navigate` in scope uses `hashForCurrentHost` rather than
 assigning `window.location.hash` by hand, which drops the segment.
 
-### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311, PA-312, PA-315..PA-319)
+### Notes vaults (PA-188, PA-189, PA-190, PA-191, PA-192, PA-193, PA-194, PA-195, PA-196, PA-281, PA-282, PA-283, PA-284, PA-285, PA-286, PA-310, PA-311, PA-312, PA-315..PA-319, PA-328)
 
 A Notes vault is a **project folder** (`WorkspaceRegistry`) paired with a **document workspace**
 (`doc_workspaces.kind = 'notes'`, `defaultWorktreeMode = 'none'`), managed by

@@ -1238,6 +1238,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     agents,
     plannerWorkspaces,
     plannerChats,
+    docWorkspaces,
     logger: app.log,
   });
 

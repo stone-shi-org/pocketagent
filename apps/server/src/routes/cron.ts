@@ -10,6 +10,7 @@ import type { WorkspaceRegistry } from '../workspaces/index.js';
 import { WorkspaceError } from '../workspaces/index.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import type { AgentRegistry } from '../agents/registry.js';
+import type { DocWorkspaceService } from '../doc-workspaces/index.js';
 import type { Db } from '../db/index.js';
 import { unattendedPlannerModelProblem } from '../planner/store.js';
 import { auditConfigChange, resolveWorkspaceCwdOrReply, structuredAgentProblem } from './shared.js';
@@ -47,28 +48,80 @@ export interface CronJobUpdateDeps {
   workspaces: WorkspaceRegistry;
   plannerWorkspaces: PlannerWorkspaceRegistry;
   agents: AgentRegistry;
+  docWorkspaces?: Pick<DocWorkspaceService, 'get'> & {
+    getLight?: DocWorkspaceService['getLight'];
+  };
   db?: Db;
 }
 
 export type CronJobUpdatePatchResult =
   | { ok: true; patch: Partial<CronJobSpec> }
-  | { ok: false; error: string };
+  | { ok: false; error: string; statusCode?: number };
+
+/**
+ * PA-328: Verify `docWorkspaceId` is only attached to Pocket Agent jobs, names
+ * an existing document workspace / Notes vault, and still resolves inside a
+ * configured `WorkspaceRegistry` root (realpath + containment).
+ */
+async function validateCronDocWorkspace(
+  deps: Pick<CronJobUpdateDeps, 'workspaces' | 'docWorkspaces'>,
+  targetAgent: string,
+  docWorkspaceId: string,
+): Promise<{ ok: true } | { ok: false; error: string; statusCode: number }> {
+  if (targetAgent !== 'pocketagent') {
+    return {
+      ok: false,
+      error: 'docWorkspaceId is only supported for Pocket Agent (pocketagent) scheduled jobs.',
+      statusCode: 400,
+    };
+  }
+  if (!deps.docWorkspaces) {
+    return {
+      ok: false,
+      error: 'Document workspaces are not configured on this server.',
+      statusCode: 400,
+    };
+  }
+  const docWs =
+    deps.docWorkspaces.getLight?.(docWorkspaceId) ?? deps.docWorkspaces.get(docWorkspaceId);
+  if (!docWs) {
+    return {
+      ok: false,
+      error: `Document workspace not found: ${docWorkspaceId}.`,
+      statusCode: 404,
+    };
+  }
+  try {
+    await deps.workspaces.resolveWorkspacePath(docWs.path);
+  } catch (err) {
+    if (err instanceof WorkspaceError) {
+      return {
+        ok: false,
+        error: `Document workspace "${docWs.name}" cannot be attached to a scheduled job: ${err.message}`,
+        statusCode: err.code === 'not_found' ? 404 : 400,
+      };
+    }
+    throw err;
+  }
+  return { ok: true };
+}
 
 /**
  * PA-56: the validated-patch half of `PATCH /api/cron/jobs/:id`, pulled out
  * so the planner tool above can run the exact same checks — known time zone,
  * the `agent`/`cwd` coupling (a Pocket Agent's `cwd` resolves against
- * `plannerWorkspaces`, everything else against `workspaces`), and
- * `checkCronAgent`'s unattended-use rule — instead of a second copy that
- * could silently stop matching the route's. Takes the job's *current*
- * `agent` rather than an id, since both callers already have the row in
- * hand and a second fetch here would just be a race waiting to happen.
+ * `plannerWorkspaces`, everything else against `workspaces`), PA-328's
+ * `docWorkspaceId` existence + containment rule, and `checkCronAgent`'s
+ * unattended-use rule — instead of a second copy that could silently stop
+ * matching the route's. Takes the job's *current* `agent` rather than an id,
+ * since both callers already have the row in hand and a second fetch here
+ * would just be a race waiting to happen.
  */
 export async function resolveCronJobUpdatePatch(
   deps: CronJobUpdateDeps,
   existingAgent: string,
   body: UpdateCronJobRequest,
-  existingContext?: { model?: string | null; cwd?: string },
+  existingContext?: { model?: string | null; cwd?: string; docWorkspaceId?: string | null },
 ): Promise<CronJobUpdatePatchResult> {
   if (body.timeZone !== undefined && !isKnownTimeZone(body.timeZone)) {
     return { ok: false, error: `Unknown time zone "${body.timeZone}".` };
@@ -97,6 +150,24 @@ export async function resolveCronJobUpdatePatch(
     }
   }
 
+  let docWorkspaceIdPatch: { docWorkspaceId: string | null } | Record<string, never> = {};
+  if (body.docWorkspaceId !== undefined) {
+    if (body.docWorkspaceId === null) {
+      docWorkspaceIdPatch = { docWorkspaceId: null };
+    } else {
+      const docCheck = await validateCronDocWorkspace(deps, targetAgent, body.docWorkspaceId);
+      if (!docCheck.ok) return docCheck;
+      docWorkspaceIdPatch = { docWorkspaceId: body.docWorkspaceId };
+    }
+  } else if (
+    targetAgent !== 'pocketagent' &&
+    (existingContext?.docWorkspaceId != null ||
+      (body.agent !== undefined && existingAgent === 'pocketagent'))
+  ) {
+    // Switching from Pocket Agent to a coding agent clears any lingering vault attachment.
+    docWorkspaceIdPatch = { docWorkspaceId: null };
+  }
+
   if (targetAgent === 'pocketagent' && deps.db) {
     const effectiveCwd = cwd ?? body.cwd ?? existingContext?.cwd;
     const plannerWs =
@@ -118,6 +189,7 @@ export async function resolveCronJobUpdatePatch(
     ...(body.timeZone !== undefined ? { timeZone: body.timeZone } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(body.agent !== undefined ? { agent: body.agent } : {}),
+    ...docWorkspaceIdPatch,
     ...(body.worktreeMode !== undefined ? { worktreeMode: body.worktreeMode } : {}),
     ...(body.model !== undefined ? { model: body.model } : {}),
     ...('effort' in body ? { effort: body.effort ?? null } : {}),
@@ -135,7 +207,7 @@ export async function resolveCronJobUpdatePatch(
 }
 
 export const cronRoutes: FastifyPluginAsync = async (app) => {
-  const { cron, workspaces, agents, plannerWorkspaces, db } = app.pocket;
+  const { cron, workspaces, agents, plannerWorkspaces, docWorkspaces, db } = app.pocket;
 
   const mapError = (reply: FastifyReply, err: unknown): FastifyReply | never => {
     if (err instanceof CronServiceError) {
@@ -196,6 +268,24 @@ export const cronRoutes: FastifyPluginAsync = async (app) => {
     const agentCheck = checkCronAgent(agents, body.agent);
     if (agentCheck !== null) return badRequest(reply, agentCheck);
 
+    if (body.docWorkspaceId !== undefined && body.docWorkspaceId !== null) {
+      const docCheck = await validateCronDocWorkspace(
+        { workspaces, docWorkspaces },
+        body.agent,
+        body.docWorkspaceId,
+      );
+      if (!docCheck.ok) {
+        return reply
+          .code(docCheck.statusCode)
+          .send({
+            error: {
+              code: docCheck.statusCode === 404 ? 'not_found' : 'bad_request',
+              message: docCheck.error,
+            },
+          });
+      }
+    }
+
     if (body.agent === 'pocketagent') {
       const modelProblem = unattendedPlannerModelProblem(db, {
         workspaceDefaultModelId: plannerDefaultModelId,
@@ -215,6 +305,7 @@ export const cronRoutes: FastifyPluginAsync = async (app) => {
       timeZone,
       cwd,
       agent: body.agent,
+      docWorkspaceId: body.agent === 'pocketagent' ? (body.docWorkspaceId ?? null) : null,
       worktreeMode: body.worktreeMode,
       model: body.model ?? null,
       ...('effort' in body ? { effort: body.effort ?? null } : {}),
@@ -252,12 +343,20 @@ export const cronRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const result = await resolveCronJobUpdatePatch(
-      { workspaces, plannerWorkspaces, agents, db },
+      { workspaces, plannerWorkspaces, agents, docWorkspaces, db },
       existing.agent,
       parsed.data,
-      { model: existing.model, cwd: existing.cwd },
+      { model: existing.model, cwd: existing.cwd, docWorkspaceId: existing.doc_workspace_id },
     );
-    if (!result.ok) return badRequest(reply, result.error);
+    if (!result.ok) {
+      const status = result.statusCode ?? 400;
+      return reply.code(status).send({
+        error: {
+          code: status === 404 ? 'not_found' : 'bad_request',
+          message: result.error,
+        },
+      });
+    }
 
     try {
       const row = cron.update(request.params.id, result.patch);

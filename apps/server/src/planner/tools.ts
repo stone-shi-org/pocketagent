@@ -7223,8 +7223,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           type: 'object',
           description:
             'Partial patch — any subset of the fields read_settings shows for this job (name, enabled, ' +
-            'preset or cronExpr, timeZone, cwd, agent, worktreeMode, model, effort, skipPermissions, prompt, ' +
-            'overlapPolicy, retentionDays).',
+            'preset or cronExpr, timeZone, cwd, agent, docWorkspaceId (nullable; pocketagent only), ' +
+            'worktreeMode, model, effort, skipPermissions, prompt, overlapPolicy, retentionDays).',
           additionalProperties: true,
         },
       },
@@ -7242,10 +7242,16 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
       const parsed = UpdateCronJobRequest.safeParse(args.patch ?? {});
       if (!parsed.success) return `Refusing: ${parsed.error.issues[0]?.message ?? 'invalid job patch.'}`;
       const result = await resolveCronJobUpdatePatch(
-        { workspaces: deps.workspaces, plannerWorkspaces: deps.plannerWorkspaces, agents: deps.agents, db: deps.db },
+        {
+          workspaces: deps.workspaces,
+          plannerWorkspaces: deps.plannerWorkspaces,
+          agents: deps.agents,
+          docWorkspaces: deps.docWorkspaces,
+          db: deps.db,
+        },
         existing.agent,
         parsed.data,
-        { model: existing.model, cwd: existing.cwd },
+        { model: existing.model, cwd: existing.cwd, docWorkspaceId: existing.doc_workspace_id },
       );
       if (!result.ok) return `Refusing: ${result.error}`;
       try {

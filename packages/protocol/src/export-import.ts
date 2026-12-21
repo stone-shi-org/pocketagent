@@ -70,6 +70,7 @@ export const CronJobExportData = z.object({
   timeZone: z.string().max(64).optional(),
   cwd: z.string().max(4096).optional(),
   agent: z.string().min(1).max(64),
+  docWorkspaceId: z.string().min(1).max(200).nullable().optional(),
   worktreeMode: CronWorktreeMode.optional(),
   model: z.string().min(1).max(200).nullable().optional(),
   effort: EffortLevel.nullable().optional(),

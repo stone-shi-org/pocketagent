@@ -2341,6 +2341,63 @@ describe('update_cron_job (PA-56)', () => {
     });
     expect(result).toMatch(/not available/);
   });
+
+  it('validates and persists docWorkspaceId via resolveCronJobUpdatePatch (PA-328)', async () => {
+    t = await createTestApp();
+    const vaultRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(t.cookie),
+      payload: {
+        mode: 'new',
+        name: 'Tool Test Vault',
+        parentDir: t.workspaceRoot,
+        folderName: 'tool-test-vault',
+      },
+    });
+    expect(vaultRes.statusCode).toBe(201);
+    const vaultId = (vaultRes.json() as { id: string }).id;
+
+    // Coding agent job rejects docWorkspaceId.
+    const codingJobId = await createJob();
+    const tool = findPlannerTool('update_cron_job')!;
+    const badCoding = await tool.execute(depsFor(t), {
+      id: codingJobId,
+      patch: { docWorkspaceId: vaultId },
+    });
+    expect(badCoding).toMatch(/Refusing:.*pocketagent/i);
+
+    // Pocket Agent job accepts a valid vault id and rejects a nonexistent one.
+    const paRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Vault Digest',
+        cwd: '',
+        agent: 'pocketagent',
+        prompt: 'Summarize notes.',
+        cronExpr: '0 9 * * *',
+      },
+    });
+    expect(paRes.statusCode).toBe(201);
+    const paJobId = paRes.json().id as string;
+
+    const missingVault = await tool.execute(depsFor(t), {
+      id: paJobId,
+      patch: { docWorkspaceId: 'dws_missing' },
+    });
+    expect(missingVault).toMatch(/Refusing:.*not found/i);
+
+    const attached = JSON.parse(
+      await tool.execute(depsFor(t), {
+        id: paJobId,
+        patch: { docWorkspaceId: vaultId },
+      }),
+    ) as { docWorkspaceId: string | null; docWorkspaceName: string | null };
+    expect(attached.docWorkspaceId).toBe(vaultId);
+    expect(attached.docWorkspaceName).toBe('Tool Test Vault');
+  });
 });
 
 describe('update_custom_claude_provider (PA-56)', () => {
