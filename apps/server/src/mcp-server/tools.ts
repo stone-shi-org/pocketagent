@@ -10,7 +10,10 @@ import {
   MAX_MCP_ATTACHMENT_BYTES,
   MCP_SERVER_PATH,
   NoteAnnotationKind,
+  sanitizeUntrustedText,
   StickerOccasion,
+  TranscriptSearchKindFilter,
+  TranscriptSearchSort,
   type AgentInfo,
   type HostCapabilities,
   type McpDispatchOrigin,
@@ -649,6 +652,143 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       return {
         chat: { id: chat.id, title: chat.title, workspaceId: chat.workspaceId, busy: chat.busy },
         transcript: eventsText(events, (args.maxChars as number | undefined) ?? MAX_TEXT, true),
+      };
+    },
+  },
+  {
+    name: 'search_transcripts',
+    scope: 'read',
+    title: 'Search past chat transcripts',
+    description:
+      'Search across previous coding-agent sessions (claude, agy, codex, opencode, pi) and Pocket Agent chats ' +
+      'on this machine (FTS5 keyword search + optional opt-in semantic embeddings). Strictly read-only: enforces ' +
+      'project folder containment for coding-agent hits, excludes hidden chats and PTY/shell buffers, and wraps ' +
+      'all untrusted transcript free-text (snippet, title, toolSummary, workspaceLabel, plannerWorkspaceName) in ' +
+      'nonce-guarded untrusted-data fences.',
+    input: {
+      query: z
+        .string()
+        .trim()
+        .min(1)
+        .max(2000)
+        .describe('Natural-language or keyword search query across past chats.'),
+      kind: TranscriptSearchKindFilter.optional().describe(
+        'Optional source kind filter: "all" (default), "coding" (coding agents), or "planner" (Pocket Agent chats).',
+      ),
+      agents: z
+        .array(z.string().trim().min(1).max(120))
+        .max(20)
+        .optional()
+        .describe('Optional list of agent ids (e.g. ["claude", "codex", "agy", "opencode", "pi", "planner"]).'),
+      cwd: z
+        .string()
+        .trim()
+        .min(1)
+        .max(2048)
+        .optional()
+        .describe('Optional project folder path inside an added workspace root to scope coding-agent results.'),
+      plannerWorkspaceId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Optional Pocket Agent workspace id from list_pocket_agents.'),
+      dateFrom: z
+        .number()
+        .int()
+        .nonnegative()
+        .optional()
+        .describe('Optional inclusive start timestamp in epoch milliseconds.'),
+      dateTo: z
+        .number()
+        .int()
+        .nonnegative()
+        .optional()
+        .describe('Optional inclusive end timestamp in epoch milliseconds.'),
+      sort: TranscriptSearchSort.optional().describe(
+        'Sort order: "relevance" (default) or "recent" (newest first).',
+      ),
+      limit: limit(30, 10),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      const res = await deps.pocket.transcriptSearch.search({
+        query: String(args.query),
+        ...(typeof args.kind === 'string'
+          ? { kind: args.kind as z.infer<typeof TranscriptSearchKindFilter> }
+          : {}),
+        ...(Array.isArray(args.agents) ? { agents: args.agents.map((a) => String(a)) } : {}),
+        ...(typeof args.cwd === 'string' && args.cwd.trim() ? { cwd: args.cwd.trim() } : {}),
+        ...(typeof args.plannerWorkspaceId === 'string' && args.plannerWorkspaceId.trim()
+          ? { plannerWorkspaceId: args.plannerWorkspaceId.trim() }
+          : {}),
+        ...(typeof args.dateFrom === 'number' ? { dateFrom: args.dateFrom } : {}),
+        ...(typeof args.dateTo === 'number' ? { dateTo: args.dateTo } : {}),
+        includeHidden: false,
+        sort: (args.sort as z.infer<typeof TranscriptSearchSort> | undefined) ?? 'relevance',
+        groupByChat: true,
+        limit: (args.limit as number | undefined) ?? 10,
+      });
+
+      const fenceLabel = (prefix: string, id: string): string =>
+        `${prefix}:${id}`.replace(/[\r\n]+/g, ' ');
+
+      return {
+        query: res.query,
+        mode: res.mode,
+        degradedReason: res.degradedReason ? sanitizeUntrustedText(res.degradedReason) : null,
+        hits: res.hits.map((hit, idx) => ({
+          sourceKey: hit.sourceKey,
+          kind: hit.kind,
+          agent: hit.agent,
+          agentDisplayName: sanitizeUntrustedText(hit.agentDisplayName),
+          title: wrapUntrustedFileFence(
+            fenceLabel('transcript-title', hit.sourceKey),
+            hit.title,
+            `mcp-search-transcripts-title:${hit.sourceKey}:${hit.turnIndex}:${idx}:${res.query}`,
+          ),
+          sessionId: hit.sessionId,
+          conversationId: hit.conversationId,
+          plannerChatId: hit.plannerChatId,
+          plannerWorkspaceId: hit.plannerWorkspaceId,
+          plannerWorkspaceName: hit.plannerWorkspaceName
+            ? wrapUntrustedFileFence(
+                fenceLabel('transcript-pa-workspace', hit.sourceKey),
+                hit.plannerWorkspaceName,
+                `mcp-search-transcripts-pa-ws:${hit.sourceKey}:${hit.turnIndex}:${idx}`,
+              )
+            : null,
+          cwd: hit.cwd,
+          workspaceLabel: hit.workspaceLabel
+            ? wrapUntrustedFileFence(
+                fenceLabel('transcript-workspace', hit.sourceKey),
+                hit.workspaceLabel,
+                `mcp-search-transcripts-ws:${hit.sourceKey}:${hit.turnIndex}:${idx}`,
+              )
+            : null,
+          gitBranch: hit.gitBranch ? sanitizeUntrustedText(hit.gitBranch) : null,
+          live: hit.live,
+          turnIndex: hit.turnIndex,
+          eventId: hit.eventId,
+          turnAt: hit.turnAt,
+          updatedAt: hit.updatedAt,
+          snippet: wrapUntrustedFileFence(
+            fenceLabel('transcript', `${hit.sourceKey}:turn-${hit.turnIndex}`),
+            hit.snippet,
+            `mcp-search-transcripts-snippet:${hit.sourceKey}:${hit.turnIndex}:${idx}:${res.query}`,
+          ),
+          toolSummary: hit.toolSummary
+            ? wrapUntrustedFileFence(
+                fenceLabel('transcript-tools', `${hit.sourceKey}:turn-${hit.turnIndex}`),
+                hit.toolSummary,
+                `mcp-search-transcripts-tools:${hit.sourceKey}:${hit.turnIndex}:${idx}`,
+              )
+            : null,
+          score: hit.score,
+          matchType: hit.matchType,
+          additionalMatches: hit.additionalMatches,
+        })),
       };
     },
   },

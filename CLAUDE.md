@@ -28,7 +28,7 @@ pnpm demo:notes-ui        # PA-194: Obsidian-style CodeMirror 6 live preview, wi
 pnpm demo:annotations-ui  # PA-282..PA-286: Notes Read + Live/Source annotations, live offset mapping & batch write-back, Ask AI → Annotate, agent create_note_annotation approval, CDP Apple Pencil swipe-to-highlight & diagram/sketch/prose ink, context-aware Fast AI Translate — real Chrome
 pnpm demo:notes-capture-ui  # PA-195: phone & desktop quick capture to daily note or inbox, staged photo, push-to-talk, git sync — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes + Hub search UI + killed-host degradation — real Chrome
-pnpm demo:transcripts-hub # PA-324: two real backends + a real Hub; Hub cross-machine chat search (#/hub/chats), filters, turn jump, killed-host degradation — real Chrome
+pnpm demo:transcripts-hub # PA-324/PA-325: two real backends + a real Hub; Hub cross-machine chat search (#/hub/chats), fleet_search_transcripts MCP (full + narrowed tokens), filters, turn jump, killed-host degradation — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked Chrome extension; pairing, DOM + speech watch, filler drop, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: WebAuthn passkeys via Chrome virtual authenticator on backend & Hub, phone & desktop viewports, plain-HTTP notice
 pnpm demo:device-auth-ui  # PA-224: device approval ("sign in with another device") & active session revocation over plain HTTP on backend & Hub, phone & desktop viewports
@@ -224,7 +224,7 @@ pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6
 pnpm demo:annotations-ui  # PA-282..PA-286: scratch server + fixture vault + fake LLM; Read-mode annotations, Live/Source CodeMirror 6 decorations + live mapping + batch write-back + byte-identical no-op, match-all, inline cards, Annotations dock/sheet, outside-edit re-anchor, rename, Ask AI → Annotate, agent create_note_annotation approval, CDP pen (`pointerType: 'pen'`) swipe-to-highlight + diagram markup + PNG Ask AI attachment + sketch card + page ink + Live "✎ ink" widgets + phone narrow-viewport chip/modal, context-aware Fast AI TranslatePopover (Read/Live/Phone + unconfigured error), unanchored re-attach, invalid sidecar banner, desktop + phone (plain textarea)
 pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
-pnpm demo:transcripts-hub # PA-324: two real backends + a real Hub; coding-agent & Pocket Agent search (#/hub/chats), host/type filters, turn jump, killed-host notice — real Chrome
+pnpm demo:transcripts-hub # PA-324/PA-325: two real backends + a real Hub; fleet_search_transcripts MCP (full + narrowed tokens), coding-agent & Pocket Agent search (#/hub/chats), host/type filters, turn jump, killed-host notice — real Chrome
 pnpm demo:page-watch      # PA-215/216: scratch server + fake LLM + stubbed live-stt + local test page + unpacked extension; pairing, DOM + speech, single-call streaming, capture teardown — real Chrome
 pnpm demo:passkeys-ui     # PA-225: scratch backend + Hub; WebAuthn passkeys via CDP virtual authenticator, phone & desktop, plain-HTTP notice, /h/** isolation — real Chrome
 pnpm demo:device-auth-ui  # PA-224: scratch backend (plain HTTP) + Hub; device approval via overflow menu & Settings, Deny, active login sessions & per-session sign-out — real Chrome
@@ -389,15 +389,19 @@ kills `mac01` and verifies that both `fleet_search_notes` and the Hub UI still r
 results alongside a clear error entry for `mac01`. Like `demo:fleet`, it needs
 `PLAYWRIGHT_BROWSERS_PATH` pointing at a directory with the Chromium revision Playwright expects.
 
-`pnpm demo:transcripts-hub` covers PA-324's acceptance criteria against two real scratch backends
-(`dev01` "Dev Box" and `mac01` "Mac Runner", each seeded with both multi-turn Claude coding-agent
-transcripts and multi-turn Pocket Agent chats) bound behind a real Hub. It verifies the
+`pnpm demo:transcripts-hub` covers PA-324 and PA-325's acceptance criteria against two real scratch
+backends (`dev01` "Dev Box" and `mac01` "Mac Runner", each seeded with both multi-turn Claude
+coding-agent transcripts and multi-turn Pocket Agent chats) bound behind a real Hub. It verifies the
 `POST /api/hub/transcripts/search` fair-capped merge contract and `phm_` MCP bearer token refusal
-(`401`), then drives real Chrome at desktop (`1440×900`) and phone (`iPhone 13`) viewports: multi-host
-home compact entry alongside intact `HubNotesSearch`, `#/hub/chats` + `HubSidebar` navigation,
-host-grouped vs. ranked views, host chip & type filtering, click-through turn jump (`?turn=2`)
-through the Hub proxy for both `mac01` and the default-host `dev01` `hubHostId` alias, and graceful
-degradation showing surviving `dev01` hits alongside a calm offline notice after killing `mac01`.
+(`401`), exercises `fleet_search_transcripts` on Hub `/mcp` via a real MCP SDK client with both a
+full `read` token (fair per-host capping, backend `<<<FILE …>>>` fence unwrapping + `fenceHostText`
+re-fencing, Hub deep links) and a PA-169 `mac01`-narrowed token (returns only `mac01` hits, refuses
+explicit `dev01`), then drives real Chrome at desktop (`1440×900`) and phone (`iPhone 13`)
+viewports: multi-host home compact entry alongside intact `HubNotesSearch`, `#/hub/chats` +
+`HubSidebar` navigation, host-grouped vs. ranked views, host chip & type filtering, click-through
+turn jump (`?turn=2`) through the Hub proxy for both `mac01` and the default-host `dev01`
+`hubHostId` alias, and graceful degradation showing surviving `dev01` hits alongside a fenced MCP
+error entry and calm offline UI notice after killing `mac01`.
 
 `pnpm demo:page-watch` covers PA-215 and PA-216's acceptance criteria in real Chrome for Testing
 with the built unpacked MV3 extension (`apps/extension/dist`), a scratch PocketAgent backend
@@ -6226,28 +6230,39 @@ These are load-bearing. Several were bugs first.
   `apps/web/src/components/HubNotesSearch.test.ts`, and end to end in real Chrome by
   `pnpm demo:notes-hub`.
 - **Hub chat transcript search is strictly read-only, stateless, isolated, and uses probe-not-version
-  for older backends** (PA-324, Epic PA-320). `apps/hub/src/transcripts/search.ts`
+  for older backends** (PA-324 & PA-325, Epic PA-320). `apps/hub/src/transcripts/search.ts`
   (`runFleetTranscriptSearch`) never stores transcripts or embeddings on the Hub; it fans out via
-  each bound host's scoped `pah_` credential to `POST /api/transcripts/search` through a dedicated
+  each bound host's scoped `pah_` credential (`POST /api/transcripts/search`) for browser UI or
+  scoped `pam_` dispatch token (`search_transcripts`, allowlisted in `BACKEND_TOOL_ALLOWLIST`) for
+  `/mcp` (`fleet_search_transcripts`, `read` scope, PA-169 per-host token allowlists enforced before
+  dialing any backend) through a dedicated
   FIFO-queued `transcriptSearchLimiter` (`HUB_MAX_CONCURRENT_TRANSCRIPT_SEARCHES = 4`,
   `HUB_MAX_TRANSCRIPT_SEARCHES_PER_HOST = 2`, `HUB_TRANSCRIPT_SEARCH_MAX_QUEUED = 32`, capped at
   `HUB_TRANSCRIPT_SEARCH_WORKERS_PER_REQUEST = 2` workers per request — completely isolated from
   both Hub `dispatch_*`/`wait` slots and PA-196's `notesSearchLimiter`) with a short per-host
   timeout (`DEFAULT_TRANSCRIPT_SEARCH_TIMEOUT_MS = 5000`) and client-disconnect `AbortController`
-  propagation. Probe-not-version: HTTP `404` or an unexpected payload from an older backend lands in
-  `unsupported`, never `errors`; offline/5xx/timeout hosts land in `errors` while surviving hosts
-  still return hits. Both `sort: 'relevance'` and `sort: 'recent'` apply fair per-host floor/ceil
-  caps + backfill (`mergeFleetTranscriptHits`) with deterministic tie-breaking, and every hit carries
-  a Hub-origin proxy deep link (`/#/h/<hostId>/s/<sessionId>`, `/#/h/<hostId>/chat/<conversationId>`,
-  or `/#/h/<hostId>/planner/<chatId>` with `?turn=&event=`). `fenceHostFields: true` unwraps any
+  propagation. Probe-not-version: HTTP `404`, an unexpected payload, or an MCP unknown-tool rejection
+  (`isSearchTranscriptsUnsupportedError`, after a single stale-verdict retry on cached era rejection
+  `isSearchTranscriptsEraRejectionError`) from an older backend lands in `unsupported`, never
+  `errors`; offline/5xx/timeout hosts land in `errors` while surviving hosts still return hits. Both
+  `sort: 'relevance'` and `sort: 'recent'` apply fair per-host floor/ceil caps + backfill
+  (`mergeFleetTranscriptHits`) with deterministic tie-breaking, and every hit carries a Hub-origin
+  proxy deep link (`/#/h/<hostId>/s/<sessionId>`, `/#/h/<hostId>/chat/<conversationId>`, or
+  `/#/h/<hostId>/planner/<chatId>` with `?turn=&event=`). `fenceHostFields: true` unwraps any
   matching outer backend `<<<FILE …>>>` fence and re-fences all host-supplied free-text fields with
-  `fenceHostText` for Phase 5's `fleet_search_transcripts`, while `POST /api/hub/transcripts/search`
-  is strictly browser-session cookie + CSRF `Origin` gated (refusing `phm_` tokens with `401`),
-  returns `cache-control: no-store`, and never logs query text or transcript snippets. Asserted in
-  `apps/hub/tests/fleet-transcript-search.test.ts`, `apps/hub/tests/fleet-mcp-gate.test.ts`,
-  `apps/web/src/components/HubTranscriptSearch.test.tsx`, `apps/web/src/hosts/hub-view.test.ts`,
-  `apps/web/src/hooks/useHashRoute.test.ts`, and end to end in real Chrome by
-  `pnpm demo:transcripts-hub`.
+  `fenceHostText` for `fleet_search_transcripts`, while `POST /api/hub/transcripts/search` is
+  strictly browser-session cookie + CSRF `Origin` gated (refusing `phm_` tokens with `401`), returns
+  `cache-control: no-store`, and never logs query text or transcript snippets. Standalone `/mcp`
+  `search_transcripts` (`read` scope, `limit` default 10 / max 30, `includeHidden: false`) and the
+  Pocket Agent built-in `search_transcripts` tool (read-only, parallel-safe, respecting
+  `planner_global_disabled_tools` and `planner_agent_disabled_tools`) enforce `WorkspaceRegistry`
+  containment, exclude hidden chats and PTY/shell buffers, wrap untrusted text with
+  `wrapUntrustedFileFence`, and log zero query/snippet content. Asserted in
+  `apps/server/tests/transcript-search-mcp.test.ts`, `apps/server/tests/planner-tools.test.ts`,
+  `apps/hub/tests/fleet-transcript-search.test.ts`, `apps/hub/tests/fleet-mcp-tools.test.ts`,
+  `apps/hub/tests/fleet-mcp-gate.test.ts`, `apps/web/src/components/HubTranscriptSearch.test.tsx`,
+  `apps/web/src/hosts/hub-view.test.ts`, `apps/web/src/hooks/useHashRoute.test.ts`, and end to end
+  over MCP + real Chrome by `pnpm demo:transcripts-hub`.
 - **The browser never supplies an executable or argv.** Adoption and resume both take their
   `cwd` from the server-validated target. **PA-68 extends this to installing one**, which is the
   sharpest case yet: `POST /api/agents/install` takes an id out of a closed set plus an *action*
@@ -7430,7 +7445,7 @@ attributed agent push becomes a watched commit that ages out after 24 h (capped 
   when idle or `PlannerChatService.queuePrompt` when busy. Raw log text and prompt content are never
   written to server or Hub logs or returned in HTTP responses.
 
-### Chat transcript search (PA-320, PA-321, PA-322, PA-323, PA-324)
+### Chat transcript search (PA-320, PA-321, PA-322, PA-323, PA-324, PA-325)
 
 Unified search across Coding Agents (`claude`, `agy`, `codex`, `opencode`, `pi`) and Pocket Agents
 (`planner`), strictly separate from Notes Search (PA-196):
@@ -7455,8 +7470,27 @@ Unified search across Coding Agents (`claude`, `agy`, `codex`, `opencode`, `pi`)
     `Grouped by host` vs. `Ranked` toggle, `[Host]` pills + match badges + safely parsed `<mark>`
     snippets, calm inline `errors`/`unsupported` notices, "Search chats" beside "Search notes" in
     `HubSidebar` and Hub overflow menu, and a compact all-hosts search entry on multi-host home
-    without disturbing `HubNotesSearch`. Verified in real Chrome (desktop + phone) by
-    `pnpm demo:transcripts-hub`.
+    without disturbing `HubNotesSearch`.
+- **MCP tools & Pocket Agent tool (PA-325):**
+  - Standalone `/mcp` `search_transcripts` (`apps/server/src/mcp-server/tools.ts`, `read` scope,
+    `readOnly: true`, `limit` default 10 / max 30, `includeHidden: false`): enforces
+    `WorkspaceRegistry` containment, excludes hidden chats and PTY/shell buffers, fences untrusted
+    fields (`snippet`, `title`, `toolSummary`, `workspaceLabel`, `plannerWorkspaceName`) with
+    `wrapUntrustedFileFence`, and logs zero query/snippet content.
+  - Pocket Agent built-in `search_transcripts` (`apps/server/src/planner/tools.ts`, wired via
+    `PlannerChatService.attachTranscriptSearchService` in `chats.ts`/`app.ts`, metadata in
+    `apps/web/src/agent/planner-tools-metadata.ts`): read-only, parallel-safe, no approval gate,
+    automatically respects `planner_global_disabled_tools` and `planner_agent_disabled_tools`, and
+    wraps all returned titles/snippets/tool summaries inside `wrapUntrustedFileFence`.
+  - Hub `/mcp` `fleet_search_transcripts` (`packages/protocol/src/hub-fleet.ts` `read` scope,
+    `'search_transcripts'` in `BACKEND_TOOL_ALLOWLIST`, `apps/hub/src/mcp/tools.ts`, referenced in
+    `FLEET_AGENT_IDENTITY_PROMPT` in `apps/hub/src/fleet/service.ts` so the Hub Fleet Agent gains
+    access automatically): enforces PA-169 per-host client token allowlists before dialing any
+    backend, reuses `runFleetTranscriptSearch` with `fenceHostFields: true` and
+    `transcriptSearchLimiter`, handles probe-not-version `unsupported` vs. `errors` (with single
+    stale-verdict retry on cached MCP era rejection), and returns Hub-origin deep links. Verified
+    end-to-end over real MCP SDK clients (full + narrowed tokens) and real Chrome (desktop + phone)
+    by `pnpm demo:transcripts-hub`.
 
 ## Confluence documentation
 

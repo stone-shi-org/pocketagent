@@ -40,6 +40,7 @@ import {
   type UserPromptEvent,
 } from '@pocketagent/protocol';
 import type { PageWatchService } from '../page-watch/service.js';
+import type { TranscriptSearchService } from '../transcript-search/index.js';
 import type { ActiveTurnOrigin, Db } from '../db/index.js';
 import {
   claimPlannerMailboxRows,
@@ -1286,6 +1287,8 @@ export class PlannerChatService {
 
   /** Browser Context & Audio Bridge service (live CoderPad & audio tools + hint). */
   private pageWatch: PageWatchService | null = null;
+  /** PA-325 (Epic PA-320): Chat transcript search service for Pocket Agent `search_transcripts`. */
+  private transcriptSearch: TranscriptSearchService | null = null;
   private readonly turnAbortControllers = new Map<string, AbortController>();
   /** PA-121: per-chat correction of the token estimate — see `TokenCalibration`. */
   private readonly calibration = new TokenCalibration();
@@ -1952,6 +1955,11 @@ export class PlannerChatService {
   /** Attach the Browser Context & Audio Bridge service for live CoderPad / audio tools. */
   attachPageWatchService(service: PageWatchService): void {
     this.pageWatch = service;
+  }
+
+  /** PA-325 (Epic PA-320): Attach the chat transcript search service for `search_transcripts`. */
+  attachTranscriptSearchService(service: TranscriptSearchService): void {
+    this.transcriptSearch = service;
   }
 
   private wireBeforeDeliverCodingSubagent(): void {
@@ -6512,6 +6520,7 @@ export class PlannerChatService {
       ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
       ...(this.opts.noteAnnotations ? { noteAnnotations: this.opts.noteAnnotations } : {}),
       ...(this.pageWatch ? { pageWatch: this.pageWatch } : {}),
+      ...(this.transcriptSearch ? { transcriptSearch: this.transcriptSearch } : {}),
       ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
       ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
       ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),

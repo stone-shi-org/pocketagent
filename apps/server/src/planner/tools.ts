@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { BrowserService } from '../browser/service.js';
 import type { PageWatchService } from '../page-watch/service.js';
+import type { TranscriptSearchService } from '../transcript-search/index.js';
 import {
   BROWSER_DEFAULT_MAX_TEXT_CHARS,
   BROWSER_DEFAULT_MAX_TREE_DEPTH,
@@ -446,6 +447,8 @@ export interface PlannerToolDeps {
   epicOrchestration?: EpicOrchestrationService | null;
   /** Browser Context & Audio Bridge (live CoderPad snapshots + audio transcripts). */
   pageWatch?: PageWatchService | null;
+  /** PA-325 (Epic PA-320): Chat transcript search across coding agents and Pocket Agents. */
+  transcriptSearch?: TranscriptSearchService | null;
   docWorkspaceId?: string | null;
   docWorkspacePath?: string | null;
 }
@@ -1961,6 +1964,197 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
         }
       }
       return sessionOutputSummary(deps, sessionId);
+    },
+  },
+  {
+    name: 'search_transcripts',
+    description:
+      'Search previous coding-agent sessions (claude, agy, codex, opencode, pi) and Pocket Agent conversations ' +
+      'on this host (FTS5 keyword search + optional opt-in semantic embeddings). Strictly read-only; enforces ' +
+      'project folder containment, excludes hidden chats and raw PTY buffers, and returns nonce-fenced untrusted ' +
+      'titles, snippets, and tool summaries along with sessionId/conversationId/plannerChatId and turnIndex so you ' +
+      'can recall past work or inspect a session with read_session_output.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Natural-language or keyword search query across past chat transcripts.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['all', 'coding', 'planner'],
+          description: 'Optional source kind filter: "all" (default), "coding" (coding agents), or "planner" (Pocket Agent chats).',
+        },
+        agents: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of agent IDs (e.g. ["claude", "codex", "agy", "opencode", "pi", "planner"]).',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional project folder path inside an added workspace root to scope coding-agent results.',
+        },
+        plannerWorkspaceId: {
+          type: 'string',
+          description: 'Optional Pocket Agent workspace ID to scope Pocket Agent chat results.',
+        },
+        dateFrom: {
+          type: 'integer',
+          description: 'Optional inclusive start timestamp in epoch milliseconds.',
+        },
+        dateTo: {
+          type: 'integer',
+          description: 'Optional inclusive end timestamp in epoch milliseconds.',
+        },
+        sort: {
+          type: 'string',
+          enum: ['relevance', 'recent'],
+          description: 'Sort order: "relevance" (default) or "recent" (newest first).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of matching chats to return (default 10, max 30).',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.transcriptSearch) {
+        return { content: 'Chat transcript search is not available on this server.', isError: true };
+      }
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      if (!query) {
+        return { content: 'A non-empty search query is required.', isError: true };
+      }
+      if (query.length > 2000) {
+        return { content: 'Search query must be at most 2000 characters.', isError: true };
+      }
+
+      const rawKind = typeof args.kind === 'string' ? args.kind.trim() : undefined;
+      if (rawKind !== undefined && rawKind !== 'all' && rawKind !== 'coding' && rawKind !== 'planner') {
+        return { content: `Invalid kind "${rawKind}". Expected one of: all, coding, planner.`, isError: true };
+      }
+
+      let agents: string[] | undefined;
+      if (args.agents !== undefined) {
+        if (!Array.isArray(args.agents) || args.agents.some((a) => typeof a !== 'string' || !a.trim())) {
+          return { content: 'Parameter `agents` must be an array of non-empty agent id strings.', isError: true };
+        }
+        agents = args.agents.map((a) => a.trim()).slice(0, 20);
+      }
+
+      const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
+      if (cwd && cwd.length > 2048) {
+        return { content: 'Parameter `cwd` must be at most 2048 characters.', isError: true };
+      }
+
+      const plannerWorkspaceId =
+        typeof args.plannerWorkspaceId === 'string' && args.plannerWorkspaceId.trim()
+          ? args.plannerWorkspaceId.trim()
+          : undefined;
+      if (plannerWorkspaceId && plannerWorkspaceId.length > 200) {
+        return { content: 'Parameter `plannerWorkspaceId` must be at most 200 characters.', isError: true };
+      }
+
+      let dateFrom: number | undefined;
+      if (args.dateFrom !== undefined) {
+        if (typeof args.dateFrom !== 'number' || !Number.isInteger(args.dateFrom) || args.dateFrom < 0) {
+          return { content: 'Parameter `dateFrom` must be a non-negative integer (epoch ms).', isError: true };
+        }
+        dateFrom = args.dateFrom;
+      }
+
+      let dateTo: number | undefined;
+      if (args.dateTo !== undefined) {
+        if (typeof args.dateTo !== 'number' || !Number.isInteger(args.dateTo) || args.dateTo < 0) {
+          return { content: 'Parameter `dateTo` must be a non-negative integer (epoch ms).', isError: true };
+        }
+        dateTo = args.dateTo;
+      }
+
+      const rawSort = typeof args.sort === 'string' ? args.sort.trim() : undefined;
+      if (rawSort !== undefined && rawSort !== 'relevance' && rawSort !== 'recent') {
+        return { content: `Invalid sort "${rawSort}". Expected "relevance" or "recent".`, isError: true };
+      }
+      const sort: 'relevance' | 'recent' = rawSort === 'recent' ? 'recent' : 'relevance';
+
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(30, Math.floor(args.limit)))
+          : 10;
+
+      try {
+        const res = await deps.transcriptSearch.search({
+          query,
+          ...(rawKind ? { kind: rawKind } : {}),
+          ...(agents && agents.length > 0 ? { agents } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(plannerWorkspaceId ? { plannerWorkspaceId } : {}),
+          ...(dateFrom !== undefined ? { dateFrom } : {}),
+          ...(dateTo !== undefined ? { dateTo } : {}),
+          includeHidden: false,
+          sort,
+          groupByChat: true,
+          limit,
+        });
+
+        if (res.mode === 'disabled') {
+          return (
+            'Chat transcript search indexing is turned off (mode=off). ' +
+            'Enable it in Settings → Chat transcript search to search past chats.'
+          );
+        }
+
+        const safeQuery = sanitizeUntrustedText(res.query);
+        const statusNote =
+          res.mode === 'degraded' && res.degradedReason
+            ? ` | degraded: ${sanitizeUntrustedText(res.degradedReason)}`
+            : '';
+        const header =
+          `[search_transcripts query=${JSON.stringify(safeQuery)} | mode=${res.mode}${statusNote} | hits=${res.hits.length}]`;
+
+        if (res.hits.length === 0) {
+          return `${header}\nNo matching chat transcripts found.`;
+        }
+
+        const lines = res.hits.map((h, idx) => {
+          const idParts: string[] = [];
+          if (h.sessionId) idParts.push(`sessionId=${h.sessionId}`);
+          if (h.conversationId) idParts.push(`conversationId=${h.conversationId}`);
+          if (h.plannerChatId) idParts.push(`plannerChatId=${h.plannerChatId}`);
+          if (h.plannerWorkspaceId) idParts.push(`plannerWorkspaceId=${h.plannerWorkspaceId}`);
+          if (h.plannerWorkspaceName) {
+            idParts.push(`plannerWorkspace=${sanitizeUntrustedText(h.plannerWorkspaceName)}`);
+          }
+          if (h.workspaceLabel) idParts.push(`workspace=${sanitizeUntrustedText(h.workspaceLabel)}`);
+          if (h.cwd) idParts.push(`cwd=${sanitizeUntrustedText(h.cwd)}`);
+          if (h.gitBranch) idParts.push(`branch=${sanitizeUntrustedText(h.gitBranch)}`);
+          const ts = h.turnAt ?? h.updatedAt;
+          const dateStr = ts > 0 ? new Date(ts).toISOString() : 'unknown';
+          const morePart = h.additionalMatches > 0 ? ` | +${h.additionalMatches} more` : '';
+          const toolsPart = h.toolSummary
+            ? `\n   Tools: ${sanitizeUntrustedText(h.toolSummary)}`
+            : '';
+          return (
+            `${idx + 1}. [${h.kind} | agent=${h.agent} (${sanitizeUntrustedText(h.agentDisplayName)}) | ` +
+            `${idParts.join(' | ')} | turn=${h.turnIndex} | date=${dateStr} | match=${h.matchType} | score=${h.score}${morePart}]\n` +
+            `   Title: ${sanitizeUntrustedText(h.title)}\n` +
+            `   Snippet: "${sanitizeUntrustedText(h.snippet)}"${toolsPart}`
+          );
+        });
+
+        const fenced = wrapUntrustedFileFence(
+          'search_transcripts',
+          lines.join('\n'),
+          `planner-search-transcripts:${res.query}:${res.hits.map((h) => `${h.sourceKey}:${h.turnIndex}`).join(',')}`,
+        );
+        return `${header}\n${fenced}`;
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
     },
   },
   {
@@ -9401,6 +9595,7 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'sheet_check',
   'list_dir',
   'search_documents',
+  'search_transcripts',
   'get_backlinks',
   'query_tasks',
   'list_note_annotations',

@@ -1581,6 +1581,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     ...options.transcriptSearchOptions,
   });
   transcriptSearch.start();
+  plannerChats.attachTranscriptSearchService(transcriptSearch);
 
   const context: PocketContext = {
     config,

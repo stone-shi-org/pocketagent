@@ -40,6 +40,8 @@ export const BACKEND_TOOL_ALLOWLIST = new Set([
   'get_usage',
   // PA-196 (Notes 9): strictly read-only cross-vault Notes search.
   'search_notes',
+  // PA-325 (Epic PA-320): strictly read-only chat transcript search.
+  'search_transcripts',
   'start_session',
   // PA-171: a per-issue follow-up into a session an earlier dispatch started.
   'send_prompt',

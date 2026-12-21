@@ -137,6 +137,10 @@ export const TOOL_METADATA: Record<string, ToolMeta> = {
     shortDescription: "Inspect a coding session's transcript and progress",
     category: 'Sessions & Subagents',
   },
+  search_transcripts: {
+    shortDescription: 'Search past coding-agent sessions and Pocket Agent chat transcripts',
+    category: 'Sessions & Subagents',
+  },
   list_subagents: {
     shortDescription: 'List subagent conversations spawned by this chat',
     category: 'Sessions & Subagents',
