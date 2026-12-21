@@ -2506,25 +2506,124 @@ export function HomeFilterToggles({
   );
 }
 
+/**
+ * Compact action row offering a one-click jump from instant client-side title
+ * filtering into full server-side Chat Transcript Search (`#/search/chats/<q>`),
+ * plus an optional Hub all-hosts jump (`#/hub/chats/<q>`).
+ */
+export function SearchTranscriptsAction({
+  query,
+  onSelect,
+  onSearchAllHosts,
+  className,
+}: {
+  query: string;
+  onSelect: (query: string) => void;
+  /** PA-324: In multi-host Hub mode, offers a one-click jump to `#/hub/chats/<q>`. */
+  onSearchAllHosts?: (query: string) => void;
+  className?: string;
+}): JSX.Element | null {
+  const trimmed = query.trim();
+  if (!trimmed) return null;
+  const hostBtn = (
+    <button
+      type="button"
+      className={`search-transcripts-action${!onSearchAllHosts && className ? ` ${className}` : ''}`}
+      data-testid="search-transcripts-action"
+      onClick={() => onSelect(trimmed)}
+    >
+      <Icon name="search" size={14} />
+      <span className="search-transcripts-action-text">
+        Search inside transcripts for “{trimmed}”
+      </span>
+      <Icon name="chevron-right" size={14} />
+    </button>
+  );
+  if (!onSearchAllHosts) return hostBtn;
+  return (
+    <div className={`search-transcripts-actions${className ? ` ${className}` : ''}`}>
+      {hostBtn}
+      <button
+        type="button"
+        className="search-transcripts-action search-transcripts-action--hub"
+        data-testid="search-all-hosts-transcripts-action"
+        onClick={() => onSearchAllHosts(trimmed)}
+      >
+        <Icon name="hub" size={14} />
+        <span className="search-transcripts-action-text">
+          Search all hosts for “{trimmed}”
+        </span>
+        <Icon name="chevron-right" size={14} />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * PA-324: Compact one-click link from multi-host Hub home search into
+ * `#/hub/chats` (carrying any typed filter text) without disturbing Notes search.
+ */
+export function HubAllHostsChatsLink({
+  query,
+  onOpen,
+  className,
+}: {
+  query?: string;
+  onOpen: (query?: string) => void;
+  className?: string;
+}): JSX.Element {
+  const trimmed = query?.trim() ?? '';
+  return (
+    <button
+      type="button"
+      className={`hub-home-chats-link${className ? ` ${className}` : ''}`}
+      data-testid="hub-home-search-chats-link"
+      onClick={() => onOpen(trimmed || undefined)}
+    >
+      <Icon name="search" size={13} />
+      <span className="hub-home-chats-link-text">
+        {trimmed ? `Search all hosts for “${trimmed}”` : 'Search chats across all hosts'}
+      </span>
+      <Icon name="chevron-right" size={13} />
+    </button>
+  );
+}
+
 /** Search field. Same control in the dock and in the sidebar. */
 export function SearchField({
   value,
   onChange,
+  onSearchTranscripts,
+  onSearchAllHosts,
+  hideActionRow = false,
 }: {
   value: string;
   onChange: (value: string) => void;
+  /** PA-323: Pressing Enter or clicking the compact action row opens full transcript search. */
+  onSearchTranscripts?: (query: string) => void;
+  /** PA-324: Optional multi-host Hub search jump (`#/hub/chats/<q>`). */
+  onSearchAllHosts?: (query: string) => void;
+  /** Set when the parent renders `SearchTranscriptsAction` in a separate slot (e.g. above phone dock). */
+  hideActionRow?: boolean;
 }): JSX.Element {
-  return (
+  const trimmed = value.trim();
+  const pill = (
     <div className="search-pill">
       <Icon name="search" size={18} />
       <input
         type="search"
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && trimmed.length > 0 && onSearchTranscripts) {
+            e.preventDefault();
+            onSearchTranscripts(trimmed);
+          }
+        }}
         placeholder="Search chats"
         aria-label="Search chats"
       />
-      {value.trim().length > 0 && (
+      {trimmed.length > 0 && (
         <button
           type="button"
           className="search-clear"
@@ -2534,6 +2633,19 @@ export function SearchField({
           <Icon name="close" size={13} />
         </button>
       )}
+    </div>
+  );
+
+  if (!onSearchTranscripts || hideActionRow) return pill;
+
+  return (
+    <div className="search-field-group">
+      {pill}
+      <SearchTranscriptsAction
+        query={value}
+        onSelect={onSearchTranscripts}
+        {...(onSearchAllHosts ? { onSearchAllHosts } : {})}
+      />
     </div>
   );
 }

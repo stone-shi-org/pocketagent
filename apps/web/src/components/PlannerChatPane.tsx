@@ -49,7 +49,7 @@ import {
   BackgroundTasksPill,
   type BackgroundTaskItem,
 } from './BackgroundTasksBar.js';
-import { Transcript } from './Transcript.js';
+import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
 import { PinnedNotesPane } from './PinnedNotesPane.js';
 import {
   PromptBox,
@@ -178,6 +178,8 @@ const PLANNER_SLASH_COMMANDS: SlashCommandInfo[] = [
 export interface PlannerChatPaneProps {
   chatId: string;
   active?: boolean;
+  /** PA-323: Optional jump-to-turn target when opened from Chat Transcript Search. */
+  jumpTarget?: TranscriptJumpTarget | null;
   onBack: () => void;
   onOpenSession?: (sessionId: string) => void;
   onOpenPlannerChat?: (chatId: string) => void;
@@ -574,6 +576,7 @@ export function resolveEffectiveAutoApproveWorkspace(
 export function PlannerChatPane({
   chatId,
   active = true,
+  jumpTarget = null,
   onBack,
   onOpenSession,
   onOpenPlannerChat,
@@ -2789,6 +2792,7 @@ export function PlannerChatPane({
           <ArtifactHrefContext.Provider value={artifactHref}>
             <Transcript
               state={transcript}
+              jumpTarget={jumpTarget}
               busy={isChatBusy}
               starterPrompts={starterPromptsOverride ?? starterPrompts}
               onSelectPrompt={(text) => {

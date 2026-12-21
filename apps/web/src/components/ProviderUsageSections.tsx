@@ -158,7 +158,7 @@ export function embeddingModelDisclosure(
   }
   const target = providerTargetLabel(provider);
   return {
-    text: `Shared across Pocket Agent Memory and Notes / Document workspaces. Text chunks are sent to ${target} using ${model.label}.`,
+    text: `Shared across Pocket Agent Memory and Notes / Document workspaces, plus opt-in Chat Transcript Search. Text chunks are sent to ${target} using ${model.label}.`,
     tone: 'ok',
   };
 }
@@ -472,9 +472,9 @@ export function EmbeddingsUsageSection({
     <div className="planner-section" data-testid="embeddings-usage-section">
       <h3>Embeddings</h3>
       <p className="planner-row-meta" style={{ marginBottom: 10 }}>
-        Single shared embedding model for Pocket Agent Memory and Notes / Document workspace
-        semantic search (OpenAI, OpenAI-compatible, or Gemini). Optional — search works lexically
-        without this.
+        Single shared embedding model for Pocket Agent Memory, Notes / Document workspace semantic
+        search, and opt-in Chat Transcript Search (OpenAI, OpenAI-compatible, or Gemini). Optional
+        — search works lexically without this.
       </p>
       <div className="planner-field">
         <label htmlFor="planner-embedding-model">Embeddings model</label>

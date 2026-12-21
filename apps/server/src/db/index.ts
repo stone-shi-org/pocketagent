@@ -658,6 +658,151 @@ export const NOTE_CAPTURES_DDL = `
     ON note_captures (created_at);
 `;
 
+/**
+ * PA-321 (Epic PA-320): Derived SQLite FTS5 & content-addressed chunk tables
+ * for cross-agent chat transcript search (coding agents + Pocket Agents).
+ *
+ * Strictly derived — never modifies on-disk agent transcripts and never indexes
+ * PTY/shell terminal sessions (preserving the No Persistent Terminal Logs
+ * invariant). Keyed on stable conversation identity (`<kind>:<agent>:<stableId>`)
+ * with no FK on `sessions` so indexed rows deduplicate across resumed sessions
+ * and survive `pruneOldSessions`.
+ *
+ * A named constant because it is run twice — as an appended migration and as
+ * an idempotent repair in `openDatabase` for the positional-migration hazard.
+ */
+export const TRANSCRIPT_SEARCH_DDL = `
+  CREATE TABLE IF NOT EXISTS transcript_sources (
+    source_key           TEXT PRIMARY KEY,
+    kind                 TEXT NOT NULL CHECK (kind IN ('coding', 'planner')),
+    agent                TEXT NOT NULL,
+    stable_id            TEXT NOT NULL,
+    session_id           TEXT,
+    conversation_id      TEXT,
+    planner_chat_id      TEXT,
+    planner_workspace_id TEXT,
+    cwd                  TEXT,
+    title                TEXT NOT NULL DEFAULT '',
+    git_branch           TEXT,
+    source_path          TEXT,
+    source_mtime_ms      REAL,
+    source_size          INTEGER,
+    content_sha256       TEXT,
+    turn_count           INTEGER NOT NULL DEFAULT 0,
+    last_turn_at         INTEGER,
+    updated_at           INTEGER NOT NULL,
+    backfill_status      TEXT NOT NULL DEFAULT 'ok' CHECK (backfill_status IN ('ok', 'pending', 'failed')),
+    backfill_error       TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_kind_updated
+    ON transcript_sources (kind, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_agent_updated
+    ON transcript_sources (agent, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_cwd
+    ON transcript_sources (cwd);
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_planner_ws
+    ON transcript_sources (planner_workspace_id);
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_conversation
+    ON transcript_sources (conversation_id);
+  CREATE INDEX IF NOT EXISTS idx_transcript_sources_backfill
+    ON transcript_sources (backfill_status, agent);
+
+  CREATE TABLE IF NOT EXISTS transcript_chunks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key      TEXT NOT NULL REFERENCES transcript_sources (source_key) ON DELETE CASCADE,
+    ordinal         INTEGER NOT NULL,
+    turn_index      INTEGER NOT NULL,
+    event_id        TEXT,
+    title_snapshot  TEXT NOT NULL DEFAULT '',
+    tool_summary    TEXT NOT NULL DEFAULT '',
+    content         TEXT NOT NULL,
+    chunk_sha256    TEXT NOT NULL,
+    turn_at         INTEGER,
+    updated_at      INTEGER NOT NULL,
+    UNIQUE (source_key, ordinal)
+  );
+  CREATE INDEX IF NOT EXISTS idx_transcript_chunks_source
+    ON transcript_chunks (source_key, ordinal);
+  CREATE INDEX IF NOT EXISTS idx_transcript_chunks_sha256
+    ON transcript_chunks (chunk_sha256);
+  CREATE INDEX IF NOT EXISTS idx_transcript_chunks_turn_at
+    ON transcript_chunks (turn_at);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS transcript_chunks_fts USING fts5(
+    content,
+    title_snapshot,
+    tool_summary,
+    content='transcript_chunks',
+    content_rowid='id'
+  );
+
+  CREATE TRIGGER IF NOT EXISTS transcript_chunks_ai AFTER INSERT ON transcript_chunks BEGIN
+    INSERT INTO transcript_chunks_fts (rowid, content, title_snapshot, tool_summary)
+    VALUES (new.id, new.content, new.title_snapshot, new.tool_summary);
+  END;
+  CREATE TRIGGER IF NOT EXISTS transcript_chunks_ad AFTER DELETE ON transcript_chunks BEGIN
+    INSERT INTO transcript_chunks_fts (transcript_chunks_fts, rowid, content, title_snapshot, tool_summary)
+    VALUES ('delete', old.id, old.content, old.title_snapshot, old.tool_summary);
+  END;
+  CREATE TRIGGER IF NOT EXISTS transcript_chunks_au AFTER UPDATE ON transcript_chunks BEGIN
+    INSERT INTO transcript_chunks_fts (transcript_chunks_fts, rowid, content, title_snapshot, tool_summary)
+    VALUES ('delete', old.id, old.content, old.title_snapshot, old.tool_summary);
+    INSERT INTO transcript_chunks_fts (rowid, content, title_snapshot, tool_summary)
+    VALUES (new.id, new.content, new.title_snapshot, new.tool_summary);
+  END;
+
+  CREATE TABLE IF NOT EXISTS transcript_chunk_embeddings (
+    chunk_sha256    TEXT NOT NULL,
+    embedding_model TEXT NOT NULL,
+    embedding       BLOB NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    PRIMARY KEY (chunk_sha256, embedding_model)
+  );
+`;
+
+export const TRANSCRIPT_SEARCH_INDEX_MODE_KEY = 'transcript_search_index_mode';
+export const TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY =
+  'transcript_search_embedding_max_age_days';
+
+export type TranscriptBackfillStatus = 'ok' | 'pending' | 'failed';
+
+export interface TranscriptSourceRow {
+  source_key: string;
+  kind: 'coding' | 'planner';
+  agent: string;
+  stable_id: string;
+  session_id: string | null;
+  conversation_id: string | null;
+  planner_chat_id: string | null;
+  planner_workspace_id: string | null;
+  cwd: string | null;
+  title: string;
+  git_branch: string | null;
+  source_path: string | null;
+  source_mtime_ms: number | null;
+  source_size: number | null;
+  content_sha256: string | null;
+  turn_count: number;
+  last_turn_at: number | null;
+  updated_at: number;
+  backfill_status: TranscriptBackfillStatus;
+  backfill_error: string | null;
+}
+
+export interface TranscriptChunkRow {
+  id: number;
+  source_key: string;
+  ordinal: number;
+  turn_index: number;
+  event_id: string | null;
+  title_snapshot: string;
+  tool_summary: string;
+  content: string;
+  chunk_sha256: string;
+  turn_at: number | null;
+  updated_at: number;
+}
+
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -2829,6 +2974,8 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE autocomplete_events ADD COLUMN completion_tokens INTEGER;
   ALTER TABLE autocomplete_events ADD COLUMN cache_read_tokens INTEGER;
   `,
+  // PA-321 (Epic PA-320): Derived FTS5 chat transcript search index tables.
+  TRANSCRIPT_SEARCH_DDL,
 ];
 
 /**
@@ -4010,6 +4157,9 @@ export function openDatabase(databasePath: string): Db {
   );
   // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
   db.exec(CLIENT_ERRORS_DDL);
+  // PA-321, same positional-migration hazard: ensure derived transcript search
+  // tables, FTS5 virtual table, and triggers exist on existing DBs.
+  db.exec(TRANSCRIPT_SEARCH_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;

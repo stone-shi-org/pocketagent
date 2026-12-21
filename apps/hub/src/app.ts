@@ -46,12 +46,17 @@ import { HubMcpAttachService } from './mcp/attach.js';
 import { WebhookRoutingService } from './mcp/webhook-routing.js';
 import { HubMcpServer } from './mcp/server.js';
 import { HubMcpTokenStore } from './mcp/tokens.js';
-import { createNotesSearchLimiter, DispatchLimiter } from './mcp/tools.js';
+import {
+  createNotesSearchLimiter,
+  createTranscriptSearchLimiter,
+  DispatchLimiter,
+} from './mcp/tools.js';
 import { hubFleetRoutes } from './routes/fleet.js';
 import { hubAgentSummaryRoutes } from './routes/agents-summary.js';
 import { hubCiBuildsRoutes } from './routes/ci-builds.js';
 import { hubMcpTokenRoutes } from './routes/mcp-tokens.js';
 import { hubNotesRoutes } from './routes/notes.js';
+import { hubTranscriptRoutes } from './routes/transcripts.js';
 import { hubClientErrorsRoutes } from './routes/client-errors.js';
 import { HubPushService } from './push/service.js';
 import { PushNotificationRelay } from './push/relay.js';
@@ -137,6 +142,8 @@ export interface HubContext {
   readonly limiter: DispatchLimiter;
   /** PA-196: separate, smaller limiter for Notes search fan-out so dispatch/wait slots are never starved. */
   readonly notesSearchLimiter: DispatchLimiter;
+  /** PA-324: dedicated limiter for chat transcript search fan-out, isolated from dispatch/wait and Notes search. */
+  readonly transcriptSearchLimiter: DispatchLimiter;
   readonly fleet: FleetService;
   /** PA-169: the Hub's `/mcp` offered to sessions on each backend. */
   readonly mcpAttach: HubMcpAttachService;
@@ -187,6 +194,8 @@ export interface BuildHubOptions {
   readonly discoveryRefreshWaitMs?: number;
   /** PA-196: override for the per-host Notes search short timeout (default 5s). */
   readonly notesSearchTimeoutMs?: number;
+  /** PA-324: override for the per-host chat transcript search short timeout (default 5s). */
+  readonly transcriptSearchTimeoutMs?: number;
   /** PA-225: override WebAuthn challenge TTL in tests. */
   readonly passkeyChallengeTtlMs?: number;
   /** PA-224: override device approval TTL/cap/poll cadence in tests. */
@@ -317,6 +326,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const backendMcp = new BackendMcpClient(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {});
   const limiter = new DispatchLimiter();
   const notesSearchLimiter = createNotesSearchLimiter();
+  const transcriptSearchLimiter = createTranscriptSearchLimiter();
   const fleetRef: { current?: FleetService } = {};
   const webhookRoutingRef: { current?: WebhookRoutingService } = {};
   const mcpServer = new HubMcpServer({
@@ -325,6 +335,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       client: backendMcp,
       limiter,
       notesSearchLimiter,
+      transcriptSearchLimiter,
       latestRelease: config.latestRelease,
       pushRelay,
       templates,
@@ -333,6 +344,9 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
       // PA-171: only a webhook-routing token resolves to an origin.
       dispatchOriginFor: (principalId) => webhookRoutingRef.current?.originFor(principalId) ?? null,
       ...(options.notesSearchTimeoutMs === undefined ? {} : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
+      ...(options.transcriptSearchTimeoutMs === undefined
+        ? {}
+        : { transcriptSearchTimeoutMs: options.transcriptSearchTimeoutMs }),
       log: app.log,
     },
     version: HUB_VERSION,
@@ -384,6 +398,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     backendMcp,
     limiter,
     notesSearchLimiter,
+    transcriptSearchLimiter,
     fleet,
     mcpAttach,
     webhookRouting,
@@ -538,6 +553,11 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(hubMcpTokenRoutes);
   await app.register(hubNotesRoutes, {
     ...(options.notesSearchTimeoutMs === undefined ? {} : { timeoutMs: options.notesSearchTimeoutMs }),
+  });
+  await app.register(hubTranscriptRoutes, {
+    ...(options.transcriptSearchTimeoutMs === undefined
+      ? {}
+      : { timeoutMs: options.transcriptSearchTimeoutMs }),
   });
   // PA-134: the Hub's own MCP endpoint. Authenticated by the gate above
   // (`request.hubMcpPrincipal`), served by `HubMcpServer`.

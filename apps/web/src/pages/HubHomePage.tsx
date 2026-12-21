@@ -35,6 +35,7 @@ export function HubHomePage({
   onOpenTemplates,
   onOpenTemplate,
   onOpenNotesSearch,
+  onOpenChatsSearch,
   onApiError,
   onLogout,
   liveStatus = null,
@@ -45,6 +46,7 @@ export function HubHomePage({
   onOpenTemplates: () => void;
   onOpenTemplate: (templateId: string) => void;
   onOpenNotesSearch: () => void;
+  onOpenChatsSearch?: () => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-252: phone header LIVE pill opening the live-agents bottom sheet. */
@@ -123,6 +125,7 @@ export function HubHomePage({
                 'hub-add-host': () => setShowAdd(true),
                 'hub-templates': onOpenTemplates,
                 'hub-notes-search': onOpenNotesSearch,
+                ...(onOpenChatsSearch ? { 'hub-chats-search': onOpenChatsSearch } : {}),
                 layout: () => setLayoutMode(toggledLayoutMode(layoutMode, 'phone')),
                 signout: onLogout,
               },
@@ -139,6 +142,7 @@ export function HubHomePage({
             onOpenTemplates={onOpenTemplates}
             onOpenTemplate={onOpenTemplate}
             onOpenNotesSearch={onOpenNotesSearch}
+            {...(onOpenChatsSearch ? { onOpenChatsSearch } : {})}
             onOpenFleetChat={(hostId, chatId) => nav.openOn(hostId, { name: 'planner-chat', chatId })}
             onApiError={onApiError}
           />

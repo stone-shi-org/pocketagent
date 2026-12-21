@@ -17,6 +17,8 @@ export type TabRoute = Extract<
   | { name: 'chat' }
   | { name: 'planner-chat' }
   | { name: 'agents' }
+  // PA-323: dedicated per-host singleton tab for Chat Transcript Search so results stay mounted beside opened chats.
+  | { name: 'search-chats' }
   | { name: 'settings' }
   | { name: 'providers' }
   | { name: 'cron' }
@@ -69,6 +71,7 @@ export function isTabRoute(route: Route): route is TabRoute {
     route.name === 'chat' ||
     route.name === 'planner-chat' ||
     route.name === 'agents' ||
+    route.name === 'search-chats' ||
     route.name === 'settings' ||
     route.name === 'providers' ||
     route.name === 'cron' ||
@@ -118,6 +121,8 @@ export function tabIdFor(route: TabRoute, hostId: string): string {
       return `p:${hostId}:${route.chatId}`;
     case 'agents':
       return `a:agents:${hostId}`;
+    case 'search-chats':
+      return `q:search-chats:${hostId}`;
     case 'browser':
       return `b:${hostId}:${route.browserId}`;
     case 'notes-vault':

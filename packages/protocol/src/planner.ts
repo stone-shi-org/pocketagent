@@ -12,6 +12,10 @@ import {
   VaultNoteDictationCleanupOverride,
 } from './note-dictation-cleanup.js';
 import { NoteSelectionAnchor } from './note-annotations.js';
+import {
+  TranscriptSearchEmbeddingMaxAgeDays,
+  TranscriptSearchIndexMode,
+} from './transcript-search.js';
 
 /**
  * PA-6, phase 1 (foundation): the planner — an LLM chat (any OpenAI-compatible
@@ -1655,6 +1659,20 @@ export const PlannerSettingsDto = z.object({
    */
   noteAutocompleteContextLevel: AutocompleteContextLevel.optional(),
   /**
+   * PA-322: Host-level indexing mode for Chat Transcript Search
+   * (`'off' | 'keyword' | 'embeddings'`, default `'keyword'` — 100% local
+   * SQLite FTS5 with zero external embedding calls until explicitly opted in).
+   * Refused from MCP principals and omitted from Hub templates.
+   */
+  transcriptSearchIndexMode: TranscriptSearchIndexMode.optional(),
+  /**
+   * PA-322: Optional age cap in days (`null` = all history, or positive days
+   * such as 30/90/180/365) bounding which chat turns are sent to the configured
+   * embedding provider when `transcriptSearchIndexMode === 'embeddings'`.
+   * Refused from MCP principals and omitted from Hub templates.
+   */
+  transcriptSearchEmbeddingMaxAgeDays: TranscriptSearchEmbeddingMaxAgeDays.optional(),
+  /**
    * The starter chips every agent's empty chat shows, unless that agent has
    * its own list (`PlannerWorkspace.starterPrompts`). Reads as
    * `DEFAULT_PLANNER_STARTER_PROMPTS` until saved. Optional so an older
@@ -1762,6 +1780,12 @@ export const UpdatePlannerSettingsRequest = z.object({
   /** PA-312: see `PlannerSettingsDto.noteAutocompleteContextLevel` (`'basic' | 'rich'`,
       default `'basic'`; refused from MCP). */
   noteAutocompleteContextLevel: AutocompleteContextLevel.optional(),
+  /** PA-322: see `PlannerSettingsDto.transcriptSearchIndexMode` (`'off' | 'keyword' | 'embeddings'`,
+      default `'keyword'`; refused from MCP). */
+  transcriptSearchIndexMode: TranscriptSearchIndexMode.optional(),
+  /** PA-322: see `PlannerSettingsDto.transcriptSearchEmbeddingMaxAgeDays` (`null` = all history,
+      or positive days such as 30/90/180/365; refused from MCP). */
+  transcriptSearchEmbeddingMaxAgeDays: TranscriptSearchEmbeddingMaxAgeDays.optional(),
   /** See `PlannerSettingsDto.starterPrompts`. `null` resets to
       `DEFAULT_PLANNER_STARTER_PROMPTS`; `[]` shows no chips. */
   starterPrompts: PlannerStarterPromptList.nullable().optional(),

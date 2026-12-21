@@ -67,6 +67,7 @@ export * from './ci-builds.js';
 export * from './page-watch.js';
 export * from './passkeys.js';
 export * from './device-auth.js';
+export * from './transcript-search.js';
 export * from './audio/vad.js';
 export * from './audio/utterance-harness.js';
 export * from './audio/pcm.js';

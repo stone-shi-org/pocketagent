@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ProjectInfo } from '@pocketagent/protocol';
-import { isShortGitBranch, limitProjects, ProjectList, resolveChatOpenTarget, type ProjectsState } from './ProjectList.js';
+import {
+  isShortGitBranch,
+  limitProjects,
+  ProjectList,
+  resolveChatOpenTarget,
+  SearchField,
+  SearchTranscriptsAction,
+  type ProjectsState,
+} from './ProjectList.js';
 import { HostProvider } from '../hosts/HostContext.js';
 import { hostEndpoint } from '../api/host.js';
 import { saveCollapsedProjects, saveProjectsCollapsed } from '../hosts/tree-pref.js';
@@ -554,5 +562,64 @@ describe('limitProjects', () => {
     const { shown, hidden } = limitProjects(ps);
     expect(names(shown)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
     expect(hidden).toBe(1);
+  });
+});
+
+describe('SearchField & SearchTranscriptsAction (PA-323)', () => {
+  it('keeps instant client-side filtering and shows the compact transcript search row when a query is typed', () => {
+    const emptyHtml = renderToStaticMarkup(
+      <SearchField value="" onChange={() => {}} onSearchTranscripts={() => {}} />,
+    );
+    expect(emptyHtml).toContain('placeholder="Search chats"');
+    expect(emptyHtml).not.toContain('data-testid="search-transcripts-action"');
+
+    const queryHtml = renderToStaticMarkup(
+      <SearchField value="oauth bug" onChange={() => {}} onSearchTranscripts={() => {}} />,
+    );
+    expect(queryHtml).toContain('data-testid="search-transcripts-action"');
+    expect(queryHtml).toContain('Search inside transcripts for “oauth bug”');
+  });
+
+  it('triggers onSearchTranscripts on Enter and on clicking the action row without disturbing onChange', () => {
+    const onChange = vi.fn();
+    const onSearchTranscripts = vi.fn();
+
+    const tree = SearchField({
+      value: '  sqlite fts  ',
+      onChange,
+      onSearchTranscripts,
+    }) as { props: { children: Array<{ props: Record<string, unknown> }> } };
+
+    // First child is `.search-pill` containing `<input>`
+    const pillChildren = tree.props.children[0]!.props.children as Array<{
+      type?: unknown;
+      props?: Record<string, unknown>;
+    }>;
+    const input = pillChildren.find((child) => child?.type === 'input');
+    expect(input).toBeDefined();
+
+    // Typing still triggers instant client-side onChange
+    (input!.props!.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'next' },
+    });
+    expect(onChange).toHaveBeenCalledWith('next');
+
+    // Pressing Enter submits the trimmed query to full transcript search
+    const preventDefault = vi.fn();
+    (input!.props!.onKeyDown as (e: { key: string; preventDefault: () => void }) => void)({
+      key: 'Enter',
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(onSearchTranscripts).toHaveBeenCalledWith('sqlite fts');
+
+    // Clicking the compact action row also opens full transcript search
+    const actionEl = SearchTranscriptsAction({
+      query: '  sqlite fts  ',
+      onSelect: onSearchTranscripts,
+    }) as { props: { onClick: () => void } };
+    actionEl.props.onClick();
+    expect(onSearchTranscripts).toHaveBeenCalledTimes(2);
+    expect(onSearchTranscripts).toHaveBeenLastCalledWith('sqlite fts');
   });
 });

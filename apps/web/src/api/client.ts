@@ -258,6 +258,11 @@ import type {
   NoteVaultChatsResponse,
   NotesSearchRequest,
   NotesSearchResponse,
+  TranscriptSearchReindexMode,
+  TranscriptSearchReindexResponse,
+  TranscriptSearchRequest,
+  TranscriptSearchResponse,
+  TranscriptSearchStatus,
   NoteBacklinksResponse,
   NoteLocalLinksResponse,
   VaultTagsResponse,
@@ -621,6 +626,43 @@ async function streamGetSseAt<T>(
  * also what keeps this a refactor rather than a rewrite of the 40 modules
  * that import `api`.
  */
+export type TranscriptSearchInput = Pick<TranscriptSearchRequest, 'query'> &
+  Partial<Omit<TranscriptSearchRequest, 'query'>>;
+
+export interface HistoryWindowQuery {
+  aroundEventId?: string;
+  aroundTurnIndex?: number;
+  all?: boolean;
+  maxEvents?: number;
+}
+
+function historyWindowQueryString(opts?: HistoryWindowQuery): string {
+  if (!opts) return '';
+  const params = new URLSearchParams();
+  if (opts.aroundEventId && opts.aroundEventId.trim().length > 0) {
+    params.set('aroundEventId', opts.aroundEventId.trim());
+  }
+  if (
+    opts.aroundTurnIndex !== undefined &&
+    Number.isInteger(opts.aroundTurnIndex) &&
+    opts.aroundTurnIndex >= 0
+  ) {
+    params.set('aroundTurnIndex', String(opts.aroundTurnIndex));
+  }
+  if (opts.all) {
+    params.set('all', '1');
+  }
+  if (
+    opts.maxEvents !== undefined &&
+    Number.isInteger(opts.maxEvents) &&
+    opts.maxEvents > 0
+  ) {
+    params.set('maxEvents', String(opts.maxEvents));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
 export function createApiClient(endpoint: HostEndpoint) {
   const request = <T,>(path: string, init?: RequestInit): Promise<T> =>
     requestAt<T>(endpoint, path, init);
@@ -1053,9 +1095,9 @@ export function createApiClient(endpoint: HostEndpoint) {
       ),
 
     /** Messages of the conversation this session resumed, if it resumed one. */
-    sessionHistory: (id: string) =>
+    sessionHistory: (id: string, opts?: HistoryWindowQuery) =>
       request<{ conversationId?: string; events: AgentEvent[] }>(
-        `/api/sessions/${encodeURIComponent(id)}/history`,
+        `/api/sessions/${encodeURIComponent(id)}/history${historyWindowQueryString(opts)}`,
       ),
 
     /** Host-scoped URL for an image file referenced inside a coding session transcript. */
@@ -1351,9 +1393,9 @@ export function createApiClient(endpoint: HostEndpoint) {
      * session has to exist for this. Powers the read-only preview a finished
      * chat opens into before anything is resumed.
      */
-    conversationHistory: (id: string) =>
+    conversationHistory: (id: string, opts?: HistoryWindowQuery) =>
       request<{ conversation: ConversationInfo; events: AgentEvent[] }>(
-        `/api/conversations/${encodeURIComponent(id)}/history`,
+        `/api/conversations/${encodeURIComponent(id)}/history${historyWindowQueryString(opts)}`,
       ),
 
     /** Host-scoped URL for an image file referenced inside a saved conversation preview. */
@@ -3410,6 +3452,26 @@ export function createApiClient(endpoint: HostEndpoint) {
           body: JSON.stringify(body ?? {}),
         },
       ),
+
+    /** PA-323 (Epic PA-320): Search across coding-agent and Pocket Agent chat transcripts. */
+    searchTranscripts: (body: TranscriptSearchInput, signal?: AbortSignal) =>
+      request<TranscriptSearchResponse>('/api/transcripts/search', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
+      }),
+
+    /** PA-323 (Epic PA-320): Current transcript search index status, backfill & degradation state. */
+    getTranscriptSearchStatus: (signal?: AbortSignal) =>
+      request<TranscriptSearchStatus>('/api/transcripts/search/status', signal ? { signal } : {}),
+
+    /** PA-323 (Epic PA-320): Trigger an incremental, full, or Codex/Opencode backfill reindex. */
+    reindexTranscripts: (mode: TranscriptSearchReindexMode = 'incremental', signal?: AbortSignal) =>
+      request<TranscriptSearchReindexResponse>('/api/transcripts/search/reindex', {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+        ...(signal ? { signal } : {}),
+      }),
   };
 }
 

@@ -67,6 +67,7 @@ export async function createTestHub(
     mdnsTransport?: () => Promise<MdnsTransport>;
     discoveryRefreshWaitMs?: number;
     notesSearchTimeoutMs?: number;
+    transcriptSearchTimeoutMs?: number;
     passkeyChallengeTtlMs?: number;
     deviceAuthTtlMs?: number;
     deviceAuthMaxPending?: number;
@@ -90,6 +91,9 @@ export async function createTestHub(
     ...(options.notesSearchTimeoutMs === undefined
       ? {}
       : { notesSearchTimeoutMs: options.notesSearchTimeoutMs }),
+    ...(options.transcriptSearchTimeoutMs === undefined
+      ? {}
+      : { transcriptSearchTimeoutMs: options.transcriptSearchTimeoutMs }),
     ...(options.passkeyChallengeTtlMs === undefined
       ? {}
       : { passkeyChallengeTtlMs: options.passkeyChallengeTtlMs }),

@@ -36,6 +36,18 @@ import {
   runFleetNotesSearch,
   searchHostWithVaultSubset,
 } from '../notes/search.js';
+import {
+  DEFAULT_FLEET_TRANSCRIPT_SEARCH_LIMIT,
+  HUB_MAX_CONCURRENT_TRANSCRIPT_SEARCHES,
+  HUB_MAX_TRANSCRIPT_SEARCHES_PER_HOST,
+  HUB_TRANSCRIPT_SEARCH_MAX_QUEUED,
+  HUB_TRANSCRIPT_SEARCH_WORKERS_PER_REQUEST,
+  HostTranscriptSearchUnsupportedError,
+  MAX_FLEET_TRANSCRIPT_SEARCH_LIMIT,
+  isSearchTranscriptsEraRejectionError,
+  isSearchTranscriptsUnsupportedError,
+  runFleetTranscriptSearch,
+} from '../transcripts/search.js';
 
 /**
  * PA-134 / PA-135: the Hub `/mcp` catalog — the Fleet agent's tools.
@@ -79,6 +91,11 @@ export interface FleetToolDeps {
    * dispatches (and in-flight dispatches never fail healthy search hosts).
    */
   readonly notesSearchLimiter?: DispatchLimiter;
+  /**
+   * PA-324: separate `DispatchLimiter` for chat transcript search fan-out,
+   * isolated from both `dispatch_*`/`wait` and Notes search slots.
+   */
+  readonly transcriptSearchLimiter?: DispatchLimiter;
   readonly latestRelease?: string | null;
   readonly pushRelay?: PushNotificationRelay;
   readonly templates?: TemplateStore;
@@ -95,6 +112,8 @@ export interface FleetToolDeps {
   readonly dispatchOriginFor?: (principalId: string) => McpDispatchOrigin | null;
   /** PA-196: override for the per-host Notes search short timeout (default 5s). */
   readonly notesSearchTimeoutMs?: number;
+  /** PA-324: override for the per-host chat transcript search short timeout (default 5s). */
+  readonly transcriptSearchTimeoutMs?: number;
   readonly log?: FastifyBaseLogger;
 }
 
@@ -255,6 +274,15 @@ export function createNotesSearchLimiter(): DispatchLimiter {
     maxPerHost: HUB_MAX_NOTES_SEARCHES_PER_HOST,
     maxQueued: HUB_NOTES_SEARCH_MAX_QUEUED,
     kindLabel: 'notes search',
+  });
+}
+
+export function createTranscriptSearchLimiter(): DispatchLimiter {
+  return new DispatchLimiter({
+    maxTotal: HUB_MAX_CONCURRENT_TRANSCRIPT_SEARCHES,
+    maxPerHost: HUB_MAX_TRANSCRIPT_SEARCHES_PER_HOST,
+    maxQueued: HUB_TRANSCRIPT_SEARCH_MAX_QUEUED,
+    kindLabel: 'chat transcript search',
   });
 }
 
@@ -425,6 +453,12 @@ const FORBIDDEN_NOTE_DICTATION_KEYS = new Set([
   'noteDictationCleanupMode',
 ]);
 
+/** PA-322: chat transcript search indexing mode and embedding age cap control whether private chat transcripts are sent to an external embedding endpoint, so MCP principals cannot change them. */
+const FORBIDDEN_TRANSCRIPT_SEARCH_KEYS = new Set([
+  'transcriptSearchIndexMode',
+  'transcriptSearchEmbeddingMaxAgeDays',
+]);
+
 function rejectForbiddenPatchKeys(patch: Record<string, unknown>, toolName: string): void {
   for (const key of Object.keys(patch)) {
     if (FORBIDDEN_APPROVAL_KEYS.has(key)) {
@@ -445,6 +479,11 @@ function rejectForbiddenPatchKeys(patch: Record<string, unknown>, toolName: stri
     if (FORBIDDEN_NOTE_DICTATION_KEYS.has(key)) {
       throw new Error(
         `Refusing: ${key} cannot be changed through ${toolName}. Configure note dictation from the Settings page.`,
+      );
+    }
+    if (FORBIDDEN_TRANSCRIPT_SEARCH_KEYS.has(key)) {
+      throw new Error(
+        `Refusing: ${key} cannot be changed through ${toolName}. Configure chat transcript search from the Settings page.`,
       );
     }
   }
@@ -1408,6 +1447,213 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
               throw err;
             }
           });
+        },
+      });
+      return {
+        ...res,
+        notice: FENCE_NOTICE,
+      };
+    },
+  },
+  {
+    name: 'fleet_search_transcripts',
+    title: 'Search chat transcripts across machines',
+    description:
+      'Read-only search across previous coding-agent sessions (claude, agy, codex, opencode, pi) and Pocket Agent ' +
+      'chats on every allowed host behind this Hub (fans out to each host’s search_transcripts, merges normalized ' +
+      '[0,1] scores or recency with fair per-host floor/ceil caps so one busy host cannot crowd out smaller hosts, ' +
+      'and returns host, safe ids, plus <<<HOST …>>>-fenced title, snippet, toolSummary, cwd, workspaceLabel, ' +
+      'plannerWorkspaceName, and Hub-origin deepLink). A host without chat transcript search is reported under ' +
+      'unsupported rather than errors; one dead host never fails the call. Strictly read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 2000,
+          description: 'Natural-language or keyword search query across coding-agent and Pocket Agent transcripts.',
+        },
+        hosts: {
+          type: 'array',
+          items: hostArg,
+          maxItems: 50,
+          description: 'Optional subset of host ids from list_hosts; omit to search every enabled host.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['all', 'coding', 'planner'],
+          description: 'Optional source kind filter: "all" (default), "coding", or "planner".',
+        },
+        agents: {
+          type: 'array',
+          items: { type: 'string', minLength: 1, maxLength: 120 },
+          maxItems: 20,
+          description:
+            'Optional subset of agent ids to filter by (e.g. ["claude", "codex", "agy", "opencode", "pi", "planner"]).',
+        },
+        cwd: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 2048,
+          description: 'Optional project folder path filter applied on searched hosts.',
+        },
+        plannerWorkspaceId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200,
+          description: 'Optional Pocket Agent workspace id filter.',
+        },
+        dateFrom: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional inclusive start timestamp in epoch milliseconds.',
+        },
+        dateTo: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional inclusive end timestamp in epoch milliseconds.',
+        },
+        sort: {
+          type: 'string',
+          enum: ['relevance', 'recent'],
+          description: 'Sort order: "relevance" (default) or "recent" (newest first).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_FLEET_TRANSCRIPT_SEARCH_LIMIT,
+          description: `Maximum total merged hits across hosts (default ${DEFAULT_FLEET_TRANSCRIPT_SEARCH_LIMIT}, max ${MAX_FLEET_TRANSCRIPT_SEARCH_LIMIT}).`,
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    targetOf: (args) =>
+      Array.isArray(args.hosts) && args.hosts.length > 0 ? args.hosts.map(String).join(',') : null,
+    async handler(deps, ctx, args) {
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      if (!query) throw new Error('Enter a non-empty search query.');
+      const hosts = Array.isArray(args.hosts)
+        ? args.hosts.map((h) => String(h ?? '').trim()).filter((h) => h.length > 0)
+        : undefined;
+      const kind =
+        args.kind === 'all' || args.kind === 'coding' || args.kind === 'planner'
+          ? args.kind
+          : undefined;
+      const agents = Array.isArray(args.agents)
+        ? args.agents.map((a) => String(a ?? '').trim()).filter((a) => a.length > 0)
+        : undefined;
+      const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
+      const plannerWorkspaceId =
+        typeof args.plannerWorkspaceId === 'string' && args.plannerWorkspaceId.trim()
+          ? args.plannerWorkspaceId.trim()
+          : undefined;
+      const dateFrom =
+        typeof args.dateFrom === 'number' && Number.isInteger(args.dateFrom) && args.dateFrom >= 0
+          ? args.dateFrom
+          : undefined;
+      const dateTo =
+        typeof args.dateTo === 'number' && Number.isInteger(args.dateTo) && args.dateTo >= 0
+          ? args.dateTo
+          : undefined;
+      const sort = args.sort === 'recent' ? 'recent' : 'relevance';
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(MAX_FLEET_TRANSCRIPT_SEARCH_LIMIT, Math.floor(args.limit)))
+          : DEFAULT_FLEET_TRANSCRIPT_SEARCH_LIMIT;
+
+      const searchLimiter = deps.transcriptSearchLimiter ?? deps.limiter;
+      const res = await runFleetTranscriptSearch({
+        registry: deps.registry,
+        limiter: searchLimiter,
+        query,
+        ...(hosts && hosts.length > 0 ? { hosts } : {}),
+        ...(kind ? { kind } : {}),
+        ...(agents && agents.length > 0 ? { agents } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(plannerWorkspaceId ? { plannerWorkspaceId } : {}),
+        ...(dateFrom !== undefined ? { dateFrom } : {}),
+        ...(dateTo !== undefined ? { dateTo } : {}),
+        includeHidden: false,
+        sort,
+        groupByChat: true,
+        limit,
+        timeoutMs: deps.transcriptSearchTimeoutMs,
+        maxConcurrency: Math.min(HUB_TRANSCRIPT_SEARCH_WORKERS_PER_REQUEST, searchLimiter.maxTotal),
+        signal: ctx.signal,
+        fenceHostFields: true,
+        searchHost: async (row, params, signal, timeoutMs) => {
+          let target: BackendTarget;
+          try {
+            target = await targetFor(deps, row.id);
+          } catch (err) {
+            const msg = errorText(err);
+            if (/has no MCP server|predates PA-118/i.test(msg)) {
+              throw new HostTranscriptSearchUnsupportedError(msg);
+            }
+            throw err;
+          }
+          // Standalone `/mcp` `search_transcripts` caps per-host limit at 30.
+          const backendLimit = Math.max(1, Math.min(30, params.limit));
+          const callArgs: Record<string, unknown> = {
+            query: params.query,
+            ...(params.kind !== undefined ? { kind: params.kind } : {}),
+            ...(params.agents !== undefined ? { agents: [...params.agents] } : {}),
+            ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+            ...(params.plannerWorkspaceId !== undefined
+              ? { plannerWorkspaceId: params.plannerWorkspaceId }
+              : {}),
+            ...(params.dateFrom !== undefined ? { dateFrom: params.dateFrom } : {}),
+            ...(params.dateTo !== undefined ? { dateTo: params.dateTo } : {}),
+            sort: params.sort,
+            limit: backendLimit,
+          };
+          const hadCachedVerdict = deps.client.hasCachedVerdict(target.hostId);
+          const invoke = () =>
+            deps.client.call(target, 'search_transcripts', callArgs, {
+              depth: ctx.depth,
+              signal,
+              timeoutMs,
+            });
+          let payload: Record<string, unknown>;
+          try {
+            payload = await invoke();
+          } catch (firstErr) {
+            // Read-only stale-verdict recovery: if a cached era verdict caused a
+            // protocol/era rejection (e.g. -32601 after a backend downgrade or
+            // restart), `BackendMcpClient.call` just cleared that verdict. Retry
+            // once with a fresh probe before classifying as `unsupported`.
+            let err: unknown = firstErr;
+            if (
+              hadCachedVerdict &&
+              isSearchTranscriptsEraRejectionError(firstErr) &&
+              !signal.aborted
+            ) {
+              try {
+                payload = await invoke();
+                err = null;
+              } catch (retryErr) {
+                err = retryErr;
+              }
+            }
+            if (err !== null) {
+              if (isSearchTranscriptsUnsupportedError(err)) {
+                throw new HostTranscriptSearchUnsupportedError(
+                  `${row.label} does not support chat transcript search (upgrade host).`,
+                );
+              }
+              throw err;
+            }
+            payload = payload!;
+          }
+          if (!Array.isArray(payload.hits)) {
+            throw new HostTranscriptSearchUnsupportedError(
+              `${row.label} returned an unexpected chat transcript search payload (upgrade host).`,
+            );
+          }
+          return payload;
         },
       });
       return {

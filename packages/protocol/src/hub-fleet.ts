@@ -72,6 +72,8 @@ export const HUB_FLEET_TOOL_NAMES = [
   'fleet_usage',
   // PA-196 (Notes 9): read-only fleet-wide Notes search across hosts
   'fleet_search_notes',
+  // PA-325 (Epic PA-320): read-only fleet-wide chat transcript search across hosts
+  'fleet_search_transcripts',
   // PA-135 Tier 2: config changes (gated, audited, admin-scoped token)
   'create_webhook',
   'update_webhook',
@@ -271,6 +273,7 @@ export const HUB_FLEET_TOOL_SCOPES: Readonly<Record<HubFleetToolName, HubMcpScop
   fleet_attention: 'read',
   fleet_usage: 'read',
   fleet_search_notes: 'read',
+  fleet_search_transcripts: 'read',
   create_webhook: 'admin',
   update_webhook: 'admin',
   update_cron_job: 'admin',

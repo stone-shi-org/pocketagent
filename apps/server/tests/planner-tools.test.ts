@@ -85,6 +85,7 @@ function depsFor(
       | 'docWorkspaces'
       | 'docWorkspaceId'
       | 'plannerChatId'
+      | 'transcriptSearch'
     >
   >,
 ): PlannerToolDeps {
@@ -104,11 +105,13 @@ function depsFor(
     webhooks,
     cron,
     docWorkspaces,
+    transcriptSearch,
   } = t.context;
   return {
     workspaces,
     plannerWorkspaces,
     docWorkspaces,
+    transcriptSearch,
     sessions,
     resumingSessionFor: (id) => t.context.durableTurns.resumingSessionFor(id),
     worktrees,
@@ -192,6 +195,7 @@ describe('PLANNER_TOOLS catalog', () => {
         'render_ink_page',
         'search_stickers',
         'search_documents',
+        'search_transcripts',
         'sheet_check',
         'sheet_find',
         'sheet_info',

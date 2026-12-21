@@ -3,6 +3,7 @@ import {
   HubAgentSummaryResponse,
   HubDiscoveryResponse,
   HubNotesSearchResponse,
+  HubTranscriptSearchResponse,
   MarkHubAgentBuildsSeenResponse,
   PushStatusResponse,
   HubHostListResponse,
@@ -10,6 +11,7 @@ import {
   InstantiateHubTemplateResponse,
   type CreateHubTemplateRequest,
   type HubNotesSearchRequest,
+  type HubTranscriptSearchRequestInput,
   type HubTemplate,
   type InstantiateHubTemplateRequest,
   type MarkHubAgentBuildsSeenRequest,
@@ -322,6 +324,33 @@ export async function searchHubNotes(
   const parsed = HubNotesSearchResponse.safeParse(raw);
   if (!parsed.success) {
     throw new ApiError('The Hub returned an unexpected Notes search response.', 502, 'bad_response');
+  }
+  return parsed.data;
+}
+
+// ---- PA-324 (Epic PA-320): Hub chat transcript search across machines ---------
+
+/**
+ * Search coding-agent and Pocket Agent chat transcripts across all enabled
+ * bound hosts behind this Hub (`POST /api/hub/transcripts/search`).
+ * Uses the browser's Hub session cookie; one dead or older host never fails the call.
+ */
+export async function searchHubTranscripts(
+  body: HubTranscriptSearchRequestInput,
+  signal?: AbortSignal,
+): Promise<HubTranscriptSearchResponse> {
+  const raw = await hubRequest<unknown>('/api/hub/transcripts/search', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+  const parsed = HubTranscriptSearchResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError(
+      'The Hub returned an unexpected chat transcript search response.',
+      502,
+      'bad_response',
+    );
   }
   return parsed.data;
 }

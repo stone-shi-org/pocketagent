@@ -190,6 +190,20 @@ for (const era of ['legacy', 'modern'] as Era[]) {
       }
     });
 
+    it('catalog-grep: chat transcript search tool is strictly read-only under read scope (PA-325)', async () => {
+      const { tools } = await client.listTools();
+      const transcriptTools = tools.filter((t) => /transcript/i.test(t.name));
+      expect(transcriptTools.map((t) => t.name)).toEqual(['fleet_search_transcripts']);
+      for (const tool of transcriptTools) {
+        expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
+        expect(HUB_FLEET_TOOL_SCOPES[tool.name as keyof typeof HUB_FLEET_TOOL_SCOPES], tool.name).toBe('read');
+        expect(tool._meta?.[MCP_APPROVAL_SCOPE_ARG_META_KEY], tool.name).toBeUndefined();
+        const schemaStr = JSON.stringify(tool.inputSchema);
+        expect(schemaStr).not.toContain('includeHidden');
+      }
+      expect(BACKEND_TOOL_ALLOWLIST.has('search_transcripts')).toBe(true);
+    });
+
     it('lists both hosts as ready to dispatch to', async () => {
       const res = await callHub(client, 'list_hosts');
       expect(res.data.hosts.map((h: { id: string; dispatch: string }) => [h.id, h.dispatch])).toEqual([
@@ -714,6 +728,20 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     });
     expect(badNoteDictationCleanupMode.isError).toBe(true);
     expect(badNoteDictationCleanupMode.text).toContain('noteDictationCleanupMode');
+
+    const badTranscriptSearchMode = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { transcriptSearchIndexMode: 'embeddings' },
+    });
+    expect(badTranscriptSearchMode.isError).toBe(true);
+    expect(badTranscriptSearchMode.text).toContain('transcriptSearchIndexMode');
+
+    const badTranscriptSearchMaxAge = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { transcriptSearchEmbeddingMaxAgeDays: 90 },
+    });
+    expect(badTranscriptSearchMaxAge.isError).toBe(true);
+    expect(badTranscriptSearchMaxAge.text).toContain('transcriptSearchEmbeddingMaxAgeDays');
 
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',

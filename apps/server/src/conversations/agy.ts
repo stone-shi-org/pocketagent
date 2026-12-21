@@ -3,6 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { AgentEvent } from '@pocketagent/protocol';
+import {
+  sliceEventsForWindow,
+  type HistoryWindowOptions,
+} from '../transcript-search/chunker.js';
 
 /**
  * Reading agy's own on-disk conversation transcripts.
@@ -121,14 +125,90 @@ export class AgyTranscriptStore {
   }
 
   /**
+   * Resolves the local `transcript.jsonl` mirror path for one agy conversation,
+   * returning `null` if the id is malformed.
+   */
+  transcriptPathFor(conversationId: string): string | null {
+    if (
+      !conversationId ||
+      conversationId.includes('/') ||
+      conversationId.includes('\\') ||
+      conversationId.includes('\0') ||
+      conversationId === '.' ||
+      conversationId === '..'
+    ) {
+      return null;
+    }
+    return path.join(this.brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  }
+
+  /**
+   * Reads the full agy transcript file for derived search indexing (not capped
+   * to the 400-event display tail), returning file stat metadata + per-event
+   * timestamps when present on records.
+   */
+  async readTranscriptForIndex(conversationId: string): Promise<{
+    file: string;
+    mtimeMs: number;
+    size: number;
+    events: AgentEvent[];
+    eventTimestampsByIndex: Map<number, number>;
+  } | null> {
+    const file = this.transcriptPathFor(conversationId);
+    if (!file) return null;
+
+    let text: string;
+    let mtimeMs: number;
+    let size: number;
+    try {
+      const stat = await fs.stat(file);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_TRANSCRIPT_BYTES) return null;
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
+      text = await fs.readFile(file, 'utf8');
+    } catch {
+      return null;
+    }
+
+    const events: AgentEvent[] = [];
+    const eventTimestampsByIndex = new Map<number, number>();
+    let index = 0;
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      let record: unknown;
+      try {
+        record = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      const event = agyTranscriptRecordToEvent(record, conversationId, index++);
+      if (event) {
+        const evIdx = events.length;
+        events.push(event);
+        const r = record as Record<string, unknown>;
+        const rawTs = r.timestamp ?? r.createdAt ?? r.created_at;
+        const ts = parseAgyTimestampMs(rawTs);
+        if (ts !== null) eventTimestampsByIndex.set(evIdx, ts);
+      }
+    }
+
+    return { file, mtimeMs, size, events, eventTimestampsByIndex };
+  }
+
+  /**
    * The messages of an agy conversation, as the events the UI already
    * renders. Mirrors `ConversationStore.history()`'s contract exactly (same
    * default cap, same "tail is what matters" trim, `[]` rather than a throw
    * for anything missing or malformed) so `routes/sessions.ts` can pick
    * between the two purely on which agent a session belongs to.
    */
-  async history(conversationId: string, maxEvents = 400): Promise<AgentEvent[]> {
-    const file = path.join(this.brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  async history(
+    conversationId: string,
+    optsOrMaxEvents: number | HistoryWindowOptions = 400,
+  ): Promise<AgentEvent[]> {
+    const file = this.transcriptPathFor(conversationId);
+    if (!file) return [];
 
     let text: string;
     try {
@@ -155,7 +235,7 @@ export class AgyTranscriptStore {
       if (event) events.push(event);
     }
 
-    return events.length > maxEvents ? events.slice(-maxEvents) : events;
+    return sliceEventsForWindow(events, optsOrMaxEvents);
   }
 }
 
@@ -326,4 +406,15 @@ export function parsePbtxtTitle(raw: string): string | null {
 
   const decoded = Buffer.from(bytes).toString('utf8').trim();
   return decoded || null;
+}
+
+function parseAgyTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 100_000_000_000 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+  }
+  return null;
 }

@@ -50,6 +50,7 @@ interface Props {
   onHubAgentsDashboard?: () => void;
   onHubTemplates: () => void;
   onHubNotesSearch: () => void;
+  onHubChatsSearch?: () => void;
   onOpenHost: (hostId: string) => void;
   /** Minimizes/docks the floating panel into the HostRail (Hub) or TabBar (standalone). */
   onMinimize: () => void;
@@ -167,6 +168,7 @@ export function FloatingSidebarPanel({
   onHubAgentsDashboard,
   onHubTemplates,
   onHubNotesSearch,
+  onHubChatsSearch,
   onOpenHost,
   onMinimize,
   initialIdle = false,
@@ -547,7 +549,8 @@ export function FloatingSidebarPanel({
                   route.name !== 'hub-agents' &&
                   route.name !== 'hub-templates' &&
                   route.name !== 'hub-template' &&
-                  route.name !== 'hub-notes-search'
+                  route.name !== 'hub-notes-search' &&
+                  route.name !== 'hub-chats-search'
                     ? ' active'
                     : ''
                 }`}
@@ -584,6 +587,16 @@ export function FloatingSidebarPanel({
                 <Icon name="search" size={14} />
                 <span className="floating-sidebar-row-title">Search notes</span>
               </button>
+              {onHubChatsSearch && (
+                <button
+                  type="button"
+                  className={`floating-sidebar-row${route.name === 'hub-chats-search' ? ' active' : ''}`}
+                  onClick={onHubChatsSearch}
+                >
+                  <Icon name="search" size={14} />
+                  <span className="floating-sidebar-row-title">Search chats</span>
+                </button>
+              )}
             </div>
           </div>
           {hosts.length > 0 && (

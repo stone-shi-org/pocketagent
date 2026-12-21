@@ -75,6 +75,7 @@ import type { PromptAutocompleteService } from './prompt-history/autocomplete.js
 import type { NoteAutocompleteService } from './notes/autocomplete.js';
 import type { AutocompleteMetricsStore } from './prompt-history/metrics-store.js';
 import type { CiBuildWatchService } from './ci/index.js';
+import type { TranscriptSearchService } from './transcript-search/index.js';
 import type { ExecutableLookupOptions } from './agents/registry.js';
 import type { HostProfileCapabilities } from './capabilities/host-profile.js';
 
@@ -229,6 +230,8 @@ export interface PocketContext {
   autocompleteMetrics: AutocompleteMetricsStore;
   /** PA-259: Agent build watch — encrypted CI server connections, push detector, and Bamboo tracker. */
   ci: CiBuildWatchService;
+  /** PA-321 (Epic PA-320): Derived FTS5 chat transcript search across coding agents & Pocket Agents. */
+  transcriptSearch: TranscriptSearchService;
   /** Frontend crash & unhandled error logs collected from browser clients. */
   clientErrors: ClientErrorStore;
   /**

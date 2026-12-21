@@ -40,6 +40,7 @@ import {
   type UserPromptEvent,
 } from '@pocketagent/protocol';
 import type { PageWatchService } from '../page-watch/service.js';
+import type { TranscriptSearchService } from '../transcript-search/index.js';
 import type { ActiveTurnOrigin, Db } from '../db/index.js';
 import {
   claimPlannerMailboxRows,
@@ -1286,6 +1287,8 @@ export class PlannerChatService {
 
   /** Browser Context & Audio Bridge service (live CoderPad & audio tools + hint). */
   private pageWatch: PageWatchService | null = null;
+  /** PA-325 (Epic PA-320): Chat transcript search service for Pocket Agent `search_transcripts`. */
+  private transcriptSearch: TranscriptSearchService | null = null;
   private readonly turnAbortControllers = new Map<string, AbortController>();
   /** PA-121: per-chat correction of the token estimate — see `TokenCalibration`. */
   private readonly calibration = new TokenCalibration();
@@ -1954,6 +1957,11 @@ export class PlannerChatService {
     this.pageWatch = service;
   }
 
+  /** PA-325 (Epic PA-320): Attach the chat transcript search service for `search_transcripts`. */
+  attachTranscriptSearchService(service: TranscriptSearchService): void {
+    this.transcriptSearch = service;
+  }
+
   private wireBeforeDeliverCodingSubagent(): void {
     this.supervisor.setBeforeDeliverCodingSubagent(async (parentChatId, sessionId, outcome) => {
       if (this.epicOrchestrations?.isOrchestratorChat(parentChatId)) {
@@ -2127,6 +2135,46 @@ export class PlannerChatService {
       pendingSubagentsCount,
       ...(isItemPinned(this.opts.db, 'planner', chat.id) ? { pinned: true } : {}),
     };
+  }
+
+  /** PA-321: lifecycle listeners for derived transcript search indexing. */
+  private readonly chatTurnCompleteListeners = new Set<(chatId: string) => void>();
+  private readonly chatClearedListeners = new Set<(chatId: string) => void>();
+  private readonly chatDeletedListeners = new Set<(chatId: string) => void>();
+  private readonly chatTitleChangedListeners = new Set<(chatId: string) => void>();
+
+  onChatTurnComplete(listener: (chatId: string) => void): () => void {
+    this.chatTurnCompleteListeners.add(listener);
+    return () => this.chatTurnCompleteListeners.delete(listener);
+  }
+
+  onChatCleared(listener: (chatId: string) => void): () => void {
+    this.chatClearedListeners.add(listener);
+    return () => this.chatClearedListeners.delete(listener);
+  }
+
+  onChatDeleted(listener: (chatId: string) => void): () => void {
+    this.chatDeletedListeners.add(listener);
+    return () => this.chatDeletedListeners.delete(listener);
+  }
+
+  onChatTitleChanged(listener: (chatId: string) => void): () => void {
+    this.chatTitleChangedListeners.add(listener);
+    return () => this.chatTitleChangedListeners.delete(listener);
+  }
+
+  private notifyChatLifecycle(
+    set: ReadonlySet<(chatId: string) => void>,
+    chatId: string,
+    label: string,
+  ): void {
+    for (const listener of [...set]) {
+      try {
+        listener(chatId);
+      } catch (err) {
+        this.opts.logger?.warn({ err, chatId }, `planner chat ${label} listener threw`);
+      }
+    }
   }
 
   /** PA-165: title generations in flight — awaited by `settleAiTitles`. */
@@ -3023,6 +3071,7 @@ export class PlannerChatService {
   rename(id: string, title: string | null): PlannerChat {
     const chat = this.requireChat(id);
     updatePlannerChat(this.opts.db, id, { title });
+    this.notifyChatLifecycle(this.chatTitleChangedListeners, id, 'title-changed');
     return { ...chat, title };
   }
 
@@ -3153,7 +3202,11 @@ export class PlannerChatService {
     );
     deleteChatReadMark(this.opts.db, 'planner', id);
     deletePinnedItem(this.opts.db, 'planner', id);
-    return deletePlannerChat(this.opts.db, id);
+    const deleted = deletePlannerChat(this.opts.db, id);
+    if (deleted) {
+      this.notifyChatLifecycle(this.chatDeletedListeners, id, 'deleted');
+    }
+    return deleted;
   }
 
   /**
@@ -3315,6 +3368,7 @@ export class PlannerChatService {
     updatePlannerChat(this.opts.db, chat.id, { lastActivityAt: clearedAt });
     // PA-165: an empty chat has nothing unread.
     markChatRead(this.opts.db, 'planner', chat.id, clearedAt);
+    this.notifyChatLifecycle(this.chatClearedListeners, chat.id, 'cleared');
   }
 
   /**
@@ -4832,6 +4886,7 @@ export class PlannerChatService {
     const turnOrigin = this.activeTurnOrigins.get(chat.id) ?? null;
     this.activeTurnOrigins.delete(chat.id);
     completePlannerTurnAndCommitMailbox(this.opts.db, chat.id, claimedTurnId);
+    this.notifyChatLifecycle(this.chatTurnCompleteListeners, chat.id, 'turn-complete');
     // Record outcome for `drainNext` so `ReviewLoopService.onOrchestratorTurnFinished`
     // fires AFTER `endTurn()` clears `activeTurns` (guaranteeing `isBusy(chat.id) === false`
     // before the webhook delivery settles).
@@ -6285,6 +6340,7 @@ export class PlannerChatService {
       // PA-165: a live transcript is reported by the page that is speaking
       // it, so whoever caused this activity heard it as it happened.
       markChatRead(this.opts.db, 'planner', chat.id, liveAt);
+      this.notifyChatLifecycle(this.chatTurnCompleteListeners, chat.id, 'turn-complete');
     });
   }
 
@@ -6464,6 +6520,7 @@ export class PlannerChatService {
       ...(this.opts.notesTasks ? { notesTasks: this.opts.notesTasks } : {}),
       ...(this.opts.noteAnnotations ? { noteAnnotations: this.opts.noteAnnotations } : {}),
       ...(this.pageWatch ? { pageWatch: this.pageWatch } : {}),
+      ...(this.transcriptSearch ? { transcriptSearch: this.transcriptSearch } : {}),
       ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
       ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
       ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),

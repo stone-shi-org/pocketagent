@@ -453,6 +453,7 @@ export class SessionManager {
   private readonly lastHumanPromptAtMap = new Map<string, number>();
   private readonly currentEffort = new Map<string, { set: boolean; value: string | null }>();
   private readonly sessionExitListeners = new Set<(sessionId: string) => void>();
+  private readonly sessionIdleListeners = new Set<(sessionId: string) => void>();
   private readonly sessionReactivatedListeners = new Set<(sessionId: string) => void>();
   /** PA-199 (Round 4 §2): boot-gate status provider so `rowToInfo` exposes `resuming` / `resumingReason`. */
   private resumingProvider: (sessionId: string) => { reason: string } | null = () => null;
@@ -2211,6 +2212,22 @@ export class SessionManager {
     return () => this.sessionExitListeners.delete(listener);
   }
 
+  /** PA-321: subscribe to a structured session entering idle (for derived transcript indexing). */
+  onSessionIdle(listener: (sessionId: string) => void): () => void {
+    this.sessionIdleListeners.add(listener);
+    return () => this.sessionIdleListeners.delete(listener);
+  }
+
+  private notifySessionIdle(sessionId: string): void {
+    for (const listener of this.sessionIdleListeners) {
+      try {
+        listener(sessionId);
+      } catch (err) {
+        this.opts.logger?.warn({ err, sessionId }, 'session-idle listener threw');
+      }
+    }
+  }
+
   /** PA-199 (Round 4 §1): subscribe to a session being reactivated in place with a fresh epoch. */
   onSessionReactivated(listener: (sessionId: string) => void): () => void {
     this.sessionReactivatedListeners.add(listener);
@@ -2710,6 +2727,7 @@ export class SessionManager {
         // PA-199 (Round 7 R7-5): coalesced microtask so `turn_complete`
         // finishes dispatching across all listeners before `RunQueue.pump()`.
         this.scheduleTreeIdle(session.spec.cwd);
+        this.notifySessionIdle(session.id);
       });
     }
     session.on('exit', () => {
@@ -4621,13 +4639,22 @@ export class SessionManager {
    * same "no history, still works" contract as every other transcript
    * source in this codebase.
    */
-  async codexHistory(threadId: string): Promise<AgentEvent[]> {
+  async codexHistory(
+    threadId: string,
+    opts?: { throwOnError?: boolean },
+  ): Promise<AgentEvent[]> {
     const server = this.getCodexServerForUsage();
-    if (!server) return [];
+    if (!server) {
+      if (opts?.throwOnError) {
+        throw new Error('Codex CLI is not available on this host.');
+      }
+      return [];
+    }
     try {
       const result = await server.sendRequest<{ thread?: { turns?: unknown } }>('thread/resume', { threadId });
       return codexHistoryEvents(result.thread?.turns ?? null);
-    } catch {
+    } catch (err) {
+      if (opts?.throwOnError) throw err;
       return [];
     }
   }
@@ -4640,9 +4667,17 @@ export class SessionManager {
    * confirmed to be scoped purely by session id — unlike `/event`'s SSE
    * stream, no `directory` query param is needed to get a real answer back.
    */
-  async opencodeHistory(sessionId: string): Promise<AgentEvent[]> {
+  async opencodeHistory(
+    sessionId: string,
+    opts?: { throwOnError?: boolean },
+  ): Promise<AgentEvent[]> {
     const server = this.getOpencodeServerForHistory();
-    if (!server) return [];
+    if (!server) {
+      if (opts?.throwOnError) {
+        throw new Error('Opencode CLI is not available on this host.');
+      }
+      return [];
+    }
     try {
       const path = server.isV2
         ? `/api/session/${sessionId}/message`
@@ -4650,7 +4685,8 @@ export class SessionManager {
       const query = server.isV2 ? { order: 'asc' } : undefined;
       const raw = await server.request<unknown>(path, { method: 'GET', query });
       return opencodeHistoryEvents(raw);
-    } catch {
+    } catch (err) {
+      if (opts?.throwOnError) throw err;
       return [];
     }
   }

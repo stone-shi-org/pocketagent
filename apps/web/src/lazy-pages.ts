@@ -148,3 +148,21 @@ export const HubAgentsDashboardPage = lazyWithRetry(
     })),
   'HubAgentsDashboardPage',
 );
+
+/** PA-323 (Epic PA-320): Standalone chat transcript search page (coding agents + Pocket Agents). */
+export const TranscriptSearchPage = lazyWithRetry(
+  () =>
+    import('./pages/TranscriptSearchPage.js').then((m) => ({
+      default: m.TranscriptSearchPage,
+    })),
+  'TranscriptSearchPage',
+);
+
+/** PA-324 (Epic PA-320): Hub cross-machine chat transcript search page — fetched only behind a Hub. */
+export const HubTranscriptSearchPage = lazyWithRetry(
+  () =>
+    import('./pages/HubTranscriptSearchPage.js').then((m) => ({
+      default: m.HubTranscriptSearchPage,
+    })),
+  'HubTranscriptSearchPage',
+);
