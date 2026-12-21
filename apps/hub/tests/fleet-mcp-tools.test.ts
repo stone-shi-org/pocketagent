@@ -715,6 +715,20 @@ describe('PA-135 Tier 2: gated, audited config changes with separate admin token
     expect(badNoteDictationCleanupMode.isError).toBe(true);
     expect(badNoteDictationCleanupMode.text).toContain('noteDictationCleanupMode');
 
+    const badTranscriptSearchMode = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { transcriptSearchIndexMode: 'embeddings' },
+    });
+    expect(badTranscriptSearchMode.isError).toBe(true);
+    expect(badTranscriptSearchMode.text).toContain('transcriptSearchIndexMode');
+
+    const badTranscriptSearchMaxAge = await callHub(client, 'update_planner_settings', {
+      host: 'mac01',
+      patch: { transcriptSearchEmbeddingMaxAgeDays: 90 },
+    });
+    expect(badTranscriptSearchMaxAge.isError).toBe(true);
+    expect(badTranscriptSearchMaxAge.text).toContain('transcriptSearchEmbeddingMaxAgeDays');
+
     const badWebhook = await callHub(client, 'update_webhook', {
       host: 'mac01',
       id: 'any-id',

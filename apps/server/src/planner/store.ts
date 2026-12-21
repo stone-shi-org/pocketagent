@@ -16,6 +16,7 @@ import type {
   PlannerProviderKind,
   PlannerStarterPrompt,
   SttStreamingMode,
+  TranscriptSearchIndexMode,
 } from '@pocketagent/protocol';
 import {
   ANTIGRAVITY_OAUTH_PROVIDER_DISCLOSURE,
@@ -33,6 +34,8 @@ import {
   PlannerStarterPromptList,
   PromptAttachment,
   PromptImage,
+  TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MAX_DAYS,
+  TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MIN_DAYS,
   defaultEndpointsForProviderKind,
   isApiKeyProviderKind,
   isAudioProviderKind,
@@ -43,6 +46,8 @@ export { isFixedEndpointProviderKind } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 import {
   PLANNER_PROVIDERS_KEY_MIGRATED_KEY,
+  TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY,
+  TRANSCRIPT_SEARCH_INDEX_MODE_KEY,
   readSetting,
   remapLegacyPlannerModelReferences,
   writeSetting,
@@ -2070,6 +2075,8 @@ export interface PlannerSettingsSnapshot {
   autocompleteContextLevel: AutocompleteContextLevel;
   noteAutocompleteMode: NoteAutocompleteMode;
   noteAutocompleteContextLevel: AutocompleteContextLevel;
+  transcriptSearchIndexMode: TranscriptSearchIndexMode;
+  transcriptSearchEmbeddingMaxAgeDays: number | null;
   starterPrompts: PlannerStarterPrompt[];
 }
 
@@ -2164,6 +2171,8 @@ export function readPlannerSettings(db: Db): PlannerSettingsSnapshot {
     autocompleteContextLevel: readPlannerAutocompleteContextLevel(db),
     noteAutocompleteMode: readPlannerNoteAutocompleteMode(db),
     noteAutocompleteContextLevel: readPlannerNoteAutocompleteContextLevel(db),
+    transcriptSearchIndexMode: readTranscriptSearchIndexMode(db),
+    transcriptSearchEmbeddingMaxAgeDays: readTranscriptSearchEmbeddingMaxAgeDays(db),
     starterPrompts:
       parseStarterPrompts(readSetting(db, PLANNER_STARTER_PROMPTS_KEY)) ?? [...DEFAULT_PLANNER_STARTER_PROMPTS],
   };
@@ -2394,6 +2403,48 @@ export function writePlannerNoteAutocompleteContextLevel(
   level: AutocompleteContextLevel,
 ): void {
   writeSetting(db, PLANNER_NOTE_AUTOCOMPLETE_CONTEXT_LEVEL_KEY, level);
+}
+
+/**
+ * PA-321 / PA-322: reads `transcriptSearchIndexMode` (`'off' | 'keyword' | 'embeddings'`),
+ * defaulting to `'keyword'` (100% local FTS5; zero external embedding calls).
+ */
+export function readTranscriptSearchIndexMode(db: Db): TranscriptSearchIndexMode {
+  const raw = readSetting(db, TRANSCRIPT_SEARCH_INDEX_MODE_KEY)?.trim();
+  if (raw === 'off' || raw === 'keyword' || raw === 'embeddings') return raw;
+  return 'keyword';
+}
+
+/** PA-321 / PA-322: persists `transcriptSearchIndexMode`. */
+export function writeTranscriptSearchIndexMode(db: Db, mode: TranscriptSearchIndexMode): void {
+  writeSetting(db, TRANSCRIPT_SEARCH_INDEX_MODE_KEY, mode);
+}
+
+/**
+ * PA-322: reads `transcriptSearchEmbeddingMaxAgeDays` (`null` = all history,
+ * or positive integer day cap in `[1, 3650]`).
+ */
+export function readTranscriptSearchEmbeddingMaxAgeDays(db: Db): number | null {
+  const raw = readSetting(db, TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY)?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MIN_DAYS ||
+    parsed > TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MAX_DAYS
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+/** PA-322: persists `transcriptSearchEmbeddingMaxAgeDays` (`null` clears the age cap). */
+export function writeTranscriptSearchEmbeddingMaxAgeDays(db: Db, days: number | null): void {
+  if (days === null) {
+    writeSetting(db, TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY, '');
+    return;
+  }
+  writeSetting(db, TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY, String(Math.round(days)));
 }
 
 /** PA-244: persists the last measured latency (ms) for the active autocomplete model. */

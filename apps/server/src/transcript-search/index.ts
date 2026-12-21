@@ -8,6 +8,7 @@ import {
   type TranscriptSearchExecutionMode,
   type TranscriptSearchHit,
   type TranscriptSearchIndexMode,
+  type TranscriptSearchMatchType,
   type TranscriptSearchReindexMode,
   type TranscriptSearchRequest,
   type TranscriptSearchResponse,
@@ -15,9 +16,6 @@ import {
   type TranscriptSourceKind,
 } from '@pocketagent/protocol';
 import {
-  readSetting,
-  TRANSCRIPT_SEARCH_INDEX_MODE_KEY,
-  writeSetting,
   type Db,
   type SessionRow,
   type TranscriptBackfillStatus,
@@ -31,11 +29,24 @@ import type { PiTranscriptStore } from '../conversations/pi.js';
 import { escapeSqlLikePrefix } from '../doc-workspaces/index.js';
 import { canonicalPathKey } from '../path-identity.js';
 import type { PlannerChatService } from '../planner/chats.js';
-import { resolveEmbeddingTarget } from '../planner/embeddings.js';
-import { normalizeBm25 } from '../planner/memory.js';
 import {
+  createEmbeddingClient,
+  resolveEmbeddingTarget,
+  type EmbeddingClient,
+} from '../planner/embeddings.js';
+import { cosineSimilarity, normalizeBm25 } from '../planner/memory.js';
+import {
+  encodeEmbedding,
   readPlannerChat,
   readPlannerChats,
+  readTranscriptSearchEmbeddingMaxAgeDays,
+  readTranscriptSearchIndexMode,
+} from '../planner/store.js';
+export {
+  readTranscriptSearchEmbeddingMaxAgeDays,
+  readTranscriptSearchIndexMode,
+  writeTranscriptSearchEmbeddingMaxAgeDays,
+  writeTranscriptSearchIndexMode,
 } from '../planner/store.js';
 import { readTranscriptEvents } from '../planner/transcript.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
@@ -48,26 +59,58 @@ import {
   type TranscriptChunkDraft,
 } from './chunker.js';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_BOOT_SWEEP_DELAY_MS = 1_500;
 const DEFAULT_PERIODIC_SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_BACKFILL_THROTTLE_MS = 250;
 const DEFAULT_BACKFILL_BATCH_LIMIT = 25;
 const DEFAULT_BACKFILL_CONTINUATION_DELAY_MS = 2_000;
 const MAX_BACKFILL_ERROR_CHARS = 240;
+const DEFAULT_EMBEDDING_BATCH_SIZE = 8;
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 45_000;
+const DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS = 5_000;
+const DEFAULT_EMBEDDING_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_500];
+const DEFAULT_REINDEX_EMBEDDING_WAIT_MS = 2_000;
+const MIN_SEMANTIC_COSINE = 0.15;
 
-/**
- * Reads the global `transcriptSearchIndexMode` setting (`'off' | 'keyword' | 'embeddings'`),
- * defaulting to `'keyword'` (local-only FTS5).
- */
-export function readTranscriptSearchIndexMode(db: Db): TranscriptSearchIndexMode {
-  const raw = readSetting(db, TRANSCRIPT_SEARCH_INDEX_MODE_KEY)?.trim();
-  if (raw === 'off' || raw === 'keyword' || raw === 'embeddings') return raw;
-  return 'keyword';
+function isRetryableEmbeddingError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  if (typeof status === 'number') {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return true;
 }
 
-/** Persists the global `transcriptSearchIndexMode` setting. */
-export function writeTranscriptSearchIndexMode(db: Db, mode: TranscriptSearchIndexMode): void {
-  writeSetting(db, TRANSCRIPT_SEARCH_INDEX_MODE_KEY, mode);
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function embeddingCutoffMs(maxAgeDays: number | null, nowMs: number): number | null {
+  if (maxAgeDays === null || !Number.isInteger(maxAgeDays) || maxAgeDays < 1) return null;
+  return Math.max(0, nowMs - maxAgeDays * DAY_MS);
+}
+
+function formatChunkEmbeddingInput(content: string, toolSummary: string): string {
+  if (!toolSummary || content.startsWith('Tools: ')) return content;
+  return `${content}\nTools: ${toolSummary}`;
 }
 
 /**
@@ -124,6 +167,18 @@ export interface TranscriptSearchServiceOptions {
   codexHistory?: (threadId: string) => Promise<AgentEvent[]>;
   /** Injectable test seam overriding `sessions.opencodeHistory`. */
   opencodeHistory?: (sessionId: string) => Promise<AgentEvent[]>;
+  /** Injectable custom fetch implementation for embedding requests (used in tests). */
+  llmFetch?: typeof fetch;
+  /** Number of unembedded chunks sent per batch request (default 8). */
+  embeddingBatchSize?: number;
+  /** Per-batch embedding timeout in milliseconds (default 45_000). */
+  embeddingTimeoutMs?: number;
+  /** Query-time embedding timeout in milliseconds before degrading to keyword-only (default 5_000). */
+  queryEmbeddingTimeoutMs?: number;
+  /** Retry backoff delays (ms) for transient batch embedding failures. */
+  embeddingRetryDelaysMs?: readonly number[];
+  /** Max bounded wait (ms) for background embeddings to settle inside `reindex()` (default 2_000). */
+  reindexEmbeddingWaitMs?: number;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
 }
@@ -152,7 +207,7 @@ interface UpsertSourceInput {
   forceRewriteChunks?: boolean;
 }
 
-interface RawSearchRow {
+interface SearchMetadataRow {
   chunk_id: number;
   source_key: string;
   ordinal: number;
@@ -160,7 +215,6 @@ interface RawSearchRow {
   event_id: string | null;
   title_snapshot: string;
   tool_summary: string;
-  content: string;
   turn_at: number | null;
   kind: TranscriptSourceKind;
   agent: string;
@@ -173,7 +227,15 @@ interface RawSearchRow {
   git_branch: string | null;
   last_turn_at: number | null;
   source_updated_at: number;
+}
+
+interface RawSearchRow extends SearchMetadataRow {
+  content: string;
   rank: number;
+}
+
+interface RawVectorRow extends SearchMetadataRow {
+  embedding: Buffer;
 }
 
 function clampScore(value: number): number {
@@ -273,6 +335,12 @@ export class TranscriptSearchService {
   private readonly isAgentBinaryAvailableFn: (agent: 'codex' | 'opencode') => boolean;
   private readonly codexHistoryFn: (threadId: string) => Promise<AgentEvent[]>;
   private readonly opencodeHistoryFn: (sessionId: string) => Promise<AgentEvent[]>;
+  private readonly llmFetch: typeof fetch | undefined;
+  private readonly embeddingBatchSize: number;
+  private readonly embeddingTimeoutMs: number;
+  private readonly queryEmbeddingTimeoutMs: number;
+  private readonly embeddingRetryDelaysMs: readonly number[];
+  private readonly reindexEmbeddingWaitMs: number;
   private readonly nowFn: () => number;
 
   private readonly unsubscribers: Array<() => void> = [];
@@ -282,10 +350,16 @@ export class TranscriptSearchService {
   private backfillTimer: ReturnType<typeof setTimeout> | null = null;
   private syncPromise: Promise<void> | null = null;
   private backfillPromise: Promise<void> | null = null;
+  private embeddingPromise: Promise<void> | null = null;
+  private embeddingPromiseGen = 0;
+  private embeddingGeneration = 0;
+  private embeddingAbortController: AbortController | null = null;
   private scanning = false;
   private backfillRunning = false;
+  private embeddingRunning = false;
   private lastScanError: string | null = null;
   private lastBackfillError: string | null = null;
+  private lastEmbeddingError: string | null = null;
   private stopped = false;
 
   constructor(opts: TranscriptSearchServiceOptions) {
@@ -315,6 +389,21 @@ export class TranscriptSearchService {
     this.opencodeHistoryFn =
       opts.opencodeHistory ??
       ((sessionId) => this.sessions.opencodeHistory(sessionId, { throwOnError: true }));
+    this.llmFetch = opts.llmFetch;
+    this.embeddingBatchSize = Math.max(1, opts.embeddingBatchSize ?? DEFAULT_EMBEDDING_BATCH_SIZE);
+    this.embeddingTimeoutMs = Math.max(1, opts.embeddingTimeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS);
+    this.queryEmbeddingTimeoutMs = Math.max(
+      1,
+      opts.queryEmbeddingTimeoutMs ??
+        Math.min(this.embeddingTimeoutMs, DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS),
+    );
+    this.embeddingRetryDelaysMs =
+      opts.embeddingRetryDelaysMs ?? (opts.llmFetch ? [] : DEFAULT_EMBEDDING_RETRY_DELAYS_MS);
+    this.reindexEmbeddingWaitMs = Math.max(
+      0,
+      opts.reindexEmbeddingWaitMs ??
+        Math.min(this.embeddingTimeoutMs, DEFAULT_REINDEX_EMBEDDING_WAIT_MS),
+    );
     this.nowFn = opts.now ?? (() => Date.now());
 
     this.attachHooks();
@@ -365,6 +454,9 @@ export class TranscriptSearchService {
         if (this.stopped || this.getIndexMode() === 'off') return;
         try {
           await fn();
+          if (this.enableBackgroundWorkers && !this.stopped && this.getIndexMode() === 'embeddings') {
+            void this.scheduleEmbeddingPass();
+          }
         } catch (err) {
           this.logger?.warn(
             { taskKey: key, err: sanitizeErrorMessage(err) },
@@ -400,6 +492,12 @@ export class TranscriptSearchService {
       if (this.stopped || this.getIndexMode() === 'off') return;
       void this.syncAll()
         .then(() => this.runBackfillPass())
+        .then(() => {
+          if (!this.stopped && this.getIndexMode() === 'embeddings') {
+            return this.scheduleEmbeddingPass();
+          }
+          return undefined;
+        })
         .catch((err) => {
           this.lastScanError = sanitizeErrorMessage(err);
           this.logger?.warn({ err: this.lastScanError }, 'transcript search boot sweep failed');
@@ -411,6 +509,12 @@ export class TranscriptSearchService {
       if (this.stopped || this.getIndexMode() === 'off') return;
       void this.syncAll()
         .then(() => this.runBackfillPass())
+        .then(() => {
+          if (!this.stopped && this.getIndexMode() === 'embeddings') {
+            return this.scheduleEmbeddingPass();
+          }
+          return undefined;
+        })
         .catch((err) => {
           this.lastScanError = sanitizeErrorMessage(err);
           this.logger?.warn({ err: this.lastScanError }, 'transcript search periodic sweep failed');
@@ -419,9 +523,10 @@ export class TranscriptSearchService {
     this.periodicTimer.unref?.();
   }
 
-  /** Stops all background timers and detaches session/chat listeners. */
+  /** Stops all background timers, aborts any in-flight embedding pass, and detaches listeners. */
   stop(): void {
     this.stopped = true;
+    this.cancelInFlightEmbeddingPass();
     if (this.bootTimer) {
       clearTimeout(this.bootTimer);
       this.bootTimer = null;
@@ -441,6 +546,83 @@ export class TranscriptSearchService {
 
   getIndexMode(): TranscriptSearchIndexMode {
     return readTranscriptSearchIndexMode(this.db);
+  }
+
+  getEmbeddingMaxAgeDays(): number | null {
+    return readTranscriptSearchEmbeddingMaxAgeDays(this.db);
+  }
+
+  private cancelInFlightEmbeddingPass(): void {
+    this.embeddingGeneration++;
+    if (this.embeddingAbortController) {
+      this.embeddingAbortController.abort();
+      this.embeddingAbortController = null;
+    }
+  }
+
+  /**
+   * PA-322: Called when the global `embeddingModelRowId` or embedding provider
+   * settings change in Settings (mirroring `DocWorkspaceService.onEmbeddingSettingsChanged()`).
+   * Cancels any in-flight pass for the previous model/endpoint and starts a fresh
+   * background embedding pass when `transcriptSearchIndexMode === 'embeddings'`.
+   */
+  onEmbeddingSettingsChanged(): void {
+    this.cancelInFlightEmbeddingPass();
+    this.lastEmbeddingError = null;
+    if (!this.stopped && this.db.open && this.getIndexMode() === 'embeddings') {
+      void this.scheduleEmbeddingPass();
+    }
+  }
+
+  /**
+   * PA-322: Called when `transcriptSearchIndexMode` or
+   * `transcriptSearchEmbeddingMaxAgeDays` is updated in Settings.
+   * - Switching to `'off'` or `'keyword'` immediately cancels any in-flight
+   *   embedding pass so zero further requests hit external endpoints.
+   * - Switching to `'embeddings'` (or changing the age cap / provider while in
+   *   `'embeddings'`) clears degraded errors and schedules background embedding.
+   */
+  onSearchSettingsChanged(change: {
+    prevMode: TranscriptSearchIndexMode;
+    nextMode: TranscriptSearchIndexMode;
+    maxAgeChanged?: boolean;
+    embeddingSettingsChanged?: boolean;
+  }): void {
+    if (change.nextMode === 'off') {
+      this.cancelInFlightEmbeddingPass();
+      this.lastEmbeddingError = null;
+      return;
+    }
+    if (change.nextMode === 'keyword') {
+      this.cancelInFlightEmbeddingPass();
+      this.lastEmbeddingError = null;
+      if (change.prevMode === 'off' && this.enableBackgroundWorkers && !this.stopped) {
+        void this.syncAll()
+          .then(() => this.runBackfillPass())
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    // nextMode === 'embeddings'
+    const shouldRestartEmbedding =
+      change.prevMode !== 'embeddings' ||
+      change.maxAgeChanged === true ||
+      change.embeddingSettingsChanged === true;
+    if (shouldRestartEmbedding) {
+      this.cancelInFlightEmbeddingPass();
+      this.lastEmbeddingError = null;
+    }
+    if (this.stopped || !this.db.open) return;
+
+    if (change.prevMode === 'off' && this.enableBackgroundWorkers) {
+      void this.syncAll()
+        .then(() => this.runBackfillPass())
+        .then(() => this.scheduleEmbeddingPass())
+        .catch(() => undefined);
+    } else if (shouldRestartEmbedding) {
+      void this.scheduleEmbeddingPass();
+    }
   }
 
   /** Called when workspace roots are added or removed so containment stays current immediately. */
@@ -705,14 +887,24 @@ export class TranscriptSearchService {
 
   /**
    * Explicit reindex entry point for `POST /api/transcripts/search/reindex`.
-   * - `'incremental'`: incremental file sweep + retry failed/pending Codex/Opencode backfill.
-   * - `'full'`: force re-chunk all file sources + re-queue Codex/Opencode backfill.
-   * - `'backfill'`: discover unindexed Codex/Opencode sessions + retry failed/pending backfill.
+   * - `'incremental'`: incremental file sweep + retry failed/pending Codex/Opencode backfill + retry/run embeddings if enabled.
+   * - `'full'`: force re-chunk all file sources + re-queue Codex/Opencode backfill + retry/run embeddings if enabled.
+   * - `'backfill'`: discover unindexed Codex/Opencode sessions + retry failed/pending backfill + run embeddings if enabled.
+   * - `'embeddings'`: clear degraded embedding state and retry/run the background embedding pass.
    */
   async reindex(mode: TranscriptSearchReindexMode = 'incremental'): Promise<TranscriptSearchStatus> {
     if (this.getIndexMode() === 'off') {
       return this.getStatus();
     }
+    if (mode === 'embeddings') {
+      this.lastEmbeddingError = null;
+      if (this.getIndexMode() === 'embeddings') {
+        await this.awaitBoundedEmbeddingPass();
+      }
+      return this.getStatus();
+    }
+
+    this.lastEmbeddingError = null;
     if (mode === 'backfill') {
       await this.pruneOutOfWorkspaceSources();
       await this.discoverCodexOpencodeBackfill({ retryFailed: true, forceAll: false });
@@ -724,7 +916,28 @@ export class TranscriptSearchService {
       await this.syncAll({ force: false, retryFailedBackfill: true });
       await this.runBackfillPass();
     }
+    if (this.getIndexMode() === 'embeddings') {
+      await this.awaitBoundedEmbeddingPass();
+    }
     return this.getStatus();
+  }
+
+  private async awaitBoundedEmbeddingPass(): Promise<void> {
+    const pass = this.scheduleEmbeddingPass();
+    const waitMs = this.reindexEmbeddingWaitMs;
+    if (waitMs <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        pass,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async sweepPlannerChats(opts: { force?: boolean } = {}): Promise<void> {
@@ -1406,6 +1619,9 @@ export class TranscriptSearchService {
           }, DEFAULT_BACKFILL_CONTINUATION_DELAY_MS);
           this.backfillTimer.unref?.();
         }
+        if (processedAny && this.getIndexMode() === 'embeddings') {
+          void this.scheduleEmbeddingPass();
+        }
       }
     })();
 
@@ -1546,9 +1762,329 @@ export class TranscriptSearchService {
     tx();
   }
 
+  // ---- PA-322: Background Batched Embedder & Hybrid Search -------------------
+
+  private resolveEmbeddingClient(opts?: {
+    timeoutMs?: number;
+    cancelSignal?: AbortSignal;
+  }): {
+    client: EmbeddingClient;
+    baseUrl: string;
+    modelId: string;
+    providerLabel: string | null;
+  } | null {
+    const target = resolveEmbeddingTarget(this.db, this.settingsEncKey);
+    if (!target || target.keyError) {
+      return null;
+    }
+
+    const baseFetch = this.llmFetch ?? fetch;
+    const timeoutMs = opts?.timeoutMs ?? this.embeddingTimeoutMs;
+    const cancelSignal = opts?.cancelSignal;
+
+    // Wrap fetch whenever a custom llmFetch or cancellation signal is present so
+    // hung mock fetches deterministically time out and mode switches ('embeddings' -> 'off')
+    // abort immediately without leaking timers or unhandled rejections.
+    const wrappedFetch: typeof fetch | undefined =
+      this.llmFetch || cancelSignal
+        ? async (input, init) => {
+            if (cancelSignal?.aborted) {
+              throw new Error('Embedding request cancelled');
+            }
+            const signals: AbortSignal[] = [];
+            if (init?.signal) signals.push(init.signal);
+            if (cancelSignal) signals.push(cancelSignal);
+            const combinedSignal =
+              signals.length === 2
+                ? AbortSignal.any(signals)
+                : signals.length === 1
+                  ? signals[0]
+                  : undefined;
+
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            let onAbort: (() => void) | null = null;
+            try {
+              const fetchPromise = baseFetch(input, {
+                ...init,
+                ...(combinedSignal ? { signal: combinedSignal } : {}),
+              });
+              const racers: Promise<Response>[] = [fetchPromise];
+              if (this.llmFetch && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+                racers.push(
+                  new Promise<Response>((_, reject) => {
+                    timer = setTimeout(
+                      () => reject(new Error(`Embedding request timed out after ${timeoutMs}ms`)),
+                      timeoutMs,
+                    );
+                    timer.unref?.();
+                  }),
+                );
+              }
+              if (cancelSignal) {
+                racers.push(
+                  new Promise<Response>((_, reject) => {
+                    onAbort = () => reject(new Error('Embedding request cancelled'));
+                    cancelSignal.addEventListener('abort', onAbort, { once: true });
+                  }),
+                );
+              }
+              if (racers.length > 1) {
+                void fetchPromise.catch(() => undefined);
+              }
+              return await Promise.race(racers);
+            } finally {
+              if (timer) clearTimeout(timer);
+              if (cancelSignal && onAbort) {
+                cancelSignal.removeEventListener('abort', onAbort);
+              }
+            }
+          }
+        : undefined;
+
+    return {
+      client: createEmbeddingClient(target, {
+        ...(wrappedFetch ? { fetchImpl: wrappedFetch } : {}),
+      }),
+      baseUrl: target.baseUrl,
+      modelId: target.modelId,
+      providerLabel: target.providerLabel,
+    };
+  }
+
+  /**
+   * Schedules a bounded, batched background pass to embed any eligible unembedded
+   * chunks (newest conversations first) under the configured embedding model.
+   *
+   * Strict privacy guard: returns immediately with zero HTTP calls when
+   * `transcriptSearchIndexMode` is `'off'` or `'keyword'`.
+   */
+  scheduleEmbeddingPass(): Promise<void> {
+    if (this.stopped || !this.db.open || this.getIndexMode() !== 'embeddings') {
+      return Promise.resolve();
+    }
+    const activeGen = this.embeddingGeneration;
+    if (this.embeddingPromise && this.embeddingPromiseGen === activeGen) {
+      return this.embeddingPromise;
+    }
+
+    const prev = this.embeddingPromise;
+    const controller = new AbortController();
+    this.embeddingAbortController = controller;
+    this.embeddingPromiseGen = activeGen;
+
+    const run = (async () => {
+      if (prev) {
+        await prev.catch(() => undefined);
+      }
+      if (
+        this.stopped ||
+        controller.signal.aborted ||
+        activeGen !== this.embeddingGeneration ||
+        !this.db.open ||
+        this.getIndexMode() !== 'embeddings'
+      ) {
+        return;
+      }
+      await this.runEmbeddingLoop(activeGen, controller.signal);
+    })().finally(() => {
+      if (this.embeddingPromise === run) {
+        this.embeddingPromise = null;
+      }
+      if (this.embeddingAbortController === controller) {
+        this.embeddingAbortController = null;
+      }
+    });
+
+    this.embeddingPromise = run;
+    return run;
+  }
+
+  /** Runs (or joins) the active embedding pass until all eligible chunks are embedded or an error degrades it. */
+  async runEmbeddingPass(): Promise<void> {
+    await this.scheduleEmbeddingPass();
+  }
+
+  private async runEmbeddingLoop(gen: number, signal: AbortSignal): Promise<void> {
+    this.embeddingRunning = true;
+    try {
+      while (
+        !this.stopped &&
+        !signal.aborted &&
+        gen === this.embeddingGeneration &&
+        this.db.open
+      ) {
+        // Strict privacy guard: never contact any embedding endpoint in 'off' or 'keyword' mode.
+        if (this.getIndexMode() !== 'embeddings') {
+          break;
+        }
+
+        const embedCfg = this.resolveEmbeddingClient({
+          timeoutMs: this.embeddingTimeoutMs,
+          cancelSignal: signal,
+        });
+        if (!embedCfg) {
+          break;
+        }
+
+        const maxAgeDays = this.getEmbeddingMaxAgeDays();
+        const cutoffMs = embeddingCutoffMs(maxAgeDays, this.nowFn());
+        const queryParams: Array<string | number> = [embedCfg.modelId];
+        const ageSql =
+          cutoffMs !== null
+            ? 'AND COALESCE(c.turn_at, s.last_turn_at, s.updated_at) >= ?'
+            : '';
+        if (cutoffMs !== null) {
+          queryParams.push(cutoffMs);
+        }
+        queryParams.push(this.embeddingBatchSize);
+
+        // Prioritize newest conversations first so recent chats become semantically searchable right away.
+        const pending = this.db
+          .prepare(
+            `SELECT
+               c.chunk_sha256,
+               c.content,
+               c.tool_summary,
+               MAX(COALESCE(s.last_turn_at, s.updated_at)) AS conv_recency,
+               MAX(COALESCE(c.turn_at, s.last_turn_at, s.updated_at)) AS chunk_recency
+             FROM transcript_chunks c
+             JOIN transcript_sources s ON s.source_key = c.source_key
+             LEFT JOIN transcript_chunk_embeddings e
+               ON e.chunk_sha256 = c.chunk_sha256 AND e.embedding_model = ?
+             WHERE e.chunk_sha256 IS NULL
+               AND s.agent != 'shell'
+               ${ageSql}
+             GROUP BY c.chunk_sha256
+             ORDER BY conv_recency DESC, chunk_recency DESC, MIN(c.ordinal) ASC
+             LIMIT ?`,
+          )
+          .all(...queryParams) as Array<{
+          chunk_sha256: string;
+          content: string;
+          tool_summary: string;
+        }>;
+
+        if (pending.length === 0) {
+          this.lastEmbeddingError = null;
+          break;
+        }
+
+        const inputs = pending.map((p) => formatChunkEmbeddingInput(p.content, p.tool_summary));
+        let vectors: number[][] | null = null;
+        let lastErrMsg = '';
+        let cancelled = false;
+
+        for (let attempt = 0; attempt <= this.embeddingRetryDelaysMs.length; attempt++) {
+          if (
+            this.stopped ||
+            signal.aborted ||
+            gen !== this.embeddingGeneration ||
+            !this.db.open ||
+            this.getIndexMode() !== 'embeddings'
+          ) {
+            cancelled = true;
+            break;
+          }
+
+          try {
+            const res = await embedCfg.client.embed(embedCfg.modelId, inputs, {
+              timeoutMs: this.embeddingTimeoutMs,
+            });
+            vectors = res.embeddings;
+            break;
+          } catch (err) {
+            if (
+              this.stopped ||
+              signal.aborted ||
+              gen !== this.embeddingGeneration ||
+              !this.db.open ||
+              this.getIndexMode() !== 'embeddings'
+            ) {
+              cancelled = true;
+              break;
+            }
+            lastErrMsg = sanitizeErrorMessage(err);
+            const delayMs = this.embeddingRetryDelaysMs[attempt];
+            if (delayMs === undefined || !isRetryableEmbeddingError(err)) {
+              break;
+            }
+            this.logger?.warn(
+              { attempt: attempt + 1, delayMs, batchSize: pending.length, err: lastErrMsg },
+              'transcript search embedding batch failed transiently; retrying',
+            );
+            const slept = await sleepAbortable(delayMs, signal);
+            if (
+              !slept ||
+              this.stopped ||
+              gen !== this.embeddingGeneration ||
+              !this.db.open ||
+              this.getIndexMode() !== 'embeddings'
+            ) {
+              cancelled = true;
+              break;
+            }
+          }
+        }
+
+        if (cancelled) {
+          break;
+        }
+
+        if (!vectors) {
+          this.lastEmbeddingError = lastErrMsg || 'Embedding batch failed';
+          this.logger?.warn(
+            { batchSize: pending.length, err: this.lastEmbeddingError },
+            'transcript search embedding batch failed; degrading to keyword search',
+          );
+          break;
+        }
+
+        if (
+          this.stopped ||
+          signal.aborted ||
+          gen !== this.embeddingGeneration ||
+          !this.db.open ||
+          this.getIndexMode() !== 'embeddings'
+        ) {
+          break;
+        }
+
+        const now = this.nowFn();
+        const saveTx = this.db.transaction(() => {
+          const stmt = this.db.prepare(
+            `INSERT INTO transcript_chunk_embeddings (
+               chunk_sha256, embedding_model, embedding, updated_at
+             ) VALUES (?, ?, ?, ?)
+             ON CONFLICT (chunk_sha256, embedding_model) DO UPDATE SET
+               embedding = excluded.embedding,
+               updated_at = excluded.updated_at`,
+          );
+          let saved = 0;
+          for (let i = 0; i < pending.length; i++) {
+            const item = pending[i]!;
+            const vec = vectors[i];
+            if (!vec || vec.length === 0) continue;
+            stmt.run(item.chunk_sha256, embedCfg.modelId, encodeEmbedding(vec), now);
+            saved++;
+          }
+          return saved;
+        });
+        const savedCount = saveTx();
+        if (savedCount === 0) {
+          this.lastEmbeddingError = 'Embedding endpoint returned empty vectors.';
+          break;
+        }
+        this.lastEmbeddingError = null;
+      }
+    } finally {
+      this.embeddingRunning = false;
+    }
+  }
+
   /** Returns live index health, counts, backfill progress, and embedding readiness. */
   getStatus(): TranscriptSearchStatus {
     const mode = this.getIndexMode();
+    const maxAgeDays = this.getEmbeddingMaxAgeDays();
     const counts = this.db
       .prepare(
         `SELECT
@@ -1576,12 +2112,15 @@ export class TranscriptSearchService {
 
     const target = resolveEmbeddingTarget(this.db, this.settingsEncKey);
     const embeddingConfigured = target !== null && target.keyError === null;
+    const embeddingProviderLabel = target?.providerLabel ?? null;
     const embeddingBaseUrl = target?.baseUrl ?? null;
     const embeddingModelId = target?.modelId ?? null;
 
+    // Strict privacy guard: never join `transcript_chunk_embeddings` when mode is 'off' or 'keyword'.
     let embeddedCount = 0;
-    if (embeddingModelId && counts.chunk_count > 0) {
-      const row = this.db
+    let pendingEmbeddings = 0;
+    if (mode === 'embeddings' && embeddingConfigured && embeddingModelId && counts.chunk_count > 0) {
+      const embRow = this.db
         .prepare(
           `SELECT COUNT(*) AS cnt
            FROM transcript_chunks c
@@ -1589,16 +2128,37 @@ export class TranscriptSearchService {
              ON e.chunk_sha256 = c.chunk_sha256 AND e.embedding_model = ?`,
         )
         .get(embeddingModelId) as { cnt: number };
-      embeddedCount = row.cnt;
-    }
-    const pendingEmbeddings =
-      mode === 'embeddings' ? Math.max(0, counts.chunk_count - embeddedCount) : 0;
+      embeddedCount = embRow.cnt;
 
-    let degradedError: string | null = this.lastScanError;
-    if (mode === 'embeddings' && !embeddingConfigured) {
-      degradedError =
-        target?.keyError ??
-        'No embedding provider is configured in Settings → Providers and Models.';
+      const cutoffMs = embeddingCutoffMs(maxAgeDays, this.nowFn());
+      if (cutoffMs !== null) {
+        const pendingRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM transcript_chunks c
+             JOIN transcript_sources s ON s.source_key = c.source_key
+             LEFT JOIN transcript_chunk_embeddings e
+               ON e.chunk_sha256 = c.chunk_sha256 AND e.embedding_model = ?
+             WHERE e.chunk_sha256 IS NULL
+               AND s.agent != 'shell'
+               AND COALESCE(c.turn_at, s.last_turn_at, s.updated_at) >= ?`,
+          )
+          .get(embeddingModelId, cutoffMs) as { cnt: number };
+        pendingEmbeddings = pendingRow.cnt;
+      } else {
+        pendingEmbeddings = Math.max(0, counts.chunk_count - embeddedCount);
+      }
+    }
+
+    let degradedError: string | null = mode === 'off' ? null : this.lastScanError;
+    if (mode === 'embeddings') {
+      if (!embeddingConfigured) {
+        degradedError = target?.keyError
+          ? `${target.keyError} Using keyword search only.`
+          : 'No embedding provider is configured in Settings → Providers and Models. Using keyword search only.';
+      } else if (this.lastEmbeddingError) {
+        degradedError = `Embedding endpoint unavailable (${this.lastEmbeddingError}). Using keyword search only.`;
+      }
     }
 
     let state: TranscriptSearchStatus['state'];
@@ -1610,6 +2170,8 @@ export class TranscriptSearchService {
       state = 'backfilling';
     } else if (degradedError !== null) {
       state = 'degraded';
+    } else if (mode === 'embeddings' && (this.embeddingRunning || pendingEmbeddings > 0)) {
+      state = 'indexing';
     } else {
       state = 'idle';
     }
@@ -1629,22 +2191,33 @@ export class TranscriptSearchService {
         lastError: latestFailed?.backfill_error ?? this.lastBackfillError,
       },
       embeddingConfigured,
+      embeddingProviderLabel,
       embeddingBaseUrl,
       embeddingModelId,
+      embeddingMaxAgeDays: maxAgeDays,
       degradedError,
     };
   }
 
   /**
-   * Executes a full-text FTS5 search over indexed coding-agent and Pocket
-   * Agent transcripts. Never logs raw query text or snippets.
+   * Executes a full-text FTS5 (or opt-in hybrid BM25 + cosine) search over
+   * indexed coding-agent and Pocket Agent transcripts.
+   *
+   * Privacy & performance invariants:
+   * - Never logs raw query text or snippets.
+   * - In `'off'` or `'keyword'` mode, never contacts any embedding endpoint and
+   *   never joins `transcript_chunk_embeddings`.
+   * - In `'embeddings'` mode, embeds `[query]` once with a short query timeout
+   *   and degrades cleanly to keyword-only on timeout/error/unconfigured model.
+   * - Vector scan pre-filters in SQL and omits `c.content`, fetching content
+   *   lazily only for winning semantic-only hits.
    */
   async search(req: TranscriptSearchRequest): Promise<TranscriptSearchResponse> {
     const query = req.query.trim();
     const indexMode = this.getIndexMode();
-    const status = this.getStatus();
 
     if (indexMode === 'off') {
+      const status = this.getStatus();
       return {
         query,
         mode: 'disabled',
@@ -1662,13 +2235,16 @@ export class TranscriptSearchService {
         resolvedCwdFilterKey = canonicalPathKey(resolvedCwdFilter);
       } catch (err) {
         if (err instanceof WorkspaceError && err.code === 'not_found') {
+          const status = this.getStatus();
           return {
             query,
-            mode: indexMode === 'embeddings' ? 'degraded' : 'keyword',
-            degradedReason:
+            mode:
               indexMode === 'embeddings'
-                ? (status.degradedError ?? 'Returning keyword search results.')
-                : null,
+                ? status.degradedError
+                  ? 'degraded'
+                  : 'hybrid'
+                : 'keyword',
+            degradedReason: indexMode === 'embeddings' ? status.degradedError : null,
             status,
             hits: [],
           };
@@ -1696,7 +2272,15 @@ export class TranscriptSearchService {
       filterParams.push(req.plannerWorkspaceId);
     }
     if (resolvedCwdFilter !== null) {
-      filterClauses.push("s.kind = 'coding' AND s.cwd IS NOT NULL");
+      // Pre-filter coding paths in SQL (case-insensitive superset) before the
+      // vector scan; exact `isContained` containment is still enforced in JS below.
+      const cwdWithSep = resolvedCwdFilter.endsWith(path.sep)
+        ? resolvedCwdFilter
+        : `${resolvedCwdFilter}${path.sep}`;
+      filterClauses.push(
+        "s.kind = 'coding' AND s.cwd IS NOT NULL AND (LOWER(s.cwd) = LOWER(?) OR LOWER(s.cwd) LIKE LOWER(?) ESCAPE '\\')",
+      );
+      filterParams.push(resolvedCwdFilter, `${escapeSqlLikePrefix(cwdWithSep)}%`);
     }
     if (req.dateFrom !== undefined) {
       filterClauses.push('COALESCE(c.turn_at, s.last_turn_at, s.updated_at) >= ?');
@@ -1712,6 +2296,7 @@ export class TranscriptSearchService {
       );
     }
 
+    // 1. FTS5 keyword search (+ CJK fallback).
     const ftsQuery = buildTranscriptFtsQuery(query);
     let rawRows: RawSearchRow[] = [];
 
@@ -1810,36 +2395,174 @@ export class TranscriptSearchService {
     }
 
     const roots = this.workspaces.getRoots();
-    const filtered: Array<{
-      row: RawSearchRow;
-      rawScore: number;
-      score: number;
-      effectiveTime: number;
-    }> = [];
-
-    for (const row of rawRows) {
-      if (row.kind === 'coding') {
-        if (!row.cwd) continue;
-        // Defense in depth: verify coding transcript cwd is still inside a configured root.
-        const stillContained = roots.some((root) => isContained(root, row.cwd!));
-        if (!stillContained) continue;
-
-        if (resolvedCwdFilter !== null && resolvedCwdFilterKey !== null) {
-          const matchesTarget =
-            canonicalPathKey(row.cwd) === resolvedCwdFilterKey ||
-            isContained(resolvedCwdFilter, row.cwd);
-          if (!matchesTarget) continue;
-        }
+    const isRowAllowed = (row: Pick<SearchMetadataRow, 'kind' | 'cwd'>): boolean => {
+      if (row.kind !== 'coding') return true;
+      if (!row.cwd) return false;
+      // Defense in depth: verify coding transcript cwd is still inside a configured root.
+      if (!roots.some((root) => isContained(root, row.cwd!))) return false;
+      if (resolvedCwdFilter !== null && resolvedCwdFilterKey !== null) {
+        const matchesTarget =
+          canonicalPathKey(row.cwd) === resolvedCwdFilterKey ||
+          isContained(resolvedCwdFilter, row.cwd);
+        if (!matchesTarget) return false;
       }
+      return true;
+    };
 
-      const rawScore = clampScore(normalizeBm25(row.rank));
-      const score = rawScore > 0 ? Math.max(0.0001, Number(rawScore.toFixed(4))) : 0;
+    const ftsById = new Map<
+      number,
+      { row: RawSearchRow; bm25Score: number; effectiveTime: number }
+    >();
+    for (const row of rawRows) {
+      if (!isRowAllowed(row)) continue;
+      const bm25Score = clampScore(normalizeBm25(row.rank));
       const effectiveTime = row.turn_at ?? row.last_turn_at ?? row.source_updated_at;
-      filtered.push({ row, rawScore, score, effectiveTime });
+      ftsById.set(row.chunk_id, { row, bm25Score, effectiveTime });
     }
 
+    // 2. Semantic query embedding + pre-filtered cosine scan (strictly opt-in: 'embeddings' only).
+    let responseMode: TranscriptSearchExecutionMode = 'keyword';
+    let degradedReason: string | null = null;
+    let queryVector: number[] | null = null;
+    let activeEmbeddingModelId: string | null = null;
+
+    if (indexMode === 'embeddings') {
+      const target = resolveEmbeddingTarget(this.db, this.settingsEncKey);
+      if (!target || target.keyError) {
+        responseMode = 'degraded';
+        degradedReason = target?.keyError
+          ? `${target.keyError} Using keyword search only.`
+          : 'No embedding provider is configured in Settings → Providers and Models. Using keyword search only.';
+      } else {
+        const embedCfg = this.resolveEmbeddingClient({
+          timeoutMs: this.queryEmbeddingTimeoutMs,
+        });
+        if (!embedCfg) {
+          responseMode = 'degraded';
+          degradedReason =
+            'No embedding provider is configured in Settings → Providers and Models. Using keyword search only.';
+        } else {
+          try {
+            const embRes = await embedCfg.client.embed(embedCfg.modelId, [query], {
+              timeoutMs: this.queryEmbeddingTimeoutMs,
+            });
+            const vec = embRes.embeddings[0] ?? null;
+            if (vec && vec.length > 0) {
+              queryVector = vec;
+              activeEmbeddingModelId = embedCfg.modelId;
+              responseMode = 'hybrid';
+              this.lastEmbeddingError = null;
+            } else {
+              responseMode = 'degraded';
+              this.lastEmbeddingError = 'Embedding endpoint returned an empty vector.';
+              degradedReason = `Embedding endpoint unavailable (${this.lastEmbeddingError}). Using keyword search only.`;
+            }
+          } catch (err) {
+            const errMsg = sanitizeErrorMessage(err);
+            this.lastEmbeddingError = errMsg;
+            this.logger?.warn(
+              { err: errMsg },
+              'transcript search query embedding failed; degrading to keyword search',
+            );
+            responseMode = 'degraded';
+            degradedReason = `Embedding endpoint unavailable (${errMsg}). Using keyword search only.`;
+          }
+        }
+      }
+    }
+
+    interface ScoredCandidate {
+      row: SearchMetadataRow;
+      content?: string;
+      rawScore: number;
+      matchType: TranscriptSearchMatchType;
+      effectiveTime: number;
+    }
+
+    const candidates = new Map<number, ScoredCandidate>();
+    for (const [chunkId, { row, bm25Score, effectiveTime }] of ftsById.entries()) {
+      candidates.set(chunkId, {
+        row,
+        content: row.content,
+        rawScore: clampScore(queryVector ? 0.5 * bm25Score : bm25Score),
+        matchType: 'keyword',
+        effectiveTime,
+      });
+    }
+
+    if (queryVector && activeEmbeddingModelId) {
+      const vecWhereSql = filterClauses.join(' AND ');
+      // Select metadata + embedding BLOB only (omitting `c.content`) so large vector scans stay fast.
+      const vecRows = this.db
+        .prepare(
+          `SELECT
+             c.id AS chunk_id,
+             c.source_key,
+             c.ordinal,
+             c.turn_index,
+             c.event_id,
+             c.title_snapshot,
+             c.tool_summary,
+             c.turn_at,
+             s.kind,
+             s.agent,
+             s.session_id,
+             s.conversation_id,
+             s.planner_chat_id,
+             s.planner_workspace_id,
+             s.cwd,
+             s.title,
+             s.git_branch,
+             s.last_turn_at,
+             s.updated_at AS source_updated_at,
+             e.embedding
+           FROM transcript_chunks c
+           JOIN transcript_sources s ON s.source_key = c.source_key
+           INNER JOIN transcript_chunk_embeddings e
+             ON e.chunk_sha256 = c.chunk_sha256 AND e.embedding_model = ?
+           WHERE ${vecWhereSql}`,
+        )
+        .all(activeEmbeddingModelId, ...filterParams) as RawVectorRow[];
+
+      for (const vr of vecRows) {
+        if (!isRowAllowed(vr)) continue;
+        const buf = vr.embedding;
+        if (!buf || buf.byteLength < 4) continue;
+        const floatLen = Math.floor(buf.byteLength / 4);
+        // Ensure 4-byte alignment for Float32Array view; copy only when misaligned.
+        const floatView =
+          buf.byteOffset % 4 === 0
+            ? new Float32Array(buf.buffer, buf.byteOffset, floatLen)
+            : new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + floatLen * 4));
+        const cosine = cosineSimilarity(queryVector, floatView);
+
+        const existingFts = ftsById.get(vr.chunk_id);
+        if (existingFts) {
+          if (cosine > 0) {
+            const blended = clampScore(0.5 * existingFts.bm25Score + 0.5 * Math.max(0, cosine));
+            candidates.set(vr.chunk_id, {
+              row: existingFts.row,
+              content: existingFts.row.content,
+              rawScore: blended,
+              matchType: 'hybrid',
+              effectiveTime: existingFts.effectiveTime,
+            });
+          }
+        } else if (cosine > MIN_SEMANTIC_COSINE) {
+          const effectiveTime = vr.turn_at ?? vr.last_turn_at ?? vr.source_updated_at;
+          candidates.set(vr.chunk_id, {
+            row: vr,
+            rawScore: clampScore(0.5 * cosine),
+            matchType: 'semantic',
+            effectiveTime,
+          });
+        }
+      }
+    }
+
+    const sortedCandidates = [...candidates.values()];
     if (req.sort === 'recent') {
-      filtered.sort(
+      sortedCandidates.sort(
         (a, b) =>
           b.effectiveTime - a.effectiveTime ||
           b.rawScore - a.rawScore ||
@@ -1847,7 +2570,7 @@ export class TranscriptSearchService {
           a.row.ordinal - b.row.ordinal,
       );
     } else {
-      filtered.sort(
+      sortedCandidates.sort(
         (a, b) =>
           b.rawScore - a.rawScore ||
           b.effectiveTime - a.effectiveTime ||
@@ -1856,16 +2579,29 @@ export class TranscriptSearchService {
       );
     }
 
-    const selected: Array<{ row: RawSearchRow; score: number; additionalMatches: number }> = [];
+    interface SelectedHit {
+      row: SearchMetadataRow;
+      content?: string;
+      score: number;
+      matchType: TranscriptSearchMatchType;
+      additionalMatches: number;
+    }
+
+    const selected: SelectedHit[] = [];
     if (req.groupByChat) {
-      const byChat = new Map<
-        string,
-        { row: RawSearchRow; score: number; additionalMatches: number }
-      >();
-      for (const item of filtered) {
+      const byChat = new Map<string, SelectedHit>();
+      for (const item of sortedCandidates) {
         const existing = byChat.get(item.row.source_key);
         if (!existing) {
-          const entry = { row: item.row, score: item.score, additionalMatches: 0 };
+          const score =
+            item.rawScore > 0 ? Math.max(0.0001, Number(item.rawScore.toFixed(4))) : 0;
+          const entry: SelectedHit = {
+            row: item.row,
+            ...(item.content !== undefined ? { content: item.content } : {}),
+            score,
+            matchType: item.matchType,
+            additionalMatches: 0,
+          };
           byChat.set(item.row.source_key, entry);
           selected.push(entry);
         } else {
@@ -1873,12 +2609,36 @@ export class TranscriptSearchService {
         }
       }
     } else {
-      for (const item of filtered) {
-        selected.push({ row: item.row, score: item.score, additionalMatches: 0 });
+      for (const item of sortedCandidates) {
+        const score = item.rawScore > 0 ? Math.max(0.0001, Number(item.rawScore.toFixed(4))) : 0;
+        selected.push({
+          row: item.row,
+          ...(item.content !== undefined ? { content: item.content } : {}),
+          score,
+          matchType: item.matchType,
+          additionalMatches: 0,
+        });
       }
     }
 
     const top = selected.slice(0, limit);
+
+    // Fetch `content` lazily only for winning semantic-only hits not already returned by FTS5.
+    const missingContentIds = top
+      .filter((item) => item.content === undefined)
+      .map((item) => item.row.chunk_id);
+    if (missingContentIds.length > 0) {
+      const placeholders = missingContentIds.map(() => '?').join(',');
+      const contentRows = this.db
+        .prepare(`SELECT id, content FROM transcript_chunks WHERE id IN (${placeholders})`)
+        .all(...missingContentIds) as Array<{ id: number; content: string }>;
+      const contentById = new Map(contentRows.map((r) => [r.id, r.content]));
+      for (const item of top) {
+        if (item.content === undefined) {
+          item.content = contentById.get(item.row.chunk_id) ?? '';
+        }
+      }
+    }
 
     // Build live-session lookup maps once per request.
     const liveSessions = this.sessions
@@ -1890,62 +2650,61 @@ export class TranscriptSearchService {
       if (s.agentSessionId) liveSessionByConvId.set(s.agentSessionId, s);
     }
 
-    const hits: TranscriptSearchHit[] = top.map(({ row, score, additionalMatches }) => {
-      const isPlanner = row.kind === 'planner';
-      const liveCodingSession = !isPlanner
-        ? (row.conversation_id ? liveSessionByConvId.get(row.conversation_id) : undefined) ??
-          (row.session_id ? liveSessionById.get(row.session_id) : undefined)
-        : undefined;
-      const live = isPlanner
-        ? Boolean(row.planner_chat_id && this.plannerChats.isBusy(row.planner_chat_id))
-        : Boolean(liveCodingSession);
+    const hits: TranscriptSearchHit[] = top.map(
+      ({ row, content, score, matchType, additionalMatches }) => {
+        const isPlanner = row.kind === 'planner';
+        const liveCodingSession = !isPlanner
+          ? (row.conversation_id ? liveSessionByConvId.get(row.conversation_id) : undefined) ??
+            (row.session_id ? liveSessionById.get(row.session_id) : undefined)
+          : undefined;
+        const live = isPlanner
+          ? Boolean(row.planner_chat_id && this.plannerChats.isBusy(row.planner_chat_id))
+          : Boolean(liveCodingSession);
 
-      const agentDisplayName = isPlanner
-        ? 'Pocket Agent'
-        : (this.agents.get(row.agent)?.displayName ?? defaultAgentDisplayName(row.agent));
+        const agentDisplayName = isPlanner
+          ? 'Pocket Agent'
+          : (this.agents.get(row.agent)?.displayName ?? defaultAgentDisplayName(row.agent));
 
-      const plannerWorkspaceName =
-        isPlanner && row.planner_workspace_id
-          ? (this.plannerWorkspaces.get(row.planner_workspace_id)?.name ?? null)
-          : null;
+        const plannerWorkspaceName =
+          isPlanner && row.planner_workspace_id
+            ? (this.plannerWorkspaces.get(row.planner_workspace_id)?.name ?? null)
+            : null;
 
-      const workspaceLabel = !isPlanner && row.cwd ? this.workspaces.labelFor(row.cwd) : null;
-      const snippet = buildHighlightedSnippet(row.content, row.tool_summary, query);
+        const workspaceLabel = !isPlanner && row.cwd ? this.workspaces.labelFor(row.cwd) : null;
+        const snippet = buildHighlightedSnippet(content ?? '', row.tool_summary, query);
 
-      return {
-        sourceKey: row.source_key,
-        kind: row.kind,
-        agent: row.agent,
-        agentDisplayName,
-        title: row.title || row.title_snapshot || (isPlanner ? 'Untitled chat' : 'Untitled conversation'),
-        sessionId: isPlanner ? null : (liveCodingSession?.id ?? row.session_id),
-        conversationId: isPlanner ? null : row.conversation_id,
-        plannerChatId: isPlanner ? row.planner_chat_id : null,
-        plannerWorkspaceId: isPlanner ? row.planner_workspace_id : null,
-        plannerWorkspaceName,
-        cwd: isPlanner ? null : row.cwd,
-        workspaceLabel,
-        gitBranch: isPlanner ? null : row.git_branch,
-        live,
-        turnIndex: row.turn_index,
-        eventId: row.event_id,
-        turnAt: row.turn_at,
-        updatedAt: row.source_updated_at,
-        snippet,
-        toolSummary: row.tool_summary ? row.tool_summary : null,
-        score,
-        matchType: 'keyword',
-        additionalMatches,
-      };
-    });
+        return {
+          sourceKey: row.source_key,
+          kind: row.kind,
+          agent: row.agent,
+          agentDisplayName,
+          title:
+            row.title ||
+            row.title_snapshot ||
+            (isPlanner ? 'Untitled chat' : 'Untitled conversation'),
+          sessionId: isPlanner ? null : (liveCodingSession?.id ?? row.session_id),
+          conversationId: isPlanner ? null : row.conversation_id,
+          plannerChatId: isPlanner ? row.planner_chat_id : null,
+          plannerWorkspaceId: isPlanner ? row.planner_workspace_id : null,
+          plannerWorkspaceName,
+          cwd: isPlanner ? null : row.cwd,
+          workspaceLabel,
+          gitBranch: isPlanner ? null : row.git_branch,
+          live,
+          turnIndex: row.turn_index,
+          eventId: row.event_id,
+          turnAt: row.turn_at,
+          updatedAt: row.source_updated_at,
+          snippet,
+          toolSummary: row.tool_summary ? row.tool_summary : null,
+          score,
+          matchType,
+          additionalMatches,
+        };
+      },
+    );
 
-    const responseMode: TranscriptSearchExecutionMode =
-      indexMode === 'embeddings' ? 'degraded' : 'keyword';
-    const degradedReason =
-      indexMode === 'embeddings'
-        ? (status.degradedError ?? 'Embeddings are not yet active; returning keyword search results.')
-        : null;
-
+    const status = this.getStatus();
     return {
       query,
       mode: responseMode,

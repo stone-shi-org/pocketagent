@@ -206,6 +206,8 @@ import {
   writePlannerMeInstruction,
   writePlannerNoteAutocompleteContextLevel,
   writePlannerNoteAutocompleteMode,
+  writeTranscriptSearchEmbeddingMaxAgeDays,
+  writeTranscriptSearchIndexMode,
   writePlannerToolsInstruction,
   writePlannerToolApproval,
   writePlannerUrlFetchApiKey,
@@ -942,6 +944,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         const activeEmbModel = activeEmbId ? readPlannerModelById(db, activeEmbId) : null;
         if (activeEmbModel && activeEmbModel.providerId === id) {
           app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+          app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
         }
       }
       auditConfigChange(request, 'planner provider updated', {
@@ -1210,6 +1213,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     app.pocket.promptAutocomplete.invalidateProvider(id);
     if (prevEmbModel && prevEmbModel.providerId === id) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+      app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
     }
     auditConfigChange(request, 'planner provider deleted', { provider: id });
     return reply.code(204).send();
@@ -1302,6 +1306,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       readPlannerSettings(app.pocket.db).embeddingModelRowId === id
     ) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+      app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
     }
     auditConfigChange(request, 'planner model updated in the catalog', {
       model: id,
@@ -1328,6 +1333,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (prevEmbId && readPlannerSettings(app.pocket.db).embeddingModelRowId !== prevEmbId) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+      app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
     }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     app.log.info({ removed, providerId: providerId ?? null }, 'planner model catalog emptied');
@@ -1345,6 +1351,7 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (prevEmbId === id) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
+      app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
     }
     app.pocket.customClaudeProviders?.syncFromPlannerProviders();
     return reply.code(204).send();
@@ -1473,12 +1480,14 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
       autocompleteContextLevel,
       noteAutocompleteMode,
       noteAutocompleteContextLevel,
+      transcriptSearchIndexMode,
+      transcriptSearchEmbeddingMaxAgeDays,
       starterPrompts,
     } = parsed.data;
-    // PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312 / PA-316: prompt and note
-    // autocomplete and note dictation settings direct human draft/note keystrokes,
-    // voice audio, rich context selection, and opt-in text logging, and are strictly
-    // human-configured (never MCP).
+    // PA-244 / PA-245 / PA-246 / PA-247 / PA-311 / PA-312 / PA-316 / PA-322: prompt
+    // and note autocomplete, note dictation, and chat transcript search embedding
+    // settings govern human draft/note/transcript privacy and outbound model calls,
+    // and are strictly human-configured (never MCP).
     if (
       (autocompleteModelId !== undefined ||
         autocompleteRequestType !== undefined ||
@@ -1489,6 +1498,8 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         noteDictationSttModelId !== undefined ||
         noteDictationLanguage !== undefined ||
         noteDictationCleanupMode !== undefined ||
+        transcriptSearchIndexMode !== undefined ||
+        transcriptSearchEmbeddingMaxAgeDays !== undefined ||
         handwritingModelId !== undefined ||
         stickerImageModelId !== undefined) &&
       request.mcpPrincipal !== undefined
@@ -1497,11 +1508,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
         error: {
           code: 'forbidden',
           message:
-            'An MCP client cannot change prompt autocomplete, note dictation, handwriting, or sticker image model settings on this host.',
+            'An MCP client cannot change prompt autocomplete, note dictation, transcript search, handwriting, or sticker image model settings on this host.',
         },
       });
     }
-    const prevAutocompleteModelId = readPlannerSettings(db).autocompleteModelId;
+    const prevSettings = readPlannerSettings(db);
+    const prevAutocompleteModelId = prevSettings.autocompleteModelId;
     // PA-165: a title model must be a catalogued model, or a typo would
     // silently fall back to the chat's own model on every new chat.
     const titleModelRef = titleModelId === undefined ? undefined : titleModelId?.trim() || null;
@@ -1676,12 +1688,12 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (embeddingModelId !== undefined) writePlannerEmbeddingModelId(db, embeddingModelId);
     if (embeddingModelRowRef !== undefined) writePlannerEmbeddingModelRowId(db, embeddingModelRowRef);
-    if (
+    const embeddingSettingsChanged =
       embeddingBaseUrl !== undefined ||
       embeddingApiKey !== undefined ||
       embeddingModelId !== undefined ||
-      embeddingModelRowRef !== undefined
-    ) {
+      embeddingModelRowRef !== undefined;
+    if (embeddingSettingsChanged) {
       app.pocket.docWorkspaces.onEmbeddingSettingsChanged();
     }
     // PA-31: the web_search/url_fetch tool providers, same idiom again.
@@ -1756,6 +1768,27 @@ export const plannerRoutes: FastifyPluginAsync = async (app) => {
     }
     if (noteAutocompleteContextLevel !== undefined) {
       writePlannerNoteAutocompleteContextLevel(db, noteAutocompleteContextLevel);
+    }
+    if (transcriptSearchIndexMode !== undefined) {
+      writeTranscriptSearchIndexMode(db, transcriptSearchIndexMode);
+    }
+    if (transcriptSearchEmbeddingMaxAgeDays !== undefined) {
+      writeTranscriptSearchEmbeddingMaxAgeDays(db, transcriptSearchEmbeddingMaxAgeDays);
+    }
+    if (
+      transcriptSearchIndexMode !== undefined ||
+      transcriptSearchEmbeddingMaxAgeDays !== undefined
+    ) {
+      app.pocket.transcriptSearch.onSearchSettingsChanged({
+        prevMode: prevSettings.transcriptSearchIndexMode,
+        nextMode: transcriptSearchIndexMode ?? prevSettings.transcriptSearchIndexMode,
+        maxAgeChanged:
+          transcriptSearchEmbeddingMaxAgeDays !== undefined &&
+          transcriptSearchEmbeddingMaxAgeDays !== prevSettings.transcriptSearchEmbeddingMaxAgeDays,
+        embeddingSettingsChanged,
+      });
+    } else if (embeddingSettingsChanged) {
+      app.pocket.transcriptSearch.onEmbeddingSettingsChanged();
     }
     if (starterPrompts !== undefined) writePlannerStarterPrompts(db, starterPrompts);
     // Field names only: API keys may be among them.

@@ -12,6 +12,19 @@ import { z } from 'zod';
 export const TranscriptSearchIndexMode = z.enum(['off', 'keyword', 'embeddings']);
 export type TranscriptSearchIndexMode = z.infer<typeof TranscriptSearchIndexMode>;
 
+/** Preset age-cap options (in days) exposed in Settings to bound embedding volume/cost. */
+export const TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_OPTIONS = [30, 90, 180, 365] as const;
+export const TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MIN_DAYS = 1;
+export const TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MAX_DAYS = 3650;
+
+export const TranscriptSearchEmbeddingMaxAgeDays = z
+  .number()
+  .int()
+  .min(TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MIN_DAYS)
+  .max(TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_MAX_DAYS)
+  .nullable();
+export type TranscriptSearchEmbeddingMaxAgeDays = z.infer<typeof TranscriptSearchEmbeddingMaxAgeDays>;
+
 export const TranscriptSourceKind = z.enum(['coding', 'planner']);
 export type TranscriptSourceKind = z.infer<typeof TranscriptSourceKind>;
 
@@ -59,8 +72,10 @@ export const TranscriptSearchStatus = z.object({
   pendingEmbeddings: z.number().int().nonnegative(),
   backfill: TranscriptSearchBackfillStatus,
   embeddingConfigured: z.boolean(),
+  embeddingProviderLabel: z.string().nullable().optional(),
   embeddingBaseUrl: z.string().nullable(),
   embeddingModelId: z.string().nullable(),
+  embeddingMaxAgeDays: TranscriptSearchEmbeddingMaxAgeDays.optional(),
   degradedError: z.string().nullable(),
 });
 export type TranscriptSearchStatus = z.infer<typeof TranscriptSearchStatus>;
@@ -123,7 +138,12 @@ export const TranscriptSearchResponse = z.object({
 });
 export type TranscriptSearchResponse = z.infer<typeof TranscriptSearchResponse>;
 
-export const TranscriptSearchReindexMode = z.enum(['incremental', 'full', 'backfill']);
+export const TranscriptSearchReindexMode = z.enum([
+  'incremental',
+  'full',
+  'backfill',
+  'embeddings',
+]);
 export type TranscriptSearchReindexMode = z.infer<typeof TranscriptSearchReindexMode>;
 
 export const TranscriptSearchReindexRequest = z.object({

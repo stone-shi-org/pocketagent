@@ -1574,6 +1574,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     plannerWorkspaces,
     plannerChats,
     settingsEncKey: config.settingsEncKey,
+    ...(options.plannerLlmFetch ? { llmFetch: options.plannerLlmFetch } : {}),
     logger: app.log,
     enableBackgroundWorkers:
       options.enableTranscriptSearchWorkers ?? config.nodeEnv !== 'test',

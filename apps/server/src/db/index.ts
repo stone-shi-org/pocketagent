@@ -761,6 +761,8 @@ export const TRANSCRIPT_SEARCH_DDL = `
 `;
 
 export const TRANSCRIPT_SEARCH_INDEX_MODE_KEY = 'transcript_search_index_mode';
+export const TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_DAYS_KEY =
+  'transcript_search_embedding_max_age_days';
 
 export type TranscriptBackfillStatus = 'ok' | 'pending' | 'failed';
 

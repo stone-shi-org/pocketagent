@@ -36559,6 +36559,32 @@ input.ink-nb-page-input {
   }
 }
 
+/* PA-322: Chat Transcript Search Settings disclosure & action buttons */
+.ts-settings-disclosure {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
+}
+
+.ts-settings-disclosure--unconfigured {
+  border-color: var(--border);
+  background: var(--bg-elev);
+}
+
+.ts-settings-status-meta {
+  margin: 8px 0 0;
+}
+
+.ts-settings-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

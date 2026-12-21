@@ -2246,6 +2246,13 @@ const FORBIDDEN_NOTE_DICTATION_KEYS = new Set([
   'noteDictationCleanupMode',
 ]);
 
+/** PA-322: chat transcript search indexing mode and embedding age cap control whether private chat
+    transcripts are sent to an external embedding endpoint, so MCP principals cannot change them. */
+const FORBIDDEN_TRANSCRIPT_SEARCH_KEYS = new Set([
+  'transcriptSearchIndexMode',
+  'transcriptSearchEmbeddingMaxAgeDays',
+]);
+
 export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, toolName: string): void {
   for (const key of Object.keys(rawPatch)) {
     if (FORBIDDEN_APPROVAL_KEYS.has(key)) {
@@ -2266,6 +2273,11 @@ export function rejectForbiddenConfigKeys(rawPatch: Record<string, unknown>, too
     if (FORBIDDEN_NOTE_DICTATION_KEYS.has(key)) {
       throw new Error(
         `Refusing: ${key} cannot be changed through ${toolName}. Configure note dictation from the Settings page.`,
+      );
+    }
+    if (FORBIDDEN_TRANSCRIPT_SEARCH_KEYS.has(key)) {
+      throw new Error(
+        `Refusing: ${key} cannot be changed through ${toolName}. Configure chat transcript search from the Settings page.`,
       );
     }
   }

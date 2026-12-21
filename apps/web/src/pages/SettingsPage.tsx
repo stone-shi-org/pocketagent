@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   HOST_CAPABILITY_TAG_PATTERN,
+  TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_OPTIONS,
   type AutocompleteContextLevel,
   type HostInfo,
   type NoteAutocompleteMode,
   type SettingsResponse,
+  type TranscriptSearchIndexMode,
+  type TranscriptSearchStatus,
   type UpdateSettingsRequest,
 } from '@pocketagent/protocol';
+import { hashForCurrentHost } from '../hooks/useHashRoute.js';
 import {
   hostLiteReasons,
   hostSupportsSystemdScope,
@@ -16,7 +20,7 @@ import {
   isLiteHost,
   type HostProfileFields,
 } from '../hosts/host-profile.js';
-import { ApiError } from '../api/client.js';
+import { ApiError, type ApiClient } from '../api/client.js';
 import { Icon, type IconName } from '../components/Icon.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
 import { CustomClaudeProvidersSection } from '../components/CustomClaudeProvidersSection.js';
@@ -753,6 +757,8 @@ export function SettingsPage({ onApiError, onBack, hubVersion = null }: Props): 
           onChange={(v) => void saveNoteAutocompleteContextLevel(v as AutocompleteContextLevel)}
         />
       </SectionCard>
+
+      <ChatTranscriptSearchSettingsCard onApiError={onApiError} />
 
       <SectionCard title="Network & Security" icon="shield">
         <BoolRow
@@ -1680,6 +1686,483 @@ export function ProcessBackendSection({
         </>
       )}
     </SectionCard>
+  );
+}
+
+export interface ChatTranscriptSearchSectionProps {
+  mode: TranscriptSearchIndexMode;
+  maxAgeDays: number | null;
+  status: TranscriptSearchStatus | null;
+  busyMode?: boolean;
+  busyMaxAge?: boolean;
+  reindexing?: boolean;
+  retryingEmbeddings?: boolean;
+  actionNotice?: string | null;
+  actionError?: string | null;
+  providersHref?: string;
+  onChangeMode: (mode: TranscriptSearchIndexMode) => void;
+  onChangeMaxAge: (maxAgeDays: number | null) => void;
+  onReindex: () => void;
+  onRetryEmbeddings: () => void;
+}
+
+export function formatTranscriptSearchMaxAgeLabel(days: number): string {
+  if (days === 365) return 'Last 1 year';
+  return `Last ${days} days`;
+}
+
+export function buildTranscriptSearchMaxAgeOptions(
+  currentMaxAgeDays: number | null,
+): Array<{ value: string; label: string }> {
+  const options: Array<{ value: string; label: string }> = [
+    { value: '', label: 'All history' },
+    ...TRANSCRIPT_SEARCH_EMBEDDING_MAX_AGE_OPTIONS.map((days) => ({
+      value: String(days),
+      label: formatTranscriptSearchMaxAgeLabel(days),
+    })),
+  ];
+  if (
+    currentMaxAgeDays !== null &&
+    !options.some((o) => o.value === String(currentMaxAgeDays))
+  ) {
+    options.push({
+      value: String(currentMaxAgeDays),
+      label: `Last ${currentMaxAgeDays} days`,
+    });
+  }
+  return options;
+}
+
+/**
+ * PA-322: Presentational "Chat Transcript Search" Settings section.
+ *
+ * Exported standalone so SettingsPage.test.tsx can verify mode toggle rendering,
+ * endpoint disclosure, unconfigured prompt linking to Providers & Models,
+ * embedding max-age selector, live status counts (sources, chunks embedded/total,
+ * Codex/Opencode backfill, degraded notice), and Reindex / Retry triggers.
+ */
+export function ChatTranscriptSearchSection({
+  mode,
+  maxAgeDays,
+  status,
+  busyMode = false,
+  busyMaxAge = false,
+  reindexing = false,
+  retryingEmbeddings = false,
+  actionNotice = null,
+  actionError = null,
+  providersHref = hashForCurrentHost({ name: 'providers' }),
+  onChangeMode,
+  onChangeMaxAge,
+  onReindex,
+  onRetryEmbeddings,
+}: ChatTranscriptSearchSectionProps): JSX.Element {
+  const maxAgeOptions = buildTranscriptSearchMaxAgeOptions(maxAgeDays);
+  const totalChunks = status?.chunkCount ?? 0;
+  const embeddedChunks = status?.embeddedCount ?? 0;
+  const pendingEmbeddings = status?.pendingEmbeddings ?? 0;
+  const sourceCount = status?.sourceCount ?? 0;
+  const backfill = status?.backfill ?? null;
+  const progressTotal = Math.max(totalChunks, embeddedChunks + pendingEmbeddings);
+  const progressPct =
+    progressTotal > 0 ? Math.min(100, Math.round((embeddedChunks / progressTotal) * 100)) : 0;
+
+  let pillTone: 'muted' | 'info' | 'warn' | 'ok' = 'info';
+  let pillLabel = 'Keyword only';
+  if (mode === 'off' || status?.state === 'disabled') {
+    pillTone = 'muted';
+    pillLabel = 'Off';
+  } else if (status?.state === 'degraded') {
+    pillTone = 'warn';
+    pillLabel = 'Degraded';
+  } else if (status?.state === 'backfilling' || backfill?.running) {
+    pillTone = 'info';
+    pillLabel = 'Backfilling…';
+  } else if (
+    status?.state === 'indexing' ||
+    (mode === 'embeddings' && pendingEmbeddings > 0)
+  ) {
+    pillTone = 'info';
+    pillLabel = 'Indexing…';
+  } else if (mode === 'embeddings') {
+    pillTone = 'ok';
+    pillLabel = 'Hybrid ready';
+  }
+
+  const actionsDisabled = busyMode || busyMaxAge || reindexing || retryingEmbeddings;
+  const backfillTotal =
+    backfill ? backfill.completed + backfill.pending + backfill.failed : 0;
+  const showBackfillDetails = backfill !== null && (backfillTotal > 0 || backfill.running);
+
+  return (
+    <SectionCard
+      title="Chat Transcript Search"
+      icon="search"
+      desc="Indexes coding-agent and Pocket Agent chat transcripts on this host. Keyword search (SQLite FTS5) stays strictly local; semantic embeddings are opt-in and never contact any external endpoint until enabled."
+    >
+      <SelectRow
+        label="Search index mode"
+        help={
+          mode === 'off'
+            ? 'Transcript search is disabled. No new turns are indexed and zero embedding requests are made.'
+            : mode === 'keyword'
+              ? '100% local SQLite FTS5 keyword search. Zero external embedding requests are ever sent.'
+              : 'Blends local keyword ranking (BM25) with semantic cosine similarity using your shared Embeddings model.'
+        }
+        value={mode}
+        options={[
+          { value: 'off', label: 'Off' },
+          { value: 'keyword', label: 'Keyword only (local)' },
+          { value: 'embeddings', label: 'Keyword + Semantic embeddings' },
+        ]}
+        busy={busyMode}
+        testId="settings-transcript-search-mode"
+        onChange={(v) => onChangeMode(v as TranscriptSearchIndexMode)}
+      />
+
+      {mode === 'embeddings' && (
+        <>
+          <div className="settings-row">
+            <div
+              className={`ts-settings-disclosure${status?.embeddingConfigured ? '' : ' ts-settings-disclosure--unconfigured'}`}
+              data-testid="settings-transcript-search-disclosure"
+            >
+              {status?.embeddingConfigured && status.embeddingBaseUrl && status.embeddingModelId ? (
+                <p className="transport-hint" style={{ margin: 0 }}>
+                  Semantic indexing sends eligible chat turns and search queries to{' '}
+                  {status.embeddingProviderLabel ? (
+                    <>
+                      <strong>{status.embeddingProviderLabel}</strong> (
+                      <code>{status.embeddingBaseUrl}</code>)
+                    </>
+                  ) : (
+                    <code>{status.embeddingBaseUrl}</code>
+                  )}{' '}
+                  using model <code>{status.embeddingModelId}</code>. Raw queries and transcript
+                  content are never written to server logs. Configure in{' '}
+                  <a
+                    href={providersHref}
+                    data-testid="settings-transcript-search-providers-link"
+                  >
+                    Providers and Models
+                  </a>
+                  .
+                </p>
+              ) : (
+                <p className="transport-hint" style={{ margin: 0 }}>
+                  No embedding model is configured yet — keyword search continues working locally.
+                  Choose an embedding model in{' '}
+                  <a
+                    href={providersHref}
+                    data-testid="settings-transcript-search-providers-link"
+                  >
+                    Settings → Providers and Models
+                  </a>{' '}
+                  to enable semantic ranking.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <SelectRow
+            label="Embedding max age"
+            help="Caps how far back background semantic embedding reaches to bound API volume and cost. Local keyword search still covers all indexed transcripts."
+            value={maxAgeDays === null ? '' : String(maxAgeDays)}
+            options={maxAgeOptions}
+            busy={busyMaxAge}
+            testId="settings-transcript-search-max-age"
+            onChange={(v) => onChangeMaxAge(v === '' ? null : Number(v))}
+          />
+        </>
+      )}
+
+      <div className="settings-row">
+        <div className="vault-settings-status-card" data-testid="settings-transcript-search-status">
+          <div className="vault-settings-status-head">
+            <span className={`vault-settings-pill tone-${pillTone}`} data-testid="settings-transcript-search-pill">
+              {pillLabel}
+            </span>
+            <span className="vault-settings-status-counts" data-testid="settings-transcript-search-counts">
+              {status === null
+                ? 'Loading status…'
+                : mode === 'off'
+                  ? `${sourceCount} ${sourceCount === 1 ? 'source' : 'sources'} stored · indexing off`
+                  : mode === 'embeddings'
+                    ? `${sourceCount} ${sourceCount === 1 ? 'source' : 'sources'} · ${embeddedChunks} / ${totalChunks} chunks embedded${pendingEmbeddings > 0 ? ` (${pendingEmbeddings} pending)` : ''}`
+                    : `${sourceCount} ${sourceCount === 1 ? 'source' : 'sources'} · ${totalChunks} ${totalChunks === 1 ? 'chunk' : 'chunks'} (FTS5)`}
+            </span>
+          </div>
+
+          {mode === 'embeddings' && status !== null && totalChunks > 0 && (
+            <div
+              className="vault-settings-progress-track"
+              role="progressbar"
+              aria-valuenow={progressPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Transcript embedding progress"
+            >
+              <div
+                className={`vault-settings-progress-fill${status.state === 'degraded' ? ' warn' : ''}`}
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          )}
+
+          {status !== null && (
+            <p className="transport-hint ts-settings-status-meta" data-testid="settings-transcript-search-backfill">
+              {showBackfillDetails ? (
+                <>
+                  Codex/Opencode backfill: <strong>{backfill.completed}</strong> indexed
+                  {backfill.pending > 0 ? ` · ${backfill.pending} pending` : ''}
+                  {backfill.failed > 0 ? ` · ${backfill.failed} failed` : ''}
+                  {backfill.failed > 0 && backfill.lastError ? ` (${backfill.lastError})` : ''}
+                </>
+              ) : (
+                <>Codex/Opencode backfill: 0 pending</>
+              )}
+            </p>
+          )}
+
+          {status?.degradedError && mode !== 'off' && (
+            <div
+              className="vault-settings-degraded-box"
+              role="status"
+              data-testid="settings-transcript-search-degraded"
+            >
+              {status.degradedError}
+            </div>
+          )}
+
+          {actionError && (
+            <div className="error-box" role="alert" style={{ marginTop: 10 }}>
+              {actionError}
+            </div>
+          )}
+
+          {actionNotice && !actionError && (
+            <div className="notice inline info" role="status" style={{ marginTop: 10, padding: '8px 10px' }}>
+              {actionNotice}
+            </div>
+          )}
+
+          {mode !== 'off' && (
+            <div className="vault-settings-status-actions">
+              <button
+                type="button"
+                className="ts-settings-action-btn"
+                data-testid="settings-transcript-search-reindex"
+                disabled={actionsDisabled}
+                onClick={onReindex}
+              >
+                <Icon name="rotate" size={13} className={reindexing ? 'spin' : undefined} />
+                <span>{reindexing ? 'Reindexing…' : 'Reindex'}</span>
+              </button>
+              {mode === 'embeddings' && (
+                <button
+                  type="button"
+                  className={`ts-settings-action-btn${status?.state === 'degraded' || pendingEmbeddings > 0 ? ' primary' : ''}`}
+                  data-testid="settings-transcript-search-retry-embeddings"
+                  disabled={actionsDisabled || !status?.embeddingConfigured}
+                  onClick={onRetryEmbeddings}
+                >
+                  <Icon
+                    name="rotate"
+                    size={13}
+                    className={retryingEmbeddings ? 'spin' : undefined}
+                  />
+                  <span>{retryingEmbeddings ? 'Retrying…' : 'Retry embeddings'}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </SectionCard>
+  );
+}
+
+/**
+ * PA-322: Stateful wrapper wired to the host API client for SettingsPage (and
+ * directly testable with an injected mock API client in SettingsPage.test.tsx).
+ */
+export function ChatTranscriptSearchSettingsCard({
+  onApiError,
+  apiOverride,
+  providersHref,
+}: {
+  onApiError: (error: unknown) => void;
+  apiOverride?: Pick<
+    ApiClient,
+    'getPlannerSettings' | 'updatePlannerSettings' | 'getTranscriptSearchStatus' | 'reindexTranscripts'
+  >;
+  providersHref?: string;
+}): JSX.Element {
+  const hostApi = useHostApi();
+  const api = apiOverride ?? hostApi;
+
+  const [mode, setMode] = useState<TranscriptSearchIndexMode>('keyword');
+  const [maxAgeDays, setMaxAgeDays] = useState<number | null>(null);
+  const [status, setStatus] = useState<TranscriptSearchStatus | null>(null);
+  const [busyMode, setBusyMode] = useState(false);
+  const [busyMaxAge, setBusyMaxAge] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [retryingEmbeddings, setRetryingEmbeddings] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const nextStatus = await api.getTranscriptSearchStatus();
+      setStatus(nextStatus);
+    } catch {
+      // Non-fatal; settings controls remain usable.
+    }
+  }, [api]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      api.getPlannerSettings().catch(() => null),
+      api.getTranscriptSearchStatus().catch(() => null),
+    ]).then(([plannerSettings, searchStatus]) => {
+      if (cancelled) return;
+      if (plannerSettings) {
+        setMode(plannerSettings.transcriptSearchIndexMode ?? 'keyword');
+        setMaxAgeDays(plannerSettings.transcriptSearchEmbeddingMaxAgeDays ?? null);
+      } else if (searchStatus) {
+        setMode(searchStatus.mode);
+        if (searchStatus.embeddingMaxAgeDays !== undefined) {
+          setMaxAgeDays(searchStatus.embeddingMaxAgeDays);
+        }
+      }
+      if (searchStatus) {
+        setStatus(searchStatus);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const shouldPoll =
+    status !== null &&
+    (status.state === 'indexing' ||
+      status.state === 'backfilling' ||
+      status.backfill.running ||
+      (mode === 'embeddings' && status.pendingEmbeddings > 0));
+
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => {
+      void refreshStatus();
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [shouldPoll, refreshStatus]);
+
+  const handleChangeMode = useCallback(
+    async (nextMode: TranscriptSearchIndexMode) => {
+      setBusyMode(true);
+      setActionError(null);
+      setActionNotice(null);
+      try {
+        const updated = await api.updatePlannerSettings({
+          transcriptSearchIndexMode: nextMode,
+        });
+        setMode(updated.transcriptSearchIndexMode ?? nextMode);
+        await refreshStatus();
+      } catch (err) {
+        onApiError(err);
+        setActionError(
+          err instanceof ApiError
+            ? err.message
+            : 'Could not update chat transcript search mode.',
+        );
+      } finally {
+        setBusyMode(false);
+      }
+    },
+    [api, onApiError, refreshStatus],
+  );
+
+  const handleChangeMaxAge = useCallback(
+    async (nextMaxAgeDays: number | null) => {
+      setBusyMaxAge(true);
+      setActionError(null);
+      setActionNotice(null);
+      try {
+        const updated = await api.updatePlannerSettings({
+          transcriptSearchEmbeddingMaxAgeDays: nextMaxAgeDays,
+        });
+        setMaxAgeDays(updated.transcriptSearchEmbeddingMaxAgeDays ?? null);
+        await refreshStatus();
+      } catch (err) {
+        onApiError(err);
+        setActionError(
+          err instanceof ApiError ? err.message : 'Could not update embedding max age.',
+        );
+      } finally {
+        setBusyMaxAge(false);
+      }
+    },
+    [api, onApiError, refreshStatus],
+  );
+
+  const handleReindex = useCallback(async () => {
+    setReindexing(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const res = await api.reindexTranscripts('incremental');
+      setStatus(res.status);
+      setActionNotice('Transcript search index refreshed.');
+    } catch (err) {
+      onApiError(err);
+      setActionError(err instanceof ApiError ? err.message : 'Could not reindex transcripts.');
+    } finally {
+      setReindexing(false);
+    }
+  }, [api, onApiError]);
+
+  const handleRetryEmbeddings = useCallback(async () => {
+    setRetryingEmbeddings(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const res = await api.reindexTranscripts('embeddings');
+      setStatus(res.status);
+      setActionNotice(
+        res.status.state === 'degraded'
+          ? null
+          : res.status.pendingEmbeddings > 0
+            ? 'Resumed background semantic embeddings.'
+            : 'Semantic embeddings are up to date.',
+      );
+    } catch (err) {
+      onApiError(err);
+      setActionError(err instanceof ApiError ? err.message : 'Could not retry embeddings.');
+    } finally {
+      setRetryingEmbeddings(false);
+    }
+  }, [api, onApiError]);
+
+  return (
+    <ChatTranscriptSearchSection
+      mode={mode}
+      maxAgeDays={maxAgeDays}
+      status={status}
+      busyMode={busyMode}
+      busyMaxAge={busyMaxAge}
+      reindexing={reindexing}
+      retryingEmbeddings={retryingEmbeddings}
+      actionNotice={actionNotice}
+      actionError={actionError}
+      {...(providersHref !== undefined ? { providersHref } : {})}
+      onChangeMode={(next) => void handleChangeMode(next)}
+      onChangeMaxAge={(next) => void handleChangeMaxAge(next)}
+      onReindex={() => void handleReindex()}
+      onRetryEmbeddings={() => void handleRetryEmbeddings()}
+    />
   );
 }
 
