@@ -24,6 +24,7 @@ import { SessionError, type StructuredLikeSession } from '../sessions/manager.js
 import { PiSession } from '../sessions/pi-session.js';
 import { CronServiceError } from '../cron/index.js';
 import { readSessionHistory } from '../sessions/history.js';
+import type { HistoryWindowOptions } from '../transcript-search/chunker.js';
 import {
   listSessionArtifacts,
   resolveSessionArtifactFile,
@@ -524,6 +525,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       );
       setImmediate(() => {
         void webhooks.onWorkspacesChanged();
+        void app.pocket.transcriptSearch.onWorkspacesChanged();
       });
       return reply.send({ ok: true, path: added, label: workspaces.labelFor(added) });
     } catch (err) {
@@ -555,6 +557,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     if (removed) {
       setImmediate(() => {
         void webhooks.onWorkspacesChanged();
+        void app.pocket.transcriptSearch.onWorkspacesChanged();
       });
     }
     return reply.send({ ok: removed });
@@ -701,14 +704,23 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 
-  app.get<{ Params: { id: string } }>('/api/conversations/:id/history', async (request, reply) => {
+  app.get<{
+    Params: { id: string };
+    Querystring: {
+      aroundEventId?: string;
+      aroundTurnIndex?: string;
+      all?: string;
+      maxEvents?: string;
+    };
+  }>('/api/conversations/:id/history', async (request, reply) => {
     const info = await conversations.find(request.params.id);
     if (!info) {
       return reply
         .code(404)
         .send({ error: { code: 'not_found', message: 'No such conversation.' } });
     }
-    const events = await conversations.historyForConversation(info);
+    const windowOpts = parseHistoryWindowQuery(request.query);
+    const events = await conversations.historyForConversation(info, windowOpts);
     return reply.send({ conversation: info, events });
   });
 
@@ -814,10 +826,20 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
    * back through the same shared daemon process a live session would talk
    * to, lazily started if needed.
    */
-  app.get<{ Params: { id: string } }>('/api/sessions/:id/history', async (request, reply) => {
+  app.get<{
+    Params: { id: string };
+    Querystring: {
+      aroundEventId?: string;
+      aroundTurnIndex?: string;
+      all?: string;
+      maxEvents?: string;
+    };
+  }>('/api/sessions/:id/history', async (request, reply) => {
+    const windowOpts = parseHistoryWindowQuery(request.query);
     const { conversationId, events } = await readSessionHistory(
-      { sessions, conversations, agyTranscripts, piTranscripts },
+      { sessions, conversations, agyTranscripts, piTranscripts, db, workspaces },
       request.params.id,
+      windowOpts,
     );
     if (!conversationId) return reply.send({ events: [] });
     // The transcript is gone, unreadable, or (for `conversations`) outside a
@@ -1431,3 +1453,38 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 };
+
+function parseHistoryWindowQuery(query: {
+  aroundEventId?: string;
+  aroundTurnIndex?: string;
+  all?: string;
+  maxEvents?: string;
+}): HistoryWindowOptions | undefined {
+  const opts: HistoryWindowOptions = {};
+  let hasAny = false;
+
+  if (typeof query.aroundEventId === 'string' && query.aroundEventId.trim().length > 0) {
+    opts.aroundEventId = query.aroundEventId.trim();
+    hasAny = true;
+  }
+  if (typeof query.aroundTurnIndex === 'string' && /^\d+$/.test(query.aroundTurnIndex.trim())) {
+    const parsed = Number.parseInt(query.aroundTurnIndex.trim(), 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      opts.aroundTurnIndex = parsed;
+      hasAny = true;
+    }
+  }
+  if (query.all === '1' || query.all === 'true') {
+    opts.all = true;
+    hasAny = true;
+  }
+  if (typeof query.maxEvents === 'string' && /^\d+$/.test(query.maxEvents.trim())) {
+    const parsed = Number.parseInt(query.maxEvents.trim(), 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      opts.maxEvents = parsed;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? opts : undefined;
+}

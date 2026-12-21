@@ -8,6 +8,10 @@ import { clampTitle, PromptImage, type AgentEvent, type ConversationInfo } from 
 import { normalizeSdkMessage } from '../sessions/normalize.js';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import type { WorkspaceRegistry } from '../workspaces/index.js';
+import {
+  sliceEventsForWindow,
+  type HistoryWindowOptions,
+} from '../transcript-search/chunker.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,6 +35,26 @@ const execFileAsync = promisify(execFile);
 /** Read only the head and tail of a transcript; some are tens of megabytes. */
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 256 * 1024;
+/** Upper bound on reading a full transcript file for indexing so a pathological file cannot OOM. */
+const MAX_INDEX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+
+export interface ClaudeTranscriptFileEntry {
+  file: string;
+  mtimeMs: number;
+  size: number;
+}
+
+export interface ClaudeTranscriptForIndex {
+  id: string;
+  cwd: string;
+  title: string;
+  gitBranch: string | null;
+  file: string;
+  mtimeMs: number;
+  size: number;
+  events: AgentEvent[];
+  eventTimestampsByIndex: Map<number, number>;
+}
 
 /**
  * How many probe transcripts `list()` will read past its own limit before it
@@ -175,7 +199,239 @@ export class ConversationStore {
   /** Look up one conversation, enforcing the same containment rules. */
   async find(id: string): Promise<ConversationInfo | null> {
     const all = await this.list(200);
-    return all.find((c) => c.id === id) ?? null;
+    const recent = all.find((c) => c.id === id);
+    if (recent) return recent;
+    return this.findDirect(id);
+  }
+
+  /**
+   * Direct lookup of `<id>.jsonl` across candidate workspace project dirs so
+   * historical conversations older than `list(200)` (e.g. opened from
+   * transcript search) remain reachable while strictly enforcing workspace
+   * containment via `workspaces.resolveWorkspacePath(meta.cwd)`.
+   */
+  private async findDirect(id: string): Promise<ConversationInfo | null> {
+    if (!id || id.includes('/') || id.includes('\\') || id.includes('\0') || id === '.' || id === '..') {
+      return null;
+    }
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.projectsDir);
+    } catch {
+      return null;
+    }
+    const prefixes = this.workspaces
+      .getRoots()
+      .map((root) => encodeProjectDir(root, this.platform));
+    const candidateDirs = entries.filter((entry) =>
+      matchesEncodedPrefix(entry, prefixes, this.platform),
+    );
+    const filename = `${id}.jsonl`;
+    for (const entry of candidateDirs) {
+      const file = path.join(this.projectsDir, entry, filename);
+      let stat: fsSync.Stats;
+      try {
+        stat = await fs.stat(file);
+        if (!stat.isFile() || stat.size === 0) continue;
+      } catch {
+        continue;
+      }
+      const meta = await readTranscriptMeta(file);
+      if (meta.localCommandOnly || !meta.cwd) continue;
+      let cwd: string;
+      try {
+        cwd = await this.workspaces.resolveWorkspacePath(meta.cwd);
+      } catch {
+        continue;
+      }
+      const resolvedId = meta.sessionId ?? id;
+      if (resolvedId !== id) continue;
+      const normalizeCwdKey = (value: string): string =>
+        canonicalPathKey(value, { platform: this.platform });
+      const liveCwds = new Set((await this.listRunningCwds()).map(normalizeCwdKey));
+      const directoryBusy = liveCwds.has(normalizeCwdKey(cwd));
+      return {
+        id: resolvedId,
+        cwd,
+        workspaceLabel: this.workspaces.labelFor(cwd),
+        title: meta.title ?? 'Untitled conversation',
+        lastPrompt: meta.lastPrompt,
+        gitBranch: meta.gitBranch,
+        updatedAt: Math.round(stat.mtimeMs),
+        sizeBytes: stat.size,
+        messageCount: meta.messageCount,
+        directoryBusy,
+        probablyLive: false,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Lists every Claude Code `.jsonl` transcript file under candidate project
+   * directories matching configured workspace roots (uncapped by the home
+   * screen's `limit = 60` budget). Callers must still verify each transcript's
+   * embedded `cwd` via `readTranscriptForIndex` / `workspaces.resolveWorkspacePath`.
+   */
+  async listAllTranscriptFiles(): Promise<ClaudeTranscriptFileEntry[]> {
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.projectsDir);
+    } catch {
+      return [];
+    }
+    const prefixes = this.workspaces
+      .getRoots()
+      .map((root) => encodeProjectDir(root, this.platform));
+    if (prefixes.length === 0) return [];
+
+    const candidateDirs = entries.filter((entry) =>
+      matchesEncodedPrefix(entry, prefixes, this.platform),
+    );
+    const files: ClaudeTranscriptFileEntry[] = [];
+    for (const entry of candidateDirs) {
+      const dir = path.join(this.projectsDir, entry);
+      let names: string[];
+      try {
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.jsonl')) continue;
+        const file = path.join(dir, name);
+        try {
+          const stat = await fs.stat(file);
+          if (!stat.isFile() || stat.size === 0 || stat.size > MAX_INDEX_TRANSCRIPT_BYTES) continue;
+          files.push({ file, mtimeMs: stat.mtimeMs, size: stat.size });
+        } catch {
+          /* vanished between readdir and stat */
+        }
+      }
+    }
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return files;
+  }
+
+  /** Resolves the on-disk `.jsonl` path for one known Claude conversation inside configured workspace roots. */
+  async transcriptPathFor(cwd: string, id: string): Promise<string | null> {
+    if (!id || id.includes('/') || id.includes('\\') || id.includes('\0') || id === '.' || id === '..') {
+      return null;
+    }
+    let resolved: string;
+    try {
+      resolved = await this.workspaces.resolveWorkspacePath(cwd);
+    } catch {
+      return null;
+    }
+    const dir = await this.resolveProjectDir(resolved);
+    return path.join(dir, `${id}.jsonl`);
+  }
+
+  /**
+   * Single-pass parse of a Claude Code `.jsonl` transcript file for derived
+   * search indexing: extracts metadata + all non-sidechain normalized events +
+   * per-event timestamps while strictly verifying `cwd` via
+   * `WorkspaceRegistry.resolveWorkspacePath` and skipping `localCommandOnly`
+   * probes.
+   */
+  async readTranscriptForIndex(file: string): Promise<ClaudeTranscriptForIndex | null> {
+    let stat: fsSync.Stats;
+    let text: string;
+    try {
+      stat = await fs.stat(file);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_INDEX_TRANSCRIPT_BYTES) return null;
+      text = await fs.readFile(file, 'utf8');
+    } catch {
+      return null;
+    }
+
+    let sessionId: string | null = null;
+    let rawCwd: string | null = null;
+    let gitBranch: string | null = null;
+    let aiTitle: string | null = null;
+    let firstPrompt: string | null = null;
+    let slashPrompt: string | null = null;
+    let sawAssistant = false;
+
+    const events: AgentEvent[] = [];
+    const eventTimestampsByIndex = new Map<number, number>();
+
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      let record: unknown;
+      try {
+        record = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (typeof record !== 'object' || record === null) continue;
+      const r = record as Record<string, unknown>;
+
+      if (typeof r.sessionId === 'string' && !sessionId) sessionId = r.sessionId;
+      if (typeof r.cwd === 'string' && r.cwd && !rawCwd) rawCwd = r.cwd;
+      if (typeof r.gitBranch === 'string') gitBranch = meaningfulBranch(r.gitBranch);
+
+      switch (r.type) {
+        case 'ai-title':
+          if (typeof r.aiTitle === 'string' && r.aiTitle.trim()) aiTitle = r.aiTitle.trim();
+          break;
+        case 'custom-title':
+          if (typeof r.title === 'string' && r.title.trim()) aiTitle = r.title.trim();
+          break;
+        case 'user':
+          if (r.isSidechain !== true && firstPrompt === null) {
+            const candidate = userText(r.message);
+            if (candidate) {
+              if (!candidate.startsWith('<')) firstPrompt = candidate;
+              else if (slashPrompt === null) slashPrompt = extractSlashCommandPrompt(candidate);
+            }
+          }
+          break;
+        case 'assistant':
+          if (r.isSidechain !== true) sawAssistant = true;
+          break;
+      }
+
+      const produced = transcriptRecordToEvents(record);
+      if (produced.length > 0) {
+        const ts = parseRecordTimestampMs(r.timestamp);
+        for (const ev of produced) {
+          const idx = events.length;
+          events.push(ev);
+          if (ts !== null) eventTimestampsByIndex.set(idx, ts);
+        }
+      }
+    }
+
+    const localCommandOnly = slashPrompt !== null && firstPrompt === null && !sawAssistant;
+    if (localCommandOnly) return null;
+    if (!rawCwd) return null;
+
+    let cwd: string;
+    try {
+      cwd = await this.workspaces.resolveWorkspacePath(rawCwd);
+    } catch {
+      return null;
+    }
+
+    const id = sessionId ?? path.basename(file, '.jsonl');
+    const promptForTitle = firstPrompt ?? slashPrompt;
+    const rawTitle = aiTitle ?? (promptForTitle ? fallbackTitle(promptForTitle) : null);
+    const title = rawTitle ? clampTitle(rawTitle) : 'Untitled conversation';
+
+    return {
+      id,
+      cwd,
+      title,
+      gitBranch,
+      file,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      events,
+      eventTimestampsByIndex,
+    };
   }
 
   /**
@@ -211,10 +467,13 @@ export class ConversationStore {
    * Containment is re-checked here rather than trusted from the caller — this
    * reads a file path derived from a browser-supplied id.
    */
-  async history(id: string, maxEvents = 400): Promise<AgentEvent[] | null> {
+  async history(
+    id: string,
+    optsOrMaxEvents: number | HistoryWindowOptions = 400,
+  ): Promise<AgentEvent[] | null> {
     const info = await this.find(id);
     if (!info) return null;
-    return this.historyForConversation(info, maxEvents);
+    return this.historyForConversation(info, optsOrMaxEvents);
   }
 
   /**
@@ -223,7 +482,10 @@ export class ConversationStore {
    * messages in one response. `find()`/`history()` each do a full directory
    * scan; calling both back to back would pay for it twice for no reason.
    */
-  async historyForConversation(info: ConversationInfo, maxEvents = 400): Promise<AgentEvent[]> {
+  async historyForConversation(
+    info: ConversationInfo,
+    optsOrMaxEvents: number | HistoryWindowOptions = 400,
+  ): Promise<AgentEvent[]> {
     const dir = await this.resolveProjectDir(info.cwd);
     const file = path.join(dir, `${info.id}.jsonl`);
     let text: string;
@@ -246,9 +508,7 @@ export class ConversationStore {
       events.push(...transcriptRecordToEvents(record));
     }
 
-    // Keep the tail: the end of a conversation is the part you are resuming
-    // from, and it is what a phone should scroll to.
-    return events.length > maxEvents ? events.slice(-maxEvents) : events;
+    return sliceEventsForWindow(events, optsOrMaxEvents);
   }
 
   private async resolveProjectDir(cwd: string): Promise<string> {
@@ -759,6 +1019,17 @@ function fallbackTitle(firstPrompt: string): string | null {
   }
 
   return truncate(lines[0] || '', 80) || null;
+}
+
+function parseRecordTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 100_000_000_000 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+  }
+  return null;
 }
 
 function truncate(value: string, max: number): string {

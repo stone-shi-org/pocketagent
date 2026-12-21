@@ -3,6 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentEvent } from '@pocketagent/protocol';
 import { piHistoryEvents } from '../sessions/normalize.js';
+import {
+  sliceEventsForWindow,
+  type HistoryWindowOptions,
+} from '../transcript-search/chunker.js';
 
 /**
  * Reading pi's own on-disk session transcripts.
@@ -42,11 +46,153 @@ export interface PiTranscriptStoreOptions {
   sessionsDir?: string;
 }
 
+export interface PiSessionFileEntry {
+  file: string;
+  mtimeMs: number;
+  size: number;
+}
+
+export interface PiTranscriptForIndex {
+  id: string;
+  cwd: string;
+  file: string;
+  mtimeMs: number;
+  size: number;
+  events: AgentEvent[];
+  eventTimestampsByIndex: Map<number, number>;
+}
+
 export class PiTranscriptStore {
   private readonly sessionsDir: string;
 
   constructor(options: PiTranscriptStoreOptions = {}) {
     this.sessionsDir = options.sessionsDir ?? path.join(os.homedir(), '.pi', 'agent', 'sessions');
+  }
+
+  /** Lists all `.jsonl` session files under `sessionsDir` for derived search sweeping. */
+  async listAllSessionFiles(): Promise<PiSessionFileEntry[]> {
+    let dirNames: string[];
+    try {
+      dirNames = await fs.readdir(this.sessionsDir);
+    } catch {
+      return [];
+    }
+    const files: PiSessionFileEntry[] = [];
+    for (const dirName of dirNames) {
+      const dir = path.join(this.sessionsDir, dirName);
+      let names: string[];
+      try {
+        names = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.jsonl')) continue;
+        const file = path.join(dir, name);
+        try {
+          const stat = await fs.stat(file);
+          if (!stat.isFile() || stat.size === 0 || stat.size > MAX_TRANSCRIPT_BYTES) continue;
+          files.push({ file, mtimeMs: stat.mtimeMs, size: stat.size });
+        } catch {
+          /* vanished between readdir and stat */
+        }
+      }
+    }
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return files;
+  }
+
+  /** Resolves the on-disk `.jsonl` file for a known pi session id + cwd. */
+  async transcriptPathFor(conversationId: string, cwd: string): Promise<string | null> {
+    if (
+      !conversationId ||
+      conversationId.includes('/') ||
+      conversationId.includes('\\') ||
+      conversationId.includes('\0')
+    ) {
+      return null;
+    }
+    const dir = path.join(this.sessionsDir, encodePiProjectDir(cwd));
+    let names: string[];
+    try {
+      names = await fs.readdir(dir);
+    } catch {
+      return null;
+    }
+    const suffix = `_${conversationId}.jsonl`;
+    const match = names.find((name) => name.endsWith(suffix));
+    return match ? path.join(dir, match) : null;
+  }
+
+  /**
+   * Parses a single pi `.jsonl` session file for derived search indexing
+   * (uncapped by the 400-event tail). Callers MUST verify `cwd` containment via
+   * `WorkspaceRegistry.resolveWorkspacePath` before indexing.
+   */
+  async readTranscriptForIndex(file: string): Promise<PiTranscriptForIndex | null> {
+    let text: string;
+    let mtimeMs: number;
+    let size: number;
+    try {
+      const stat = await fs.stat(file);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_TRANSCRIPT_BYTES) return null;
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
+      text = await fs.readFile(file, 'utf8');
+    } catch {
+      return null;
+    }
+
+    const lines = text.split('\n');
+    const header = parseJsonLine(lines[0]);
+    if (
+      !isRecord(header) ||
+      header.type !== 'session' ||
+      typeof header.id !== 'string' ||
+      !header.id.trim() ||
+      typeof header.cwd !== 'string' ||
+      !header.cwd.trim()
+    ) {
+      return null;
+    }
+
+    const messages: unknown[] = [];
+    const messageTimestamps: Array<number | null> = [];
+    for (const line of lines.slice(1)) {
+      const record = parseJsonLine(line);
+      if (isRecord(record) && record.type === 'message') {
+        messages.push(record.message);
+        messageTimestamps.push(parsePiTimestampMs(record.timestamp));
+      }
+    }
+
+    const events = piHistoryEvents(messages);
+    const eventTimestampsByIndex = new Map<number, number>();
+    let lastTs: number | null = parsePiTimestampMs(header.timestamp);
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i]!;
+      if ('id' in ev && typeof ev.id === 'string') {
+        const m = /^pi_hist_(?:bash_)?(\d+)(?:_\d+)?$/.exec(ev.id);
+        if (m?.[1]) {
+          const msgIdx = Number(m[1]);
+          const ts = messageTimestamps[msgIdx] ?? null;
+          if (ts !== null) lastTs = ts;
+        }
+      }
+      if (lastTs !== null) {
+        eventTimestampsByIndex.set(i, lastTs);
+      }
+    }
+
+    return {
+      id: header.id,
+      cwd: header.cwd,
+      file,
+      mtimeMs,
+      size,
+      events,
+      eventTimestampsByIndex,
+    };
   }
 
   /**
@@ -56,7 +202,11 @@ export class PiTranscriptStore {
    * anything missing, malformed, or recorded under a different cwd than
    * expected.
    */
-  async history(conversationId: string, cwd: string, maxEvents = 400): Promise<AgentEvent[]> {
+  async history(
+    conversationId: string,
+    cwd: string,
+    optsOrMaxEvents: number | HistoryWindowOptions = 400,
+  ): Promise<AgentEvent[]> {
     const dir = path.join(this.sessionsDir, encodePiProjectDir(cwd));
     let names: string[];
     try {
@@ -101,7 +251,7 @@ export class PiTranscriptStore {
     }
 
     const events = piHistoryEvents(messages);
-    return events.length > maxEvents ? events.slice(-maxEvents) : events;
+    return sliceEventsForWindow(events, optsOrMaxEvents);
   }
 }
 
@@ -129,4 +279,15 @@ function parseJsonLine(line: string | undefined): unknown {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parsePiTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 100_000_000_000 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+  }
+  return null;
 }

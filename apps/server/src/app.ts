@@ -16,6 +16,11 @@ import { agentInstallRoutes } from './routes/agent-install.js';
 import { agentSummaryRoutes } from './routes/agent-summary.js';
 import { ciRoutes } from './routes/ci.js';
 import { CiBuildWatchService } from './ci/index.js';
+import {
+  TranscriptSearchService,
+  type TranscriptSearchServiceOptions,
+} from './transcript-search/index.js';
+import { transcriptSearchRoutes } from './routes/transcript-search.js';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import {
@@ -309,12 +314,30 @@ export interface BuildAppOptions {
   desktopOptions?: Partial<Omit<DesktopHelperServiceOptions, 'isEnabled'>>;
   /** Injected in tests so each run gets an isolated database. */
   db?: Db;
+  /** Injected in tests to point at a fixture directory instead of a real `~/.claude/projects`. */
+  conversationsProjectsDir?: string;
   /** Injected in tests to point at a fixture directory instead of a real `~/.gemini`. */
   agyTranscripts?: AgyTranscriptStore;
   /** Injected in tests to point at a fixture directory instead of a real `~/.codex`. */
   codexTranscripts?: CodexTranscriptStore;
   /** Injected in tests to point at a fixture directory instead of a real `~/.pi`. */
   piTranscripts?: PiTranscriptStore;
+  /** PA-321: enable background transcript search sweep & Codex/Opencode backfill workers (default true outside test). */
+  enableTranscriptSearchWorkers?: boolean;
+  /** PA-321: injectable test seams for `TranscriptSearchService`. */
+  transcriptSearchOptions?: Partial<
+    Pick<
+      TranscriptSearchServiceOptions,
+      | 'bootSweepDelayMs'
+      | 'periodicSweepIntervalMs'
+      | 'backfillThrottleMs'
+      | 'maxBackfillPerPass'
+      | 'isAgentBinaryAvailable'
+      | 'codexHistory'
+      | 'opencodeHistory'
+      | 'now'
+    >
+  >;
   /**
    * Injected in tests so each run gets an isolated directory instead of the
    * real `<REPO_ROOT>/data/planner-workspaces` — a test builds its `Config`
@@ -809,7 +832,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   push.init(config.pushContact);
 
   const childEnv = buildChildEnv({ cwd: config.workspaceRoots[0] ?? process.cwd() });
-  const conversations = new ConversationStore({ workspaces });
+  const conversations = new ConversationStore({
+    workspaces,
+    ...(options.conversationsProjectsDir ? { projectsDir: options.conversationsProjectsDir } : {}),
+  });
   const agyTranscripts = options.agyTranscripts ?? new AgyTranscriptStore();
   const codexTranscripts = options.codexTranscripts ?? new CodexTranscriptStore();
   const piTranscripts = options.piTranscripts ?? new PiTranscriptStore();
@@ -1534,6 +1560,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   localCommands.attachServices({ sessions, workspaces, usage });
 
+  // PA-321 (Epic PA-320): Derived FTS5 chat transcript search across coding
+  // agents (claude, agy, pi, codex, opencode) and Pocket Agents (planner).
+  const transcriptSearch = new TranscriptSearchService({
+    db,
+    workspaces,
+    agents,
+    sessions,
+    conversations,
+    agyTranscripts,
+    codexTranscripts,
+    piTranscripts,
+    plannerWorkspaces,
+    plannerChats,
+    settingsEncKey: config.settingsEncKey,
+    logger: app.log,
+    enableBackgroundWorkers:
+      options.enableTranscriptSearchWorkers ?? config.nodeEnv !== 'test',
+    ...options.transcriptSearchOptions,
+  });
+  transcriptSearch.start();
+
   const context: PocketContext = {
     config,
     browsers,
@@ -1613,6 +1660,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     noteAutocomplete,
     autocompleteMetrics,
     ci,
+    transcriptSearch,
     clientErrors,
     hostPlatform,
     ...(hostProfileLookupOpts !== undefined ? { hostProfileLookupOpts } : {}),
@@ -2201,6 +2249,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(plannerRoutes);
   await app.register(docWorkspaceRoutes);
   await app.register(notesRoutes);
+  await app.register(transcriptSearchRoutes);
   await app.register(clipartRoutes);
   await app.register(mcpRegistryRoutes);
   await app.register(telegramRoutes);
@@ -2484,6 +2533,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     telegramBridge.stop();
     pageWatch.stop();
     ci.stop();
+    transcriptSearch.stop();
     holder.stop();
 
     // PA-199 (Round 4 §3): synchronous cutoff point — snapshot active turns and

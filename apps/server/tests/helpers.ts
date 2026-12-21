@@ -172,6 +172,10 @@ export async function createTestApp(
     clipartGenerateFetch?: BuildAppOptions['clipartGenerateFetch'];
     /** PA-317: inject timing/limit overrides for `/api/voice/stream` tests. */
     voiceStreamOptions?: BuildAppOptions['voiceStreamOptions'];
+    /** PA-321: isolate Claude projects dir and inject transcript search test seams. */
+    conversationsProjectsDir?: BuildAppOptions['conversationsProjectsDir'];
+    enableTranscriptSearchWorkers?: BuildAppOptions['enableTranscriptSearchWorkers'];
+    transcriptSearchOptions?: BuildAppOptions['transcriptSearchOptions'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -228,6 +232,13 @@ export async function createTestApp(
     ...(extra.clipartRemoteOptions ? { clipartRemoteOptions: extra.clipartRemoteOptions } : {}),
     ...(extra.clipartGenerateFetch ? { clipartGenerateFetch: extra.clipartGenerateFetch } : {}),
     ...(extra.voiceStreamOptions ? { voiceStreamOptions: extra.voiceStreamOptions } : {}),
+    ...(extra.conversationsProjectsDir
+      ? { conversationsProjectsDir: extra.conversationsProjectsDir }
+      : {}),
+    enableTranscriptSearchWorkers: extra.enableTranscriptSearchWorkers ?? false,
+    ...(extra.transcriptSearchOptions
+      ? { transcriptSearchOptions: extra.transcriptSearchOptions }
+      : {}),
     durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),
