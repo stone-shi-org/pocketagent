@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   cleanCompactionErrorMessage,
   extractSpokenSummary,
@@ -7,6 +7,12 @@ import {
   type NoteAnnotation,
   type NoteSelectionAnchor,
 } from '@pocketagent/protocol';
+import {
+  getLayoutModePref,
+  resolveIsDesktop,
+  subscribeLayoutModePref,
+} from '../agent/layout-mode-pref.js';
+import { DESKTOP_QUERY } from '../hooks/useMediaQuery.js';
 import type { TranscriptItem, TranscriptState, TurnNode } from '../agent/transcript.js';
 import { groupIntoTurns } from '../agent/transcript.js';
 import {
@@ -46,6 +52,17 @@ import {
  * through turn N's output looking for its prompt anyway.
  */
 const STICKY_WINDOW = 3;
+
+/** Below this visible viewport height (px), pinned headers steal too much of
+    the screen — covers every phone in landscape (~320–440px), phones with the
+    soft keyboard open (~340–460px), and very short desktop windows. */
+export const MIN_VIEWPORT_HEIGHT_FOR_STICKY = 520;
+
+/** Below this `.transcript` scroll-container height (px), even a single pinned
+    pill (~60px with glass framing) leaves too little room to read replies —
+    covers phone landscape/keyboard layouts, short floating chat panels, and
+    panes squeezed by Pinned Notes. */
+export const MIN_TRANSCRIPT_HEIGHT_FOR_STICKY = 340;
 
 /** Visual gap between two stacked pinned headers. Baked into the JS-computed
     `top` offsets rather than left to CSS margin — see the comment on
@@ -183,6 +200,24 @@ export function Transcript({
   const allKeys = useMemo(() => allTurns.map((t) => t.key), [allTurns]);
   const { heights, getHeaderRef, headerElementsRef, recompute } = useStackedOffsets(allKeys, scrollRef);
 
+  const bodyElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const bodyCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map());
+
+  const getBodyRef = useCallback((turnKey: string) => {
+    let cb = bodyCallbacksRef.current.get(turnKey);
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        if (el) {
+          bodyElementsRef.current.set(turnKey, el);
+        } else {
+          bodyElementsRef.current.delete(turnKey);
+        }
+      };
+      bodyCallbacksRef.current.set(turnKey, cb);
+    }
+    return cb;
+  }, []);
+
   // Fall back to live header geometry on any transient render where state
   // hasn't caught up yet so sticky pills can never collapse onto `top: 0`.
   const resolvedHeights = useMemo(() => {
@@ -193,11 +228,18 @@ export function Transcript({
     });
   }, [allKeys, heights, headerElementsRef]);
 
+  // Initial window ceiling for SSR / first paint before container height is
+  // measured, so phone landscape mounts with 0 pinned pills on the first frame.
+  const initialStickyWindow = useMemo(
+    () => computeEffectiveStickyWindow(readStickyViewportMetrics(null, readIsPhoneViewport())),
+    [],
+  );
+
   // Unified sticky + docked overlay state updated via rAF on scroll instead of
   // storing raw `scrollTop` in React state (which previously forced a full
   // Transcript re-render on every scroll pixel and caused iOS momentum-scroll
   // desyncs/jumps). `sticky === null` before initial measurement falls back to
-  // the last STICKY_WINDOW turns for SSR / first paint.
+  // the last `initialStickyWindow` turns for SSR / first paint.
   const [scrollOverlay, setScrollOverlay] = useState<{
     sticky: ReadonlySet<number> | null;
     docked: ReadonlySet<number>;
@@ -226,9 +268,16 @@ export function Transcript({
   const syncScrollOverlay = useCallback((options?: { freezeSticky?: boolean }): void => {
     const container = scrollRef.current;
     if (!container) return;
+    const containerRect = container.getBoundingClientRect();
+    // Skip while hidden (`display: none` in an inactive DesktopShell tab) so
+    // a 0px height measurement never clears sticky state behind the user's back.
+    if (containerRect.width === 0 && containerRect.height === 0) return;
+
     const { allKeys: keys, promptTurnIndices: promptIndices, resolvedHeights: curHeights } =
       latestLayoutRef.current;
-    const containerRect = container.getBoundingClientRect();
+    const effectiveStickyWindow = computeEffectiveStickyWindow(
+      readStickyViewportMetrics(containerRect.height, readIsPhoneViewport()),
+    );
     const relTops = new Map<number, number>();
     const liveHeights = curHeights.slice();
 
@@ -244,9 +293,17 @@ export function Transcript({
     }
 
     const current = scrollOverlayRef.current;
-    const nextSticky = options?.freezeSticky
-      ? (current.sticky ?? new Set(promptIndices.slice(-STICKY_WINDOW)))
-      : computeStickyTurnIndices(promptIndices, relTops, liveHeights);
+    const nextSticky =
+      effectiveStickyWindow <= 0
+        ? new Set<number>()
+        : options?.freezeSticky
+          ? new Set(
+              tailSlice(
+                current.sticky ? Array.from(current.sticky) : promptIndices,
+                effectiveStickyWindow,
+              ),
+            )
+          : computeStickyTurnIndices(promptIndices, relTops, liveHeights, effectiveStickyWindow);
     const nextTops = computeActiveStickyTops(promptIndices, nextSticky, liveHeights);
     const nextDocked = new Set<number>();
     let maxBottom = 0;
@@ -295,9 +352,67 @@ export function Transcript({
     });
   }, [headerElementsRef]);
 
+  const jumpToTurnReply = useCallback(
+    (turnIdx: number): void => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const containerRect = container.getBoundingClientRect();
+      if (containerRect.width === 0 && containerRect.height === 0) return;
+
+      const { allKeys: keys, promptTurnIndices: promptIndices, resolvedHeights: curHeights } =
+        latestLayoutRef.current;
+      const turnKey = keys[turnIdx];
+      if (!turnKey) return;
+      const bodyEl = bodyElementsRef.current.get(turnKey);
+      if (!bodyEl) return;
+
+      const liveHeights = curHeights.slice();
+      for (const idx of promptIndices) {
+        if ((liveHeights[idx] ?? 0) <= 0) {
+          const k = keys[idx];
+          const h = k ? (headerElementsRef.current.get(k)?.getBoundingClientRect().height ?? 0) : 0;
+          if (h > 0) liveHeights[idx] = h;
+        }
+      }
+
+      const effectiveStickyWindow = computeEffectiveStickyWindow(
+        readStickyViewportMetrics(containerRect.height, readIsPhoneViewport()),
+      );
+      const bodyRect = bodyEl.getBoundingClientRect();
+      const bodyTopInScroll = container.scrollTop + (bodyRect.top - containerRect.top);
+      const targetScrollTop = computeJumpToReplyScrollTop(
+        turnIdx,
+        bodyTopInScroll,
+        promptIndices,
+        liveHeights,
+        effectiveStickyWindow,
+      );
+
+      // Update tail-follow state immediately so a streaming token arriving
+      // mid-smooth-scroll cannot yank the viewport back down to the bottom.
+      const targetAtBottom = container.scrollHeight - targetScrollTop - container.clientHeight < 80;
+      pinnedRef.current = targetAtBottom;
+      setPinned((prev) => (prev === targetAtBottom ? prev : targetAtBottom));
+
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: targetScrollTop,
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      } else {
+        container.scrollTop = targetScrollTop;
+      }
+    },
+    [headerElementsRef],
+  );
+
   const stickyTurnIndices = useMemo(
-    () => scrollOverlay.sticky ?? new Set(promptTurnIndices.slice(-STICKY_WINDOW)),
-    [scrollOverlay.sticky, promptTurnIndices],
+    () => scrollOverlay.sticky ?? new Set(tailSlice(promptTurnIndices, initialStickyWindow)),
+    [scrollOverlay.sticky, promptTurnIndices, initialStickyWindow],
   );
 
   // Compute stacking offsets for the currently active sticky turns
@@ -317,6 +432,10 @@ export function Transcript({
   // `stickySignature`-only re-syncs so oscillating sticky geometry can never
   // spin synchronously into React #185.
   useLayoutEffect(() => {
+    const liveKeys = new Set(latestLayoutRef.current.allKeys);
+    for (const key of bodyCallbacksRef.current.keys()) {
+      if (!liveKeys.has(key)) bodyCallbacksRef.current.delete(key);
+    }
     const prev = prevLayoutInputsRef.current;
     const inputsChanged =
       prev === null ||
@@ -335,6 +454,53 @@ export function Transcript({
     stickyLayoutPassesRef.current += 1;
     syncScrollOverlay(freezeSticky ? { freezeSticky: true } : undefined);
   }, [allKeysSignature, promptTurnsSignature, heightsSignature, stickySignature, syncScrollOverlay]);
+
+  // Re-evaluate sticky window whenever viewport height/orientation, iOS soft
+  // keyboard (visualViewport), container height (e.g. Pinned Notes or resized
+  // floating pane), or desktop/mobile layout mode changes.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onViewportChange = (): void => {
+      if (typeof requestAnimationFrame === 'function') {
+        if (scrollRafRef.current === null) {
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            stickyLayoutPassesRef.current = 0;
+            syncScrollOverlay();
+          });
+        }
+      } else {
+        stickyLayoutPassesRef.current = 0;
+        syncScrollOverlay();
+      }
+    };
+
+    window.addEventListener?.('resize', onViewportChange);
+    window.addEventListener?.('orientationchange', onViewportChange);
+    const vv = window.visualViewport;
+    vv?.addEventListener?.('resize', onViewportChange);
+
+    const mql =
+      typeof window.matchMedia === 'function' ? window.matchMedia(DESKTOP_QUERY) : null;
+    mql?.addEventListener?.('change', onViewportChange);
+    const unsubscribeLayoutMode = subscribeLayoutModePref(onViewportChange);
+
+    let observer: ResizeObserver | null = null;
+    const container = scrollRef.current;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => onViewportChange());
+      observer.observe(container);
+    }
+
+    return () => {
+      window.removeEventListener?.('resize', onViewportChange);
+      window.removeEventListener?.('orientationchange', onViewportChange);
+      vv?.removeEventListener?.('resize', onViewportChange);
+      mql?.removeEventListener?.('change', onViewportChange);
+      unsubscribeLayoutMode();
+      observer?.disconnect();
+    };
+  }, [syncScrollOverlay]);
 
   // Follow the tail when new items/history arrive, without hijacking manual
   // scrolls near the bottom (never depend on `pinned`, and set `scrollTop`
@@ -423,10 +589,13 @@ export function Transcript({
           <TurnPanel
             key={turnKey}
             turn={turn}
+            turnIdx={turnIdx}
             sticky={sticky}
             docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={getHeaderRef(turnKey)}
+            setBodyRef={getBodyRef(turnKey)}
+            onJumpToReply={jumpToTurnReply}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -462,10 +631,13 @@ export function Transcript({
           <TurnPanel
             key={turnKey}
             turn={turn}
+            turnIdx={turnIdx}
             sticky={sticky}
             docked={scrollOverlay.docked.has(turnIdx)}
             top={sticky ? activeStickyTops.get(turnIdx) : undefined}
             setHeaderRef={getHeaderRef(turnKey)}
+            setBodyRef={getBodyRef(turnKey)}
+            onJumpToReply={jumpToTurnReply}
             onHeightChange={recompute}
             onSelectPrompt={onSelectPrompt}
             onUndoTurn={onUndoTurn}
@@ -544,6 +716,181 @@ function arraysEqual(a: readonly number[], b: readonly number[]): boolean {
   return true;
 }
 
+function tailSlice<T>(items: readonly T[], count: number): T[] {
+  if (count <= 0) return [];
+  return items.slice(-count);
+}
+
+export interface StickyViewportMetrics {
+  /** Effective visible window height (min of `innerHeight` and unzoomed `visualViewport.height`), or `null` when unavailable (e.g. SSR). */
+  viewportHeight: number | null;
+  /** Visible viewport width (`innerWidth` / `visualViewport.width`), or `null` when unavailable. */
+  viewportWidth: number | null;
+  /** Rendered height of `.transcript`, or `null` when unavailable / hidden. */
+  containerHeight: number | null;
+  /** True when running in the phone/mobile UI (not desktop/iPad). Always `false` in SSR when `matchMedia` is absent. */
+  isPhone: boolean;
+  /** Maximum pinned prompt count ceiling (defaults to `STICKY_WINDOW = 3`). */
+  maxWindow?: number;
+}
+
+function readIsPhoneViewport(): boolean {
+  const override = getLayoutModePref();
+  if (override === 'mobile') return true;
+  if (override === 'desktop') return false;
+  // Treat SSR / non-browser test environments without `matchMedia` as non-phone
+  // so initial server markup and unit tests without DOM media mocks keep
+  // standard desktop pinning until client layout measures the viewport.
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return !resolveIsDesktop(override, window.matchMedia(DESKTOP_QUERY).matches);
+}
+
+export function readStickyViewportMetrics(
+  containerHeight: number | null,
+  isPhone: boolean,
+): StickyViewportMetrics {
+  if (typeof window === 'undefined') {
+    return {
+      viewportHeight: null,
+      viewportWidth: null,
+      containerHeight,
+      isPhone,
+    };
+  }
+  const innerHeight =
+    typeof window.innerHeight === 'number' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+      ? window.innerHeight
+      : null;
+  const innerWidth =
+    typeof window.innerWidth === 'number' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : null;
+  const vv = window.visualViewport;
+  // Ignore pinch-zoomed viewports where visualViewport shrinks due to zoom
+  // rather than an on-screen keyboard (matches `computeVisualViewportBox`).
+  const unzoomedVv =
+    vv && (typeof vv.scale !== 'number' || Math.abs(vv.scale - 1) <= 0.05) ? vv : null;
+  const vvHeight =
+    unzoomedVv && Number.isFinite(unzoomedVv.height) && unzoomedVv.height > 0
+      ? unzoomedVv.height
+      : null;
+  const vvWidth =
+    unzoomedVv && Number.isFinite(unzoomedVv.width) && unzoomedVv.width > 0
+      ? unzoomedVv.width
+      : null;
+
+  const viewportHeight =
+    vvHeight !== null && innerHeight !== null
+      ? Math.min(vvHeight, innerHeight)
+      : (vvHeight ?? innerHeight);
+  const viewportWidth = innerWidth ?? vvWidth;
+
+  return {
+    viewportHeight,
+    viewportWidth,
+    containerHeight,
+    isPhone,
+  };
+}
+
+/**
+ * Compute how many prompt headers may pin at the top of `.transcript` given
+ * the current window/container height and phone/desktop layout:
+ * - Phone UI in landscape, short viewports (< 520px, including phone soft
+ *   keyboard up), or short transcript panes (< 340px): `0` (no pinning).
+ * - Phone UI in portrait: scales to `1` on compact phones (< 680px) or at most
+ *   `2` on taller phones so docked pills never overwhelm the chat area.
+ * - Desktop / iPad: scales from `1` to `3` with available transcript height,
+ *   keeping the full `3` pills on normal desktop/iPad windows.
+ */
+export function computeEffectiveStickyWindow({
+  viewportHeight,
+  viewportWidth,
+  containerHeight,
+  isPhone,
+  maxWindow = STICKY_WINDOW,
+}: StickyViewportMetrics): number {
+  if (maxWindow <= 0) return 0;
+
+  const hasViewportHeight =
+    viewportHeight !== null && Number.isFinite(viewportHeight) && viewportHeight > 0;
+  const hasViewportWidth =
+    viewportWidth !== null && Number.isFinite(viewportWidth) && viewportWidth > 0;
+  const hasContainerHeight =
+    containerHeight !== null && Number.isFinite(containerHeight) && containerHeight > 0;
+
+  const isLandscape = hasViewportHeight && hasViewportWidth && viewportWidth > viewportHeight;
+  // Every phone in landscape has height well under 600px (~320–440px), while
+  // guarding `< 600` avoids disabling pinning on landscape iPad Mini in Safari
+  // (~650px) or a wide desktop monitor previewing mobile layout mode.
+  if (isPhone && isLandscape && viewportHeight < 600) return 0;
+
+  if (hasViewportHeight && viewportHeight < MIN_VIEWPORT_HEIGHT_FOR_STICKY) return 0;
+  if (hasContainerHeight && containerHeight < MIN_TRANSCRIPT_HEIGHT_FOR_STICKY) return 0;
+
+  let limit = maxWindow;
+
+  if (isPhone) {
+    limit = Math.min(limit, hasViewportHeight && viewportHeight < 680 ? 1 : 2);
+  }
+
+  // Keep docked glass height (~60px for 1 pill, ~108px for 2, ~156px for 3)
+  // comfortably under ~30% of the visible transcript pane.
+  if (hasContainerHeight) {
+    if (containerHeight < 450) {
+      limit = Math.min(limit, 1);
+    } else if (containerHeight < 560) {
+      limit = Math.min(limit, 2);
+    }
+  } else if (hasViewportHeight) {
+    if (viewportHeight < 640) {
+      limit = Math.min(limit, 1);
+    } else if (viewportHeight < 740) {
+      limit = Math.min(limit, 2);
+    }
+  }
+
+  return Math.max(0, limit);
+}
+
+/**
+ * Compute the `scrollTop` that aligns `targetTurnIdx`'s `.turn-body` directly
+ * below the docked prompt stack that will settle at `targetTurnIdx` (up to
+ * `stickyWindow` prompt headers ending at `targetTurnIdx`, rather than
+ * whichever turns happen to be docked at the current scroll offset).
+ */
+export function computeJumpToReplyScrollTop(
+  targetTurnIdx: number,
+  bodyTopInScroll: number,
+  promptTurnIndices: readonly number[],
+  heights: readonly number[],
+  stickyWindow = STICKY_WINDOW,
+  stickyGap = STICKY_GAP,
+  topInset = TOP_INSET,
+  panelBottomPad = PANEL_BOTTOM_PAD,
+): number {
+  const pos = promptTurnIndices.indexOf(targetTurnIdx);
+  if (pos === -1 || stickyWindow <= 0) {
+    return Math.max(0, Math.round(bodyTopInScroll - topInset));
+  }
+  const stackIndices = promptTurnIndices.slice(Math.max(0, pos - stickyWindow + 1), pos + 1);
+  let stackHeight = 0;
+  for (const idx of stackIndices) {
+    const h = heights[idx] ?? 0;
+    if (h > 0) {
+      if (stackHeight > 0) stackHeight += stickyGap;
+      stackHeight += h;
+    }
+  }
+  const dockOffset = stackHeight > 0 ? topInset + stackHeight + panelBottomPad : topInset;
+  const raw = bodyTopInScroll - dockOffset;
+  // Snap tiny residual offsets (e.g. Turn 0's 2px margin difference) to 0 so
+  // jumping to the first turn cleanly dissolves the top glass dock.
+  return raw <= 4 ? 0 : Math.round(raw);
+}
+
 /**
  * Choose up to `stickyWindow` most-recent prompt turns whose headers have
  * reached or scrolled past the top stacking zone.
@@ -561,16 +908,16 @@ export function computeStickyTurnIndices(
   stickyGap = STICKY_GAP,
   topInset = TOP_INSET,
 ): Set<number> {
-  if (promptTurnIndices.length === 0) return new Set();
+  if (stickyWindow <= 0 || promptTurnIndices.length === 0) return new Set();
   if (relTops.size === 0) {
-    return new Set(promptTurnIndices.slice(-stickyWindow));
+    return new Set(tailSlice(promptTurnIndices, stickyWindow));
   }
 
   const passed: number[] = [];
   for (const turnIdx of promptTurnIndices) {
     const relTop = relTops.get(turnIdx);
     if (relTop === undefined) continue;
-    const windowAbove = passed.slice(-stickyWindow);
+    const windowAbove = tailSlice(passed, stickyWindow);
     let stackOffset = 0;
     for (const prevIdx of windowAbove) {
       const h = heights[prevIdx] ?? 0;
@@ -584,7 +931,7 @@ export function computeStickyTurnIndices(
   // Only return the passed turns (up to stickyWindow). Returning the trailing
   // turns when `passed` is empty (e.g. at scrollTop <= 0 or during iOS top
   // rubber-band bounce) would needlessly flip the bottom turns to `.pinned`.
-  return new Set(passed.slice(-stickyWindow));
+  return new Set(tailSlice(passed, stickyWindow));
 }
 
 /**
@@ -739,10 +1086,13 @@ function isTextNodeClipped(el: HTMLElement): boolean {
 
 function TurnPanel({
   turn,
+  turnIdx,
   sticky,
   docked,
   top,
   setHeaderRef,
+  setBodyRef,
+  onJumpToReply,
   onHeightChange,
   onSelectPrompt,
   onUndoTurn,
@@ -763,10 +1113,13 @@ function TurnPanel({
   isLatestTurn,
 }: {
   turn: TurnNode;
+  turnIdx: number;
   sticky: boolean;
   docked: boolean;
   top: number | undefined;
   setHeaderRef: ((el: HTMLElement | null) => void) | undefined;
+  setBodyRef: ((el: HTMLElement | null) => void) | undefined;
+  onJumpToReply?: (turnIdx: number) => void;
   onHeightChange?: () => void;
   onSelectPrompt?: (prompt: string) => void;
   onUndoTurn?: (turnId: string) => void;
@@ -852,6 +1205,43 @@ function TurnPanel({
     onHeightChange?.();
   }, [expanded, canExpand, onHeightChange]);
 
+  const canJumpToReply = Boolean(sticky && docked && onJumpToReply);
+  const promptJumpLabel = useMemo(() => {
+    if (!canJumpToReply) return undefined;
+    const summary = (headline?.lead ?? promptText).trim();
+    return summary ? `Jump to top of reply: ${summary.slice(0, 80)}` : 'Jump to top of reply';
+  }, [canJumpToReply, headline, promptText]);
+
+  const handleHeaderClick = (e: MouseEvent<HTMLElement>): void => {
+    if (!canJumpToReply) return;
+    const rawTarget = e.target as Node | null;
+    const targetEl =
+      rawTarget && typeof (rawTarget as Element).closest === 'function'
+        ? (rawTarget as Element)
+        : (rawTarget?.parentElement ?? null);
+    if (targetEl?.closest('button, a, input, textarea, select')) {
+      return;
+    }
+    const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (
+      selection &&
+      selection.toString().length > 0 &&
+      selection.anchorNode &&
+      e.currentTarget.contains(selection.anchorNode)
+    ) {
+      return;
+    }
+    onJumpToReply?.(turnIdx);
+  };
+
+  const handlePromptKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
+    if (!canJumpToReply) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onJumpToReply?.(turnIdx);
+    }
+  };
+
   return (
     <>
       {turn.prompt && (
@@ -859,10 +1249,16 @@ function TurnPanel({
           ref={setHeaderRef}
           className={`turn-header${sticky ? ' pinned' : ''}${sticky && docked ? ' docked' : ''}${expanded ? ' expanded' : ''}`}
           style={sticky ? { top: (top ?? 0) + TOP_INSET } : undefined}
+          onClick={canJumpToReply ? handleHeaderClick : undefined}
+          title={canJumpToReply ? 'Jump to top of reply' : undefined}
         >
           <div
             ref={promptTextRef}
             className={`prompt-text${expanded ? ' expanded' : ''}${!expanded && headline?.change ? ' has-change' : ''}`}
+            role={canJumpToReply ? 'button' : undefined}
+            tabIndex={canJumpToReply ? 0 : undefined}
+            aria-label={promptJumpLabel}
+            onKeyDown={canJumpToReply ? handlePromptKeyDown : undefined}
           >
             {turn.prompt.text
               ? expanded
@@ -895,6 +1291,7 @@ function TurnPanel({
               onClick={toggleExpand}
               aria-expanded={expanded}
               aria-label={expanded ? 'Collapse prompt' : 'Expand prompt'}
+              title={expanded ? 'Collapse prompt' : 'Expand prompt'}
             >
               <span className="chev" aria-hidden="true">
                 {expanded ? '▾' : '▸'}
@@ -916,7 +1313,7 @@ function TurnPanel({
       {turn.prompt?.noteContext && (
         <SentNoteContextChips context={turn.prompt.noteContext} onOpenNote={onOpenChangedFileNote} />
       )}
-      <div className="turn-body">
+      <div className="turn-body" ref={setBodyRef}>
         {turn.leaves.map((leaf) => (
           <Item
             key={leaf.key}

@@ -2,10 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { emptyTranscript, type TurnNode } from '../agent/transcript.js';
 import {
+  MIN_TRANSCRIPT_HEIGHT_FOR_STICKY,
+  MIN_VIEWPORT_HEIGHT_FOR_STICKY,
   Transcript,
   computeActiveStickyTops,
+  computeEffectiveStickyWindow,
+  computeJumpToReplyScrollTop,
   computeStickyTurnIndices,
   promptHasHiddenContent,
+  readStickyViewportMetrics,
   transcriptToMarkdown,
 } from './Transcript.js';
 import { FollowUpChips } from './FollowUpChips.js';
@@ -413,5 +418,210 @@ describe('Transcript component', () => {
 
     const sticky = computeStickyTurnIndices(promptTurnIndices, relTops, heights);
     expect([...sticky]).toEqual([]);
+  });
+
+  it('returns no sticky turns when stickyWindow is 0 (both measured and unmeasured relTops)', () => {
+    const promptTurnIndices = [0, 1, 2, 3];
+    const heights = [40, 40, 40, 40];
+    const relTops = new Map<number, number>([
+      [0, -900],
+      [1, -400],
+      [2, 10],
+      [3, 58],
+    ]);
+
+    expect([...computeStickyTurnIndices(promptTurnIndices, relTops, heights, 0)]).toEqual([]);
+    expect([...computeStickyTurnIndices(promptTurnIndices, new Map(), heights, 0)]).toEqual([]);
+    expect([...computeStickyTurnIndices(promptTurnIndices, relTops, heights, 1)]).toEqual([3]);
+    expect([...computeStickyTurnIndices(promptTurnIndices, relTops, heights, 2)]).toEqual([2, 3]);
+  });
+
+  it('disables pinning on phone landscape, short viewports, and short transcript panes, and scales adaptively with height', () => {
+    // Phone landscape (iPhone SE, 15 Pro, 16 Pro Max, and even taller 550px phone landscape): always 0
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 667,
+        viewportHeight: 375,
+        containerHeight: 180,
+        isPhone: true,
+      }),
+    ).toBe(0);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 852,
+        viewportHeight: 393,
+        containerHeight: 210,
+        isPhone: true,
+      }),
+    ).toBe(0);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 956,
+        viewportHeight: 440,
+        containerHeight: 260,
+        isPhone: true,
+      }),
+    ).toBe(0);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1100,
+        viewportHeight: 550,
+        containerHeight: 380,
+        isPhone: true,
+      }),
+    ).toBe(0);
+
+    // Phone portrait with soft keyboard open (visualViewport shrinks below MIN_VIEWPORT_HEIGHT_FOR_STICKY): 0
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 393,
+        viewportHeight: MIN_VIEWPORT_HEIGHT_FOR_STICKY - 1,
+        containerHeight: 360,
+        isPhone: true,
+      }),
+    ).toBe(0);
+
+    // Compact phone portrait (iPhone SE Safari): scales to 1
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 375,
+        viewportHeight: 553,
+        containerHeight: 385,
+        isPhone: true,
+      }),
+    ).toBe(1);
+
+    // Tall phone portrait (iPhone 15 Pro / Pro Max): caps at 2
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 393,
+        viewportHeight: 710,
+        containerHeight: 530,
+        isPhone: true,
+      }),
+    ).toBe(2);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 430,
+        viewportHeight: 932,
+        containerHeight: 720,
+        isPhone: true,
+      }),
+    ).toBe(2);
+
+    // Desktop / iPad with short window or short floating/split pane: 0
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1200,
+        viewportHeight: 480,
+        containerHeight: 340,
+        isPhone: false,
+      }),
+    ).toBe(0);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        containerHeight: MIN_TRANSCRIPT_HEIGHT_FOR_STICKY - 1,
+        isPhone: false,
+      }),
+    ).toBe(0);
+
+    // Desktop moderate panes scale 1 -> 2 -> 3
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        containerHeight: 400,
+        isPhone: false,
+      }),
+    ).toBe(1);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        containerHeight: 500,
+        isPhone: false,
+      }),
+    ).toBe(2);
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        containerHeight: 740,
+        isPhone: false,
+      }),
+    ).toBe(3);
+
+    // SSR / unmeasured environment defaults to full sticky window
+    expect(
+      computeEffectiveStickyWindow({
+        viewportWidth: null,
+        viewportHeight: null,
+        containerHeight: null,
+        isPhone: false,
+      }),
+    ).toBe(3);
+  });
+
+  it('computes jump-to-reply scrollTop using the destination sticky stack for that prompt', () => {
+    // Turn 0 is promptless (e.g. startup notice); prompt turns are indices 1..5.
+    const promptTurnIndices = [1, 2, 3, 4, 5];
+    const heights = [0, 40, 42, 38, 44, 40];
+
+    // Jumping to first prompt turn (idx 1) near top snaps tiny residual offset (<= 4px) to 0.
+    expect(computeJumpToReplyScrollTop(1, 62, promptTurnIndices, heights, 3)).toBe(0);
+    // If first prompt has a tall screenshot above `.turn-body`, scroll past the attachment.
+    expect(computeJumpToReplyScrollTop(1, 300, promptTurnIndices, heights, 3)).toBe(240); // 300 - (10 + 40 + 10)
+
+    // Jumping to second prompt turn (idx 2): only [1, 2] will be docked (10 + 40 + 8 + 42 + 10 = 110).
+    expect(computeJumpToReplyScrollTop(2, 800, promptTurnIndices, heights, 3)).toBe(690);
+
+    // Jumping to third prompt turn (idx 3) while deeper turns were docked: destination stack is [1, 2, 3]
+    // (10 + 40 + 8 + 42 + 8 + 38 + 10 = 156).
+    expect(computeJumpToReplyScrollTop(3, 1500, promptTurnIndices, heights, 3)).toBe(1344);
+
+    // Jumping to turn 5 with stickyWindow = 2 (e.g. phone portrait): stack is [4, 5]
+    // (10 + 44 + 8 + 40 + 10 = 112).
+    expect(computeJumpToReplyScrollTop(5, 3000, promptTurnIndices, heights, 2)).toBe(2888);
+
+    // Jumping with stickyWindow = 1: stack is [5] (10 + 40 + 10 = 60).
+    expect(computeJumpToReplyScrollTop(5, 3000, promptTurnIndices, heights, 1)).toBe(2940);
+
+    // Jumping with stickyWindow = 0: only topInset (10).
+    expect(computeJumpToReplyScrollTop(5, 3000, promptTurnIndices, heights, 0)).toBe(2990);
+  });
+
+  it('readStickyViewportMetrics combines innerHeight with unzoomed visualViewport height', () => {
+    const originalWindow = globalThis.window;
+    try {
+      // Soft keyboard open on iPhone portrait: innerHeight stays 852, visualViewport shrinks to 420.
+      (globalThis as unknown as { window: Record<string, unknown> }).window = {
+        innerWidth: 393,
+        innerHeight: 852,
+        visualViewport: { width: 393, height: 420, scale: 1 },
+      };
+      expect(readStickyViewportMetrics(240, true)).toEqual({
+        viewportWidth: 393,
+        viewportHeight: 420,
+        containerHeight: 240,
+        isPhone: true,
+      });
+
+      // Pinch-zoomed viewport (scale = 1.5) ignores visualViewport so zooming doesn't kill pinning.
+      (globalThis as unknown as { window: Record<string, unknown> }).window = {
+        innerWidth: 393,
+        innerHeight: 852,
+        visualViewport: { width: 262, height: 400, scale: 1.5 },
+      };
+      expect(readStickyViewportMetrics(540, true)).toEqual({
+        viewportWidth: 393,
+        viewportHeight: 852,
+        containerHeight: 540,
+        isPhone: true,
+      });
+    } finally {
+      (globalThis as unknown as { window: typeof originalWindow }).window = originalWindow;
+    }
   });
 });
