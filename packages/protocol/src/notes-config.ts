@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { hasWindowsUnsafeFilenameSegment } from './filename-safety.js';
 import { FormatVersion, ReaderTier, SUPPORTED_FORMAT_VERSIONS } from './format-version.js';
 
 /**
@@ -184,6 +185,333 @@ export const VaultHolidaysConfig = z
   .passthrough();
 export type VaultHolidaysConfig = z.infer<typeof VaultHolidaysConfig>;
 
+/**
+ * PA-327 (Notes Knowledge Studio, Phase 1): Optional per-vault `knowledge`
+ * section stored in `.pocketagent-notes/vault.json`. Carries its own
+ * `formatVersion` / `minReaderVersion` section stamp so older readers can
+ * inspect or refuse the section independently without breaking the rest of
+ * `vault.json`.
+ */
+export const VAULT_KNOWLEDGE_SUPPORTED_VERSION = '1.0' as const;
+export const VAULT_KNOWLEDGE_MIN_STALE_DAYS = 7;
+export const VAULT_KNOWLEDGE_MAX_STALE_DAYS = 3650;
+export const DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS = 90;
+export const MAX_VAULT_KNOWLEDGE_SOURCES = 100;
+export const MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH = 50;
+export const DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH = 10;
+export const MAX_VAULT_KNOWLEDGE_FOLDER_LENGTH = 240;
+export const MAX_VAULT_KNOWLEDGE_FOLDER_DEPTH = 8;
+
+export const VAULT_KNOWLEDGE_FOLDER_KEYS = ['raw', 'wiki', 'curriculum', 'inbox', 'labs'] as const;
+export type VaultKnowledgeFolderKey = (typeof VAULT_KNOWLEDGE_FOLDER_KEYS)[number];
+
+export const DEFAULT_VAULT_KNOWLEDGE_FOLDERS: Readonly<Record<VaultKnowledgeFolderKey, string>> = {
+  raw: 'raw',
+  wiki: 'wiki',
+  curriculum: 'curriculum',
+  inbox: 'inbox',
+  labs: 'labs',
+};
+
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+const DANGEROUS_SCHEME_RE = /^(?:javascript|data|vbscript|file):/i;
+export const VAULT_KNOWLEDGE_SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+
+/**
+ * Validates a vault-relative folder path for `knowledge.folders.*`.
+ * Refuses traversal (`..`, `.`), leading/trailing slashes, backslashes,
+ * empty segments, hidden dot-folders (`.obsidian`, `.annotations`, `.git`,
+ * `.pocketagent-notes`, etc.), and Windows-unsafe segment names.
+ */
+export function validateVaultKnowledgeFolderPath(
+  raw: unknown,
+  fieldName = 'folder',
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: `${fieldName} must be a non-empty relative folder path.` };
+  }
+  if (raw.length === 0 || raw.trim().length === 0) {
+    return { ok: false, error: `${fieldName} must not be empty.` };
+  }
+  if (raw.trim() !== raw) {
+    return { ok: false, error: `${fieldName} must not have leading or trailing whitespace.` };
+  }
+  if (raw.length > MAX_VAULT_KNOWLEDGE_FOLDER_LENGTH) {
+    return {
+      ok: false,
+      error: `${fieldName} exceeds maximum length of ${MAX_VAULT_KNOWLEDGE_FOLDER_LENGTH} characters.`,
+    };
+  }
+  if (CONTROL_CHARS_RE.test(raw)) {
+    return { ok: false, error: `${fieldName} must not contain control characters.` };
+  }
+  if (raw.includes('\\')) {
+    return { ok: false, error: `${fieldName} must use POSIX "/" separators (backslashes are not allowed).` };
+  }
+  if (raw.startsWith('/') || raw.endsWith('/')) {
+    return { ok: false, error: `${fieldName} must be a relative path without leading or trailing "/".` };
+  }
+  const segments = raw.split('/');
+  if (segments.length > MAX_VAULT_KNOWLEDGE_FOLDER_DEPTH) {
+    return {
+      ok: false,
+      error: `${fieldName} exceeds maximum nesting depth of ${MAX_VAULT_KNOWLEDGE_FOLDER_DEPTH} segments.`,
+    };
+  }
+  for (const segment of segments) {
+    if (!segment) {
+      return { ok: false, error: `${fieldName} must not contain empty path segments ("//").` };
+    }
+    if (segment === '.' || segment === '..') {
+      return { ok: false, error: `${fieldName} must not contain "." or ".." path traversal segments.` };
+    }
+    if (segment.startsWith('.')) {
+      return {
+        ok: false,
+        error: `${fieldName} must not reference hidden dot-folders such as "${segment}".`,
+      };
+    }
+    if (hasWindowsUnsafeFilenameSegment(segment)) {
+      return {
+        ok: false,
+        error: `${fieldName} contains an unsafe folder segment "${segment}".`,
+      };
+    }
+  }
+  return { ok: true, value: segments.join('/') };
+}
+
+export function isValidVaultKnowledgeFolderPath(raw: unknown): raw is string {
+  return validateVaultKnowledgeFolderPath(raw).ok;
+}
+
+export const VaultKnowledgeFolderPath = z.string().superRefine((val, ctx) => {
+  const res = validateVaultKnowledgeFolderPath(val);
+  if (!res.ok) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.error });
+  }
+});
+export type VaultKnowledgeFolderPath = z.infer<typeof VaultKnowledgeFolderPath>;
+
+export const VaultKnowledgeFolders = z.object({
+  raw: VaultKnowledgeFolderPath.default(DEFAULT_VAULT_KNOWLEDGE_FOLDERS.raw),
+  wiki: VaultKnowledgeFolderPath.default(DEFAULT_VAULT_KNOWLEDGE_FOLDERS.wiki),
+  curriculum: VaultKnowledgeFolderPath.default(DEFAULT_VAULT_KNOWLEDGE_FOLDERS.curriculum),
+  inbox: VaultKnowledgeFolderPath.default(DEFAULT_VAULT_KNOWLEDGE_FOLDERS.inbox),
+  labs: VaultKnowledgeFolderPath.default(DEFAULT_VAULT_KNOWLEDGE_FOLDERS.labs),
+});
+export type VaultKnowledgeFolders = z.infer<typeof VaultKnowledgeFolders>;
+
+export const VaultKnowledgeFoldersPatch = z
+  .object({
+    raw: VaultKnowledgeFolderPath.optional(),
+    wiki: VaultKnowledgeFolderPath.optional(),
+    curriculum: VaultKnowledgeFolderPath.optional(),
+    inbox: VaultKnowledgeFolderPath.optional(),
+    labs: VaultKnowledgeFolderPath.optional(),
+  })
+  .strict();
+export type VaultKnowledgeFoldersPatch = z.infer<typeof VaultKnowledgeFoldersPatch>;
+
+export const VaultKnowledgeSourceKind = z.enum(['rss', 'hf_papers', 'arxiv', 'hn']);
+export type VaultKnowledgeSourceKind = z.infer<typeof VaultKnowledgeSourceKind>;
+
+export const VaultKnowledgeSourceTier = z.enum(['vip', 'triage']);
+export type VaultKnowledgeSourceTier = z.infer<typeof VaultKnowledgeSourceTier>;
+
+export const VaultKnowledgeSourceAuthority = z.enum(['primary', 'commentary']);
+export type VaultKnowledgeSourceAuthority = z.infer<typeof VaultKnowledgeSourceAuthority>;
+
+export function validateKnowledgeSourceUrlOrQuery(
+  kind: VaultKnowledgeSourceKind,
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Source urlOrQuery must not be empty.' };
+  }
+  if (trimmed.length > 2048) {
+    return { ok: false, error: 'Source urlOrQuery exceeds maximum length of 2048 characters.' };
+  }
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    return { ok: false, error: 'Source urlOrQuery must not contain control characters.' };
+  }
+  if (DANGEROUS_SCHEME_RE.test(trimmed)) {
+    return { ok: false, error: 'Source urlOrQuery uses a forbidden URI scheme.' };
+  }
+  if (kind === 'rss' || trimmed.includes('://')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return {
+        ok: false,
+        error:
+          kind === 'rss'
+            ? 'RSS source urlOrQuery must be a valid http:// or https:// URL.'
+            : 'Source URL must be a valid http:// or https:// URL.',
+      };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'Source URLs must use http:// or https://.' };
+    }
+    if (!parsed.hostname) {
+      return { ok: false, error: 'Source URL must include a hostname.' };
+    }
+  }
+  return { ok: true, value: trimmed };
+}
+
+export const VaultKnowledgeSource = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .regex(
+        VAULT_KNOWLEDGE_SOURCE_ID_RE,
+        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+      ),
+    name: z.string().trim().min(1).max(160),
+    kind: VaultKnowledgeSourceKind,
+    urlOrQuery: z.string().trim().min(1).max(2048),
+    tier: VaultKnowledgeSourceTier,
+    authority: VaultKnowledgeSourceAuthority,
+    maxItemsPerFetch: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
+      .default(DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH),
+    enabled: z.boolean(),
+  })
+  .superRefine((src, ctx) => {
+    const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.error,
+        path: ['urlOrQuery'],
+      });
+    }
+  });
+export type VaultKnowledgeSource = z.infer<typeof VaultKnowledgeSource>;
+
+export const VaultKnowledgeSourceList = z
+  .array(VaultKnowledgeSource)
+  .max(MAX_VAULT_KNOWLEDGE_SOURCES)
+  .superRefine((sources, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < sources.length; i++) {
+      const id = sources[i]!.id;
+      if (seen.has(id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate knowledge source id "${id}".`,
+          path: [i, 'id'],
+        });
+      }
+      seen.add(id);
+    }
+  });
+export type VaultKnowledgeSourceList = z.infer<typeof VaultKnowledgeSourceList>;
+
+export const VaultKnowledgeConfig = z
+  .object({
+    formatVersion: FormatVersion.optional(),
+    minReaderVersion: FormatVersion.optional(),
+    enabled: z.boolean().optional(),
+    folders: VaultKnowledgeFolders.partial().optional(),
+    staleDays: z
+      .number()
+      .int()
+      .min(VAULT_KNOWLEDGE_MIN_STALE_DAYS)
+      .max(VAULT_KNOWLEDGE_MAX_STALE_DAYS)
+      .optional(),
+    sources: VaultKnowledgeSourceList.optional(),
+  })
+  .passthrough();
+export type VaultKnowledgeConfig = z.infer<typeof VaultKnowledgeConfig>;
+
+export interface NormalizedVaultKnowledgeConfig {
+  formatVersion: string;
+  minReaderVersion: string;
+  enabled: boolean;
+  folders: VaultKnowledgeFolders;
+  staleDays: number;
+  sources: VaultKnowledgeSource[];
+}
+
+/**
+ * Normalizes a `vault.json` `knowledge` section (or absent section) into fully
+ * populated, safe defaults. Invalid hand-edited folder paths or malformed
+ * entries fall back to safe defaults on read so downstream consumers never act
+ * on unsafe paths; `PATCH` strictly rejects invalid values with 400.
+ */
+export function normalizeVaultKnowledgeConfig(raw: unknown): NormalizedVaultKnowledgeConfig {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  const rawFormatVersion =
+    typeof obj?.formatVersion === 'string' && FormatVersion.safeParse(obj.formatVersion.trim()).success
+      ? obj.formatVersion.trim()
+      : VAULT_KNOWLEDGE_SUPPORTED_VERSION;
+  const rawMinReaderVersion =
+    typeof obj?.minReaderVersion === 'string' && FormatVersion.safeParse(obj.minReaderVersion.trim()).success
+      ? obj.minReaderVersion.trim()
+      : '1.0';
+  const enabled = obj?.enabled === true;
+
+  const rawFolders =
+    obj?.folders && typeof obj.folders === 'object' && !Array.isArray(obj.folders)
+      ? (obj.folders as Record<string, unknown>)
+      : null;
+  const folders: VaultKnowledgeFolders = {
+    raw: DEFAULT_VAULT_KNOWLEDGE_FOLDERS.raw,
+    wiki: DEFAULT_VAULT_KNOWLEDGE_FOLDERS.wiki,
+    curriculum: DEFAULT_VAULT_KNOWLEDGE_FOLDERS.curriculum,
+    inbox: DEFAULT_VAULT_KNOWLEDGE_FOLDERS.inbox,
+    labs: DEFAULT_VAULT_KNOWLEDGE_FOLDERS.labs,
+  };
+  if (rawFolders) {
+    for (const key of VAULT_KNOWLEDGE_FOLDER_KEYS) {
+      const check = validateVaultKnowledgeFolderPath(rawFolders[key], `knowledge.folders.${key}`);
+      if (check.ok) {
+        folders[key] = check.value;
+      }
+    }
+  }
+
+  let staleDays = DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS;
+  if (
+    typeof obj?.staleDays === 'number' &&
+    Number.isInteger(obj.staleDays) &&
+    obj.staleDays >= VAULT_KNOWLEDGE_MIN_STALE_DAYS &&
+    obj.staleDays <= VAULT_KNOWLEDGE_MAX_STALE_DAYS
+  ) {
+    staleDays = obj.staleDays;
+  }
+
+  const sources: VaultKnowledgeSource[] = [];
+  if (Array.isArray(obj?.sources)) {
+    const seen = new Set<string>();
+    for (const item of obj.sources) {
+      if (sources.length >= MAX_VAULT_KNOWLEDGE_SOURCES) break;
+      const parsed = VaultKnowledgeSource.safeParse(item);
+      if (!parsed.success) continue;
+      if (seen.has(parsed.data.id)) continue;
+      seen.add(parsed.data.id);
+      sources.push(parsed.data);
+    }
+  }
+
+  return {
+    formatVersion: rawFormatVersion,
+    minReaderVersion: rawMinReaderVersion,
+    enabled,
+    folders,
+    staleDays,
+    sources,
+  };
+}
+
 export const VaultConfigData = z
   .object({
     formatVersion: z.string(),
@@ -193,6 +521,7 @@ export const VaultConfigData = z
     quickTask: VaultQuickTaskConfig.optional(),
     calendar: VaultCalendarConfig.optional(),
     holidays: VaultHolidaysConfig.optional(),
+    knowledge: VaultKnowledgeConfig.optional(),
   })
   .passthrough();
 export type VaultConfigData = z.infer<typeof VaultConfigData>;

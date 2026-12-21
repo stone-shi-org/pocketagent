@@ -1124,3 +1124,31 @@ export const NoteCaptureResponse = z.object({
   dailyHeading: z.string().optional(),
 });
 export type NoteCaptureResponse = z.infer<typeof NoteCaptureResponse>;
+
+/**
+ * PA-327 (Notes Knowledge Studio, Phase 1): Idempotent starter scaffold
+ * request & response DTOs for `POST /api/notes/vaults/:id/knowledge/scaffold`.
+ */
+export const KnowledgeScaffoldPreset = z.enum(['ml-engineering', 'general']);
+export type KnowledgeScaffoldPreset = z.infer<typeof KnowledgeScaffoldPreset>;
+
+export const ScaffoldKnowledgeVaultRequest = z.object({
+  preset: KnowledgeScaffoldPreset.default('ml-engineering'),
+  enableKnowledgeConfig: z.boolean().default(true),
+});
+export type ScaffoldKnowledgeVaultRequest = z.infer<typeof ScaffoldKnowledgeVaultRequest>;
+
+export const ScaffoldKnowledgeVaultResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  preset: KnowledgeScaffoldPreset,
+  /** Vault-relative paths newly created during this scaffold run (folders carry a trailing "/"). */
+  createdPaths: z.array(z.string()),
+  /** Vault-relative paths that already existed and were left untouched. */
+  skippedPaths: z.array(z.string()),
+  /** True when `.pocketagent-notes/vault.json` was created or updated to enable Knowledge Studio. */
+  configUpdated: z.boolean(),
+  /** Scoped git sync commit SHA when the vault is a git repo and changes were committed, else null. */
+  commitSha: z.string().nullable(),
+});
+export type ScaffoldKnowledgeVaultResponse = z.infer<typeof ScaffoldKnowledgeVaultResponse>;

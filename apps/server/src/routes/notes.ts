@@ -32,6 +32,7 @@ import {
   ResolveVaultSyncConflictsRequest,
   SaveInkNotebookPageRequest,
   SaveNoteRequest,
+  ScaffoldKnowledgeVaultRequest,
   SetNoteFileIconRequest,
   SetNotePinRequest,
   SetNoteStarRequest,
@@ -69,6 +70,7 @@ import { NoteAnnotationsError } from '../notes/annotations.js';
 import { InkNotebookError } from '../notes/ink-notebooks.js';
 import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
+import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -142,6 +144,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
         code: err.code,
         message: err.message,
         ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof KnowledgeScaffoldError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
       },
     });
   }
@@ -871,6 +881,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   // ---- PA-203 (Notes v2 Foundation): vault.json config & task index --------
 
   app.get('/api/notes/vaults/:id/config', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault config')) return reply;
     const { id } = request.params as { id: string };
     try {
       const result = app.pocket.notesVaultConfig.getConfig(id);
@@ -881,6 +892,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.patch('/api/notes/vaults/:id/config', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault config')) return reply;
     const { id } = request.params as { id: string };
     const parsed = PatchVaultConfigRequest.safeParse(request.body);
     if (!parsed.success) {
@@ -894,6 +906,32 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         vaultId: id,
         sections: Object.keys(parsed.data.patch),
         version: result.version,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-327 (Notes Knowledge Studio, Phase 1): Idempotent vault scaffold ----
+
+  app.post('/api/notes/vaults/:id/knowledge/scaffold', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Knowledge Studio scaffold')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ScaffoldKnowledgeVaultRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesKnowledgeScaffold.scaffoldVault(id, parsed.data);
+      auditConfigChange(request, 'notes knowledge studio scaffolded', {
+        vaultId: id,
+        preset: result.preset,
+        createdCount: result.createdPaths.length,
+        skippedCount: result.skippedPaths.length,
+        configUpdated: result.configUpdated,
       });
       return noStore(reply).send(result);
     } catch (err) {

@@ -181,6 +181,7 @@ import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
+import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -1014,6 +1015,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  const notesKnowledgeScaffold = new NotesKnowledgeScaffoldService({
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1381,6 +1387,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
   notesLinks.attachSyncService(notesSync);
   notesVaultConfig.attachSyncService(notesSync);
+  notesKnowledgeScaffold.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
@@ -1563,6 +1570,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesWorktrees,
     notesLinks,
     notesVaultConfig,
+    notesKnowledgeScaffold,
     notesIcons,
     notesTasks,
     notesCalendar,

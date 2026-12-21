@@ -2,9 +2,49 @@ import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { PlannerLiveProvider, PlannerStarterPrompt } from '@pocketagent/protocol';
+import {
+  KNOWLEDGE_STUDIO_IDENTITY_PROMPT,
+  KNOWLEDGE_STUDIO_STARTER_PROMPTS,
+  PLANNER_STARTER_PROMPT_PRESETS,
+  type PlannerLiveProvider,
+  type PlannerStarterPrompt,
+  type PlannerStarterPromptPresetId,
+} from '@pocketagent/protocol';
 import { canonicalizePath, canonicalPathKey, pathModuleFor, type PathIdentityOptions } from '../path-identity.js';
 import { isContained } from '../workspaces/index.js';
+
+export {
+  KNOWLEDGE_STUDIO_IDENTITY_PROMPT,
+  KNOWLEDGE_STUDIO_STARTER_PROMPTS,
+  PLANNER_STARTER_PROMPT_PRESETS,
+};
+
+/**
+ * PA-327 (Notes Knowledge Studio, Phase 1): Returns a fresh mutable copy of a
+ * built-in starter-prompts preset so callers can assign it to a Pocket Agent
+ * workspace without mutating shared constants.
+ */
+export function getStarterPromptPreset(presetId: PlannerStarterPromptPresetId): PlannerStarterPrompt[] {
+  return PLANNER_STARTER_PROMPT_PRESETS[presetId].map((entry) => ({ ...entry }));
+}
+
+export interface PlannerWorkspacePreset {
+  id: PlannerStarterPromptPresetId;
+  identityPrompt: string;
+  starterPrompts: readonly PlannerStarterPrompt[];
+  recommendedSkillSlug: string;
+}
+
+/**
+ * PA-327: Curated Pocket Agent preset pairing the trusted Knowledge Studio
+ * identity guidance, starter prompt chips, and `knowledge-wiki-mentor` skill.
+ */
+export const KNOWLEDGE_STUDIO_WORKSPACE_PRESET: PlannerWorkspacePreset = {
+  id: 'knowledge-studio',
+  identityPrompt: KNOWLEDGE_STUDIO_IDENTITY_PROMPT,
+  starterPrompts: KNOWLEDGE_STUDIO_STARTER_PROMPTS,
+  recommendedSkillSlug: 'knowledge-wiki-mentor',
+};
 
 export class PlannerWorkspaceError extends Error {
   override readonly name = 'PlannerWorkspaceError';
@@ -365,6 +405,14 @@ export class PlannerWorkspaceRegistry {
     const updated = { ...row, starterPrompts: prompts };
     this.rows = this.rows.map((r) => (r.id === id ? updated : r));
     return updated;
+  }
+
+  /**
+   * PA-327: Applies one of the built-in starter-prompt presets (e.g.
+   * `'knowledge-studio'`) to an existing Pocket Agent workspace.
+   */
+  applyStarterPromptPreset(id: string, presetId: PlannerStarterPromptPresetId): PlannerWorkspaceRow {
+    return this.setStarterPrompts(id, getStarterPromptPreset(presetId));
   }
 
   /**
