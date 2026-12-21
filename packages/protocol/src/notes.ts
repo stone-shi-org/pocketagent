@@ -635,6 +635,8 @@ export const NOTES_MCP_TOOL_NAMES = [
   'read_note',
   'query_tasks',
   'list_note_annotations',
+  'get_vault_health',
+  'get_learning_progress',
   'search_stickers',
   'list_holidays',
   'get_planner_layout',
@@ -1230,3 +1232,255 @@ export const ClipUrlResponse = z.object({
   syncStatus: VaultSyncStatus.optional(),
 });
 export type ClipUrlResponse = z.infer<typeof ClipUrlResponse>;
+
+/**
+ * PA-329 (Notes Knowledge Studio, Phase 3): Derived vault health & systematic
+ * learning progress DTOs (`GET /api/notes/vaults/:id/health`,
+ * `GET /api/notes/vaults/:id/learning/status`, and
+ * `PATCH /api/notes/vaults/:id/learning/mastery`).
+ */
+
+/** Mastery level `0..4`: 0 Unseen, 1 Intuition, 2 Core Mechanics, 3 Applied/Coded, 4 Teach-ready. */
+export const NOTE_MASTERY_MIN = 0 as const;
+export const NOTE_MASTERY_MAX = 4 as const;
+/** Minimum prerequisite mastery required to mark a prerequisite `met` and unlock dependents. */
+export const NOTE_MASTERY_PREREQ_THRESHOLD = 2 as const;
+/** Minimum lesson mastery counted in `masteredCount` (levels 1..2 count as `inProgressCount`). */
+export const NOTE_MASTERY_MASTERED_THRESHOLD = 3 as const;
+
+export const NoteMasteryLevel = z.number().int().min(NOTE_MASTERY_MIN).max(NOTE_MASTERY_MAX);
+export type NoteMasteryLevel = z.infer<typeof NoteMasteryLevel>;
+
+export const VaultHealthQuery = z.object({
+  /** Optional vault-relative folder/path prefix filter (e.g. `"wiki"`). */
+  prefix: z.string().trim().max(1024).optional(),
+  /** Age threshold in days for `staleNotes` (defaults to `vault.json` `knowledge.staleDays` or `90`). */
+  staleDays: z.number().int().min(1).max(3650).optional(),
+  /** Maximum entries returned per diagnostic list (default `50`, max `500`). */
+  limit: z.number().int().min(1).max(500).optional(),
+});
+export type VaultHealthQuery = z.infer<typeof VaultHealthQuery>;
+
+export const VaultHealthOrphanItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  mtimeMs: z.number(),
+  outboundCount: z.number().int().nonnegative(),
+});
+export type VaultHealthOrphanItem = z.infer<typeof VaultHealthOrphanItem>;
+
+export const VaultHealthUnresolvedLinkItem = z.object({
+  /** Unresolved raw link target (grouped case-insensitively). */
+  target: z.string(),
+  /** Total broken link occurrences pointing at `target`. */
+  count: z.number().int().positive(),
+  /** Unique referencing note paths (sorted ascending). */
+  sources: z.array(z.string()),
+});
+export type VaultHealthUnresolvedLinkItem = z.infer<typeof VaultHealthUnresolvedLinkItem>;
+
+export const VaultHealthDeadEndItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  inboundCount: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+});
+export type VaultHealthDeadEndItem = z.infer<typeof VaultHealthDeadEndItem>;
+
+export const VaultHealthStaleBasis = z.enum(['last_verified', 'mtime']);
+export type VaultHealthStaleBasis = z.infer<typeof VaultHealthStaleBasis>;
+
+export const VaultHealthStaleNoteItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  lastVerified: IsoDateString.nullable(),
+  mtimeMs: z.number(),
+  ageDays: z.number().int().nonnegative(),
+  basis: VaultHealthStaleBasis,
+});
+export type VaultHealthStaleNoteItem = z.infer<typeof VaultHealthStaleNoteItem>;
+
+export const VaultHealthUningestedRawItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  sourceUrl: z.string().nullable(),
+  sourceTier: z.string().nullable(),
+  mtimeMs: z.number(),
+});
+export type VaultHealthUningestedRawItem = z.infer<typeof VaultHealthUningestedRawItem>;
+
+export const VaultHealthHubItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  inboundCount: z.number().int().positive(),
+  outboundCount: z.number().int().nonnegative(),
+});
+export type VaultHealthHubItem = z.infer<typeof VaultHealthHubItem>;
+
+export const VaultHealthStats = z.object({
+  totalNotes: z.number().int().nonnegative(),
+  totalLinks: z.number().int().nonnegative(),
+  resolvedLinks: z.number().int().nonnegative(),
+  unresolvedLinkCount: z.number().int().nonnegative(),
+  unresolvedTargetCount: z.number().int().nonnegative(),
+  orphanCount: z.number().int().nonnegative(),
+  deadEndCount: z.number().int().nonnegative(),
+  staleCount: z.number().int().nonnegative(),
+  uningestedRawCount: z.number().int().nonnegative(),
+  hubCount: z.number().int().nonnegative(),
+});
+export type VaultHealthStats = z.infer<typeof VaultHealthStats>;
+
+export const VaultHealthResponse = z.object({
+  vaultId: z.string(),
+  prefix: z.string().nullable(),
+  staleDays: z.number().int().positive(),
+  limit: z.number().int().positive(),
+  generatedAt: z.number().int(),
+  stats: VaultHealthStats,
+  orphans: z.array(VaultHealthOrphanItem),
+  unresolvedLinks: z.array(VaultHealthUnresolvedLinkItem),
+  deadEnds: z.array(VaultHealthDeadEndItem),
+  staleNotes: z.array(VaultHealthStaleNoteItem),
+  uningestedRaw: z.array(VaultHealthUningestedRawItem),
+  hubs: z.array(VaultHealthHubItem),
+});
+export type VaultHealthResponse = z.infer<typeof VaultHealthResponse>;
+
+export const VaultLearningStatusQuery = z.object({
+  /** Optional vault-relative note path or wikilink target to populate `noteContext`. */
+  path: z.string().trim().min(1).max(1024).optional(),
+  /** Optional reference ISO date (`YYYY-MM-DD`, defaults to today UTC) for due/overdue review status. */
+  asOf: IsoDateString.optional(),
+});
+export type VaultLearningStatusQuery = z.infer<typeof VaultLearningStatusQuery>;
+
+export const LearningPrereqStatus = z.object({
+  /** Raw prerequisite target string from YAML frontmatter `prereqs` (or wikilink). */
+  target: z.string(),
+  /** Resolved vault-relative path, or `null` when missing/broken. */
+  resolvedPath: z.string().nullable(),
+  /** Display title of the resolved prerequisite note (or derived from `target` if unresolved). */
+  title: z.string(),
+  /** Current mastery (`0..4`) of the resolved prerequisite note, or `null` when absent/unresolved. */
+  mastery: NoteMasteryLevel.nullable(),
+  /** True when the prerequisite resolves to a note with `mastery >= 2`. */
+  met: z.boolean(),
+});
+export type LearningPrereqStatus = z.infer<typeof LearningPrereqStatus>;
+
+export const LearningLessonStatus = z.object({
+  path: z.string(),
+  title: z.string(),
+  track: z.string(),
+  trackTitle: z.string(),
+  order: z.number().int().nullable(),
+  mastery: NoteMasteryLevel,
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  /** True when `nextReview` is set and `<= asOf`. */
+  due: z.boolean(),
+  /** Positive days past `nextReview` when overdue (`0` if due today or not due). */
+  overdueDays: z.number().int().nonnegative(),
+  /** True when every prerequisite in `prereqs` has `met === true` (vacuously true when empty). */
+  unlocked: z.boolean(),
+  prereqs: z.array(LearningPrereqStatus),
+});
+export type LearningLessonStatus = z.infer<typeof LearningLessonStatus>;
+
+export const LearningTrackStatus = z.object({
+  track: z.string(),
+  trackTitle: z.string(),
+  total: z.number().int().nonnegative(),
+  /** Lessons with `mastery >= 3` (Applied/Coded or Teach-ready). */
+  masteredCount: z.number().int().nonnegative(),
+  /** Lessons with `mastery` in `1..2` (Intuition or Core Mechanics). */
+  inProgressCount: z.number().int().nonnegative(),
+  lessons: z.array(LearningLessonStatus),
+});
+export type LearningTrackStatus = z.infer<typeof LearningTrackStatus>;
+
+export const LearningLinkedNoteSummary = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  lastVerified: IsoDateString.nullable(),
+});
+export type LearningLinkedNoteSummary = z.infer<typeof LearningLinkedNoteSummary>;
+
+export const LearningNoteContext = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  track: z.string().nullable(),
+  trackTitle: z.string().nullable(),
+  order: z.number().int().nullable(),
+  mastery: NoteMasteryLevel.nullable(),
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  due: z.boolean(),
+  overdueDays: z.number().int().nonnegative(),
+  unlocked: z.boolean(),
+  /** Resolved statuses for prerequisites declared in this note's YAML frontmatter `prereqs`. */
+  prereqs: z.array(LearningPrereqStatus),
+  /** Curriculum lessons whose `prereqs` resolve to this note. */
+  dependentLessons: z.array(LearningLinkedNoteSummary),
+  /** Linked trend/wiki/other non-lesson pages referencing this note. */
+  referencingPages: z.array(LearningLinkedNoteSummary),
+  /** Curriculum lessons linked from this note (frontmatter `prereqs` + body wikilinks) for Wiki → Curriculum bridges. */
+  referencedLessons: z.array(LearningPrereqStatus),
+});
+export type LearningNoteContext = z.infer<typeof LearningNoteContext>;
+
+export const VaultLearningStats = z.object({
+  trackCount: z.number().int().nonnegative(),
+  totalLessons: z.number().int().nonnegative(),
+  masteredCount: z.number().int().nonnegative(),
+  inProgressCount: z.number().int().nonnegative(),
+  unseenCount: z.number().int().nonnegative(),
+  dueCount: z.number().int().nonnegative(),
+  overdueCount: z.number().int().nonnegative(),
+  unlockedNextCount: z.number().int().nonnegative(),
+});
+export type VaultLearningStats = z.infer<typeof VaultLearningStats>;
+
+export const VaultLearningStatusResponse = z.object({
+  vaultId: z.string(),
+  asOf: IsoDateString,
+  stats: VaultLearningStats,
+  tracks: z.array(LearningTrackStatus),
+  dueForReview: z.array(LearningLessonStatus),
+  unlockedNext: z.array(LearningLessonStatus),
+  noteContext: LearningNoteContext.optional(),
+});
+export type VaultLearningStatusResponse = z.infer<typeof VaultLearningStatusResponse>;
+
+export const UpdateNoteMasteryRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  mastery: NoteMasteryLevel,
+  /** Optional ISO review date (`YYYY-MM-DD`), or `null` to clear; omitting preserves existing value. */
+  lastReviewed: IsoDateString.nullable().optional(),
+  /** Optional ISO next-review date (`YYYY-MM-DD`), or `null` to clear; omitting preserves existing value. */
+  nextReview: IsoDateString.nullable().optional(),
+  /** Optional SHA-256 content version from last read; stale writes are refused with 409 `version_conflict`. */
+  baseVersion: z.string().trim().min(8).max(128).optional(),
+});
+export type UpdateNoteMasteryRequest = z.infer<typeof UpdateNoteMasteryRequest>;
+
+export const UpdateNoteMasteryResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  path: z.string(),
+  version: z.string(),
+  mastery: NoteMasteryLevel,
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  unchanged: z.boolean().optional(),
+  versionId: z.string().optional(),
+  syncStatus: VaultSyncStatus.optional(),
+});
+export type UpdateNoteMasteryResponse = z.infer<typeof UpdateNoteMasteryResponse>;

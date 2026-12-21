@@ -4,9 +4,18 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import {
   annotationSidecarRelPath,
+  DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS,
   isAnnotationSidecarOrInkPath,
+  NOTE_MASTERY_MASTERED_THRESHOLD,
+  NOTE_MASTERY_PREREQ_THRESHOLD,
+  normalizeVaultKnowledgeConfig,
   VAULT_CONFIG_REL_PATH,
   type DocWorkspace,
+  type LearningLinkedNoteSummary,
+  type LearningLessonStatus,
+  type LearningNoteContext,
+  type LearningPrereqStatus,
+  type LearningTrackStatus,
   type NoteBacklinkFileGroup,
   type NoteBacklinkMatch,
   type NoteBacklinksResponse,
@@ -23,8 +32,18 @@ import {
   type ObsidianLinkStyle,
   type UndoTurnConflict,
   type UndoVaultChangeResponse,
+  type VaultHealthDeadEndItem,
+  type VaultHealthHubItem,
+  type VaultHealthOrphanItem,
+  type VaultHealthQuery,
+  type VaultHealthResponse,
+  type VaultHealthStaleNoteItem,
+  type VaultHealthUningestedRawItem,
+  type VaultHealthUnresolvedLinkItem,
   type VaultIndexNoteItem,
   type VaultIndexNotesResponse,
+  type VaultLearningStatusQuery,
+  type VaultLearningStatusResponse,
   type VaultTagItem,
   type VaultTagsResponse,
 } from '@pocketagent/protocol';
@@ -41,18 +60,23 @@ import {
 } from '../doc-workspaces/index.js';
 import {
   applyTextEdits,
+  baseNameOf,
   buildLineContext,
   compileVaultResolutionIndex,
   computeRewrittenLink,
+  createEmptyParsedKnowledgeMeta,
   fileTargetKeys,
   findUnlinkedMentions,
   isExplicitRelativeLinkTarget,
   isMarkdownPath,
   noteTitleFromPath,
   parentDirOf,
+  parseIsoCalendarDate,
   parseNoteContent,
   resolveObsidianLinkTarget,
   targetNameKey,
+  type ParsedHeading,
+  type ParsedKnowledgeMeta,
   type ParsedNoteContent,
   type TextEdit,
   type VaultResolutionIndex,
@@ -81,7 +105,133 @@ import { normalizeNoteTag } from './tags.js';
 const MAX_INDEXABLE_NOTE_BYTES = 5 * 1024 * 1024;
 const MAX_CONTENT_CACHE_CHARS = 16 * 1024 * 1024;
 const MAX_BACKLINK_LIMIT = 500;
+const DEFAULT_HEALTH_LIMIT = 50;
+const MAX_HEALTH_LIMIT = 500;
 const RECENT_MTIME_GUARD_MS = 5_000;
+const MS_PER_DAY = 86_400_000;
+
+/**
+ * Vault-level structural entry points excluded from `VaultHealthResponse.orphans`
+ * regardless of folder depth or filename casing (PA-329).
+ */
+const ORPHAN_EXCLUDED_BASENAMES = new Set([
+  'index.md',
+  'log.md',
+  'workspace.md',
+  'roadmap.md',
+]);
+
+const TRACK_TITLE_ACRONYMS = new Map<string, string>([
+  ['ai', 'AI'],
+  ['ml', 'ML'],
+  ['llm', 'LLM'],
+  ['llms', 'LLMs'],
+  ['nlp', 'NLP'],
+  ['rl', 'RL'],
+  ['rlhf', 'RLHF'],
+  ['dpo', 'DPO'],
+  ['sft', 'SFT'],
+  ['rag', 'RAG'],
+  ['gpu', 'GPU'],
+  ['gpus', 'GPUs'],
+  ['kv', 'KV'],
+  ['api', 'API'],
+  ['apis', 'APIs'],
+  ['sql', 'SQL'],
+  ['cuda', 'CUDA'],
+  ['moe', 'MoE'],
+  ['lora', 'LoRA'],
+  ['peft', 'PEFT'],
+]);
+
+function formatTrackTitleFromSlug(track: string): string {
+  const withoutNumericPrefix = track.replace(/^\d+[-_\s]+/, '').trim() || track.trim();
+  const words = withoutNumericPrefix
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => {
+      const lower = word.toLowerCase();
+      const acronym = TRACK_TITLE_ACRONYMS.get(lower);
+      if (acronym) return acronym;
+      return `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+    });
+  return words.join(' ') || track;
+}
+
+function formatUtcIsoDate(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parseIsoDateToUtcMs(isoDate: string): number {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return Date.UTC(y!, m! - 1, d!);
+}
+
+function resolveKnowledgeNoteTitle(
+  relPath: string,
+  metaTitle: string | null | undefined,
+  frontmatterScalarsJson: string | null | undefined,
+  headingsJson: string | null | undefined,
+): string {
+  if (frontmatterScalarsJson && frontmatterScalarsJson !== '{}') {
+    try {
+      const scalars = JSON.parse(frontmatterScalarsJson) as Record<string, unknown>;
+      if (scalars && typeof scalars === 'object' && !Array.isArray(scalars)) {
+        const fmTitle = scalars.title;
+        if (typeof fmTitle === 'string' && fmTitle.trim().length > 0) {
+          return fmTitle.trim();
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  const headings = parseJsonArray<ParsedHeading>(headingsJson);
+  for (const h of headings) {
+    if (h && h.level === 1 && typeof h.heading === 'string' && h.heading.trim().length > 0) {
+      return h.heading.trim();
+    }
+  }
+  return metaTitle?.trim() || noteTitleFromPath(relPath);
+}
+
+function deriveTrackFromPath(relPath: string): string {
+  const parent = parentDirOf(relPath);
+  if (!parent) return 'general';
+  return baseNameOf(parent) || 'general';
+}
+
+function isSafeIndexedVaultPath(relPath: string): boolean {
+  return (
+    Boolean(relPath) &&
+    !isObsidianPath(relPath) &&
+    !isProtectedWorkspacePath(relPath) &&
+    !isHiddenWorkspacePath(relPath)
+  );
+}
+
+interface JoinedKnowledgeMetaRow {
+  rel_path: string;
+  title: string;
+  frontmatter_scalars_json: string | null;
+  headings_json: string;
+  updated_at: number;
+  doc_type: string | null;
+  track: string | null;
+  track_title: string | null;
+  track_order: number | null;
+  mastery: number | null;
+  last_reviewed: string | null;
+  next_review: string | null;
+  last_verified: string | null;
+  ingested: number | null;
+  source_url: string | null;
+  source_tier: string | null;
+  prereqs_json: string | null;
+}
 
 export interface LinkIndexStats {
   filesParsed: number;
@@ -625,10 +775,16 @@ export class NotesLinkIndexService {
     const existing = this.db
       .prepare('SELECT 1 FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
       .get(vaultId, relPath) as { 1: number } | undefined;
-    if (!existing) return false;
+    if (!existing) {
+      const staleKnowledge = this.db
+        .prepare('DELETE FROM note_knowledge_meta WHERE vault_id = ? AND rel_path = ?')
+        .run(vaultId, relPath).changes;
+      return staleKnowledge > 0;
+    }
     const tx = this.db.transaction(() => {
       this.db.prepare('DELETE FROM note_links WHERE workspace_id = ? AND source_path = ?').run(vaultId, relPath);
       this.db.prepare('DELETE FROM note_tags WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
+      this.db.prepare('DELETE FROM note_knowledge_meta WHERE vault_id = ? AND rel_path = ?').run(vaultId, relPath);
       this.db.prepare('DELETE FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
     });
     tx();
@@ -658,7 +814,7 @@ export class NotesLinkIndexService {
   ): { changed: boolean; reparsed: boolean; aliasesChanged: boolean } {
     const ws = this.requireNotesVault(vaultId);
     const relPath = normalizeRelInput(relPathRaw);
-    if (!relPath || isObsidianPath(relPath) || !isMarkdownPath(relPath)) {
+    if (!isSafeIndexedVaultPath(relPath) || !isMarkdownPath(relPath)) {
       return { changed: false, reparsed: false, aliasesChanged: false };
     }
 
@@ -666,14 +822,22 @@ export class NotesLinkIndexService {
       .prepare('SELECT * FROM note_file_meta WHERE workspace_id = ? AND rel_path = ?')
       .get(vaultId, relPath) as NoteFileMetaRow | undefined;
 
-    const existingHasFrontmatterScalars =
-      existingMeta !== undefined && existingMeta.frontmatter_scalars_json !== null;
+    const existingKnowledgeMeta = existingMeta
+      ? (this.db
+          .prepare('SELECT 1 FROM note_knowledge_meta WHERE vault_id = ? AND rel_path = ?')
+          .get(vaultId, relPath) as { 1: number } | undefined)
+      : undefined;
+
+    const existingHasCompleteMeta =
+      existingMeta !== undefined &&
+      existingMeta.frontmatter_scalars_json !== null &&
+      existingKnowledgeMeta !== undefined;
 
     // Fast path 1: caller already supplied a verified `sha256` (e.g. from Notes 2 event).
     if (
       opts?.knownSha256 &&
       existingMeta &&
-      existingHasFrontmatterScalars &&
+      existingHasCompleteMeta &&
       existingMeta.sha256 === opts.knownSha256
     ) {
       this.stats.skippedUnchanged++;
@@ -715,7 +879,7 @@ export class NotesLinkIndexService {
     }
 
     // Fast path 2: `doc_files` matches `(size, mtime_ms)` and `note_file_meta.sha256` matches `doc_files.sha256`.
-    if (!opts?.forceHashCheck && existingMeta && existingHasFrontmatterScalars) {
+    if (!opts?.forceHashCheck && existingMeta && existingHasCompleteMeta) {
       const docFileRow = this.db
         .prepare('SELECT size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ? AND rel_path = ?')
         .get(vaultId, relPath) as { size: number; mtime_ms: number; sha256: string } | undefined;
@@ -740,7 +904,7 @@ export class NotesLinkIndexService {
       return { changed: deleted, reparsed: false, aliasesChanged: deleted };
     }
     const sha256 = sha256Buffer(buf);
-    if (existingMeta && existingHasFrontmatterScalars && existingMeta.sha256 === sha256) {
+    if (existingMeta && existingHasCompleteMeta && existingMeta.sha256 === sha256) {
       this.stats.skippedUnchanged++;
       return { changed: false, reparsed: false, aliasesChanged: false };
     }
@@ -757,7 +921,7 @@ export class NotesLinkIndexService {
     if (cachedRow) {
       try {
         const candidate = JSON.parse(cachedRow.parsed_json) as ParsedNoteContent;
-        if (candidate.frontmatterScalars === undefined) {
+        if (candidate.frontmatterScalars === undefined || candidate.knowledgeMeta === undefined) {
           parsed = parseNoteContent(text);
           reparsed = true;
           this.stats.filesParsed++;
@@ -780,6 +944,7 @@ export class NotesLinkIndexService {
     const aliasesChanged = !existingMeta || !arraysEqualCaseSensitive(prevAliases, parsed.aliases);
     const title = noteTitleFromPath(relPath);
     const now = Date.now();
+    const knowledgeMeta: ParsedKnowledgeMeta = parsed.knowledgeMeta ?? createEmptyParsedKnowledgeMeta();
 
     // Precompute context match offsets so `getBacklinks` requires zero disk reads.
     const lineStarts = buildLineStartsFast(text);
@@ -815,6 +980,31 @@ export class NotesLinkIndexService {
           JSON.stringify(parsed.blocks),
           JSON.stringify(parsed.frontmatterScalars ?? {}),
           now,
+        );
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO note_knowledge_meta (
+             vault_id, rel_path, doc_type, track, track_title, track_order,
+             mastery, last_reviewed, next_review, last_verified, ingested,
+             source_url, source_tier, prereqs_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          vaultId,
+          relPath,
+          knowledgeMeta.docType,
+          knowledgeMeta.track,
+          knowledgeMeta.trackTitle,
+          knowledgeMeta.trackOrder,
+          knowledgeMeta.mastery,
+          knowledgeMeta.lastReviewed,
+          knowledgeMeta.nextReview,
+          knowledgeMeta.lastVerified,
+          knowledgeMeta.ingested === null ? null : knowledgeMeta.ingested ? 1 : 0,
+          knowledgeMeta.sourceUrl,
+          knowledgeMeta.sourceTier,
+          JSON.stringify(knowledgeMeta.prereqs),
         );
 
       this.db.prepare('DELETE FROM note_tags WHERE workspace_id = ? AND rel_path = ?').run(vaultId, relPath);
@@ -939,6 +1129,14 @@ export class NotesLinkIndexService {
       .all(vaultId) as Array<{ rel_path: string; sha256: string; aliases_json: string }>;
     const metaByPath = new Map(existingMetas.map((r) => [r.rel_path, r]));
 
+    const existingKnowledgePaths = new Set(
+      (
+        this.db
+          .prepare('SELECT rel_path FROM note_knowledge_meta WHERE vault_id = ?')
+          .all(vaultId) as Array<{ rel_path: string }>
+      ).map((r) => r.rel_path),
+    );
+
     const docFiles = this.db
       .prepare('SELECT rel_path, size, mtime_ms, sha256 FROM doc_files WHERE workspace_id = ?')
       .all(vaultId) as Array<{ rel_path: string; size: number; mtime_ms: number; sha256: string }>;
@@ -963,6 +1161,7 @@ export class NotesLinkIndexService {
       if (
         !opts?.forceHashCheck &&
         metaSha &&
+        existingKnowledgePaths.has(item.relPath) &&
         docRow &&
         docRow.sha256 === metaSha &&
         docRow.size === item.size &&
@@ -1613,6 +1812,750 @@ export class NotesLinkIndexService {
       });
 
     return { vaultId, notes };
+  }
+
+  // ---- PA-329: Derived Vault Health & Systematic Learning Progress ---------
+
+  private normalizeHealthPrefix(prefixRaw: string | undefined): string | null {
+    if (prefixRaw === undefined) return null;
+    const trimmed = prefixRaw.trim();
+    if (!trimmed) return null;
+    const normalized = normalizeRelInput(trimmed);
+    if (!normalized) return null;
+    const segments = normalized.split('/');
+    for (const seg of segments) {
+      if (!seg || seg === '.' || seg === '..') {
+        throw new DocWorkspaceValidationError(`Invalid vault path prefix: "${prefixRaw}".`);
+      }
+    }
+    if (!isSafeIndexedVaultPath(normalized)) {
+      throw new DocWorkspaceValidationError(`Access to protected or hidden path prefix is not allowed: "${prefixRaw}".`);
+    }
+    return normalized;
+  }
+
+  private resolveKnowledgeDefaults(vaultId: string): { staleDays: number; rawFolder: string } {
+    if (this.notesVaultConfig) {
+      try {
+        const cfg = this.notesVaultConfig.getConfig(vaultId);
+        const normalized = normalizeVaultKnowledgeConfig(cfg.config.knowledge);
+        return {
+          staleDays: normalized.staleDays,
+          rawFolder: normalized.folders.raw,
+        };
+      } catch {
+        // Fall back to defaults if vault.json is unreadable/malformed.
+      }
+    }
+    return {
+      staleDays: DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS,
+      rawFolder: 'raw',
+    };
+  }
+
+  /**
+   * PA-329: Computes wiki & vault health diagnostics (orphans, broken
+   * `[[wikilinks]]`, dead ends, stale notes, uningested `raw/` files, hubs,
+   * and aggregate stats) purely from SQLite (`note_file_meta`, `note_links`,
+   * `note_knowledge_meta`) and the cached file metadata — zero disk walks once
+   * indexed with an active watcher.
+   */
+  getVaultHealth(
+    vaultId: string,
+    opts?: VaultHealthQuery & { nowMs?: number | undefined },
+  ): VaultHealthResponse {
+    const { allFiles } = this.ensureVaultIndexed(vaultId);
+    const prefix = this.normalizeHealthPrefix(opts?.prefix);
+    const defaults = this.resolveKnowledgeDefaults(vaultId);
+
+    const staleDays =
+      opts?.staleDays !== undefined
+        ? Math.max(1, Math.min(3650, Math.floor(opts.staleDays)))
+        : defaults.staleDays;
+    const limit = Math.max(1, Math.min(MAX_HEALTH_LIMIT, Math.floor(opts?.limit ?? DEFAULT_HEALTH_LIMIT)));
+    const nowMs = opts?.nowMs ?? Date.now();
+    const nowDate = new Date(nowMs);
+    const todayUtcMidnightMs = Date.UTC(
+      nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate(),
+    );
+
+    const mtimeByPath = new Map<string, number>();
+    for (const f of allFiles) {
+      mtimeByPath.set(f.relPath, f.mtimeMs);
+    }
+
+    const joinedRows = prefix
+      ? (this.db
+          .prepare(
+            `SELECT
+               m.rel_path, m.title, m.frontmatter_scalars_json, m.headings_json, m.updated_at,
+               k.doc_type, k.track, k.track_title, k.track_order, k.mastery,
+               k.last_reviewed, k.next_review, k.last_verified, k.ingested,
+               k.source_url, k.source_tier, k.prereqs_json
+             FROM note_file_meta m
+             LEFT JOIN note_knowledge_meta k
+               ON k.vault_id = m.workspace_id AND k.rel_path = m.rel_path
+             WHERE m.workspace_id = ?
+               AND (m.rel_path = ? OR m.rel_path LIKE ? ESCAPE '\\')
+             ORDER BY m.rel_path ASC`,
+          )
+          .all(vaultId, prefix, `${escapeSqlLikePrefix(prefix)}/%`) as JoinedKnowledgeMetaRow[])
+      : (this.db
+          .prepare(
+            `SELECT
+               m.rel_path, m.title, m.frontmatter_scalars_json, m.headings_json, m.updated_at,
+               k.doc_type, k.track, k.track_title, k.track_order, k.mastery,
+               k.last_reviewed, k.next_review, k.last_verified, k.ingested,
+               k.source_url, k.source_tier, k.prereqs_json
+             FROM note_file_meta m
+             LEFT JOIN note_knowledge_meta k
+               ON k.vault_id = m.workspace_id AND k.rel_path = m.rel_path
+             WHERE m.workspace_id = ?
+             ORDER BY m.rel_path ASC`,
+          )
+          .all(vaultId) as JoinedKnowledgeMetaRow[]);
+
+    const scopedNotes = joinedRows.filter((r) => isSafeIndexedVaultPath(r.rel_path));
+    const scopedPathSet = new Set(scopedNotes.map((r) => r.rel_path));
+
+    // Backfill mtime from `doc_files` only if an indexed note wasn't in `allFiles`.
+    const missingMtimePaths = scopedNotes
+      .filter((r) => !mtimeByPath.has(r.rel_path))
+      .map((r) => r.rel_path);
+    if (missingMtimePaths.length > 0) {
+      const docRows = this.db
+        .prepare('SELECT rel_path, mtime_ms FROM doc_files WHERE workspace_id = ?')
+        .all(vaultId) as Array<{ rel_path: string; mtime_ms: number }>;
+      for (const dr of docRows) {
+        if (!mtimeByPath.has(dr.rel_path)) {
+          mtimeByPath.set(dr.rel_path, dr.mtime_ms);
+        }
+      }
+    }
+
+    // Inbound link counts across the entire vault (excluding self-links) so
+    // prefix-scoped queries do not misclassify cross-folder linked pages as orphans.
+    const inboundRows = this.db
+      .prepare(
+        `SELECT target_path AS path, COUNT(*) AS cnt
+         FROM note_links
+         WHERE workspace_id = ? AND target_path IS NOT NULL AND target_path != source_path
+         GROUP BY target_path`,
+      )
+      .all(vaultId) as Array<{ path: string; cnt: number }>;
+    const inboundCountByPath = new Map(inboundRows.map((r) => [r.path, r.cnt]));
+
+    // Outbound non-self link counts per source note (excluding same-note `#heading` refs).
+    const outboundRows = this.db
+      .prepare(
+        `SELECT
+           source_path AS path,
+           COUNT(*) AS total_cnt,
+           SUM(CASE WHEN target_path IS NOT NULL THEN 1 ELSE 0 END) AS resolved_cnt
+         FROM note_links
+         WHERE workspace_id = ?
+           AND raw_target != ''
+           AND (target_path IS NULL OR target_path != source_path)
+         GROUP BY source_path`,
+      )
+      .all(vaultId) as Array<{ path: string; total_cnt: number; resolved_cnt: number }>;
+    const outboundByPath = new Map(
+      outboundRows.map((r) => [r.path, { total: r.total_cnt, resolved: r.resolved_cnt }]),
+    );
+
+    // Unresolved links grouped case-insensitively by target.
+    const unresolvedRows = this.db
+      .prepare(
+        `SELECT source_path, raw_target
+         FROM note_links
+         WHERE workspace_id = ? AND target_path IS NULL AND raw_target != ''
+         ORDER BY raw_target ASC, source_path ASC`,
+      )
+      .all(vaultId) as Array<{ source_path: string; raw_target: string }>;
+
+    const unresolvedMap = new Map<string, { target: string; count: number; sources: Set<string> }>();
+    let unresolvedLinkCount = 0;
+    for (const row of unresolvedRows) {
+      if (!scopedPathSet.has(row.source_path)) continue;
+      const target = row.raw_target.trim();
+      if (!target) continue;
+      unresolvedLinkCount++;
+      const key = target.toLowerCase();
+      let entry = unresolvedMap.get(key);
+      if (!entry) {
+        entry = { target, count: 0, sources: new Set<string>() };
+        unresolvedMap.set(key, entry);
+      }
+      entry.count++;
+      entry.sources.add(row.source_path);
+    }
+
+    const allUnresolved: VaultHealthUnresolvedLinkItem[] = [...unresolvedMap.values()]
+      .map((entry) => ({
+        target: entry.target,
+        count: entry.count,
+        sources: [...entry.sources].sort((a, b) => a.localeCompare(b)),
+      }))
+      .sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
+
+    const allOrphans: VaultHealthOrphanItem[] = [];
+    const allDeadEnds: VaultHealthDeadEndItem[] = [];
+    const allStale: VaultHealthStaleNoteItem[] = [];
+    const allUningestedRaw: VaultHealthUningestedRawItem[] = [];
+    const allHubs: VaultHealthHubItem[] = [];
+
+    let totalLinks = 0;
+    let resolvedLinks = 0;
+    const rawPrefix = `${defaults.rawFolder}/`;
+
+    for (const row of scopedNotes) {
+      const displayTitle = resolveKnowledgeNoteTitle(
+        row.rel_path,
+        row.title,
+        row.frontmatter_scalars_json,
+        row.headings_json,
+      );
+      const mtimeMs = mtimeByPath.get(row.rel_path) ?? row.updated_at;
+      const inboundCount = inboundCountByPath.get(row.rel_path) ?? 0;
+      const out = outboundByPath.get(row.rel_path) ?? { total: 0, resolved: 0 };
+      totalLinks += out.total;
+      resolvedLinks += out.resolved;
+
+      const baseLower = baseNameOf(row.rel_path).toLowerCase();
+      if (inboundCount === 0 && !ORPHAN_EXCLUDED_BASENAMES.has(baseLower)) {
+        allOrphans.push({
+          path: row.rel_path,
+          title: displayTitle,
+          docType: row.doc_type,
+          mtimeMs,
+          outboundCount: out.total,
+        });
+      }
+
+      if (out.total === 0) {
+        allDeadEnds.push({
+          path: row.rel_path,
+          title: displayTitle,
+          docType: row.doc_type,
+          inboundCount,
+          mtimeMs,
+        });
+      }
+
+      if (inboundCount > 0) {
+        allHubs.push({
+          path: row.rel_path,
+          title: displayTitle,
+          docType: row.doc_type,
+          inboundCount,
+          outboundCount: out.total,
+        });
+      }
+
+      if (row.last_verified) {
+        const verifiedMs = parseIsoDateToUtcMs(row.last_verified);
+        const ageDays = Math.max(0, Math.floor((todayUtcMidnightMs - verifiedMs) / MS_PER_DAY));
+        if (ageDays > staleDays) {
+          allStale.push({
+            path: row.rel_path,
+            title: displayTitle,
+            docType: row.doc_type,
+            lastVerified: row.last_verified,
+            mtimeMs,
+            ageDays,
+            basis: 'last_verified',
+          });
+        }
+      } else {
+        const ageMs = Math.max(0, nowMs - mtimeMs);
+        if (ageMs > staleDays * MS_PER_DAY) {
+          allStale.push({
+            path: row.rel_path,
+            title: displayTitle,
+            docType: row.doc_type,
+            lastVerified: null,
+            mtimeMs,
+            ageDays: Math.floor(ageMs / MS_PER_DAY),
+            basis: 'mtime',
+          });
+        }
+      }
+
+      if (
+        row.ingested === 0 &&
+        (row.doc_type === 'raw' || (row.doc_type === 'source' && row.rel_path.startsWith(rawPrefix)))
+      ) {
+        allUningestedRaw.push({
+          path: row.rel_path,
+          title: displayTitle,
+          sourceUrl: row.source_url,
+          sourceTier: row.source_tier,
+          mtimeMs,
+        });
+      }
+    }
+
+    allOrphans.sort((a, b) => a.path.localeCompare(b.path));
+    allDeadEnds.sort((a, b) => b.inboundCount - a.inboundCount || a.path.localeCompare(b.path));
+    allStale.sort((a, b) => b.ageDays - a.ageDays || a.path.localeCompare(b.path));
+    allUningestedRaw.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+    allHubs.sort(
+      (a, b) =>
+        b.inboundCount - a.inboundCount ||
+        b.outboundCount - a.outboundCount ||
+        a.path.localeCompare(b.path),
+    );
+
+    return {
+      vaultId,
+      prefix,
+      staleDays,
+      limit,
+      generatedAt: nowMs,
+      stats: {
+        totalNotes: scopedNotes.length,
+        totalLinks,
+        resolvedLinks,
+        unresolvedLinkCount,
+        unresolvedTargetCount: allUnresolved.length,
+        orphanCount: allOrphans.length,
+        deadEndCount: allDeadEnds.length,
+        staleCount: allStale.length,
+        uningestedRawCount: allUningestedRaw.length,
+        hubCount: allHubs.length,
+      },
+      orphans: allOrphans.slice(0, limit),
+      unresolvedLinks: allUnresolved.slice(0, limit),
+      deadEnds: allDeadEnds.slice(0, limit),
+      staleNotes: allStale.slice(0, limit),
+      uningestedRaw: allUningestedRaw.slice(0, limit),
+      hubs: allHubs.slice(0, limit),
+    };
+  }
+
+  /**
+   * PA-329: Computes systematic learning track progress, prerequisite DAG
+   * unlocking (`met` when prereq `mastery >= 2`), spaced-repetition due/overdue
+   * reviews, `unlockedNext` candidates, and optional `noteContext` (including
+   * Wiki ↔ Curriculum prerequisite bridges) from SQLite + compiled resolution
+   * index with zero disk walks once indexed.
+   */
+  getLearningStatus(
+    vaultId: string,
+    opts?: VaultLearningStatusQuery,
+  ): VaultLearningStatusResponse {
+    const { allFiles } = this.ensureVaultIndexed(vaultId);
+    const allFilePaths = allFiles.map((f) => f.relPath);
+    const index = this.buildResolutionIndex(vaultId, allFilePaths);
+
+    let asOf: string;
+    if (opts?.asOf !== undefined && opts.asOf.trim().length > 0) {
+      const parsedDate = parseIsoCalendarDate(opts.asOf);
+      if (!parsedDate) {
+        throw new DocWorkspaceValidationError(
+          `Invalid asOf date "${opts.asOf}"; expected YYYY-MM-DD.`,
+        );
+      }
+      asOf = parsedDate;
+    } else {
+      asOf = formatUtcIsoDate(new Date());
+    }
+    const asOfUtcMs = parseIsoDateToUtcMs(asOf);
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           m.rel_path, m.title, m.frontmatter_scalars_json, m.headings_json, m.updated_at,
+           k.doc_type, k.track, k.track_title, k.track_order, k.mastery,
+           k.last_reviewed, k.next_review, k.last_verified, k.ingested,
+           k.source_url, k.source_tier, k.prereqs_json
+         FROM note_file_meta m
+         LEFT JOIN note_knowledge_meta k
+           ON k.vault_id = m.workspace_id AND k.rel_path = m.rel_path
+         WHERE m.workspace_id = ?
+         ORDER BY m.rel_path ASC`,
+      )
+      .all(vaultId) as JoinedKnowledgeMetaRow[];
+
+    interface NoteRecord {
+      relPath: string;
+      displayTitle: string;
+      docType: string | null;
+      track: string | null;
+      trackTitle: string | null;
+      order: number | null;
+      mastery: number | null;
+      lastReviewed: string | null;
+      nextReview: string | null;
+      lastVerified: string | null;
+      prereqs: string[];
+    }
+
+    const noteByPath = new Map<string, NoteRecord>();
+    for (const row of rows) {
+      if (!isSafeIndexedVaultPath(row.rel_path)) continue;
+      noteByPath.set(row.rel_path, {
+        relPath: row.rel_path,
+        displayTitle: resolveKnowledgeNoteTitle(
+          row.rel_path,
+          row.title,
+          row.frontmatter_scalars_json,
+          row.headings_json,
+        ),
+        docType: row.doc_type,
+        track: row.track,
+        trackTitle: row.track_title,
+        order: row.track_order,
+        mastery: row.mastery,
+        lastReviewed: row.last_reviewed,
+        nextReview: row.next_review,
+        lastVerified: row.last_verified,
+        prereqs: parseJsonArray<string>(row.prereqs_json),
+      });
+    }
+
+    const resolvePrereqList = (
+      sourcePath: string,
+      rawPrereqs: readonly string[],
+    ): LearningPrereqStatus[] =>
+      rawPrereqs.map((target) => {
+        const resolved = resolveObsidianLinkTarget(
+          { syntax: 'wikilink', rawTarget: target, heading: null, blockRef: null },
+          sourcePath,
+          index,
+        );
+        const resolvedPath = resolved?.targetPath ?? null;
+        const targetRec = resolvedPath ? noteByPath.get(resolvedPath) : undefined;
+        const title = targetRec
+          ? targetRec.displayTitle
+          : resolvedPath
+            ? noteTitleFromPath(resolvedPath)
+            : noteTitleFromPath(target);
+        const mastery = targetRec
+          ? targetRec.mastery !== null
+            ? targetRec.mastery
+            : targetRec.docType === 'lesson'
+              ? 0
+              : null
+          : null;
+        const met =
+          resolvedPath !== null &&
+          mastery !== null &&
+          mastery >= NOTE_MASTERY_PREREQ_THRESHOLD;
+        return { target, resolvedPath, title, mastery, met };
+      });
+
+    const compareLessonOrder = (
+      a: { order: number | null; path: string },
+      b: { order: number | null; path: string },
+    ): number => {
+      if (a.order !== null && b.order !== null && a.order !== b.order) {
+        return a.order - b.order;
+      }
+      if (a.order !== null && b.order === null) return -1;
+      if (a.order === null && b.order !== null) return 1;
+      return a.path.localeCompare(b.path);
+    };
+
+    // Group `type: lesson` notes by track.
+    const rawLessonsByTrack = new Map<string, NoteRecord[]>();
+    for (const rec of noteByPath.values()) {
+      if (rec.docType !== 'lesson') continue;
+      const trackSlug = rec.track?.trim() || deriveTrackFromPath(rec.relPath);
+      let list = rawLessonsByTrack.get(trackSlug);
+      if (!list) {
+        list = [];
+        rawLessonsByTrack.set(trackSlug, list);
+      }
+      list.push(rec);
+    }
+
+    const trackTitleBySlug = new Map<string, string>();
+    const tracks: LearningTrackStatus[] = [];
+    const allLessons: LearningLessonStatus[] = [];
+
+    for (const [trackSlug, trackRecs] of [...rawLessonsByTrack.entries()].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      const sortedRecs = [...trackRecs].sort((a, b) =>
+        compareLessonOrder({ order: a.order, path: a.relPath }, { order: b.order, path: b.relPath }),
+      );
+      const explicitTrackTitle = sortedRecs.find((r) => r.trackTitle)?.trackTitle ?? null;
+      const trackTitle = explicitTrackTitle ?? formatTrackTitleFromSlug(trackSlug);
+      trackTitleBySlug.set(trackSlug, trackTitle);
+
+      const lessons: LearningLessonStatus[] = sortedRecs.map((rec) => {
+        const mastery = rec.mastery ?? 0;
+        const prereqs = resolvePrereqList(rec.relPath, rec.prereqs);
+        const unlocked = prereqs.every((p) => p.met);
+        const due = rec.nextReview !== null && rec.nextReview <= asOf;
+        const overdueDays =
+          rec.nextReview !== null && rec.nextReview < asOf
+            ? Math.max(0, Math.floor((asOfUtcMs - parseIsoDateToUtcMs(rec.nextReview)) / MS_PER_DAY))
+            : 0;
+        return {
+          path: rec.relPath,
+          title: rec.displayTitle,
+          track: trackSlug,
+          trackTitle,
+          order: rec.order,
+          mastery,
+          lastReviewed: rec.lastReviewed,
+          nextReview: rec.nextReview,
+          due,
+          overdueDays,
+          unlocked,
+          prereqs,
+        };
+      });
+
+      const masteredCount = lessons.filter((l) => l.mastery >= NOTE_MASTERY_MASTERED_THRESHOLD).length;
+      const inProgressCount = lessons.filter(
+        (l) => l.mastery >= 1 && l.mastery < NOTE_MASTERY_MASTERED_THRESHOLD,
+      ).length;
+
+      tracks.push({
+        track: trackSlug,
+        trackTitle,
+        total: lessons.length,
+        masteredCount,
+        inProgressCount,
+        lessons,
+      });
+      allLessons.push(...lessons);
+    }
+
+    // Overdue first (`nextReview ASC` => largest `overdueDays` first), then curriculum order.
+    const dueForReview = allLessons
+      .filter((l) => l.due)
+      .sort(
+        (a, b) =>
+          (a.nextReview ?? '').localeCompare(b.nextReview ?? '') ||
+          a.track.localeCompare(b.track) ||
+          compareLessonOrder(a, b),
+      );
+
+    // Unlocked next candidates: mastery < 2 with every prereq met (mastery >= 2).
+    const unlockedNext = allLessons
+      .filter((l) => l.mastery < NOTE_MASTERY_PREREQ_THRESHOLD && l.unlocked)
+      .sort((a, b) => a.track.localeCompare(b.track) || compareLessonOrder(a, b));
+
+    const masteredTotal = allLessons.filter((l) => l.mastery >= NOTE_MASTERY_MASTERED_THRESHOLD).length;
+    const inProgressTotal = allLessons.filter(
+      (l) => l.mastery >= 1 && l.mastery < NOTE_MASTERY_MASTERED_THRESHOLD,
+    ).length;
+    const unseenTotal = allLessons.length - masteredTotal - inProgressTotal;
+    const overdueCount = dueForReview.filter((l) => l.overdueDays > 0).length;
+
+    let noteContext: LearningNoteContext | undefined;
+    if (opts?.path !== undefined && opts.path.trim().length > 0) {
+      const cleanedTarget = normalizeRelInput(opts.path);
+      if (!isSafeIndexedVaultPath(cleanedTarget)) {
+        throw new DocWorkspaceValidationError(`Invalid note path: "${opts.path}".`);
+      }
+
+      let targetPath: string | null = null;
+      if (allFilePaths.includes(cleanedTarget)) {
+        targetPath = cleanedTarget;
+      } else {
+        const lower = cleanedTarget.toLowerCase();
+        const ciHit = allFilePaths.find((p) => p.toLowerCase() === lower);
+        if (ciHit) {
+          targetPath = ciHit;
+        } else {
+          const resolved = resolveObsidianLinkTarget(
+            { syntax: 'wikilink', rawTarget: cleanedTarget, heading: null, blockRef: null },
+            '',
+            index,
+          );
+          targetPath = resolved?.targetPath ?? null;
+        }
+      }
+      if (!targetPath) {
+        throw new DocWorkspaceValidationError(`Note not found in vault: "${opts.path}".`);
+      }
+
+      const rec = noteByPath.get(targetPath);
+      const prereqs = resolvePrereqList(targetPath, rec?.prereqs ?? []);
+      const mastery = rec
+        ? rec.mastery !== null
+          ? rec.mastery
+          : rec.docType === 'lesson'
+            ? 0
+            : null
+        : null;
+      const lastReviewed = rec?.lastReviewed ?? null;
+      const nextReview = rec?.nextReview ?? null;
+      const due = nextReview !== null && nextReview <= asOf;
+      const overdueDays =
+        nextReview !== null && nextReview < asOf
+          ? Math.max(0, Math.floor((asOfUtcMs - parseIsoDateToUtcMs(nextReview)) / MS_PER_DAY))
+          : 0;
+      const unlocked = prereqs.every((p) => p.met);
+
+      const trackSlug =
+        rec?.track?.trim() || (rec?.docType === 'lesson' ? deriveTrackFromPath(targetPath) : null);
+      const trackTitle =
+        rec?.trackTitle ??
+        (trackSlug ? (trackTitleBySlug.get(trackSlug) ?? formatTrackTitleFromSlug(trackSlug)) : null);
+
+      // Gather referencing notes from `note_links` AND frontmatter `prereqs` (including plain-path prereqs).
+      const inboundLinkRows = this.db
+        .prepare(
+          `SELECT DISTINCT source_path
+           FROM note_links
+           WHERE workspace_id = ? AND target_path = ? AND source_path != ?
+           ORDER BY source_path ASC`,
+        )
+        .all(vaultId, targetPath, targetPath) as Array<{ source_path: string }>;
+      const referencingPathSet = new Set(
+        inboundLinkRows
+          .map((r) => r.source_path)
+          .filter((p) => isSafeIndexedVaultPath(p)),
+      );
+      const dependentLessonPathSet = new Set<string>();
+      for (const candidate of noteByPath.values()) {
+        if (candidate.relPath === targetPath || candidate.prereqs.length === 0) continue;
+        const resolvedCandidatePrereqs = resolvePrereqList(candidate.relPath, candidate.prereqs);
+        if (resolvedCandidatePrereqs.some((p) => p.resolvedPath === targetPath)) {
+          referencingPathSet.add(candidate.relPath);
+          if (candidate.docType === 'lesson') {
+            dependentLessonPathSet.add(candidate.relPath);
+          }
+        }
+      }
+
+      const dependentLessons: LearningLinkedNoteSummary[] = [...dependentLessonPathSet]
+        .map((p) => {
+          const dep = noteByPath.get(p);
+          return {
+            path: p,
+            title: dep?.displayTitle ?? noteTitleFromPath(p),
+            docType: dep?.docType ?? 'lesson',
+            lastVerified: dep?.lastVerified ?? null,
+            track: dep?.track ?? deriveTrackFromPath(p),
+            order: dep?.order ?? null,
+          };
+        })
+        .sort((a, b) => a.track.localeCompare(b.track) || compareLessonOrder(a, b))
+        .map(({ path: p, title, docType, lastVerified }) => ({
+          path: p,
+          title,
+          docType,
+          lastVerified,
+        }));
+
+      const referencingPages: LearningLinkedNoteSummary[] = [...referencingPathSet]
+        .filter((p) => {
+          const refRec = noteByPath.get(p);
+          if (refRec?.docType === 'lesson') return false;
+          if (refRec?.docType === 'roadmap' || baseNameOf(p).toLowerCase() === 'roadmap.md') {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => a.localeCompare(b))
+        .map((p) => {
+          const refRec = noteByPath.get(p);
+          return {
+            path: p,
+            title: refRec?.displayTitle ?? noteTitleFromPath(p),
+            docType: refRec?.docType ?? null,
+            lastVerified: refRec?.lastVerified ?? null,
+          };
+        });
+
+      // Wiki -> Curriculum bridge: all curriculum lessons referenced by `targetPath`
+      // (frontmatter `prereqs` first, then outgoing body wikilinks/links to lessons).
+      const referencedLessons: LearningPrereqStatus[] = [];
+      const seenReferencedLessonPaths = new Set<string>();
+      for (const p of prereqs) {
+        if (p.resolvedPath && noteByPath.get(p.resolvedPath)?.docType === 'lesson') {
+          if (!seenReferencedLessonPaths.has(p.resolvedPath)) {
+            seenReferencedLessonPaths.add(p.resolvedPath);
+            referencedLessons.push(p);
+          }
+        }
+      }
+      const outgoingLinkRows = this.db
+        .prepare(
+          `SELECT DISTINCT target_path, raw_target
+           FROM note_links
+           WHERE workspace_id = ? AND source_path = ? AND target_path IS NOT NULL AND target_path != ?
+           ORDER BY target_path ASC`,
+        )
+        .all(vaultId, targetPath, targetPath) as Array<{ target_path: string; raw_target: string }>;
+      const extraLessons: Array<{ status: LearningPrereqStatus; track: string; order: number | null }> = [];
+      for (const row of outgoingLinkRows) {
+        if (seenReferencedLessonPaths.has(row.target_path)) continue;
+        const lessonRec = noteByPath.get(row.target_path);
+        if (!lessonRec || lessonRec.docType !== 'lesson') continue;
+        seenReferencedLessonPaths.add(row.target_path);
+        const lessonMastery = lessonRec.mastery ?? 0;
+        extraLessons.push({
+          status: {
+            target: row.raw_target.trim() || row.target_path,
+            resolvedPath: row.target_path,
+            title: lessonRec.displayTitle,
+            mastery: lessonMastery,
+            met: lessonMastery >= NOTE_MASTERY_PREREQ_THRESHOLD,
+          },
+          track: lessonRec.track ?? deriveTrackFromPath(row.target_path),
+          order: lessonRec.order,
+        });
+      }
+      extraLessons.sort(
+        (a, b) =>
+          a.track.localeCompare(b.track) ||
+          compareLessonOrder(
+            { order: a.order, path: a.status.resolvedPath ?? '' },
+            { order: b.order, path: b.status.resolvedPath ?? '' },
+          ),
+      );
+      for (const item of extraLessons) {
+        referencedLessons.push(item.status);
+      }
+
+      noteContext = {
+        path: targetPath,
+        title: rec?.displayTitle ?? noteTitleFromPath(targetPath),
+        docType: rec?.docType ?? null,
+        track: trackSlug,
+        trackTitle,
+        order: rec?.order ?? null,
+        mastery,
+        lastReviewed,
+        nextReview,
+        due,
+        overdueDays,
+        unlocked,
+        prereqs,
+        dependentLessons,
+        referencingPages,
+        referencedLessons,
+      };
+    }
+
+    return {
+      vaultId,
+      asOf,
+      stats: {
+        trackCount: tracks.length,
+        totalLessons: allLessons.length,
+        masteredCount: masteredTotal,
+        inProgressCount: inProgressTotal,
+        unseenCount: unseenTotal,
+        dueCount: dueForReview.length,
+        overdueCount,
+        unlockedNextCount: unlockedNext.length,
+      },
+      tracks,
+      dueForReview,
+      unlockedNext,
+      ...(noteContext ? { noteContext } : {}),
+    };
   }
 
   // ---- Link-Updating Rename / Move & Single Undo ----------------------------

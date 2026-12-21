@@ -532,6 +532,43 @@ export const NOTE_LINK_INDEX_DDL = `
 `;
 
 /**
+ * PA-329 (Notes Knowledge Studio, Phase 3): Derived YAML frontmatter metadata
+ * for Wiki Health and Systematic Learning progress (`doc_type`, `track`,
+ * `track_title`, `track_order`, `mastery`, `last_reviewed`, `next_review`,
+ * `last_verified`, `ingested`, `source_url`, `source_tier`, `prereqs_json`).
+ * Strictly derived and rebuildable from disk; cascade-deletes on vault removal.
+ */
+export const NOTE_KNOWLEDGE_META_DDL = `
+  CREATE TABLE IF NOT EXISTS note_knowledge_meta (
+    vault_id       TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    doc_type       TEXT,
+    track          TEXT,
+    track_title    TEXT,
+    track_order    INTEGER,
+    mastery        INTEGER,
+    last_reviewed  TEXT,
+    next_review    TEXT,
+    last_verified  TEXT,
+    ingested       INTEGER,
+    source_url     TEXT,
+    source_tier    TEXT,
+    prereqs_json   TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (vault_id, rel_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_type
+    ON note_knowledge_meta (vault_id, doc_type);
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_track
+    ON note_knowledge_meta (vault_id, track, track_order);
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_source_url
+    ON note_knowledge_meta (vault_id, source_url)
+    WHERE source_url IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_next_review
+    ON note_knowledge_meta (vault_id, next_review)
+    WHERE next_review IS NOT NULL;
+`;
+
+/**
  * PA-203 (Notes v2 Foundation): Server-side derived task index per Notes vault.
  * Strictly derived inside SQLite — never written into any vault directory or
  * `.obsidian/`. Unchanged files (`sha256` match) are skipped with zero I/O, and
@@ -2837,6 +2874,9 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id TEXT NULL;
   `,
+  // PA-329 (Notes Knowledge Studio, Phase 3): Derived wiki & learning
+  // frontmatter index (`note_knowledge_meta`), strictly rebuildable from disk.
+  NOTE_KNOWLEDGE_META_DDL,
 ];
 
 /**
@@ -3549,6 +3589,9 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_VAULT_SYNC_DDL);
   // PA-193 (Notes 6), same positional-migration hazard: ensure link/tag index tables exist.
   db.exec(NOTE_LINK_INDEX_DDL);
+  // PA-329 (Notes Knowledge Studio, Phase 3), same positional-migration hazard:
+  // ensure derived `note_knowledge_meta` table and indexes exist.
+  db.exec(NOTE_KNOWLEDGE_META_DDL);
   // PA-203 (Notes v2 Foundation), same positional-migration hazard: ensure task index tables exist.
   db.exec(NOTE_TASK_INDEX_DDL);
   // PA-281 (Notes Annotations 1/5), same positional-migration hazard: ensure annotation index tables exist.

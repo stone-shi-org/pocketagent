@@ -49,6 +49,8 @@ import {
   type ResolvedDailyNotePath,
   type SaveNoteResponse,
   type TimestampedCaptureBlock,
+  type UpdateNoteMasteryRequest,
+  type UpdateNoteMasteryResponse,
   type UpdateVaultRequest,
   type VaultKanbanBoardsResponse,
   type VaultKanbanBoardSummary,
@@ -101,6 +103,11 @@ import {
   readRawObsidianDailyNotesFolder,
   type ObsidianNewLinkFormat,
 } from './obsidian-config.js';
+import {
+  isMarkdownPath,
+  parseNoteContent,
+  spliceFrontmatterMastery,
+} from './link-parser.js';
 import { NotesSyncError, type NotesSyncService } from './sync.js';
 import type { NotesWorktreeService } from './worktrees.js';
 import type { NotesIconService } from './icons.js';
@@ -115,6 +122,7 @@ const DEFAULT_CAPTURE_ROLLBACK_LOCK_TIMEOUT_MS = 5_000;
 const MAX_CAPTURE_APPEND_RETRIES = 8;
 const MAX_INBOX_NAME_ATTEMPTS = 16;
 const MAX_DAILY_TEMPLATE_BYTES = 1024 * 1024;
+const MAX_MASTERY_NOTE_BYTES = 5 * 1024 * 1024;
 
 export class NotesVaultError extends Error {
   override readonly name = 'NotesVaultError';
@@ -926,6 +934,215 @@ export class NotesVaultService {
     return this.runUnderSyncLock(ws.id, () =>
       this.docWorkspaces.saveTextFile(ws.id, relPath, content, baseVersion, 'user'),
     );
+  }
+
+  /**
+   * PA-329: Surgically updates ONLY `mastery`, `last_reviewed` (when supplied),
+   * and `next_review` (when supplied) inside a Markdown note's YAML frontmatter
+   * while preserving LF/CRLF line endings, BOM, untouched frontmatter keys,
+   * and the entire Markdown body byte-for-byte.
+   *
+   * Serialized under `NotesSyncService.withVaultWriteLock` +
+   * `DocWorkspaceService.withFileMutationLock` with `baseVersion` optimistic
+   * concurrency (`409 version_conflict`), `doc_file_versions` recording,
+   * immediate link/knowledge index refresh (via `file_changed`), and bounded
+   * post-write git sync.
+   */
+  async updateNoteMastery(
+    id: string,
+    request: UpdateNoteMasteryRequest,
+  ): Promise<UpdateNoteMasteryResponse> {
+    const ws = this.requireVaultDocWorkspace(id);
+    assertSafeNotePath(request.path);
+
+    let vaultReal: string;
+    try {
+      vaultReal = fs.realpathSync(ws.path);
+    } catch {
+      throw new NotesVaultError('Vault directory no longer exists on disk.', 'not_found');
+    }
+
+    const assertNoSymlinkSegments = (relPath: string): void => {
+      const segments = relPath.split('/').filter(Boolean);
+      let cursor = vaultReal;
+      for (let i = 0; i < segments.length; i++) {
+        cursor = path.join(cursor, segments[i]!);
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(cursor);
+        } catch {
+          return;
+        }
+        if (st.isSymbolicLink()) {
+          throw new NotesVaultError(
+            `Refusing to update mastery through symbolic link "${segments.slice(0, i + 1).join('/')}".`,
+            'forbidden',
+          );
+        }
+      }
+    };
+
+    const rawCleanRel = request.path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!rawCleanRel || !isMarkdownPath(rawCleanRel)) {
+      throw new DocWorkspaceValidationError('Mastery updates are only supported on Markdown (.md/.markdown) notes.');
+    }
+    assertNoSymlinkSegments(rawCleanRel);
+
+    const writeResult = await this.runUnderSyncLock(ws.id, async () => {
+      const preResolved = this.docWorkspaces.resolveExistingPath(ws.id, rawCleanRel);
+      if (!preResolved.relPath || !isMarkdownPath(preResolved.relPath)) {
+        throw new DocWorkspaceValidationError('Mastery updates are only supported on Markdown (.md/.markdown) notes.');
+      }
+      assertSafeNotePath(preResolved.relPath);
+      assertNoSymlinkSegments(preResolved.relPath);
+
+      return this.docWorkspaces.withFileMutationLock(preResolved.absPath, ws.id, async () => {
+        const locked = this.docWorkspaces.resolveExistingPath(ws.id, preResolved.relPath);
+        assertNoSymlinkSegments(locked.relPath);
+
+        let statBefore: fs.Stats;
+        try {
+          statBefore = fs.lstatSync(locked.absPath);
+        } catch {
+          throw new NotesVaultError(`Note not found: ${locked.relPath}`, 'not_found');
+        }
+        if (statBefore.isSymbolicLink()) {
+          throw new NotesVaultError(`Refusing to modify symbolic link: ${locked.relPath}`, 'forbidden');
+        }
+        if (!statBefore.isFile()) {
+          throw new DocWorkspaceValidationError('Target path is not a regular file.');
+        }
+        if (statBefore.size > MAX_MASTERY_NOTE_BYTES) {
+          throw new DocWorkspaceValidationError(
+            `Note exceeds maximum editable size (${MAX_MASTERY_NOTE_BYTES} bytes).`,
+          );
+        }
+        if (!isContained(vaultReal, fs.realpathSync(locked.absPath))) {
+          throw new NotesVaultError('Target note resolves outside the vault root.', 'forbidden');
+        }
+
+        const snapshot = await this.docWorkspaces.checkBaseVersionAndSnapshot(locked.absPath, {
+          baseVersion: request.baseVersion,
+          restrictedWorkspaceId: ws.id,
+          requireBaseVersion: request.baseVersion !== undefined,
+        });
+        if (!snapshot || !snapshot.existed || !snapshot.prevSha256) {
+          throw new NotesVaultError(`Note not found: ${locked.relPath}`, 'not_found');
+        }
+
+        // Read raw bytes via O_NOFOLLOW inside the lock and re-verify sha256 to close any TOCTOU window.
+        let currentBuf: Buffer;
+        let readFd: number | null = null;
+        try {
+          readFd = openNoFollow(locked.absPath, fs.constants.O_RDONLY);
+          currentBuf = fs.readFileSync(readFd);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+            throw new NotesVaultError(`Refusing to read symbolic link: ${locked.relPath}`, 'forbidden');
+          }
+          throw err;
+        } finally {
+          if (readFd !== null) {
+            try {
+              fs.closeSync(readFd);
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const liveSha256 = crypto.createHash('sha256').update(currentBuf).digest('hex');
+        if (liveSha256 !== snapshot.prevSha256) {
+          throw new DocVersionConflictError(
+            `Note "${locked.relPath}" changed on disk before mastery could be updated.`,
+            {
+              currentVersion: liveSha256,
+              actor: 'external',
+              actorLabel: 'external',
+              changedAt: Math.floor(fs.lstatSync(locked.absPath).mtimeMs),
+            },
+          );
+        }
+
+        const currentContent = currentBuf.toString('utf8');
+        const nextContent = spliceFrontmatterMastery(currentContent, {
+          mastery: request.mastery,
+          lastReviewed: request.lastReviewed,
+          nextReview: request.nextReview,
+        });
+
+        const parsedNext = parseNoteContent(nextContent).knowledgeMeta;
+        const effectiveLastReviewed = parsedNext?.lastReviewed ?? null;
+        const effectiveNextReview = parsedNext?.nextReview ?? null;
+
+        if (nextContent === currentContent) {
+          return {
+            ok: true as const,
+            vaultId: ws.id,
+            path: locked.relPath,
+            version: liveSha256,
+            mastery: request.mastery,
+            lastReviewed: effectiveLastReviewed,
+            nextReview: effectiveNextReview,
+            unchanged: true,
+          };
+        }
+
+        const nextBytes = Buffer.from(nextContent, 'utf8');
+        let writeFd: number | null = null;
+        try {
+          writeFd = openNoFollow(locked.absPath, fs.constants.O_WRONLY | fs.constants.O_TRUNC);
+          let offset = 0;
+          while (offset < nextBytes.length) {
+            const written = fs.writeSync(writeFd, nextBytes, offset, nextBytes.length - offset);
+            if (written <= 0) break;
+            offset += written;
+          }
+          fs.fsyncSync(writeFd);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+            throw new NotesVaultError(`Refusing to write symbolic link: ${locked.relPath}`, 'forbidden');
+          }
+          throw err;
+        } finally {
+          if (writeFd !== null) {
+            try {
+              fs.closeSync(writeFd);
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const recorded = await this.docWorkspaces.recordMutationAfterWrite(
+          snapshot,
+          locked.absPath,
+          'user',
+        );
+
+        return {
+          ok: true as const,
+          vaultId: ws.id,
+          path: locked.relPath,
+          version: recorded.sha256,
+          mastery: request.mastery,
+          lastReviewed: effectiveLastReviewed,
+          nextReview: effectiveNextReview,
+          versionId: recorded.id,
+        };
+      });
+    });
+
+    if (writeResult.unchanged) {
+      return writeResult;
+    }
+
+    this.invalidateGitStatus(vaultReal);
+    const syncStatus = await this.triggerCaptureSyncBounded(ws.id);
+    return {
+      ...writeResult,
+      ...(syncStatus ? { syncStatus } : {}),
+    };
   }
 
   /** PA-189: Returns live watcher status for a notes vault (throws 404 if not found). */

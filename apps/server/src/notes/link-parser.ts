@@ -73,6 +73,38 @@ export interface ParsedRawLink {
   markdownAngleBrackets?: boolean;
 }
 
+export interface ParsedKnowledgeMeta {
+  docType: string | null;
+  track: string | null;
+  trackTitle: string | null;
+  trackOrder: number | null;
+  mastery: number | null;
+  lastReviewed: string | null;
+  nextReview: string | null;
+  lastVerified: string | null;
+  ingested: boolean | null;
+  sourceUrl: string | null;
+  sourceTier: string | null;
+  prereqs: string[];
+}
+
+export function createEmptyParsedKnowledgeMeta(): ParsedKnowledgeMeta {
+  return {
+    docType: null,
+    track: null,
+    trackTitle: null,
+    trackOrder: null,
+    mastery: null,
+    lastReviewed: null,
+    nextReview: null,
+    lastVerified: null,
+    ingested: null,
+    sourceUrl: null,
+    sourceTier: null,
+    prereqs: [],
+  };
+}
+
 export interface ParsedNoteContent {
   aliases: string[];
   tags: ParsedTagOccurrence[];
@@ -81,6 +113,8 @@ export interface ParsedNoteContent {
   links: ParsedRawLink[];
   /** PA-205: Top-level YAML frontmatter scalar values keyed by lowercased key (bounded). */
   frontmatterScalars?: Record<string, string>;
+  /** PA-329: Extracted wiki & learning YAML frontmatter fields for `note_knowledge_meta`. */
+  knowledgeMeta?: ParsedKnowledgeMeta;
 }
 
 export interface TextRange {
@@ -423,6 +457,177 @@ function addFrontmatterTagsFromRaw(
       seen.add(key);
       tags.push({ tag: norm, source: 'frontmatter', line });
     }
+  }
+}
+
+const MAX_KNOWLEDGE_PREREQS = 100;
+
+/**
+ * Validates a `YYYY-MM-DD` string as a real calendar date (rejecting e.g. `2026-02-30`).
+ */
+export function parseIsoCalendarDate(raw: string): string | null {
+  const trimmed = raw.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Linear-time YAML scalar extractor for Knowledge Studio frontmatter fields.
+ * Preserves `#` inside URLs and quoted strings while stripping unquoted YAML
+ * inline comments (` # ...`).
+ */
+function parseYamlKnowledgeScalar(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    const { value } = unquoteYamlScalar(trimmed);
+    return value.length > 0 ? value : null;
+  }
+  let clean = trimmed;
+  for (let i = 0; i < clean.length; i++) {
+    if (clean[i] === '#' && (i === 0 || clean[i - 1] === ' ' || clean[i - 1] === '\t')) {
+      clean = clean.slice(0, i).trim();
+      break;
+    }
+  }
+  if (!clean || clean === 'null' || clean === '~') return null;
+  return clean;
+}
+
+function addKnowledgePrereqIfValid(
+  raw: string,
+  out: string[],
+  seenLower: Set<string>,
+): void {
+  if (out.length >= MAX_KNOWLEDGE_PREREQS) return;
+  const val = parseYamlKnowledgeScalar(raw);
+  if (!val) return;
+  let target = val;
+  if (target.startsWith('![[') && target.endsWith(']]') && target.length > 5) {
+    target = parseWikilinkInterior(target.slice(3, -2)).rawTarget;
+  } else if (target.startsWith('[[') && target.endsWith(']]') && target.length > 4) {
+    target = parseWikilinkInterior(target.slice(2, -2)).rawTarget;
+  }
+  target = target.trim();
+  if (!target || target.length > 512) return;
+  const lower = target.toLowerCase();
+  if (!seenLower.has(lower)) {
+    seenLower.add(lower);
+    out.push(target);
+  }
+}
+
+function extractFlowListInner(rest: string): string | null {
+  if (!rest.startsWith('[')) return null;
+  let quote: '"' | "'" | null = null;
+  for (let i = 1; i < rest.length; i++) {
+    const ch = rest[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < rest.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ']') {
+      const after = rest.slice(i + 1).trim();
+      if (after === '' || after.startsWith('#')) {
+        return rest.slice(1, i).trim();
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function applyKnowledgeScalarField(
+  meta: ParsedKnowledgeMeta,
+  key: string,
+  rawRest: string,
+): void {
+  const val = parseYamlKnowledgeScalar(rawRest);
+  if (val === null) return;
+  switch (key) {
+    case 'type':
+      if (val.length <= 64) meta.docType = val.toLowerCase();
+      break;
+    case 'track':
+      if (val.length <= 160) meta.track = val;
+      break;
+    case 'track_title':
+      if (val.length <= 200) meta.trackTitle = val;
+      break;
+    case 'tracktitle':
+      if (meta.trackTitle === null && val.length <= 200) meta.trackTitle = val;
+      break;
+    case 'order':
+    case 'track_order': {
+      if (key === 'track_order' && meta.trackOrder !== null) break;
+      if (/^-?\d+$/.test(val)) {
+        const n = Number(val);
+        if (Number.isSafeInteger(n) && n >= -100_000 && n <= 100_000) {
+          meta.trackOrder = n;
+        }
+      }
+      break;
+    }
+    case 'mastery': {
+      if (/^\d+$/.test(val)) {
+        const n = Number(val);
+        if (Number.isInteger(n) && n >= 0 && n <= 4) {
+          meta.mastery = n;
+        }
+      }
+      break;
+    }
+    case 'last_reviewed': {
+      const d = parseIsoCalendarDate(val);
+      if (d) meta.lastReviewed = d;
+      break;
+    }
+    case 'next_review': {
+      const d = parseIsoCalendarDate(val);
+      if (d) meta.nextReview = d;
+      break;
+    }
+    case 'last_verified': {
+      const d = parseIsoCalendarDate(val);
+      if (d) meta.lastVerified = d;
+      break;
+    }
+    case 'ingested': {
+      const lower = val.toLowerCase();
+      if (lower === 'true') meta.ingested = true;
+      else if (lower === 'false') meta.ingested = false;
+      break;
+    }
+    case 'source_url':
+      if (val.length <= 2048) meta.sourceUrl = val;
+      break;
+    case 'source_tier':
+      if (val.length <= 64) meta.sourceTier = val.toLowerCase();
+      break;
+    default:
+      break;
   }
 }
 
@@ -994,16 +1199,18 @@ export function parseNoteContent(source: string): ParsedNoteContent {
   const links: ParsedRawLink[] = [];
   const frontmatterScalars: Record<string, string> = {};
   let frontmatterScalarCount = 0;
+  const knowledgeMeta = createEmptyParsedKnowledgeMeta();
+  const seenPrereqsLower = new Set<string>();
 
   const fm = parseFrontmatterSpan(source);
   const bodyStart = fm ? fm.bodyStart : 0;
 
-  // 1. Parse YAML frontmatter (tags, aliases, and frontmatter wikilinks).
+  // 1. Parse YAML frontmatter (tags, aliases, knowledge fields, and frontmatter wikilinks).
   if (fm && fm.frontmatterInnerEnd > fm.frontmatterInnerStart) {
     const fmStartLineIdx = offsetToLineIndex(lineStarts, fm.frontmatterInnerStart);
     const fmEndLineIdx = offsetToLineIndex(lineStarts, Math.max(fm.frontmatterInnerStart, fm.frontmatterInnerEnd - 1));
 
-    let currentListKey: 'tags' | 'aliases' | 'other' | null = null;
+    let currentListKey: 'tags' | 'aliases' | 'prereqs' | 'other' | null = null;
 
     for (let li = fmStartLineIdx; li <= fmEndLineIdx; li++) {
       const { start: lStart, end: lEnd } = getLineBounds(source, lineStarts, li);
@@ -1055,7 +1262,32 @@ export function parseNoteContent(source: string): ParsedNoteContent {
           continue;
         }
 
+        if (key === 'prereqs') {
+          if (rest.length > 0) {
+            currentListKey = null;
+            const flowInner = extractFlowListInner(rest);
+            if (flowInner !== null) {
+              if (flowInner.length > 0) {
+                for (const item of splitFlowList(flowInner)) {
+                  addKnowledgePrereqIfValid(item, knowledgeMeta.prereqs, seenPrereqsLower);
+                }
+              }
+            } else {
+              addKnowledgePrereqIfValid(rest, knowledgeMeta.prereqs, seenPrereqsLower);
+            }
+            // Preserve frontmatter `[[wikilinks]]` indexing so backlinks, rename rewrites,
+            // and unresolved-link diagnostics include prerequisite links.
+            scanFrontmatterWikilinksOnLine(source, lineStarts, lStart, lEnd, links);
+          } else {
+            currentListKey = 'prereqs';
+          }
+          continue;
+        }
+
         currentListKey = rest.length === 0 ? 'other' : null;
+        if (rest.length > 0) {
+          applyKnowledgeScalarField(knowledgeMeta, key, rest);
+        }
         // PA-205: Capture bounded top-level scalar string frontmatter values (e.g. `icon`, `iconColor`)
         // so icon resolution requires zero extra disk reads.
         if (rest.length > 0 && frontmatterScalarCount < 40 && key.length <= 64 && !(key in frontmatterScalars)) {
@@ -1094,6 +1326,17 @@ export function parseNoteContent(source: string): ParsedNoteContent {
         } else {
           currentListKey = null;
         }
+        continue;
+      }
+      if (currentListKey === 'prereqs') {
+        if (listMatch) {
+          addKnowledgePrereqIfValid(listMatch[1]!, knowledgeMeta.prereqs, seenPrereqsLower);
+        } else if (/^[ \t]+/.test(line)) {
+          addKnowledgePrereqIfValid(trimmed, knowledgeMeta.prereqs, seenPrereqsLower);
+        } else {
+          currentListKey = null;
+        }
+        scanFrontmatterWikilinksOnLine(source, lineStarts, lStart, lEnd, links);
         continue;
       }
       // Any other frontmatter property list/value may carry `[[wikilinks]]`.
@@ -1341,7 +1584,7 @@ export function parseNoteContent(source: string): ParsedNoteContent {
     }
   }
 
-  return { aliases, tags, headings, blocks, links, frontmatterScalars };
+  return { aliases, tags, headings, blocks, links, frontmatterScalars, knowledgeMeta };
 }
 
 function scanWikilinkAt(
@@ -2366,4 +2609,162 @@ export function applyTextEdits(source: string, edits: readonly TextEdit[]): stri
     out = out.slice(0, edit.startOffset) + edit.replacement + out.slice(edit.endOffset);
   }
   return out;
+}
+
+export interface MasteryFrontmatterPatch {
+  mastery: number;
+  lastReviewed?: string | null | undefined;
+  nextReview?: string | null | undefined;
+}
+
+function formatMasteryDateYaml(value: string | null): string {
+  return value === null ? 'null' : value;
+}
+
+/**
+ * PA-329: Surgically updates ONLY `mastery`, `last_reviewed` (when supplied),
+ * and `next_review` (when supplied) inside a Markdown note's YAML frontmatter.
+ *
+ * Strictly linear-time and byte-preserving:
+ * - Preserves UTF-8 BOM, LF vs CRLF line endings, closing fence (`---` / `...`),
+ *   every untouched frontmatter key/list/comment, and the entire Markdown body
+ *   byte-for-byte.
+ * - Prepends a minimal YAML frontmatter block when the note has none.
+ * - Returns `source` identically when the target lines already match.
+ */
+export function spliceFrontmatterMastery(
+  source: string,
+  patch: MasteryFrontmatterPatch,
+): string {
+  const hasBom = source.startsWith('\uFEFF');
+  const bomPrefix = hasBom ? '\uFEFF' : '';
+  const content = hasBom ? source.slice(1) : source;
+  const defaultEol = content.includes('\r\n') ? '\r\n' : '\n';
+
+  const fm = parseFrontmatterSpan(source);
+  if (!fm) {
+    const fmLines = ['---', `mastery: ${patch.mastery}`];
+    if (patch.lastReviewed !== undefined) {
+      fmLines.push(`last_reviewed: ${formatMasteryDateYaml(patch.lastReviewed)}`);
+    }
+    if (patch.nextReview !== undefined) {
+      fmLines.push(`next_review: ${formatMasteryDateYaml(patch.nextReview)}`);
+    }
+    fmLines.push('---');
+    return `${bomPrefix}${fmLines.join(defaultEol)}${defaultEol}${content}`;
+  }
+
+  // Exact slice before inner frontmatter (opening `---` + its exact EOL)
+  const beforeInner = source.slice(0, fm.frontmatterInnerStart);
+  const openEol = beforeInner.endsWith('\r\n') ? '\r\n' : '\n';
+  const body = source.slice(fm.bodyStart);
+
+  // Locate closing fence line verbatim (preserving exact `---`/`...`, trailing spaces, and EOL).
+  const isEmptyInner = fm.frontmatterInnerEnd <= fm.frontmatterInnerStart;
+  const closeLineStart = isEmptyInner
+    ? fm.frontmatterInnerStart
+    : (() => {
+        // `fm.frontmatterInnerEnd` stops before the EOL preceding the closing fence.
+        let p = fm.frontmatterInnerEnd;
+        if (source[p] === '\r' && source[p + 1] === '\n') p += 2;
+        else if (source[p] === '\n') p += 1;
+        return p;
+      })();
+  const closeEol = isEmptyInner ? openEol : source.slice(fm.frontmatterInnerEnd, closeLineStart) || openEol;
+  const closingFenceWithTrail = source.slice(closeLineStart, fm.bodyStart);
+
+  if (isEmptyInner) {
+    const addedLines = [`mastery: ${patch.mastery}`];
+    if (patch.lastReviewed !== undefined) {
+      addedLines.push(`last_reviewed: ${formatMasteryDateYaml(patch.lastReviewed)}`);
+    }
+    if (patch.nextReview !== undefined) {
+      addedLines.push(`next_review: ${formatMasteryDateYaml(patch.nextReview)}`);
+    }
+    return `${beforeInner}${addedLines.join(openEol)}${openEol}${closingFenceWithTrail}${body}`;
+  }
+
+  // Split inner frontmatter preserving each line's exact original line ending.
+  const innerRaw = source.slice(fm.frontmatterInnerStart, fm.frontmatterInnerEnd);
+  const segments: Array<{ text: string; eol: string }> = [];
+  let cursor = 0;
+  while (cursor <= innerRaw.length) {
+    const nl = innerRaw.indexOf('\n', cursor);
+    if (nl === -1) {
+      segments.push({ text: innerRaw.slice(cursor), eol: '' });
+      break;
+    }
+    const isCrLf = nl > cursor && innerRaw[nl - 1] === '\r';
+    const textEnd = isCrLf ? nl - 1 : nl;
+    segments.push({
+      text: innerRaw.slice(cursor, textEnd),
+      eol: isCrLf ? '\r\n' : '\n',
+    });
+    cursor = nl + 1;
+  }
+
+  let masteryIdx = -1;
+  let lastReviewedIdx = -1;
+  let nextReviewIdx = -1;
+  for (let i = 0; i < segments.length; i++) {
+    const text = segments[i]!.text;
+    const km = /^([A-Za-z0-9_.-]+)[ \t]*:/.exec(text);
+    if (!km) continue;
+    const keyLower = km[1]!.toLowerCase();
+    if (keyLower === 'mastery' && masteryIdx === -1) masteryIdx = i;
+    else if (keyLower === 'last_reviewed' && lastReviewedIdx === -1) lastReviewedIdx = i;
+    else if (keyLower === 'next_review' && nextReviewIdx === -1) nextReviewIdx = i;
+  }
+
+  const nextSegments = segments.map((s) => ({ ...s }));
+  const insertLineAfter = (anchorIdx: number, lineText: string): number => {
+    if (anchorIdx < 0 || anchorIdx >= nextSegments.length) {
+      if (nextSegments.length > 0 && nextSegments[nextSegments.length - 1]!.eol === '') {
+        nextSegments[nextSegments.length - 1]!.eol = openEol;
+      }
+      nextSegments.push({ text: lineText, eol: '' });
+      return nextSegments.length - 1;
+    }
+    const anchor = nextSegments[anchorIdx]!;
+    const inheritedEol = anchor.eol || openEol;
+    const newTrailingEol = anchor.eol;
+    anchor.eol = inheritedEol;
+    nextSegments.splice(anchorIdx + 1, 0, { text: lineText, eol: newTrailingEol });
+    if (masteryIdx > anchorIdx) masteryIdx++;
+    if (lastReviewedIdx > anchorIdx) lastReviewedIdx++;
+    if (nextReviewIdx > anchorIdx) nextReviewIdx++;
+    return anchorIdx + 1;
+  };
+
+  const masteryLine = `mastery: ${patch.mastery}`;
+  if (masteryIdx >= 0) {
+    nextSegments[masteryIdx]!.text = masteryLine;
+  } else {
+    masteryIdx = insertLineAfter(-1, masteryLine);
+  }
+
+  if (patch.lastReviewed !== undefined) {
+    const lrLine = `last_reviewed: ${formatMasteryDateYaml(patch.lastReviewed)}`;
+    if (lastReviewedIdx >= 0) {
+      nextSegments[lastReviewedIdx]!.text = lrLine;
+    } else {
+      lastReviewedIdx = insertLineAfter(masteryIdx, lrLine);
+    }
+  }
+
+  if (patch.nextReview !== undefined) {
+    const nrLine = `next_review: ${formatMasteryDateYaml(patch.nextReview)}`;
+    if (nextReviewIdx >= 0) {
+      nextSegments[nextReviewIdx]!.text = nrLine;
+    } else {
+      const anchor = lastReviewedIdx >= 0 ? lastReviewedIdx : masteryIdx;
+      nextReviewIdx = insertLineAfter(anchor, nrLine);
+    }
+  }
+
+  const nextInner = nextSegments.map((s) => `${s.text}${s.eol}`).join('');
+  if (nextInner === innerRaw) {
+    return source;
+  }
+  return `${beforeInner}${nextInner}${closeEol}${closingFenceWithTrail}${body}`;
 }

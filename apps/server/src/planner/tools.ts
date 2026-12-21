@@ -3114,6 +3114,298 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     },
   },
   {
+    name: 'get_vault_health',
+    description:
+      'Returns derived wiki & vault health diagnostics from the server-side SQLite knowledge index (zero disk walk): ' +
+      'orphan notes (0 inbound links, excluding index.md, log.md, WORKSPACE.md, roadmap.md), broken/unresolved [[wikilinks]] ' +
+      'grouped by target, dead-end notes (0 outbound links), stale notes (last_verified or file mtime older than staleDays), ' +
+      'uningested raw/ files (type: raw with ingested: false), top-linked hubs, and aggregate stats. ' +
+      'All note titles, paths, and link targets are fenced as untrusted data. Read-only and parallel-safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        prefix: {
+          type: 'string',
+          description: 'Optional vault-relative folder prefix to scope diagnostics (e.g. "wiki").',
+        },
+        staleDays: {
+          type: 'integer',
+          description:
+            'Optional staleness threshold in days (1..3650). Defaults to vault.json knowledge.staleDays (or 90).',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum items returned per diagnostic list (default 50, max 200).',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.notesLinks || !deps.docWorkspaces) {
+        return { content: 'Notes link index is not available on this server.', isError: true };
+      }
+      const resolvedVault = resolveNotesVaultForTool(deps, args.vault);
+      if (!resolvedVault.ok) {
+        return { content: resolvedVault.error, isError: true };
+      }
+      const vaultWs = resolvedVault.vault;
+      const prefix = typeof args.prefix === 'string' && args.prefix.trim() ? args.prefix.trim() : undefined;
+      const staleDays =
+        typeof args.staleDays === 'number' && Number.isFinite(args.staleDays)
+          ? Math.max(1, Math.min(3650, Math.floor(args.staleDays)))
+          : undefined;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+          : 50;
+
+      const oneLine = (raw: string): string => sanitizeUntrustedText(raw).replace(/[\r\n]+/g, ' ').trim();
+
+      try {
+        const res = deps.notesLinks.getVaultHealth(vaultWs.id, {
+          ...(prefix !== undefined ? { prefix } : {}),
+          ...(staleDays !== undefined ? { staleDays } : {}),
+          limit,
+        });
+        const safeVaultName = oneLine(vaultWs.name);
+        const prefixSuffix = res.prefix ? ` | prefix=${JSON.stringify(oneLine(res.prefix))}` : '';
+        const header =
+          `[get_vault_health vault=${JSON.stringify(safeVaultName)}${prefixSuffix} | staleDays=${res.staleDays} | ` +
+          `notes=${res.stats.totalNotes} | links=${res.stats.totalLinks} (resolved=${res.stats.resolvedLinks}, broken=${res.stats.unresolvedLinkCount} across ${res.stats.unresolvedTargetCount} targets) | ` +
+          `orphans=${res.stats.orphanCount} | deadEnds=${res.stats.deadEndCount} | stale=${res.stats.staleCount} | ` +
+          `uningestedRaw=${res.stats.uningestedRawCount} | hubs=${res.stats.hubCount}]`;
+
+        const lines: string[] = [];
+        if (res.unresolvedLinks.length > 0) {
+          lines.push(`## Unresolved Links (${res.unresolvedLinks.length}/${res.stats.unresolvedTargetCount})`);
+          for (const u of res.unresolvedLinks) {
+            const srcs = u.sources.map((s) => oneLine(s)).join(', ');
+            lines.push(`- [[${oneLine(u.target)}]] (${u.count} refs) <- ${srcs}`);
+          }
+        }
+        if (res.uningestedRaw.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Uningested Raw Sources (${res.uningestedRaw.length}/${res.stats.uningestedRawCount})`);
+          for (const r of res.uningestedRaw) {
+            const tier = r.sourceTier ? ` [tier=${oneLine(r.sourceTier)}]` : '';
+            const url = r.sourceUrl ? ` (${oneLine(r.sourceUrl)})` : '';
+            lines.push(`- ${oneLine(r.path)} — ${oneLine(r.title)}${tier}${url}`);
+          }
+        }
+        if (res.orphans.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Orphans (${res.orphans.length}/${res.stats.orphanCount})`);
+          for (const o of res.orphans) {
+            const typeTag = o.docType ? ` [type=${oneLine(o.docType)}]` : '';
+            lines.push(`- ${oneLine(o.path)} — ${oneLine(o.title)}${typeTag} (outbound=${o.outboundCount})`);
+          }
+        }
+        if (res.deadEnds.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Dead Ends (${res.deadEnds.length}/${res.stats.deadEndCount})`);
+          for (const d of res.deadEnds) {
+            const typeTag = d.docType ? ` [type=${oneLine(d.docType)}]` : '';
+            lines.push(`- ${oneLine(d.path)} — ${oneLine(d.title)}${typeTag} (inbound=${d.inboundCount})`);
+          }
+        }
+        if (res.staleNotes.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Stale Notes (${res.staleNotes.length}/${res.stats.staleCount})`);
+          for (const s of res.staleNotes) {
+            const basisDetail =
+              s.basis === 'last_verified' && s.lastVerified
+                ? `last_verified=${s.lastVerified}`
+                : 'mtime';
+            lines.push(`- ${oneLine(s.path)} — ${oneLine(s.title)} (${s.ageDays}d old via ${basisDetail})`);
+          }
+        }
+        if (res.hubs.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Top Hubs (${res.hubs.length}/${res.stats.hubCount})`);
+          for (const h of res.hubs) {
+            lines.push(`- ${oneLine(h.path)} — ${oneLine(h.title)} (inbound=${h.inboundCount}, outbound=${h.outboundCount})`);
+          }
+        }
+
+        if (lines.length === 0) {
+          return `${header}\nNo vault health issues or linked hubs found.`;
+        }
+
+        const fenced = wrapUntrustedFileFence(
+          `vault-health:${safeVaultName}`,
+          lines.join('\n'),
+          `planner-vault-health:${vaultWs.id}:${res.prefix ?? '*'}`,
+        );
+        return `${header}\n${fenced}`;
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
+    name: 'get_learning_progress',
+    description:
+      'Returns systematic learning progress from the derived SQLite knowledge index (zero disk walk): ' +
+      'ordered curriculum tracks with per-lesson mastery (0..4), prerequisite DAG unlock status (met when prereq mastery >= 2), ' +
+      'due/overdue spaced-repetition reviews (overdue first), unlocked next lessons, and optional per-note context ' +
+      '(including Wiki <-> Curriculum prerequisite bridges when path is supplied). ' +
+      'All note titles, paths, tracks, and prerequisites are fenced as untrusted data. Read-only and parallel-safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vault: {
+          type: 'string',
+          description:
+            'Optional Notes vault name or ID. Defaults to the attached Notes vault (or the sole registered vault when unattached).',
+        },
+        path: {
+          type: 'string',
+          description:
+            'Optional vault-relative note path or wikilink name to include detailed noteContext (mastery, prereq statuses, referencing wiki/trend pages, referenced curriculum lessons).',
+        },
+        asOf: {
+          type: 'string',
+          description: 'Optional reference ISO date (YYYY-MM-DD, defaults to today UTC) for due/overdue evaluation.',
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async execute(deps, args) {
+      if (!deps.notesLinks || !deps.docWorkspaces) {
+        return { content: 'Notes link index is not available on this server.', isError: true };
+      }
+      const resolvedVault = resolveNotesVaultForTool(deps, args.vault);
+      if (!resolvedVault.ok) {
+        return { content: resolvedVault.error, isError: true };
+      }
+      const vaultWs = resolvedVault.vault;
+      const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+      const rawAsOf = typeof args.asOf === 'string' && args.asOf.trim() ? args.asOf.trim() : undefined;
+
+      const oneLine = (raw: string): string => sanitizeUntrustedText(raw).replace(/[\r\n]+/g, ' ').trim();
+
+      try {
+        const res = deps.notesLinks.getLearningStatus(vaultWs.id, {
+          ...(rawPath !== undefined ? { path: rawPath } : {}),
+          ...(rawAsOf !== undefined ? { asOf: rawAsOf } : {}),
+        });
+        const safeVaultName = oneLine(vaultWs.name);
+        const header =
+          `[get_learning_progress vault=${JSON.stringify(safeVaultName)} | asOf=${res.asOf} | ` +
+          `tracks=${res.stats.trackCount} | lessons=${res.stats.totalLessons} ` +
+          `(mastered=${res.stats.masteredCount}, inProgress=${res.stats.inProgressCount}, unseen=${res.stats.unseenCount}) | ` +
+          `due=${res.stats.dueCount} (overdue=${res.stats.overdueCount}) | unlockedNext=${res.stats.unlockedNextCount}]`;
+
+        const lines: string[] = [];
+        if (res.noteContext) {
+          const nc = res.noteContext;
+          lines.push('## Note Context');
+          lines.push(
+            `- ${oneLine(nc.path)} — ${oneLine(nc.title)} | type=${nc.docType ? oneLine(nc.docType) : 'none'} | ` +
+              `mastery=${nc.mastery ?? 'n/a'} | unlocked=${nc.unlocked} | due=${nc.due}` +
+              (nc.overdueDays > 0 ? ` (overdue ${nc.overdueDays}d)` : '') +
+              (nc.lastReviewed ? ` | last_reviewed=${nc.lastReviewed}` : '') +
+              (nc.nextReview ? ` | next_review=${nc.nextReview}` : ''),
+          );
+          if (nc.prereqs.length > 0) {
+            lines.push('  Prereqs:');
+            for (const p of nc.prereqs) {
+              lines.push(
+                `  - ${oneLine(p.target)} -> ${p.resolvedPath ? oneLine(p.resolvedPath) : 'UNRESOLVED'} ` +
+                  `(${oneLine(p.title)}, mastery=${p.mastery ?? 'n/a'}, met=${p.met})`,
+              );
+            }
+          }
+          if (nc.referencedLessons.length > 0) {
+            lines.push('  Referenced Curriculum Lessons:');
+            for (const rl of nc.referencedLessons) {
+              lines.push(
+                `  - ${rl.resolvedPath ? oneLine(rl.resolvedPath) : oneLine(rl.target)} ` +
+                  `(${oneLine(rl.title)}, mastery=${rl.mastery ?? 'n/a'}, met=${rl.met})`,
+              );
+            }
+          }
+          if (nc.referencingPages.length > 0) {
+            lines.push('  Referencing Trend/Wiki Pages:');
+            for (const rp of nc.referencingPages) {
+              const typeStr = rp.docType ? ` [${oneLine(rp.docType)}]` : '';
+              lines.push(`  - ${oneLine(rp.path)} — ${oneLine(rp.title)}${typeStr}`);
+            }
+          }
+          if (nc.dependentLessons.length > 0) {
+            lines.push('  Dependent Lessons:');
+            for (const dl of nc.dependentLessons) {
+              lines.push(`  - ${oneLine(dl.path)} — ${oneLine(dl.title)}`);
+            }
+          }
+        }
+
+        if (res.dueForReview.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Due For Review (${res.dueForReview.length})`);
+          for (const l of res.dueForReview) {
+            const overdueStr = l.overdueDays > 0 ? `overdue ${l.overdueDays}d` : 'due today';
+            lines.push(
+              `- ${oneLine(l.path)} — ${oneLine(l.title)} [mastery=${l.mastery}, next_review=${l.nextReview}, ${overdueStr}]`,
+            );
+          }
+        }
+
+        if (res.unlockedNext.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Unlocked Next (${res.unlockedNext.length})`);
+          for (const l of res.unlockedNext) {
+            lines.push(
+              `- ${oneLine(l.path)} — ${oneLine(l.title)} [track=${oneLine(l.track)}, mastery=${l.mastery}]`,
+            );
+          }
+        }
+
+        if (res.tracks.length > 0) {
+          if (lines.length > 0) lines.push('');
+          lines.push(`## Tracks (${res.tracks.length})`);
+          for (const tr of res.tracks) {
+            lines.push(
+              `### ${oneLine(tr.track)} (${oneLine(tr.trackTitle)}) — ${tr.masteredCount}/${tr.total} mastered, ${tr.inProgressCount} in progress`,
+            );
+            for (const l of tr.lessons) {
+              const prereqSummary =
+                l.prereqs.length > 0
+                  ? ` prereqs=[${l.prereqs.map((p) => `${oneLine(p.title)}:${p.met ? 'met' : 'unmet'}`).join(', ')}]`
+                  : '';
+              const reviewStr = l.nextReview ? ` next_review=${l.nextReview}${l.due ? ' (DUE)' : ''}` : '';
+              lines.push(
+                `- #${l.order ?? '?'} ${oneLine(l.path)} — ${oneLine(l.title)} [mastery=${l.mastery}, unlocked=${l.unlocked}${reviewStr}]${prereqSummary}`,
+              );
+            }
+          }
+        }
+
+        if (lines.length === 0) {
+          return `${header}\nNo curriculum lessons indexed in this vault.`;
+        }
+
+        const fenced = wrapUntrustedFileFence(
+          `learning-progress:${safeVaultName}`,
+          lines.join('\n'),
+          `planner-learning-progress:${vaultWs.id}:${res.noteContext?.path ?? '*'}:${res.asOf}`,
+        );
+        return `${header}\n${fenced}`;
+      } catch (err) {
+        return { content: (err as Error).message, isError: true };
+      }
+    },
+  },
+  {
     name: 'query_tasks',
     description:
       'Queries indexed Markdown tasks in a Notes vault using Tasks plugin query syntax ' +
@@ -9408,6 +9700,8 @@ export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'list_dir',
   'search_documents',
   'get_backlinks',
+  'get_vault_health',
+  'get_learning_progress',
   'query_tasks',
   'list_note_annotations',
   'search_stickers',

@@ -42,11 +42,14 @@ import {
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
   UpdateNoteAnnotationRequest,
+  UpdateNoteMasteryRequest,
   UpdateNotebookDatesRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
+  VaultHealthQuery,
   VaultIconSvgBatchRequest,
+  VaultLearningStatusQuery,
   buildTranslateMessages,
   resolveEffectiveNoteAutocompleteMode,
   resolveEffectiveNoteDictationCleanupMode,
@@ -967,6 +970,94 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         createdCount: result.createdPaths.length,
         skippedCount: result.skippedPaths.length,
         configUpdated: result.configUpdated,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-329 (Notes Knowledge Studio, Phase 3): Derived vault health & learning ----
+
+  app.get('/api/notes/vaults/:id/health', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = (request.query ?? {}) as { prefix?: unknown; staleDays?: unknown; limit?: unknown };
+    const rawInput: Record<string, unknown> = {};
+    if (typeof q.prefix === 'string' && q.prefix.trim().length > 0) {
+      rawInput.prefix = q.prefix;
+    }
+    if (q.staleDays !== undefined && q.staleDays !== '') {
+      const n = Number(q.staleDays);
+      if (!Number.isFinite(n)) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'staleDays must be a valid integer.' },
+        });
+      }
+      rawInput.staleDays = n;
+    }
+    if (q.limit !== undefined && q.limit !== '') {
+      const n = Number(q.limit);
+      if (!Number.isFinite(n)) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'limit must be a valid integer.' },
+        });
+      }
+      rawInput.limit = n;
+    }
+    const parsed = VaultHealthQuery.safeParse(rawInput);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid query parameters.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesLinks.getVaultHealth(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/learning/status', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = (request.query ?? {}) as { path?: unknown; asOf?: unknown };
+    const rawInput: Record<string, unknown> = {};
+    if (typeof q.path === 'string' && q.path.trim().length > 0) {
+      rawInput.path = q.path;
+    }
+    if (typeof q.asOf === 'string' && q.asOf.trim().length > 0) {
+      rawInput.asOf = q.asOf.trim();
+    }
+    const parsed = VaultLearningStatusQuery.safeParse(rawInput);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid query parameters.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesLinks.getLearningStatus(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/learning/mastery', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Learning mastery update')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = UpdateNoteMasteryRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaults.updateNoteMastery(id, parsed.data);
+      auditConfigChange(request, 'note learning mastery updated', {
+        vaultId: id,
+        path: result.path,
+        mastery: result.mastery,
+        unchanged: result.unchanged ?? false,
       });
       return noStore(reply).send(result);
     } catch (err) {

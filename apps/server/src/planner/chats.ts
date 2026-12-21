@@ -366,7 +366,10 @@ export function basePlannerSystemPrompt(
                   'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
                   'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
                   'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
-                  'to inspect linked and unlinked mentions pointing to a note, query_tasks(query?, vault?, limit?) ' +
+                  'to inspect linked and unlinked mentions pointing to a note, get_vault_health(vault?, prefix?, staleDays?, limit?) ' +
+                  'for derived wiki/vault health diagnostics (orphans, broken links, dead ends, stale pages, uningested raw/), ' +
+                  'get_learning_progress(vault?, path?, asOf?) for curriculum track progress, prerequisite unlock status, and due reviews, ' +
+                  'query_tasks(query?, vault?, limit?) ' +
                   'to search indexed Markdown tasks across the vault, list_note_annotations(vault?, path?, kind?, limit?) ' +
                   'to read personal annotations on a note or vault, and create_note_annotation(path, quote, kind, ...) ' +
                   'to propose a non-destructive personal annotation anchored to an exact quote from the note. ' +

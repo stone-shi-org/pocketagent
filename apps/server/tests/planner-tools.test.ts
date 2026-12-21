@@ -163,6 +163,9 @@ describe('PLANNER_TOOLS catalog', () => {
         'doc_read',
         'find_files',
         'get_backlinks',
+        // PA-329: read-only Knowledge Studio vault health & learning progress tools.
+        'get_learning_progress',
+        'get_vault_health',
         // Browser Context & Audio Bridge: read-only CoderPad & live audio tools.
         'get_coderpad_snapshot',
         'get_current_time',

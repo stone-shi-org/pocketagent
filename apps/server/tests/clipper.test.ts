@@ -568,15 +568,8 @@ describe('PA-330 NotesClipperService & POST /api/notes/vaults/:id/clip', () => {
       'utf8',
     );
 
-    ta.db.exec(`
-      CREATE TABLE note_knowledge_meta (
-        workspace_id TEXT NOT NULL,
-        path TEXT NOT NULL,
-        source_url TEXT
-      );
-    `);
     ta.db
-      .prepare(`INSERT INTO note_knowledge_meta (workspace_id, path, source_url) VALUES (?, ?, ?)`)
+      .prepare(`INSERT OR REPLACE INTO note_knowledge_meta (vault_id, rel_path, source_url) VALUES (?, ?, ?)`)
       .run(vault.id, relPath, 'https://example.com/indexed');
 
     const res = await ta.app.inject({
