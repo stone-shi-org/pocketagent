@@ -65,21 +65,54 @@ export const MAX_FEED_SUMMARY_CHARS = 600;
 export const MAX_FEED_ITEM_KEY_CHARS = 512;
 export const MAX_FEED_AUTHORS = 12;
 
+/**
+ * Bounded raw character budgets scanned before HTML stripping & entity decoding.
+ * Summaries are truncated to 600 chars and titles to 300 chars, so scanning a
+ * bounded prefix (on top of the linear O(N) stripper) guarantees fast,
+ * constant-bounded work even on 2 MiB CDATA descriptions.
+ */
+const MAX_SUMMARY_CLEAN_INPUT_CHARS = 16_384;
+const MAX_TITLE_CLEAN_INPUT_CHARS = 4_096;
+const MAX_ISO_DATE_INPUT_CHARS = 128;
+
 const MAX_XML_DEPTH = 64;
 const MAX_XML_NODES = 50_000;
+const MAX_XML_TAG_NAME_LEN = 256;
+const MAX_XML_ATTRS_PER_TAG = 128;
+const MAX_XML_DOCTYPE_LEN = 8_192;
 const HF_DAILY_PAPERS_API_BASE = 'https://huggingface.co/api/daily_papers';
 const ARXIV_API_BASE = 'https://export.arxiv.org/api/query';
 const HN_ALGOLIA_API_BASE = 'https://hn.algolia.com/api/v1/search_by_date';
 
 const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9._:-]*$/;
-const HTML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?\/?>/g;
-const HTML_BLOCK_TAG_RE =
-  /<\/?(?:p|div|br|hr|li|ul|ol|h[1-6]|tr|td|th|blockquote|pre|section|article|header|footer)\b(?:\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?\/?>/gi;
-const SCRIPT_STYLE_BLOCK_RE = /<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_BLOCK_TAGS: ReadonlySet<string> = new Set([
+  'p',
+  'div',
+  'br',
+  'hr',
+  'li',
+  'ul',
+  'ol',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'tr',
+  'td',
+  'th',
+  'blockquote',
+  'pre',
+  'section',
+  'article',
+  'header',
+  'footer',
+]);
+const HTML_RAWTEXT_DROP_TAGS: ReadonlySet<string> = new Set(['script', 'style', 'noscript']);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ARXIV_FIELD_OR_OP_RE = /\b(?:cat|ti|au|abs|co|jr|rn|id|all):|\b(?:AND|OR|ANDNOT)\b/;
 const ARXIV_CATEGORY_TOKEN_RE = /^[a-z-]+(?:\.[a-zA-Z-]+)?$/;
-const ARXIV_VERSION_SUFFIX_RE = /v\d+$/i;
 
 const XML_CORE_ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
@@ -160,9 +193,36 @@ export interface XmlElement {
   hasCdata: boolean;
 }
 
-/** Strips trailing arXiv version suffix (`2501.12345v2` -> `2501.12345`). */
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiWs(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isHtmlTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || isAsciiDigit(code) || code === 45 /* '-' */ || code === 58 /* ':' */;
+}
+
+/** Strips trailing arXiv version suffix (`2501.12345v2` -> `2501.12345`) in O(1) trailing chars. */
 export function stripArxivVersion(arxivId: string): string {
-  return arxivId.trim().replace(ARXIV_VERSION_SUFFIX_RE, '');
+  const trimmed = arxivId.trim();
+  let pos = trimmed.length;
+  while (pos > 0 && isAsciiDigit(trimmed.charCodeAt(pos - 1))) {
+    pos--;
+  }
+  if (pos < trimmed.length && pos > 0) {
+    const prev = trimmed.charCodeAt(pos - 1);
+    if (prev === 118 /* 'v' */ || prev === 86 /* 'V' */) {
+      return trimmed.slice(0, pos - 1);
+    }
+  }
+  return trimmed;
 }
 
 /**
@@ -175,7 +235,7 @@ export function tryCanonicalizeFeedUrl(rawUrl: string, baseUrl?: string): string
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   let candidate = trimmed;
-  if (baseUrl && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  if (baseUrl && !/^[a-zA-Z][a-zA-Z0-9+.-]{0,31}:/.test(trimmed.slice(0, 40))) {
     try {
       candidate = new URL(trimmed, baseUrl).toString();
     } catch {
@@ -266,21 +326,170 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}\u2026`;
 }
 
-function cleanHtmlToPlainText(raw: string, maxChars: number): string {
+function findRawtextClosingTagEnd(raw: string, start: number, tagNameLower: string): number {
+  const len = raw.length;
+  const tagLen = tagNameLower.length;
+  let pos = start;
+  while (pos < len) {
+    const idx = raw.indexOf('</', pos);
+    if (idx === -1) return -1;
+    const nameStart = idx + 2;
+    const nameEnd = nameStart + tagLen;
+    if (nameEnd <= len && raw.slice(nameStart, nameEnd).toLowerCase() === tagNameLower) {
+      let scan = nameEnd;
+      while (scan < len && isAsciiWs(raw.charCodeAt(scan))) scan++;
+      if (scan < len && raw.charCodeAt(scan) === 62 /* '>' */) {
+        return scan + 1;
+      }
+    }
+    pos = idx + 2;
+  }
+  return -1;
+}
+
+/**
+ * Strictly O(N) single-pass HTML tag & script/style/noscript stripper using
+ * monotonic `indexOf`/char-code scanning (zero regex backtracking).
+ *
+ * - Drops `<script>`, `<style>`, and `<noscript>` blocks (and stops at EOF if
+ *   unclosed so repeated unclosed `<script>` tags never rescan).
+ * - Strips HTML comments `<!-- ... -->` (stopping at EOF if unclosed).
+ * - Replaces block-level tags with spaces when `blockAsSpace` is true and
+ *   strips inline tags cleanly without splitting adjacent words.
+ * - Preserves bare math inequalities such as `O(n) < O(n^2)` where `<` is not
+ *   immediately followed by an HTML tag name.
+ */
+export function stripHtmlTagsLinear(raw: string, opts?: { blockAsSpace?: boolean }): string {
+  if (!raw || !raw.includes('<')) return raw;
+  const blockAsSpace = opts?.blockAsSpace ?? true;
+  const len = raw.length;
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < len) {
+    const lt = raw.indexOf('<', i);
+    if (lt === -1) {
+      out.push(raw.slice(i));
+      break;
+    }
+    if (lt > i) {
+      out.push(raw.slice(i, lt));
+    }
+
+    // HTML comment: <!-- ... -->
+    if (raw.startsWith('<!--', lt)) {
+      const end = raw.indexOf('-->', lt + 4);
+      if (end === -1) {
+        break;
+      }
+      i = end + 3;
+      continue;
+    }
+
+    let pos = lt + 1;
+    let isClosing = false;
+    if (pos < len && raw.charCodeAt(pos) === 47 /* '/' */) {
+      isClosing = true;
+      pos++;
+    }
+
+    if (pos >= len || !isAsciiLetter(raw.charCodeAt(pos))) {
+      out.push('<');
+      i = lt + 1;
+      continue;
+    }
+
+    const nameStart = pos;
+    pos++;
+    while (pos < len && isHtmlTagNameChar(raw.charCodeAt(pos))) {
+      pos++;
+    }
+    const tagNameLower = raw.slice(nameStart, pos).toLowerCase();
+
+    if (pos < len) {
+      const afterName = raw.charCodeAt(pos);
+      if (!isAsciiWs(afterName) && afterName !== 47 /* '/' */ && afterName !== 62 /* '>' */) {
+        out.push(raw.slice(lt, pos));
+        i = pos;
+        continue;
+      }
+    }
+
+    // Scan forward monotonically to closing `>` while respecting attribute quotes.
+    // Abort on another unquoted `<` or EOF so every character is scanned once.
+    let quote = 0;
+    let tagEnd = -1;
+    let abortedAtLt = -1;
+
+    while (pos < len) {
+      const ch = raw.charCodeAt(pos);
+      if (quote !== 0) {
+        if (ch === quote) quote = 0;
+        pos++;
+        continue;
+      }
+      if (ch === 34 /* '"' */ || ch === 39 /* "'" */) {
+        quote = ch;
+        pos++;
+        continue;
+      }
+      if (ch === 62 /* '>' */) {
+        tagEnd = pos;
+        break;
+      }
+      if (ch === 60 /* '<' */) {
+        abortedAtLt = pos;
+        break;
+      }
+      pos++;
+    }
+
+    if (tagEnd === -1) {
+      if (abortedAtLt !== -1) {
+        out.push(raw.slice(lt, abortedAtLt));
+        i = abortedAtLt;
+        continue;
+      }
+      out.push(raw.slice(lt));
+      break;
+    }
+
+    const selfClosing = raw.charCodeAt(tagEnd - 1) === 47 /* '/' */;
+    if (!isClosing && !selfClosing && HTML_RAWTEXT_DROP_TAGS.has(tagNameLower)) {
+      const closeEnd = findRawtextClosingTagEnd(raw, tagEnd + 1, tagNameLower);
+      out.push(' ');
+      if (closeEnd === -1) {
+        break;
+      }
+      i = closeEnd;
+      continue;
+    }
+
+    if (blockAsSpace && HTML_BLOCK_TAGS.has(tagNameLower)) {
+      out.push(' ');
+    }
+    i = tagEnd + 1;
+  }
+
+  return out.join('');
+}
+
+export function cleanHtmlToPlainText(raw: string, maxChars: number): string {
   if (!raw) return '';
-  const noScripts = raw.replace(SCRIPT_STYLE_BLOCK_RE, ' ');
-  const spacedBlocks = noScripts.replace(HTML_BLOCK_TAG_RE, ' ');
-  const stripped = spacedBlocks.replace(HTML_TAG_RE, '');
+  const inputBudget = Math.max(MAX_SUMMARY_CLEAN_INPUT_CHARS, maxChars * 16);
+  const bounded = raw.length > inputBudget ? raw.slice(0, inputBudget) : raw;
+  const stripped = stripHtmlTagsLinear(bounded, { blockAsSpace: true });
   const decoded = decodeHtmlAndXmlEntities(stripped, { includeCoreXml: true, includeHtmlExtras: true });
   return truncateText(collapseWhitespace(decoded), maxChars);
 }
 
-function cleanTitleText(raw: string, opts?: { isHtml?: boolean }): string {
+export function cleanTitleText(raw: string, opts?: { isHtml?: boolean }): string {
   if (!raw) return '';
+  const bounded = raw.length > MAX_TITLE_CLEAN_INPUT_CHARS ? raw.slice(0, MAX_TITLE_CLEAN_INPUT_CHARS) : raw;
   if (opts?.isHtml) {
-    return cleanHtmlToPlainText(raw, MAX_FEED_TITLE_CHARS);
+    return cleanHtmlToPlainText(bounded, MAX_FEED_TITLE_CHARS);
   }
-  const stripped = raw.replace(SCRIPT_STYLE_BLOCK_RE, ' ').replace(HTML_TAG_RE, '');
+  const stripped = stripHtmlTagsLinear(bounded, { blockAsSpace: false });
   // Decode HTML extra named entities (`&mdash;`, `&rsquo;`, `&nbsp;`, ...) without
   // re-decoding already-decoded core XML entities (`&lt;`, `&gt;`, `&amp;`).
   const decoded = decodeHtmlAndXmlEntities(stripped, { includeCoreXml: false, includeHtmlExtras: true });
@@ -290,7 +499,7 @@ function cleanTitleText(raw: string, opts?: { isHtml?: boolean }): string {
 function normalizeIsoTimestamp(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > MAX_ISO_DATE_INPUT_CHARS) return null;
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) return null;
   return new Date(ms).toISOString();
@@ -308,38 +517,33 @@ function localTagName(rawName: string): string {
  */
 function scanDoctypeOrThrow(src: string, start: number): number {
   let i = start + 9; // after `<!DOCTYPE`
-  let bracketDepth = 0;
-  let quote: string | null = null;
-  let hasInternalSubset = false;
+  const maxEnd = Math.min(src.length, start + MAX_XML_DOCTYPE_LEN);
+  let quote = 0;
   const bodyStart = i;
 
-  while (i < src.length) {
-    const ch = src[i]!;
-    if (quote !== null) {
-      if (ch === quote) quote = null;
+  while (i < maxEnd) {
+    const ch = src.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) quote = 0;
       i++;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === 34 /* '"' */ || ch === 39 /* "'" */) {
       quote = ch;
       i++;
       continue;
     }
-    if (ch === '[') {
-      hasInternalSubset = true;
-      bracketDepth++;
-      i++;
-      continue;
+    if (ch === 91 /* '[' */) {
+      // Any DOCTYPE internal subset (`[...]`) is immediately rejected as XXE/entity-expansion risk.
+      throw new FeedScoutError(
+        'Rejected XML feed containing forbidden DOCTYPE/ENTITY declaration.',
+        'xxe_rejected',
+        422,
+      );
     }
-    if (ch === ']') {
-      if (bracketDepth > 0) bracketDepth--;
-      i++;
-      continue;
-    }
-    if (ch === '>' && bracketDepth === 0) {
+    if (ch === 62 /* '>' */) {
       const inner = src.slice(bodyStart, i);
       if (
-        hasInternalSubset ||
         /\b(?:SYSTEM|PUBLIC)\b/i.test(inner) ||
         /<!(?:ENTITY|ELEMENT|ATTLIST|NOTATION)\b/i.test(inner)
       ) {
@@ -353,7 +557,7 @@ function scanDoctypeOrThrow(src: string, start: number): number {
     }
     i++;
   }
-  throw new FeedScoutError('Malformed XML feed: unclosed DOCTYPE declaration.', 'malformed_feed', 422);
+  throw new FeedScoutError('Malformed XML feed: unclosed or oversized DOCTYPE declaration.', 'malformed_feed', 422);
 }
 
 /**
@@ -362,7 +566,7 @@ function scanDoctypeOrThrow(src: string, start: number): number {
  * or mismatched tags, excessive nesting depth, and excessive node counts.
  */
 export function parseXmlSafe(rawXml: string): XmlElement {
-  const src = rawXml.replace(/^\uFEFF/, '');
+  const src = rawXml.charCodeAt(0) === 0xfeff ? rawXml.slice(1) : rawXml;
   if (!src.trim()) {
     throw new FeedScoutError('Malformed XML feed: response body is empty.', 'malformed_feed', 422);
   }
@@ -458,8 +662,11 @@ export function parseXmlSafe(rawXml: string): XmlElement {
       if (gt === -1) {
         throw new FeedScoutError('Malformed XML feed: unclosed closing tag.', 'malformed_feed', 422);
       }
+      if (gt - (lt + 2) > MAX_XML_TAG_NAME_LEN + 64) {
+        throw new FeedScoutError('Malformed XML feed: oversized closing tag.', 'malformed_feed', 422);
+      }
       const closeName = src.slice(lt + 2, gt).trim();
-      if (!XML_TAG_NAME_RE.test(closeName)) {
+      if (closeName.length > MAX_XML_TAG_NAME_LEN || !XML_TAG_NAME_RE.test(closeName)) {
         throw new FeedScoutError('Malformed XML feed: invalid closing tag name.', 'malformed_feed', 422);
       }
       const expected = stack.pop();
@@ -476,47 +683,69 @@ export function parseXmlSafe(rawXml: string): XmlElement {
 
     // Opening or self-closing tag: <name attr="val" ... />
     let pos = lt + 1;
-    while (pos < len && !/[\s/>]/.test(src[pos]!)) pos++;
+    const tagNameLimit = Math.min(len, pos + MAX_XML_TAG_NAME_LEN + 1);
+    while (pos < tagNameLimit) {
+      const code = src.charCodeAt(pos);
+      if (isAsciiWs(code) || code === 47 /* '/' */ || code === 62 /* '>' */) break;
+      pos++;
+    }
     const tagName = src.slice(lt + 1, pos);
-    if (!XML_TAG_NAME_RE.test(tagName)) {
+    if (tagName.length === 0 || tagName.length > MAX_XML_TAG_NAME_LEN || !XML_TAG_NAME_RE.test(tagName)) {
       throw new FeedScoutError('Malformed XML feed: invalid opening tag name.', 'malformed_feed', 422);
     }
 
     const attrs: Record<string, string> = {};
+    let attrCount = 0;
     let selfClosing = false;
     let foundEnd = false;
 
     while (pos < len) {
-      while (pos < len && /\s/.test(src[pos]!)) pos++;
+      while (pos < len && isAsciiWs(src.charCodeAt(pos))) pos++;
       if (pos >= len) break;
-      const ch = src[pos]!;
-      if (ch === '>') {
+      const ch = src.charCodeAt(pos);
+      if (ch === 62 /* '>' */) {
         pos++;
         foundEnd = true;
         break;
       }
-      if (ch === '/' && src[pos + 1] === '>') {
+      if (ch === 47 /* '/' */ && src.charCodeAt(pos + 1) === 62 /* '>' */) {
         selfClosing = true;
         pos += 2;
         foundEnd = true;
         break;
       }
+      attrCount++;
+      if (attrCount > MAX_XML_ATTRS_PER_TAG) {
+        throw new FeedScoutError(
+          `Malformed XML feed: attribute count exceeds safety limit in <${tagName}>.`,
+          'malformed_feed',
+          422,
+        );
+      }
       const attrStart = pos;
-      while (pos < len && !/[\s=/>]/.test(src[pos]!)) pos++;
+      const attrLimit = Math.min(len, attrStart + MAX_XML_TAG_NAME_LEN + 1);
+      while (pos < attrLimit) {
+        const code = src.charCodeAt(pos);
+        if (isAsciiWs(code) || code === 61 /* '=' */ || code === 47 /* '/' */ || code === 62 /* '>' */) {
+          break;
+        }
+        pos++;
+      }
       const attrName = src.slice(attrStart, pos);
-      if (!attrName || !XML_TAG_NAME_RE.test(attrName)) {
+      if (!attrName || attrName.length > MAX_XML_TAG_NAME_LEN || !XML_TAG_NAME_RE.test(attrName)) {
         throw new FeedScoutError(`Malformed XML feed: invalid attribute in <${tagName}>.`, 'malformed_feed', 422);
       }
-      while (pos < len && /\s/.test(src[pos]!)) pos++;
-      if (src[pos] !== '=') {
+      while (pos < len && isAsciiWs(src.charCodeAt(pos))) pos++;
+      if (src.charCodeAt(pos) !== 61 /* '=' */) {
         throw new FeedScoutError(`Malformed XML feed: missing "=" for attribute "${attrName}".`, 'malformed_feed', 422);
       }
       pos++;
-      while (pos < len && /\s/.test(src[pos]!)) pos++;
-      const quote = src[pos];
-      if (quote !== '"' && quote !== "'") {
+      while (pos < len && isAsciiWs(src.charCodeAt(pos))) pos++;
+      const quoteCode = src.charCodeAt(pos);
+      if (quoteCode !== 34 /* '"' */ && quoteCode !== 39 /* "'" */) {
         throw new FeedScoutError(`Malformed XML feed: unquoted attribute "${attrName}".`, 'malformed_feed', 422);
       }
+      const quote = quoteCode === 34 ? '"' : "'";
       pos++;
       const valStart = pos;
       const valEnd = src.indexOf(quote, valStart);
@@ -593,14 +822,39 @@ function findChildExactOrLocal(el: XmlElement, fullNameLower: string, localName:
   );
 }
 
-function elementTextRecursive(el: XmlElement): string {
-  if (el.children.length === 0) return el.directText;
-  const parts: string[] = [];
-  if (el.directText) parts.push(el.directText);
-  for (const child of el.children) {
-    const childText = elementTextRecursive(child);
-    if (childText) parts.push(childText);
+function elementTextRecursive(el: XmlElement, maxChars?: number): string {
+  if (el.children.length === 0) {
+    return maxChars !== undefined && el.directText.length > maxChars
+      ? el.directText.slice(0, maxChars)
+      : el.directText;
   }
+  const parts: string[] = [];
+  let total = 0;
+  const push = (chunk: string): boolean => {
+    if (!chunk) return false;
+    if (maxChars !== undefined) {
+      const remaining = maxChars - total;
+      if (remaining <= 0) return true;
+      if (chunk.length > remaining) {
+        parts.push(chunk.slice(0, remaining));
+        total = maxChars;
+        return true;
+      }
+    }
+    parts.push(chunk);
+    total += chunk.length;
+    return false;
+  };
+  const visit = (node: XmlElement): boolean => {
+    if (node.directText && (node.children.length === 0 || node.directText.trim().length > 0)) {
+      if (push(node.directText)) return true;
+    }
+    for (const child of node.children) {
+      if (visit(child)) return true;
+    }
+    return false;
+  };
+  visit(el);
   return parts.join(' ');
 }
 
@@ -670,7 +924,7 @@ export function parseRssOrAtomFeed(
 
     for (const itemEl of rssItems) {
       const titleEl = findChild(itemEl, 'title');
-      const rawTitle = titleEl ? elementTextRecursive(titleEl) : '';
+      const rawTitle = titleEl ? elementTextRecursive(titleEl, MAX_TITLE_CLEAN_INPUT_CHARS) : '';
       const title = cleanTitleText(rawTitle, { isHtml: titleEl?.hasCdata === true });
 
       const linkEl = findChild(itemEl, 'link');
@@ -698,13 +952,22 @@ export function parseRssOrAtomFeed(
         findChild(itemEl, 'description') ??
         findChildExactOrLocal(itemEl, 'content:encoded', 'encoded') ??
         findChild(itemEl, 'summary');
-      const summary = descEl ? cleanHtmlToPlainText(elementTextRecursive(descEl), MAX_FEED_SUMMARY_CHARS) : '';
+      const summary = descEl
+        ? cleanHtmlToPlainText(
+            elementTextRecursive(descEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
+            MAX_FEED_SUMMARY_CHARS,
+          )
+        : '';
 
       const authors: string[] = [];
       for (const child of itemEl.children) {
         if (child.localName === 'author' || child.localName === 'creator') {
           const nameEl = findChild(child, 'name');
-          const authorName = cleanTitleText(nameEl ? nameEl.directText : elementTextRecursive(child));
+          const authorName = cleanTitleText(
+            nameEl
+              ? nameEl.directText
+              : elementTextRecursive(child, MAX_TITLE_CLEAN_INPUT_CHARS),
+          );
           if (authorName && !authors.includes(authorName) && authors.length < MAX_FEED_AUTHORS) {
             authors.push(authorName);
           }
@@ -741,7 +1004,7 @@ export function parseRssOrAtomFeed(
       const titleEl = findChild(entryEl, 'title');
       const titleType = (titleEl?.attrs.type ?? 'text').toLowerCase();
       const title = titleEl
-        ? cleanTitleText(elementTextRecursive(titleEl), {
+        ? cleanTitleText(elementTextRecursive(titleEl, MAX_TITLE_CLEAN_INPUT_CHARS), {
             isHtml: titleEl.hasCdata || titleType === 'html' || titleType === 'xhtml',
           })
         : '';
@@ -759,13 +1022,20 @@ export function parseRssOrAtomFeed(
 
       const summaryEl = findChild(entryEl, 'summary') ?? findChild(entryEl, 'content');
       const summary = summaryEl
-        ? cleanHtmlToPlainText(elementTextRecursive(summaryEl), MAX_FEED_SUMMARY_CHARS)
+        ? cleanHtmlToPlainText(
+            elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
+            MAX_FEED_SUMMARY_CHARS,
+          )
         : '';
 
       const authors: string[] = [];
       for (const authorEl of findChildren(entryEl, 'author')) {
         const nameEl = findChild(authorEl, 'name');
-        const authorName = cleanTitleText(nameEl ? nameEl.directText : elementTextRecursive(authorEl));
+        const authorName = cleanTitleText(
+          nameEl
+            ? nameEl.directText
+            : elementTextRecursive(authorEl, MAX_TITLE_CLEAN_INPUT_CHARS),
+        );
         if (authorName && !authors.includes(authorName) && authors.length < MAX_FEED_AUTHORS) {
           authors.push(authorName);
         }
@@ -1024,10 +1294,13 @@ export function parseArxivAtomFeed(xml: string, source: VaultKnowledgeSource): V
   for (const entry of findChildren(root, 'entry')) {
     const rawId = findChild(entry, 'id')?.directText.trim() ?? '';
     const titleEl = findChild(entry, 'title');
-    const title = titleEl ? cleanTitleText(elementTextRecursive(titleEl)) : '';
+    const title = titleEl ? cleanTitleText(elementTextRecursive(titleEl, MAX_TITLE_CLEAN_INPUT_CHARS)) : '';
     const summaryEl = findChild(entry, 'summary');
     const summary = summaryEl
-      ? cleanHtmlToPlainText(elementTextRecursive(summaryEl), MAX_FEED_SUMMARY_CHARS)
+      ? cleanHtmlToPlainText(
+          elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
+          MAX_FEED_SUMMARY_CHARS,
+        )
       : '';
 
     // arXiv returns errors inside an Atom <entry> pointing at `arxiv.org/api/errors#...`.
@@ -1059,7 +1332,11 @@ export function parseArxivAtomFeed(xml: string, source: VaultKnowledgeSource): V
     const authors: string[] = [];
     for (const authorEl of findChildren(entry, 'author')) {
       const nameEl = findChild(authorEl, 'name');
-      const authorName = cleanTitleText(nameEl ? nameEl.directText : elementTextRecursive(authorEl));
+      const authorName = cleanTitleText(
+        nameEl
+          ? nameEl.directText
+          : elementTextRecursive(authorEl, MAX_TITLE_CLEAN_INPUT_CHARS),
+      );
       if (authorName && !authors.includes(authorName) && authors.length < MAX_FEED_AUTHORS) {
         authors.push(authorName);
       }
@@ -1089,9 +1366,36 @@ export function parseArxivAtomFeed(xml: string, source: VaultKnowledgeSource): V
   return items;
 }
 
+function extractPointsFilterFromNumericFilters(nf: string): number | null {
+  for (const rawClause of nf.split(',')) {
+    const clause = rawClause.trim();
+    if (!clause || !clause.toLowerCase().startsWith('points')) continue;
+    let pos = 6;
+    while (pos < clause.length && isAsciiWs(clause.charCodeAt(pos))) pos++;
+    let strictGt = false;
+    if (clause.startsWith('>=', pos)) {
+      pos += 2;
+    } else if (clause.charCodeAt(pos) === 62 /* '>' */) {
+      strictGt = true;
+      pos += 1;
+    } else {
+      continue;
+    }
+    while (pos < clause.length && isAsciiWs(clause.charCodeAt(pos))) pos++;
+    const digits = clause.slice(pos);
+    if (/^\d{1,9}$/.test(digits)) {
+      const n = Number.parseInt(digits, 10);
+      if (Number.isFinite(n) && n >= 0) {
+        return strictGt ? n + 1 : n;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Parses an HN `urlOrQuery` into an Algolia Search URL and minimum points
- * threshold. Supports:
+ * threshold in linear time (token-based, zero backtracking regexes). Supports:
  * - Full Algolia `http(s)://` URLs
  * - Inline point filters such as `LLM minPoints:100`, `AI points>=80`,
  *   `transformer points>50`, or `query=LLM&minPoints=100`
@@ -1108,13 +1412,7 @@ export function parseHnUrlOrQuery(
     try {
       const parsed = new URL(trimmed);
       const nf = parsed.searchParams.get('numericFilters') ?? '';
-      const m = /points\s*(>=|>)\s*(\d+)/i.exec(nf);
-      if (m) {
-        const n = Number.parseInt(m[2]!, 10);
-        if (Number.isFinite(n) && n >= 0) {
-          minPoints = m[1] === '>' ? n + 1 : n;
-        }
-      }
+      minPoints = extractPointsFilterFromNumericFilters(nf);
     } catch {
       // let safeFetch validate
     }
@@ -1129,25 +1427,72 @@ export function parseHnUrlOrQuery(
     const params = new URLSearchParams(trimmed);
     query = (params.get('query') ?? '').trim();
     const rawPts = params.get('minPoints') ?? params.get('min_points');
-    if (rawPts !== null && /^\d+$/.test(rawPts.trim())) {
+    if (rawPts !== null && /^\d{1,9}$/.test(rawPts.trim())) {
       minPoints = Number.parseInt(rawPts.trim(), 10);
     }
   } else {
-    // Support inline filters: `minPoints:100`, `min_points:100`, `points>=100`, `points>99`
-    const inlineMinRe = /(?:^|\s)(?:min[_-]?points\s*[:=]\s*(\d+)|points\s*(>=|>)\s*(\d+))(?=\s|$)/gi;
-    query = trimmed
-      .replace(inlineMinRe, (_match, colonNum: string | undefined, op: string | undefined, cmpNum: string | undefined) => {
-        if (colonNum !== undefined) {
-          const n = Number.parseInt(colonNum, 10);
-          if (Number.isFinite(n) && n >= 0) minPoints = n;
-        } else if (cmpNum !== undefined) {
-          const n = Number.parseInt(cmpNum, 10);
-          if (Number.isFinite(n) && n >= 0) minPoints = op === '>' ? n + 1 : n;
+    // Token-based linear scan for `minPoints:100`, `min_points=100`, `points>=100`, `points > 99`
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const kept: string[] = [];
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx]!;
+      const next = tokens[idx + 1];
+      const next2 = tokens[idx + 2];
+
+      const singleMin = /^min[_-]?points[:=](\d{1,9})$/i.exec(tok);
+      if (singleMin) {
+        minPoints = Number.parseInt(singleMin[1]!, 10);
+        continue;
+      }
+      const singlePts = /^points(>=|>)(\d{1,9})$/i.exec(tok);
+      if (singlePts) {
+        const n = Number.parseInt(singlePts[2]!, 10);
+        minPoints = singlePts[1] === '>' ? n + 1 : n;
+        continue;
+      }
+      if (/^min[_-]?points[:=]$/i.test(tok) && next !== undefined && /^\d{1,9}$/.test(next)) {
+        minPoints = Number.parseInt(next, 10);
+        idx += 1;
+        continue;
+      }
+      if (/^min[_-]?points$/i.test(tok)) {
+        if (next !== undefined && /^[:=](\d{1,9})$/.test(next)) {
+          minPoints = Number.parseInt(next.slice(1), 10);
+          idx += 1;
+          continue;
         }
-        return ' ';
-      })
-      .replace(/\s+/g, ' ')
-      .trim();
+        if ((next === ':' || next === '=') && next2 !== undefined && /^\d{1,9}$/.test(next2)) {
+          minPoints = Number.parseInt(next2, 10);
+          idx += 2;
+          continue;
+        }
+      }
+      const splitPtsOp = /^points(>=|>)$/i.exec(tok);
+      if (splitPtsOp && next !== undefined && /^\d{1,9}$/.test(next)) {
+        const n = Number.parseInt(next, 10);
+        minPoints = splitPtsOp[1] === '>' ? n + 1 : n;
+        idx += 1;
+        continue;
+      }
+      if (/^points$/i.test(tok)) {
+        const nextPts = next !== undefined ? /^(>=|>)(\d{1,9})$/.exec(next) : null;
+        if (nextPts) {
+          const n = Number.parseInt(nextPts[2]!, 10);
+          minPoints = nextPts[1] === '>' ? n + 1 : n;
+          idx += 1;
+          continue;
+        }
+        if ((next === '>=' || next === '>') && next2 !== undefined && /^\d{1,9}$/.test(next2)) {
+          const n = Number.parseInt(next2, 10);
+          minPoints = next === '>' ? n + 1 : n;
+          idx += 2;
+          continue;
+        }
+      }
+
+      kept.push(tok);
+    }
+    query = kept.join(' ');
   }
 
   const u = new URL(HN_ALGOLIA_API_BASE);

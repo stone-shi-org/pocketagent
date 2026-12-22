@@ -26,11 +26,17 @@ import {
   FeedScoutError,
   buildArxivQueryUrl,
   buildHfDailyPapersRequestUrl,
+  cleanHtmlToPlainText,
+  cleanTitleText,
+  decodeHtmlAndXmlEntities,
   parseArxivAtomFeed,
   parseHfDailyPapersJson,
   parseHnAlgoliaJson,
   parseHnUrlOrQuery,
   parseRssOrAtomFeed,
+  parseXmlSafe,
+  stripArxivVersion,
+  stripHtmlTagsLinear,
 } from '../src/notes/feed-scout.js';
 import { basePlannerSystemPrompt } from '../src/planner/chats.js';
 import {
@@ -474,6 +480,134 @@ describe('PA-331 feed scout parsers & XXE safety', () => {
       summary: 'Looking for reproducible eval harnesses for 4-bit GGUF models.',
     });
     expect(() => parseHnAlgoliaJson('{"notHits":[]}', src)).toThrowError(FeedScoutError);
+  });
+
+  it('handles adversarial 2 MiB ReDoS HTML/CDATA/XML/query payloads in linear time while preserving normal HTML-to-text output', () => {
+    // 1) Normal HTML-to-text parity checks (inline tags, block spacing, script/style/noscript/comments,
+    // quoted `>` in attributes, math inequalities, HTML entities)
+    expect(
+      cleanHtmlToPlainText(
+        '<p>Hello <b>world</b>!</p><!-- hidden --><style>.x { color: red; }</style>' +
+          '<noscript>Enable JS</noscript><script type="text/javascript">alert("x")</script>' +
+          '<div><a title="1 > 2" href="https://example.com">Link</a> &amp; <em>more</em></div>',
+        600,
+      ),
+    ).toBe('Hello world! Link & more');
+    expect(cleanHtmlToPlainText('<p><b>foo</b>bar</p><p>baz</p>', 600)).toBe('foobar baz');
+    expect(cleanTitleText('Scaling O(n) < O(n^2) &mdash; <b>Fast</b><script>bad()</script>')).toBe(
+      'Scaling O(n) < O(n^2) \u2014 Fast',
+    );
+    expect(parseHnUrlOrQuery('LLM points >= 120', 10, null).minPoints).toBe(120);
+    expect(parseHnUrlOrQuery('LLM min_points:80', 10, null).minPoints).toBe(80);
+    expect(stripArxivVersion('2501.12345v12')).toBe('2501.12345');
+
+    const twoMib = 2 * 1024 * 1024;
+    const rssSrc = makeSource({
+      id: 'adversarial-rss',
+      kind: 'rss',
+      urlOrQuery: 'https://hostile.example/rss.xml',
+    });
+    const hnSrc = makeSource({
+      id: 'adversarial-hn',
+      kind: 'hn',
+      urlOrQuery: 'LLM',
+      authority: 'commentary',
+    });
+
+    const aPlusSpaces = `<a${' '.repeat(twoMib)}`;
+    const pPlusSpaces = `<p${' '.repeat(twoMib)}`;
+    const unclosedScripts = '<script>'.repeat(120_000);
+    const unclosedScriptsWithOtherClose = '<script></foo>'.repeat(60_000);
+    const repeatedUnclosedTags = '<a '.repeat(120_000);
+    const repeatedUnclosedP = '<p '.repeat(120_000);
+
+    const t0 = performance.now();
+
+    // 2) Directly exercise the unbounded linear stripper on full 2 MiB / 120k-tag inputs
+    // (proving O(N) algorithm itself, not merely hiding behind truncation caps).
+    expect(stripHtmlTagsLinear(aPlusSpaces, { blockAsSpace: true }).startsWith('<a')).toBe(true);
+    expect(stripHtmlTagsLinear(pPlusSpaces, { blockAsSpace: true }).startsWith('<p')).toBe(true);
+    expect(stripHtmlTagsLinear(unclosedScripts, { blockAsSpace: true })).toBe(' ');
+    expect(stripHtmlTagsLinear(unclosedScriptsWithOtherClose, { blockAsSpace: true })).toBe(' ');
+    expect(stripHtmlTagsLinear(repeatedUnclosedTags, { blockAsSpace: true }).length).toBe(
+      repeatedUnclosedTags.length,
+    );
+    expect(stripHtmlTagsLinear(repeatedUnclosedP, { blockAsSpace: true }).length).toBe(
+      repeatedUnclosedP.length,
+    );
+
+    // 3) Exercise bounded `cleanHtmlToPlainText` and `cleanTitleText`
+    expect(cleanHtmlToPlainText(aPlusSpaces, 600)).toBe('<a');
+    expect(cleanHtmlToPlainText(pPlusSpaces, 600)).toBe('<p');
+    expect(cleanHtmlToPlainText(unclosedScripts, 600)).toBe('');
+    expect(cleanTitleText(aPlusSpaces)).toBe('<a');
+    expect(cleanTitleText(unclosedScripts)).toBe('');
+
+    // 4) Full 2 MiB CDATA descriptions & 2 MiB pubDate through `parseRssOrAtomFeed`
+    const twoMibCdataRss =
+      '<?xml version="1.0"?><rss version="2.0"><channel><item>' +
+      '<title>Hostile CDATA</title>' +
+      '<link>https://hostile.example/1</link>' +
+      `<pubDate>${'x'.repeat(200_000)}</pubDate>` +
+      `<description><![CDATA[${aPlusSpaces}]]></description>` +
+      '</item><item>' +
+      '<title>Hostile P CDATA</title>' +
+      '<link>https://hostile.example/2</link>' +
+      `<description><![CDATA[${pPlusSpaces}]]></description>` +
+      '</item><item>' +
+      '<title>Hostile Scripts CDATA</title>' +
+      '<link>https://hostile.example/3</link>' +
+      `<description><![CDATA[${unclosedScripts}]]></description>` +
+      '</item><item>' +
+      '<title>Huge Prose CDATA</title>' +
+      '<link>https://hostile.example/4</link>' +
+      `<description><![CDATA[<p>Summary start.</p>${' word'.repeat(400_000)}]]></description>` +
+      '</item></channel></rss>';
+    const cdataItems = parseRssOrAtomFeed(twoMibCdataRss, rssSrc);
+    expect(cdataItems).toHaveLength(4);
+    expect(cdataItems[0]!.publishedAt).toBeNull();
+    expect(cdataItems[0]!.summary).toBe('<a');
+    expect(cdataItems[1]!.summary).toBe('<p');
+    expect(cdataItems[2]!.summary).toBe('');
+    expect(cdataItems[3]!.summary.startsWith('Summary start. word')).toBe(true);
+    expect(cdataItems[3]!.summary.length).toBeLessThanOrEqual(600);
+
+    // 5) Hostile HN `story_text` with 120k unclosed `<script>` tags
+    const hostileHn = JSON.stringify({
+      hits: [
+        {
+          objectID: '999999',
+          title: aPlusSpaces.slice(0, 100_000),
+          url: 'https://hostile.example/hn',
+          points: 200,
+          story_text: unclosedScripts,
+        },
+      ],
+    });
+    const hnItems = parseHnAlgoliaJson(hostileHn, hnSrc, 50);
+    expect(hnItems).toHaveLength(1);
+    expect(hnItems[0]!.title).toBe('<a');
+    expect(hnItems[0]!.summary).toBe('');
+
+    // 6) Long unclosed / malformed XML tags, oversized tag names, attributes, and DOCTYPE
+    for (const hostileXml of [
+      `<rss><channel><item${' '.repeat(twoMib)}`,
+      `<${'a'.repeat(twoMib)}`,
+      `<rss attr="${'x'.repeat(twoMib)}`,
+      `<!DOCTYPE html${' '.repeat(twoMib)}>`,
+      `<rss></${'a'.repeat(100_000)}>`,
+      `<rss ${'a="1" '.repeat(300)}></rss>`,
+    ]) {
+      expect(() => parseXmlSafe(hostileXml)).toThrowError(FeedScoutError);
+    }
+
+    // 7) Adversarial entity, arXiv version, and HN query helpers
+    expect(decodeHtmlAndXmlEntities('&'.repeat(500_000)).length).toBe(500_000);
+    expect(stripArxivVersion(`v${'1'.repeat(200_000)}x`)).toHaveLength(200_002);
+    expect(parseHnUrlOrQuery(`points ${' '.repeat(200_000)}LLM`, 10, null).minPoints).toBe(50);
+
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1_000);
   });
 });
 
