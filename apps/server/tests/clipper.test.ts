@@ -167,6 +167,32 @@ describe('PA-330 URL canonicalization, arXiv parser, HTML extraction, and slug h
     });
   });
 
+  it('preserves exact arXiv Atom metadata when XML contains length-expanding Unicode characters like İ (U+0130), ß, and ǅ', () => {
+    const unicodeAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title>arXiv Query: İstanbul Benchmarks</title>
+  <ENTRY>
+    <id>http://arxiv.org/abs/2501.00001v1</id>
+    <PUBLISHED>2025-01-15T12:00:00Z</PUBLISHED>
+    <TITLE>İstanbul Attention: Scaling ß-VAE &amp; ǅ-Models</TITLE>
+    <SUMMARY>Studying İstanbul tokenizers with İnce optimization, ß-divergences, and ǅ-embeddings across multilingual corpora.</SUMMARY>
+    <AUTHOR><NAME>İlker İnce</NAME></AUTHOR>
+    <author><name>Jane Doe</name></author>
+    <author><name>John Roe</name></author>
+    <arxiv:primary_category scheme="http://arxiv.org/schemas/İstanbul" TERM="cs.LG"/>
+  </ENTRY>
+</feed>`;
+
+    expect(parseArxivAtomMetadata(unicodeAtom)).toEqual({
+      title: 'İstanbul Attention: Scaling ß-VAE & ǅ-Models',
+      authors: ['İlker İnce', 'Jane Doe', 'John Roe'],
+      abstract:
+        'Studying İstanbul tokenizers with İnce optimization, ß-divergences, and ǅ-embeddings across multilingual corpora.',
+      published: '2025-01-15',
+      primaryCategory: 'cs.LG',
+    });
+  });
+
   it('sanitizes filenames cleanly including Unicode, punctuation, and Windows reserved names', () => {
     expect(slugifyClipTitle('Café: Understanding Transformers (v2) / Scaling!')).toBe(
       'cafe-understanding-transformers-v2-scaling',

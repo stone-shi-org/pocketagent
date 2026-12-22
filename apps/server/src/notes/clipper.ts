@@ -357,6 +357,17 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Length-preserving ASCII-only lowercase helper (strict 1:1 UTF-16 mapping).
+ * Unlike `String.prototype.toLowerCase()`, which expands characters such as
+ * `'İ'` (U+0130) into two UTF-16 code units (`'i\u0307'`) and shifts every
+ * subsequent index, this guarantees `asciiLowerCase(s).length === s.length`
+ * so offsets found in the lowercased copy slice the original string accurately.
+ */
+function asciiLowerCase(str: string): string {
+  return str.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
 function isXmlTagBoundaryChar(ch: number): boolean {
   return ch === 62 /* '>' */ || ch === 47 /* '/' */ || ch === 32 /* ' ' */ || ch === 9 /* '\t' */ || ch === 10 /* '\n' */ || ch === 13 /* '\r' */;
 }
@@ -401,8 +412,8 @@ function findXmlElement(
 }
 
 function extractXmlAttr(openTagAttrs: string, attrName: string): string | null {
-  const lower = openTagAttrs.toLowerCase();
-  const needle = `${attrName.toLowerCase()}=`;
+  const lower = asciiLowerCase(openTagAttrs);
+  const needle = `${asciiLowerCase(attrName)}=`;
   let pos = 0;
   while (pos < lower.length) {
     const idx = lower.indexOf(needle, pos);
@@ -430,11 +441,11 @@ function extractXmlAttr(openTagAttrs: string, attrName: string): string | null {
  * for title, authors, abstract, published date, and primary category.
  */
 export function parseArxivAtomMetadata(xml: string): ArxivMetadata | null {
-  const lowerXml = xml.toLowerCase();
+  const lowerXml = asciiLowerCase(xml);
   const entryEl = findXmlElement(xml, lowerXml, 'entry', 0);
   if (!entryEl) return null;
   const entry = entryEl.inner;
-  const lowerEntry = entry.toLowerCase();
+  const lowerEntry = asciiLowerCase(entry);
 
   const titleEl = findXmlElement(entry, lowerEntry, 'title', 0);
   const title = titleEl ? collapseWhitespace(decodeXmlEntities(titleEl.inner)) : '';
@@ -449,7 +460,7 @@ export function parseArxivAtomMetadata(xml: string): ArxivMetadata | null {
     const authorEl = findXmlElement(entry, lowerEntry, 'author', authorCursor);
     if (!authorEl) break;
     authorCursor = authorEl.nextPos;
-    const nameEl = findXmlElement(authorEl.inner, authorEl.inner.toLowerCase(), 'name', 0);
+    const nameEl = findXmlElement(authorEl.inner, asciiLowerCase(authorEl.inner), 'name', 0);
     if (nameEl) {
       const name = collapseWhitespace(decodeXmlEntities(nameEl.inner));
       if (name) authors.push(name);
