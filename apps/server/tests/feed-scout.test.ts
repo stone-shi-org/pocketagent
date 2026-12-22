@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   FetchVaultFeedsResponse,
+  MarkVaultFeedsSeenResponse,
   MCP_SCOPES,
   NOTES_MCP_TOOL_NAMES,
   TestVaultFeedResponse,
@@ -1064,6 +1065,19 @@ describe('PA-331 feed scout service, SSRF guards, dedup, retention, routes & Poc
         url: `/api/notes/vaults/${vault.id}/feeds/test`,
         payload: { source: { kind: 'rss', urlOrQuery: 'https://blog.example.com/rss.xml' } },
       },
+      {
+        url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+        payload: {
+          items: [
+            {
+              sourceId: 'rss-1',
+              itemKey: 'auth-check-item',
+              title: 'Auth Check Item',
+              url: 'https://blog.example.com/auth-check',
+            },
+          ],
+        },
+      },
     ];
 
     for (const ep of endpoints) {
@@ -1129,6 +1143,109 @@ describe('PA-331 feed scout service, SSRF guards, dedup, retention, routes & Poc
     // Confirm `/mcp` tool catalog does not include `fetch_vault_feeds`
     expect(NOTES_MCP_TOOL_NAMES).not.toContain('fetch_vault_feeds');
     expect(MCP_TOOLS.some((tool) => tool.name === 'fetch_vault_feeds')).toBe(false);
+  });
+
+  it('PA-332: supports two-step fetch(markSeen:false) then POST /feeds/mark-seen without losing unsaved scout items', async () => {
+    const fixedNow = Date.parse('2026-12-20T16:00:00.000Z');
+    activeApp = await createTestApp({}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+      notesFeedScoutOptions: {
+        safeFetchImpl: async (url) => makeFakeSafeResponse(url, SAMPLE_RSS_2, { contentType: 'application/rss+xml' }),
+        now: () => fixedNow,
+      },
+    });
+    const vault = await createVaultWithSources(activeApp, [
+      makeSource({ id: 'rss-1', kind: 'rss', urlOrQuery: 'https://blog.example.com/rss.xml', enabled: true }),
+    ]);
+
+    // Step 1: Fetch with `markSeen: false` — returns 2 items and writes 0 seen rows.
+    const firstFetch = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(firstFetch.statusCode).toBe(200);
+    const firstBody = FetchVaultFeedsResponse.parse(firstFetch.json());
+    expect(firstBody.markedSeen).toBe(false);
+    expect(firstBody.items).toHaveLength(2);
+    expect(listNoteFeedSeenForVault(activeApp.db, vault.id)).toHaveLength(0);
+
+    // Step 2: Navigating away / failed digest save leaves items unseen on a retry fetch.
+    const retryFetch = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(retryFetch.statusCode).toBe(200);
+    const retryBody = FetchVaultFeedsResponse.parse(retryFetch.json());
+    expect(retryBody.items).toHaveLength(2);
+    expect(retryBody.dedupedCount).toBe(0);
+
+    // Step 3: After digest save succeeds, POST /feeds/mark-seen records the saved items.
+    const markRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        items: firstBody.items.map((item) => ({
+          sourceId: item.sourceId,
+          itemKey: item.itemKey,
+          title: item.title,
+          url: item.url,
+        })),
+      },
+    });
+    expect(markRes.statusCode).toBe(200);
+    const markBody = MarkVaultFeedsSeenResponse.parse(markRes.json());
+    expect(markBody).toMatchObject({
+      ok: true,
+      vaultId: vault.id,
+      markedCount: 2,
+    });
+    expect(listNoteFeedSeenForVault(activeApp.db, vault.id)).toHaveLength(2);
+
+    // Step 4: Subsequent fetch deduplicates all marked items.
+    const afterMarkFetch = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(afterMarkFetch.statusCode).toBe(200);
+    const afterMarkBody = FetchVaultFeedsResponse.parse(afterMarkFetch.json());
+    expect(afterMarkBody.items).toHaveLength(0);
+    expect(afterMarkBody.dedupedCount).toBe(2);
+
+    // Empty items array is an idempotent no-op (`markedCount: 0`); invalid sourceId or empty itemKey returns 400.
+    const emptyRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { items: [] },
+    });
+    expect(emptyRes.statusCode).toBe(200);
+    expect(MarkVaultFeedsSeenResponse.parse(emptyRes.json())).toMatchObject({
+      ok: true,
+      vaultId: vault.id,
+      markedCount: 0,
+    });
+
+    const badSourceRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { items: [{ sourceId: '../bad', itemKey: 'k1', title: 'Bad', url: 'https://example.com' }] },
+    });
+    expect(badSourceRes.statusCode).toBe(400);
+
+    const emptyKeyRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { items: [{ sourceId: 'rss-1', itemKey: '   ', title: 'Bad', url: 'https://example.com' }] },
+    });
+    expect(emptyKeyRes.statusCode).toBe(400);
   });
 
   it('exposes Pocket Agent fetch_vault_feeds tool with nonce-fenced untrusted data, respects global & per-agent disabled tools, and works in vault-attached Cron jobs', async () => {

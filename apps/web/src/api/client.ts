@@ -328,6 +328,8 @@ import type {
   UpdateNoteMasteryResponse,
   FetchVaultFeedsRequest,
   FetchVaultFeedsResponse,
+  MarkVaultFeedsSeenRequest,
+  MarkVaultFeedsSeenResponse,
   TestVaultFeedRequest,
   TestVaultFeedResponse,
   NoteCaptureRequest,
@@ -3253,6 +3255,19 @@ export function createApiClient(endpoint: HostEndpoint) {
     testVaultFeed: (id: string, body: TestVaultFeedRequest) =>
       request<TestVaultFeedResponse>(
         `/api/notes/vaults/${encodeURIComponent(id)}/feeds/test`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-332 (Notes Knowledge Studio): Explicitly mark saved digest feed items
+     * as seen in `note_feed_seen` (`POST /api/notes/vaults/:id/feeds/mark-seen`).
+     */
+    markVaultFeedsSeen: (id: string, body: MarkVaultFeedsSeenRequest) =>
+      request<MarkVaultFeedsSeenResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/mark-seen`,
         {
           method: 'POST',
           body: JSON.stringify(body),

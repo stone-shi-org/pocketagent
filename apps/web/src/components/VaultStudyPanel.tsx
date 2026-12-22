@@ -36,8 +36,21 @@ export interface VaultStudyPanelProps {
   noteContext: LearningNoteContext | null;
   loading?: boolean;
   annotationsCount: number;
+  /** PA-332: True when the open note has unsaved edits in the editor buffer. */
+  hasUnsavedEdits?: boolean;
+  /** PA-332: True when the open note currently has an unresolved save conflict. */
+  hasNoteConflict?: boolean;
+  /**
+   * PA-332: Flushes/saves any dirty editor draft before `PATCH /learning/mastery`
+   * runs, returning the freshly committed `version` so mastery updates never
+   * overwrite or discard unsaved typing.
+   */
+  onEnsureSavedBeforeMastery?: () => Promise<
+    { ok: true; version: string | null } | { ok: false; reason: string }
+  >;
   onMasteryUpdated?: (res: UpdateNoteMasteryResponse) => Promise<void> | void;
-  onReloadNote?: () => Promise<void> | void;
+  /** Returns `false` if reload was refused (e.g. unsaved edits in the buffer). */
+  onReloadNote?: () => Promise<boolean | void> | boolean | void;
   onRefreshLearning?: () => Promise<void> | void;
   onNavigateNote: (targetPath: string) => void;
   onOpenAnnotations?: () => void;
@@ -64,6 +77,9 @@ export function VaultStudyPanel({
   noteContext,
   loading = false,
   annotationsCount,
+  hasUnsavedEdits = false,
+  hasNoteConflict = false,
+  onEnsureSavedBeforeMastery,
   onMasteryUpdated,
   onReloadNote,
   onRefreshLearning,
@@ -116,6 +132,27 @@ export function VaultStudyPanel({
   const currentMastery: NoteMasteryLevel | null = noteContext?.mastery ?? null;
   const currentMeta = currentMastery !== null ? masteryMeta(currentMastery) : null;
 
+  const prepareBeforeMasteryWrite = useCallback(async (): Promise<
+    { ok: true; version: string | null } | { ok: false; reason: string }
+  > => {
+    if (hasNoteConflict) {
+      return {
+        ok: false,
+        reason: 'Resolve the save conflict on this note before updating mastery.',
+      };
+    }
+    if (onEnsureSavedBeforeMastery) {
+      return onEnsureSavedBeforeMastery();
+    }
+    if (hasUnsavedEdits) {
+      return {
+        ok: false,
+        reason: 'Save your unsaved edits before updating mastery.',
+      };
+    }
+    return { ok: true, version: noteVersion };
+  }, [hasNoteConflict, hasUnsavedEdits, onEnsureSavedBeforeMastery, noteVersion]);
+
   const applyMastery = useCallback(
     async (
       level: NoteMasteryLevel,
@@ -134,12 +171,18 @@ export function VaultStudyPanel({
             ? null
             : suggestedNextReviewDate(level, todayIso);
       try {
+        const prep = await prepareBeforeMasteryWrite();
+        if (!prep.ok) {
+          setError(prep.reason);
+          return;
+        }
+        const effectiveVersion = prep.version ?? noteVersion;
         const res = await api.updateNoteMastery(vaultId, {
           path: notePath,
           mastery: level,
           lastReviewed: todayIso,
           nextReview,
-          ...(!opts?.skipBaseVersion && noteVersion ? { baseVersion: noteVersion } : {}),
+          ...(!opts?.skipBaseVersion && effectiveVersion ? { baseVersion: effectiveVersion } : {}),
         });
         setPendingRetryLevel(null);
         setNextReviewDraft(res.nextReview ?? '');
@@ -168,6 +211,7 @@ export function VaultStudyPanel({
       noteVersion,
       savingLevel,
       savingSchedule,
+      prepareBeforeMasteryWrite,
       onMasteryUpdated,
       onRefreshLearning,
       onApiError,
@@ -186,12 +230,18 @@ export function VaultStudyPanel({
     setNotice(null);
     setConflictMessage(null);
     try {
+      const prep = await prepareBeforeMasteryWrite();
+      if (!prep.ok) {
+        setError(prep.reason);
+        return;
+      }
+      const effectiveVersion = prep.version ?? noteVersion;
       const level: NoteMasteryLevel = currentMastery ?? 1;
       const res = await api.updateNoteMastery(vaultId, {
         path: notePath,
         mastery: level,
         nextReview: trimmed || null,
-        ...(noteVersion ? { baseVersion: noteVersion } : {}),
+        ...(effectiveVersion ? { baseVersion: effectiveVersion } : {}),
       });
       setNextReviewDraft(res.nextReview ?? '');
       setNotice(res.nextReview ? `Next review scheduled for ${res.nextReview}.` : 'Next review date cleared.');
@@ -219,6 +269,7 @@ export function VaultStudyPanel({
     nextReviewDraft,
     savingSchedule,
     savingLevel,
+    prepareBeforeMasteryWrite,
     onMasteryUpdated,
     onRefreshLearning,
     onApiError,
@@ -226,10 +277,22 @@ export function VaultStudyPanel({
 
   const handleReloadAfterConflict = useCallback(async (): Promise<void> => {
     if (reloadingConflict) return;
+    if (hasUnsavedEdits) {
+      setError(
+        'This note has unsaved edits. Save or resolve them in the editor before reloading from disk.',
+      );
+      return;
+    }
     setReloadingConflict(true);
     setError(null);
     try {
-      await onReloadNote?.();
+      const reloaded = await onReloadNote?.();
+      if (reloaded === false) {
+        setError(
+          'This note has unsaved edits. Save or resolve them in the editor before reloading from disk.',
+        );
+        return;
+      }
       await onRefreshLearning?.();
       setConflictMessage(null);
       setNotice(
@@ -243,7 +306,14 @@ export function VaultStudyPanel({
     } finally {
       setReloadingConflict(false);
     }
-  }, [reloadingConflict, onReloadNote, onRefreshLearning, pendingRetryLevel, onApiError]);
+  }, [
+    reloadingConflict,
+    hasUnsavedEdits,
+    onReloadNote,
+    onRefreshLearning,
+    pendingRetryLevel,
+    onApiError,
+  ]);
 
   const prereqs = noteContext?.prereqs ?? [];
   const referencedLessons = noteContext?.referencedLessons ?? [];

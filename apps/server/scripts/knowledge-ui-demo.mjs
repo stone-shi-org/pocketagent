@@ -596,7 +596,7 @@ async function run() {
   const rawFiles = fs.readdirSync(path.join(vaultDir, 'raw')).filter((f) => f.endsWith('.md'));
   check(rawFiles.length >= 2, `Verified ${rawFiles.length} clipped notes in raw/`, rawFiles.join(', '));
 
-  heading('Desktop: Knowledge Hub — Feeds Scout -> Digest Checkbox Triage -> Ingest Checked');
+  heading('Desktop: Knowledge Hub — Feeds Scout (deferred mark-seen) -> Digest Checkbox Triage -> Ingest Checked');
   await page.locator('[data-virtual-entry="knowledge"]').first().click();
   await page.waitForSelector('[data-testid="knowledge-hub-page"]', { timeout: 10_000 });
   await page.click('[data-testid="knowledge-tab-feeds"]');
@@ -609,13 +609,35 @@ async function run() {
     10_000,
   );
   check(scoutLoaded, 'Run Scout Now fetched items from stub RSS source');
+  const scoutNotYetSeen = (
+    await page.locator('[data-testid="knowledge-scout-results"]').textContent()
+  )?.includes('not yet marked seen');
+  check(scoutNotYetSeen, 'Run Scout Now keeps items unseen until digest is durably saved');
+
+  // Prove via backend API that items were NOT marked seen before Save Digest (navigating away cannot lose them)
+  const preSaveProbe = await apiJson(BASE, backendCookie, 'POST', `/api/notes/vaults/${vault.id}/feeds/fetch`, {
+    markSeen: false,
+  });
+  check(
+    (preSaveProbe.items ?? []).length >= 2,
+    `Pre-save feed probe still sees ${(preSaveProbe.items ?? []).length} unseen items`,
+  );
 
   await page.click('[data-testid="knowledge-write-digest-btn"]');
   const digestSaved = await until(
     async () => (await page.locator('[data-testid="knowledge-panel-feeds"]').textContent())?.includes('Saved digest to'),
     10_000,
   );
-  check(digestSaved, 'Saved Feed Scout digest to inbox/digest-YYYY-MM-DD.md');
+  check(digestSaved, 'Saved Feed Scout digest to inbox/digest-YYYY-MM-DD.md and marked items seen');
+
+  // Prove via backend API that items ARE marked seen after Save Digest succeeded
+  const postSaveProbe = await apiJson(BASE, backendCookie, 'POST', `/api/notes/vaults/${vault.id}/feeds/fetch`, {
+    markSeen: false,
+  });
+  check(
+    (postSaveProbe.items ?? []).length === 0 && (postSaveProbe.dedupedCount ?? 0) >= 2,
+    `Post-save feed probe deduplicated all saved items (dedupedCount=${postSaveProbe.dedupedCount})`,
+  );
 
   // Switch to Today tab and check first digest box
   await page.click('[data-testid="knowledge-tab-today"]');
@@ -632,7 +654,7 @@ async function run() {
   check(ingestCount1, 'Checked digest box persisted via POST /tasks/toggle and updated Ingest Checked (1)');
   await page.screenshot({ path: path.join(SHOTS, 'pa332-desktop-knowledge-today.png') });
 
-  // Trigger Ingest Checked -> opens VaultChatPanel with Knowledge quick actions + prefilled prompt
+  // Trigger Ingest Checked -> opens VaultChatPanel with Knowledge quick actions + safe path-only prefilled prompt
   await page.click('[data-testid="knowledge-ingest-checked-btn"]');
   const chatQuickActionsVisible = await until(
     async () => (await page.locator('[data-testid="vault-chat-knowledge-actions"]').count()) > 0,
@@ -650,11 +672,22 @@ async function run() {
     ),
     'All 5 Knowledge Studio quick-action chips present in VaultChatPanel',
   );
+  const ingestPrefillOk = await until(async () => {
+    const val = await page.locator('.vault-chat-panel textarea').first().inputValue().catch(() => '');
+    return val.includes('inbox/digest-') && val.includes('1 checked [x] item');
+  }, 8_000);
+  const ingestPrefillValue = await page.locator('.vault-chat-panel textarea').first().inputValue().catch(() => '');
+  check(
+    ingestPrefillOk &&
+      !ingestPrefillValue.includes('FlashAttention-3 Warp Specialization Benchmarks') &&
+      !ingestPrefillValue.includes('blog.demo.test'),
+    'Ingest Checked prefilled prompt references digest path & count only (no untrusted feed titles/URLs)',
+  );
   // Minimize floating chat window so page is clear for next steps
   const minimizeChatBtn = page.locator('button[aria-label="Minimize AI chat"]');
   if ((await minimizeChatBtn.count()) > 0) await minimizeChatBtn.click();
 
-  heading('Desktop: Learning Path -> Lesson Header Strip -> Study Mastery Update -> Wiki Bridge');
+  heading('Desktop: Learning Path -> Lesson Header Strip -> Dirty Edit + Study Mastery Update -> Wiki Bridge');
   await page.click('[data-testid="knowledge-tab-learning"]');
   await page.waitForSelector('[data-testid="knowledge-tracks-list"]', { timeout: 10_000 });
   await page.click('[data-testid="learning-filter-unlocked"]');
@@ -670,7 +703,15 @@ async function run() {
   await page.waitForSelector('[data-testid="lesson-header-strip"]', { timeout: 10_000 });
   ok('Lesson Header Strip rendered above lesson note', firstLessonPath);
 
-  // Open Study dock tab and set mastery to L3
+  // Type an unsaved edit in Live mode, then immediately click L3 mastery in Study dock without manual save
+  const unsavedStudyMarker = 'PA-332 unsaved study note preserved across mastery update.';
+  await page.click('[data-note-mode="live"]');
+  await page.waitForSelector('.cm-content', { timeout: 8_000 });
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type(`\n\n${unsavedStudyMarker}`);
+
+  // Open Study dock tab and set mastery to L3 right away (flushes dirty draft before PATCH /learning/mastery)
   await page.click('[data-testid="notes-study-toggle-btn"]');
   await page.waitForSelector('[data-testid="vault-study-panel"]', { timeout: 10_000 });
   await page.click('[data-testid="study-mastery-btn-3"]');
@@ -681,6 +722,10 @@ async function run() {
   check(masterySaved, 'Updated lesson mastery to L3 via Study dock (PATCH /learning/mastery)');
   const lessonDiskText = fs.readFileSync(path.join(vaultDir, firstLessonPath), 'utf8');
   check(/mastery:\s*3\b/.test(lessonDiskText), 'Verified mastery: 3 persisted in lesson YAML frontmatter');
+  check(
+    lessonDiskText.includes(unsavedStudyMarker),
+    'Verified unsaved typing was flushed and preserved (never discarded) on mastery click',
+  );
   await page.screenshot({ path: path.join(SHOTS, 'pa332-desktop-lesson-study-dock.png') });
 
   // Create a wiki note bridging to that mastered lesson and verify prerequisite bridge chip (`✓`)
@@ -699,7 +744,7 @@ async function run() {
   );
   check(bridgeVisible, 'Wiki note displays just-in-time prerequisite bridge with ✓ mastered chip');
 
-  heading('Desktop: Health Tab & Run AI Lint in Worktree -> VaultWorktreeMergeDialog');
+  heading('Desktop: Health Tab & Run AI Lint in Worktree (real coding-agent routing check)');
   await page.goto(`${BASE}/#/notes/${vault.id}/__knowledge__`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="knowledge-tab-health"]', { timeout: 10_000 });
   await page.click('[data-testid="knowledge-tab-health"]');
@@ -710,7 +755,8 @@ async function run() {
     'Health tab surfaces broken wikilinks, orphans, and uningested raw files',
   );
 
-  // Trigger Run AI Lint in Worktree
+  // 1) Real launch-path assertion: clicking "Run AI Lint in Worktree" creates `.worktrees/wiki-lint-<date>`
+  //    AND opens a structured coding-agent session whose `cwd` IS that worktree (never Pocket Agent on main vault).
   await page.click('[data-testid="knowledge-run-worktree-lint-btn"]');
   const lintWtReady = await until(
     async () => (await page.locator('[data-testid="knowledge-lint-worktrees"]').count()) > 0,
@@ -718,14 +764,67 @@ async function run() {
   );
   check(lintWtReady, 'Run AI Lint in Worktree created .worktrees/wiki-lint-<date>');
 
-  // Close floating chat if opened so we can inspect the worktree merge dialog
-  const minBtn2 = page.locator('button[aria-label="Minimize AI chat"]');
-  if ((await minBtn2.count()) > 0) await minBtn2.click();
-
-  // Add a real lint commit inside the newly created worktree so VaultWorktreeMergeDialog shows a unified diff
   const worktreesRes = await apiJson(BASE, backendCookie, 'GET', `/api/notes/vaults/${vault.id}/worktrees`);
   const lintWt = (worktreesRes.worktrees ?? []).find((w) => w.branch.startsWith('wiki-lint-'));
   check(Boolean(lintWt), 'Listed wiki-lint worktree from backend', lintWt?.branch ?? '');
+
+  if (lintWt) {
+    const codingPaneRouted = await until(async () => {
+      const pane = page.locator('.vault-chat-active-pane').first();
+      const kind = await pane.getAttribute('data-active-chat-kind').catch(() => null);
+      const cwd = await pane.getAttribute('data-active-chat-cwd').catch(() => null);
+      return kind === 'coding-session' && cwd === lintWt.cwd;
+    }, 15_000);
+    check(
+      codingPaneRouted,
+      'Run AI Lint in Worktree routed VaultChatPanel to a coding-agent session at the lint worktree cwd',
+      lintWt.cwd,
+    );
+
+    const vaultChatsAfterLint = await apiJson(BASE, backendCookie, 'GET', `/api/notes/vaults/${vault.id}/chats`);
+    const lintCodingChat = (vaultChatsAfterLint.codingChats ?? []).find(
+      (c) => c.cwd === lintWt.cwd && c.worktreeBranch === lintWt.branch && (c.live || c.resuming),
+    );
+    check(
+      Boolean(lintCodingChat),
+      'Backend lists live coding-agent session rooted at lint worktree (not Pocket Agent on main vault)',
+      lintCodingChat ? `${lintCodingChat.agent} (${lintCodingChat.sessionId})` : 'none',
+    );
+
+    const lintPromptPrefilled = await until(async () => {
+      const val = await page.locator('.vault-chat-panel textarea').first().inputValue().catch(() => '');
+      return val.includes(lintWt.branch);
+    }, 8_000);
+    check(lintPromptPrefilled, 'Coding-agent composer prefilled with worktree lint prompt');
+
+    // Verify clicking the "Lint in worktree" quick-action chip keeps/reuses the coding-agent session in `lintWt.cwd`
+    const codingCountBeforeChip = (vaultChatsAfterLint.codingChats ?? []).length;
+    await page.click('[data-testid="vault-chat-knowledge-chip-lint"]');
+    await new Promise((r) => setTimeout(r, 400));
+    const panelKindAfterChip = await page
+      .locator('.vault-chat-active-pane')
+      .first()
+      .getAttribute('data-active-chat-kind');
+    const panelCwdAfterChip = await page
+      .locator('.vault-chat-active-pane')
+      .first()
+      .getAttribute('data-active-chat-cwd');
+    const vaultChatsAfterChip = await apiJson(BASE, backendCookie, 'GET', `/api/notes/vaults/${vault.id}/chats`);
+    check(
+      panelKindAfterChip === 'coding-session' &&
+        panelCwdAfterChip === lintWt.cwd &&
+        (vaultChatsAfterChip.codingChats ?? []).length === codingCountBeforeChip,
+      '"Lint in worktree" quick-action chip reuses the worktree coding-agent session without spawning duplicates or Pocket Agent',
+    );
+  }
+
+  // Minimize floating chat so page is clear for the separate merge-dialog fixture verification
+  const minBtn2 = page.locator('button[aria-label="Minimize AI chat"]');
+  if ((await minBtn2.count()) > 0) await minBtn2.click();
+
+  // 2) Separate explicit merge-dialog diff fixture: offline demo has no real coding LLM executing edits,
+  //    so commit an explicit fixture diff inside `lintWt.cwd` solely to verify `VaultWorktreeMergeDialog`.
+  heading('Desktop: Explicit merge-dialog diff fixture -> VaultWorktreeMergeDialog');
   if (lintWt) {
     fs.writeFileSync(
       path.join(lintWt.cwd, 'wiki/concepts/orphan-concept.md'),

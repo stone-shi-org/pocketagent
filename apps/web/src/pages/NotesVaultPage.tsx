@@ -8,6 +8,7 @@ import {
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  formatLocalIsoDate,
   isInkNotebookPageJsonPath,
   isInkNotebookPath,
   normalizeVaultDashboardsConfig,
@@ -2720,7 +2721,10 @@ export function NotesVaultPage({
       }
       setLoadingLearningContext(true);
       try {
-        const res = await api.getVaultLearningStatus(vaultId, { path: targetPath });
+        const res = await api.getVaultLearningStatus(vaultId, {
+          path: targetPath,
+          asOf: formatLocalIsoDate(),
+        });
         setLearningNoteContext(res.noteContext ?? null);
       } catch {
         // Non-fatal: keep previous context cleared on error
@@ -6781,6 +6785,8 @@ export function NotesVaultPage({
         questionId: `knowledge:${seq}`,
         prompt,
         mode: opts?.mode ?? 'prefill',
+        ...(opts?.kind ? { targetKind: opts.kind } : {}),
+        ...(opts?.cwd ? { targetCwd: opts.cwd } : {}),
       });
     },
     [],
@@ -6792,10 +6798,18 @@ export function NotesVaultPage({
       const prompt = opts?.prompt || buildWorktreeLintPrompt(branchName, knowledgeConfig.folders);
       if (vault?.isGitRepo) {
         const existing = worktrees.find((wt) => wt.branch === branchName);
-        if (!existing) {
-          await api.createVaultWorktree(vaultId, { branchName });
-        }
+        const targetWorktree =
+          existing ?? (await api.createVaultWorktree(vaultId, { branchName }));
         await loadWorktrees();
+        // PA-332: Route worktree lint strictly to a structured coding-agent
+        // session rooted at the worktree `cwd` (Pocket Agent file tools refuse
+        // `.worktrees/` paths as protected metadata).
+        handleTriggerKnowledgeChatPrompt(prompt, {
+          mode: 'prefill',
+          kind: 'coding',
+          cwd: targetWorktree.cwd,
+        });
+        return;
       }
       handleTriggerKnowledgeChatPrompt(prompt, { mode: 'prefill', kind: 'pocket' });
     },
@@ -6810,9 +6824,76 @@ export function NotesVaultPage({
     ],
   );
 
+  const isActiveNoteDirty = Boolean(
+    doc &&
+      (draft !== savedContentRef.current || saveState === 'dirty' || saveState === 'saving'),
+  );
+
+  /**
+   * PA-332: Flushes any pending unsaved edits on the active note before
+   * `PATCH /learning/mastery` runs so a mastery click never overwrites or
+   * discards user typing. Refuses when an unresolved conflict exists or if
+   * saving fails.
+   */
+  const flushActiveNoteBeforeMastery = useCallback(async (): Promise<
+    { ok: true; version: string | null } | { ok: false; reason: string }
+  > => {
+    const targetPath = activePathRef.current;
+    if (!targetPath) {
+      return { ok: true, version: versionRef.current };
+    }
+    if (conflictRef.current) {
+      return {
+        ok: false,
+        reason: 'Resolve the save conflict on this note before updating mastery.',
+      };
+    }
+    if (draftRef.current !== savedContentRef.current || inFlightSaveRef.current !== null) {
+      cancelDebounce();
+      const saved = await runSave();
+      if (!saved) {
+        return {
+          ok: false,
+          reason: conflictRef.current
+            ? 'This note changed on disk. Resolve the conflict before updating mastery.'
+            : 'Could not save your unsaved edits before updating mastery.',
+        };
+      }
+      // If the user typed more characters while the save was in flight, flush once more.
+      if (draftRef.current !== savedContentRef.current) {
+        const savedAgain = await runSave();
+        if (!savedAgain || draftRef.current !== savedContentRef.current) {
+          return {
+            ok: false,
+            reason: 'Save your latest edits before updating mastery.',
+          };
+        }
+      }
+    }
+    return { ok: true, version: versionRef.current };
+  }, [cancelDebounce, runSave]);
+
+  const handleSafeReloadForStudy = useCallback(async (): Promise<boolean> => {
+    const targetPath = activePathRef.current;
+    if (!targetPath) return true;
+    // Never force-reload over unsaved typing or an unresolved editor conflict.
+    if (
+      draftRef.current !== savedContentRef.current ||
+      inFlightSaveRef.current !== null ||
+      conflictRef.current
+    ) {
+      return false;
+    }
+    await reloadActiveNoteInPlace(targetPath, false);
+    return true;
+  }, [reloadActiveNoteInPlace]);
+
   const handleMasteryUpdated = useCallback(
     async (res: UpdateNoteMasteryResponse): Promise<void> => {
-      await reloadActiveNoteInPlace(res.path, true);
+      // Never pass `force = true`: if the user started typing mid-PATCH,
+      // `reloadActiveNoteInPlace(..., false)` preserves their draft and raises
+      // the compare/conflict banner instead of clobbering their edits.
+      await reloadActiveNoteInPlace(res.path, false);
       setVirtualRefreshNonce((n) => n + 1);
       await loadLearningNoteContext(res.path);
     },
@@ -9368,8 +9449,11 @@ export function NotesVaultPage({
                         noteContext={learningNoteContext}
                         loading={loadingLearningContext}
                         annotationsCount={noteAnnotations.annotations.length}
+                        hasUnsavedEdits={isActiveNoteDirty}
+                        hasNoteConflict={Boolean(conflict)}
+                        onEnsureSavedBeforeMastery={flushActiveNoteBeforeMastery}
                         onMasteryUpdated={handleMasteryUpdated}
-                        onReloadNote={() => reloadActiveNoteInPlace(doc.path, true)}
+                        onReloadNote={handleSafeReloadForStudy}
                         onRefreshLearning={() => loadLearningNoteContext(doc.path)}
                         onNavigateNote={(target) => void handleLinkNavigation(target)}
                         onOpenAnnotations={() => {
@@ -9441,6 +9525,7 @@ export function NotesVaultPage({
                 onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
                 knowledgeEnabled={knowledgeEnabled}
                 knowledgeFolders={knowledgeConfig.folders}
+                onStartWorktreeLint={handleStartWorktreeLint}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
                 onChatRemoved={onChatRemoved}
@@ -9717,8 +9802,11 @@ export function NotesVaultPage({
             noteContext={learningNoteContext}
             loading={loadingLearningContext}
             annotationsCount={noteAnnotations.annotations.length}
+            hasUnsavedEdits={isActiveNoteDirty}
+            hasNoteConflict={Boolean(conflict)}
+            onEnsureSavedBeforeMastery={flushActiveNoteBeforeMastery}
             onMasteryUpdated={handleMasteryUpdated}
-            onReloadNote={() => reloadActiveNoteInPlace(doc.path, true)}
+            onReloadNote={handleSafeReloadForStudy}
             onRefreshLearning={() => loadLearningNoteContext(doc.path)}
             onNavigateNote={(target) => {
               setStudyOpen(false);
@@ -9770,6 +9858,7 @@ export function NotesVaultPage({
           onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
           knowledgeEnabled={knowledgeEnabled}
           knowledgeFolders={knowledgeConfig.folders}
+          onStartWorktreeLint={handleStartWorktreeLint}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
           onChatRemoved={onChatRemoved}
@@ -9831,6 +9920,7 @@ export function NotesVaultPage({
             onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
             knowledgeEnabled={knowledgeEnabled}
             knowledgeFolders={knowledgeConfig.folders}
+            onStartWorktreeLint={handleStartWorktreeLint}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onChatRemoved={onChatRemoved}

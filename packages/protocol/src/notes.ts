@@ -1636,3 +1636,37 @@ export const TestVaultFeedResponse = z.object({
   error: z.string().nullable(),
 });
 export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;
+
+/**
+ * PA-332: Explicitly marks previously scouted feed items as seen in
+ * `note_feed_seen` ONLY after the UI has durably saved them to a digest file,
+ * so navigating away or encountering a save error never silently discards
+ * unseen feed items.
+ */
+export const MAX_MARK_FEED_SEEN_ITEMS = 500;
+
+export const MarkVaultFeedSeenItem = z.object({
+  sourceId: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_SOURCE_ID_RE,
+      'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    ),
+  itemKey: z.string().trim().min(1).max(512),
+  title: z.string().trim().max(300),
+  url: z.string().trim().min(1).max(2048),
+});
+export type MarkVaultFeedSeenItem = z.infer<typeof MarkVaultFeedSeenItem>;
+
+export const MarkVaultFeedsSeenRequest = z.object({
+  items: z.array(MarkVaultFeedSeenItem).max(MAX_MARK_FEED_SEEN_ITEMS),
+});
+export type MarkVaultFeedsSeenRequest = z.infer<typeof MarkVaultFeedsSeenRequest>;
+
+export const MarkVaultFeedsSeenResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  markedCount: z.number().int().nonnegative(),
+});
+export type MarkVaultFeedsSeenResponse = z.infer<typeof MarkVaultFeedsSeenResponse>;

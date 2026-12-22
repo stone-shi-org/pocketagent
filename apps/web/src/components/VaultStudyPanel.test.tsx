@@ -388,4 +388,169 @@ describe('LessonHeaderStrip & VaultStudyPanel (PA-332)', () => {
     const clearedHtml = renderToStaticMarkup(renderPanel(props));
     expect(clearedHtml).not.toContain('data-testid="study-mastery-conflict"');
   });
+
+  it('flushes dirty edits via onEnsureSavedBeforeMastery before PATCH /learning/mastery so unsaved typing is never discarded', async () => {
+    const callOrder: string[] = [];
+    let savedBuffer = 'Initial lesson text';
+    const editorDraft = 'Initial lesson text\n\nMy unsaved study notes!';
+
+    const onEnsureSavedBeforeMastery = vi.fn(async () => {
+      callOrder.push('flush-save');
+      savedBuffer = editorDraft;
+      return { ok: true as const, version: 'sha-flushed-v2' };
+    });
+    const onMasteryUpdated = vi.fn(async () => {
+      callOrder.push('mastery-updated');
+    });
+    mockApi.updateNoteMastery.mockImplementation(async () => {
+      callOrder.push('patch-mastery');
+      return {
+        ok: true,
+        vaultId: 'vault-k1',
+        path: LESSON_CONTEXT.path,
+        version: 'sha-mastery-v3',
+        mastery: 3,
+        lastReviewed: '2026-12-22',
+        nextReview: '2026-12-29',
+      };
+    });
+
+    const props: VaultStudyPanelProps = {
+      variant: 'docked',
+      vaultId: 'vault-k1',
+      notePath: LESSON_CONTEXT.path,
+      noteTitle: LESSON_CONTEXT.title,
+      noteVersion: 'sha-stale-v1',
+      hasUnsavedEdits: true,
+      hasNoteConflict: false,
+      onEnsureSavedBeforeMastery,
+      entries: [],
+      noteContext: LESSON_CONTEXT,
+      annotationsCount: 0,
+      onMasteryUpdated,
+      onRefreshLearning: vi.fn().mockResolvedValue(undefined),
+      onNavigateNote: vi.fn(),
+      onTriggerChatPrompt: vi.fn(),
+      onClose: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    const tree = renderPanel(props);
+    const btn3 = findElement(tree, (el) => el.props?.['data-testid'] === 'study-mastery-btn-3');
+    (btn3!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    expect(callOrder).toEqual(['flush-save', 'patch-mastery', 'mastery-updated']);
+    expect(savedBuffer).toContain('My unsaved study notes!');
+    expect(mockApi.updateNoteMastery).toHaveBeenCalledWith(
+      'vault-k1',
+      expect.objectContaining({
+        path: LESSON_CONTEXT.path,
+        mastery: 3,
+        baseVersion: 'sha-flushed-v2',
+      }),
+    );
+
+    // If flush fails (e.g. save conflict), PATCH /learning/mastery is NOT called and typed text stays intact.
+    resetHooks();
+    vi.clearAllMocks();
+    const failingProps: VaultStudyPanelProps = {
+      ...props,
+      onEnsureSavedBeforeMastery: vi.fn().mockResolvedValue({
+        ok: false as const,
+        reason: 'This note changed on disk. Resolve the conflict before updating mastery.',
+      }),
+    };
+    const tree2 = renderPanel(failingProps);
+    const btn4 = findElement(tree2, (el) => el.props?.['data-testid'] === 'study-mastery-btn-4');
+    (btn4!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    expect(mockApi.updateNoteMastery).not.toHaveBeenCalled();
+    expect(renderToStaticMarkup(renderPanel(failingProps))).toContain(
+      'Resolve the conflict before updating mastery.',
+    );
+  });
+
+  it('blocks mastery writes when dirty without flush callback or in conflict, and blocks Reload latest over dirty buffer', async () => {
+    // 1. Dirty without flush callback -> refused without PATCH
+    const dirtyNoFlushProps: VaultStudyPanelProps = {
+      variant: 'docked',
+      vaultId: 'vault-k1',
+      notePath: LESSON_CONTEXT.path,
+      noteTitle: LESSON_CONTEXT.title,
+      noteVersion: 'sha-v1',
+      hasUnsavedEdits: true,
+      hasNoteConflict: false,
+      entries: [],
+      noteContext: LESSON_CONTEXT,
+      annotationsCount: 0,
+      onNavigateNote: vi.fn(),
+      onTriggerChatPrompt: vi.fn(),
+      onClose: vi.fn(),
+      onApiError: vi.fn(),
+    };
+    const dirtyTree = renderPanel(dirtyNoFlushProps);
+    const btn2 = findElement(dirtyTree, (el) => el.props?.['data-testid'] === 'study-mastery-btn-2');
+    (btn2!.props!.onClick as () => void)();
+    await flushMicrotasks();
+    expect(mockApi.updateNoteMastery).not.toHaveBeenCalled();
+    expect(renderToStaticMarkup(renderPanel(dirtyNoFlushProps))).toContain(
+      'Save your unsaved edits before updating mastery.',
+    );
+
+    // 2. Active note conflict -> refused without PATCH
+    resetHooks();
+    vi.clearAllMocks();
+    const conflictNoteProps: VaultStudyPanelProps = {
+      ...dirtyNoFlushProps,
+      hasUnsavedEdits: false,
+      hasNoteConflict: true,
+    };
+    const conflictNoteTree = renderPanel(conflictNoteProps);
+    const btn3 = findElement(
+      conflictNoteTree,
+      (el) => el.props?.['data-testid'] === 'study-mastery-btn-3',
+    );
+    (btn3!.props!.onClick as () => void)();
+    await flushMicrotasks();
+    expect(mockApi.updateNoteMastery).not.toHaveBeenCalled();
+    expect(renderToStaticMarkup(renderPanel(conflictNoteProps))).toContain(
+      'Resolve the save conflict on this note before updating mastery.',
+    );
+
+    // 3. 409 conflict on PATCH followed by user typing (dirty buffer) -> "Reload latest" refuses to overwrite dirty buffer
+    resetHooks();
+    vi.clearAllMocks();
+    mockApi.updateNoteMastery.mockRejectedValue(
+      new ApiError('Version conflict', 409, 'version_conflict'),
+    );
+    const onReloadNote = vi.fn().mockResolvedValue(false);
+    const reloadGuardProps: VaultStudyPanelProps = {
+      ...dirtyNoFlushProps,
+      hasUnsavedEdits: false,
+      hasNoteConflict: false,
+      onReloadNote,
+      onRefreshLearning: vi.fn().mockResolvedValue(undefined),
+    };
+    const t1 = renderPanel(reloadGuardProps);
+    const b4 = findElement(t1, (el) => el.props?.['data-testid'] === 'study-mastery-btn-4');
+    (b4!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    // User starts typing before clicking Reload latest -> `onReloadNote` returns `false`
+    const tConflict = renderPanel(reloadGuardProps);
+    const reloadBtn = findElement(
+      tConflict,
+      (el) => el.props?.['data-testid'] === 'study-conflict-reload-btn',
+    );
+    (reloadBtn!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    expect(onReloadNote).toHaveBeenCalledTimes(1);
+    const afterRefusedHtml = renderToStaticMarkup(renderPanel(reloadGuardProps));
+    expect(afterRefusedHtml).toContain('unsaved edits');
+    // Conflict alert stays visible because reload did not proceed
+    expect(afterRefusedHtml).toContain('data-testid="study-mastery-conflict"');
+  });
 });

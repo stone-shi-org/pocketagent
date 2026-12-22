@@ -451,7 +451,7 @@ export function VaultKnowledgeSettingsSection({
               agent: 'pocketagent',
               docWorkspaceId: vaultId,
               worktreeMode: 'none' as const,
-              skipPermissions: true,
+              skipPermissions: false,
               overlapPolicy: 'skip' as const,
               retentionDays: 10,
               prompt:
@@ -467,7 +467,7 @@ export function VaultKnowledgeSettingsSection({
               agent: 'pocketagent',
               docWorkspaceId: vaultId,
               worktreeMode: 'none' as const,
-              skipPermissions: true,
+              skipPermissions: false,
               overlapPolicy: 'skip' as const,
               retentionDays: 10,
               prompt:
@@ -1023,7 +1023,9 @@ export function VaultKnowledgeSettingsSection({
             <span className="settings-row-label">Automation (Cron)</span>
             <p className="transport-hint">
               Vault-attached Pocket Agent scheduled jobs (<code>docWorkspaceId</code>) for weekly
-              feed scouting and wiki health linting.
+              feed scouting and wiki health linting. Note: Pocket Agent vault writes wait for
+              approval unless <strong>Auto-approve Pocket Agent edits</strong> is enabled for this
+              vault.
             </p>
           </div>
           <div className="knowledge-cron-create-actions">

@@ -274,6 +274,11 @@ export interface VaultChatPanelProps {
   /** PA-332: Opt-in Knowledge Studio quick-action chips (`knowledge.enabled === true`). */
   knowledgeEnabled?: boolean;
   knowledgeFolders?: Partial<VaultKnowledgeFolders> | null;
+  /**
+   * PA-332: Creates/reuses `.worktrees/wiki-lint-<date>` and opens a coding-agent
+   * session rooted at that worktree (invoked by the "Lint in worktree" chip).
+   */
+  onStartWorktreeLint?: () => Promise<void> | void;
   /** True only when the vault tab is active AND the chat panel is visible. */
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
@@ -332,6 +337,7 @@ export function VaultChatPanel({
   onConsumePendingQuestionPrompt,
   knowledgeEnabled = false,
   knowledgeFolders = null,
+  onStartWorktreeLint,
   panelVisible,
   launchRequest = null,
   activeChatStore,
@@ -405,8 +411,20 @@ export function VaultChatPanel({
 
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [catalogsLoaded, setCatalogsLoaded] = useState(false);
+  const sessionCwdByIdRef = useRef<Map<string, string>>(new Map());
   const [localQuickPrompt, setLocalQuickPrompt] = useState<PendingQuestionPrompt | null>(null);
   const localQuickPromptSeqRef = useRef(0);
+  // If a newer prompt arrives from the parent (e.g., Health tab "Run AI Lint in Worktree"),
+  // clear any unconsumed local chip prompt so the parent request takes precedence.
+  const prevParentPromptSeqRef = useRef<number | null>(pendingQuestionPrompt?.seq ?? null);
+  useEffect(() => {
+    const nextSeq = pendingQuestionPrompt?.seq ?? null;
+    if (nextSeq !== prevParentPromptSeqRef.current) {
+      prevParentPromptSeqRef.current = nextSeq;
+      if (nextSeq !== null) setLocalQuickPrompt(null);
+    }
+  }, [pendingQuestionPrompt?.seq]);
   const effectivePendingQuestionPrompt = localQuickPrompt ?? pendingQuestionPrompt;
   const handleConsumeEffectiveQuestionPrompt = useCallback(
     (seq: number) => {
@@ -434,15 +452,25 @@ export function VaultChatPanel({
   );
   const handleSelectKnowledgeQuickAction = useCallback(
     (actionId: string, prompt: string) => {
-      const seq = ++localQuickPromptSeqRef.current;
+      if (actionId === 'lint' && onStartWorktreeLint) {
+        setLocalQuickPrompt(null);
+        void Promise.resolve(onStartWorktreeLint()).catch((err) => {
+          onApiError(err);
+          setListError(err instanceof ApiError ? err.message : 'Could not launch worktree lint.');
+        });
+        return;
+      }
+      // Negative sequence numbers stay disjoint from parent `pendingQuestionPrompt.seq` (1, 2, ...).
+      const seq = -(++localQuickPromptSeqRef.current);
       setLocalQuickPrompt({
         seq,
         questionId: `knowledge-quick:${actionId}:${seq}`,
         prompt,
         mode: 'prefill',
+        targetKind: actionId === 'lint' ? 'coding' : 'pocket',
       });
     },
-    [],
+    [onStartWorktreeLint, onApiError],
   );
   const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set());
   const [confirmClose, setConfirmClose] = useState<{
@@ -612,6 +640,8 @@ export function VaultChatPanel({
       });
     } catch {
       // Non-fatal until user tries to create a chat.
+    } finally {
+      setCatalogsLoaded(true);
     }
   }, [api]);
 
@@ -876,6 +906,7 @@ export function VaultChatPanel({
         ...(codingModel ? { model: codingModel } : {}),
         ...(showCodingEffortPicker && codingEffort !== null ? { effort: codingEffort } : {}),
       });
+      sessionCwdByIdRef.current.set(created.id, created.cwd || targetCwd);
       setActiveChat({ kind: 'coding-session', sessionId: created.id });
       setView('chat');
       setSkipPermissions(false);
@@ -957,10 +988,48 @@ export function VaultChatPanel({
     }
   }, [pendingInlineImage, view, activeChat, loadingChats, unifiedRows, openChatRow]);
 
-  // When a detected question chip or Knowledge Studio quick action is clicked
-  // while showing the chat list or New Chat screen, open the active/latest
-  // Pocket Agent chat — or create a new Pocket Agent chat automatically when
-  // the vault has no chats yet.
+  const activeCodingCwd = useMemo<string | null>(() => {
+    if (!activeChat) return null;
+    if (activeChat.kind === 'coding-preview') return activeChat.cwd;
+    if (activeChat.kind === 'coding-session') {
+      const cached = sessionCwdByIdRef.current.get(activeChat.sessionId);
+      if (cached) return cached;
+      const found = codingChats.find((c) => c.sessionId === activeChat.sessionId);
+      return found?.cwd ?? null;
+    }
+    return null;
+  }, [activeChat, codingChats]);
+
+  // Only deliver a targeted prompt to the pane that satisfies its `targetKind`
+  // and `targetCwd` constraints (e.g., never deliver a `.worktrees/wiki-lint-*`
+  // coding prompt to a Pocket Agent chat attached to the main vault).
+  const promptForCodingPane = useMemo<PendingQuestionPrompt | null>(() => {
+    if (!effectivePendingQuestionPrompt) return null;
+    if (effectivePendingQuestionPrompt.targetKind === 'pocket') return null;
+    if (
+      effectivePendingQuestionPrompt.targetKind === 'coding' &&
+      effectivePendingQuestionPrompt.targetCwd &&
+      activeCodingCwd !== effectivePendingQuestionPrompt.targetCwd
+    ) {
+      return null;
+    }
+    return effectivePendingQuestionPrompt;
+  }, [effectivePendingQuestionPrompt, activeCodingCwd]);
+
+  const promptForPocketPane = useMemo<PendingQuestionPrompt | null>(() => {
+    if (!effectivePendingQuestionPrompt) return null;
+    if (effectivePendingQuestionPrompt.targetKind === 'coding') return null;
+    return effectivePendingQuestionPrompt;
+  }, [effectivePendingQuestionPrompt]);
+
+  // When a detected question chip or Knowledge Studio quick action arrives,
+  // route to the matching chat kind & working directory:
+  // - `targetKind === 'coding'` (e.g. worktree wiki lint): reuse or create a
+  //   structured coding-agent session in `targetCwd` (never a Pocket Agent chat,
+  //   since Pocket Agent tools refuse `.worktrees/` paths), falling back to the
+  //   New Chat coding launcher pre-targeted at `targetCwd` if no agent is ready.
+  // - `targetKind === 'pocket'` / untargeted: reuse or create a Pocket Agent
+  //   chat attached to this vault.
   const lastAutoOpenedQuestionSeqRef = useRef<number>(0);
   useEffect(() => {
     if (
@@ -969,13 +1038,86 @@ export function VaultChatPanel({
     ) {
       return;
     }
-    if (view === 'chat' && activeChat) {
+
+    const desiredKind = effectivePendingQuestionPrompt.targetKind;
+    const desiredCwd = effectivePendingQuestionPrompt.targetCwd ?? vault.path;
+
+    if (desiredKind === 'coding') {
+      if (
+        view === 'chat' &&
+        activeChat?.kind === 'coding-session' &&
+        (!effectivePendingQuestionPrompt.targetCwd || activeCodingCwd === desiredCwd)
+      ) {
+        lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
+        return;
+      }
+      if (loadingChats || !catalogsLoaded) return;
       lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
+
+      const existingLive = codingChats.find(
+        (c) =>
+          Boolean(c.sessionId) &&
+          (c.live || c.resuming) &&
+          c.cwd === desiredCwd,
+      );
+      if (existingLive?.sessionId) {
+        sessionCwdByIdRef.current.set(existingLive.sessionId, existingLive.cwd);
+        setActiveChat({ kind: 'coding-session', sessionId: existingLive.sessionId });
+        setView('chat');
+        return;
+      }
+
+      const chosenAgent =
+        (selectedAgent?.available ? selectedAgent : null) ??
+        structuredAgents.find((a) => a.available) ??
+        null;
+      if (!chosenAgent) {
+        setNewKind('coding');
+        setTargetCwd(desiredCwd);
+        setCreateError(null);
+        setView('new');
+        return;
+      }
+
+      const resolvedModel = resolveCurrentModel(chosenAgent.cachedModels, chosenAgent.defaultModel);
+      void api
+        .createSession({
+          agent: chosenAgent.id,
+          cwd: desiredCwd,
+          cols: 80,
+          rows: 24,
+          transport: 'structured',
+          skipPermissions: false,
+          ...(resolvedModel?.value ? { model: resolvedModel.value } : {}),
+          ...(chosenAgent.defaultEffort ? { effort: chosenAgent.defaultEffort } : {}),
+        })
+        .then((created) => {
+          sessionCwdByIdRef.current.set(created.id, created.cwd || desiredCwd);
+          setActiveChat({ kind: 'coding-session', sessionId: created.id });
+          setView('chat');
+          void refreshChats();
+        })
+        .catch((err) => {
+          onApiError(err);
+          setNewKind('coding');
+          setTargetCwd(desiredCwd);
+          setCreateError(
+            err instanceof ApiError ? err.message : 'Could not start coding session in worktree.',
+          );
+          setView('new');
+        });
       return;
+    }
+
+    if (view === 'chat' && activeChat) {
+      if (desiredKind !== 'pocket' || activeChat.kind === 'pocket') {
+        lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
+        return;
+      }
     }
     if (loadingChats) return;
     lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
-    if (activeChat) {
+    if (activeChat && (desiredKind !== 'pocket' || activeChat.kind === 'pocket')) {
       setView('chat');
       return;
     }
@@ -985,10 +1127,12 @@ export function VaultChatPanel({
       setView('chat');
       return;
     }
-    const latestAny = unifiedRows[0];
-    if (latestAny) {
-      openChatRow(latestAny);
-      return;
+    if (desiredKind !== 'pocket') {
+      const latestAny = unifiedRows[0];
+      if (latestAny) {
+        openChatRow(latestAny);
+        return;
+      }
     }
     void api
       .createPlannerChat({
@@ -1009,12 +1153,18 @@ export function VaultChatPanel({
     effectivePendingQuestionPrompt,
     view,
     activeChat,
+    activeCodingCwd,
     loadingChats,
+    catalogsLoaded,
+    codingChats,
+    structuredAgents,
+    selectedAgent,
     plannerChats,
     unifiedRows,
     openChatRow,
     api,
     vault.id,
+    vault.path,
     selectedPlannerWorkspaceId,
     selectedPlannerModelId,
     setActiveChat,
@@ -1666,8 +1816,10 @@ export function VaultChatPanel({
             <div className="vault-chat-launcher-form">
               <p className="vault-chat-launcher-hint">
                 Starts a structured coding-agent session in{' '}
-                <code>{targetCwd === vault.path ? vault.name : targetCwd}</code>. Tool approvals
-                appear inside this panel.
+                <code data-testid="vault-chat-target-cwd">
+                  {targetCwd === vault.path ? vault.name : targetCwd}
+                </code>
+                . Tool approvals appear inside this panel.
               </p>
 
               <SelectorRow
@@ -1807,7 +1959,11 @@ export function VaultChatPanel({
       )}
 
       {view === 'chat' && activeChat && (
-        <div className="vault-chat-active-pane">
+        <div
+          className="vault-chat-active-pane"
+          data-active-chat-kind={activeChat.kind}
+          data-active-chat-cwd={activeCodingCwd ?? undefined}
+        >
           {activeChat.kind === 'coding-session' ? (
             <AgentPane
               key={activeChat.sessionId}
@@ -1826,7 +1982,7 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              pendingQuestionPrompt={promptForCodingPane}
               onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
@@ -1864,13 +2020,14 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              pendingQuestionPrompt={promptForCodingPane}
               onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
               onBack={handlePaneBack}
               onStarted={(nextSessionId) => {
+                sessionCwdByIdRef.current.set(nextSessionId, activeChat.cwd);
                 setActiveChat({ kind: 'coding-session', sessionId: nextSessionId });
                 void refreshChats();
               }}
@@ -1901,7 +2058,7 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              pendingQuestionPrompt={promptForPocketPane}
               onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
               starterPrompts={effectiveStarterPrompts}
               onOpenChangedFileNote={onOpenNote}

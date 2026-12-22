@@ -169,7 +169,7 @@ export function KnowledgeHubView({
     setHealthError(null);
 
     const [learningRes, healthRes] = await Promise.allSettled([
-      api.getVaultLearningStatus(vaultId),
+      api.getVaultLearningStatus(vaultId, { asOf: formatLocalIsoDate() }),
       api.getVaultHealth(vaultId),
     ]);
 
@@ -258,9 +258,13 @@ export function KnowledgeHubView({
 
   const handleIngestChecked = useCallback(() => {
     if (!digestDoc || checkedDigestItems.length === 0) return;
-    const prompt = buildIngestDigestPrompt(digestDoc.path, checkedDigestItems, knowledge.folders);
+    const prompt = buildIngestDigestPrompt(
+      digestDoc.path,
+      checkedDigestItems.length,
+      knowledge.folders,
+    );
     onTriggerChatPrompt?.(prompt, { mode: 'prefill', kind: 'pocket' });
-  }, [digestDoc, checkedDigestItems, knowledge.folders, onTriggerChatPrompt]);
+  }, [digestDoc, checkedDigestItems.length, knowledge.folders, onTriggerChatPrompt]);
 
   const handleRunScoutNow = useCallback(async (): Promise<void> => {
     if (runningScout) return;
@@ -268,7 +272,11 @@ export function KnowledgeHubView({
     setScoutError(null);
     setScoutNotice(null);
     try {
-      const res = await api.fetchVaultFeeds(vaultId, { markSeen: true });
+      // PA-332: Fetch with `markSeen: false` first so navigating away, re-running
+      // the scout, or hitting a digest write failure never silently loses unseen
+      // items. Items are marked seen via `POST /feeds/mark-seen` only AFTER the
+      // digest file has been durably saved to disk.
+      const res = await api.fetchVaultFeeds(vaultId, { markSeen: false });
       setScoutResult(res);
       if (res.items.length === 0 && res.errors.length === 0) {
         setScoutNotice(
@@ -321,8 +329,41 @@ export function KnowledgeHubView({
           throw createErr;
         }
       }
+
+      // Only mark items seen AFTER the digest note is durably written on disk.
+      let markSeenWarning: string | null = null;
+      if (!scoutResult.markedSeen) {
+        try {
+          await api.markVaultFeedsSeen(vaultId, {
+            items: scoutResult.items.map((item) => ({
+              sourceId: item.sourceId,
+              itemKey: item.itemKey,
+              title: item.title,
+              url: item.url,
+            })),
+          });
+          setScoutResult((prev) => (prev ? { ...prev, markedSeen: true } : prev));
+        } catch (markErr) {
+          onApiError(markErr);
+          markSeenWarning =
+            markErr instanceof ApiError
+              ? markErr.message
+              : 'Could not mark saved feed items as seen.';
+        }
+      }
+
       await onRefreshTree?.();
-      setScoutNotice(`Saved digest to ${targetPath}. Switch to Today to check items and ingest.`);
+      if (markSeenWarning) {
+        setScoutError(
+          `Saved digest to ${targetPath}, but marking items seen failed (${markSeenWarning}).`,
+        );
+      } else {
+        setScoutNotice(
+          `Saved digest to ${targetPath} and marked ${scoutResult.items.length} ${
+            scoutResult.items.length === 1 ? 'item' : 'items'
+          } seen. Switch to Today to check items and ingest.`,
+        );
+      }
     } catch (err) {
       onApiError(err);
       setScoutError(err instanceof ApiError ? err.message : 'Could not write digest note.');
@@ -341,7 +382,7 @@ export function KnowledgeHubView({
       if (onStartWorktreeLint) {
         await onStartWorktreeLint({ branchName, prompt });
       } else {
-        onTriggerChatPrompt?.(prompt, { mode: 'prefill', kind: 'pocket' });
+        onTriggerChatPrompt?.(prompt, { mode: 'prefill', kind: 'coding' });
       }
     } catch (err) {
       onApiError(err);
@@ -1051,7 +1092,10 @@ export function KnowledgeHubView({
                     <p className="knowledge-card-sub">
                       {formatShortTimestamp(scoutResult.fetchedAt)} · {scoutResult.sourcesChecked}{' '}
                       sources checked · {scoutResult.items.length} new · {scoutResult.dedupedCount}{' '}
-                      deduped
+                      deduped ·{' '}
+                      {scoutResult.markedSeen
+                        ? 'marked seen'
+                        : 'not yet marked seen — save digest to record'}
                     </p>
                   </div>
                   {scoutResult.items.length > 0 && (

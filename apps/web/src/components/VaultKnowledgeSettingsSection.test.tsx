@@ -428,6 +428,7 @@ describe('VaultKnowledgeSettingsSection (PA-332)', () => {
     const html = renderToStaticMarkup(tree);
     expect(html).toContain('Research Vault — Weekly Feed Scout');
     expect(html).not.toContain('Other Vault Job');
+    expect(html).toContain('Auto-approve Pocket Agent edits');
 
     const createLintBtn = findElement(
       tree,
@@ -439,7 +440,7 @@ describe('VaultKnowledgeSettingsSection (PA-332)', () => {
       expect.objectContaining({
         agent: 'pocketagent',
         docWorkspaceId: 'vault-s1',
-        skipPermissions: true,
+        skipPermissions: false,
       }),
     );
 

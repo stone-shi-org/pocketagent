@@ -21,6 +21,7 @@ import {
   MAX_INK_NOTEBOOK_PDF_BYTES,
   ManagePaperNotebookPagesRequest,
   ManagePdfNotebookPagesRequest,
+  MarkVaultFeedsSeenRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteCompletionRequest,
@@ -681,6 +682,28 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = await app.pocket.notesFeedScout.testVaultFeed(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-332: Explicitly record previously scouted items in `note_feed_seen`
+   * after the UI durably saves them to a digest note. Same auth boundary as
+   * `/feeds/fetch` and `/feeds/test`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/mark-seen', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed mark-seen')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = MarkVaultFeedsSeenRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesFeedScout.markVaultFeedsSeen(id, parsed.data);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

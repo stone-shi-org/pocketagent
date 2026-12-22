@@ -4,6 +4,8 @@ import {
   normalizeVaultKnowledgeConfig,
   type FetchVaultFeedsRequest,
   type FetchVaultFeedsResponse,
+  type MarkVaultFeedsSeenRequest,
+  type MarkVaultFeedsSeenResponse,
   type TestVaultFeedRequest,
   type TestVaultFeedResponse,
   type VaultFeedGroupedItems,
@@ -2037,6 +2039,36 @@ export class NotesFeedScoutService {
       grouped,
       errors,
     };
+  }
+
+  /**
+   * PA-332: Explicitly records scouted items in `note_feed_seen` without
+   * issuing any outbound HTTP requests (called by Knowledge Hub only after the
+   * digest note has been durably saved to disk).
+   */
+  markVaultFeedsSeen(
+    vaultId: string,
+    req: MarkVaultFeedsSeenRequest,
+  ): MarkVaultFeedsSeenResponse {
+    this.assertNotesVault(vaultId);
+    const seenAt = this.now();
+    if (req.items.length === 0) {
+      return { ok: true, vaultId, markedCount: 0 };
+    }
+    const rows: NoteFeedSeenRow[] = req.items.map((item) => ({
+      vault_id: vaultId,
+      source_id: item.sourceId,
+      item_key: item.itemKey,
+      title: item.title,
+      url: item.url,
+      seen_at: seenAt,
+    }));
+    upsertNoteFeedSeen(this.db, rows, seenAt);
+    this.logger?.debug?.(
+      { vaultId, markedCount: rows.length },
+      'vault feed items marked seen',
+    );
+    return { ok: true, vaultId, markedCount: rows.length };
   }
 
   /**

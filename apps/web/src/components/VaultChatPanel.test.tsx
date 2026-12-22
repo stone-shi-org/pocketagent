@@ -4,6 +4,7 @@ import type { NoteVaultCodingChat, NoteVaultInfo, PlannerChat } from '@pocketage
 import { AgentPane, shouldCaptureAgentVoice, shouldPlayAgentTts } from './AgentPane.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { NoteDiffDialog } from './NoteDiffDialog.js';
+import { mergePrefillDraft } from './PromptBox.js';
 import {
   PlannerChatPane,
   resolveEffectiveAutoApproveWorkspace,
@@ -763,5 +764,16 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
     expect(enabledHtml).toContain('Quiz me on note');
     expect(enabledHtml).toContain('File answer to wiki');
     expect(enabledHtml).toContain('Lint in worktree');
+  });
+
+  it('PA-332: mergePrefillDraft preserves an existing composer draft instead of overwriting it', () => {
+    expect(mergePrefillDraft('', 'Quiz me on attention')).toBe('Quiz me on attention');
+    expect(mergePrefillDraft('   ', 'Quiz me on attention')).toBe('Quiz me on attention');
+    expect(mergePrefillDraft('My work-in-progress note draft', 'Quiz me on attention')).toBe(
+      'My work-in-progress note draft\n\nQuiz me on attention',
+    );
+    expect(
+      mergePrefillDraft('My draft\n\nQuiz me on attention', 'Quiz me on attention'),
+    ).toBe('My draft\n\nQuiz me on attention');
   });
 });
