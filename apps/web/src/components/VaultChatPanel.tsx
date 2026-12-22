@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   chatDotState,
+  KNOWLEDGE_STUDIO_STARTER_PROMPTS,
   plannerChatDotLabel,
   plannerChatDotState,
   type AgentInfo,
@@ -15,6 +16,7 @@ import {
   type PlannerModel,
   type PlannerProvider,
   type PlannerWorkspace,
+  type VaultKnowledgeFolders,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { agentIconName } from '../agent/agent-icon.js';
@@ -27,6 +29,7 @@ import {
   saveVaultActiveChat,
   type VaultActiveChatRef,
 } from '../notes/chat-panel-pref.js';
+import { buildKnowledgeChatQuickActions } from '../notes/knowledge-helpers.js';
 import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
 import { AgentPane } from './AgentPane.js';
@@ -268,6 +271,9 @@ export interface VaultChatPanelProps {
   onDismissDetectedQuestion?: (questionId: string) => void;
   pendingQuestionPrompt?: PendingQuestionPrompt | null;
   onConsumePendingQuestionPrompt?: (seq: number) => void;
+  /** PA-332: Opt-in Knowledge Studio quick-action chips (`knowledge.enabled === true`). */
+  knowledgeEnabled?: boolean;
+  knowledgeFolders?: Partial<VaultKnowledgeFolders> | null;
   /** True only when the vault tab is active AND the chat panel is visible. */
   panelVisible: boolean;
   /** Triggered by Vault Actions or worktree buttons to open New Chat in a specific mode. */
@@ -324,6 +330,8 @@ export function VaultChatPanel({
   onDismissDetectedQuestion,
   pendingQuestionPrompt = null,
   onConsumePendingQuestionPrompt,
+  knowledgeEnabled = false,
+  knowledgeFolders = null,
   panelVisible,
   launchRequest = null,
   activeChatStore,
@@ -397,6 +405,45 @@ export function VaultChatPanel({
 
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [localQuickPrompt, setLocalQuickPrompt] = useState<PendingQuestionPrompt | null>(null);
+  const localQuickPromptSeqRef = useRef(0);
+  const effectivePendingQuestionPrompt = localQuickPrompt ?? pendingQuestionPrompt;
+  const handleConsumeEffectiveQuestionPrompt = useCallback(
+    (seq: number) => {
+      if (localQuickPrompt && localQuickPrompt.seq === seq) {
+        setLocalQuickPrompt(null);
+      } else {
+        onConsumePendingQuestionPrompt?.(seq);
+      }
+    },
+    [localQuickPrompt, onConsumePendingQuestionPrompt],
+  );
+  const knowledgeQuickActions = useMemo(
+    () =>
+      knowledgeEnabled
+        ? buildKnowledgeChatQuickActions({
+            activeNotePath: activeNotePath ?? noteContext.notePath,
+            folders: knowledgeFolders,
+          })
+        : [],
+    [knowledgeEnabled, activeNotePath, noteContext.notePath, knowledgeFolders],
+  );
+  const effectiveStarterPrompts = useMemo(
+    () => (knowledgeEnabled ? KNOWLEDGE_STUDIO_STARTER_PROMPTS : VAULT_STARTER_PROMPTS),
+    [knowledgeEnabled],
+  );
+  const handleSelectKnowledgeQuickAction = useCallback(
+    (actionId: string, prompt: string) => {
+      const seq = ++localQuickPromptSeqRef.current;
+      setLocalQuickPrompt({
+        seq,
+        questionId: `knowledge-quick:${actionId}:${seq}`,
+        prompt,
+        mode: 'prefill',
+      });
+    },
+    [],
+  );
   const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set());
   const [confirmClose, setConfirmClose] = useState<{
     rowId: string;
@@ -910,23 +957,24 @@ export function VaultChatPanel({
     }
   }, [pendingInlineImage, view, activeChat, loadingChats, unifiedRows, openChatRow]);
 
-  // When a detected question chip is clicked while showing the chat list or
-  // New Chat screen, open the active/latest Pocket Agent chat — or create a
-  // new Pocket Agent chat automatically when the vault has no chats yet.
+  // When a detected question chip or Knowledge Studio quick action is clicked
+  // while showing the chat list or New Chat screen, open the active/latest
+  // Pocket Agent chat — or create a new Pocket Agent chat automatically when
+  // the vault has no chats yet.
   const lastAutoOpenedQuestionSeqRef = useRef<number>(0);
   useEffect(() => {
     if (
-      !pendingQuestionPrompt ||
-      pendingQuestionPrompt.seq === lastAutoOpenedQuestionSeqRef.current
+      !effectivePendingQuestionPrompt ||
+      effectivePendingQuestionPrompt.seq === lastAutoOpenedQuestionSeqRef.current
     ) {
       return;
     }
     if (view === 'chat' && activeChat) {
-      lastAutoOpenedQuestionSeqRef.current = pendingQuestionPrompt.seq;
+      lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
       return;
     }
     if (loadingChats) return;
-    lastAutoOpenedQuestionSeqRef.current = pendingQuestionPrompt.seq;
+    lastAutoOpenedQuestionSeqRef.current = effectivePendingQuestionPrompt.seq;
     if (activeChat) {
       setView('chat');
       return;
@@ -958,7 +1006,7 @@ export function VaultChatPanel({
         setView('new');
       });
   }, [
-    pendingQuestionPrompt,
+    effectivePendingQuestionPrompt,
     view,
     activeChat,
     loadingChats,
@@ -1373,6 +1421,28 @@ export function VaultChatPanel({
         )}
       </div>
 
+      {knowledgeEnabled && knowledgeQuickActions.length > 0 && (
+        <div
+          className="vault-chat-knowledge-actions"
+          data-testid="vault-chat-knowledge-actions"
+          role="toolbar"
+          aria-label="Knowledge Studio quick actions"
+        >
+          {knowledgeQuickActions.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              className="vault-chat-knowledge-chip"
+              data-testid={`vault-chat-knowledge-chip-${action.id}`}
+              title={action.prompt}
+              onClick={() => handleSelectKnowledgeQuickAction(action.id, action.prompt)}
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       {view === 'chat' && listError && (
         <div className="error-box vault-chat-inline-error" role="alert">
           {listError}
@@ -1756,8 +1826,8 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={pendingQuestionPrompt}
-              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
+              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1766,7 +1836,7 @@ export function VaultChatPanel({
               onAnnotationsChanged={onAnnotationsChanged}
               onFocusAnnotation={onFocusAnnotation}
               onOpenNoteWithHeading={onOpenNote}
-              starterPrompts={VAULT_STARTER_PROMPTS}
+              starterPrompts={effectiveStarterPrompts}
               onBack={handlePaneBack}
               onResumed={(nextSessionId) => {
                 setActiveChat({ kind: 'coding-session', sessionId: nextSessionId });
@@ -1794,8 +1864,8 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={pendingQuestionPrompt}
-              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
+              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
               vaultRootPath={vault.path}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
@@ -1831,9 +1901,9 @@ export function VaultChatPanel({
               detectedQuestions={detectedQuestions}
               onAnswerDetectedQuestion={onAnswerDetectedQuestion}
               onDismissDetectedQuestion={onDismissDetectedQuestion}
-              pendingQuestionPrompt={pendingQuestionPrompt}
-              onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
-              starterPrompts={VAULT_STARTER_PROMPTS}
+              pendingQuestionPrompt={effectivePendingQuestionPrompt}
+              onConsumePendingQuestionPrompt={handleConsumeEffectiveQuestionPrompt}
+              starterPrompts={effectiveStarterPrompts}
               onOpenChangedFileNote={onOpenNote}
               onOpenChangedFileDiff={onOpenDiff}
               activeVaultId={vault.id}

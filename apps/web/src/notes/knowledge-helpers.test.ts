@@ -1,0 +1,150 @@
+import { describe, expect, it } from 'vitest';
+import type { DocFileEntry, VaultFeedItem } from '@pocketagent/protocol';
+import { parseFrontmatter } from './frontmatter.js';
+import {
+  buildDigestMarkdownFromFeedItems,
+  buildKnowledgeChatQuickActions,
+  findDigestEntries,
+  findLinkedLabScripts,
+  parseDigestChecklistItems,
+  prereqIndicator,
+  shouldShowLessonHeaderStrip,
+  suggestedNextReviewDate,
+} from './knowledge-helpers.js';
+
+function makeDocEntry(
+  overrides: Pick<DocFileEntry, 'path' | 'name'> & Partial<DocFileEntry>,
+): DocFileEntry {
+  return {
+    isDir: false,
+    size: 10,
+    mtimeMs: 100,
+    kind: 'text',
+    extractStatus: 'extracted',
+    extractError: null,
+    extractedChars: 10,
+    pages: null,
+    totalPages: null,
+    truncated: false,
+    ...overrides,
+  };
+}
+
+describe('knowledge-helpers (PA-332)', () => {
+  it('parses digest checkboxes with exact 1-based line numbers while skipping frontmatter and code fences', () => {
+    const md = [
+      '---',
+      'type: digest',
+      '---',
+      '# Feed Digest',
+      '## VIP · Primary Sources',
+      '- [ ] [Paper A](https://arxiv.org/abs/2601.00001) — arXiv',
+      '- [x] [Blog B](https://example.com/b) — Blog',
+      '```md',
+      '- [ ] Ignored inside fence',
+      '```',
+      '- [ ] Plain text item',
+    ].join('\n');
+
+    const items = parseDigestChecklistItems(md);
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({
+      line: 6,
+      checked: false,
+      label: 'Paper A',
+      url: 'https://arxiv.org/abs/2601.00001',
+      section: 'VIP · Primary Sources',
+    });
+    expect(items[1]).toMatchObject({
+      line: 7,
+      checked: true,
+      label: 'Blog B',
+    });
+    expect(items[2]).toMatchObject({
+      line: 11,
+      checked: false,
+      label: 'Plain text item',
+      url: null,
+    });
+  });
+
+  it('finds digest-*.md files under the configured inbox folder sorted newest-first', () => {
+    const entries: DocFileEntry[] = [
+      makeDocEntry({ path: 'inbox/digest-2026-12-15.md', name: 'digest-2026-12-15.md', mtimeMs: 100 }),
+      makeDocEntry({ path: 'inbox/digest-2026-12-22.md', name: 'digest-2026-12-22.md', mtimeMs: 200 }),
+      makeDocEntry({ path: 'inbox/random.md', name: 'random.md', mtimeMs: 300 }),
+      makeDocEntry({ path: 'other/digest-2026-12-30.md', name: 'digest-2026-12-30.md', mtimeMs: 400 }),
+    ];
+    const found = findDigestEntries(entries, 'inbox');
+    expect(found.map((e) => e.path)).toEqual([
+      'inbox/digest-2026-12-22.md',
+      'inbox/digest-2026-12-15.md',
+    ]);
+  });
+
+  it('generates checkable digest markdown grouped by tier and authority', () => {
+    const items: VaultFeedItem[] = [
+      {
+        sourceId: 's1',
+        sourceName: 'Blog',
+        sourceKind: 'rss',
+        tier: 'vip',
+        authority: 'primary',
+        itemKey: 'k1',
+        title: 'FlashAttention-3',
+        url: 'https://example.com/fa3',
+        publishedAt: null,
+        summary: 'Fast kernels.',
+      },
+      {
+        sourceId: 's2',
+        sourceName: 'HN',
+        sourceKind: 'hn',
+        tier: 'triage',
+        authority: 'commentary',
+        itemKey: 'k2',
+        title: 'Discussion on FA3',
+        url: 'https://news.ycombinator.com/item?id=1',
+        publishedAt: null,
+        summary: '',
+        score: 120,
+      },
+    ];
+    const md = buildDigestMarkdownFromFeedItems(items, '2026-12-22');
+    expect(md).toContain('## VIP · Primary Sources');
+    expect(md).toContain('- [ ] [FlashAttention-3](https://example.com/fa3) — Blog');
+    expect(md).toContain('## Triage · Commentary');
+    expect(md).toContain('120 pts');
+  });
+
+  it('discovers linked lab scripts by content reference or lesson slug', () => {
+    const entries: DocFileEntry[] = [
+      makeDocEntry({ path: 'labs/attention_bench.py', name: 'attention_bench.py', size: 50, mtimeMs: 1, kind: 'other' }),
+      makeDocEntry({ path: 'labs/unrelated.py', name: 'unrelated.py', size: 50, mtimeMs: 1, kind: 'other' }),
+    ];
+    const matched = findLinkedLabScripts(entries, 'labs', 'curriculum/01-attention.md', 'Check [[labs/attention_bench.py]]');
+    expect(matched.map((e) => e.path)).toEqual(['labs/attention_bench.py']);
+  });
+
+  it('computes prereq symbols, suggested review dates, header strip visibility, and 5 quick actions', () => {
+    expect(prereqIndicator({ mastery: 3, met: true, resolvedPath: 'a.md' }).symbol).toBe('✓');
+    expect(prereqIndicator({ mastery: 2, met: true, resolvedPath: 'a.md' }).symbol).toBe('◐');
+    expect(prereqIndicator({ mastery: 0, met: false, resolvedPath: 'a.md' }).symbol).toBe('○');
+    expect(suggestedNextReviewDate(3, '2026-12-22')).toBe('2026-12-29');
+
+    const lessonFm = parseFrontmatter('---\ntype: lesson\n---\n# Intro\n');
+    const regularFm = parseFrontmatter('---\ntags: [daily]\n---\n# Daily\n');
+    expect(shouldShowLessonHeaderStrip(lessonFm, null)).toBe(true);
+    expect(shouldShowLessonHeaderStrip(regularFm, null)).toBe(false);
+
+    const actions = buildKnowledgeChatQuickActions({ activeNotePath: 'curriculum/01-attention.md' });
+    expect(actions.map((a) => a.label)).toEqual([
+      'Ingest checked',
+      'Start 20m study',
+      'Quiz me on note',
+      'File answer to wiki',
+      'Lint in worktree',
+    ]);
+    expect(actions.find((a) => a.id === 'quiz')?.prompt).toContain('curriculum/01-attention.md');
+  });
+});

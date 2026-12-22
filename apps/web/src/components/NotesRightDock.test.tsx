@@ -47,5 +47,23 @@ describe('NotesRightDock overlay mode', () => {
     expect(html).toContain('Annotations');
     expect(html).toContain('Annotations content');
     expect(html).not.toContain('Outline content');
+    expect(html).not.toContain('notes-right-dock-tab-study');
+  });
+
+  it('renders opt-in Study tab only when showStudy and renderStudy are enabled (PA-332)', () => {
+    const html = renderToStaticMarkup(
+      <NotesRightDock
+        {...baseProps}
+        showStudy
+        activeTab="study"
+        studyBadge="L2"
+        renderStudy={() => <div>Study panel content</div>}
+      />,
+    );
+    expect(html).toContain('data-testid="notes-right-dock-tab-study"');
+    expect(html).toContain('Study');
+    expect(html).toContain('L2');
+    expect(html).toContain('Study panel content');
+    expect(html).not.toContain('Outline content');
   });
 });

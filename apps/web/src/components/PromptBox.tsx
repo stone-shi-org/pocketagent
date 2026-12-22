@@ -517,6 +517,12 @@ export interface PendingQuestionPrompt {
   seq: number;
   questionId: string;
   prompt: string;
+  /**
+   * `'send'` (default, PA-215/CoderPad): immediately submits the prompt.
+   * `'prefill'` (PA-332 Knowledge Studio quick actions): populates the draft and
+   * focuses the composer so the human can review or edit before sending.
+   */
+  mode?: 'send' | 'prefill';
 }
 
 /**
@@ -1068,13 +1074,19 @@ export function PromptBox({
 
     const seq = pendingQuestionPrompt.seq;
     const rawPrompt = pendingQuestionPrompt.prompt;
+    const promptMode = pendingQuestionPrompt.mode ?? 'send';
+    onConsumePendingQuestionPromptRef.current?.(seq);
+    if (promptMode === 'prefill') {
+      setText(rawPrompt);
+      requestAnimationFrame(() => ref.current?.focus());
+      return;
+    }
     const composed = composeOutgoingPrompt(
       rawPrompt,
       noteContextForQuestionRef.current,
       LIMITS.maxInputChars,
       commandsForQuestionRef.current,
     );
-    onConsumePendingQuestionPromptRef.current?.(seq);
     void Promise.resolve(onSendForQuestionRef.current(composed.outgoing)).then((sent) => {
       if (sent) {
         if (composed.contextApplied) onPromptSentForQuestionRef.current?.();

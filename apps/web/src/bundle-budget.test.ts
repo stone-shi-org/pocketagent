@@ -34,7 +34,7 @@ describe('web bundle splitting & static icon-pack invariants', () => {
     const html = fs.readFileSync(indexHtmlPath, 'utf8');
     const preloads = [...html.matchAll(/<link\s+rel="modulepreload"[^>]*href="([^"]+)"/g)].map((m) => m[1] ?? '');
     for (const href of preloads) {
-      expect(href).not.toMatch(/\/(xterm|katex|codemirror|mermaid|icons)-/);
+      expect(href).not.toMatch(/\/(xterm|katex|codemirror|mermaid|icons|KnowledgeHubView|VaultStudyPanel)-/);
     }
 
     const entryMatch = /<script\s+type="module"[^>]*src="\/(assets\/index-[^"]+\.js)"/.exec(html);

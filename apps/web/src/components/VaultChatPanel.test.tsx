@@ -714,4 +714,54 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
     );
     expect(previewHtml).toContain('aria-label="Remove chat from list"');
   });
+
+  it('PA-332: hides Knowledge Studio quick actions by default and shows all 5 chips when knowledgeEnabled is true', () => {
+    const disabledHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(disabledHtml).not.toContain('data-testid="vault-chat-knowledge-actions"');
+    expect(disabledHtml).not.toContain('Ingest checked');
+
+    const enabledHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        knowledgeEnabled
+        activeNotePath="curriculum/track-1/01-attention.md"
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(enabledHtml).toContain('data-testid="vault-chat-knowledge-actions"');
+    expect(enabledHtml).toContain('Ingest checked');
+    expect(enabledHtml).toContain('Start 20m study');
+    expect(enabledHtml).toContain('Quiz me on note');
+    expect(enabledHtml).toContain('File answer to wiki');
+    expect(enabledHtml).toContain('Lint in worktree');
+  });
 });

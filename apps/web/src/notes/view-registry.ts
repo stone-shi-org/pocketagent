@@ -6,6 +6,7 @@ import type {
   NotebookPagePromptContext,
   NoteVaultInfo,
   VaultConfigResponse,
+  VaultWorktreeInfo,
 } from '@pocketagent/protocol';
 import type { IconName } from '../components/Icon.js';
 import type { FrontmatterProperty, ParsedFrontmatter } from './frontmatter.js';
@@ -98,6 +99,17 @@ export interface VirtualViewComponentProps {
   onVaultUpdated?: (next: NoteVaultInfo) => void;
   /** Optional callback to open the Git sync conflict resolution dialog from Vault Settings. */
   onOpenConflictDialog?: () => void;
+  /** PA-332: Optional active vault worktrees snapshot (e.g. for Knowledge Hub Health lint). */
+  worktrees?: readonly VaultWorktreeInfo[];
+  /** PA-332: Opens Vault AI Chat with a pre-filled or auto-sent prompt. */
+  onTriggerChatPrompt?: (
+    prompt: string,
+    opts?: { mode?: 'send' | 'prefill'; kind?: 'pocket' | 'coding'; cwd?: string },
+  ) => void;
+  /** PA-332: Creates/reuses a `.worktrees/wiki-lint-<date>` worktree and opens an AI lint session. */
+  onStartWorktreeLint?: (opts?: { branchName?: string; prompt?: string }) => Promise<void> | void;
+  /** PA-332: Opens `VaultWorktreeMergeDialog` for a given worktree branch. */
+  onOpenWorktreeMerge?: (branch: string) => void;
   onNavigateNote: (targetPath: string, heading?: string, opts?: { newTab?: boolean }) => void;
   onRefreshTree?: () => Promise<void>;
   onApiError: (error: unknown) => void;

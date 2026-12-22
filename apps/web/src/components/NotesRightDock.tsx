@@ -6,12 +6,13 @@ import {
 } from '../notes/outline-panel-pref.js';
 import { Icon } from './Icon.js';
 
-export type NotesRightDockTab = 'outline' | 'backlinks' | 'annotations';
+export type NotesRightDockTab = 'outline' | 'backlinks' | 'annotations' | 'study';
 
 export interface NotesRightDockProps {
   showOutline: boolean;
   showBacklinks: boolean;
   showAnnotations?: boolean;
+  showStudy?: boolean;
   activeTab: NotesRightDockTab;
   onSelectTab: (tab: NotesRightDockTab) => void;
   width: number;
@@ -19,12 +20,14 @@ export interface NotesRightDockProps {
   outlineCount: number;
   backlinksCount: number;
   annotationsCount?: number;
+  studyBadge?: string | null;
   /** Narrow desktop mode: float over the right edge of the note instead of squeezing the editor. */
   overlay?: boolean;
   onDismissOverlay?: () => void;
   renderOutline: (inTabbedDock: boolean) => JSX.Element;
   renderBacklinks: (inTabbedDock: boolean) => JSX.Element;
   renderAnnotations?: (inTabbedDock: boolean) => JSX.Element;
+  renderStudy?: (inTabbedDock: boolean) => JSX.Element;
 }
 
 /**
@@ -37,6 +40,7 @@ export function NotesRightDock({
   showOutline,
   showBacklinks,
   showAnnotations = false,
+  showStudy = false,
   activeTab,
   onSelectTab,
   width,
@@ -44,11 +48,13 @@ export function NotesRightDock({
   outlineCount,
   backlinksCount,
   annotationsCount = 0,
+  studyBadge = null,
   overlay = false,
   onDismissOverlay,
   renderOutline,
   renderBacklinks,
   renderAnnotations,
+  renderStudy,
 }: NotesRightDockProps): JSX.Element | null {
   const [resizing, setResizing] = useState(false);
   const rafRef = useRef<number | null>(null);
@@ -117,10 +123,12 @@ export function NotesRightDock({
   );
 
   const canShowAnnotations = Boolean(showAnnotations && renderAnnotations);
+  const canShowStudy = Boolean(showStudy && renderStudy);
   const openTabs: NotesRightDockTab[] = [];
   if (showOutline) openTabs.push('outline');
   if (showBacklinks) openTabs.push('backlinks');
   if (canShowAnnotations) openTabs.push('annotations');
+  if (canShowStudy) openTabs.push('study');
 
   if (openTabs.length === 0) return null;
 
@@ -208,6 +216,20 @@ export function NotesRightDock({
               <span className="project-count">{annotationsCount}</span>
             </button>
           )}
+          {canShowStudy && (
+            <button
+              type="button"
+              role="tab"
+              data-testid="notes-right-dock-tab-study"
+              aria-selected={resolvedTab === 'study'}
+              className={`notes-right-dock-tab${resolvedTab === 'study' ? ' active' : ''}`}
+              onClick={() => onSelectTab('study')}
+            >
+              <Icon name="brain" size={13} />
+              <span>Study</span>
+              {studyBadge && <span className="project-count">{studyBadge}</span>}
+            </button>
+          )}
         </div>
       )}
 
@@ -216,7 +238,9 @@ export function NotesRightDock({
           ? renderOutline(tabbed)
           : resolvedTab === 'backlinks'
             ? renderBacklinks(tabbed)
-            : renderAnnotations?.(tabbed)}
+            : resolvedTab === 'annotations'
+              ? renderAnnotations?.(tabbed)
+              : renderStudy?.(tabbed)}
       </div>
     </aside>
     </>

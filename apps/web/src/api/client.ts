@@ -318,6 +318,18 @@ import type {
   NoteAttachmentUploadResponse,
   ClipUrlRequest,
   ClipUrlResponse,
+  ScaffoldKnowledgeVaultRequest,
+  ScaffoldKnowledgeVaultResponse,
+  VaultHealthQuery,
+  VaultHealthResponse,
+  VaultLearningStatusQuery,
+  VaultLearningStatusResponse,
+  UpdateNoteMasteryRequest,
+  UpdateNoteMasteryResponse,
+  FetchVaultFeedsRequest,
+  FetchVaultFeedsResponse,
+  TestVaultFeedRequest,
+  TestVaultFeedResponse,
   NoteCaptureRequest,
   NoteCaptureResponse,
   VaultKanbanBoardsResponse,
@@ -3158,6 +3170,94 @@ export function createApiClient(endpoint: HostEndpoint) {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+
+    /**
+     * PA-327 / PA-332 (Notes Knowledge Studio): Idempotent starter folder &
+     * roadmap scaffolder (`POST /api/notes/vaults/:id/knowledge/scaffold`).
+     */
+    scaffoldKnowledgeVault: (id: string, body?: Partial<ScaffoldKnowledgeVaultRequest>) =>
+      request<ScaffoldKnowledgeVaultResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/knowledge/scaffold`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
+
+    /**
+     * PA-329 / PA-332 (Notes Knowledge Studio): Derived SQLite vault health
+     * diagnostics (`GET /api/notes/vaults/:id/health`).
+     */
+    getVaultHealth: (id: string, params?: VaultHealthQuery, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (params?.prefix) qs.set('prefix', params.prefix);
+      if (params?.staleDays !== undefined) qs.set('staleDays', String(params.staleDays));
+      if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<VaultHealthResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/health${suffix}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /**
+     * PA-329 / PA-332 (Notes Knowledge Studio): Derived learning progress,
+     * due reviews, unlocked next lessons, and optional `noteContext`
+     * (`GET /api/notes/vaults/:id/learning/status`).
+     */
+    getVaultLearningStatus: (
+      id: string,
+      params?: VaultLearningStatusQuery,
+      signal?: AbortSignal,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params?.path) qs.set('path', params.path);
+      if (params?.asOf) qs.set('asOf', params.asOf);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<VaultLearningStatusResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/learning/status${suffix}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /**
+     * PA-329 / PA-332 (Notes Knowledge Studio): Surgical YAML frontmatter
+     * mastery & review-date update (`PATCH /api/notes/vaults/:id/learning/mastery`).
+     */
+    updateNoteMastery: (id: string, body: UpdateNoteMasteryRequest) =>
+      request<UpdateNoteMasteryResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/learning/mastery`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-331 / PA-332 (Notes Knowledge Studio): Deterministic SSRF-safe feed
+     * scout over configured `knowledge.sources` (`POST /api/notes/vaults/:id/feeds/fetch`).
+     */
+    fetchVaultFeeds: (id: string, body?: FetchVaultFeedsRequest) =>
+      request<FetchVaultFeedsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/fetch`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
+
+    /**
+     * PA-331 / PA-332 (Notes Knowledge Studio): Preview up to 5 items from a
+     * candidate feed source without touching `note_feed_seen` (`POST /api/notes/vaults/:id/feeds/test`).
+     */
+    testVaultFeed: (id: string, body: TestVaultFeedRequest) =>
+      request<TestVaultFeedResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/test`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
 
     /** PA-206 (Notes v2 4): Lists Kanban boards and their lanes in a vault. */
     listKanbanBoards: (id: string) =>

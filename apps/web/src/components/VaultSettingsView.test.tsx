@@ -79,6 +79,13 @@ describe('VaultSettingsView', () => {
 
     expect(html).toContain('data-testid="vault-settings-page"');
     expect(html).toContain('Vault Settings');
+    expect(html).toContain('Wiki &amp; Learning');
+    expect(html).toContain('data-testid="vault-settings-knowledge-section"');
+    expect(html).toContain('data-testid="vault-settings-knowledge-enabled"');
+    expect(html).toContain('data-testid="vault-settings-knowledge-scaffold"');
+    expect(html).toContain('Initialize Starter Folders &amp; ML Roadmap');
+    expect(html).toContain('data-testid="vault-settings-feed-sources"');
+    expect(html).toContain('data-testid="vault-settings-knowledge-cron"');
     expect(html).toContain('Search &amp; Semantic Embeddings');
     expect(html).toContain('32 / 498 chunks embedded (6%)');
     expect(html).toContain('http://omniroute:20128/v1');

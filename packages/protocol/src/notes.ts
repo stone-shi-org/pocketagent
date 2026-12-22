@@ -48,6 +48,14 @@ import {
  */
 export const VAULT_SETTINGS_VIRTUAL_PATH = 'settings' as const;
 
+/**
+ * PA-332 (Notes Knowledge Studio, Phase 6): Virtual note path for the opt-in
+ * Knowledge Hub view (`#/notes/<vaultId>/__knowledge__`). Only shown in the
+ * sidebar and phone drawer when `.pocketagent-notes/vault.json` has
+ * `knowledge.enabled === true`.
+ */
+export const KNOWLEDGE_HUB_VIRTUAL_PATH = '__knowledge__' as const;
+
 export const ObsidianLinkStyle = z.enum(['wikilink', 'markdown']);
 export type ObsidianLinkStyle = z.infer<typeof ObsidianLinkStyle>;
 
