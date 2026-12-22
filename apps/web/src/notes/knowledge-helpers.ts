@@ -3,9 +3,14 @@ import {
   DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
   formatLocalIsoDate,
   KNOWLEDGE_STUDIO_STARTER_PROMPTS,
+  MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS,
+  MAX_MARK_FEED_SEEN_ITEMS,
+  MAX_MARK_FEED_SEEN_TITLE_CHARS,
+  MAX_MARK_FEED_SEEN_URL_CHARS,
   type DocFileEntry,
   type LearningNoteContext,
   type LearningPrereqStatus,
+  type MarkVaultFeedSeenItem,
   type NoteMasteryLevel,
   type VaultFeedItem,
   type VaultKnowledgeFolders,
@@ -453,4 +458,80 @@ export function buildWorktreeLintPrompt(
     `(fix broken [[wikilinks]], connect orphan pages, refresh stale pages in ${wikiDir}/, and update ${wikiDir}/index.md and ${wikiDir}/log.md). ` +
     'Summarize all proposed changes clearly so I can review the unified diff before merging.'
   );
+}
+
+/**
+ * PA-332: Client-side chunk size & byte budget for `POST /feeds/mark-seen`.
+ * Staying at <= 200 items and <= 256 KiB UTF-8 JSON per request keeps every
+ * chunk safely within both the server's `MAX_MARK_FEED_SEEN_ITEMS` (500) cap
+ * and Fastify's 1 MiB default body limit even for multi-byte titles/URLs.
+ */
+export const MARK_FEED_SEEN_CLIENT_CHUNK_SIZE = 200;
+export const MARK_FEED_SEEN_CLIENT_MAX_CHUNK_BYTES = 256 * 1024;
+
+function utf8ByteLength(value: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(value).byteLength;
+  }
+  return value.length * 3;
+}
+
+/**
+ * Normalizes a scouted feed item into a schema-valid `MarkVaultFeedSeenItem`:
+ * trims and caps `itemKey` (<= 512) and `title` (<= 300), and omits `url` when
+ * empty or oversized (`> MAX_MARK_FEED_SEEN_URL_CHARS`) so one long external
+ * URL never rejects a batch (`itemKey` alone uniquely deduplicates per source).
+ */
+export function prepareMarkFeedSeenItem(
+  item: Pick<VaultFeedItem, 'sourceId' | 'itemKey' | 'title' | 'url'>,
+): MarkVaultFeedSeenItem | null {
+  const sourceId = item.sourceId.trim();
+  const itemKey = item.itemKey.trim().slice(0, MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS);
+  if (!sourceId || !itemKey) return null;
+  const title = (item.title ?? '').trim().slice(0, MAX_MARK_FEED_SEEN_TITLE_CHARS);
+  const rawUrl = (item.url ?? '').trim();
+  return {
+    sourceId,
+    itemKey,
+    ...(title ? { title } : {}),
+    ...(rawUrl && rawUrl.length <= MAX_MARK_FEED_SEEN_URL_CHARS ? { url: rawUrl } : {}),
+  };
+}
+
+/**
+ * Splits scouted feed items into normalized chunks bounded by both item count
+ * (default <= 200, strictly <= `MAX_MARK_FEED_SEEN_ITEMS`) and UTF-8 JSON byte
+ * budget (default <= 256 KiB << 1 MiB default Fastify body limit).
+ */
+export function chunkMarkFeedSeenItems(
+  items: ReadonlyArray<Pick<VaultFeedItem, 'sourceId' | 'itemKey' | 'title' | 'url'>>,
+  opts?: { maxItems?: number; maxBytes?: number },
+): MarkVaultFeedSeenItem[][] {
+  const maxItems = Math.max(
+    1,
+    Math.min(opts?.maxItems ?? MARK_FEED_SEEN_CLIENT_CHUNK_SIZE, MAX_MARK_FEED_SEEN_ITEMS),
+  );
+  const maxBytes = Math.max(1024, opts?.maxBytes ?? MARK_FEED_SEEN_CLIENT_MAX_CHUNK_BYTES);
+  const chunks: MarkVaultFeedSeenItem[][] = [];
+  let current: MarkVaultFeedSeenItem[] = [];
+  // Wrapper JSON bytes: `{"items":[]}` = 12 bytes
+  let currentBytes = 12;
+
+  for (const raw of items) {
+    const normalized = prepareMarkFeedSeenItem(raw);
+    if (!normalized) continue;
+    const itemBytes = utf8ByteLength(JSON.stringify(normalized)) + 1;
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems || currentBytes + itemBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 12;
+    }
+    current.push(normalized);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }

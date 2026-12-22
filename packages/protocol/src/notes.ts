@@ -1642,8 +1642,19 @@ export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;
  * `note_feed_seen` ONLY after the UI has durably saved them to a digest file,
  * so navigating away or encountering a save error never silently discards
  * unseen feed items.
+ *
+ * Clients chunk large scout batches (e.g. <= 200 items / <= 256 KiB per call)
+ * against the server's per-request cap (`MAX_MARK_FEED_SEEN_ITEMS = 500`).
+ * `url` and `title` are optional: `itemKey` alone uniquely deduplicates per
+ * source, and oversized URLs (`> MAX_MARK_FEED_SEEN_URL_CHARS`) are stored as
+ * `''` so a single long external feed URL can never reject an entire batch.
  */
 export const MAX_MARK_FEED_SEEN_ITEMS = 500;
+export const MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS = 512;
+export const MAX_MARK_FEED_SEEN_TITLE_CHARS = 300;
+export const MAX_MARK_FEED_SEEN_URL_CHARS = 2048;
+export const MAX_MARK_FEED_SEEN_TITLE_INPUT_CHARS = 4096;
+export const MAX_MARK_FEED_SEEN_URL_INPUT_CHARS = 16_384;
 
 export const MarkVaultFeedSeenItem = z.object({
   sourceId: z
@@ -1653,9 +1664,9 @@ export const MarkVaultFeedSeenItem = z.object({
       VAULT_KNOWLEDGE_SOURCE_ID_RE,
       'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
     ),
-  itemKey: z.string().trim().min(1).max(512),
-  title: z.string().trim().max(300),
-  url: z.string().trim().min(1).max(2048),
+  itemKey: z.string().trim().min(1).max(MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS),
+  title: z.string().trim().max(MAX_MARK_FEED_SEEN_TITLE_INPUT_CHARS).optional(),
+  url: z.string().trim().max(MAX_MARK_FEED_SEEN_URL_INPUT_CHARS).optional(),
 });
 export type MarkVaultFeedSeenItem = z.infer<typeof MarkVaultFeedSeenItem>;
 

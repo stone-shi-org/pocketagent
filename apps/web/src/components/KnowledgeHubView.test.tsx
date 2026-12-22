@@ -787,4 +787,177 @@ describe('KnowledgeHubView (PA-332)', () => {
     expect(html).toContain('Learning index unavailable');
     expect(html).toContain('Health index unavailable');
   });
+
+  it('chunks >500 scouted items across multiple mark-seen requests, omits oversized URLs, and continues remaining chunks with a non-fatal warning when one chunk fails', async () => {
+    const oversizedUrl = `https://blog.example.com/huge?pad=${'x'.repeat(3_000)}`;
+    const largeItems = Array.from({ length: 550 }, (_, idx) => ({
+      sourceId: `src-${idx % 12}`,
+      sourceName: `Source ${idx % 12}`,
+      sourceKind: 'rss' as const,
+      tier: 'triage' as const,
+      authority: 'primary' as const,
+      itemKey: `k-${idx}`,
+      title: idx === 0 ? 'L'.repeat(400) : `Scout Item ${idx}`,
+      url: idx === 0 ? oversizedUrl : `https://blog.example.com/item/${idx}`,
+      publishedAt: '2026-12-22T00:00:00Z',
+      summary: 'Summary text',
+    }));
+
+    mockApi.fetchVaultFeeds.mockResolvedValue({
+      vaultId: 'vault-k1',
+      fetchedAt: 1_700_000_200_000,
+      sourcesChecked: 12,
+      markedSeen: false,
+      dedupedCount: 0,
+      items: largeItems,
+      grouped: {
+        vip: { primary: [], commentary: [] },
+        triage: { primary: largeItems, commentary: [] },
+      },
+      errors: [],
+    } satisfies FetchVaultFeedsResponse);
+
+    const props: KnowledgeHubViewProps = {
+      vaultId: 'vault-k1',
+      vault: makeVault(),
+      entries: SAMPLE_ENTRIES,
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      initialTab: 'feeds',
+      onNavigateNote: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    renderTree(props);
+    flushEffects();
+    await flushMicrotasks();
+
+    let tree = renderTree(props);
+    const runBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'knowledge-run-scout-btn');
+    await (runBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    // 1) All 3 chunks (200 + 200 + 150) succeed; oversized URL is omitted and long title is capped.
+    mockApi.createNote.mockResolvedValueOnce({
+      path: `inbox/digest-${formatLocalIsoDate()}.md`,
+      version: 'v-large-1',
+    });
+    mockApi.markVaultFeedsSeen.mockImplementation(
+      async (_vaultId: string, body: { items: Array<Record<string, unknown>> }) => ({
+        ok: true,
+        vaultId: 'vault-k1',
+        markedCount: body.items.length,
+      }),
+    );
+
+    tree = renderTree(props);
+    const saveBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'knowledge-write-digest-btn');
+    await (saveBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    expect(mockApi.markVaultFeedsSeen).toHaveBeenCalledTimes(3);
+    expect(
+      mockApi.markVaultFeedsSeen.mock.calls.map(
+        (c) => (c[1] as { items: unknown[] }).items.length,
+      ),
+    ).toEqual([200, 200, 150]);
+    const firstSentItem = (
+      mockApi.markVaultFeedsSeen.mock.calls[0]?.[1] as {
+        items: Array<{ title?: string; url?: string; itemKey: string }>;
+      }
+    ).items[0]!;
+    expect(firstSentItem.itemKey).toBe('k-0');
+    expect(firstSentItem.url).toBeUndefined();
+    expect(firstSentItem.title).toHaveLength(300);
+    const successHtml = renderToStaticMarkup(renderTree(props));
+    expect(successHtml).toContain('marked 550 items seen');
+    expect(successHtml).not.toContain('Warning:');
+
+    // 2) Partial chunk failure: chunk 2 of 3 fails -> chunk 3 STILL runs, digest stays saved, non-fatal warning displays.
+    resetHooks();
+    vi.clearAllMocks();
+    mockApi.getVaultLearningStatus.mockResolvedValue(makeLearning());
+    mockApi.getVaultHealth.mockResolvedValue(makeHealth());
+    mockApi.readNote.mockResolvedValue({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v1-sha256',
+      content: DIGEST_CONTENT,
+    });
+    mockApi.fetchVaultFeeds.mockResolvedValue({
+      vaultId: 'vault-k1',
+      fetchedAt: 1_700_000_200_000,
+      sourcesChecked: 12,
+      markedSeen: false,
+      dedupedCount: 0,
+      items: largeItems,
+      grouped: {
+        vip: { primary: [], commentary: [] },
+        triage: { primary: largeItems, commentary: [] },
+      },
+      errors: [],
+    } satisfies FetchVaultFeedsResponse);
+    mockApi.createNote.mockResolvedValueOnce({
+      path: `inbox/digest-${formatLocalIsoDate()}.md`,
+      version: 'v-partial-1',
+    });
+    let chunkCall = 0;
+    mockApi.markVaultFeedsSeen.mockImplementation(
+      async (_vaultId: string, body: { items: unknown[] }) => {
+        chunkCall++;
+        if (chunkCall === 2) {
+          throw new ApiError('Temporary SQLite busy', 503, 'db_busy');
+        }
+        return { ok: true, vaultId: 'vault-k1', markedCount: body.items.length };
+      },
+    );
+
+    renderTree(props);
+    flushEffects();
+    await flushMicrotasks();
+    tree = renderTree(props);
+    const runBtn2 = findElement(tree, (el) => el.props?.['data-testid'] === 'knowledge-run-scout-btn');
+    await (runBtn2!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    tree = renderTree(props);
+    const saveBtn2 = findElement(tree, (el) => el.props?.['data-testid'] === 'knowledge-write-digest-btn');
+    await (saveBtn2!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    // All 3 chunks were attempted despite chunk 2 failing
+    expect(mockApi.markVaultFeedsSeen).toHaveBeenCalledTimes(3);
+    const partialHtml = renderToStaticMarkup(renderTree(props));
+    expect(partialHtml).toContain('Saved digest to');
+    expect(partialHtml).toContain('350 of 550 items marked seen');
+    expect(partialHtml).toContain('Warning: 200 of 550 saved items could not be marked seen');
+    expect(partialHtml).toContain('may re-appear on the next scout run');
+  });
+
+  it('disables Run AI Lint in Worktree with a clear git-required note on non-git vaults', async () => {
+    const nonGitVault: NoteVaultInfo = { ...makeVault(), isGitRepo: false, gitBranch: null };
+    const props: KnowledgeHubViewProps = {
+      vaultId: 'vault-k1',
+      vault: nonGitVault,
+      entries: SAMPLE_ENTRIES,
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      initialTab: 'health',
+      onNavigateNote: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    renderTree(props);
+    flushEffects();
+    await flushMicrotasks();
+
+    const tree = renderTree(props);
+    const lintBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-run-worktree-lint-btn',
+    );
+    expect(lintBtn?.props?.disabled).toBe(true);
+    const html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="knowledge-worktree-lint-git-required"');
+    expect(html).toContain('requires a git-backed vault');
+  });
 });

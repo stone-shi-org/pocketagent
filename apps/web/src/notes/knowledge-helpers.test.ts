@@ -1,13 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import type { DocFileEntry, VaultFeedItem } from '@pocketagent/protocol';
+import {
+  MAX_MARK_FEED_SEEN_TITLE_CHARS,
+  MAX_MARK_FEED_SEEN_URL_CHARS,
+  type DocFileEntry,
+  type VaultFeedItem,
+} from '@pocketagent/protocol';
 import { parseFrontmatter } from './frontmatter.js';
 import {
   buildDigestMarkdownFromFeedItems,
   buildIngestDigestPrompt,
   buildKnowledgeChatQuickActions,
+  chunkMarkFeedSeenItems,
   findDigestEntries,
   findLinkedLabScripts,
+  MARK_FEED_SEEN_CLIENT_CHUNK_SIZE,
   parseDigestChecklistItems,
+  prepareMarkFeedSeenItem,
   prereqIndicator,
   shouldShowLessonHeaderStrip,
   suggestedNextReviewDate,
@@ -183,5 +191,59 @@ describe('knowledge-helpers (PA-332)', () => {
     expect(fromArray).not.toContain('evil.example');
     expect(fromArray).not.toContain('attacker.example');
     expect(fromArray).not.toContain('<<<END');
+  });
+
+  it('prepareMarkFeedSeenItem and chunkMarkFeedSeenItems split >500 items, bound chunk bytes, cap titles, and omit oversized URLs', () => {
+    const oversized = prepareMarkFeedSeenItem({
+      sourceId: 'rss-1',
+      itemKey: 'key-long',
+      title: `  ${'A'.repeat(450)}  `,
+      url: `https://example.com/post?q=${'z'.repeat(3_500)}`,
+    });
+    expect(oversized).toBeTruthy();
+    expect(oversized!.title).toHaveLength(MAX_MARK_FEED_SEEN_TITLE_CHARS);
+    expect(oversized!.url).toBeUndefined();
+
+    const normal = prepareMarkFeedSeenItem({
+      sourceId: 'rss-1',
+      itemKey: 'key-ok',
+      title: 'Normal title',
+      url: 'https://example.com/ok',
+    });
+    expect(normal).toEqual({
+      sourceId: 'rss-1',
+      itemKey: 'key-ok',
+      title: 'Normal title',
+      url: 'https://example.com/ok',
+    });
+
+    // 550 items -> 3 chunks of [200, 200, 150]
+    const many = Array.from({ length: 550 }, (_, idx) => ({
+      sourceId: `src-${idx % 12}`,
+      itemKey: `item-${idx}`,
+      title: `Item ${idx}`,
+      url: `https://example.com/item/${idx}`,
+    }));
+    const chunks = chunkMarkFeedSeenItems(many);
+    expect(chunks.map((c) => c.length)).toEqual([
+      MARK_FEED_SEEN_CLIENT_CHUNK_SIZE,
+      MARK_FEED_SEEN_CLIENT_CHUNK_SIZE,
+      150,
+    ]);
+
+    // Byte-bounded chunking splits heavy multi-byte items well under 1 MiB
+    const heavy = Array.from({ length: 100 }, (_, idx) => ({
+      sourceId: 'src-heavy',
+      itemKey: `heavy-${idx}-${'k'.repeat(400)}`,
+      title: '漢'.repeat(300),
+      url: `https://example.com/${'u'.repeat(MAX_MARK_FEED_SEEN_URL_CHARS - 25)}`,
+    }));
+    const heavyChunks = chunkMarkFeedSeenItems(heavy, { maxItems: 200, maxBytes: 64 * 1024 });
+    expect(heavyChunks.length).toBeGreaterThan(1);
+    for (const c of heavyChunks) {
+      expect(new TextEncoder().encode(JSON.stringify({ items: c })).byteLength).toBeLessThanOrEqual(
+        64 * 1024 + 4096,
+      );
+    }
   });
 });

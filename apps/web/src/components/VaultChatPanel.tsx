@@ -452,13 +452,21 @@ export function VaultChatPanel({
   );
   const handleSelectKnowledgeQuickAction = useCallback(
     (actionId: string, prompt: string) => {
-      if (actionId === 'lint' && onStartWorktreeLint) {
-        setLocalQuickPrompt(null);
-        void Promise.resolve(onStartWorktreeLint()).catch((err) => {
-          onApiError(err);
-          setListError(err instanceof ApiError ? err.message : 'Could not launch worktree lint.');
-        });
-        return;
+      if (actionId === 'lint') {
+        if (!vault.isGitRepo) {
+          setListError(
+            'Worktree lint requires a git-backed vault so changes can be reviewed before merging.',
+          );
+          return;
+        }
+        if (onStartWorktreeLint) {
+          setLocalQuickPrompt(null);
+          void Promise.resolve(onStartWorktreeLint()).catch((err) => {
+            onApiError(err);
+            setListError(err instanceof ApiError ? err.message : 'Could not launch worktree lint.');
+          });
+          return;
+        }
       }
       // Negative sequence numbers stay disjoint from parent `pendingQuestionPrompt.seq` (1, 2, ...).
       const seq = -(++localQuickPromptSeqRef.current);
@@ -470,7 +478,7 @@ export function VaultChatPanel({
         targetKind: actionId === 'lint' ? 'coding' : 'pocket',
       });
     },
-    [onStartWorktreeLint, onApiError],
+    [vault.isGitRepo, onStartWorktreeLint, onApiError],
   );
   const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set());
   const [confirmClose, setConfirmClose] = useState<{
@@ -1578,18 +1586,26 @@ export function VaultChatPanel({
           role="toolbar"
           aria-label="Knowledge Studio quick actions"
         >
-          {knowledgeQuickActions.map((action) => (
-            <button
-              key={action.id}
-              type="button"
-              className="vault-chat-knowledge-chip"
-              data-testid={`vault-chat-knowledge-chip-${action.id}`}
-              title={action.prompt}
-              onClick={() => handleSelectKnowledgeQuickAction(action.id, action.prompt)}
-            >
-              {action.label}
-            </button>
-          ))}
+          {knowledgeQuickActions.map((action) => {
+            const lintDisabled = action.id === 'lint' && !vault.isGitRepo;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                className="vault-chat-knowledge-chip"
+                data-testid={`vault-chat-knowledge-chip-${action.id}`}
+                disabled={lintDisabled}
+                title={
+                  lintDisabled
+                    ? 'Initialize git in this vault to run AI lint in a worktree.'
+                    : action.prompt
+                }
+                onClick={() => handleSelectKnowledgeQuickAction(action.id, action.prompt)}
+              >
+                {action.label}
+              </button>
+            );
+          })}
         </div>
       )}
 

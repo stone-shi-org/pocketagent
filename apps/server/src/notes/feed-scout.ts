@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import {
   MAX_FEED_TEST_ITEMS,
+  MAX_MARK_FEED_SEEN_TITLE_CHARS,
+  MAX_MARK_FEED_SEEN_URL_CHARS,
   normalizeVaultKnowledgeConfig,
   type FetchVaultFeedsRequest,
   type FetchVaultFeedsResponse,
@@ -2055,14 +2057,22 @@ export class NotesFeedScoutService {
     if (req.items.length === 0) {
       return { ok: true, vaultId, markedCount: 0 };
     }
-    const rows: NoteFeedSeenRow[] = req.items.map((item) => ({
-      vault_id: vaultId,
-      source_id: item.sourceId,
-      item_key: item.itemKey,
-      title: item.title,
-      url: item.url,
-      seen_at: seenAt,
-    }));
+    const rows: NoteFeedSeenRow[] = req.items.map((item) => {
+      const title = (item.title ?? '').trim().slice(0, MAX_MARK_FEED_SEEN_TITLE_CHARS);
+      const rawUrl = (item.url ?? '').trim();
+      // Drop oversized URLs (> MAX_MARK_FEED_SEEN_URL_CHARS) to '' rather than
+      // truncating them (which could falsely collide in `seenUrls`); `item_key`
+      // still uniquely deduplicates the item for this source.
+      const url = rawUrl.length <= MAX_MARK_FEED_SEEN_URL_CHARS ? rawUrl : '';
+      return {
+        vault_id: vaultId,
+        source_id: item.sourceId,
+        item_key: item.itemKey,
+        title,
+        url,
+        seen_at: seenAt,
+      };
+    });
     upsertNoteFeedSeen(this.db, rows, seenAt);
     this.logger?.debug?.(
       { vaultId, markedCount: rows.length },

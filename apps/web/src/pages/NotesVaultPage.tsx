@@ -6794,24 +6794,21 @@ export function NotesVaultPage({
 
   const handleStartWorktreeLint = useCallback(
     async (opts?: { branchName?: string; prompt?: string }): Promise<void> => {
+      if (!vault?.isGitRepo) return;
       const branchName = opts?.branchName || buildWorktreeLintBranchName();
       const prompt = opts?.prompt || buildWorktreeLintPrompt(branchName, knowledgeConfig.folders);
-      if (vault?.isGitRepo) {
-        const existing = worktrees.find((wt) => wt.branch === branchName);
-        const targetWorktree =
-          existing ?? (await api.createVaultWorktree(vaultId, { branchName }));
-        await loadWorktrees();
-        // PA-332: Route worktree lint strictly to a structured coding-agent
-        // session rooted at the worktree `cwd` (Pocket Agent file tools refuse
-        // `.worktrees/` paths as protected metadata).
-        handleTriggerKnowledgeChatPrompt(prompt, {
-          mode: 'prefill',
-          kind: 'coding',
-          cwd: targetWorktree.cwd,
-        });
-        return;
-      }
-      handleTriggerKnowledgeChatPrompt(prompt, { mode: 'prefill', kind: 'pocket' });
+      const existing = worktrees.find((wt) => wt.branch === branchName);
+      const targetWorktree =
+        existing ?? (await api.createVaultWorktree(vaultId, { branchName }));
+      await loadWorktrees();
+      // PA-332: Route worktree lint strictly to a structured coding-agent
+      // session rooted at the worktree `cwd` (Pocket Agent file tools refuse
+      // `.worktrees/` paths as protected metadata).
+      handleTriggerKnowledgeChatPrompt(prompt, {
+        mode: 'prefill',
+        kind: 'coding',
+        cwd: targetWorktree.cwd,
+      });
     },
     [
       api,

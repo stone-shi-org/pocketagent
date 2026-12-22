@@ -17,6 +17,7 @@ import {
   buildLessonStudyPrompt,
   buildWorktreeLintBranchName,
   buildWorktreeLintPrompt,
+  chunkMarkFeedSeenItems,
   findDigestEntries,
   masteryMeta,
   parseDigestChecklistItems,
@@ -331,36 +332,53 @@ export function KnowledgeHubView({
       }
 
       // Only mark items seen AFTER the digest note is durably written on disk.
-      let markSeenWarning: string | null = null;
+      // Send in bounded chunks (<= 200 items, <= 256 KiB) with normalized/capped
+      // fields so large multi-source scouts or a single oversized URL never fail
+      // the whole batch, and continue remaining chunks if any single chunk fails.
+      let totalToMark = 0;
+      let markedCount = 0;
+      let failedItems = 0;
+      let firstMarkError: string | null = null;
       if (!scoutResult.markedSeen) {
-        try {
-          await api.markVaultFeedsSeen(vaultId, {
-            items: scoutResult.items.map((item) => ({
-              sourceId: item.sourceId,
-              itemKey: item.itemKey,
-              title: item.title,
-              url: item.url,
-            })),
-          });
+        const chunks = chunkMarkFeedSeenItems(scoutResult.items);
+        totalToMark = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+        for (const chunk of chunks) {
+          try {
+            const markRes = await api.markVaultFeedsSeen(vaultId, { items: chunk });
+            markedCount += markRes.markedCount;
+          } catch (markErr) {
+            onApiError(markErr);
+            failedItems += chunk.length;
+            if (!firstMarkError) {
+              firstMarkError =
+                markErr instanceof ApiError
+                  ? markErr.message
+                  : 'Could not mark saved feed items as seen.';
+            }
+          }
+        }
+        if (failedItems === 0) {
           setScoutResult((prev) => (prev ? { ...prev, markedSeen: true } : prev));
-        } catch (markErr) {
-          onApiError(markErr);
-          markSeenWarning =
-            markErr instanceof ApiError
-              ? markErr.message
-              : 'Could not mark saved feed items as seen.';
         }
       }
 
       await onRefreshTree?.();
-      if (markSeenWarning) {
+      if (failedItems > 0) {
+        setScoutNotice(
+          `Saved digest to ${targetPath} (${markedCount} of ${totalToMark} ${
+            totalToMark === 1 ? 'item' : 'items'
+          } marked seen).`,
+        );
         setScoutError(
-          `Saved digest to ${targetPath}, but marking items seen failed (${markSeenWarning}).`,
+          `Warning: ${failedItems} of ${totalToMark} saved ${
+            failedItems === 1 ? 'item' : 'items'
+          } could not be marked seen (${firstMarkError}) and may re-appear on the next scout run.`,
         );
       } else {
+        const reportedMarked = markedCount || scoutResult.items.length;
         setScoutNotice(
-          `Saved digest to ${targetPath} and marked ${scoutResult.items.length} ${
-            scoutResult.items.length === 1 ? 'item' : 'items'
+          `Saved digest to ${targetPath} and marked ${reportedMarked} ${
+            reportedMarked === 1 ? 'item' : 'items'
           } seen. Switch to Today to check items and ingest.`,
         );
       }
@@ -374,6 +392,12 @@ export function KnowledgeHubView({
 
   const handleRunWorktreeLint = useCallback(async (): Promise<void> => {
     if (lintBusy) return;
+    if (!vault?.isGitRepo) {
+      setLintError(
+        'Worktree lint requires a git-backed vault so changes can be reviewed as a diff before merging.',
+      );
+      return;
+    }
     setLintBusy(true);
     setLintError(null);
     const branchName = buildWorktreeLintBranchName();
@@ -390,7 +414,7 @@ export function KnowledgeHubView({
     } finally {
       setLintBusy(false);
     }
-  }, [lintBusy, knowledge.folders, onStartWorktreeLint, onTriggerChatPrompt, onApiError]);
+  }, [lintBusy, vault?.isGitRepo, knowledge.folders, onStartWorktreeLint, onTriggerChatPrompt, onApiError]);
 
   const lintWorktrees = useMemo(
     () => worktrees.filter((wt) => wt.branch.startsWith('wiki-lint-')),
@@ -1223,20 +1247,30 @@ export function KnowledgeHubView({
                     type="button"
                     className="notes-btn small primary"
                     data-testid="knowledge-run-worktree-lint-btn"
-                    disabled={lintBusy}
+                    disabled={lintBusy || !vault?.isGitRepo}
+                    title={
+                      vault?.isGitRepo
+                        ? 'Create .worktrees/wiki-lint-<date> and open a coding-agent lint session'
+                        : 'Initialize git in this vault to run AI wiki lint in an isolated worktree.'
+                    }
                     onClick={() => void handleRunWorktreeLint()}
                   >
                     <Icon name="branch" size={13} />
-                    <span>
-                      {lintBusy
-                        ? 'Preparing worktree…'
-                        : vault?.isGitRepo
-                          ? 'Run AI Lint in Worktree'
-                          : 'Run AI Lint in Chat'}
-                    </span>
+                    <span>{lintBusy ? 'Preparing worktree…' : 'Run AI Lint in Worktree'}</span>
                   </button>
                 </div>
               </div>
+
+              {!vault?.isGitRepo && (
+                <p
+                  className="knowledge-card-sub"
+                  data-testid="knowledge-worktree-lint-git-required"
+                  style={{ marginTop: 6 }}
+                >
+                  Worktree lint requires a git-backed vault so proposed edits can be reviewed in a
+                  diff dialog before merging.
+                </p>
+              )}
 
               {lintWorktrees.length > 0 && (
                 <div className="knowledge-lint-worktrees" data-testid="knowledge-lint-worktrees">

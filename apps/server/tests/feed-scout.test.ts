@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   FetchVaultFeedsResponse,
+  MAX_MARK_FEED_SEEN_ITEMS,
+  MAX_MARK_FEED_SEEN_TITLE_CHARS,
   MarkVaultFeedsSeenResponse,
   MCP_SCOPES,
   NOTES_MCP_TOOL_NAMES,
@@ -1246,6 +1248,126 @@ describe('PA-331 feed scout service, SSRF guards, dedup, retention, routes & Poc
       payload: { items: [{ sourceId: 'rss-1', itemKey: '   ', title: 'Bad', url: 'https://example.com' }] },
     });
     expect(emptyKeyRes.statusCode).toBe(400);
+
+    // Legitimate max-size chunk (MAX_MARK_FEED_SEEN_ITEMS = 500) passes; 501 is strictly rejected (400).
+    const maxChunkItems = Array.from({ length: MAX_MARK_FEED_SEEN_ITEMS }, (_, idx) => ({
+      sourceId: 'rss-1',
+      itemKey: `bulk-item-${idx}`,
+      title: `Bulk Item ${idx}`,
+      url: `https://blog.example.com/bulk/${idx}`,
+    }));
+    const maxChunkRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { items: maxChunkItems },
+    });
+    expect(maxChunkRes.statusCode).toBe(200);
+    expect(MarkVaultFeedsSeenResponse.parse(maxChunkRes.json())).toMatchObject({
+      ok: true,
+      vaultId: vault.id,
+      markedCount: MAX_MARK_FEED_SEEN_ITEMS,
+    });
+
+    const overCapRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        items: [
+          ...maxChunkItems,
+          { sourceId: 'rss-1', itemKey: 'bulk-item-overflow', title: 'Overflow', url: 'https://blog.example.com/overflow' },
+        ],
+      },
+    });
+    expect(overCapRes.statusCode).toBe(400);
+  });
+
+  it('PA-332: POST /feeds/mark-seen tolerates oversized URLs (>2048 chars), optional url/title, and caps titles without rejecting the batch', async () => {
+    const longUrl = `https://blog.example.com/very-long-article?pad=${'x'.repeat(3_000)}`;
+    const rssWithLongUrl = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Long URL Blog</title>
+    <item>
+      <title>Post With Huge URL</title>
+      <link>${longUrl}</link>
+      <guid isPermaLink="false">long-url-guid-1</guid>
+    </item>
+    <item>
+      <title>Normal Healthy Post</title>
+      <link>https://blog.example.com/healthy-post</link>
+      <guid isPermaLink="false">healthy-guid-2</guid>
+    </item>
+  </channel>
+</rss>`;
+
+    activeApp = await createTestApp({}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+      notesFeedScoutOptions: {
+        safeFetchImpl: async (url) => makeFakeSafeResponse(url, rssWithLongUrl, { contentType: 'application/rss+xml' }),
+      },
+    });
+    const vault = await createVaultWithSources(activeApp, [
+      makeSource({ id: 'long-rss', kind: 'rss', urlOrQuery: 'https://blog.example.com/long.xml', enabled: true }),
+    ]);
+
+    const fetchedRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(fetchedRes.statusCode).toBe(200);
+    const fetched = FetchVaultFeedsResponse.parse(fetchedRes.json());
+    expect(fetched.items).toHaveLength(2);
+    expect(fetched.items[0]!.url.length).toBeGreaterThan(2048);
+
+    // Sending the raw fetched items (including the >3000-char URL), plus an item with omitted url/title and an over-long title, succeeds.
+    const markRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/mark-seen`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        items: [
+          {
+            sourceId: fetched.items[0]!.sourceId,
+            itemKey: fetched.items[0]!.itemKey,
+            title: 'T'.repeat(500),
+            url: fetched.items[0]!.url,
+          },
+          {
+            sourceId: fetched.items[1]!.sourceId,
+            itemKey: fetched.items[1]!.itemKey,
+          },
+        ],
+      },
+    });
+    expect(markRes.statusCode).toBe(200);
+    expect(MarkVaultFeedsSeenResponse.parse(markRes.json())).toMatchObject({
+      ok: true,
+      vaultId: vault.id,
+      markedCount: 2,
+    });
+
+    const storedRows = listNoteFeedSeenForVault(activeApp.db, vault.id);
+    const longRow = storedRows.find((r) => r.item_key === 'long-url-guid-1');
+    const omittedRow = storedRows.find((r) => r.item_key === 'healthy-guid-2');
+    expect(longRow?.url).toBe(''); // oversized URL dropped to '' rather than rejecting batch
+    expect(longRow?.title.length).toBe(MAX_MARK_FEED_SEEN_TITLE_CHARS);
+    expect(omittedRow?.url).toBe('');
+    expect(omittedRow?.title).toBe('');
+
+    // Subsequent fetch deduplicates BOTH items cleanly via `item_key`.
+    const afterFetchRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(afterFetchRes.statusCode).toBe(200);
+    const afterFetched = FetchVaultFeedsResponse.parse(afterFetchRes.json());
+    expect(afterFetched.items).toHaveLength(0);
+    expect(afterFetched.dedupedCount).toBe(2);
   });
 
   it('exposes Pocket Agent fetch_vault_feeds tool with nonce-fenced untrusted data, respects global & per-agent disabled tools, and works in vault-attached Cron jobs', async () => {
