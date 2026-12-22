@@ -266,13 +266,17 @@ export function formatClipExtractorLabel(extractor: ClipUrlExtractor): string {
 }
 
 /**
- * PA-330: Builds the Pocket Agent prompt used by the post-clip "Ingest in AI Chat" action.
+ * PA-330: Builds the Pocket Agent prompt used by the post-clip "Ingest in AI Chat"
+ * action. References ONLY the server-sanitized vault path (and closed-enum
+ * extractor label when provided) — never untrusted page text such as `clip.title` —
+ * so the agent reads the clipped note's title and content strictly as file data.
  */
-export function buildClipIngestPrompt(clip: Pick<ClipUrlResponse, 'path' | 'title'>): string {
-  const cleanTitle = clip.title.trim();
-  return cleanTitle
-    ? `Ingest the clipped source at \`${clip.path}\` ("${cleanTitle}") into the wiki following the Knowledge Studio workflow.`
-    : `Ingest the clipped source at \`${clip.path}\` into the wiki following the Knowledge Studio workflow.`;
+export function buildClipIngestPrompt(
+  clip: Pick<ClipUrlResponse, 'path'> & { extractor?: ClipUrlExtractor },
+): string {
+  const safePath = clip.path.replace(/[`\r\n]/g, '').trim();
+  const sourceKind = clip.extractor ? ` (${formatClipExtractorLabel(clip.extractor)})` : '';
+  return `Ingest the clipped source at \`${safePath}\`${sourceKind} into the wiki following the Knowledge Studio workflow.`;
 }
 
 /**

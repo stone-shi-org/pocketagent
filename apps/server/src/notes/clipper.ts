@@ -166,6 +166,26 @@ export interface NotesClipperServiceOptions {
   syncWaitMs?: number;
 }
 
+function trimTrailingChar(str: string, charCode: number): string {
+  let end = str.length;
+  while (end > 0 && str.charCodeAt(end - 1) === charCode) {
+    end--;
+  }
+  return end === str.length ? str : str.slice(0, end);
+}
+
+function trimBoundaryChar(str: string, charCode: number): string {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === charCode) {
+    start++;
+  }
+  while (end > start && str.charCodeAt(end - 1) === charCode) {
+    end--;
+  }
+  return start === 0 && end === str.length ? str : str.slice(start, end);
+}
+
 /**
  * Detects arXiv abstract, PDF, or HTML links and returns normalized URLs for
  * metadata lookup, PDF download, and deduplication.
@@ -181,7 +201,7 @@ export function parseArxivUrl(rawUrl: string): ArxivUrlMatch | null {
   const host = parsed.hostname.toLowerCase();
   if (!ARXIV_HOSTS.has(host)) return null;
 
-  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const cleanPath = trimTrailingChar(parsed.pathname, 47 /* '/' */);
   const prefixMatch = /^\/(abs|pdf|html)\/(.+)$/i.exec(cleanPath);
   if (!prefixMatch) return null;
 
@@ -189,7 +209,7 @@ export function parseArxivUrl(rawUrl: string): ArxivUrlMatch | null {
   if (prefixMatch[1]!.toLowerCase() === 'pdf' && candidate.toLowerCase().endsWith('.pdf')) {
     candidate = candidate.slice(0, -4);
   }
-  candidate = candidate.replace(/\/+$/, '');
+  candidate = trimTrailingChar(candidate, 47 /* '/' */);
 
   const idMatch = ARXIV_MODERN_ID_RE.exec(candidate) ?? ARXIV_LEGACY_ID_RE.exec(candidate);
   if (!idMatch) return null;
@@ -251,7 +271,7 @@ export function canonicalizeClipUrl(rawUrl: string): string {
   }
 
   if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
-    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    parsed.pathname = trimTrailingChar(parsed.pathname, 47 /* '/' */) || '/';
   }
 
   return parsed.toString();
@@ -261,15 +281,15 @@ export function canonicalizeClipUrl(rawUrl: string): string {
  * Produces a safe lowercase ASCII filename slug from a title or URL fallback.
  */
 export function slugifyClipTitle(title: string, fallbackUrl?: string): string {
-  const clean = (input: string): string =>
-    input
+  const clean = (input: string): string => {
+    const dashed = input
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, MAX_SLUG_LENGTH)
-      .replace(/-+$/g, '');
+      .replace(/[^a-z0-9]+/g, '-');
+    const trimmed = trimBoundaryChar(dashed, 45 /* '-' */).slice(0, MAX_SLUG_LENGTH);
+    return trimTrailingChar(trimmed, 45 /* '-' */);
+  };
 
   let slug = clean(title);
   if (!slug && fallbackUrl) {
@@ -295,15 +315,41 @@ function formatUtcDate(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
+function unwrapXmlCdata(text: string): string {
+  if (!text.includes('<![CDATA[')) return text;
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('<![CDATA[', pos);
+    if (start === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const contentStart = start + 9;
+    const end = text.indexOf(']]>', contentStart);
+    if (end === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, start) + text.slice(contentStart, end);
+    pos = end + 3;
+  }
+  return out;
+}
+
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return fallback;
+  return String.fromCodePoint(cp);
+}
+
 function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+  return unwrapXmlCdata(text)
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (m, dec: string) => safeFromCodePoint(Number(dec), m))
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, hex: string) => safeFromCodePoint(parseInt(hex, 16), m))
     .replace(/&amp;/g, '&');
 }
 
@@ -311,48 +357,159 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+function isXmlTagBoundaryChar(ch: number): boolean {
+  return ch === 62 /* '>' */ || ch === 47 /* '/' */ || ch === 32 /* ' ' */ || ch === 9 /* '\t' */ || ch === 10 /* '\n' */ || ch === 13 /* '\r' */;
+}
+
+/**
+ * Linear-time XML element extractor (`indexOf`-based, zero regex backtracking)
+ * safe on untrusted Atom feeds up to the 2 MiB fetch cap.
+ */
+function findXmlElement(
+  xml: string,
+  lowerXml: string,
+  tagLower: string,
+  fromIndex = 0,
+): { openTagAttrs: string; inner: string; nextPos: number } | null {
+  const openNeedle = `<${tagLower}`;
+  const closeNeedle = `</${tagLower}>`;
+  let cursor = fromIndex;
+  while (cursor < lowerXml.length) {
+    const start = lowerXml.indexOf(openNeedle, cursor);
+    if (start === -1) return null;
+    const afterName = start + openNeedle.length;
+    if (afterName >= lowerXml.length) return null;
+    if (!isXmlTagBoundaryChar(lowerXml.charCodeAt(afterName))) {
+      cursor = afterName;
+      continue;
+    }
+    const openEnd = lowerXml.indexOf('>', afterName);
+    if (openEnd === -1) return null;
+    const openTagAttrs = xml.slice(afterName, openEnd);
+    if (openEnd > afterName && lowerXml.charCodeAt(openEnd - 1) === 47 /* '/' */) {
+      return { openTagAttrs, inner: '', nextPos: openEnd + 1 };
+    }
+    const closeStart = lowerXml.indexOf(closeNeedle, openEnd + 1);
+    if (closeStart === -1) return null;
+    return {
+      openTagAttrs,
+      inner: xml.slice(openEnd + 1, closeStart),
+      nextPos: closeStart + closeNeedle.length,
+    };
+  }
+  return null;
+}
+
+function extractXmlAttr(openTagAttrs: string, attrName: string): string | null {
+  const lower = openTagAttrs.toLowerCase();
+  const needle = `${attrName.toLowerCase()}=`;
+  let pos = 0;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx === -1) return null;
+    if (idx > 0 && !isXmlTagBoundaryChar(lower.charCodeAt(idx - 1))) {
+      pos = idx + needle.length;
+      continue;
+    }
+    const quoteIdx = idx + needle.length;
+    if (quoteIdx >= openTagAttrs.length) return null;
+    const quote = openTagAttrs.charAt(quoteIdx);
+    if (quote !== '"' && quote !== "'") {
+      pos = quoteIdx;
+      continue;
+    }
+    const endQuote = openTagAttrs.indexOf(quote, quoteIdx + 1);
+    if (endQuote === -1) return null;
+    return openTagAttrs.slice(quoteIdx + 1, endQuote);
+  }
+  return null;
+}
+
 /**
  * Parses an arXiv Atom query response (`export.arxiv.org/api/query?id_list=...`)
  * for title, authors, abstract, published date, and primary category.
  */
 export function parseArxivAtomMetadata(xml: string): ArxivMetadata | null {
-  const entryMatch = /<entry\b[^>]*>([\s\S]*?)<\/entry>/i.exec(xml);
-  if (!entryMatch) return null;
-  const entry = entryMatch[1]!;
+  const lowerXml = xml.toLowerCase();
+  const entryEl = findXmlElement(xml, lowerXml, 'entry', 0);
+  if (!entryEl) return null;
+  const entry = entryEl.inner;
+  const lowerEntry = entry.toLowerCase();
 
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(entry);
-  const title = titleMatch ? collapseWhitespace(decodeXmlEntities(titleMatch[1]!)) : '';
+  const titleEl = findXmlElement(entry, lowerEntry, 'title', 0);
+  const title = titleEl ? collapseWhitespace(decodeXmlEntities(titleEl.inner)) : '';
   if (!title) return null;
 
-  const summaryMatch = /<summary\b[^>]*>([\s\S]*?)<\/summary>/i.exec(entry);
-  const abstract = summaryMatch ? collapseWhitespace(decodeXmlEntities(summaryMatch[1]!)) : '';
+  const summaryEl = findXmlElement(entry, lowerEntry, 'summary', 0);
+  const abstract = summaryEl ? collapseWhitespace(decodeXmlEntities(summaryEl.inner)) : '';
 
   const authors: string[] = [];
-  const authorRe = /<author\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)<\/name>[\s\S]*?<\/author>/gi;
-  let authorMatch: RegExpExecArray | null;
-  while ((authorMatch = authorRe.exec(entry)) !== null) {
-    const name = collapseWhitespace(decodeXmlEntities(authorMatch[1]!));
-    if (name) authors.push(name);
+  let authorCursor = 0;
+  while (authorCursor < lowerEntry.length) {
+    const authorEl = findXmlElement(entry, lowerEntry, 'author', authorCursor);
+    if (!authorEl) break;
+    authorCursor = authorEl.nextPos;
+    const nameEl = findXmlElement(authorEl.inner, authorEl.inner.toLowerCase(), 'name', 0);
+    if (nameEl) {
+      const name = collapseWhitespace(decodeXmlEntities(nameEl.inner));
+      if (name) authors.push(name);
+    }
   }
 
-  const publishedMatch = /<published\b[^>]*>([\s\S]*?)<\/published>/i.exec(entry);
-  const published = publishedMatch
-    ? collapseWhitespace(decodeXmlEntities(publishedMatch[1]!)).slice(0, 10) || null
+  const publishedEl = findXmlElement(entry, lowerEntry, 'published', 0);
+  const published = publishedEl
+    ? collapseWhitespace(decodeXmlEntities(publishedEl.inner)).slice(0, 10) || null
     : null;
 
-  const catMatch = /<arxiv:primary_category\b[^>]*term="([^"]+)"/i.exec(entry);
-  const primaryCategory = catMatch ? decodeXmlEntities(catMatch[1]!).trim() || null : null;
+  const catEl = findXmlElement(entry, lowerEntry, 'arxiv:primary_category', 0);
+  const catTerm = catEl ? extractXmlAttr(catEl.openTagAttrs, 'term') : null;
+  const primaryCategory = catTerm ? decodeXmlEntities(catTerm).trim() || null : null;
 
   return { title, authors, abstract, published, primaryCategory };
 }
 
-function normalizeExtractedText(raw: string): string {
-  const normalized = raw
-    .replace(/\r\n?/g, '\n')
-    .replace(/\f/g, '\n\n---\n\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+/**
+ * Linear-time normalization for untrusted extracted text (plain text, Markdown,
+ * PDF text, Firecrawl output, and Turndown output): normalizes line endings and
+ * form feeds, strips trailing spaces/tabs per line, collapses 3+ blank lines,
+ * trims leading/trailing whitespace, and enforces `MAX_CLIP_BODY_CHARS`.
+ */
+export function normalizeExtractedText(raw: string): string {
+  const withLf = raw.replace(/\r\n?/g, '\n').replace(/\f/g, '\n\n---\n\n');
+  const rawLines = withLf.split('\n');
+  const outLines: string[] = [];
+  let blankRun = 0;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+    let end = line.length;
+    while (end > 0) {
+      const ch = line.charCodeAt(end - 1);
+      if (ch === 32 /* ' ' */ || ch === 9 /* '\t' */) {
+        end--;
+      } else {
+        break;
+      }
+    }
+    const trimmedLine = end === line.length ? line : line.slice(0, end);
+    if (trimmedLine.length === 0) {
+      if (outLines.length === 0) continue;
+      blankRun++;
+      if (blankRun <= 1) {
+        outLines.push('');
+      }
+    } else {
+      blankRun = 0;
+      outLines.push(trimmedLine);
+    }
+  }
+
+  while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
+    outLines.pop();
+  }
+  if (outLines.length === 0) return '';
+
+  const normalized = outLines.join('\n').trim();
   if (normalized.length > MAX_CLIP_BODY_CHARS) {
     return `${normalized.slice(0, MAX_CLIP_BODY_CHARS).trimEnd()}\n\n*[Clipped content truncated at ${MAX_CLIP_BODY_CHARS.toLocaleString('en-US')} characters]*`;
   }
@@ -382,9 +539,31 @@ function deriveTitleFallbackFromUrl(urlStr: string): string {
   }
 }
 
-function extractFirstHeading(markdown: string): string | null {
-  const match = /^\s*#\s+(.+)$/m.exec(markdown);
-  return match ? match[1]!.trim() : null;
+export function extractFirstHeading(markdown: string): string | null {
+  let pos = 0;
+  const len = markdown.length;
+  while (pos < len) {
+    const nl = markdown.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    let i = pos;
+    while (i < lineEnd && (markdown.charCodeAt(i) === 32 || markdown.charCodeAt(i) === 9)) {
+      i++;
+    }
+    if (i < lineEnd && markdown.charCodeAt(i) === 35 /* '#' */) {
+      let j = i + 1;
+      const spaceStart = j;
+      while (j < lineEnd && (markdown.charCodeAt(j) === 32 || markdown.charCodeAt(j) === 9)) {
+        j++;
+      }
+      if (j > spaceStart && j < lineEnd) {
+        const heading = markdown.slice(j, lineEnd).trim();
+        if (heading) return heading;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return null;
 }
 
 interface DomElementLike {
@@ -421,7 +600,7 @@ function createTurndown(): TurndownService {
       const className = codeEl.getAttribute?.('class') ?? '';
       const langMatch = /(?:^|\s)(?:language|lang)-([a-zA-Z0-9_+#.-]+)/.exec(className);
       const lang = langMatch ? langMatch[1] : '';
-      const rawCode = (codeEl.textContent ?? '').replace(/^\n+|\n+$/g, '');
+      const rawCode = trimBoundaryChar(codeEl.textContent ?? '', 10 /* '\n' */);
       const fence = rawCode.includes('```') ? '~~~~' : '```';
       return `\n\n${fence}${lang}\n${rawCode}\n${fence}\n\n`;
     },
@@ -697,7 +876,7 @@ export function buildClippedMarkdown(params: {
 
   const sections: string[] = [fmLines.join('\n')];
   const bodyTrimmed = params.bodyMarkdown.trim();
-  const bodyStartsWithH1 = /^#\s+\S/.test(bodyTrimmed);
+  const bodyStartsWithH1 = /^#[ \t]+\S/.test(bodyTrimmed);
   if (!bodyStartsWithH1) {
     sections.push(`# ${params.title}`);
   }

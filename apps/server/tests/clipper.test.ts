@@ -14,7 +14,9 @@ import { isAllowedProvisionRoute } from '../src/mcp-server/tools.js';
 import type { InternalApiClient } from '../src/mcp-server/internal-api.js';
 import {
   canonicalizeClipUrl,
+  extractFirstHeading,
   extractHtmlToMarkdown,
+  normalizeExtractedText,
   parseArxivAtomMetadata,
   parseArxivUrl,
   slugifyClipTitle,
@@ -182,6 +184,34 @@ describe('PA-330 URL canonicalization, arXiv parser, HTML extraction, and slug h
     expect(out.markdown).toContain('| Engine | Throughput |');
     expect(out.markdown).not.toContain('__SECRET_SCRIPT_MARKER__');
     expect(out.markdown).not.toContain('color: red');
+  });
+
+  it('handles adversarial 2 MiB whitespace, heading, slug, and malformed XML inputs in linear time (anti-ReDoS)', () => {
+    const twoMib = 2 * 1024 * 1024;
+    const spacesNoNewline = ' '.repeat(twoMib);
+    const tabsNoNewline = '\t'.repeat(twoMib);
+    const prefixPlusSpaces = `hello${' '.repeat(twoMib)}`;
+    const trailingLines = 'line1   \t \r\n\r\n\r\n\r\nline2\t\t\n\fline3  ';
+
+    const t0 = performance.now();
+    expect(normalizeExtractedText(spacesNoNewline)).toBe('');
+    expect(normalizeExtractedText(tabsNoNewline)).toBe('');
+    expect(normalizeExtractedText(prefixPlusSpaces)).toBe('hello');
+    expect(normalizeExtractedText(trailingLines)).toBe('line1\n\nline2\n\n---\n\nline3');
+
+    // Adversarial newline+space alternation for `extractFirstHeading` (previously quadratic with `/^\s*#\s+(.+)$/m`).
+    expect(extractFirstHeading('\n '.repeat(250_000))).toBeNull();
+    expect(extractFirstHeading('   # Valid Heading\r\nbody')).toBe('Valid Heading');
+
+    // Adversarial long dash run for `slugifyClipTitle`.
+    expect(slugifyClipTitle(`${'-'.repeat(200_000)}a`)).toBe('a');
+
+    // Adversarial unclosed XML / CDATA tags for `parseArxivAtomMetadata`.
+    expect(parseArxivAtomMetadata('<entry><author>'.repeat(50_000))).toBeNull();
+    expect(parseArxivAtomMetadata(`<entry><title>${'<![CDATA['.repeat(50_000)}</title></entry>`)?.title).toBeTruthy();
+
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1_000);
   });
 });
 
