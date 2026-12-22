@@ -161,6 +161,8 @@ describe('PLANNER_TOOLS catalog', () => {
         'desktop_ui_tree',
         'check_back_in',
         'doc_read',
+        // PA-331: deterministic Knowledge Studio feed scout tool (outbound read + derived seen cache).
+        'fetch_vault_feeds',
         'find_files',
         'get_backlinks',
         // PA-329: read-only Knowledge Studio vault health & learning progress tools.

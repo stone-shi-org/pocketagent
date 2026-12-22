@@ -15,6 +15,7 @@ import {
   DeleteNoteAnnotationRequest,
   DetectNotebookDatesRequest,
   DiscardVaultWorktreeRequest,
+  FetchVaultFeedsRequest,
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_INK_NOTEBOOK_PDF_BYTES,
@@ -37,6 +38,7 @@ import {
   SetNoteFileIconRequest,
   SetNotePinRequest,
   SetNoteStarRequest,
+  TestVaultFeedRequest,
   ToggleNoteTaskRequest,
   ToggleNotebookFlagRequest,
   UndoVaultChangeRequest,
@@ -76,6 +78,7 @@ import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { ClipperError } from '../notes/clipper.js';
+import { FeedScoutError } from '../notes/feed-scout.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -161,6 +164,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof ClipperError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof FeedScoutError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -626,6 +637,51 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     try {
       const result = await app.pocket.notesClipper.clipUrlToVault(id, parsed.data);
       return noStore(reply).code(result.deduplicated ? 200 : 201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed
+   * scout over enabled sources configured in `.pocketagent-notes/vault.json`.
+   * Restricted strictly to browser cookie sessions (+ CSRF) and bound Hub
+   * credentials (`pah_`) — refused on `/mcp`, `pam_`/`pan_`/`pax_`/`phm_`,
+   * in-process MCP principals, and `isAllowedProvisionRoute`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/fetch', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed scouting')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = FetchVaultFeedsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesFeedScout.fetchVaultFeeds(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-331 (Notes Knowledge Studio, Phase 5): Preview up to 5 items from a
+   * single candidate source configuration WITHOUT mutating `note_feed_seen`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/test', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed testing')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = TestVaultFeedRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesFeedScout.testVaultFeed(id, parsed.data);
+      return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
     }

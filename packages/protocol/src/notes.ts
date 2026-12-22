@@ -6,7 +6,17 @@ import { ObsidianExcalidrawConfig } from './notes-excalidraw.js';
 import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { VaultNoteAutocompleteOverride } from './note-complete.js';
 import { VaultNoteDictationCleanupOverride } from './note-dictation-cleanup.js';
-import { validateVaultKnowledgeFolderPath } from './notes-config.js';
+import {
+  MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH,
+  MAX_VAULT_KNOWLEDGE_SOURCES,
+  VAULT_KNOWLEDGE_SOURCE_ID_RE,
+  VaultKnowledgeSource,
+  VaultKnowledgeSourceAuthority,
+  VaultKnowledgeSourceKind,
+  VaultKnowledgeSourceTier,
+  validateKnowledgeSourceUrlOrQuery,
+  validateVaultKnowledgeFolderPath,
+} from './notes-config.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -1484,3 +1494,137 @@ export const UpdateNoteMasteryResponse = z.object({
   syncStatus: VaultSyncStatus.optional(),
 });
 export type UpdateNoteMasteryResponse = z.infer<typeof UpdateNoteMasteryResponse>;
+
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Deterministic feed scout engine
+ * DTOs (`POST /api/notes/vaults/:id/feeds/fetch` and
+ * `POST /api/notes/vaults/:id/feeds/test`).
+ */
+export const MAX_FEED_SCOUT_SINCE_HOURS = 24 * 90; // 90 days (matches note_feed_seen retention)
+export const MAX_FEED_TEST_ITEMS = 5;
+
+export const FetchVaultFeedsRequest = z.object({
+  /** Optional subset of source IDs from `vault.json` `knowledge.sources` (defaults to all enabled sources). */
+  sourceIds: z
+    .array(z.string().trim().min(1).max(120))
+    .max(MAX_VAULT_KNOWLEDGE_SOURCES)
+    .optional(),
+  /** Record newly returned items in `note_feed_seen` (default `true`). Pass `false` to preview without writing. */
+  markSeen: z.boolean().optional(),
+  /** Optional recency window in hours; items with a known `publishedAt` older than `now - sinceHours` are skipped. */
+  sinceHours: z.number().finite().positive().max(MAX_FEED_SCOUT_SINCE_HOURS).optional(),
+});
+export type FetchVaultFeedsRequest = z.infer<typeof FetchVaultFeedsRequest>;
+
+export const VaultFeedItem = z.object({
+  sourceId: z.string(),
+  sourceName: z.string(),
+  sourceKind: VaultKnowledgeSourceKind,
+  tier: VaultKnowledgeSourceTier,
+  authority: VaultKnowledgeSourceAuthority,
+  /** Stable deduplication key within the source (guid/id, canonical arXiv ID, HF paper ID, HN objectID, or canonical URL). */
+  itemKey: z.string(),
+  title: z.string(),
+  /** Canonicalized item URL (used for linking and cross-dedup against clipped notes). */
+  url: z.string(),
+  /** Optional PDF URL (e.g. arXiv `https://arxiv.org/pdf/<id>.pdf`). */
+  pdfUrl: z.string().nullable().optional(),
+  /** Optional canonical arXiv identifier (e.g. `2501.12345`). */
+  arxivId: z.string().nullable().optional(),
+  /** Optional author list (arXiv authors, RSS author/dc:creator, HN author). */
+  authors: z.array(z.string()).optional(),
+  /** Optional ISO-8601 UTC publication/update timestamp when present in the feed. */
+  publishedAt: z.string().nullable(),
+  /** Plain-text sanitized excerpt/abstract (bounded length). */
+  summary: z.string(),
+  /** Optional engagement score (HF Daily Papers upvotes, HN points). */
+  score: z.number().int().nonnegative().nullable().optional(),
+  /** Optional comment count (e.g. HN `num_comments`, HF `numComments`). */
+  commentCount: z.number().int().nonnegative().nullable().optional(),
+  /** Optional discussion URL (e.g. HN `https://news.ycombinator.com/item?id=...` or HF paper page). */
+  discussionUrl: z.string().nullable().optional(),
+});
+export type VaultFeedItem = z.infer<typeof VaultFeedItem>;
+
+export const VaultFeedSourceError = z.object({
+  sourceId: z.string(),
+  sourceName: z.string().optional(),
+  sourceKind: VaultKnowledgeSourceKind.optional(),
+  error: z.string(),
+});
+export type VaultFeedSourceError = z.infer<typeof VaultFeedSourceError>;
+
+export const VaultFeedGroupedItems = z.object({
+  vip: z.object({
+    primary: z.array(VaultFeedItem),
+    commentary: z.array(VaultFeedItem),
+  }),
+  triage: z.object({
+    primary: z.array(VaultFeedItem),
+    commentary: z.array(VaultFeedItem),
+  }),
+});
+export type VaultFeedGroupedItems = z.infer<typeof VaultFeedGroupedItems>;
+
+export const FetchVaultFeedsResponse = z.object({
+  vaultId: z.string(),
+  fetchedAt: z.number().int(),
+  sourcesChecked: z.number().int().nonnegative(),
+  markedSeen: z.boolean(),
+  dedupedCount: z.number().int().nonnegative(),
+  items: z.array(VaultFeedItem),
+  grouped: VaultFeedGroupedItems,
+  errors: z.array(VaultFeedSourceError),
+});
+export type FetchVaultFeedsResponse = z.infer<typeof FetchVaultFeedsResponse>;
+
+export const TestVaultFeedSource = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .regex(
+        VAULT_KNOWLEDGE_SOURCE_ID_RE,
+        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+      )
+      .default('preview'),
+    name: z.string().trim().min(1).max(160).default('Preview Source'),
+    kind: VaultKnowledgeSourceKind,
+    urlOrQuery: z.string().trim().min(1).max(2048),
+    tier: VaultKnowledgeSourceTier.default('triage'),
+    authority: VaultKnowledgeSourceAuthority.optional(),
+    maxItemsPerFetch: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
+      .default(MAX_FEED_TEST_ITEMS),
+    enabled: z.boolean().default(true),
+  })
+  .superRefine((src, ctx) => {
+    const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.error,
+        path: ['urlOrQuery'],
+      });
+    }
+  });
+export type TestVaultFeedSource = z.infer<typeof TestVaultFeedSource>;
+
+export const TestVaultFeedRequest = z.object({
+  source: TestVaultFeedSource,
+  sinceHours: z.number().finite().positive().max(MAX_FEED_SCOUT_SINCE_HOURS).optional(),
+});
+export type TestVaultFeedRequest = z.infer<typeof TestVaultFeedRequest>;
+
+export const TestVaultFeedResponse = z.object({
+  ok: z.boolean(),
+  vaultId: z.string(),
+  fetchedAt: z.number().int(),
+  source: VaultKnowledgeSource,
+  items: z.array(VaultFeedItem),
+  error: z.string().nullable(),
+});
+export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;

@@ -695,6 +695,32 @@ export const NOTE_CAPTURES_DDL = `
     ON note_captures (created_at);
 `;
 
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Derived feed scout deduplication
+ * ledger per Notes vault. Strictly derived cache inside SQLite — cascade-deletes
+ * when a vault is removed, and enforces bounded retention (90 days max age,
+ * 5,000 rows max per vault) on insert, boot, and periodic sweep.
+ */
+export const NOTE_FEED_SEEN_DDL = `
+  CREATE TABLE IF NOT EXISTS note_feed_seen (
+    vault_id  TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    item_key  TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    url       TEXT NOT NULL DEFAULT '',
+    seen_at   INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, source_id, item_key),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_vault_seen
+    ON note_feed_seen (vault_id, seen_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_seen_at
+    ON note_feed_seen (seen_at);
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_vault_url
+    ON note_feed_seen (vault_id, url)
+    WHERE url != '';
+`;
+
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -2877,6 +2903,9 @@ export const MIGRATIONS: readonly string[] = [
   // PA-329 (Notes Knowledge Studio, Phase 3): Derived wiki & learning
   // frontmatter index (`note_knowledge_meta`), strictly rebuildable from disk.
   NOTE_KNOWLEDGE_META_DDL,
+  // PA-331 (Notes Knowledge Studio, Phase 5): Derived feed scout deduplication
+  // ledger (`note_feed_seen`), bounded to 90 days / 5,000 rows per vault.
+  NOTE_FEED_SEEN_DDL,
 ];
 
 /**
@@ -3628,6 +3657,11 @@ export function openDatabase(databasePath: string): Db {
   // Prune expired or over-cap `note_captures` rows on boot so vaults that stop
   // capturing do not retain capture text / template prefixes past 7 days.
   pruneNoteCaptures(db);
+  // PA-331 (Notes Knowledge Studio, Phase 5), same positional-migration hazard:
+  // ensure derived `note_feed_seen` table and indexes exist, and prune expired /
+  // over-cap rows on boot.
+  db.exec(NOTE_FEED_SEEN_DDL);
+  pruneNoteFeedSeen(db);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -6282,6 +6316,119 @@ export function listDailyNoteCapturesForPath(
         LIMIT ?`,
     )
     .all(vaultId, relPath, limit) as NoteCaptureRow[];
+}
+
+export interface NoteFeedSeenRow {
+  vault_id: string;
+  source_id: string;
+  item_key: string;
+  title: string;
+  url: string;
+  seen_at: number;
+}
+
+export const NOTE_FEED_SEEN_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+export const NOTE_FEED_SEEN_MAX_PER_VAULT = 5_000;
+
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Enforces the bounded retention
+ * window on `note_feed_seen` (90 days max age and 5,000 rows max per vault)
+ * on insert, on database open (boot), and periodically during sweeps.
+ */
+export function pruneNoteFeedSeen(db: Db, now = Date.now(), vaultId?: string): number {
+  const cutoff = now - NOTE_FEED_SEEN_RETENTION_MS;
+  if (vaultId !== undefined) {
+    const info = db
+      .prepare(
+        `DELETE FROM note_feed_seen
+          WHERE vault_id = ?
+            AND (
+              seen_at < ?
+              OR rowid NOT IN (
+                SELECT rowid FROM note_feed_seen
+                 WHERE vault_id = ?
+                 ORDER BY seen_at DESC, rowid DESC
+                 LIMIT ?
+              )
+            )`,
+      )
+      .run(vaultId, cutoff, vaultId, NOTE_FEED_SEEN_MAX_PER_VAULT);
+    return info.changes;
+  }
+
+  let deleted = db
+    .prepare('DELETE FROM note_feed_seen WHERE seen_at < ?')
+    .run(cutoff).changes;
+
+  const overCapVaults = db
+    .prepare(
+      `SELECT vault_id FROM note_feed_seen
+        GROUP BY vault_id
+       HAVING COUNT(*) > ?`,
+    )
+    .all(NOTE_FEED_SEEN_MAX_PER_VAULT) as Array<{ vault_id: string }>;
+  for (const row of overCapVaults) {
+    deleted += db
+      .prepare(
+        `DELETE FROM note_feed_seen
+          WHERE vault_id = ?
+            AND rowid NOT IN (
+              SELECT rowid FROM note_feed_seen
+               WHERE vault_id = ?
+               ORDER BY seen_at DESC, rowid DESC
+               LIMIT ?
+            )`,
+      )
+      .run(row.vault_id, row.vault_id, NOTE_FEED_SEEN_MAX_PER_VAULT).changes;
+  }
+  return deleted;
+}
+
+export function upsertNoteFeedSeen(
+  db: Db,
+  rows: readonly NoteFeedSeenRow[],
+  now?: number,
+): number {
+  if (rows.length === 0) return 0;
+  const stmt = db.prepare(
+    `INSERT INTO note_feed_seen (
+      vault_id, source_id, item_key, title, url, seen_at
+    ) VALUES (
+      @vault_id, @source_id, @item_key, @title, @url, @seen_at
+    )
+    ON CONFLICT (vault_id, source_id, item_key) DO UPDATE SET
+      title = excluded.title,
+      url = excluded.url,
+      seen_at = excluded.seen_at`,
+  );
+  const runBatch = db.transaction((batch: readonly NoteFeedSeenRow[]) => {
+    const maxSeenByVault = new Map<string, number>();
+    let upserted = 0;
+    for (const row of batch) {
+      stmt.run(row);
+      upserted++;
+      const prev = maxSeenByVault.get(row.vault_id);
+      if (prev === undefined || row.seen_at > prev) {
+        maxSeenByVault.set(row.vault_id, row.seen_at);
+      }
+    }
+    for (const [vaultId, maxSeenAt] of maxSeenByVault.entries()) {
+      pruneNoteFeedSeen(db, now ?? maxSeenAt, vaultId);
+    }
+    return upserted;
+  });
+  return runBatch(rows);
+}
+
+export function listNoteFeedSeenForVault(db: Db, vaultId: string): NoteFeedSeenRow[] {
+  return db
+    .prepare(
+      `SELECT vault_id, source_id, item_key, title, url, seen_at
+         FROM note_feed_seen
+        WHERE vault_id = ?
+        ORDER BY seen_at DESC, rowid DESC`,
+    )
+    .all(vaultId) as NoteFeedSeenRow[];
 }
 
 // ---- PA-199: Durable turns, mailbox, timers, watches & session continuation ----

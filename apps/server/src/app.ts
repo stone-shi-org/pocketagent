@@ -79,6 +79,7 @@ import {
   deleteWorkspace,
   insertWorkspace,
   openDatabase,
+  pruneNoteFeedSeen,
   purgeExpiredAuthSessions,
   readSessionMcpTokens,
   readSetting,
@@ -183,6 +184,7 @@ import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
+import { NotesFeedScoutService, type NotesFeedScoutServiceOptions } from './notes/feed-scout.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -360,6 +362,13 @@ export interface BuildAppOptions {
       | 'fetchTimeoutMs'
       | 'syncWaitMs'
       | 'now'
+    >
+  >;
+  /** PA-331: optional test seams for feed scout (safeFetch, DNS, timeout, concurrency, clock). */
+  notesFeedScoutOptions?: Partial<
+    Pick<
+      NotesFeedScoutServiceOptions,
+      'safeFetchImpl' | 'dnsLookup' | 'fetchTimeoutMs' | 'maxConcurrency' | 'now'
     >
   >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
@@ -633,6 +642,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         if (nowMs - lastAutocompletePruneAt >= 60 * 60 * 1000) {
           lastAutocompletePruneAt = nowMs;
           autocompleteMetrics.prune(nowMs);
+          pruneNoteFeedSeen(db, nowMs);
         }
       } catch (err) {
         app.log.warn({ errCode: errorCodeOf(err) }, 'session expiry sweep failed');
@@ -1044,6 +1054,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...(options.notesClipperOptions ?? {}),
   });
+  const notesFeedScout = new NotesFeedScoutService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+    ...(options.notesFeedScoutOptions ?? {}),
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1158,6 +1175,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     noteAnnotations,
     notesInkNotebooks,
     notesVaultConfig,
+    notesFeedScout,
     clipart,
     clipartGenerate,
     sessions,
@@ -1597,6 +1615,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesVaultConfig,
     notesKnowledgeScaffold,
     notesClipper,
+    notesFeedScout,
     notesIcons,
     notesTasks,
     notesCalendar,

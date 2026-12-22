@@ -465,7 +465,11 @@ describe('the tool catalog', () => {
       expect(tool!.destructive).not.toBe(true);
     }
 
-    // PA-192 / PA-193 / PA-284 / PA-329: `provision_request` must never allow mutating notes, annotations, learning mastery, or doc-workspaces either.
+    // PA-331: `fetch_vault_feeds` performs outbound HTTP fetches and MUST stay off `/mcp`.
+    expect(NOTES_MCP_TOOL_NAMES).not.toContain('fetch_vault_feeds');
+    expect(MCP_TOOLS.some((item) => item.name === 'fetch_vault_feeds')).toBe(false);
+
+    // PA-192 / PA-193 / PA-284 / PA-329 / PA-331: `provision_request` must never allow mutating notes, annotations, learning mastery, feed scout routes, or doc-workspaces either.
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
       const m = method === 'PUT' ? 'POST' : method;
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults')).toBe(false);
@@ -478,6 +482,8 @@ describe('the tool catalog', () => {
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/changes/c1/undo')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/capture')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/clip')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/feeds/fetch')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/feeds/test')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/knowledge/scaffold')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/learning/mastery')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/voice/transcribe')).toBe(false);
