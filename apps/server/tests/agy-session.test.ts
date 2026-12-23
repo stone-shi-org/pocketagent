@@ -568,6 +568,10 @@ describe('AgySession (ACP)', () => {
       }),
     );
     await expect(hung.start()).rejects.toThrow(/Timed out waiting for agy ACP initialize/);
+    expect(hung.status).toBe('error');
+    expect(hung.isAlive()).toBe(false);
+    expect(hung.endedAt).not.toBeNull();
+    expect(hung.startError).toMatch(/Timed out waiting for agy ACP initialize/);
     const hangPid = Number(fs.readFileSync(hangPidFile, 'utf8').trim());
     await waitFor(() => {
       try {
@@ -589,6 +593,10 @@ describe('AgySession (ACP)', () => {
       }),
     );
     await expect(failed.start()).rejects.toThrow(/simulated session\/new failure/);
+    expect(failed.status).toBe('error');
+    expect(failed.isAlive()).toBe(false);
+    expect(failed.endedAt).not.toBeNull();
+    expect(failed.startError).toMatch(/simulated session\/new failure/);
     const failPid = Number(fs.readFileSync(failPidFile, 'utf8').trim());
     await waitFor(() => {
       try {
@@ -598,6 +606,27 @@ describe('AgySession (ACP)', () => {
         return true;
       }
     });
+
+    // Terminating while handshake is in flight preserves `'killed'` rather than
+    // overwriting it with `'error'`.
+    const killPidFile = path.join(dir, 'kill.pid');
+    const killed = new AgySession(
+      makeSpec({
+        handshakeTimeoutMs: 5_000,
+        env: {
+          ...(process.env as Record<string, string>),
+          AGY_FIXTURE_HANG_INIT: '1',
+          AGY_FIXTURE_PID_FILE: killPidFile,
+        },
+      }),
+    );
+    const startPromise = killed.start();
+    await waitFor(() => fs.existsSync(killPidFile) && fs.readFileSync(killPidFile, 'utf8').trim().length > 0);
+    killed.terminate(200);
+    await expect(startPromise).rejects.toThrow(/Session terminated/);
+    expect(killed.status).toBe('killed');
+    expect(killed.isAlive()).toBe(false);
+    expect(killed.endedAt).not.toBeNull();
   });
 
   it('emits settingsAutoApproveNotice at start() when provided', async () => {

@@ -1019,6 +1019,141 @@ describe.skipIf(!REAL_HOLDER_BIN)('Session holder phase 3: opencode, codex, pi, 
     }
   });
 
+  it('agy: failed startup never leaves a stuck starting row or resurrectable holder process, and an exited held agy process transitions to terminal on reattach', async () => {
+    const holder = await startRealHolder();
+    const ws = makeTempDir('pa291-agy-fail-ws-');
+    const dataDir = makeTempDir('pa291-agy-fail-data-');
+    const dbPath = path.join(dataDir, 'pocketagent.db');
+    const failFlagFile = path.join(ws, 'fail-next-agy-start');
+    fs.writeFileSync(failFlagFile, '1');
+    const toggleAgyBin = path.join(ws, 'fake-agy-toggle.sh');
+    fs.writeFileSync(
+      toggleAgyBin,
+      `#!/usr/bin/env bash\nif [ -f ${JSON.stringify(failFlagFile)} ]; then\n  export AGY_FIXTURE_FAIL_SESSION_NEW=1\nfi\nexec ${JSON.stringify(FAKE_AGY_BIN)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const boot = makeTestAppBuilder({
+      ws,
+      dataDir,
+      dbPath,
+      holderSocketPath: holder.socketPath,
+      agyBin: toggleAgyBin,
+    });
+
+    let b1: Awaited<ReturnType<typeof boot>> | null = null;
+    let b2: Awaited<ReturnType<typeof boot>> | null = null;
+    let b3: Awaited<ReturnType<typeof boot>> | null = null;
+    let b4: Awaited<ReturnType<typeof boot>> | null = null;
+
+    try {
+      // 1. Handshake failure in held mode must persist status='error', clear
+      //    holder_process_id, forget the exited process in pa-holder, and not
+      //    resurrect on restart.
+      b1 = await boot();
+      const failRes = await b1.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(b1.cookie),
+        payload: {
+          agent: 'agy',
+          transport: 'structured',
+          cwd: ws,
+          resumeAgentSessionId: 'agy-conv-failed-start',
+        },
+      });
+      expect(failRes.statusCode).toBe(500);
+
+      const failedRow = b1.db
+        .prepare('SELECT id, status, ended_at, holder_process_id FROM sessions WHERE agent_session_id = ?')
+        .get('agy-conv-failed-start') as {
+          id: string;
+          status: string;
+          ended_at: number | null;
+          holder_process_id: string | null;
+        };
+      expect(failedRow.status).toBe('error');
+      expect(failedRow.ended_at).not.toBeNull();
+      expect(failedRow.holder_process_id).toBeNull();
+
+      await waitFor(
+        async () => (await b1!.context.holder.listProcesses()).length === 0,
+        5_000,
+        'failed agy holder process forgotten after exit',
+      );
+
+      await simulateAbruptCrash(b1);
+      b1 = null;
+
+      // 2. A running held agy process that exits while PA is down must not
+      //    resurrect as status='running' on reattach.
+      fs.rmSync(failFlagFile, { force: true });
+      b2 = await boot();
+      expect(b2.context.sessions.get(failedRow.id)).toBeUndefined();
+
+      const okRes = await b2.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(b2.cookie),
+        payload: { agent: 'agy', transport: 'structured', cwd: ws },
+      });
+      expect(okRes.statusCode, okRes.body).toBe(201);
+      const okInfo = okRes.json() as { id: string; pid: number; holderProcessId: string };
+      expect(okInfo.pid).toBeGreaterThan(0);
+
+      await simulateAbruptCrash(b2);
+      b2 = null;
+
+      // Kill the held agy process while PA is stopped so pa-holder retains it as exited.
+      process.kill(okInfo.pid, 'SIGTERM');
+      await waitFor(() => !isPidAlive(okInfo.pid), 5_000, 'held agy exited while detached');
+
+      b3 = await boot();
+      const reattached = b3.context.sessions.get(okInfo.id);
+      if (reattached) {
+        expect(reattached.isAlive()).toBe(false);
+        expect(reattached.status).toBe('killed');
+      }
+      const rowAfter = readSessionRow(b3.db, okInfo.id);
+      expect(rowAfter?.status).toBe('killed');
+      expect(rowAfter?.ended_at).not.toBeNull();
+      expect(b3.context.sessions.runningCount()).toBe(0);
+      await waitFor(
+        async () => (await b3!.context.holder.listProcesses()).length === 0,
+        5_000,
+        'exited held agy process forgotten after boot reattach',
+      );
+
+      // 3. A row still in status='starting' with a holder process (crash mid-handshake)
+      //    must never be reattached as status='running' on boot.
+      const midRes = await b3.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(b3.cookie),
+        payload: { agent: 'agy', transport: 'structured', cwd: ws },
+      });
+      expect(midRes.statusCode, midRes.body).toBe(201);
+      const midInfo = midRes.json() as { id: string; pid: number };
+      b3.db.prepare(`UPDATE sessions SET status = 'starting' WHERE id = ?`).run(midInfo.id);
+      await simulateAbruptCrash(b3);
+      b3 = null;
+
+      b4 = await boot();
+      expect(b4.context.sessions.get(midInfo.id)).toBeUndefined();
+      expect(readSessionRow(b4.db, midInfo.id)?.status).toBe('interrupted');
+      expect(b4.context.sessions.runningCount()).toBe(0);
+      await waitFor(() => !isPidAlive(midInfo.pid), 5_000, 'starting-row held agy signaled on boot');
+    } finally {
+      await b1?.app.close().catch(() => undefined);
+      await b2?.app.close().catch(() => undefined);
+      await b3?.app.close().catch(() => undefined);
+      await b4?.app.close().catch(() => undefined);
+      await holder.stop();
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   // =========================================================================
   // 5. DISABLED HOLDER & SETTING OFF -> TODAY'S BEHAVIOUR
   // =========================================================================

@@ -1891,5 +1891,78 @@ describe('session title clamping & agy derived titles (PA-163)', () => {
       expect(t.context.sessions.toInfo(live).model).toBe('Claude Sonnet 4.6');
       live.terminate();
     });
+
+    it('records status="error" (never stuck "starting") when agy handshake fails, and DELETE repairs stale starting rows', async () => {
+      const prevFail = process.env.AGY_FIXTURE_FAIL_SESSION_NEW;
+      process.env.AGY_FIXTURE_FAIL_SESSION_NEW = '1';
+      try {
+        const res = await t.app.inject({
+          method: 'POST',
+          url: '/api/sessions',
+          headers: headers(t),
+          payload: {
+            agent: 'agy',
+            cwd: t.projectDir,
+            cols: 80,
+            rows: 24,
+            transport: 'structured',
+            resumeAgentSessionId: 'conv-stuck-test',
+          },
+        });
+        expect(res.statusCode).toBe(500);
+        expect(res.json().error.code).toBe('spawn_failed');
+      } finally {
+        if (prevFail === undefined) delete process.env.AGY_FIXTURE_FAIL_SESSION_NEW;
+        else process.env.AGY_FIXTURE_FAIL_SESSION_NEW = prevFail;
+      }
+
+      // The failed row in SQLite must be `'error'` (not stuck `'starting'`),
+      // and must not appear as a live chat blocking future resumes.
+      const rows = t.context.db
+        .prepare('SELECT id, status, ended_at, holder_process_id FROM sessions WHERE agent_session_id = ?')
+        .all('conv-stuck-test') as Array<{
+          id: string;
+          status: string;
+          ended_at: number | null;
+          holder_process_id: string | null;
+        }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('error');
+      expect(rows[0]!.ended_at).not.toBeNull();
+      expect(rows[0]!.holder_process_id).toBeNull();
+      expect(t.context.sessions.get(rows[0]!.id)).toBeUndefined();
+
+      const projectsRes = await t.app.inject({ method: 'GET', url: '/api/projects', headers: headers(t) });
+      expect(projectsRes.statusCode).toBe(200);
+      const chats = (
+        projectsRes.json().projects as Array<{
+          chats: Array<{ sessionId: string | null; live: boolean; status: string | null }>;
+        }>
+      ).flatMap((p) => p.chats);
+      const failedChat = chats.find((c) => c.sessionId === rows[0]!.id);
+      expect(failedChat?.live).toBe(false);
+      expect(failedChat?.status).toBe('error');
+
+      // Defense-in-depth: if a DB row is ever stranded in `'starting'` with no
+      // entry in `this.live`, DELETE /api/sessions/:id repairs it to `'killed'`.
+      t.context.db
+        .prepare(`UPDATE sessions SET status = 'starting', ended_at = NULL WHERE id = ?`)
+        .run(rows[0]!.id);
+
+      const stopRes = await t.app.inject({
+        method: 'DELETE',
+        url: `/api/sessions/${rows[0]!.id}`,
+        headers: headers(t),
+      });
+      expect(stopRes.statusCode).toBe(200);
+      expect(stopRes.json().status).toBe('killed');
+      expect(stopRes.json().endedAt).not.toBeNull();
+
+      const repaired = t.context.db
+        .prepare('SELECT status, ended_at FROM sessions WHERE id = ?')
+        .get(rows[0]!.id) as { status: string; ended_at: number | null };
+      expect(repaired.status).toBe('killed');
+      expect(repaired.ended_at).not.toBeNull();
+    });
   });
 });

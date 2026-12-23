@@ -1282,6 +1282,18 @@ export class SessionManager {
 
       matchedHolderIds.add(proc.id);
 
+      if (row.status === 'starting') {
+        // A per-session process whose row never reached `'running'` did not
+        // finish its startup handshake (or came from a failed start); never
+        // reattach it as a running session.
+        if (!proc.exited) {
+          void holder.signalProcess(proc.id, 'SIGTERM').catch(() => undefined);
+        } else {
+          void holder.forgetProcess(proc.id);
+        }
+        continue;
+      }
+
       // ---- PA-291: pi RPC reattach ----
       if (adapter.structuredKind === 'pi-rpc') {
         const savedPiState = safeParsePiHeldState(row.holder_init_reply_json);
@@ -1437,6 +1449,9 @@ export class SessionManager {
             },
             onProcessedSeqChanged: (seq, { immediate }) => {
               this.persistSessionHolderSeq(row.id, seq, immediate);
+            },
+            onProcessExited: (holderProcessId) => {
+              void holder.forgetProcess(holderProcessId);
             },
           },
         });
@@ -3454,8 +3469,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
-      this.persist(session);
-      this.live.delete(id);
+      this.cleanupFailedStart(id, session);
       throw new SessionError(
         `Failed to start ${adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -3957,8 +3971,7 @@ export class SessionManager {
       this.notesMcpRelease?.(args.id);
       this.browserMcpRelease?.(args.id);
       this.desktopMcpRelease?.(args.id);
-      this.persist(session);
-      this.live.delete(args.id);
+      this.cleanupFailedStart(args.id, session);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -4107,6 +4120,9 @@ export class SessionManager {
               onProcessedSeqChanged: (seq, { immediate }) => {
                 this.persistSessionHolderSeq(args.id, seq, immediate);
               },
+              onProcessExited: (holderProcessId) => {
+                void holder.forgetProcess(holderProcessId);
+              },
             },
           }
         : {}),
@@ -4142,10 +4158,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
-      this.persist(session);
-      this.live.delete(args.id);
-      this.holderProcessIds.delete(args.id);
-      this.holderDirectReasons.delete(args.id);
+      this.cleanupFailedStart(args.id, session);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -4275,10 +4288,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
-      this.persist(session);
-      this.live.delete(args.id);
-      this.holderProcessIds.delete(args.id);
-      this.holderDirectReasons.delete(args.id);
+      this.cleanupFailedStart(args.id, session);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -4459,10 +4469,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
-      this.persist(session);
-      this.live.delete(args.id);
-      this.holderProcessIds.delete(args.id);
-      this.holderDirectReasons.delete(args.id);
+      this.cleanupFailedStart(args.id, session);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -4781,10 +4788,7 @@ export class SessionManager {
     try {
       await session.start();
     } catch (err) {
-      this.persist(session);
-      this.live.delete(args.id);
-      this.holderProcessIds.delete(args.id);
-      this.holderDirectReasons.delete(args.id);
+      this.cleanupFailedStart(args.id, session);
       throw new SessionError(
         `Failed to start ${args.adapter.displayName}: ${err instanceof Error ? err.message : String(err)}`,
         'spawn_failed',
@@ -5126,9 +5130,70 @@ export class SessionManager {
       this.voiceTts?.cancel(id);
       return;
     }
-    const row = this.opts.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
+    const row = this.opts.db
+      .prepare('SELECT id, status, holder_process_id FROM sessions WHERE id = ?')
+      .get(id) as
+      | { id: string; status: SessionStatus; holder_process_id: string | null }
+      | undefined;
     if (!row) throw new SessionError(`No such session: ${id}`, 'not_found', 404);
+    if (row.status === 'starting' || row.status === 'running') {
+      // Repair a stale non-live row left in a non-terminal state (e.g. a
+      // failed startup or interrupted transition) so Stop can always unstick
+      // it instead of returning a silent no-op.
+      this.opts.db
+        .prepare(
+          `UPDATE sessions
+              SET status = 'killed', ended_at = COALESCE(ended_at, ?)
+            WHERE id = ? AND status IN ('starting', 'running')`,
+        )
+        .run(Date.now(), id);
+      deleteActiveTurn(this.opts.db, 'session', id);
+      if (
+        row.holder_process_id &&
+        row.holder_process_id !== this.opencodeServer?.holderProcessId &&
+        row.holder_process_id !== this.codexServerHeld?.holderProcessId
+      ) {
+        void this.opts.holder?.forgetProcess(row.holder_process_id);
+      }
+      this.notifyTerminated(id);
+    }
     // Already finished; terminating is a no-op rather than an error.
+  }
+
+  /**
+   * Clean up a session whose `start()` threw before it ever became runnable.
+   *
+   * Defense-in-depth: even if a session backend forgot to transition its own
+   * status out of `'starting'` before throwing, we must never evict a session
+   * from `this.live` while leaving its SQLite row `'starting'`/`'running'` or
+   * pointing at a `holder_process_id` that a later restart could reattach.
+   */
+  private cleanupFailedStart(id: string, session: ManagedSession): void {
+    const spawnedHolderId =
+      this.holderProcessIds.get(id) ??
+      ('holderProcessId' in session ? session.holderProcessId : null);
+    this.persist(session);
+    if (this.opts.db.open) {
+      this.opts.db
+        .prepare(
+          `UPDATE sessions
+              SET status = CASE WHEN status IN ('starting', 'running') THEN 'error' ELSE status END,
+                  ended_at = COALESCE(ended_at, ?),
+                  holder_process_id = NULL
+            WHERE id = ?`,
+        )
+        .run(Date.now(), id);
+    }
+    if (
+      spawnedHolderId &&
+      !(session instanceof OpencodeSession) &&
+      !(session instanceof CodexSession)
+    ) {
+      void this.opts.holder?.forgetProcess(spawnedHolderId);
+    }
+    this.live.delete(id);
+    this.holderProcessIds.delete(id);
+    this.holderDirectReasons.delete(id);
   }
 
   attach(id: string): void {

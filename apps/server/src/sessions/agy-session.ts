@@ -90,6 +90,7 @@ export type AgyHolderOptions =
       onStateChanged?: (state: AgyHeldState) => void;
       onPendingControlItemsChanged?: (items: AgyPersistedControlItem[]) => void;
       onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+      onProcessExited?: (holderProcessId: string) => void;
     }
   | {
       mode: 'reattach';
@@ -104,6 +105,7 @@ export type AgyHolderOptions =
       onStateChanged?: (state: AgyHeldState) => void;
       onPendingControlItemsChanged?: (items: AgyPersistedControlItem[]) => void;
       onProcessedSeqChanged?: (seq: number, opts: { immediate: boolean }) => void;
+      onProcessExited?: (holderProcessId: string) => void;
     };
 
 export interface AgySessionSpec {
@@ -455,9 +457,13 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private _startedAt: number | null = null;
   private _endedAt: number | null = null;
   private _lastActivityAt: number | null = null;
+  private _exitCode: number | null = null;
+  private _exitSignal: number | null = null;
+  private _startError: string | null = null;
   private _busy = false;
   private _busySince: number | null = null;
   private _derivedTitle: string | null = null;
+  private reattachingExited = false;
 
   /**
    * Streamed prose and reasoning accumulators. The web client's `dropStreaming`
@@ -470,7 +476,12 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
   private messageSeq = 0;
   private thoughtSeq = 0;
 
-  private static readonly DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+  // `agy acp`'s initial `session/new` / `session/resume` boots its language
+  // server and blocks on remote CodeAssist/config/experiment fetches (where
+  // `fetchAdminControls` alone carries a 10s internal deadline). 45s gives
+  // transient upstream slowness room to settle or time out internally instead
+  // of killing a healthy startup at 15s.
+  private static readonly DEFAULT_HANDSHAKE_TIMEOUT_MS = 45_000;
   private static readonly DEFAULT_REACTIVE_SETTLE_MS = 750;
   private static readonly DEFAULT_REACTIVE_FALLBACK_FLUSH_MS = 2_500;
   private static readonly DEFAULT_REACTIVE_LLM_WATCHDOG_MS = 120_000;
@@ -512,10 +523,10 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     return 0;
   }
   get exitCode(): number | null {
-    return null;
+    return this._exitCode;
   }
   get exitSignal(): number | null {
-    return null;
+    return this._exitSignal;
   }
   get startedAt(): number | null {
     return this._startedAt;
@@ -527,7 +538,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     return this._lastActivityAt;
   }
   get startError(): string | null {
-    return null;
+    return this._startError;
   }
   get externalId(): string | null {
     return null;
@@ -627,12 +638,32 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
 
   async start(): Promise<void> {
     if (this.spec.holder?.mode === 'reattach') {
-      await this.startReattached(this.spec.holder);
+      try {
+        await this.startReattached(this.spec.holder);
+      } catch (err) {
+        if (!this.closed) {
+          this.closed = true;
+          this._startError = err instanceof Error ? err.message : String(err);
+          this._endedAt = Date.now();
+          this.setStatus('error');
+        }
+        throw err;
+      }
       return;
     }
     this._startedAt = Date.now();
     this._lastActivityAt = this._startedAt;
-    await this.spawnAndHandshake();
+    try {
+      await this.spawnAndHandshake();
+    } catch (err) {
+      if (!this.closed) {
+        this.closed = true;
+        this._startError = err instanceof Error ? err.message : String(err);
+        this._endedAt = Date.now();
+        this.setStatus('error');
+      }
+      throw err;
+    }
     if (!this.closed) {
       this.setStatus('running');
       if (this.spec.settingsAutoApproveNotice) {
@@ -768,6 +799,9 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
         onExit: (code, signal) => {
           this.onProcessClose(holderProc, code, signal, null);
+          if (!this.detachedForShutdown) {
+            holderOpts.onProcessExited?.(holderProc.holderProcessId);
+          }
         },
         onError: (err) => {
           this.onProcessClose(holderProc, null, null, `agy holder connection failed: ${err.message}`);
@@ -832,7 +866,33 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       this.emit('busy', true);
     }
 
-    await holderProc.drainReplay();
+    this.reattachingExited = holderProc.exitedBeforeAttach;
+    try {
+      await holderProc.drainReplay();
+    } finally {
+      this.reattachingExited = false;
+    }
+
+    // If the held `agy` process had already exited before we attached (or
+    // exited during replay), transition this session to its terminal exit
+    // status after draining buffered output rather than resurrecting a dead
+    // process as a live `running` session — matching `PiSession`/`StructuredSession`.
+    if ((holderProc.exitedBeforeAttach || holderProc.exited) && !this.closed) {
+      this.closed = true;
+      this._exitCode = holderProc.exitCode;
+      this._exitSignal = holderProc.signalCode ? 1 : null;
+      this._endedAt = Date.now();
+      this.setBusy(false);
+      if (holderProc.signalCode) {
+        this.setStatus('killed');
+      } else if (holderProc.exitCode === 0) {
+        this.setStatus('exited');
+      } else {
+        this.setStatus('error');
+      }
+      this.emit('exit', this._exitCode, this._exitSignal);
+      return;
+    }
 
     if (this.isAlive() && !this.closed) {
       this.emitBackgroundCommandsIfChanged();
@@ -909,7 +969,12 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           },
           onProcessedSeqChanged: (seq, flushOpts) =>
             holderOpts.onProcessedSeqChanged?.(seq, flushOpts),
-          onExit: (code, signal) => this.onProcessClose(spawnedProc, code, signal, null),
+          onExit: (code, signal) => {
+            this.onProcessClose(spawnedProc, code, signal, null);
+            if (!this.detachedForShutdown) {
+              holderOpts.onProcessExited?.(spawnedProc.holderProcessId);
+            }
+          },
           onError: (err) =>
             this.onProcessClose(spawnedProc, null, null, `agy failed to start: ${err.message}`),
         },
@@ -1973,7 +2038,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       pending.reject(new Error(reason));
     }
 
-    if (!this.activeTurn && !this.closed && this._status === 'running') {
+    if (!this.activeTurn && !this.closed && !this.reattachingExited && this._status === 'running') {
       this.emitEvent({
         kind: 'notice',
         level: 'warn',
@@ -2606,8 +2671,8 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     this.pendingTurnComplete = null;
     this.clearPendingPermissions();
     this.updateBusy();
-    this.setStatus('killed');
     this._endedAt = Date.now();
+    this.setStatus('killed');
 
     if (this.cancelPendingRetry) {
       this.cancelPendingRetry();
