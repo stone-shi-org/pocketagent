@@ -11,7 +11,6 @@ import {
   VAULT_SETTINGS_VIRTUAL_PATH,
   type ClipUrlResponse,
   type DocFileEntry,
-  type DocWorkspaceIndexMode,
   type NoteCaptureResponse,
   type NoteVaultInfo,
   type PlannerWorkspace,
@@ -56,6 +55,7 @@ import {
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
 import {
+  MenuSubmenu,
   PortalContextMenu,
   positionFromContextMenuEvent,
   positionFromTriggerElement,
@@ -146,7 +146,6 @@ export function NotesSection({
   );
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<NoteVaultInfo | null>(null);
-  const [confirmEmbeddingsVault, setConfirmEmbeddingsVault] = useState<NoteVaultInfo | null>(null);
   const [newNotebookVault, setNewNotebookVault] = useState<{
     vault: NoteVaultInfo;
     entries: DocFileEntry[];
@@ -373,24 +372,6 @@ export function NotesSection({
     } catch (err) {
       onApiError(err);
       setError(err instanceof ApiError ? err.message : 'Could not update sync pause state.');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSetVaultIndexMode = async (
-    vault: NoteVaultInfo,
-    nextMode: DocWorkspaceIndexMode,
-  ): Promise<void> => {
-    setBusyId(vault.id);
-    setError(null);
-    try {
-      await api.updateVault(vault.id, { indexMode: nextMode });
-      setConfirmEmbeddingsVault(null);
-      await onRefresh();
-    } catch (err) {
-      onApiError(err);
-      setError(err instanceof ApiError ? err.message : 'Could not update search index mode.');
     } finally {
       setBusyId(null);
     }
@@ -770,7 +751,7 @@ export function NotesSection({
                 className={`project-head${hasMeta ? ' project-head--has-meta' : ''}${inlineVaultExplorer ? ' project-head--has-caret' : ''}${menuOpen ? ' menu-open' : ''}`}
                 onContextMenu={(e) => {
                   if (renaming?.id === vault.id || busyId === vault.id) return;
-                  const pos = positionFromContextMenuEvent(e, 320, 214);
+                  const pos = positionFromContextMenuEvent(e, 420, 214);
                   setOpenMenu({ vaultId: vault.id, pos });
                 }}
               >
@@ -897,7 +878,7 @@ export function NotesSection({
                         setOpenMenu(null);
                         return;
                       }
-                      const pos = positionFromTriggerElement(e.currentTarget, 320, 214);
+                      const pos = positionFromTriggerElement(e.currentTarget, 420, 214);
                       setOpenMenu({ vaultId: vault.id, pos });
                     }}
                     aria-label={`Options for ${vault.name}`}
@@ -996,34 +977,36 @@ export function NotesSection({
                         setCaptureModal({ open: true, vaultId: vault.id });
                       }}
                     />
-                    <MenuItem
-                      label="New notebook"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void handleOpenNewNotebook(vault);
-                      }}
-                    />
-                    <MenuItem
-                      label="New drawing"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void handleNewDrawing(vault);
-                      }}
-                    />
-                    <MenuItem
-                      label="New canvas"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void handleNewCanvas(vault);
-                      }}
-                    />
-                    <MenuItem
-                      label="New dashboard"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        void handleNewDashboard(vault);
-                      }}
-                    />
+                    <MenuSubmenu label="New">
+                      <MenuItem
+                        label="New notebook"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void handleOpenNewNotebook(vault);
+                        }}
+                      />
+                      <MenuItem
+                        label="New drawing"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void handleNewDrawing(vault);
+                        }}
+                      />
+                      <MenuItem
+                        label="New canvas"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void handleNewCanvas(vault);
+                        }}
+                      />
+                      <MenuItem
+                        label="New dashboard"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void handleNewDashboard(vault);
+                        }}
+                      />
+                    </MenuSubmenu>
                     {vault.isGitRepo && (
                       <>
                         <MenuSeparator />
@@ -1068,23 +1051,6 @@ export function NotesSection({
                       />
                     )}
                     <MenuSeparator />
-                    <MenuItem
-                      label="Enable embeddings"
-                      value={vault.indexMode === 'embeddings' ? 'On' : 'Off'}
-                      title={
-                        vault.indexMode === 'embeddings'
-                          ? 'Semantic search embeddings are enabled — click to switch back to keyword only'
-                          : 'Enable semantic search embeddings for this vault'
-                      }
-                      onClick={() => {
-                        setOpenMenu(null);
-                        if (vault.indexMode === 'embeddings') {
-                          void handleSetVaultIndexMode(vault, 'keyword');
-                        } else {
-                          setConfirmEmbeddingsVault(vault);
-                        }
-                      }}
-                    />
                     <MenuItem
                       label="Vault settings…"
                       onClick={() => {
@@ -1171,23 +1137,6 @@ export function NotesSection({
             onOpenVault(vault.id);
           }}
           onApiError={onApiError}
-        />
-      )}
-
-      {confirmEmbeddingsVault && (
-        <ConfirmDialog
-          title={`Turn on embeddings for ${confirmEmbeddingsVault.name}?`}
-          body={
-            `Turning on embeddings sends extracted note text from this vault to the configured embedding endpoint ` +
-            `(${confirmEmbeddingsVault.indexStatus?.embeddingBaseUrl || 'configured in Settings → Providers & Models'}, ` +
-            `model: ${confirmEmbeddingsVault.indexStatus?.embeddingModelId || 'not configured'}) ` +
-            `to build semantic search vectors. Keep "Keyword only" if note text should stay strictly local to SQLite FTS5.`
-          }
-          confirmLabel={busyId === confirmEmbeddingsVault.id ? 'Enabling…' : 'Enable embeddings'}
-          danger={false}
-          busy={busyId === confirmEmbeddingsVault.id}
-          onCancel={() => setConfirmEmbeddingsVault(null)}
-          onConfirm={() => void handleSetVaultIndexMode(confirmEmbeddingsVault, 'embeddings')}
         />
       )}
 

@@ -21092,6 +21092,52 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   min-width: 184px;
   max-height: calc(100vh - 16px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.vault-tree-portal-submenu {
+  z-index: 121;
+  min-width: 176px;
+}
+
+.menu .menu-submenu-trigger[aria-expanded='true'] {
+  background: var(--bg-elev);
+}
+
+.menu .menu-submenu-chevron {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+  opacity: 0.85;
+}
+
+.menu .menu-submenu-inline {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0 4px 10px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+/* Desktop fine-pointer menus use native desktop row density (~30px) so taller
+   context menus stay compact on laptop screens while coarse-pointer devices
+   retain the 10px 12px touch targets. */
+@media (pointer: fine) {
+  .vault-tree-portal-menu {
+    padding: 5px;
+    border-radius: 11px;
+  }
+
+  .vault-tree-portal-menu button,
+  .vault-tree-portal-menu a {
+    padding: 6px 10px;
+    border-radius: 7px;
+    font-size: 13.5px;
+    line-height: 1.3;
+  }
+
+  .vault-tree-portal-menu .menu-separator {
+    margin: 4px 6px;
+  }
 }
 
 /* ---- 2. Interactive Mermaid Diagrams (ported from IQB IN-83) ---- */

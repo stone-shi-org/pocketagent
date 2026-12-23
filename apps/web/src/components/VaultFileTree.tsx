@@ -48,6 +48,7 @@ import { NewNotebookDialog, type CreateNotebookRequestPayload } from './NewNoteb
 import { VaultIcon } from './VaultIcon.js';
 import {
   computeContextMenuPosition,
+  MenuSubmenu,
   PortalContextMenu,
   positionFromContextMenuEvent,
   type ContextMenuPosition,
@@ -1205,88 +1206,100 @@ export const VaultFileTree = forwardRef<VaultFileTreeHandle, Props>(function Vau
             label="New note here"
             onClick={() => openModal({ kind: 'new-note', folder: openMenu.node.path })}
           />
-          {onCreateNotebook && (
-            <MenuItem
-              label="New notebook"
-              onClick={() => {
-                const folder = openMenu.node.path;
-                setOpenMenu(null);
-                setNewNotebookFolder(folder);
-              }}
-            />
-          )}
-          {onCreateBoard && (
-            <MenuItem
-              label="New board"
-              onClick={() => openModal({ kind: 'new-board', folder: openMenu.node.path })}
-            />
-          )}
-          {onCreateDrawing && (
-            <MenuItem
-              label="New drawing"
-              onClick={() => openModal({ kind: 'new-drawing', folder: openMenu.node.path })}
-            />
-          )}
-          {onCreateCanvas && (
-            <MenuItem
-              label="New canvas"
-              onClick={() => openModal({ kind: 'new-canvas', folder: openMenu.node.path })}
-            />
-          )}
-          {onCreateDashboard && (
-            <MenuItem
-              label="New dashboard"
-              onClick={() => openModal({ kind: 'new-dashboard', folder: openMenu.node.path })}
-            />
-          )}
           <MenuItem
             label="New subfolder"
             onClick={() => openModal({ kind: 'new-folder', folder: openMenu.node.path })}
           />
+          {(onCreateNotebook ||
+            onCreateBoard ||
+            onCreateDrawing ||
+            onCreateCanvas ||
+            onCreateDashboard) && (
+            <MenuSubmenu label="New">
+              {onCreateNotebook && (
+                <MenuItem
+                  label="New notebook"
+                  onClick={() => {
+                    const folder = openMenu.node.path;
+                    setOpenMenu(null);
+                    setNewNotebookFolder(folder);
+                  }}
+                />
+              )}
+              {onCreateBoard && (
+                <MenuItem
+                  label="New board"
+                  onClick={() => openModal({ kind: 'new-board', folder: openMenu.node.path })}
+                />
+              )}
+              {onCreateDrawing && (
+                <MenuItem
+                  label="New drawing"
+                  onClick={() => openModal({ kind: 'new-drawing', folder: openMenu.node.path })}
+                />
+              )}
+              {onCreateCanvas && (
+                <MenuItem
+                  label="New canvas"
+                  onClick={() => openModal({ kind: 'new-canvas', folder: openMenu.node.path })}
+                />
+              )}
+              {onCreateDashboard && (
+                <MenuItem
+                  label="New dashboard"
+                  onClick={() => openModal({ kind: 'new-dashboard', folder: openMenu.node.path })}
+                />
+              )}
+            </MenuSubmenu>
+          )}
           <MenuSeparator />
         </>
       ) : onCreateNotebook || onCreateBoard || onCreateDrawing || onCreateCanvas || onCreateDashboard ? (
         <>
-          {onCreateNotebook && (
-            <MenuItem
-              label="New notebook"
-              onClick={() => {
-                const folder = parentDirOf(openMenu.node.path);
-                setOpenMenu(null);
-                setNewNotebookFolder(folder);
-              }}
-            />
-          )}
-          {onCreateBoard && (
-            <MenuItem
-              label="New board"
-              onClick={() => openModal({ kind: 'new-board', folder: parentDirOf(openMenu.node.path) })}
-            />
-          )}
-          {onCreateDrawing && (
-            <MenuItem
-              label="New drawing"
-              onClick={() =>
-                openModal({ kind: 'new-drawing', folder: parentDirOf(openMenu.node.path) })
-              }
-            />
-          )}
-          {onCreateCanvas && (
-            <MenuItem
-              label="New canvas"
-              onClick={() =>
-                openModal({ kind: 'new-canvas', folder: parentDirOf(openMenu.node.path) })
-              }
-            />
-          )}
-          {onCreateDashboard && (
-            <MenuItem
-              label="New dashboard"
-              onClick={() =>
-                openModal({ kind: 'new-dashboard', folder: parentDirOf(openMenu.node.path) })
-              }
-            />
-          )}
+          <MenuSubmenu label="New">
+            {onCreateNotebook && (
+              <MenuItem
+                label="New notebook"
+                onClick={() => {
+                  const folder = parentDirOf(openMenu.node.path);
+                  setOpenMenu(null);
+                  setNewNotebookFolder(folder);
+                }}
+              />
+            )}
+            {onCreateBoard && (
+              <MenuItem
+                label="New board"
+                onClick={() =>
+                  openModal({ kind: 'new-board', folder: parentDirOf(openMenu.node.path) })
+                }
+              />
+            )}
+            {onCreateDrawing && (
+              <MenuItem
+                label="New drawing"
+                onClick={() =>
+                  openModal({ kind: 'new-drawing', folder: parentDirOf(openMenu.node.path) })
+                }
+              />
+            )}
+            {onCreateCanvas && (
+              <MenuItem
+                label="New canvas"
+                onClick={() =>
+                  openModal({ kind: 'new-canvas', folder: parentDirOf(openMenu.node.path) })
+                }
+              />
+            )}
+            {onCreateDashboard && (
+              <MenuItem
+                label="New dashboard"
+                onClick={() =>
+                  openModal({ kind: 'new-dashboard', folder: parentDirOf(openMenu.node.path) })
+                }
+              />
+            )}
+          </MenuSubmenu>
           <MenuSeparator />
         </>
       ) : null}
