@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CALENDAR_VIRTUAL_PATH,
+  KNOWLEDGE_HUB_VIRTUAL_PATH,
   createNewCanvasContent,
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
@@ -23,6 +24,7 @@ import {
   emitVaultNoteOpenIntent,
   emitVaultPathMutation,
   emitVaultTreeChanged,
+  subscribeVaultConfigChanged,
   subscribeVaultRevealFile,
   subscribeVaultTagFilter,
   subscribeVaultTreeChanged,
@@ -266,12 +268,18 @@ export function VaultSidebarExplorer({
         treeRef.current?.revealPath(req.path);
       });
     });
+    const unsubConfig = subscribeVaultConfigChanged((notice) => {
+      if (notice.hostId === hostId && notice.vaultId === vaultId) {
+        void loadVaultConfig();
+      }
+    });
     return () => {
       unsubTree();
       unsubTag();
       unsubReveal();
+      unsubConfig();
     };
-  }, [hostId, vaultId, scheduleRefresh, loadTags]);
+  }, [hostId, vaultId, scheduleRefresh, loadTags, loadVaultConfig]);
 
   const openNotePreview = useCallback(
     (path: string) => {
@@ -907,6 +915,18 @@ export function VaultSidebarExplorer({
             <Icon name="calendar" size={14} className="vault-virtual-entry-icon" />
             <span>Calendar</span>
           </button>
+          {vaultConfig?.config.knowledge?.enabled === true && (
+            <button
+              type="button"
+              className={`vault-virtual-entry${selectedPath === KNOWLEDGE_HUB_VIRTUAL_PATH ? ' active' : ''}`}
+              data-virtual-entry="knowledge"
+              aria-current={selectedPath === KNOWLEDGE_HUB_VIRTUAL_PATH ? 'page' : undefined}
+              onClick={() => openNotePermanent(KNOWLEDGE_HUB_VIRTUAL_PATH)}
+            >
+              <Icon name="brain" size={14} className="vault-virtual-entry-icon" />
+              <span>Knowledge Hub</span>
+            </button>
+          )}
         </div>
         {loadingTree ? (
           <div className="vault-sidebar-loading">Loading files…</div>

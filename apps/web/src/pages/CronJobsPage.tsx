@@ -113,6 +113,9 @@ export function CronJobsPage({ onOpenJob, onApiError, onBack }: Props): JSX.Elem
             timeZone: item.timeZone,
             cwd: item.cwd ?? '',
             agent: item.agent,
+            ...(item.agent === 'pocketagent' && item.docWorkspaceId
+              ? { docWorkspaceId: item.docWorkspaceId }
+              : {}),
             worktreeMode: item.worktreeMode ?? 'none',
             model: item.model,
             effort: item.effort,
@@ -146,6 +149,7 @@ export function CronJobsPage({ onOpenJob, onApiError, onBack }: Props): JSX.Elem
     timeZone: job.timeZone,
     cwd: job.cwd,
     agent: job.agent,
+    docWorkspaceId: job.agent === 'pocketagent' ? (job.docWorkspaceId ?? null) : null,
     worktreeMode: job.worktreeMode,
     model: job.model,
     effort: job.effort,
@@ -226,6 +230,7 @@ export function CronJobsPage({ onOpenJob, onApiError, onBack }: Props): JSX.Elem
             <span className="cron-row-title">
               <Icon name="clock" size={17} className="cron-row-icon" />
               {job.name}
+              <CronJobVaultBadge job={job} />
               {job.skipPermissionsEnabled && (
                 // Persistent, not just at creation: a job running with
                 // approvals bypassed has to say so every time it is seen.
@@ -313,5 +318,31 @@ export function CronJobsPage({ onOpenJob, onApiError, onBack }: Props): JSX.Elem
       </header>
       {content}
     </div>
+  );
+}
+
+/**
+ * PA-328: Compact badge surfaced on cron job rows/cards when a Pocket Agent
+ * scheduled job is attached to a Notes vault or document workspace.
+ */
+export function CronJobVaultBadge({
+  job,
+}: {
+  job: Pick<CronJob, 'docWorkspaceId' | 'docWorkspaceName'>;
+}): JSX.Element | null {
+  if (!job.docWorkspaceId) return null;
+  const missing = !job.docWorkspaceName;
+  return (
+    <span
+      className={`cron-vault-badge${missing ? ' cron-vault-badge--missing' : ''}`}
+      title={
+        missing
+          ? `Attached vault/workspace missing (${job.docWorkspaceId})`
+          : `Attached to ${job.docWorkspaceName}`
+      }
+    >
+      <Icon name="book" size={12} className="cron-vault-badge-icon" />
+      <span>{job.docWorkspaceName ?? 'Missing vault'}</span>
+    </span>
   );
 }

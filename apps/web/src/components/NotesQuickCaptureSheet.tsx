@@ -9,10 +9,13 @@ import {
 } from 'react';
 import {
   DEFAULT_QUICK_TASK_DAILY_HEADING,
+  DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
   formatQuickTaskChecklistLine,
   LIMITS,
+  normalizeVaultKnowledgeConfig,
+  type ClipUrlResponse,
+  type ClipUrlSourceTier,
   type NoteCaptureResponse,
-  type NoteCaptureTarget,
   type NoteCaptureTaskDestination,
   type NoteVaultInfo,
   type TaskPriority,
@@ -32,14 +35,22 @@ import type { RecordedUtterance } from '../audio/capture.js';
 import { useAudioInputDevices } from '../audio/devices.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import {
+  buildClipIngestPrompt,
   createCaptureId,
+  detectSingleHttpUrl,
+  formatClipExtractorLabel,
   loadCapturePref,
   mergeDictatedText,
   resolveCaptureDestinationPreview,
   resolveInitialCaptureVault,
   saveCapturePref,
   saveVaultQuickTaskPref,
+  type QuickCaptureMode,
 } from '../notes/capture-pref.js';
+import {
+  emitVaultNoteOpenIntent,
+  emitVaultTreeChanged,
+} from '../notes/vault-sidebar-bus.js';
 import { AttachButton } from './AttachButton.js';
 import { PendingFileChips } from './FileChips.js';
 import { Icon } from './Icon.js';
@@ -54,8 +65,8 @@ interface Props {
   vaults: NoteVaultInfo[];
   /** Optional explicit vault pre-selection (e.g. from a vault's three-dot menu or board view). */
   initialVaultId?: string | null;
-  /** PA-206: Optional initial capture target (e.g. `'task'` from the board view's New task button). */
-  initialTarget?: NoteCaptureTarget;
+  /** PA-206 / PA-330: Optional initial capture target (e.g. `'task'` or `'clip'`). */
+  initialTarget?: QuickCaptureMode;
   /** PA-206: Optional initial task destination (`'board'` or `'daily'`). */
   initialTaskDestination?: NoteCaptureTaskDestination;
   /** PA-206: Optional pre-selected Kanban board path. */
@@ -66,6 +77,12 @@ interface Props {
   initialDailyHeading?: string | null;
   onClose: () => void;
   onCaptured: (result: NoteCaptureResponse) => void;
+  /** PA-330: Notified after `POST /api/notes/vaults/:id/clip` completes. */
+  onClipped?: (result: { vaultId: string; clip: ClipUrlResponse }) => void;
+  /** PA-330: Opens the newly clipped (or deduplicated) note in the vault view. */
+  onOpenNote?: (vaultId: string, path: string) => void;
+  /** PA-330: Starts/opens a Pocket Agent chat to ingest the clipped note into the wiki. */
+  onIngestInChat?: (vaultId: string, clip: ClipUrlResponse) => void | Promise<void>;
   onApiError: (error: unknown) => void;
 }
 
@@ -92,6 +109,9 @@ export function NotesQuickCaptureSheet({
   initialDailyHeading = null,
   onClose,
   onCaptured,
+  onClipped,
+  onOpenNote,
+  onIngestInChat,
   onApiError,
 }: Props): JSX.Element {
   const api = useHostApi();
@@ -102,11 +122,20 @@ export function NotesQuickCaptureSheet({
   const [vaultId, setVaultId] = useState<string>(() =>
     resolveInitialCaptureVault(vaults, initialPref.vaultId, initialVaultId),
   );
-  const [target, setTarget] = useState<NoteCaptureTarget>(
+  const [target, setTarget] = useState<QuickCaptureMode>(
     () => initialTarget ?? initialPref.target ?? 'daily',
   );
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
+
+  // PA-330: Clip URL -> raw/ state
+  const [clipUrl, setClipUrl] = useState('');
+  const [clipSourceTier, setClipSourceTier] = useState<ClipUrlSourceTier>('primary');
+  const [clipNote, setClipNote] = useState('');
+  const [autoDetectedUrl, setAutoDetectedUrl] = useState<string | null>(null);
+  const [clipResult, setClipResult] = useState<{ vaultId: string; clip: ClipUrlResponse } | null>(null);
+  const [ingesting, setIngesting] = useState(false);
+  const revertTargetRef = useRef<QuickCaptureMode>('daily');
 
   // PA-206: Quick Task state
   const [taskDestination, setTaskDestination] = useState<NoteCaptureTaskDestination>(() => {
@@ -254,6 +283,27 @@ export function NotesQuickCaptureSheet({
     [vaults, vaultId],
   );
 
+  // PA-330: Load `vault.json` whenever the selected vault changes so `knowledge.folders.raw`
+  // is ready for Clip URL destination previews without waiting for a tab switch.
+  useEffect(() => {
+    if (!selectedVault) {
+      setVaultConfig(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getVaultConfig(selectedVault.id)
+      .then((cfgRes) => {
+        if (!cancelled) setVaultConfig(cfgRes);
+      })
+      .catch(() => {
+        if (!cancelled) setVaultConfig(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, selectedVault]);
+
   // PA-206: Load Kanban boards + vault.json `quickTask` preferences whenever
   // the Task target is active for the selected vault.
   useEffect(() => {
@@ -354,6 +404,21 @@ export function NotesQuickCaptureSheet({
     [boards, boardPath],
   );
 
+  const clipRawFolder = useMemo(
+    () =>
+      vaultConfig
+        ? normalizeVaultKnowledgeConfig(vaultConfig.config.knowledge).folders.raw
+        : DEFAULT_VAULT_KNOWLEDGE_FOLDERS.raw,
+    [vaultConfig],
+  );
+
+  const detectedTextUrl = useMemo(
+    () => (target === 'daily' || target === 'inbox' ? detectSingleHttpUrl(text) : null),
+    [target, text],
+  );
+
+  const clipUrlValid = useMemo(() => detectSingleHttpUrl(clipUrl) !== null, [clipUrl]);
+
   const destinationPreview = useMemo(
     () =>
       resolveCaptureDestinationPreview(
@@ -369,8 +434,19 @@ export function NotesQuickCaptureSheet({
               dailyHeading,
             }
           : undefined,
+        clipRawFolder,
       ),
-    [selectedVault, target, title, previewNow, taskDestination, boardPath, boardLane, dailyHeading],
+    [
+      selectedVault,
+      target,
+      title,
+      previewNow,
+      taskDestination,
+      boardPath,
+      boardLane,
+      dailyHeading,
+      clipRawFolder,
+    ],
   );
 
   const taskLinePreview = useMemo(() => {
@@ -397,27 +473,57 @@ export function NotesQuickCaptureSheet({
     captureIdRef.current = createCaptureId();
   }
   draftFingerprintRef.current = draftFingerprint;
-  const hasContent = target === 'task' ? text.trim().length > 0 : text.trim().length > 0 || readyIds.length > 0;
+  const hasContent =
+    target === 'clip'
+      ? clipUrlValid
+      : target === 'task'
+        ? text.trim().length > 0
+        : text.trim().length > 0 || readyIds.length > 0;
   const destinationBlocked = destinationPreview !== null && !destinationPreview.ok;
   const canSubmit =
     Boolean(selectedVault) &&
     !destinationBlocked &&
     hasContent &&
-    fileBlock === null &&
+    (target === 'clip' || fileBlock === null) &&
     !submitting &&
     !isRecording &&
     !isTranscribing &&
-    text.length <= LIMITS.maxInputChars;
+    (target === 'clip' || text.length <= LIMITS.maxInputChars);
 
   const handleVaultChange = (nextVaultId: string): void => {
     setVaultId(nextVaultId);
     saveCapturePref(hostId, { vaultId: nextVaultId, target });
+    setClipResult(null);
     setError(null);
   };
 
-  const handleTargetChange = (nextTarget: NoteCaptureTarget): void => {
+  const handleTargetChange = (nextTarget: QuickCaptureMode): void => {
     setTarget(nextTarget);
     saveCapturePref(hostId, { vaultId, target: nextTarget });
+    if (nextTarget !== 'clip') {
+      setAutoDetectedUrl(null);
+      setClipResult(null);
+    }
+    setError(null);
+  };
+
+  const switchToClipWithUrl = (detected: string, fromTarget: QuickCaptureMode): void => {
+    revertTargetRef.current = fromTarget === 'clip' ? 'daily' : fromTarget;
+    setTarget('clip');
+    setClipUrl(detected);
+    setAutoDetectedUrl(detected);
+    setClipResult(null);
+    setText('');
+    setError(null);
+  };
+
+  const handleRevertAutoClip = (): void => {
+    const restoreTarget = revertTargetRef.current === 'clip' ? 'daily' : revertTargetRef.current;
+    const restoredUrl = clipUrl.trim() || autoDetectedUrl || '';
+    setTarget(restoreTarget);
+    if (restoredUrl) setText(restoredUrl);
+    setAutoDetectedUrl(null);
+    setClipResult(null);
     setError(null);
   };
 
@@ -510,9 +616,23 @@ export function NotesQuickCaptureSheet({
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     const files = filesFromDataTransfer(event.clipboardData);
-    if (files.length === 0) return;
-    event.preventDefault();
-    uploadFiles(files);
+    if (files.length > 0) {
+      event.preventDefault();
+      uploadFiles(files);
+      return;
+    }
+    if (target !== 'daily' && target !== 'inbox') return;
+    const pastedText = event.clipboardData?.getData('text/plain') ?? '';
+    const detected = detectSingleHttpUrl(pastedText);
+    if (!detected) return;
+    const el = event.currentTarget;
+    const replacesWholeText =
+      text.trim().length === 0 ||
+      (el.selectionStart === 0 && el.selectionEnd === text.length);
+    if (replacesWholeText) {
+      event.preventDefault();
+      switchToClipWithUrl(detected, target);
+    }
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>): void => {
@@ -563,7 +683,74 @@ export function NotesQuickCaptureSheet({
     }
   };
 
+  const handleClipSubmit = async (): Promise<void> => {
+    if (!selectedVault || submitting) return;
+    const trimmedUrl = clipUrl.trim();
+    if (!detectSingleHttpUrl(trimmedUrl)) {
+      setError('Enter a valid http:// or https:// URL to clip.');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const result = await api.clipUrl(selectedVault.id, {
+        url: trimmedUrl,
+        sourceTier: clipSourceTier,
+        ...(clipNote.trim() ? { note: clipNote.trim() } : {}),
+      });
+      saveCapturePref(hostId, { vaultId: selectedVault.id, target: 'clip' });
+      emitVaultTreeChanged({ hostId, vaultId: selectedVault.id });
+      const payload = { vaultId: selectedVault.id, clip: result };
+      setClipResult(payload);
+      onClipped?.(payload);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not clip URL.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOpenClippedNote = (): void => {
+    if (!clipResult) return;
+    emitVaultNoteOpenIntent({
+      hostId,
+      vaultId: clipResult.vaultId,
+      path: clipResult.clip.path,
+      mode: 'permanent',
+    });
+    onOpenNote?.(clipResult.vaultId, clipResult.clip.path);
+    onClose();
+  };
+
+  const handleIngestClipInChat = async (): Promise<void> => {
+    if (!clipResult || ingesting) return;
+    setIngesting(true);
+    setError(null);
+    try {
+      if (onIngestInChat) {
+        await onIngestInChat(clipResult.vaultId, clipResult.clip);
+      } else {
+        const chat = await api.createPlannerChat({ docWorkspaceId: clipResult.vaultId });
+        await api.queuePlannerPrompt(chat.id, {
+          content: buildClipIngestPrompt(clipResult.clip),
+        });
+      }
+      onClose();
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not start AI Chat for ingestion.');
+    } finally {
+      setIngesting(false);
+    }
+  };
+
   const handleSubmit = async (): Promise<void> => {
+    if (target === 'clip') {
+      await handleClipSubmit();
+      return;
+    }
     if (!selectedVault || submitting) return;
     if (destinationPreview && !destinationPreview.ok) {
       setError(destinationPreview.error);
@@ -663,6 +850,13 @@ export function NotesQuickCaptureSheet({
     }
   };
 
+  const handleClipInputKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      if (canSubmit) void handleSubmit();
+    }
+  };
+
   const imagePreviews = pendingFiles.filter((f) => Boolean(previewUrls[f.localId]));
 
   return (
@@ -736,6 +930,16 @@ export function NotesQuickCaptureSheet({
               disabled={submitting}
             >
               Inbox
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={target === 'clip'}
+              className={target === 'clip' ? 'active' : ''}
+              onClick={() => handleTargetChange('clip')}
+              disabled={submitting}
+            >
+              Clip URL → {clipRawFolder}/
             </button>
             <button
               type="button"
@@ -881,13 +1085,15 @@ export function NotesQuickCaptureSheet({
 
           {destinationPreview && destinationPreview.ok && (
             <div className="notes-capture-dest" title={destinationPreview.path}>
-              <Icon name="file" size={13} />
+              <Icon name={target === 'clip' ? 'globe' : 'file'} size={13} />
               <span className="notes-capture-dest-path">
                 {target === 'daily'
                   ? `Append to ${destinationPreview.path}`
                   : target === 'task'
                     ? `Add task to ${destinationPreview.path}`
-                    : `New note: ${destinationPreview.path}`}
+                    : target === 'clip'
+                      ? `Clip clean Markdown into ${destinationPreview.path}`
+                      : `New note: ${destinationPreview.path}`}
               </span>
             </div>
           )}
@@ -903,166 +1109,348 @@ export function NotesQuickCaptureSheet({
           )}
         </div>
 
-        {target === 'inbox' && (
-          <input
-            type="text"
-            className="notes-capture-title-input"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Title (optional — defaults to timestamp)"
-            aria-label="Inbox note title (optional)"
-            maxLength={120}
-            disabled={submitting}
-          />
-        )}
+        {target === 'clip' ? (
+          clipResult ? (
+            <div className="notes-capture-clip-result">
+              <div
+                className={`notes-capture-clip-toast${clipResult.clip.deduplicated ? ' is-dedup' : ' is-created'}`}
+                role="status"
+                aria-live="polite"
+              >
+                <Icon name={clipResult.clip.deduplicated ? 'info' : 'check'} size={16} />
+                <div className="notes-capture-clip-toast-body">
+                  <div className="notes-capture-clip-toast-heading">
+                    {clipResult.clip.deduplicated
+                      ? 'Already clipped — deduplicated to existing note'
+                      : 'Clipped URL to vault'}
+                  </div>
+                  <div className="notes-capture-clip-toast-title">{clipResult.clip.title}</div>
+                  <div className="notes-capture-clip-toast-meta">
+                    <span className="notes-capture-clip-toast-path">{clipResult.clip.path}</span>
+                    <span className="notes-capture-clip-badge">
+                      {formatClipExtractorLabel(clipResult.clip.extractor)}
+                    </span>
+                    <span className="notes-capture-clip-badge">
+                      {clipResult.clip.wordCount.toLocaleString()} words
+                    </span>
+                  </div>
+                </div>
+              </div>
 
-        <textarea
-          ref={textareaRef}
-          className="notes-capture-textarea"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={handleTextareaKeyDown}
-          onPaste={handlePaste}
-          placeholder={
-            target === 'daily'
-              ? "Capture a thought for today's daily note…"
-              : target === 'task'
-                ? 'What needs to get done?'
-                : 'Capture a new note into inbox…'
-          }
-          aria-label={target === 'task' ? 'Quick task text' : 'Quick capture note text'}
-          rows={target === 'task' ? 3 : 5}
-          autoFocus
-          disabled={submitting}
-        />
+              {error && (
+                <div className="error-box notes-capture-error" role="alert">
+                  {error}
+                </div>
+              )}
 
-        {taskLinePreview && (
-          <div className="notes-capture-task-preview" title="Markdown checklist line to be written">
-            <code>{taskLinePreview}</code>
-          </div>
-        )}
-
-        {imagePreviews.length > 0 && (
-          <div className="notes-capture-thumbs" aria-label="Attached photo previews">
-            {imagePreviews.map((item) => (
-              <div key={item.localId} className="notes-capture-thumb">
-                <img src={previewUrls[item.localId]} alt={item.name} />
+              <div className="notes-capture-clip-result-actions">
                 <button
                   type="button"
-                  className="notes-capture-thumb-remove"
-                  onClick={() => removeFile(item.localId)}
-                  aria-label={`Remove ${item.name}`}
-                  disabled={submitting}
+                  className="primary"
+                  onClick={handleOpenClippedNote}
+                  disabled={ingesting}
                 >
-                  <Icon name="close" size={12} />
+                  Open note
+                </button>
+                <button
+                  type="button"
+                  className="planner-btn"
+                  onClick={() => void handleIngestClipInChat()}
+                  disabled={ingesting}
+                >
+                  {ingesting ? 'Opening AI Chat…' : 'Ingest in AI Chat'}
+                </button>
+                <button
+                  type="button"
+                  className="planner-btn"
+                  onClick={() => {
+                    setClipResult(null);
+                    setClipUrl('');
+                    setClipNote('');
+                    setAutoDetectedUrl(null);
+                    setError(null);
+                  }}
+                  disabled={ingesting}
+                >
+                  Clip another
+                </button>
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className="planner-btn"
+                  onClick={onClose}
+                  disabled={ingesting}
+                >
+                  Done
                 </button>
               </div>
-            ))}
-          </div>
+            </div>
+          ) : (
+            <div className="notes-capture-clip-controls">
+              {autoDetectedUrl && (
+                <div className="notes-capture-url-pill" role="status">
+                  <span className="notes-capture-url-pill-btn">
+                    <Icon name="link" size={13} />
+                    <span>Clip URL detected</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="notes-capture-url-pill-revert"
+                    onClick={handleRevertAutoClip}
+                    disabled={submitting}
+                  >
+                    Keep as plain note
+                  </button>
+                </div>
+              )}
+
+              <input
+                type="url"
+                className="notes-capture-title-input"
+                value={clipUrl}
+                onChange={(e) => {
+                  setClipUrl(e.target.value);
+                  setError(null);
+                }}
+                onKeyDown={handleClipInputKeyDown}
+                placeholder="https://arxiv.org/abs/... or engineering blog URL"
+                aria-label="URL to clip"
+                maxLength={2048}
+                autoFocus
+                disabled={submitting}
+              />
+
+              <div className="notes-capture-clip-authority-row">
+                <span className="notes-capture-label">Authority</span>
+                <div
+                  className="mode-tabs notes-capture-clip-authority-tabs"
+                  role="radiogroup"
+                  aria-label="Source authority"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={clipSourceTier === 'primary'}
+                    className={clipSourceTier === 'primary' ? 'active' : ''}
+                    onClick={() => setClipSourceTier('primary')}
+                    disabled={submitting}
+                  >
+                    Primary
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={clipSourceTier === 'commentary'}
+                    className={clipSourceTier === 'commentary' ? 'active' : ''}
+                    onClick={() => setClipSourceTier('commentary')}
+                    disabled={submitting}
+                  >
+                    Commentary
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                className="notes-capture-title-input"
+                value={clipNote}
+                onChange={(e) => setClipNote(e.target.value)}
+                onKeyDown={handleClipInputKeyDown}
+                placeholder="Why I saved this (optional)"
+                aria-label="Why I saved this (optional)"
+                maxLength={2000}
+                disabled={submitting}
+              />
+            </div>
+          )
+        ) : (
+          <>
+            {target === 'inbox' && (
+              <input
+                type="text"
+                className="notes-capture-title-input"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Title (optional — defaults to timestamp)"
+                aria-label="Inbox note title (optional)"
+                maxLength={120}
+                disabled={submitting}
+              />
+            )}
+
+            {detectedTextUrl && (
+              <div className="notes-capture-url-pill" role="status">
+                <button
+                  type="button"
+                  className="notes-capture-url-pill-btn"
+                  onClick={() => switchToClipWithUrl(detectedTextUrl, target)}
+                  disabled={submitting}
+                >
+                  <Icon name="link" size={13} />
+                  <span>Clip URL detected — clip to {clipRawFolder}/</span>
+                </button>
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              className="notes-capture-textarea"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={handleTextareaKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                target === 'daily'
+                  ? "Capture a thought for today's daily note…"
+                  : target === 'task'
+                    ? 'What needs to get done?'
+                    : 'Capture a new note into inbox…'
+              }
+              aria-label={target === 'task' ? 'Quick task text' : 'Quick capture note text'}
+              rows={target === 'task' ? 3 : 5}
+              autoFocus
+              disabled={submitting}
+            />
+
+            {taskLinePreview && (
+              <div className="notes-capture-task-preview" title="Markdown checklist line to be written">
+                <code>{taskLinePreview}</code>
+              </div>
+            )}
+
+            {imagePreviews.length > 0 && (
+              <div className="notes-capture-thumbs" aria-label="Attached photo previews">
+                {imagePreviews.map((item) => (
+                  <div key={item.localId} className="notes-capture-thumb">
+                    <img src={previewUrls[item.localId]} alt={item.name} />
+                    <button
+                      type="button"
+                      className="notes-capture-thumb-remove"
+                      onClick={() => removeFile(item.localId)}
+                      aria-label={`Remove ${item.name}`}
+                      disabled={submitting}
+                    >
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {pendingFiles.length > 0 && (
+              <PendingFileChips files={pendingFiles} onRemove={removeFile} />
+            )}
+
+            {isRecording && (
+              <div className="notes-capture-voice-bar" role="status" aria-live="polite">
+                <button
+                  type="button"
+                  className={`voice-discard-btn${overDiscard ? ' active' : ''}`}
+                  onClick={() => void micRef.current?.cancel()}
+                  aria-label="Discard voice recording"
+                  title="Discard recording"
+                >
+                  <Icon name="trash" size={15} />
+                </button>
+                <span className="notes-capture-voice-timer">{formatElapsed(recordSeconds)}</span>
+                <span className="notes-capture-voice-wave" aria-hidden="true">
+                  {CAPTURE_WAVE_BARS.map((profile, idx) => {
+                    const height = Math.max(4, Math.round(4 + profile * Math.min(1, recordLevel * 3.5) * 16));
+                    return <span key={idx} style={{ height: `${height}px` }} />;
+                  })}
+                </span>
+                <span className="notes-capture-voice-hint">
+                  {overDiscard ? 'Release to discard' : 'Tap mic to finish'}
+                </span>
+              </div>
+            )}
+
+            {isTranscribing && (
+              <div className="notes-capture-status" role="status" aria-live="polite">
+                Transcribing voice note…
+              </div>
+            )}
+          </>
         )}
 
-        {pendingFiles.length > 0 && (
-          <PendingFileChips files={pendingFiles} onRemove={removeFile} />
-        )}
-
-        {isRecording && (
-          <div className="notes-capture-voice-bar" role="status" aria-live="polite">
-            <button
-              type="button"
-              className={`voice-discard-btn${overDiscard ? ' active' : ''}`}
-              onClick={() => void micRef.current?.cancel()}
-              aria-label="Discard voice recording"
-              title="Discard recording"
-            >
-              <Icon name="trash" size={15} />
-            </button>
-            <span className="notes-capture-voice-timer">{formatElapsed(recordSeconds)}</span>
-            <span className="notes-capture-voice-wave" aria-hidden="true">
-              {CAPTURE_WAVE_BARS.map((profile, idx) => {
-                const height = Math.max(4, Math.round(4 + profile * Math.min(1, recordLevel * 3.5) * 16));
-                return <span key={idx} style={{ height: `${height}px` }} />;
-              })}
-            </span>
-            <span className="notes-capture-voice-hint">
-              {overDiscard ? 'Release to discard' : 'Tap mic to finish'}
-            </span>
-          </div>
-        )}
-
-        {isTranscribing && (
-          <div className="notes-capture-status" role="status" aria-live="polite">
-            Transcribing voice note…
-          </div>
-        )}
-
-        {error && (
+        {!clipResult && error && (
           <div className="error-box notes-capture-error" role="alert">
             {error}
           </div>
         )}
 
-        <div className="notes-capture-footer">
-          <div className="notes-capture-tools">
-            <AttachButton
-              anyFile
-              onFiles={uploadFiles}
-              disabled={submitting || isRecording || isTranscribing}
-            />
-            {voiceEnabled && (
-              <div className="notes-capture-mic-wrap">
-                <MicButton
-                  ref={micRef}
-                  onRecorded={(u) => void handleVoiceRecorded(u)}
-                  onError={(msg) => setError(msg)}
-                  onRecordingChange={setIsRecording}
-                  onLevel={setRecordLevel}
-                  onOverDiscardChange={setOverDiscard}
-                  disabled={submitting || isTranscribing}
-                  deviceId={selectedMicId || undefined}
-                  onContextMenu={(e) => {
-                    if (micDevices.length <= 1) return;
-                    e.preventDefault();
-                    void refreshMics();
-                    setMicPickerOpen((v) => !v);
-                  }}
+        {!clipResult && (
+          <div className="notes-capture-footer">
+            <div className="notes-capture-tools">
+              {target !== 'clip' && (
+                <AttachButton
+                  anyFile
+                  onFiles={uploadFiles}
+                  disabled={submitting || isRecording || isTranscribing}
                 />
-                {micPickerOpen && (
-                  <MicPicker
-                    devices={micDevices}
-                    selectedDeviceId={selectedMicId}
-                    onSelect={(id) => {
-                      selectMic(id);
-                      setMicPickerOpen(false);
+              )}
+              {target !== 'clip' && voiceEnabled && (
+                <div className="notes-capture-mic-wrap">
+                  <MicButton
+                    ref={micRef}
+                    onRecorded={(u) => void handleVoiceRecorded(u)}
+                    onError={(msg) => setError(msg)}
+                    onRecordingChange={setIsRecording}
+                    onLevel={setRecordLevel}
+                    onOverDiscardChange={setOverDiscard}
+                    disabled={submitting || isTranscribing}
+                    deviceId={selectedMicId || undefined}
+                    onContextMenu={(e) => {
+                      if (micDevices.length <= 1) return;
+                      e.preventDefault();
+                      void refreshMics();
+                      setMicPickerOpen((v) => !v);
                     }}
-                    onClose={() => setMicPickerOpen(false)}
                   />
-                )}
-              </div>
-            )}
-          </div>
+                  {micPickerOpen && (
+                    <MicPicker
+                      devices={micDevices}
+                      selectedDeviceId={selectedMicId}
+                      onSelect={(id) => {
+                        selectMic(id);
+                        setMicPickerOpen(false);
+                      }}
+                      onClose={() => setMicPickerOpen(false)}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
 
-          <div className="notes-capture-actions">
-            <button
-              type="button"
-              className="planner-btn"
-              onClick={() => {
-                if (isRecording) void micRef.current?.cancel();
-                onClose();
-              }}
-              disabled={submitting}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="primary notes-capture-submit"
-              onClick={() => void handleSubmit()}
-              disabled={!canSubmit}
-            >
-              {submitting ? 'Capturing…' : 'Capture'}
-            </button>
+            <div className="notes-capture-actions">
+              <button
+                type="button"
+                className="planner-btn"
+                onClick={() => {
+                  if (isRecording) void micRef.current?.cancel();
+                  onClose();
+                }}
+                disabled={submitting}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary notes-capture-submit"
+                onClick={() => void handleSubmit()}
+                disabled={!canSubmit}
+              >
+                {target === 'clip'
+                  ? submitting
+                    ? 'Clipping…'
+                    : 'Clip URL'
+                  : submitting
+                    ? 'Capturing…'
+                    : 'Capture'}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

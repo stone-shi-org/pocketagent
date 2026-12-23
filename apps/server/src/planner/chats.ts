@@ -84,6 +84,7 @@ import type { NotesTaskIndexService } from '../notes/task-index.js';
 import type { NoteAnnotationsService } from '../notes/annotations.js';
 import type { NotesInkNotebookService } from '../notes/ink-notebooks.js';
 import type { NotesVaultConfigService } from '../notes/vault-config.js';
+import type { NotesFeedScoutService } from '../notes/feed-scout.js';
 import { createPlannerStickerAutoTagger } from '../clipart/auto-tag.js';
 import {
   detectRasterImageFormat,
@@ -367,7 +368,11 @@ export function basePlannerSystemPrompt(
                   'search across all registered Notes vaults by default (or pass vaults: ["<name>"] to narrow scope, ' +
                   'path for a folder/file prefix, or tag for an Obsidian #tag). Each result carries the vault label, ' +
                   'path, heading location, version hash, and fenced snippet. Use get_backlinks(path, vault?, includeUnlinked?) ' +
-                  'to inspect linked and unlinked mentions pointing to a note, query_tasks(query?, vault?, limit?) ' +
+                  'to inspect linked and unlinked mentions pointing to a note, get_vault_health(vault?, prefix?, staleDays?, limit?) ' +
+                  'for derived wiki/vault health diagnostics (orphans, broken links, dead ends, stale pages, uningested raw/), ' +
+                  'get_learning_progress(vault?, path?, asOf?) for curriculum track progress, prerequisite unlock status, and due reviews, ' +
+                  'fetch_vault_feeds(vault?, sourceIds?, markSeen?, sinceHours?) to fetch new unseen items from enabled Knowledge Studio feed sources (RSS/Atom, HF Daily Papers, arXiv, HN) grouped by vip/triage and primary/commentary, ' +
+                  'query_tasks(query?, vault?, limit?) ' +
                   'to search indexed Markdown tasks across the vault, list_note_annotations(vault?, path?, kind?, limit?) ' +
                   'to read personal annotations on a note or vault, and create_note_annotation(path, quote, kind, ...) ' +
                   'to propose a non-destructive personal annotation anchored to an exact quote from the note. ' +
@@ -609,6 +614,8 @@ export interface PlannerChatServiceOptions {
   notesInkNotebooks?: NotesInkNotebookService;
   /** PA-297 (Ink Notebooks 2): Per-vault config (e.g. default holiday regions). */
   notesVaultConfig?: NotesVaultConfigService;
+  /** PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed scout engine. */
+  notesFeedScout?: NotesFeedScoutService;
   /** PA-297 (Ink Notebooks 2): Host-wide shared clipart/sticker library. */
   clipart?: ClipartService;
   /** PA-299 (Ink Notebooks 4): AI sticker generation using configured `image`-capable model. */
@@ -6523,6 +6530,7 @@ export class PlannerChatService {
       ...(this.transcriptSearch ? { transcriptSearch: this.transcriptSearch } : {}),
       ...(this.opts.notesInkNotebooks ? { notesInkNotebooks: this.opts.notesInkNotebooks } : {}),
       ...(this.opts.notesVaultConfig ? { notesVaultConfig: this.opts.notesVaultConfig } : {}),
+      ...(this.opts.notesFeedScout ? { notesFeedScout: this.opts.notesFeedScout } : {}),
       ...(this.opts.clipart ? { clipart: this.opts.clipart } : {}),
       ...(this.opts.clipartGenerate
         ? {

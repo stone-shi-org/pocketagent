@@ -60,6 +60,9 @@ import type { NotesSyncService } from './notes/sync.js';
 import type { NotesWorktreeService } from './notes/worktrees.js';
 import type { NotesLinkIndexService } from './notes/link-index.js';
 import type { NotesVaultConfigService } from './notes/vault-config.js';
+import type { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
+import type { NotesClipperService } from './notes/clipper.js';
+import type { NotesFeedScoutService } from './notes/feed-scout.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
@@ -129,6 +132,12 @@ export interface PocketContext {
   notesLinks: NotesLinkIndexService;
   /** PA-203 (Notes v2): Dedicated `.pocketagent-notes/vault.json` config service & watcher. */
   notesVaultConfig: NotesVaultConfigService;
+  /** PA-327 (Notes Knowledge Studio, Phase 1): Idempotent Knowledge Studio vault scaffolder. */
+  notesKnowledgeScaffold: NotesKnowledgeScaffoldService;
+  /** PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper clipper into `raw/`. */
+  notesClipper: NotesClipperService;
+  /** PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed scout engine (RSS, HF, arXiv, HN). */
+  notesFeedScout: NotesFeedScoutService;
   /** PA-205 (Notes v2): Iconize-compatible folder & file icon resolver and custom SVG store. */
   notesIcons: NotesIconService;
   /** PA-203 (Notes v2): Derived SQLite task index and single-line task splice mutations. */

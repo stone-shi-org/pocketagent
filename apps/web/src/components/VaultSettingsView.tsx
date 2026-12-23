@@ -53,6 +53,7 @@ import {
 import type { VirtualViewComponentProps } from '../notes/view-registry.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon, type IconName } from './Icon.js';
+import { VaultKnowledgeSettingsSection } from './VaultKnowledgeSettingsSection.js';
 
 const INDEX_POLL_INTERVAL_MS = 2_000;
 
@@ -103,6 +104,7 @@ export function VaultSettingsView({
   onVaultConfigUpdated,
   onVaultUpdated,
   onOpenConflictDialog,
+  onRefreshTree,
   onApiError,
 }: VirtualViewComponentProps): JSX.Element {
   const api = useHostApi();
@@ -552,6 +554,15 @@ export function VaultSettingsView({
             {notice}
           </div>
         )}
+
+        <VaultKnowledgeSettingsSection
+          vault={activeVault}
+          vaultConfig={vaultConfig}
+          refreshNonce={refreshNonce}
+          onVaultConfigUpdated={onVaultConfigUpdated}
+          onRefreshTree={onRefreshTree}
+          onApiError={onApiError}
+        />
 
         <VaultSettingsSection
           title="Search & Semantic Embeddings"

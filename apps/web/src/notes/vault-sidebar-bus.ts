@@ -59,18 +59,25 @@ export interface VaultRevealFileRequest {
   path: string;
 }
 
+export interface VaultConfigChangedNotice {
+  hostId: string;
+  vaultId: string;
+}
+
 type TagListener = (req: VaultTagFilterRequest) => void;
 type TreeListener = (notice: VaultTreeChangedNotice) => void;
 type OpenIntentListener = (intent: VaultNoteOpenIntent) => void;
 /** Returns `true` when the active mounted vault page owns the update. */
 type PathMutationListener = (notice: VaultPathMutationNotice) => boolean;
 type RevealFileListener = (req: VaultRevealFileRequest) => void;
+type ConfigChangedListener = (notice: VaultConfigChangedNotice) => void;
 
 const tagListeners = new Set<TagListener>();
 const treeListeners = new Set<TreeListener>();
 const openIntentListeners = new Set<OpenIntentListener>();
 const pathMutationListeners = new Set<PathMutationListener>();
 const revealFileListeners = new Set<RevealFileListener>();
+const configChangedListeners = new Set<ConfigChangedListener>();
 
 const PENDING_INTENT_TTL_MS = 5_000;
 const pendingOpenIntents = new Map<string, { intent: VaultNoteOpenIntent; recordedAt: number }>();
@@ -167,5 +174,16 @@ export function subscribeVaultRevealFile(fn: RevealFileListener): () => void {
   revealFileListeners.add(fn);
   return () => {
     revealFileListeners.delete(fn);
+  };
+}
+
+export function emitVaultConfigChanged(notice: VaultConfigChangedNotice): void {
+  for (const fn of configChangedListeners) fn(notice);
+}
+
+export function subscribeVaultConfigChanged(fn: ConfigChangedListener): () => void {
+  configChangedListeners.add(fn);
+  return () => {
+    configChangedListeners.delete(fn);
   };
 }

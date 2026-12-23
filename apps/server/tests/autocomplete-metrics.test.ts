@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AUTOCOMPLETE_EVENTS_MAX_ROWS,
@@ -16,6 +17,7 @@ import { buildApp } from '../src/app.js';
 import {
   AUTOCOMPLETE_EVENTS_DDL,
   AUTOCOMPLETE_METRICS_DDL,
+  MIGRATIONS,
   openDatabase,
 } from '../src/db/index.js';
 import { isAllowedProvisionRoute, rejectForbiddenConfigKeys } from '../src/mcp-server/tools.js';
@@ -1763,31 +1765,58 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
   it('PA-308: migrates existing pre-PA-308 DB (both schema_version migration and idempotent PRAGMA repair) preserving existing rows', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-ac-mig-'));
     try {
+      const pa308Index = MIGRATIONS.findIndex((m) =>
+        m.includes('ALTER TABLE autocomplete_metrics ADD COLUMN prompt_tokens'),
+      );
+      expect(pa308Index).toBeGreaterThan(0);
+
       for (const mode of ['version_step', 'same_version_probe'] as const) {
         const dbPath = path.join(dir, `${mode}.db`);
-        const initial = openDatabase(dbPath);
-        const version = (initial.prepare('SELECT version FROM schema_version').get() as { version: number }).version;
         const today = utcDayString(Date.now());
-        // Recreate pre-PA-308 tables and seed legacy rows
-        initial.exec('DROP TABLE autocomplete_metrics; DROP TABLE autocomplete_events;');
-        initial.exec(AUTOCOMPLETE_METRICS_DDL);
-        initial.exec(AUTOCOMPLETE_EVENTS_DDL);
-        initial
-          .prepare(
-            `INSERT INTO autocomplete_metrics (day, source, model_id, wire_mode, device, context_level, shown, req_answered)
-             VALUES (?, 'model', 'legacy-m', 'completions', 'desktop', 'basic', 5, 7)`,
-          )
-          .run(today);
-        initial
-          .prepare(
-            `INSERT INTO autocomplete_events (ts, source, device, context_level, outcome)
-             VALUES (?, 'history', 'desktop', 'basic', 'shown')`,
-          )
-          .run(Date.now());
         if (mode === 'version_step') {
-          initial.prepare('UPDATE schema_version SET version = ?').run(version - 1);
+          // Replay exactly the migrations preceding PA-308 so subsequent
+          // migrations appended later (e.g. PA-328) are also applied cleanly
+          // instead of being re-run on top of an already-migrated schema.
+          const initial = new Database(dbPath);
+          initial.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+          initial.prepare('INSERT INTO schema_version (version) VALUES (?)').run(pa308Index);
+          for (const migration of MIGRATIONS.slice(0, pa308Index)) initial.exec(migration);
+          initial.exec('DROP TABLE IF EXISTS autocomplete_metrics; DROP TABLE IF EXISTS autocomplete_events;');
+          initial.exec(AUTOCOMPLETE_METRICS_DDL);
+          initial.exec(AUTOCOMPLETE_EVENTS_DDL);
+          initial
+            .prepare(
+              `INSERT INTO autocomplete_metrics (day, source, model_id, wire_mode, device, context_level, shown, req_answered)
+               VALUES (?, 'model', 'legacy-m', 'completions', 'desktop', 'basic', 5, 7)`,
+            )
+            .run(today);
+          initial
+            .prepare(
+              `INSERT INTO autocomplete_events (ts, source, device, context_level, outcome)
+               VALUES (?, 'history', 'desktop', 'basic', 'shown')`,
+            )
+            .run(Date.now());
+          initial.close();
+        } else {
+          const initial = openDatabase(dbPath);
+          // Recreate pre-PA-308 tables at head schema_version to exercise the idempotent PRAGMA repair.
+          initial.exec('DROP TABLE autocomplete_metrics; DROP TABLE autocomplete_events;');
+          initial.exec(AUTOCOMPLETE_METRICS_DDL);
+          initial.exec(AUTOCOMPLETE_EVENTS_DDL);
+          initial
+            .prepare(
+              `INSERT INTO autocomplete_metrics (day, source, model_id, wire_mode, device, context_level, shown, req_answered)
+               VALUES (?, 'model', 'legacy-m', 'completions', 'desktop', 'basic', 5, 7)`,
+            )
+            .run(today);
+          initial
+            .prepare(
+              `INSERT INTO autocomplete_events (ts, source, device, context_level, outcome)
+               VALUES (?, 'history', 'desktop', 'basic', 'shown')`,
+            )
+            .run(Date.now());
+          initial.close();
         }
-        initial.close();
 
         const migrated = openDatabase(dbPath);
         const metricCols = (

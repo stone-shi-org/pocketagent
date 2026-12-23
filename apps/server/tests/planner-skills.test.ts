@@ -48,7 +48,7 @@ async function writeSkill(
  * without touching the assertions those tests actually care about.
  */
 async function removeSeededSkillCreator(t: TestApp): Promise<void> {
-  for (const id of ['global:skill-creator']) {
+  for (const id of ['global:skill-creator', 'global:knowledge-wiki-mentor']) {
     if (t.context.skills.get(id)) {
       await t.context.skills.removeGlobalSkill(id);
     }

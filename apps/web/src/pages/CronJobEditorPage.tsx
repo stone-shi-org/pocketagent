@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AgentInfo,
+  CreateCronJobRequest,
   CronJob,
   CronJobExportData,
   CronJobRun,
   CronSchedulePreset,
   CronWorktreeMode,
+  DocWorkspace,
   PlannerModel,
   PlannerProvider,
   PlannerWorkspace,
   ProjectInfo,
+  UpdateCronJobRequest,
   WorkspaceEntry,
 } from '@pocketagent/protocol';
 import { compileCronPreset, cronErrorFor, nextRuns, serverTimeZone } from '@pocketagent/protocol';
@@ -42,6 +45,109 @@ interface Props {
 
 type Every = CronSchedulePreset['every'];
 
+export interface CronDocWorkspaceOption {
+  value: string;
+  label: string;
+  group?: string;
+}
+
+/**
+ * PA-328: Builds the grouped select options for attaching a Pocket Agent
+ * scheduled job to a Notes vault or document workspace (`doc_workspaces.id`).
+ * Preserves a missing-workspace entry if an existing job points at a vault
+ * that was deleted since the job was saved, so the user sees the broken link
+ * instead of the picker silently displaying "None".
+ */
+export function buildCronDocWorkspaceOptions(
+  docWorkspaces: readonly DocWorkspace[],
+  currentDocWorkspaceId: string,
+): CronDocWorkspaceOption[] {
+  const options: CronDocWorkspaceOption[] = [{ value: '', label: 'None (unattached)' }];
+  const trimmedCurrent = currentDocWorkspaceId.trim();
+  const hasCurrent = trimmedCurrent !== '' && docWorkspaces.some((w) => w.id === trimmedCurrent);
+  if (trimmedCurrent !== '' && !hasCurrent) {
+    options.push({
+      value: trimmedCurrent,
+      label: `Missing workspace (${trimmedCurrent})`,
+    });
+  }
+  for (const ws of docWorkspaces) {
+    if (ws.kind === 'notes') {
+      options.push({ value: ws.id, label: ws.name, group: 'Notes vaults' });
+    }
+  }
+  for (const ws of docWorkspaces) {
+    if (ws.kind !== 'notes') {
+      options.push({ value: ws.id, label: ws.name, group: 'Document workspaces' });
+    }
+  }
+  return options;
+}
+
+export interface CronJobFormValues {
+  name: string;
+  enabled: boolean;
+  cwd: string;
+  agent: string;
+  docWorkspaceId: string;
+  prompt: string;
+  worktreeMode: CronWorktreeMode;
+  model: string;
+  effort: string;
+  skipPermissions: boolean;
+  overlapPolicy: 'skip' | 'allow';
+  retentionDays: number;
+  timeZone: string;
+  schedule: { preset: CronSchedulePreset } | { cronExpr: string };
+}
+
+export function buildCronCreatePayload(values: CronJobFormValues): CreateCronJobRequest {
+  const isPocketAgent = values.agent === 'pocketagent';
+  const trimmedDocWs = values.docWorkspaceId.trim();
+  return {
+    name: values.name.trim(),
+    enabled: values.enabled,
+    cwd: values.cwd,
+    agent: values.agent,
+    prompt: values.prompt,
+    worktreeMode: values.worktreeMode,
+    overlapPolicy: values.overlapPolicy,
+    retentionDays: values.retentionDays,
+    skipPermissions: values.skipPermissions,
+    timeZone: values.timeZone,
+    ...(isPocketAgent && trimmedDocWs !== '' ? { docWorkspaceId: trimmedDocWs } : {}),
+    // On create, an empty field is left absent so the agent's own cached
+    // default applies — distinct from the explicit `null` a PATCH sends
+    // to clear a value. See `CreateCronJobRequest.effort`.
+    ...(values.model.trim() !== '' ? { model: values.model.trim() } : {}),
+    ...(values.effort.trim() !== '' ? { effort: values.effort.trim() } : {}),
+    ...values.schedule,
+  };
+}
+
+export function buildCronUpdatePayload(values: CronJobFormValues): UpdateCronJobRequest {
+  const isPocketAgent = values.agent === 'pocketagent';
+  const trimmedDocWs = values.docWorkspaceId.trim();
+  return {
+    name: values.name.trim(),
+    enabled: values.enabled,
+    cwd: values.cwd,
+    agent: values.agent,
+    docWorkspaceId: isPocketAgent && trimmedDocWs !== '' ? trimmedDocWs : null,
+    prompt: values.prompt,
+    worktreeMode: values.worktreeMode,
+    overlapPolicy: values.overlapPolicy,
+    retentionDays: values.retentionDays,
+    skipPermissions: values.skipPermissions,
+    timeZone: values.timeZone,
+    // Explicit `null` rather than omitted: an emptied field means
+    // "clear it", and an omitted key would silently keep the old value.
+    model: values.model.trim() === '' ? null : values.model.trim(),
+    effort: values.effort.trim() === '' ? null : values.effort.trim(),
+    ...values.schedule,
+  };
+}
+
 /**
  * The job editor, plus that job's run history.
  *
@@ -72,6 +178,7 @@ export function CronJobEditorPage({
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceEntry[]>([]);
   const [plannerWorkspaces, setPlannerWorkspaces] = useState<PlannerWorkspace[]>([]);
+  const [docWorkspaces, setDocWorkspaces] = useState<DocWorkspace[]>([]);
   const [plannerModels, setPlannerModels] = useState<PlannerModel[]>([]);
   const [plannerProviders, setPlannerProviders] = useState<PlannerProvider[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
@@ -85,6 +192,7 @@ export function CronJobEditorPage({
   const [name, setName] = useState('');
   const [cwd, setCwd] = useState('');
   const [agent, setAgent] = useState('claude');
+  const [docWorkspaceId, setDocWorkspaceId] = useState('');
   const [prompt, setPrompt] = useState('');
   const [worktreeMode, setWorktreeMode] = useState<CronWorktreeMode>('none');
   const [model, setModel] = useState('');
@@ -121,16 +229,18 @@ export function CronJobEditorPage({
       api.listWorkspaces(),
       api.listProjects().catch(() => ({ projects: [] as ProjectInfo[] })),
       api.listPlannerWorkspaces().catch(() => ({ workspaces: [] as PlannerWorkspace[] })),
+      api.listDocWorkspaces().catch(() => ({ workspaces: [] as DocWorkspace[] })),
       api.listPlannerModels().catch(() => ({ models: [] as PlannerModel[] })),
       api.listPlannerProviders().catch(() => ({ providers: [] as PlannerProvider[] })),
       isNew ? Promise.resolve(null) : api.getCronJob(jobId),
     ])
-      .then(([a, w, p, pw, pm, pp, job]) => {
+      .then(([a, w, p, pw, dw, pm, pp, job]) => {
         if (cancelled) return;
         setAgents(a.agents);
         setWorkspaces(w.workspaces);
         setProjects(p.projects);
         setPlannerWorkspaces(pw.workspaces);
+        setDocWorkspaces(dw.workspaces);
         setPlannerModels(pm.models);
         setPlannerProviders(pp.providers);
 
@@ -138,6 +248,7 @@ export function CronJobEditorPage({
           hydrate(job);
         } else {
           setCwd(w.workspaces[0]?.path ?? '');
+          setDocWorkspaceId('');
           const structured = a.agents.find(
             (x) => x.transports.includes('structured') && x.available,
           );
@@ -160,6 +271,7 @@ export function CronJobEditorPage({
       setName(job.name);
       setCwd(job.cwd);
       setAgent(job.agent);
+      setDocWorkspaceId(job.agent === 'pocketagent' ? (job.docWorkspaceId ?? '') : '');
       setPrompt(job.prompt);
       setWorktreeMode(job.worktreeMode);
       setModel(job.model ?? '');
@@ -214,6 +326,11 @@ export function CronJobEditorPage({
   }, [effectiveExpr, timeZone, exprError]);
 
   const isPocketAgent = agent === 'pocketagent';
+
+  const docWorkspaceOptions = useMemo(
+    () => buildCronDocWorkspaceOptions(docWorkspaces, docWorkspaceId),
+    [docWorkspaces, docWorkspaceId],
+  );
 
   const structuredAgents = agents.filter((a) => a.transports.includes('structured'));
   const agentOptions = useMemo(() => {
@@ -284,45 +401,28 @@ export function CronJobEditorPage({
 
     // Exactly one of `preset`/`cronExpr` — the server refuses both.
     const schedule = scheduleKind === 'preset' ? { preset } : { cronExpr };
+    const formValues: CronJobFormValues = {
+      name,
+      enabled,
+      cwd,
+      agent,
+      docWorkspaceId,
+      prompt,
+      worktreeMode,
+      model,
+      effort,
+      skipPermissions,
+      overlapPolicy,
+      retentionDays,
+      timeZone,
+      schedule,
+    };
 
     try {
       if (isNew) {
-        await api.createCronJob({
-          name: name.trim(),
-          enabled,
-          cwd,
-          agent,
-          prompt,
-          worktreeMode,
-          overlapPolicy,
-          retentionDays,
-          skipPermissions,
-          timeZone,
-          // On create, an empty field is left absent so the agent's own cached
-          // default applies — distinct from the explicit `null` a PATCH sends
-          // to clear a value. See `CreateCronJobRequest.effort`.
-          ...(model.trim() !== '' ? { model: model.trim() } : {}),
-          ...(effort.trim() !== '' ? { effort: effort.trim() } : {}),
-          ...schedule,
-        });
+        await api.createCronJob(buildCronCreatePayload(formValues));
       } else {
-        await api.updateCronJob(jobId, {
-          name: name.trim(),
-          enabled,
-          cwd,
-          agent,
-          prompt,
-          worktreeMode,
-          overlapPolicy,
-          retentionDays,
-          skipPermissions,
-          timeZone,
-          // Explicit `null` rather than omitted: an emptied field means
-          // "clear it", and an omitted key would silently keep the old value.
-          model: model.trim() === '' ? null : model.trim(),
-          effort: effort.trim() === '' ? null : effort.trim(),
-          ...schedule,
-        });
+        await api.updateCronJob(jobId, buildCronUpdatePayload(formValues));
       }
       onDone();
     } catch (err) {
@@ -400,6 +500,7 @@ export function CronJobEditorPage({
         timeZone,
         cwd,
         agent,
+        docWorkspaceId: isPocketAgent && docWorkspaceId.trim() !== '' ? docWorkspaceId.trim() : null,
         worktreeMode,
         model: model ? model : null,
         effort: effort ? effort : null,
@@ -437,7 +538,16 @@ export function CronJobEditorPage({
       }
       if (imported.timeZone) setTimeZone(imported.timeZone);
       if (imported.cwd !== undefined) setCwd(imported.cwd);
-      if (imported.agent) setAgent(imported.agent);
+      if (imported.agent) {
+        setAgent(imported.agent);
+        if (imported.agent !== 'pocketagent') {
+          setDocWorkspaceId('');
+        } else if (imported.docWorkspaceId !== undefined) {
+          setDocWorkspaceId(imported.docWorkspaceId ?? '');
+        }
+      } else if (imported.docWorkspaceId !== undefined) {
+        setDocWorkspaceId(isPocketAgent ? (imported.docWorkspaceId ?? '') : '');
+      }
       if (imported.worktreeMode) setWorktreeMode(imported.worktreeMode);
       if (imported.model !== undefined) setModel(imported.model ?? '');
       if (imported.effort !== undefined) setEffort(imported.effort ?? '');
@@ -531,12 +641,23 @@ export function CronJobEditorPage({
                 setCwd(plannerWorkspaces[0]?.path ?? '');
               }
             } else {
+              setDocWorkspaceId('');
               if (workspaces.length > 0 && !workspaces.some((w) => w.path === cwd) && !flatProjects.some((p) => p.cwd === cwd)) {
                 setCwd(workspaces[0]?.path ?? '');
               }
             }
           }}
         />
+        {isPocketAgent && (
+          <SelectRowNative
+            busy={busy}
+            label="Attach Notes vault / document workspace"
+            value={docWorkspaceId}
+            options={docWorkspaceOptions}
+            help="Optional. Loads WORKSPACE.md, scopes note and document tools to this vault, lists runs in the vault chat panel, and coordinates git sync."
+            onChange={setDocWorkspaceId}
+          />
+        )}
         {!isPocketAgent && (
           <SelectRowNative
             busy={busy}

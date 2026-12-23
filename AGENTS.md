@@ -62,6 +62,7 @@ pnpm test               # Run all tests using vitest
 pnpm generate-token     # Generate secure auth token in .env
 docker/build.sh         # Build an image: thin | claude | all (backend) | hub (gateway)
 pnpm demo:docker        # Verify the image contract against a real container
+pnpm demo:knowledge-ui  # Verify Notes Knowledge Studio UI (PA-332) in real Chrome (desktop, phone, Hub)
 pnpm version:set 1.2.3   # Set the repo semver in all six package.json files
 ./test.sh               # CI entry: install, vitest (JUnit XML), lint, typecheck
 ./build.sh -p           # CI entry: build every target; publish only from a release tag

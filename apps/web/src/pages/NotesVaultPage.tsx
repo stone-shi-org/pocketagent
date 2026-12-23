@@ -2,14 +2,17 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { lazyWithRetry } from '../lazy-with-retry.js';
 import {
   CALENDAR_VIRTUAL_PATH,
+  KNOWLEDGE_HUB_VIRTUAL_PATH,
   chatDotState,
   createNewCanvasContent,
   createNewDashboardMarkdown,
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
+  formatLocalIsoDate,
   isInkNotebookPageJsonPath,
   isInkNotebookPath,
   normalizeVaultDashboardsConfig,
+  normalizeVaultKnowledgeConfig,
   plannerChatDotState,
   spliceFrontmatterIcon,
   type ChatDotState,
@@ -18,6 +21,7 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
+  type LearningNoteContext,
   type NotebookDailyCrossLinksResponse,
   type NotebookPagePromptContext,
   type NoteAnnotation,
@@ -32,6 +36,7 @@ import {
   type NoteVaultInfo,
   type NoteVersionConflictDetail,
   type PlainTextIndex,
+  type UpdateNoteMasteryResponse,
   type VaultIndexNoteItem,
   type VaultConfigResponse,
   type VaultSyncStatus,
@@ -54,6 +59,7 @@ import {
   type InkBreakoutTabItem,
 } from '../components/InkBreakoutTopBar.js';
 import { InkLibraryDrawer } from '../components/InkLibraryDrawer.js';
+import { LessonHeaderStrip } from '../components/LessonHeaderStrip.js';
 import { NoteCompareView } from '../components/NoteCompareView.js';
 import { NoteContentToolbar } from '../components/NoteContentToolbar.js';
 import { StickerTray } from '../components/StickerTray.js';
@@ -310,13 +316,21 @@ import {
 } from '../notes/ink-engine.js';
 import {
   consumePendingVaultNoteOpenIntent,
+  emitVaultConfigChanged,
   emitVaultRevealFile,
   emitVaultTagFilter,
   emitVaultTreeChanged,
+  subscribeVaultConfigChanged,
   subscribeVaultNoteOpenIntent,
   subscribeVaultPathMutation,
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
+import {
+  buildWorktreeLintBranchName,
+  buildWorktreeLintPrompt,
+  masteryMeta,
+  shouldShowLessonHeaderStrip,
+} from '../notes/knowledge-helpers.js';
 import { setLastOpenedNotePath } from '../notes/vault-last-note-pref.js';
 import { emitVaultInkEvent } from '../notes/vault-ink-bus.js';
 import { defaultNoteViewRegistry } from '../notes/view-registry.js';
@@ -372,6 +386,18 @@ const CodeMirrorNoteEditor = lazyWithRetry(
       default: m.CodeMirrorNoteEditor,
     })),
   'CodeMirrorNoteEditor',
+);
+
+/**
+ * PA-332 (Notes Knowledge Studio, Phase 6): Lazily load the Study panel only
+ * when opened inside a Knowledge-enabled vault so regular vaults stay untouched.
+ */
+const LazyVaultStudyPanel = lazyWithRetry(
+  () =>
+    import('../components/VaultStudyPanel.js').then((m) => ({
+      default: m.VaultStudyPanel,
+    })),
+  'VaultStudyPanel',
 );
 
 type NoteViewMode = 'read' | 'live' | 'source';
@@ -766,6 +792,9 @@ export function NotesVaultPage({
   const [backlinksError, setBacklinksError] = useState<string | null>(null);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
   const [annotationsOpen, setAnnotationsOpen] = useState(false);
+  const [studyOpen, setStudyOpen] = useState(false);
+  const [learningNoteContext, setLearningNoteContext] = useState<LearningNoteContext | null>(null);
+  const [loadingLearningContext, setLoadingLearningContext] = useState(false);
   const refreshAnnotationsRef = useRef<(opts?: RefreshAnnotationsOptions) => Promise<unknown>>(
     () => Promise.resolve(null),
   );
@@ -2671,13 +2700,49 @@ export function NotesVaultPage({
     }
   }, []);
 
+  const knowledgeConfig = useMemo(
+    () => normalizeVaultKnowledgeConfig(vaultConfig?.config.knowledge),
+    [vaultConfig?.config.knowledge],
+  );
+  const knowledgeEnabled = Boolean(vaultConfig?.config.knowledge?.enabled);
+
+  useEffect(() => {
+    if (!knowledgeEnabled) {
+      setStudyOpen(false);
+      setLearningNoteContext(null);
+    }
+  }, [knowledgeEnabled]);
+
+  const loadLearningNoteContext = useCallback(
+    async (targetPath: string): Promise<void> => {
+      if (!knowledgeEnabled || !targetPath) {
+        setLearningNoteContext(null);
+        return;
+      }
+      setLoadingLearningContext(true);
+      try {
+        const res = await api.getVaultLearningStatus(vaultId, {
+          path: targetPath,
+          asOf: formatLocalIsoDate(),
+        });
+        setLearningNoteContext(res.noteContext ?? null);
+      } catch {
+        // Non-fatal: keep previous context cleared on error
+        setLearningNoteContext(null);
+      } finally {
+        setLoadingLearningContext(false);
+      }
+    },
+    [api, vaultId, knowledgeEnabled],
+  );
+
   // Keyboard shortcuts: Ctrl/Cmd+O opens Quick Switcher; Ctrl/Cmd+Shift+O toggles Outline;
   // Ctrl/Cmd+E toggles Read/Edit (Live on desktop); Ctrl/Cmd+S saves immediately;
   // Ctrl/Cmd+Shift+L toggles AI chat panel.
   // Gated on `active` so hidden desktop vault tabs never hijack shortcuts.
   const toggleOutline = useCallback(() => {
     if (!doc) return;
-    const otherDockedOpen = backlinksOpen || annotationsOpen;
+    const otherDockedOpen = backlinksOpen || annotationsOpen || (knowledgeEnabled && studyOpen);
     if (isDesktop && outlinePref.open && outlinePref.mode === 'docked' && otherDockedOpen && rightDockTab !== 'outline') {
       setRightDockTab('outline');
       return;
@@ -2689,10 +2754,13 @@ export function NotesVaultPage({
       }
       return { ...prev, open: nextOpen };
     });
-  }, [doc, isDesktop, outlinePref.open, outlinePref.mode, backlinksOpen, annotationsOpen, rightDockTab, updateOutlinePref]);
+  }, [doc, isDesktop, outlinePref.open, outlinePref.mode, backlinksOpen, annotationsOpen, knowledgeEnabled, studyOpen, rightDockTab, updateOutlinePref]);
 
   const toggleBacklinks = useCallback(() => {
-    const otherDockedOpen = (outlinePref.open && outlinePref.mode === 'docked' && Boolean(doc)) || annotationsOpen;
+    const otherDockedOpen =
+      (outlinePref.open && outlinePref.mode === 'docked' && Boolean(doc)) ||
+      annotationsOpen ||
+      (knowledgeEnabled && studyOpen);
     if (isDesktop && backlinksOpen && otherDockedOpen && rightDockTab !== 'backlinks') {
       setRightDockTab('backlinks');
       return;
@@ -2704,11 +2772,14 @@ export function NotesVaultPage({
       }
       return next;
     });
-  }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, annotationsOpen, rightDockTab]);
+  }, [isDesktop, backlinksOpen, outlinePref.open, outlinePref.mode, doc, annotationsOpen, knowledgeEnabled, studyOpen, rightDockTab]);
 
   const toggleAnnotations = useCallback(() => {
     if (!doc) return;
-    const otherDockedOpen = (outlinePref.open && outlinePref.mode === 'docked') || backlinksOpen;
+    const otherDockedOpen =
+      (outlinePref.open && outlinePref.mode === 'docked') ||
+      backlinksOpen ||
+      (knowledgeEnabled && studyOpen);
     if (isDesktop && annotationsOpen && otherDockedOpen && rightDockTab !== 'annotations') {
       setRightDockTab('annotations');
       return;
@@ -2720,7 +2791,24 @@ export function NotesVaultPage({
       }
       return next;
     });
-  }, [doc, isDesktop, annotationsOpen, outlinePref.open, outlinePref.mode, backlinksOpen, rightDockTab]);
+  }, [doc, isDesktop, annotationsOpen, outlinePref.open, outlinePref.mode, backlinksOpen, knowledgeEnabled, studyOpen, rightDockTab]);
+
+  const toggleStudy = useCallback(() => {
+    if (!doc || !knowledgeEnabled) return;
+    const otherDockedOpen =
+      (outlinePref.open && outlinePref.mode === 'docked') || backlinksOpen || annotationsOpen;
+    if (isDesktop && studyOpen && otherDockedOpen && rightDockTab !== 'study') {
+      setRightDockTab('study');
+      return;
+    }
+    setStudyOpen((prev) => {
+      const next = !prev;
+      if (next && isDesktop) {
+        setRightDockTab('study');
+      }
+      return next;
+    });
+  }, [doc, knowledgeEnabled, isDesktop, studyOpen, outlinePref.open, outlinePref.mode, backlinksOpen, annotationsOpen, rightDockTab]);
 
   const getDirtyTabId = useCallback((): string | null => {
     if (!noteTabsEnabledRef.current) return null;
@@ -6659,18 +6747,172 @@ export function NotesVaultPage({
     isDesktop && Boolean(notePath) && !matchedVirtualView && !loadingNote && backlinksOpen;
   const showDesktopDockedAnnotations =
     isDesktop && Boolean(doc) && !matchedVirtualView && !loadingNote && annotationsOpen;
+  const showDesktopDockedStudy =
+    isDesktop && knowledgeEnabled && Boolean(doc) && !matchedVirtualView && !loadingNote && studyOpen;
   const rightDockOpen =
-    showDesktopDockedOutline || showDesktopDockedBacklinks || showDesktopDockedAnnotations;
+    showDesktopDockedOutline ||
+    showDesktopDockedBacklinks ||
+    showDesktopDockedAnnotations ||
+    showDesktopDockedStudy;
   const rightDockOverlay = isDesktop && !isWidePane;
   const rightDockWidth = rightDockOpen && !rightDockOverlay ? outlinePref.width : 0;
 
   useEffect(() => {
-    return subscribeVaultTreeChanged((notice) => {
+    if (!knowledgeEnabled || !doc || matchedVirtualView) {
+      setLearningNoteContext(null);
+      return;
+    }
+    void loadLearningNoteContext(doc.path);
+  }, [knowledgeEnabled, doc?.path, doc?.version, matchedVirtualView, virtualRefreshNonce, loadLearningNoteContext]);
+
+  const showLessonHeader = Boolean(
+    knowledgeEnabled &&
+      doc &&
+      !matchedVirtualView &&
+      learningNoteContext &&
+      shouldShowLessonHeaderStrip(parsedFrontmatter, learningNoteContext),
+  );
+
+  const handleTriggerKnowledgeChatPrompt = useCallback(
+    (
+      prompt: string,
+      opts?: { mode?: 'send' | 'prefill'; kind?: 'pocket' | 'coding'; cwd?: string },
+    ) => {
+      setChatPanelOpen(true);
+      const seq = ++pendingQuestionSeqRef.current;
+      setPendingQuestionPrompt({
+        seq,
+        questionId: `knowledge:${seq}`,
+        prompt,
+        mode: opts?.mode ?? 'prefill',
+        ...(opts?.kind ? { targetKind: opts.kind } : {}),
+        ...(opts?.cwd ? { targetCwd: opts.cwd } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleStartWorktreeLint = useCallback(
+    async (opts?: { branchName?: string; prompt?: string }): Promise<void> => {
+      if (!vault?.isGitRepo) return;
+      const branchName = opts?.branchName || buildWorktreeLintBranchName();
+      const prompt = opts?.prompt || buildWorktreeLintPrompt(branchName, knowledgeConfig.folders);
+      const existing = worktrees.find((wt) => wt.branch === branchName);
+      const targetWorktree =
+        existing ?? (await api.createVaultWorktree(vaultId, { branchName }));
+      await loadWorktrees();
+      // PA-332: Route worktree lint strictly to a structured coding-agent
+      // session rooted at the worktree `cwd` (Pocket Agent file tools refuse
+      // `.worktrees/` paths as protected metadata).
+      handleTriggerKnowledgeChatPrompt(prompt, {
+        mode: 'prefill',
+        kind: 'coding',
+        cwd: targetWorktree.cwd,
+      });
+    },
+    [
+      api,
+      vaultId,
+      vault?.isGitRepo,
+      worktrees,
+      loadWorktrees,
+      knowledgeConfig.folders,
+      handleTriggerKnowledgeChatPrompt,
+    ],
+  );
+
+  const isActiveNoteDirty = Boolean(
+    doc &&
+      (draft !== savedContentRef.current || saveState === 'dirty' || saveState === 'saving'),
+  );
+
+  /**
+   * PA-332: Flushes any pending unsaved edits on the active note before
+   * `PATCH /learning/mastery` runs so a mastery click never overwrites or
+   * discards user typing. Refuses when an unresolved conflict exists or if
+   * saving fails.
+   */
+  const flushActiveNoteBeforeMastery = useCallback(async (): Promise<
+    { ok: true; version: string | null } | { ok: false; reason: string }
+  > => {
+    const targetPath = activePathRef.current;
+    if (!targetPath) {
+      return { ok: true, version: versionRef.current };
+    }
+    if (conflictRef.current) {
+      return {
+        ok: false,
+        reason: 'Resolve the save conflict on this note before updating mastery.',
+      };
+    }
+    if (draftRef.current !== savedContentRef.current || inFlightSaveRef.current !== null) {
+      cancelDebounce();
+      const saved = await runSave();
+      if (!saved) {
+        return {
+          ok: false,
+          reason: conflictRef.current
+            ? 'This note changed on disk. Resolve the conflict before updating mastery.'
+            : 'Could not save your unsaved edits before updating mastery.',
+        };
+      }
+      // If the user typed more characters while the save was in flight, flush once more.
+      if (draftRef.current !== savedContentRef.current) {
+        const savedAgain = await runSave();
+        if (!savedAgain || draftRef.current !== savedContentRef.current) {
+          return {
+            ok: false,
+            reason: 'Save your latest edits before updating mastery.',
+          };
+        }
+      }
+    }
+    return { ok: true, version: versionRef.current };
+  }, [cancelDebounce, runSave]);
+
+  const handleSafeReloadForStudy = useCallback(async (): Promise<boolean> => {
+    const targetPath = activePathRef.current;
+    if (!targetPath) return true;
+    // Never force-reload over unsaved typing or an unresolved editor conflict.
+    if (
+      draftRef.current !== savedContentRef.current ||
+      inFlightSaveRef.current !== null ||
+      conflictRef.current
+    ) {
+      return false;
+    }
+    await reloadActiveNoteInPlace(targetPath, false);
+    return true;
+  }, [reloadActiveNoteInPlace]);
+
+  const handleMasteryUpdated = useCallback(
+    async (res: UpdateNoteMasteryResponse): Promise<void> => {
+      // Never pass `force = true`: if the user started typing mid-PATCH,
+      // `reloadActiveNoteInPlace(..., false)` preserves their draft and raises
+      // the compare/conflict banner instead of clobbering their edits.
+      await reloadActiveNoteInPlace(res.path, false);
+      setVirtualRefreshNonce((n) => n + 1);
+      await loadLearningNoteContext(res.path);
+    },
+    [reloadActiveNoteInPlace, loadLearningNoteContext],
+  );
+
+  useEffect(() => {
+    const unsubTree = subscribeVaultTreeChanged((notice) => {
       if (notice.hostId === endpoint.id && notice.vaultId === vaultId) {
         scheduleTreeRefresh();
         void loadVaultConfig();
       }
     });
+    const unsubConfig = subscribeVaultConfigChanged((notice) => {
+      if (notice.hostId === endpoint.id && notice.vaultId === vaultId) {
+        void loadVaultConfig();
+      }
+    });
+    return () => {
+      unsubTree();
+      unsubConfig();
+    };
   }, [endpoint.id, vaultId, scheduleTreeRefresh, loadVaultConfig]);
 
   const showBreakoutTabs =
@@ -7096,6 +7338,21 @@ export function NotesVaultPage({
           <Icon name="calendar" size={15} className="vault-virtual-entry-icon" />
           <span>Calendar</span>
         </button>
+
+        {knowledgeEnabled && (
+          <button
+            type="button"
+            className={`vault-virtual-entry${opts.phoneStyle ? ' phone' : ''}${notePath === KNOWLEDGE_HUB_VIRTUAL_PATH ? ' active' : ''}`}
+            data-virtual-entry="knowledge"
+            onClick={() => {
+              closeSheet();
+              void openNoteDirect(KNOWLEDGE_HUB_VIRTUAL_PATH, { mode: 'permanent' });
+            }}
+          >
+            <Icon name="brain" size={15} className="vault-virtual-entry-icon" />
+            <span>Knowledge Hub</span>
+          </button>
+        )}
 
         {sidebarTab === 'search' ? (
           <VaultSearchPanel
@@ -7737,6 +7994,26 @@ export function NotesVaultPage({
           </button>
         )}
 
+        {knowledgeEnabled && doc && !matchedVirtualView && (
+          <button
+            type="button"
+            className={`notes-btn small${studyOpen ? ' primary' : ''}`}
+            data-testid="notes-study-toggle-btn"
+            onClick={toggleStudy}
+            aria-expanded={studyOpen}
+            aria-label="Toggle Study panel"
+            title="Toggle Study panel"
+          >
+            <Icon name="brain" size={14} />
+            {showToolbarLabels && <span>Study</span>}
+            {learningNoteContext?.mastery !== null && learningNoteContext?.mastery !== undefined && (
+              <span className="notes-topbar-count">
+                {masteryMeta(learningNoteContext.mastery).badge}
+              </span>
+            )}
+          </button>
+        )}
+
         {vault && (
           <button
             type="button"
@@ -8251,7 +8528,11 @@ export function NotesVaultPage({
                   entries,
                   vaultConfig,
                   refreshNonce: virtualRefreshNonce,
-                  onVaultConfigUpdated: setVaultConfig,
+                  worktrees,
+                  onVaultConfigUpdated: (nextCfg) => {
+                    setVaultConfig(nextCfg);
+                    emitVaultConfigChanged({ hostId: endpoint.id, vaultId });
+                  },
                   onVaultUpdated: (nextVault) => {
                     setVault(nextVault);
                     if (nextVault.syncStatus !== undefined) {
@@ -8259,6 +8540,9 @@ export function NotesVaultPage({
                     }
                   },
                   onOpenConflictDialog: () => setConflictDialogOpen(true),
+                  onTriggerChatPrompt: handleTriggerKnowledgeChatPrompt,
+                  onStartWorktreeLint: handleStartWorktreeLint,
+                  onOpenWorktreeMerge: (branch) => setMergeBranch(branch),
                   onNavigateNote: (target, heading, opts) => void handleLinkNavigation(target, heading, opts),
                   onRefreshTree: async () => {
                     await loadTree();
@@ -8484,6 +8768,14 @@ export function NotesVaultPage({
                             Cancel
                           </button>
                         </div>
+                      )}
+                      {showLessonHeader && learningNoteContext && (
+                        <LessonHeaderStrip
+                          noteContext={learningNoteContext}
+                          studyOpen={studyOpen}
+                          onNavigateNote={(target) => void handleLinkNavigation(target)}
+                          onToggleStudy={toggleStudy}
+                        />
                       )}
                       {parsedFrontmatter.properties.length > 0 && (
                         <FrontmatterPropertiesCard
@@ -8794,6 +9086,14 @@ export function NotesVaultPage({
                       </button>
                     </div>
                   )}
+                  {showLessonHeader && learningNoteContext && (
+                    <LessonHeaderStrip
+                      noteContext={learningNoteContext}
+                      studyOpen={studyOpen}
+                      onNavigateNote={(target) => void handleLinkNavigation(target)}
+                      onToggleStudy={toggleStudy}
+                    />
+                  )}
                   <Suspense fallback={<div className="spinner">Loading editor…</div>}>
                     <CodeMirrorNoteEditor
                       ref={cmEditorRef}
@@ -8923,6 +9223,14 @@ export function NotesVaultPage({
                   if (isDesktop) return desktopEditorPane;
                   return (
                 <div className="notes-editor-wrap">
+                  {showLessonHeader && learningNoteContext && (
+                    <LessonHeaderStrip
+                      noteContext={learningNoteContext}
+                      studyOpen={studyOpen}
+                      onNavigateNote={(target) => void handleLinkNavigation(target)}
+                      onToggleStudy={toggleStudy}
+                    />
+                  )}
                   <textarea
                     ref={editorTextareaRef}
                     className="notes-plain-editor"
@@ -9047,6 +9355,7 @@ export function NotesVaultPage({
             showOutline={showDesktopDockedOutline}
             showBacklinks={showDesktopDockedBacklinks}
             showAnnotations={showDesktopDockedAnnotations}
+            showStudy={showDesktopDockedStudy}
             activeTab={rightDockTab}
             onSelectTab={setRightDockTab}
             width={outlinePref.width}
@@ -9054,11 +9363,17 @@ export function NotesVaultPage({
             outlineCount={outlineHeadings.length}
             backlinksCount={(backlinks?.linkedCount ?? 0) + (backlinks?.unlinkedCount ?? 0)}
             annotationsCount={noteAnnotations.annotations.length}
+            studyBadge={
+              learningNoteContext?.mastery !== null && learningNoteContext?.mastery !== undefined
+                ? masteryMeta(learningNoteContext.mastery).badge
+                : null
+            }
             overlay={rightDockOverlay}
             onDismissOverlay={() => {
               if (showDesktopDockedOutline) updateOutlinePref((prev) => ({ ...prev, open: false }));
               if (showDesktopDockedBacklinks) setBacklinksOpen(false);
               if (showDesktopDockedAnnotations) setAnnotationsOpen(false);
+              if (showDesktopDockedStudy) setStudyOpen(false);
             }}
             renderOutline={(inTabbedDock) => (
               <NoteOutlinePanel
@@ -9114,6 +9429,44 @@ export function NotesVaultPage({
                 onClose={() => setAnnotationsOpen(false)}
               />
             )}
+            renderStudy={
+              knowledgeEnabled && doc
+                ? (inTabbedDock) => (
+                    <Suspense fallback={<div className="spinner">Loading Study…</div>}>
+                      <LazyVaultStudyPanel
+                        variant="docked"
+                        inTabbedDock={inTabbedDock}
+                        vaultId={vaultId}
+                        notePath={doc.path}
+                        noteTitle={doc.name}
+                        noteVersion={versionRef.current ?? doc.version}
+                        noteContent={previewSource}
+                        entries={entries}
+                        labsFolder={knowledgeConfig.folders.labs}
+                        noteContext={learningNoteContext}
+                        loading={loadingLearningContext}
+                        annotationsCount={noteAnnotations.annotations.length}
+                        hasUnsavedEdits={isActiveNoteDirty}
+                        hasNoteConflict={Boolean(conflict)}
+                        onEnsureSavedBeforeMastery={flushActiveNoteBeforeMastery}
+                        onMasteryUpdated={handleMasteryUpdated}
+                        onReloadNote={handleSafeReloadForStudy}
+                        onRefreshLearning={() => loadLearningNoteContext(doc.path)}
+                        onNavigateNote={(target) => void handleLinkNavigation(target)}
+                        onOpenAnnotations={() => {
+                          setAnnotationsOpen(true);
+                          setRightDockTab('annotations');
+                        }}
+                        onTriggerChatPrompt={(prompt) =>
+                          handleTriggerKnowledgeChatPrompt(prompt, { mode: 'prefill', kind: 'pocket' })
+                        }
+                        onClose={() => setStudyOpen(false)}
+                        onApiError={onApiError}
+                      />
+                    </Suspense>
+                  )
+                : undefined
+            }
           />
         )}
 
@@ -9167,6 +9520,9 @@ export function NotesVaultPage({
                 onDismissDetectedQuestion={handleDismissDetectedQuestion}
                 pendingQuestionPrompt={pendingQuestionPrompt}
                 onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
+                knowledgeEnabled={knowledgeEnabled}
+                knowledgeFolders={knowledgeConfig.folders}
+                onStartWorktreeLint={handleStartWorktreeLint}
                 onOpenFullSession={handlePromoteSession}
                 onOpenFullPlannerChat={handlePromotePlannerChat}
                 onChatRemoved={onChatRemoved}
@@ -9429,6 +9785,44 @@ export function NotesVaultPage({
         />
       )}
 
+      {!isDesktop && knowledgeEnabled && doc && studyOpen && (
+        <Suspense fallback={<div className="spinner">Loading Study…</div>}>
+          <LazyVaultStudyPanel
+            variant="sheet"
+            vaultId={vaultId}
+            notePath={doc.path}
+            noteTitle={doc.name}
+            noteVersion={versionRef.current ?? doc.version}
+            noteContent={previewSource}
+            entries={entries}
+            labsFolder={knowledgeConfig.folders.labs}
+            noteContext={learningNoteContext}
+            loading={loadingLearningContext}
+            annotationsCount={noteAnnotations.annotations.length}
+            hasUnsavedEdits={isActiveNoteDirty}
+            hasNoteConflict={Boolean(conflict)}
+            onEnsureSavedBeforeMastery={flushActiveNoteBeforeMastery}
+            onMasteryUpdated={handleMasteryUpdated}
+            onReloadNote={handleSafeReloadForStudy}
+            onRefreshLearning={() => loadLearningNoteContext(doc.path)}
+            onNavigateNote={(target) => {
+              setStudyOpen(false);
+              void handleLinkNavigation(target);
+            }}
+            onOpenAnnotations={() => {
+              setStudyOpen(false);
+              setAnnotationsOpen(true);
+            }}
+            onTriggerChatPrompt={(prompt) => {
+              setStudyOpen(false);
+              handleTriggerKnowledgeChatPrompt(prompt, { mode: 'prefill', kind: 'pocket' });
+            }}
+            onClose={() => setStudyOpen(false)}
+            onApiError={onApiError}
+          />
+        </Suspense>
+      )}
+
       {!breakout && isDesktop && active && vault && (
         <FloatingVaultChatPanel
           open={chatPanelOpen}
@@ -9459,6 +9853,9 @@ export function NotesVaultPage({
           onDismissDetectedQuestion={handleDismissDetectedQuestion}
           pendingQuestionPrompt={pendingQuestionPrompt}
           onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
+          knowledgeEnabled={knowledgeEnabled}
+          knowledgeFolders={knowledgeConfig.folders}
+          onStartWorktreeLint={handleStartWorktreeLint}
           onOpenFullSession={onOpenSession}
           onOpenFullPlannerChat={onOpenPlannerChat}
           onChatRemoved={onChatRemoved}
@@ -9518,6 +9915,9 @@ export function NotesVaultPage({
             onDismissDetectedQuestion={handleDismissDetectedQuestion}
             pendingQuestionPrompt={pendingQuestionPrompt}
             onConsumePendingQuestionPrompt={handleConsumePendingQuestionPrompt}
+            knowledgeEnabled={knowledgeEnabled}
+            knowledgeFolders={knowledgeConfig.folders}
+            onStartWorktreeLint={handleStartWorktreeLint}
             onOpenFullSession={breakout ? handlePromoteSession : onOpenSession}
             onOpenFullPlannerChat={breakout ? handlePromotePlannerChat : onOpenPlannerChat}
             onChatRemoved={onChatRemoved}

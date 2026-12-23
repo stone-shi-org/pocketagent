@@ -39,9 +39,10 @@ interface EphemeralEntry {
  * - **Hashed in RAM:** indexed by `sha256(token)` so the plaintext token lives
  *   only inside the Agent SDK's in-memory `options.mcpServers` entry for that
  *   session.
- * - **Closed read-only tool allowlist:** `allowedTools = ['list_vaults',
- *   'search_notes', 'get_backlinks', 'read_note', 'query_tasks',
- *   'list_note_annotations']` under scope `read`. Cannot read session
+ * - **Closed read-only tool allowlist:** `allowedTools = [...NOTES_MCP_TOOL_NAMES]`
+ *   (including `list_vaults`, `search_notes`, `get_backlinks`, `read_note`,
+ *   `query_tasks`, `list_note_annotations`, `get_vault_health`, and
+ *   `get_learning_progress`) under scope `read`. Cannot read session
  *   transcripts, webhooks, cron jobs, or start sessions — zero write tools and
  *   zero recursive loop surface.
  * - **Session-bound lifetime:** revoked immediately when the session exits,

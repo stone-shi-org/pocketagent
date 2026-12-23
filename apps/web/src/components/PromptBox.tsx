@@ -209,6 +209,16 @@ export function slashCommandPickText(
   return `/${command.name} `;
 }
 
+/**
+ * Merges a prefill prompt into an existing composer draft without overwriting
+ * text the user has already typed (PA-332).
+ */
+export function mergePrefillDraft(existingDraft: string, rawPrompt: string): string {
+  if (existingDraft.trim().length === 0) return rawPrompt;
+  if (existingDraft.includes(rawPrompt)) return existingDraft;
+  return `${existingDraft.trimEnd()}\n\n${rawPrompt}`;
+}
+
 interface Props {
   sessionId: string;
   /**
@@ -517,6 +527,19 @@ export interface PendingQuestionPrompt {
   seq: number;
   questionId: string;
   prompt: string;
+  /**
+   * `'send'` (default, PA-215/CoderPad): immediately submits the prompt.
+   * `'prefill'` (PA-332 Knowledge Studio quick actions): populates the draft and
+   * focuses the composer so the human can review or edit before sending.
+   */
+  mode?: 'send' | 'prefill';
+  /**
+   * PA-332: Optional routing constraint honored by `VaultChatPanel` so worktree
+   * lint prompts open a structured coding-agent session in the lint worktree
+   * (`cwd`) instead of a Pocket Agent chat on the main vault.
+   */
+  targetKind?: 'pocket' | 'coding';
+  targetCwd?: string;
 }
 
 /**
@@ -1062,19 +1085,25 @@ export function PromptBox({
 
   useEffect(() => {
     if (!pendingQuestionPrompt) return;
-    if (disabled) return;
+    const promptMode = pendingQuestionPrompt.mode ?? 'send';
+    if (promptMode !== 'prefill' && disabled) return;
     if (pendingQuestionPrompt.seq === lastConsumedQuestionSeqRef.current) return;
     lastConsumedQuestionSeqRef.current = pendingQuestionPrompt.seq;
 
     const seq = pendingQuestionPrompt.seq;
     const rawPrompt = pendingQuestionPrompt.prompt;
+    onConsumePendingQuestionPromptRef.current?.(seq);
+    if (promptMode === 'prefill') {
+      setText(mergePrefillDraft(textRefForPendingImage.current, rawPrompt));
+      requestAnimationFrame(() => ref.current?.focus());
+      return;
+    }
     const composed = composeOutgoingPrompt(
       rawPrompt,
       noteContextForQuestionRef.current,
       LIMITS.maxInputChars,
       commandsForQuestionRef.current,
     );
-    onConsumePendingQuestionPromptRef.current?.(seq);
     void Promise.resolve(onSendForQuestionRef.current(composed.outgoing)).then((sent) => {
       if (sent) {
         if (composed.contextApplied) onPromptSentForQuestionRef.current?.();

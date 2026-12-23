@@ -442,8 +442,8 @@ describe('the tool catalog', () => {
       if (tool.name !== 'edit_image') {
         expect(tool.name).not.toMatch(bannedToolNames);
       }
-      // PA-192 / PA-193 / PA-284: every note/vault/backlink/annotation tool on `/mcp` must stay strictly read-only under scope `read`.
-      if (/note|vault|backlink|annotation/i.test(tool.name)) {
+      // PA-192 / PA-193 / PA-284 / PA-329: every note/vault/backlink/annotation/learning tool on `/mcp` must stay strictly read-only under scope `read`.
+      if (/note|vault|backlink|annotation|learning/i.test(tool.name)) {
         expect(allowedNotesTools.has(tool.name)).toBe(true);
         expect(tool.scope).toBe('read');
         expect(tool.readOnly).toBe(true);
@@ -455,7 +455,21 @@ describe('the tool catalog', () => {
       }
     }
 
-    // PA-192 / PA-193 / PA-284: `provision_request` must never allow mutating notes, annotations, or doc-workspaces either.
+    // PA-329: both Knowledge Studio MCP tools exist in NOTES_MCP_TOOL_NAMES and are strictly read-only.
+    for (const name of ['get_vault_health', 'get_learning_progress'] as const) {
+      expect(NOTES_MCP_TOOL_NAMES).toContain(name);
+      const tool = MCP_TOOLS.find((item) => item.name === name);
+      expect(tool, `expected MCP tool ${name}`).toBeDefined();
+      expect(tool!.scope).toBe('read');
+      expect(tool!.readOnly).toBe(true);
+      expect(tool!.destructive).not.toBe(true);
+    }
+
+    // PA-331: `fetch_vault_feeds` performs outbound HTTP fetches and MUST stay off `/mcp`.
+    expect(NOTES_MCP_TOOL_NAMES).not.toContain('fetch_vault_feeds');
+    expect(MCP_TOOLS.some((item) => item.name === 'fetch_vault_feeds')).toBe(false);
+
+    // PA-192 / PA-193 / PA-284 / PA-329 / PA-331: `provision_request` must never allow mutating notes, annotations, learning mastery, feed scout routes, or doc-workspaces either.
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
       const m = method === 'PUT' ? 'POST' : method;
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults')).toBe(false);
@@ -467,6 +481,11 @@ describe('the tool catalog', () => {
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/rename/preview')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/changes/c1/undo')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/capture')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/clip')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/feeds/fetch')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/feeds/test')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/knowledge/scaffold')).toBe(false);
+      expect(isAllowedProvisionRoute(m, '/api/notes/vaults/v1/learning/mastery')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/voice/transcribe')).toBe(false);
       expect(isAllowedProvisionRoute(m, '/api/doc-workspaces/v1')).toBe(false);
     }

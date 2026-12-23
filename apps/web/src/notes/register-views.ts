@@ -11,6 +11,7 @@ import {
   INK_NOTEBOOK_FRONTMATTER_KEY,
   INK_NOTEBOOK_SUPPORTED_VERSION,
   KANBAN_FRONTMATTER_KEY,
+  KNOWLEDGE_HUB_VIRTUAL_PATH,
   MINDMAP_FENCE_LANGUAGES,
   MINDMAP_FRONTMATTER_KEY,
   TASKS_FENCE_LANGUAGE,
@@ -59,6 +60,16 @@ export function registerBuiltInNoteViews(): void {
     icon: 'calendar',
     virtualPath: CALENDAR_VIRTUAL_PATH,
     loader: () => import('../components/CalendarView.js'),
+  });
+
+  // PA-332 (Notes Knowledge Studio, Phase 6): Opt-in Knowledge Hub virtual page
+  // (`#/notes/<vaultId>/__knowledge__`), lazily loaded so non-opt-in vaults pay zero bundle cost.
+  defaultNoteViewRegistry.registerVirtualView({
+    id: 'knowledge-hub',
+    label: 'Knowledge Hub',
+    icon: 'brain',
+    virtualPath: KNOWLEDGE_HUB_VIRTUAL_PATH,
+    loader: () => import('../components/KnowledgeHubView.js'),
   });
 
   // Per-vault settings page (`#/notes/<vaultId>/settings`) hosting Search &

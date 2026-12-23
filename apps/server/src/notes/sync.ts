@@ -36,6 +36,7 @@ import {
 import {
   listDailyNoteCapturesForPath,
   pruneNoteCaptures,
+  pruneNoteFeedSeen,
   readNoteVaultSync,
   updateNoteVaultSyncSettings,
   upsertNoteVaultSync,
@@ -1104,6 +1105,11 @@ export class NotesSyncService {
         pruneNoteCaptures(this.db, now);
       } catch (err) {
         this.logger?.debug?.({ err }, 'periodic note_captures retention prune failed');
+      }
+      try {
+        pruneNoteFeedSeen(this.db, now);
+      } catch (err) {
+        this.logger?.debug?.({ err }, 'periodic note_feed_seen retention prune failed');
       }
     }
     const vaults = this.docWorkspaces.list('notes');

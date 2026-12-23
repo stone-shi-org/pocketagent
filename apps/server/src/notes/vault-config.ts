@@ -9,6 +9,7 @@ import {
   isValidIconColor,
   MAX_VAULT_CONFIG_BYTES,
   normalizeVaultDashboardsConfig,
+  normalizeVaultKnowledgeConfig,
   readerTier,
   spliceVaultConfigJson,
   stampOnWrite,
@@ -17,6 +18,11 @@ import {
   VAULT_CONFIG_FORMAT_ID,
   VAULT_CONFIG_REL_PATH,
   VAULT_CONFIG_SUPPORTED_VERSION,
+  VAULT_KNOWLEDGE_MAX_STALE_DAYS,
+  VAULT_KNOWLEDGE_MIN_STALE_DAYS,
+  VAULT_KNOWLEDGE_SUPPORTED_VERSION,
+  VaultKnowledgeFoldersPatch,
+  VaultKnowledgeSourceList,
   type PatchVaultConfigRequest,
   type ReaderTier,
   type VaultConfigData,
@@ -24,6 +30,7 @@ import {
   type VaultDashboardsConfig,
   type VaultFolderIconValue,
   type VaultHolidaysConfig,
+  type VaultKnowledgeConfig,
   type VaultPinnedDashboard,
 } from '@pocketagent/protocol';
 import {
@@ -55,6 +62,7 @@ import type { NotesSyncService } from './sync.js';
 
 const MAX_RAW_PREVIEW_CHARS = 64 * 1024;
 const RESERVED_ROOT_KEYS = new Set(['formatVersion', 'minReaderVersion']);
+const RESERVED_SECTION_VERSION_KEYS = new Set(['formatVersion', 'minReaderVersion', 'v', 'min']);
 
 export type VaultConfigErrorCode =
   | 'bad_request'
@@ -157,6 +165,23 @@ function sanitizeHolidays(raw: unknown): VaultHolidaysConfig | undefined {
     out.includeObservances = raw.includeObservances;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeKnowledge(raw: unknown): VaultKnowledgeConfig | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const normalized = normalizeVaultKnowledgeConfig(raw);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (isUnsafeConfigKey(k) || !k) continue;
+    out[k] = v;
+  }
+  out.formatVersion = normalized.formatVersion;
+  out.minReaderVersion = normalized.minReaderVersion;
+  out.enabled = normalized.enabled;
+  out.folders = normalized.folders;
+  out.staleDays = normalized.staleDays;
+  out.sources = normalized.sources;
+  return out as VaultKnowledgeConfig;
 }
 
 function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
@@ -391,6 +416,59 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
               'bad_request',
               400,
             );
+          }
+        }
+      }
+      if (section === 'knowledge') {
+        if (RESERVED_SECTION_VERSION_KEYS.has(entryKey)) {
+          throw new VaultConfigError(
+            `Cannot directly patch "knowledge.${entryKey}"; section format versions are managed automatically.`,
+            'bad_request',
+            400,
+          );
+        }
+        if (entryVal !== null) {
+          if (entryKey === 'enabled') {
+            if (typeof entryVal !== 'boolean') {
+              throw new VaultConfigError(
+                'knowledge.enabled must be a boolean or null.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'staleDays') {
+            if (
+              typeof entryVal !== 'number' ||
+              !Number.isInteger(entryVal) ||
+              entryVal < VAULT_KNOWLEDGE_MIN_STALE_DAYS ||
+              entryVal > VAULT_KNOWLEDGE_MAX_STALE_DAYS
+            ) {
+              throw new VaultConfigError(
+                `knowledge.staleDays must be an integer between ${VAULT_KNOWLEDGE_MIN_STALE_DAYS} and ${VAULT_KNOWLEDGE_MAX_STALE_DAYS}, or null.`,
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'folders') {
+            const foldersParsed = VaultKnowledgeFoldersPatch.safeParse(entryVal);
+            if (!foldersParsed.success) {
+              throw new VaultConfigError(
+                foldersParsed.error.issues[0]?.message ??
+                  'knowledge.folders must contain valid safe relative folder paths.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'sources') {
+            const sourcesParsed = VaultKnowledgeSourceList.safeParse(entryVal);
+            if (!sourcesParsed.success) {
+              throw new VaultConfigError(
+                sourcesParsed.error.issues[0]?.message ??
+                  'knowledge.sources must be a valid array of up to 100 knowledge sources.',
+                'bad_request',
+                400,
+              );
+            }
           }
         }
       }
@@ -781,7 +859,9 @@ export class NotesVaultConfigService {
       if (RESERVED_ROOT_KEYS.has(key) || isUnsafeConfigKey(key)) continue;
       const sectionStamp = extractSectionFormatStamp(val);
       if (sectionStamp) {
-        const sTier = readerTier(VAULT_CONFIG_SUPPORTED_VERSION, sectionStamp.v, sectionStamp.min);
+        const supportedForSection =
+          key === 'knowledge' ? VAULT_KNOWLEDGE_SUPPORTED_VERSION : VAULT_CONFIG_SUPPORTED_VERSION;
+        const sTier = readerTier(supportedForSection, sectionStamp.v, sectionStamp.min);
         sectionTiers[key] = sTier;
         if (sTier === 'refuse') {
           readOnlySections.push(key);
@@ -792,6 +872,7 @@ export class NotesVaultConfigService {
 
     // Preserve all unknown top-level keys alongside normalized initial sections.
     const cleanHolidays = sanitizeHolidays(parsed.holidays);
+    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge);
     const config: VaultConfigData = {
       ...parsed,
       formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,
@@ -803,6 +884,11 @@ export class NotesVaultConfigService {
       config.holidays = cleanHolidays;
     } else {
       delete config.holidays;
+    }
+    if (cleanKnowledge) {
+      config.knowledge = cleanKnowledge;
+    } else {
+      delete config.knowledge;
     }
 
     const readOnly = tier === 'refuse';
@@ -840,6 +926,26 @@ export class NotesVaultConfigService {
       this.lastFingerprintByVault.set(vaultId, raw.fingerprint);
     }
     return this.buildResponseFromRaw(vaultId, raw).response;
+  }
+
+  /**
+   * PA-327: Returns true only when `.pocketagent-notes/vault.json` exists, is
+   * valid JSON, and explicitly contains `knowledge.<key>` on disk. Lets
+   * idempotent scaffolding distinguish an unset `sources` key from a user who
+   * intentionally cleared `sources` to `[]`.
+   */
+  hasKnowledgeSectionKey(vaultId: string, key: string): boolean {
+    if (isUnsafeConfigKey(key) || !key) return false;
+    const { realRoot } = this.requireNotesVaultRealPath(vaultId);
+    const raw = this.readRawFile(realRoot);
+    if (!raw.exists || raw.readError !== null || raw.rawText === null) return false;
+    try {
+      const parsed: unknown = JSON.parse(raw.rawText);
+      if (!isPlainObject(parsed) || !isPlainObject(parsed.knowledge)) return false;
+      return Object.prototype.hasOwnProperty.call(parsed.knowledge, key);
+    } catch {
+      return false;
+    }
   }
 
   private async runWithVaultMutex<T>(
@@ -942,8 +1048,45 @@ export class NotesVaultConfigService {
         requiredMin: request.requiredMinReaderVersion ?? '1.0',
       });
 
+      let effectiveSectionPatches: Record<string, Record<string, unknown>> = request.patch;
+      if (request.patch.knowledge && Object.keys(request.patch.knowledge).length > 0) {
+        let existingKnowledgeRaw: unknown = undefined;
+        if (raw.rawText !== null) {
+          try {
+            const parsedTop = JSON.parse(raw.rawText) as Record<string, unknown>;
+            existingKnowledgeRaw = parsedTop.knowledge;
+          } catch {
+            // Already validated above; unreachable.
+          }
+        }
+        const existingKnowledgeStamp = extractSectionFormatStamp(existingKnowledgeRaw);
+        const nextKnowledgeStamp = stampOnWrite({
+          existingV: existingKnowledgeStamp?.v,
+          existingMin: existingKnowledgeStamp?.min,
+          writerVersion: VAULT_KNOWLEDGE_SUPPORTED_VERSION,
+          requiredMin: '1.0',
+        });
+        const nextKnowledgeEntries: Record<string, unknown> = {
+          formatVersion: nextKnowledgeStamp.v,
+          minReaderVersion: nextKnowledgeStamp.min,
+        };
+        for (const [k, v] of Object.entries(request.patch.knowledge)) {
+          if (k === 'sources' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeSourceList.parse(v);
+          } else if (k === 'folders' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeFoldersPatch.parse(v);
+          } else {
+            nextKnowledgeEntries[k] = v;
+          }
+        }
+        effectiveSectionPatches = {
+          ...request.patch,
+          knowledge: nextKnowledgeEntries,
+        };
+      }
+
       const nextText = spliceVaultConfigJson(raw.rawText, {
-        sectionPatches: request.patch,
+        sectionPatches: effectiveSectionPatches,
         formatVersion: nextStamp.v,
         minReaderVersion: nextStamp.min,
       });

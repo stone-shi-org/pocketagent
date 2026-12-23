@@ -30,6 +30,7 @@ import type { WorktreeService } from '../git/worktree.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import type { PlannerWorkspaceRegistry } from '../planner/workspaces.js';
 import type { PlannerChatService } from '../planner/chats.js';
+import type { DocWorkspaceService } from '../doc-workspaces/index.js';
 import type { RunSink, RunSpec } from '../runs/executor.js';
 import { RunExecutor, mintBranchName } from '../runs/executor.js';
 
@@ -69,7 +70,8 @@ export class CronServiceError extends Error {
       | 'unsatisfiable_schedule'
       | 'unknown_agent'
       | 'unsupported_transport'
-      | 'unknown_time_zone',
+      | 'unknown_time_zone'
+      | 'invalid_doc_workspace',
     readonly statusCode = 400,
   ) {
     super(message);
@@ -84,6 +86,9 @@ export interface CronServiceOptions {
   agents: AgentRegistry;
   plannerWorkspaces?: PlannerWorkspaceRegistry;
   plannerChats?: PlannerChatService;
+  docWorkspaces?: Pick<DocWorkspaceService, 'get'> & {
+    getLight?: DocWorkspaceService['getLight'];
+  };
   logger?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
   /** Injectable for tests, so schedule behaviour is checkable without waiting. */
   now?: () => number;
@@ -97,6 +102,8 @@ export interface CronJobSpec {
   timeZone: string;
   cwd: string;
   agent: string;
+  /** PA-328: Optional attached Notes vault / document workspace id (Pocket Agent only). */
+  docWorkspaceId?: string | null;
   worktreeMode: 'none' | 'new-branch' | 'current-branch';
   model: string | null;
   /** Absent means "use the agent's cached default"; present-and-null means "the model's own default". */
@@ -726,11 +733,48 @@ export class CronService {
       return readCronRun(this.db, runId) as CronRunRow;
     }
 
+    let attachedDocWorkspaceId: string | null = null;
+    if (job.doc_workspace_id) {
+      const docWs =
+        this.opts.docWorkspaces?.getLight?.(job.doc_workspace_id) ??
+        this.opts.docWorkspaces?.get(job.doc_workspace_id) ??
+        null;
+      if (!docWs) {
+        const error =
+          `Attached Notes vault / document workspace (${job.doc_workspace_id}) no longer exists. ` +
+          'Re-attach or clear the vault on this scheduled job before running it again.';
+        updateCronRun(this.db, runId, { status: 'failed', error, finished_at: this.now() });
+        updateCronJob(this.db, job.id, {
+          last_run_at: startedAt,
+          last_run_status: 'failed',
+          last_error: error,
+        });
+        return readCronRun(this.db, runId) as CronRunRow;
+      }
+      if (typeof this.opts.workspaces.resolveWorkspacePath === 'function') {
+        try {
+          await this.opts.workspaces.resolveWorkspacePath(docWs.path);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const error = `Attached Notes vault / document workspace "${docWs.name}" is unavailable: ${detail}`;
+          updateCronRun(this.db, runId, { status: 'failed', error, finished_at: this.now() });
+          updateCronJob(this.db, job.id, {
+            last_run_at: startedAt,
+            last_run_status: 'failed',
+            last_error: error,
+          });
+          return readCronRun(this.db, runId) as CronRunRow;
+        }
+      }
+      attachedDocWorkspaceId = docWs.id;
+    }
+
     const title = formatCronRunTitle(job.name, job.time_zone, startedAt);
     let chat: ReturnType<PlannerChatService['create']>;
     try {
       chat = plannerChats.create({
         workspaceId: ws.id,
+        ...(attachedDocWorkspaceId !== null ? { docWorkspaceId: attachedDocWorkspaceId } : {}),
         title,
         modelId: job.model ?? undefined,
         cronJobId: job.id,
@@ -859,6 +903,13 @@ export class CronService {
   // -------------------------------------------------------------------------
 
   create(spec: CronJobSpec): CronJobRow {
+    if (spec.docWorkspaceId && spec.agent !== 'pocketagent') {
+      throw new CronServiceError(
+        'docWorkspaceId is only supported for Pocket Agent (pocketagent) scheduled jobs.',
+        'invalid_doc_workspace',
+        400,
+      );
+    }
     const now = this.now();
     const cronExpr =
       spec.schedule.kind === 'preset' ? compileCronPreset(spec.schedule.preset) : spec.schedule.cronExpr;
@@ -874,6 +925,7 @@ export class CronService {
       preset_json: spec.schedule.kind === 'preset' ? JSON.stringify(spec.schedule.preset) : null,
       cwd: spec.cwd,
       agent: spec.agent,
+      doc_workspace_id: spec.agent === 'pocketagent' ? (spec.docWorkspaceId ?? null) : null,
       worktree_mode: spec.worktreeMode,
       model: spec.model,
       effort: spec.effort ?? null,
@@ -951,10 +1003,23 @@ export class CronService {
     if (existing === null) throw new CronServiceError('No such scheduled job.', 'not_found', 404);
 
     const row: Partial<CronJobRow> = { updated_at: this.now() };
+    const targetAgent = patch.agent ?? existing.agent;
     if (patch.name !== undefined) row.name = patch.name;
     if (patch.enabled !== undefined) row.enabled = patch.enabled ? 1 : 0;
     if (patch.cwd !== undefined) row.cwd = patch.cwd;
     if (patch.agent !== undefined) row.agent = patch.agent;
+    if (patch.docWorkspaceId !== undefined) {
+      if (patch.docWorkspaceId !== null && targetAgent !== 'pocketagent') {
+        throw new CronServiceError(
+          'docWorkspaceId is only supported for Pocket Agent (pocketagent) scheduled jobs.',
+          'invalid_doc_workspace',
+          400,
+        );
+      }
+      row.doc_workspace_id = patch.docWorkspaceId;
+    } else if (targetAgent !== 'pocketagent' && existing.doc_workspace_id !== null) {
+      row.doc_workspace_id = null;
+    }
     if (patch.worktreeMode !== undefined) row.worktree_mode = patch.worktreeMode;
     if (patch.model !== undefined) row.model = patch.model;
     if ('effort' in patch) {
@@ -1047,6 +1112,13 @@ export class CronService {
         workspaceLabel = 'Pocket Agent';
       }
     }
+    const docWorkspaceId = row.doc_workspace_id ?? null;
+    const docWorkspaceName =
+      docWorkspaceId !== null
+        ? (this.opts.docWorkspaces?.getLight?.(docWorkspaceId)?.name ??
+          this.opts.docWorkspaces?.get(docWorkspaceId)?.name ??
+          null)
+        : null;
     return {
       id: row.id,
       name: row.name,
@@ -1061,6 +1133,8 @@ export class CronService {
       workspaceLabel,
       agent: row.agent,
       agentDisplayName,
+      docWorkspaceId,
+      docWorkspaceName,
       worktreeMode: row.worktree_mode as CronJob['worktreeMode'],
       model: row.model,
       ...(row.effort_set === 1 ? { effort: row.effort } : {}),

@@ -84,6 +84,7 @@ import {
   deleteWorkspace,
   insertWorkspace,
   openDatabase,
+  pruneNoteFeedSeen,
   purgeExpiredAuthSessions,
   readSessionMcpTokens,
   readSetting,
@@ -186,6 +187,9 @@ import { NotesSyncService } from './notes/sync.js';
 import { NotesWorktreeService } from './notes/worktrees.js';
 import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
+import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
+import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
+import { NotesFeedScoutService, type NotesFeedScoutServiceOptions } from './notes/feed-scout.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -367,6 +371,29 @@ export interface BuildAppOptions {
   notesSyncGitEnv?: Record<string, string>;
   /** PA-195: override bounded pre-pull / post-capture sync wait timeouts (test seam). */
   notesVaultOptions?: Pick<NotesVaultServiceOptions, 'captureSyncWaitMs' | 'capturePrePullWaitMs'>;
+  /** PA-330: optional test seams for URL/arXiv clipper (fetch, DNS, Firecrawl, pdftotext, clock). */
+  notesClipperOptions?: Partial<
+    Pick<
+      NotesClipperServiceOptions,
+      | 'safeFetchImpl'
+      | 'dnsLookup'
+      | 'firecrawlFetchImpl'
+      | 'getUrlFetchConfig'
+      | 'pdftotextBin'
+      | 'pdftotextRunner'
+      | 'pdftotextTimeoutMs'
+      | 'fetchTimeoutMs'
+      | 'syncWaitMs'
+      | 'now'
+    >
+  >;
+  /** PA-331: optional test seams for feed scout (safeFetch, DNS, timeout, concurrency, clock). */
+  notesFeedScoutOptions?: Partial<
+    Pick<
+      NotesFeedScoutServiceOptions,
+      'safeFetchImpl' | 'dnsLookup' | 'fetchTimeoutMs' | 'maxConcurrency' | 'now'
+    >
+  >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
   clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
   clipartGenerateFetch?: typeof fetch;
@@ -638,6 +665,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         if (nowMs - lastAutocompletePruneAt >= 60 * 60 * 1000) {
           lastAutocompletePruneAt = nowMs;
           autocompleteMetrics.prune(nowMs);
+          pruneNoteFeedSeen(db, nowMs);
         }
       } catch (err) {
         app.log.warn({ errCode: errorCodeOf(err) }, 'session expiry sweep failed');
@@ -1040,6 +1068,25 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  const notesKnowledgeScaffold = new NotesKnowledgeScaffoldService({
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+  });
+  const notesClipper = new NotesClipperService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+    ...(options.notesClipperOptions ?? {}),
+  });
+  const notesFeedScout = new NotesFeedScoutService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    logger: app.log,
+    ...(options.notesFeedScoutOptions ?? {}),
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1154,6 +1201,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     noteAnnotations,
     notesInkNotebooks,
     notesVaultConfig,
+    notesFeedScout,
     clipart,
     clipartGenerate,
     sessions,
@@ -1264,6 +1312,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     agents,
     plannerWorkspaces,
     plannerChats,
+    docWorkspaces,
     logger: app.log,
   });
 
@@ -1406,6 +1455,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaults.attachChatServices({ projects, sessions, plannerChats });
   notesLinks.attachSyncService(notesSync);
   notesVaultConfig.attachSyncService(notesSync);
+  notesKnowledgeScaffold.attachSyncService(notesSync);
+  notesClipper.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
@@ -1611,6 +1662,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesWorktrees,
     notesLinks,
     notesVaultConfig,
+    notesKnowledgeScaffold,
+    notesClipper,
+    notesFeedScout,
     notesIcons,
     notesTasks,
     notesCalendar,

@@ -141,6 +141,10 @@ export async function createTestApp(
     notesSyncGitEnv?: Record<string, string>;
     /** PA-195: override bounded pre-pull / post-capture sync wait timeouts in tests. */
     notesVaultOptions?: BuildAppOptions['notesVaultOptions'];
+    /** PA-330: override URL/arXiv clipper fetch, DNS, Firecrawl, pdftotext, and clock in tests. */
+    notesClipperOptions?: BuildAppOptions['notesClipperOptions'];
+    /** PA-331: override feed scout safeFetch, DNS, timeout, concurrency, and clock in tests. */
+    notesFeedScoutOptions?: BuildAppOptions['notesFeedScoutOptions'];
     /** PA-199: override boot re-activation spacing (defaults to 0 in tests). */
     durableTurnSpacingMs?: number;
     /** PA-199: reuse an existing workspace/data dir across simulated restarts. */
@@ -229,6 +233,8 @@ export async function createTestApp(
     ...(extra.notesSyncSweepTickMs !== undefined ? { notesSyncSweepTickMs: extra.notesSyncSweepTickMs } : {}),
     ...(extra.notesSyncGitEnv ? { notesSyncGitEnv: extra.notesSyncGitEnv } : {}),
     ...(extra.notesVaultOptions ? { notesVaultOptions: extra.notesVaultOptions } : {}),
+    ...(extra.notesClipperOptions ? { notesClipperOptions: extra.notesClipperOptions } : {}),
+    ...(extra.notesFeedScoutOptions ? { notesFeedScoutOptions: extra.notesFeedScoutOptions } : {}),
     ...(extra.clipartRemoteOptions ? { clipartRemoteOptions: extra.clipartRemoteOptions } : {}),
     ...(extra.clipartGenerateFetch ? { clipartGenerateFetch: extra.clipartGenerateFetch } : {}),
     ...(extra.voiceStreamOptions ? { voiceStreamOptions: extra.voiceStreamOptions } : {}),

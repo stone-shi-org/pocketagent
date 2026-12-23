@@ -5,6 +5,7 @@ import {
   AttachmentIdList,
   clampTitle,
   EffortLevel,
+  IsoDateString,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_ATTACHMENTS_PER_PROMPT,
   MAX_MCP_ATTACHMENT_BYTES,
@@ -1441,6 +1442,270 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'get_vault_health',
+    scope: 'read',
+    title: 'Get derived Notes vault health diagnostics',
+    description:
+      'Query derived wiki & vault health diagnostics from the SQLite index (zero full-vault disk walk): ' +
+      'orphans (0 inbound links, excluding index.md, log.md, WORKSPACE.md, roadmap.md), broken [[wikilinks]] ' +
+      'grouped by target, dead ends (0 outbound links), stale notes (last_verified or mtime older than staleDays), ' +
+      'uningested raw/ files (type: raw with ingested: false), top hubs, and aggregate stats. ' +
+      'Untrusted titles, link targets, and URLs are wrapped in nonce fences. Read-only: MCP never modifies notes.',
+    input: {
+      vault: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Vault id or name from list_vaults / search_notes. Optional when a single Notes vault is registered.'),
+      prefix: z
+        .string()
+        .trim()
+        .max(1024)
+        .optional()
+        .describe('Optional vault-relative folder prefix filter (e.g. "wiki").'),
+      staleDays: z
+        .number()
+        .int()
+        .min(1)
+        .max(3650)
+        .optional()
+        .describe('Optional age threshold in days for staleNotes (defaults to vault.json knowledge.staleDays or 90).'),
+      limit: limit(200, 50),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      let vaultWs;
+      if (typeof args.vault === 'string' && args.vault.trim()) {
+        vaultWs = deps.pocket.notesVaults.resolveVault(args.vault.trim());
+      } else {
+        const allVaults = deps.pocket.docWorkspaces.list('notes');
+        if (allVaults.length === 1) {
+          vaultWs = allVaults[0]!;
+        } else if (allVaults.length === 0) {
+          throw new Error('No Notes vaults are registered on this host.');
+        } else {
+          throw new Error(
+            `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). Pass "vault" to specify which vault to query.`,
+          );
+        }
+      }
+
+      const res = deps.pocket.notesLinks.getVaultHealth(vaultWs.id, {
+        ...(typeof args.prefix === 'string' && args.prefix.trim() ? { prefix: args.prefix.trim() } : {}),
+        ...(typeof args.staleDays === 'number' ? { staleDays: args.staleDays } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      });
+      const safeVault = sanitizeUntrustedText(vaultWs.name);
+      const fenceField = (label: string, value: string, seed: string): string =>
+        wrapUntrustedFileFence(label, value, seed);
+
+      return {
+        vaultId: res.vaultId,
+        vault: safeVault,
+        prefix: res.prefix ? sanitizeUntrustedText(res.prefix) : null,
+        staleDays: res.staleDays,
+        limit: res.limit,
+        generatedAt: res.generatedAt,
+        stats: res.stats,
+        orphans: res.orphans.map((o, idx) => ({
+          path: sanitizeUntrustedText(o.path),
+          title: fenceField(`note-title:${safeVault}/${o.path}`, o.title, `mcp-health-orphan:${vaultWs.id}:${o.path}:${idx}`),
+          docType: o.docType ? sanitizeUntrustedText(o.docType) : null,
+          mtimeMs: o.mtimeMs,
+          outboundCount: o.outboundCount,
+        })),
+        unresolvedLinks: res.unresolvedLinks.map((u, idx) => ({
+          target: fenceField(`unresolved-link:${safeVault}`, u.target, `mcp-health-unresolved:${vaultWs.id}:${idx}:${u.target}`),
+          count: u.count,
+          sources: u.sources.map((s) => sanitizeUntrustedText(s)),
+        })),
+        deadEnds: res.deadEnds.map((d, idx) => ({
+          path: sanitizeUntrustedText(d.path),
+          title: fenceField(`note-title:${safeVault}/${d.path}`, d.title, `mcp-health-deadend:${vaultWs.id}:${d.path}:${idx}`),
+          docType: d.docType ? sanitizeUntrustedText(d.docType) : null,
+          inboundCount: d.inboundCount,
+          mtimeMs: d.mtimeMs,
+        })),
+        staleNotes: res.staleNotes.map((s, idx) => ({
+          path: sanitizeUntrustedText(s.path),
+          title: fenceField(`note-title:${safeVault}/${s.path}`, s.title, `mcp-health-stale:${vaultWs.id}:${s.path}:${idx}`),
+          docType: s.docType ? sanitizeUntrustedText(s.docType) : null,
+          lastVerified: s.lastVerified,
+          mtimeMs: s.mtimeMs,
+          ageDays: s.ageDays,
+          basis: s.basis,
+        })),
+        uningestedRaw: res.uningestedRaw.map((r, idx) => ({
+          path: sanitizeUntrustedText(r.path),
+          title: fenceField(`note-title:${safeVault}/${r.path}`, r.title, `mcp-health-raw:${vaultWs.id}:${r.path}:${idx}`),
+          sourceUrl: r.sourceUrl
+            ? fenceField(`source-url:${safeVault}/${r.path}`, r.sourceUrl, `mcp-health-raw-url:${vaultWs.id}:${r.path}:${idx}`)
+            : null,
+          sourceTier: r.sourceTier ? sanitizeUntrustedText(r.sourceTier) : null,
+          mtimeMs: r.mtimeMs,
+        })),
+        hubs: res.hubs.map((h, idx) => ({
+          path: sanitizeUntrustedText(h.path),
+          title: fenceField(`note-title:${safeVault}/${h.path}`, h.title, `mcp-health-hub:${vaultWs.id}:${h.path}:${idx}`),
+          docType: h.docType ? sanitizeUntrustedText(h.docType) : null,
+          inboundCount: h.inboundCount,
+          outboundCount: h.outboundCount,
+        })),
+      };
+    },
+  },
+  {
+    name: 'get_learning_progress',
+    scope: 'read',
+    title: 'Get systematic learning progress for a Notes vault',
+    description:
+      'Query derived systematic learning progress from the SQLite index (zero full-vault disk walk): ' +
+      'ordered curriculum tracks with lesson mastery (0..4), prerequisite DAG unlocking (met when prereq mastery >= 2), ' +
+      'spaced-repetition due/overdue reviews (overdue first), unlocked next lessons, and optional noteContext ' +
+      '(including Wiki <-> Curriculum bridges when path is supplied). Untrusted titles, tracks, and targets are ' +
+      'wrapped in nonce fences. Read-only: MCP never modifies mastery or notes.',
+    input: {
+      vault: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Vault id or name from list_vaults / search_notes. Optional when a single Notes vault is registered.'),
+      path: z
+        .string()
+        .trim()
+        .min(1)
+        .max(1024)
+        .optional()
+        .describe('Optional vault-relative path or wikilink name to populate noteContext.'),
+      asOf: IsoDateString.optional().describe('Optional reference ISO date (YYYY-MM-DD, defaults to today UTC).'),
+    },
+    readOnly: true,
+    async handler(deps, _ctx, args) {
+      let vaultWs;
+      if (typeof args.vault === 'string' && args.vault.trim()) {
+        vaultWs = deps.pocket.notesVaults.resolveVault(args.vault.trim());
+      } else {
+        const allVaults = deps.pocket.docWorkspaces.list('notes');
+        if (allVaults.length === 1) {
+          vaultWs = allVaults[0]!;
+        } else if (allVaults.length === 0) {
+          throw new Error('No Notes vaults are registered on this host.');
+        } else {
+          throw new Error(
+            `Multiple Notes vaults are registered (${allVaults.map((v) => `"${v.name}"`).join(', ')}). Pass "vault" to specify which vault to query.`,
+          );
+        }
+      }
+
+      const res = deps.pocket.notesLinks.getLearningStatus(vaultWs.id, {
+        ...(typeof args.path === 'string' && args.path.trim() ? { path: args.path.trim() } : {}),
+        ...(typeof args.asOf === 'string' && args.asOf.trim() ? { asOf: args.asOf.trim() } : {}),
+      });
+      const safeVault = sanitizeUntrustedText(vaultWs.name);
+      const fencePrereq = (p: (typeof res.tracks)[number]['lessons'][number]['prereqs'][number], seed: string) => ({
+        target: wrapUntrustedFileFence(`prereq-target:${safeVault}`, p.target, `${seed}:target`),
+        resolvedPath: p.resolvedPath ? sanitizeUntrustedText(p.resolvedPath) : null,
+        title: wrapUntrustedFileFence(`note-title:${safeVault}`, p.title, `${seed}:title`),
+        mastery: p.mastery,
+        met: p.met,
+      });
+      const fenceLesson = (l: (typeof res.tracks)[number]['lessons'][number], seed: string) => ({
+        path: sanitizeUntrustedText(l.path),
+        title: wrapUntrustedFileFence(`note-title:${safeVault}/${l.path}`, l.title, `${seed}:title`),
+        track: sanitizeUntrustedText(l.track),
+        trackTitle: wrapUntrustedFileFence(`track-title:${safeVault}/${l.track}`, l.trackTitle, `${seed}:track`),
+        order: l.order,
+        mastery: l.mastery,
+        lastReviewed: l.lastReviewed,
+        nextReview: l.nextReview,
+        due: l.due,
+        overdueDays: l.overdueDays,
+        unlocked: l.unlocked,
+        prereqs: l.prereqs.map((p, pIdx) => fencePrereq(p, `${seed}:p${pIdx}`)),
+      });
+      const fenceLinkedNote = (
+        n: NonNullable<typeof res.noteContext>['referencingPages'][number],
+        seed: string,
+      ) => ({
+        path: sanitizeUntrustedText(n.path),
+        title: wrapUntrustedFileFence(`note-title:${safeVault}/${n.path}`, n.title, seed),
+        docType: n.docType ? sanitizeUntrustedText(n.docType) : null,
+        lastVerified: n.lastVerified,
+      });
+
+      return {
+        vaultId: res.vaultId,
+        vault: safeVault,
+        asOf: res.asOf,
+        stats: res.stats,
+        tracks: res.tracks.map((tr, tIdx) => ({
+          track: sanitizeUntrustedText(tr.track),
+          trackTitle: wrapUntrustedFileFence(
+            `track-title:${safeVault}/${tr.track}`,
+            tr.trackTitle,
+            `mcp-learn-track:${vaultWs.id}:${tIdx}:${tr.track}`,
+          ),
+          total: tr.total,
+          masteredCount: tr.masteredCount,
+          inProgressCount: tr.inProgressCount,
+          lessons: tr.lessons.map((l, lIdx) =>
+            fenceLesson(l, `mcp-learn-lesson:${vaultWs.id}:${tIdx}:${lIdx}:${l.path}`),
+          ),
+        })),
+        dueForReview: res.dueForReview.map((l, idx) =>
+          fenceLesson(l, `mcp-learn-due:${vaultWs.id}:${idx}:${l.path}`),
+        ),
+        unlockedNext: res.unlockedNext.map((l, idx) =>
+          fenceLesson(l, `mcp-learn-next:${vaultWs.id}:${idx}:${l.path}`),
+        ),
+        ...(res.noteContext
+          ? {
+              noteContext: {
+                path: sanitizeUntrustedText(res.noteContext.path),
+                title: wrapUntrustedFileFence(
+                  `note-title:${safeVault}/${res.noteContext.path}`,
+                  res.noteContext.title,
+                  `mcp-learn-ctx:${vaultWs.id}:${res.noteContext.path}`,
+                ),
+                docType: res.noteContext.docType ? sanitizeUntrustedText(res.noteContext.docType) : null,
+                track: res.noteContext.track ? sanitizeUntrustedText(res.noteContext.track) : null,
+                trackTitle: res.noteContext.trackTitle
+                  ? wrapUntrustedFileFence(
+                      `track-title:${safeVault}/${res.noteContext.track ?? ''}`,
+                      res.noteContext.trackTitle,
+                      `mcp-learn-ctx-track:${vaultWs.id}:${res.noteContext.path}`,
+                    )
+                  : null,
+                order: res.noteContext.order,
+                mastery: res.noteContext.mastery,
+                lastReviewed: res.noteContext.lastReviewed,
+                nextReview: res.noteContext.nextReview,
+                due: res.noteContext.due,
+                overdueDays: res.noteContext.overdueDays,
+                unlocked: res.noteContext.unlocked,
+                prereqs: res.noteContext.prereqs.map((p, idx) =>
+                  fencePrereq(p, `mcp-learn-ctx-p:${vaultWs.id}:${idx}`),
+                ),
+                dependentLessons: res.noteContext.dependentLessons.map((d, idx) =>
+                  fenceLinkedNote(d, `mcp-learn-ctx-dep:${vaultWs.id}:${idx}:${d.path}`),
+                ),
+                referencingPages: res.noteContext.referencingPages.map((r, idx) =>
+                  fenceLinkedNote(r, `mcp-learn-ctx-ref:${vaultWs.id}:${idx}:${r.path}`),
+                ),
+                referencedLessons: res.noteContext.referencedLessons.map((rl, idx) =>
+                  fencePrereq(rl, `mcp-learn-ctx-rl:${vaultWs.id}:${idx}`),
+                ),
+              },
+            }
+          : {}),
+      };
+    },
+  },
+  {
     name: 'search_stickers',
     scope: 'read',
     title: 'Search the shared clipart/sticker library',
@@ -2253,7 +2518,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     title: 'Update a scheduled job',
     description:
       'Update an existing scheduled job (PATCH /api/cron/jobs/:id) — e.g. enabled, name, preset, cronExpr, timeZone, ' +
-      'cwd, agent, worktreeMode, model, effort, prompt, overlapPolicy, or retentionDays. ' +
+      'cwd, agent, docWorkspaceId (nullable; pocketagent only), worktreeMode, model, effort, prompt, overlapPolicy, ' +
+      'or retentionDays. ' +
       'Never accepts secrets or skip-permissions flags, and cannot create or delete a scheduled job.',
     input: {
       id: z.string().min(1).max(200).describe('The scheduled job id from list_cron_jobs.'),

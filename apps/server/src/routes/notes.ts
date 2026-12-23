@@ -4,6 +4,7 @@ import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BatchUpdateNoteAnnotationsRequest,
+  ClipUrlRequest,
   ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
   CreateInkNotebookRequest,
@@ -14,11 +15,13 @@ import {
   DeleteNoteAnnotationRequest,
   DetectNotebookDatesRequest,
   DiscardVaultWorktreeRequest,
+  FetchVaultFeedsRequest,
   LIMITS,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   ManagePaperNotebookPagesRequest,
   ManagePdfNotebookPagesRequest,
+  MarkVaultFeedsSeenRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteCompletionRequest,
@@ -32,19 +35,24 @@ import {
   ResolveVaultSyncConflictsRequest,
   SaveInkNotebookPageRequest,
   SaveNoteRequest,
+  ScaffoldKnowledgeVaultRequest,
   SetNoteFileIconRequest,
   SetNotePinRequest,
   SetNoteStarRequest,
+  TestVaultFeedRequest,
   ToggleNoteTaskRequest,
   ToggleNotebookFlagRequest,
   UndoVaultChangeRequest,
   UpdateDayPlannerBlockRequest,
   UpdateNoteAnnotationRequest,
+  UpdateNoteMasteryRequest,
   UpdateNotebookDatesRequest,
   UpdateNoteTaskRequest,
   UpdateVaultRequest,
   UploadCustomIconRequest,
+  VaultHealthQuery,
   VaultIconSvgBatchRequest,
+  VaultLearningStatusQuery,
   buildTranslateMessages,
   resolveEffectiveNoteAutocompleteMode,
   resolveEffectiveNoteDictationCleanupMode,
@@ -69,6 +77,9 @@ import { NoteAnnotationsError } from '../notes/annotations.js';
 import { InkNotebookError } from '../notes/ink-notebooks.js';
 import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
+import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
+import { ClipperError } from '../notes/clipper.js';
+import { FeedScoutError } from '../notes/feed-scout.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -142,6 +153,30 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
         code: err.code,
         message: err.message,
         ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof KnowledgeScaffoldError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ClipperError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof FeedScoutError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
       },
     });
   }
@@ -584,6 +619,98 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   });
 
   /**
+   * PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper
+   * clipper landing clean, deduplicated Markdown with YAML frontmatter into
+   * `raw/`. Restricted strictly to browser cookie sessions and bound Hub
+   * credentials (`pah_`) — never reachable by `pam_`/`pan_`/`pax_`/`phm_`
+   * tokens, in-process MCP principals, or `isAllowedProvisionRoute`.
+   * Clipped page contents are never written to server logs.
+   */
+  app.post('/api/notes/vaults/:id/clip', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'URL clipping')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ClipUrlRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesClipper.clipUrlToVault(id, parsed.data);
+      return noStore(reply).code(result.deduplicated ? 200 : 201).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed
+   * scout over enabled sources configured in `.pocketagent-notes/vault.json`.
+   * Restricted strictly to browser cookie sessions (+ CSRF) and bound Hub
+   * credentials (`pah_`) — refused on `/mcp`, `pam_`/`pan_`/`pax_`/`phm_`,
+   * in-process MCP principals, and `isAllowedProvisionRoute`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/fetch', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed scouting')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = FetchVaultFeedsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesFeedScout.fetchVaultFeeds(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-331 (Notes Knowledge Studio, Phase 5): Preview up to 5 items from a
+   * single candidate source configuration WITHOUT mutating `note_feed_seen`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/test', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed testing')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = TestVaultFeedRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesFeedScout.testVaultFeed(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-332: Explicitly record previously scouted items in `note_feed_seen`
+   * after the UI durably saves them to a digest note. Same auth boundary as
+   * `/feeds/fetch` and `/feeds/test`.
+   */
+  app.post('/api/notes/vaults/:id/feeds/mark-seen', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed mark-seen')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = MarkVaultFeedsSeenRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesFeedScout.markVaultFeedsSeen(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
    * PA-206 (Notes v2 4): Discovers Obsidian Kanban boards (`kanban-plugin`
    * frontmatter) and their lane summaries in a vault for the Quick Task picker.
    */
@@ -871,6 +998,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   // ---- PA-203 (Notes v2 Foundation): vault.json config & task index --------
 
   app.get('/api/notes/vaults/:id/config', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault config')) return reply;
     const { id } = request.params as { id: string };
     try {
       const result = app.pocket.notesVaultConfig.getConfig(id);
@@ -881,6 +1009,7 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.patch('/api/notes/vaults/:id/config', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault config')) return reply;
     const { id } = request.params as { id: string };
     const parsed = PatchVaultConfigRequest.safeParse(request.body);
     if (!parsed.success) {
@@ -894,6 +1023,120 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
         vaultId: id,
         sections: Object.keys(parsed.data.patch),
         version: result.version,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-327 (Notes Knowledge Studio, Phase 1): Idempotent vault scaffold ----
+
+  app.post('/api/notes/vaults/:id/knowledge/scaffold', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Knowledge Studio scaffold')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ScaffoldKnowledgeVaultRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesKnowledgeScaffold.scaffoldVault(id, parsed.data);
+      auditConfigChange(request, 'notes knowledge studio scaffolded', {
+        vaultId: id,
+        preset: result.preset,
+        createdCount: result.createdPaths.length,
+        skippedCount: result.skippedPaths.length,
+        configUpdated: result.configUpdated,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-329 (Notes Knowledge Studio, Phase 3): Derived vault health & learning ----
+
+  app.get('/api/notes/vaults/:id/health', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = (request.query ?? {}) as { prefix?: unknown; staleDays?: unknown; limit?: unknown };
+    const rawInput: Record<string, unknown> = {};
+    if (typeof q.prefix === 'string' && q.prefix.trim().length > 0) {
+      rawInput.prefix = q.prefix;
+    }
+    if (q.staleDays !== undefined && q.staleDays !== '') {
+      const n = Number(q.staleDays);
+      if (!Number.isFinite(n)) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'staleDays must be a valid integer.' },
+        });
+      }
+      rawInput.staleDays = n;
+    }
+    if (q.limit !== undefined && q.limit !== '') {
+      const n = Number(q.limit);
+      if (!Number.isFinite(n)) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'limit must be a valid integer.' },
+        });
+      }
+      rawInput.limit = n;
+    }
+    const parsed = VaultHealthQuery.safeParse(rawInput);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid query parameters.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesLinks.getVaultHealth(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.get('/api/notes/vaults/:id/learning/status', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const q = (request.query ?? {}) as { path?: unknown; asOf?: unknown };
+    const rawInput: Record<string, unknown> = {};
+    if (typeof q.path === 'string' && q.path.trim().length > 0) {
+      rawInput.path = q.path;
+    }
+    if (typeof q.asOf === 'string' && q.asOf.trim().length > 0) {
+      rawInput.asOf = q.asOf.trim();
+    }
+    const parsed = VaultLearningStatusQuery.safeParse(rawInput);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid query parameters.' },
+      });
+    }
+    try {
+      const result = app.pocket.notesLinks.getLearningStatus(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  app.patch('/api/notes/vaults/:id/learning/mastery', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Learning mastery update')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = UpdateNoteMasteryRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: { code: 'bad_request', message: parsed.error.issues[0]?.message ?? 'Invalid body.' },
+      });
+    }
+    try {
+      const result = await app.pocket.notesVaults.updateNoteMastery(id, parsed.data);
+      auditConfigChange(request, 'note learning mastery updated', {
+        vaultId: id,
+        path: result.path,
+        mastery: result.mastery,
+        unchanged: result.unchanged ?? false,
       });
       return noStore(reply).send(result);
     } catch (err) {

@@ -4,6 +4,7 @@ import type { NoteVaultCodingChat, NoteVaultInfo, PlannerChat } from '@pocketage
 import { AgentPane, shouldCaptureAgentVoice, shouldPlayAgentTts } from './AgentPane.js';
 import { ChatPreviewPane } from './ChatPreviewPane.js';
 import { NoteDiffDialog } from './NoteDiffDialog.js';
+import { mergePrefillDraft } from './PromptBox.js';
 import {
   PlannerChatPane,
   resolveEffectiveAutoApproveWorkspace,
@@ -713,5 +714,66 @@ describe('PA-191 extracted panes (AgentPane, PlannerChatPane, ChatPreviewPane, V
       />,
     );
     expect(previewHtml).toContain('aria-label="Remove chat from list"');
+  });
+
+  it('PA-332: hides Knowledge Studio quick actions by default and shows all 5 chips when knowledgeEnabled is true', () => {
+    const disabledHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(disabledHtml).not.toContain('data-testid="vault-chat-knowledge-actions"');
+    expect(disabledHtml).not.toContain('Ingest checked');
+
+    const enabledHtml = renderToStaticMarkup(
+      <VaultChatPanel
+        vault={makeVault()}
+        vaultFiles={vaultFiles}
+        noteContext={sampleContext}
+        knowledgeEnabled
+        activeNotePath="curriculum/track-1/01-attention.md"
+        onDismissNoteChip={vi.fn()}
+        onDismissSelectionChip={vi.fn()}
+        onRestoreNoteChip={vi.fn()}
+        panelVisible
+        onVaultUpdated={vi.fn()}
+        onOpenNote={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onOpenFullSession={vi.fn()}
+        onOpenFullPlannerChat={vi.fn()}
+        onClose={vi.fn()}
+        onApiError={vi.fn()}
+      />,
+    );
+    expect(enabledHtml).toContain('data-testid="vault-chat-knowledge-actions"');
+    expect(enabledHtml).toContain('Ingest checked');
+    expect(enabledHtml).toContain('Start 20m study');
+    expect(enabledHtml).toContain('Quiz me on note');
+    expect(enabledHtml).toContain('File answer to wiki');
+    expect(enabledHtml).toContain('Lint in worktree');
+  });
+
+  it('PA-332: mergePrefillDraft preserves an existing composer draft instead of overwriting it', () => {
+    expect(mergePrefillDraft('', 'Quiz me on attention')).toBe('Quiz me on attention');
+    expect(mergePrefillDraft('   ', 'Quiz me on attention')).toBe('Quiz me on attention');
+    expect(mergePrefillDraft('My work-in-progress note draft', 'Quiz me on attention')).toBe(
+      'My work-in-progress note draft\n\nQuiz me on attention',
+    );
+    expect(
+      mergePrefillDraft('My draft\n\nQuiz me on attention', 'Quiz me on attention'),
+    ).toBe('My draft\n\nQuiz me on attention');
   });
 });

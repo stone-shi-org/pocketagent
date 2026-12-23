@@ -6,6 +6,17 @@ import { ObsidianExcalidrawConfig } from './notes-excalidraw.js';
 import { IsoDateString, TaskPriority } from './notes-tasks.js';
 import { VaultNoteAutocompleteOverride } from './note-complete.js';
 import { VaultNoteDictationCleanupOverride } from './note-dictation-cleanup.js';
+import {
+  MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH,
+  MAX_VAULT_KNOWLEDGE_SOURCES,
+  VAULT_KNOWLEDGE_SOURCE_ID_RE,
+  VaultKnowledgeSource,
+  VaultKnowledgeSourceAuthority,
+  VaultKnowledgeSourceKind,
+  VaultKnowledgeSourceTier,
+  validateKnowledgeSourceUrlOrQuery,
+  validateVaultKnowledgeFolderPath,
+} from './notes-config.js';
 import { ChatSummary, GitStatus } from './session.js';
 import {
   DocFileEntry,
@@ -36,6 +47,14 @@ import {
  * full-pane virtual view tab inside `NotesVaultPage`.
  */
 export const VAULT_SETTINGS_VIRTUAL_PATH = 'settings' as const;
+
+/**
+ * PA-332 (Notes Knowledge Studio, Phase 6): Virtual note path for the opt-in
+ * Knowledge Hub view (`#/notes/<vaultId>/__knowledge__`). Only shown in the
+ * sidebar and phone drawer when `.pocketagent-notes/vault.json` has
+ * `knowledge.enabled === true`.
+ */
+export const KNOWLEDGE_HUB_VIRTUAL_PATH = '__knowledge__' as const;
 
 export const ObsidianLinkStyle = z.enum(['wikilink', 'markdown']);
 export type ObsidianLinkStyle = z.infer<typeof ObsidianLinkStyle>;
@@ -634,6 +653,8 @@ export const NOTES_MCP_TOOL_NAMES = [
   'read_note',
   'query_tasks',
   'list_note_annotations',
+  'get_vault_health',
+  'get_learning_progress',
   'search_stickers',
   'list_holidays',
   'get_planner_layout',
@@ -1124,3 +1145,539 @@ export const NoteCaptureResponse = z.object({
   dailyHeading: z.string().optional(),
 });
 export type NoteCaptureResponse = z.infer<typeof NoteCaptureResponse>;
+
+/**
+ * PA-327 (Notes Knowledge Studio, Phase 1): Idempotent starter scaffold
+ * request & response DTOs for `POST /api/notes/vaults/:id/knowledge/scaffold`.
+ */
+export const KnowledgeScaffoldPreset = z.enum(['ml-engineering', 'general']);
+export type KnowledgeScaffoldPreset = z.infer<typeof KnowledgeScaffoldPreset>;
+
+export const ScaffoldKnowledgeVaultRequest = z.object({
+  preset: KnowledgeScaffoldPreset.default('ml-engineering'),
+  enableKnowledgeConfig: z.boolean().default(true),
+});
+export type ScaffoldKnowledgeVaultRequest = z.infer<typeof ScaffoldKnowledgeVaultRequest>;
+
+export const ScaffoldKnowledgeVaultResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  preset: KnowledgeScaffoldPreset,
+  /** Vault-relative paths newly created during this scaffold run (folders carry a trailing "/"). */
+  createdPaths: z.array(z.string()),
+  /** Vault-relative paths that already existed and were left untouched. */
+  skippedPaths: z.array(z.string()),
+  /** True when `.pocketagent-notes/vault.json` was created or updated to enable Knowledge Studio. */
+  configUpdated: z.boolean(),
+  /** Scoped git sync commit SHA when the vault is a git repo and changes were committed, else null. */
+  commitSha: z.string().nullable(),
+});
+export type ScaffoldKnowledgeVaultResponse = z.infer<typeof ScaffoldKnowledgeVaultResponse>;
+
+/**
+ * PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper clipper
+ * DTOs for `POST /api/notes/vaults/:id/clip`.
+ */
+export const ClipUrlSourceTier = z.enum(['primary', 'commentary']);
+export type ClipUrlSourceTier = z.infer<typeof ClipUrlSourceTier>;
+
+export const ClipUrlExtractor = z.enum(['firecrawl', 'arxiv_pdf', 'readability']);
+export type ClipUrlExtractor = z.infer<typeof ClipUrlExtractor>;
+
+export const ClipUrlRequest = z.object({
+  url: z
+    .string()
+    .trim()
+    .min(1, 'URL is required.')
+    .max(2048, 'URL exceeds maximum length of 2048 characters.')
+    .superRefine((raw, ctx) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'URL must be a valid http:// or https:// URL.',
+        });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Only http:// and https:// URLs are supported.',
+        });
+        return;
+      }
+      if (!parsed.hostname) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'URL must include a hostname.',
+        });
+      }
+    }),
+  /** Optional vault-relative target folder (overrides `vault.json` `knowledge.folders.raw` / `'raw'`). */
+  folder: z
+    .string()
+    .superRefine((raw, ctx) => {
+      const check = validateVaultKnowledgeFolderPath(raw, 'folder');
+      if (!check.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: check.error,
+        });
+      }
+    })
+    .optional(),
+  /** Source authority classification written into YAML frontmatter (`source_tier`). */
+  sourceTier: ClipUrlSourceTier.optional(),
+  /** Optional short user note ("why I saved this") included in the clipped Markdown note. */
+  note: z.string().trim().max(2000).optional(),
+});
+export type ClipUrlRequest = z.infer<typeof ClipUrlRequest>;
+
+export const ClipUrlResponse = z.object({
+  /** Vault-relative POSIX path where the clipped (or deduplicated existing) note lives. */
+  path: z.string(),
+  /** Extracted or existing note title. */
+  title: z.string(),
+  /** True when the canonical URL already existed in the vault and no duplicate file was written. */
+  deduplicated: z.boolean(),
+  /** Word count of the clipped Markdown body. */
+  wordCount: z.number().int().nonnegative(),
+  /** Extraction pipeline that produced the clipped note. */
+  extractor: ClipUrlExtractor,
+  /** Optional snapshot of vault git sync status after triggering post-clip sync. */
+  syncStatus: VaultSyncStatus.optional(),
+});
+export type ClipUrlResponse = z.infer<typeof ClipUrlResponse>;
+
+/**
+ * PA-329 (Notes Knowledge Studio, Phase 3): Derived vault health & systematic
+ * learning progress DTOs (`GET /api/notes/vaults/:id/health`,
+ * `GET /api/notes/vaults/:id/learning/status`, and
+ * `PATCH /api/notes/vaults/:id/learning/mastery`).
+ */
+
+/** Mastery level `0..4`: 0 Unseen, 1 Intuition, 2 Core Mechanics, 3 Applied/Coded, 4 Teach-ready. */
+export const NOTE_MASTERY_MIN = 0 as const;
+export const NOTE_MASTERY_MAX = 4 as const;
+/** Minimum prerequisite mastery required to mark a prerequisite `met` and unlock dependents. */
+export const NOTE_MASTERY_PREREQ_THRESHOLD = 2 as const;
+/** Minimum lesson mastery counted in `masteredCount` (levels 1..2 count as `inProgressCount`). */
+export const NOTE_MASTERY_MASTERED_THRESHOLD = 3 as const;
+
+export const NoteMasteryLevel = z.number().int().min(NOTE_MASTERY_MIN).max(NOTE_MASTERY_MAX);
+export type NoteMasteryLevel = z.infer<typeof NoteMasteryLevel>;
+
+export const VaultHealthQuery = z.object({
+  /** Optional vault-relative folder/path prefix filter (e.g. `"wiki"`). */
+  prefix: z.string().trim().max(1024).optional(),
+  /** Age threshold in days for `staleNotes` (defaults to `vault.json` `knowledge.staleDays` or `90`). */
+  staleDays: z.number().int().min(1).max(3650).optional(),
+  /** Maximum entries returned per diagnostic list (default `50`, max `500`). */
+  limit: z.number().int().min(1).max(500).optional(),
+});
+export type VaultHealthQuery = z.infer<typeof VaultHealthQuery>;
+
+export const VaultHealthOrphanItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  mtimeMs: z.number(),
+  outboundCount: z.number().int().nonnegative(),
+});
+export type VaultHealthOrphanItem = z.infer<typeof VaultHealthOrphanItem>;
+
+export const VaultHealthUnresolvedLinkItem = z.object({
+  /** Unresolved raw link target (grouped case-insensitively). */
+  target: z.string(),
+  /** Total broken link occurrences pointing at `target`. */
+  count: z.number().int().positive(),
+  /** Unique referencing note paths (sorted ascending). */
+  sources: z.array(z.string()),
+});
+export type VaultHealthUnresolvedLinkItem = z.infer<typeof VaultHealthUnresolvedLinkItem>;
+
+export const VaultHealthDeadEndItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  inboundCount: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+});
+export type VaultHealthDeadEndItem = z.infer<typeof VaultHealthDeadEndItem>;
+
+export const VaultHealthStaleBasis = z.enum(['last_verified', 'mtime']);
+export type VaultHealthStaleBasis = z.infer<typeof VaultHealthStaleBasis>;
+
+export const VaultHealthStaleNoteItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  lastVerified: IsoDateString.nullable(),
+  mtimeMs: z.number(),
+  ageDays: z.number().int().nonnegative(),
+  basis: VaultHealthStaleBasis,
+});
+export type VaultHealthStaleNoteItem = z.infer<typeof VaultHealthStaleNoteItem>;
+
+export const VaultHealthUningestedRawItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  sourceUrl: z.string().nullable(),
+  sourceTier: z.string().nullable(),
+  mtimeMs: z.number(),
+});
+export type VaultHealthUningestedRawItem = z.infer<typeof VaultHealthUningestedRawItem>;
+
+export const VaultHealthHubItem = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  inboundCount: z.number().int().positive(),
+  outboundCount: z.number().int().nonnegative(),
+});
+export type VaultHealthHubItem = z.infer<typeof VaultHealthHubItem>;
+
+export const VaultHealthStats = z.object({
+  totalNotes: z.number().int().nonnegative(),
+  totalLinks: z.number().int().nonnegative(),
+  resolvedLinks: z.number().int().nonnegative(),
+  unresolvedLinkCount: z.number().int().nonnegative(),
+  unresolvedTargetCount: z.number().int().nonnegative(),
+  orphanCount: z.number().int().nonnegative(),
+  deadEndCount: z.number().int().nonnegative(),
+  staleCount: z.number().int().nonnegative(),
+  uningestedRawCount: z.number().int().nonnegative(),
+  hubCount: z.number().int().nonnegative(),
+});
+export type VaultHealthStats = z.infer<typeof VaultHealthStats>;
+
+export const VaultHealthResponse = z.object({
+  vaultId: z.string(),
+  prefix: z.string().nullable(),
+  staleDays: z.number().int().positive(),
+  limit: z.number().int().positive(),
+  generatedAt: z.number().int(),
+  stats: VaultHealthStats,
+  orphans: z.array(VaultHealthOrphanItem),
+  unresolvedLinks: z.array(VaultHealthUnresolvedLinkItem),
+  deadEnds: z.array(VaultHealthDeadEndItem),
+  staleNotes: z.array(VaultHealthStaleNoteItem),
+  uningestedRaw: z.array(VaultHealthUningestedRawItem),
+  hubs: z.array(VaultHealthHubItem),
+});
+export type VaultHealthResponse = z.infer<typeof VaultHealthResponse>;
+
+export const VaultLearningStatusQuery = z.object({
+  /** Optional vault-relative note path or wikilink target to populate `noteContext`. */
+  path: z.string().trim().min(1).max(1024).optional(),
+  /** Optional reference ISO date (`YYYY-MM-DD`, defaults to today UTC) for due/overdue review status. */
+  asOf: IsoDateString.optional(),
+});
+export type VaultLearningStatusQuery = z.infer<typeof VaultLearningStatusQuery>;
+
+export const LearningPrereqStatus = z.object({
+  /** Raw prerequisite target string from YAML frontmatter `prereqs` (or wikilink). */
+  target: z.string(),
+  /** Resolved vault-relative path, or `null` when missing/broken. */
+  resolvedPath: z.string().nullable(),
+  /** Display title of the resolved prerequisite note (or derived from `target` if unresolved). */
+  title: z.string(),
+  /** Current mastery (`0..4`) of the resolved prerequisite note, or `null` when absent/unresolved. */
+  mastery: NoteMasteryLevel.nullable(),
+  /** True when the prerequisite resolves to a note with `mastery >= 2`. */
+  met: z.boolean(),
+});
+export type LearningPrereqStatus = z.infer<typeof LearningPrereqStatus>;
+
+export const LearningLessonStatus = z.object({
+  path: z.string(),
+  title: z.string(),
+  track: z.string(),
+  trackTitle: z.string(),
+  order: z.number().int().nullable(),
+  mastery: NoteMasteryLevel,
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  /** True when `nextReview` is set and `<= asOf`. */
+  due: z.boolean(),
+  /** Positive days past `nextReview` when overdue (`0` if due today or not due). */
+  overdueDays: z.number().int().nonnegative(),
+  /** True when every prerequisite in `prereqs` has `met === true` (vacuously true when empty). */
+  unlocked: z.boolean(),
+  prereqs: z.array(LearningPrereqStatus),
+});
+export type LearningLessonStatus = z.infer<typeof LearningLessonStatus>;
+
+export const LearningTrackStatus = z.object({
+  track: z.string(),
+  trackTitle: z.string(),
+  total: z.number().int().nonnegative(),
+  /** Lessons with `mastery >= 3` (Applied/Coded or Teach-ready). */
+  masteredCount: z.number().int().nonnegative(),
+  /** Lessons with `mastery` in `1..2` (Intuition or Core Mechanics). */
+  inProgressCount: z.number().int().nonnegative(),
+  lessons: z.array(LearningLessonStatus),
+});
+export type LearningTrackStatus = z.infer<typeof LearningTrackStatus>;
+
+export const LearningLinkedNoteSummary = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  lastVerified: IsoDateString.nullable(),
+});
+export type LearningLinkedNoteSummary = z.infer<typeof LearningLinkedNoteSummary>;
+
+export const LearningNoteContext = z.object({
+  path: z.string(),
+  title: z.string(),
+  docType: z.string().nullable(),
+  track: z.string().nullable(),
+  trackTitle: z.string().nullable(),
+  order: z.number().int().nullable(),
+  mastery: NoteMasteryLevel.nullable(),
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  due: z.boolean(),
+  overdueDays: z.number().int().nonnegative(),
+  unlocked: z.boolean(),
+  /** Resolved statuses for prerequisites declared in this note's YAML frontmatter `prereqs`. */
+  prereqs: z.array(LearningPrereqStatus),
+  /** Curriculum lessons whose `prereqs` resolve to this note. */
+  dependentLessons: z.array(LearningLinkedNoteSummary),
+  /** Linked trend/wiki/other non-lesson pages referencing this note. */
+  referencingPages: z.array(LearningLinkedNoteSummary),
+  /** Curriculum lessons linked from this note (frontmatter `prereqs` + body wikilinks) for Wiki → Curriculum bridges. */
+  referencedLessons: z.array(LearningPrereqStatus),
+});
+export type LearningNoteContext = z.infer<typeof LearningNoteContext>;
+
+export const VaultLearningStats = z.object({
+  trackCount: z.number().int().nonnegative(),
+  totalLessons: z.number().int().nonnegative(),
+  masteredCount: z.number().int().nonnegative(),
+  inProgressCount: z.number().int().nonnegative(),
+  unseenCount: z.number().int().nonnegative(),
+  dueCount: z.number().int().nonnegative(),
+  overdueCount: z.number().int().nonnegative(),
+  unlockedNextCount: z.number().int().nonnegative(),
+});
+export type VaultLearningStats = z.infer<typeof VaultLearningStats>;
+
+export const VaultLearningStatusResponse = z.object({
+  vaultId: z.string(),
+  asOf: IsoDateString,
+  stats: VaultLearningStats,
+  tracks: z.array(LearningTrackStatus),
+  dueForReview: z.array(LearningLessonStatus),
+  unlockedNext: z.array(LearningLessonStatus),
+  noteContext: LearningNoteContext.optional(),
+});
+export type VaultLearningStatusResponse = z.infer<typeof VaultLearningStatusResponse>;
+
+export const UpdateNoteMasteryRequest = z.object({
+  path: z.string().trim().min(1).max(1024),
+  mastery: NoteMasteryLevel,
+  /** Optional ISO review date (`YYYY-MM-DD`), or `null` to clear; omitting preserves existing value. */
+  lastReviewed: IsoDateString.nullable().optional(),
+  /** Optional ISO next-review date (`YYYY-MM-DD`), or `null` to clear; omitting preserves existing value. */
+  nextReview: IsoDateString.nullable().optional(),
+  /** Optional SHA-256 content version from last read; stale writes are refused with 409 `version_conflict`. */
+  baseVersion: z.string().trim().min(8).max(128).optional(),
+});
+export type UpdateNoteMasteryRequest = z.infer<typeof UpdateNoteMasteryRequest>;
+
+export const UpdateNoteMasteryResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  path: z.string(),
+  version: z.string(),
+  mastery: NoteMasteryLevel,
+  lastReviewed: IsoDateString.nullable(),
+  nextReview: IsoDateString.nullable(),
+  unchanged: z.boolean().optional(),
+  versionId: z.string().optional(),
+  syncStatus: VaultSyncStatus.optional(),
+});
+export type UpdateNoteMasteryResponse = z.infer<typeof UpdateNoteMasteryResponse>;
+
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Deterministic feed scout engine
+ * DTOs (`POST /api/notes/vaults/:id/feeds/fetch` and
+ * `POST /api/notes/vaults/:id/feeds/test`).
+ */
+export const MAX_FEED_SCOUT_SINCE_HOURS = 24 * 90; // 90 days (matches note_feed_seen retention)
+export const MAX_FEED_TEST_ITEMS = 5;
+
+export const FetchVaultFeedsRequest = z.object({
+  /** Optional subset of source IDs from `vault.json` `knowledge.sources` (defaults to all enabled sources). */
+  sourceIds: z
+    .array(z.string().trim().min(1).max(120))
+    .max(MAX_VAULT_KNOWLEDGE_SOURCES)
+    .optional(),
+  /** Record newly returned items in `note_feed_seen` (default `true`). Pass `false` to preview without writing. */
+  markSeen: z.boolean().optional(),
+  /** Optional recency window in hours; items with a known `publishedAt` older than `now - sinceHours` are skipped. */
+  sinceHours: z.number().finite().positive().max(MAX_FEED_SCOUT_SINCE_HOURS).optional(),
+});
+export type FetchVaultFeedsRequest = z.infer<typeof FetchVaultFeedsRequest>;
+
+export const VaultFeedItem = z.object({
+  sourceId: z.string(),
+  sourceName: z.string(),
+  sourceKind: VaultKnowledgeSourceKind,
+  tier: VaultKnowledgeSourceTier,
+  authority: VaultKnowledgeSourceAuthority,
+  /** Stable deduplication key within the source (guid/id, canonical arXiv ID, HF paper ID, HN objectID, or canonical URL). */
+  itemKey: z.string(),
+  title: z.string(),
+  /** Canonicalized item URL (used for linking and cross-dedup against clipped notes). */
+  url: z.string(),
+  /** Optional PDF URL (e.g. arXiv `https://arxiv.org/pdf/<id>.pdf`). */
+  pdfUrl: z.string().nullable().optional(),
+  /** Optional canonical arXiv identifier (e.g. `2501.12345`). */
+  arxivId: z.string().nullable().optional(),
+  /** Optional author list (arXiv authors, RSS author/dc:creator, HN author). */
+  authors: z.array(z.string()).optional(),
+  /** Optional ISO-8601 UTC publication/update timestamp when present in the feed. */
+  publishedAt: z.string().nullable(),
+  /** Plain-text sanitized excerpt/abstract (bounded length). */
+  summary: z.string(),
+  /** Optional engagement score (HF Daily Papers upvotes, HN points). */
+  score: z.number().int().nonnegative().nullable().optional(),
+  /** Optional comment count (e.g. HN `num_comments`, HF `numComments`). */
+  commentCount: z.number().int().nonnegative().nullable().optional(),
+  /** Optional discussion URL (e.g. HN `https://news.ycombinator.com/item?id=...` or HF paper page). */
+  discussionUrl: z.string().nullable().optional(),
+});
+export type VaultFeedItem = z.infer<typeof VaultFeedItem>;
+
+export const VaultFeedSourceError = z.object({
+  sourceId: z.string(),
+  sourceName: z.string().optional(),
+  sourceKind: VaultKnowledgeSourceKind.optional(),
+  error: z.string(),
+});
+export type VaultFeedSourceError = z.infer<typeof VaultFeedSourceError>;
+
+export const VaultFeedGroupedItems = z.object({
+  vip: z.object({
+    primary: z.array(VaultFeedItem),
+    commentary: z.array(VaultFeedItem),
+  }),
+  triage: z.object({
+    primary: z.array(VaultFeedItem),
+    commentary: z.array(VaultFeedItem),
+  }),
+});
+export type VaultFeedGroupedItems = z.infer<typeof VaultFeedGroupedItems>;
+
+export const FetchVaultFeedsResponse = z.object({
+  vaultId: z.string(),
+  fetchedAt: z.number().int(),
+  sourcesChecked: z.number().int().nonnegative(),
+  markedSeen: z.boolean(),
+  dedupedCount: z.number().int().nonnegative(),
+  items: z.array(VaultFeedItem),
+  grouped: VaultFeedGroupedItems,
+  errors: z.array(VaultFeedSourceError),
+});
+export type FetchVaultFeedsResponse = z.infer<typeof FetchVaultFeedsResponse>;
+
+export const TestVaultFeedSource = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .regex(
+        VAULT_KNOWLEDGE_SOURCE_ID_RE,
+        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+      )
+      .default('preview'),
+    name: z.string().trim().min(1).max(160).default('Preview Source'),
+    kind: VaultKnowledgeSourceKind,
+    urlOrQuery: z.string().trim().min(1).max(2048),
+    tier: VaultKnowledgeSourceTier.default('triage'),
+    authority: VaultKnowledgeSourceAuthority.optional(),
+    maxItemsPerFetch: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
+      .default(MAX_FEED_TEST_ITEMS),
+    enabled: z.boolean().default(true),
+  })
+  .superRefine((src, ctx) => {
+    const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.error,
+        path: ['urlOrQuery'],
+      });
+    }
+  });
+export type TestVaultFeedSource = z.infer<typeof TestVaultFeedSource>;
+
+export const TestVaultFeedRequest = z.object({
+  source: TestVaultFeedSource,
+  sinceHours: z.number().finite().positive().max(MAX_FEED_SCOUT_SINCE_HOURS).optional(),
+});
+export type TestVaultFeedRequest = z.infer<typeof TestVaultFeedRequest>;
+
+export const TestVaultFeedResponse = z.object({
+  ok: z.boolean(),
+  vaultId: z.string(),
+  fetchedAt: z.number().int(),
+  source: VaultKnowledgeSource,
+  items: z.array(VaultFeedItem),
+  error: z.string().nullable(),
+});
+export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;
+
+/**
+ * PA-332: Explicitly marks previously scouted feed items as seen in
+ * `note_feed_seen` ONLY after the UI has durably saved them to a digest file,
+ * so navigating away or encountering a save error never silently discards
+ * unseen feed items.
+ *
+ * Clients chunk large scout batches (e.g. <= 200 items / <= 256 KiB per call)
+ * against the server's per-request cap (`MAX_MARK_FEED_SEEN_ITEMS = 500`).
+ * `url` and `title` are optional: `itemKey` alone uniquely deduplicates per
+ * source, and oversized URLs (`> MAX_MARK_FEED_SEEN_URL_CHARS`) are stored as
+ * `''` so a single long external feed URL can never reject an entire batch.
+ */
+export const MAX_MARK_FEED_SEEN_ITEMS = 500;
+export const MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS = 512;
+export const MAX_MARK_FEED_SEEN_TITLE_CHARS = 300;
+export const MAX_MARK_FEED_SEEN_URL_CHARS = 2048;
+export const MAX_MARK_FEED_SEEN_TITLE_INPUT_CHARS = 4096;
+export const MAX_MARK_FEED_SEEN_URL_INPUT_CHARS = 16_384;
+
+export const MarkVaultFeedSeenItem = z.object({
+  sourceId: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_SOURCE_ID_RE,
+      'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    ),
+  itemKey: z.string().trim().min(1).max(MAX_MARK_FEED_SEEN_ITEM_KEY_CHARS),
+  title: z.string().trim().max(MAX_MARK_FEED_SEEN_TITLE_INPUT_CHARS).optional(),
+  url: z.string().trim().max(MAX_MARK_FEED_SEEN_URL_INPUT_CHARS).optional(),
+});
+export type MarkVaultFeedSeenItem = z.infer<typeof MarkVaultFeedSeenItem>;
+
+export const MarkVaultFeedsSeenRequest = z.object({
+  items: z.array(MarkVaultFeedSeenItem).max(MAX_MARK_FEED_SEEN_ITEMS),
+});
+export type MarkVaultFeedsSeenRequest = z.infer<typeof MarkVaultFeedsSeenRequest>;
+
+export const MarkVaultFeedsSeenResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  markedCount: z.number().int().nonnegative(),
+});
+export type MarkVaultFeedsSeenResponse = z.infer<typeof MarkVaultFeedsSeenResponse>;

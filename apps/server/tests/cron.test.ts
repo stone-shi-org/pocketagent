@@ -1,6 +1,15 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  CronJob,
+  CronJobRun,
+  NoteVaultChatsResponse,
+  NoteVaultInfo,
+} from '@pocketagent/protocol';
 import { CronService, formatCronRunTitle } from '../src/cron/index.js';
 import {
   MIGRATIONS,
@@ -319,6 +328,7 @@ describe('cron scheduler policies', () => {
       preset_json: null,
       cwd: '/tmp/project',
       agent: 'claude',
+      doc_workspace_id: null,
       worktree_mode: 'none',
       model: null,
       effort: null,
@@ -781,6 +791,7 @@ describe('cron migration', () => {
     expect(columns.map((column) => column.name)).toContain('resume_agent_session_id');
     expect(columns.map((column) => column.name)).toContain('delete_after_run');
     expect(columns.map((column) => column.name)).toContain('retention_days');
+    expect(columns.map((column) => column.name)).toContain('doc_workspace_id');
     // Every later migration replayed cleanly on top, which is the property the
     // old fixture accidentally stopped checking.
     expect(
@@ -788,5 +799,531 @@ describe('cron migration', () => {
     ).toBe(MIGRATIONS.length);
     upgraded.close();
     fs.rmSync(file, { force: true });
+  });
+
+  it('repairs missing cron_jobs.doc_workspace_id when schema_version is already at head (PA-328)', () => {
+    const file = `${fs.mkdtempSync('/tmp/pa-cron-pa328-')}/db.sqlite`;
+    const pa328Index = MIGRATIONS.findIndex((m) =>
+      m.includes('ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id'),
+    );
+    expect(pa328Index).toBeGreaterThan(0);
+
+    // Seed a database with every migration prior to PA-328, but checkpoint
+    // schema_version at MIGRATIONS.length to exercise the idempotent column repair.
+    const seed = new Database(file);
+    seed.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+    for (const migration of MIGRATIONS.slice(0, pa328Index)) seed.exec(migration);
+    seed.prepare('INSERT INTO schema_version (version) VALUES (?)').run(MIGRATIONS.length);
+    seed.close();
+
+    const before = new Database(file);
+    const beforeCols = (before.prepare('PRAGMA table_info(cron_jobs)').all() as { name: string }[]).map(
+      (c) => c.name,
+    );
+    expect(beforeCols).not.toContain('doc_workspace_id');
+    before.close();
+
+    const repaired = openDatabase(file);
+    const afterCols = (repaired.prepare('PRAGMA table_info(cron_jobs)').all() as { name: string }[]).map(
+      (c) => c.name,
+    );
+    expect(afterCols).toContain('doc_workspace_id');
+    repaired.close();
+    fs.rmSync(file, { force: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PA-328: Vault-attached Pocket Agent cron jobs (`docWorkspaceId`)
+// ---------------------------------------------------------------------------
+
+function cronSseResponse(dataLines: string[]): Response {
+  const body = dataLines.map((line) => `data: ${line}\n\n`).join('') + 'data: [DONE]\n\n';
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function cronFakeCompletion(content: string): Response {
+  return cronSseResponse([JSON.stringify({ choices: [{ delta: { content } }] })]);
+}
+
+function cronFakeToolCall(name: string, args: Record<string, unknown>, id = 'call_cron_1'): Response {
+  return cronSseResponse([
+    JSON.stringify({
+      choices: [
+        {
+          delta: {
+            tool_calls: [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }],
+          },
+        },
+      ],
+    }),
+  ]);
+}
+
+function runGit(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  }).trim();
+}
+
+async function waitForCronCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 8_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+describe('PA-328: vault-attached Pocket Agent cron jobs (docWorkspaceId)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+    vi.restoreAllMocks();
+  });
+
+  async function createVault(
+    t: TestApp,
+    name = 'Knowledge Vault',
+    folderName = 'knowledge-vault',
+  ): Promise<NoteVaultInfo> {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(t.cookie),
+      payload: {
+        mode: 'new',
+        name,
+        parentDir: t.workspaceRoot,
+        folderName,
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    return res.json<NoteVaultInfo>();
+  }
+
+  it('persists, updates, and clears docWorkspaceId on pocketagent cron jobs and rejects invalid agents/workspaces', async () => {
+    const t = await createTestApp();
+    cleanups.push(() => t.cleanup());
+
+    const vaultA = await createVault(t, 'Research Vault', 'research-vault');
+    const vaultB = await createVault(t, 'Study Vault', 'study-vault');
+
+    // 1. Creating a pocketagent job with a valid vault persists docWorkspaceId + docWorkspaceName.
+    const createRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Feed Scout',
+        cwd: '',
+        agent: 'pocketagent',
+        docWorkspaceId: vaultA.id,
+        prompt: 'Scout new notes.',
+        preset: { every: 'day', hour: 8, minute: 0 },
+        timeZone: 'UTC',
+      },
+    });
+    expect(createRes.statusCode, createRes.body).toBe(201);
+    const created = createRes.json<CronJob>();
+    expect(created.docWorkspaceId).toBe(vaultA.id);
+    expect(created.docWorkspaceName).toBe('Research Vault');
+
+    const getRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(getRes.statusCode).toBe(200);
+    expect(getRes.json<CronJob>().docWorkspaceId).toBe(vaultA.id);
+    expect(getRes.json<CronJob>().docWorkspaceName).toBe('Research Vault');
+
+    // 2. Patching another field without docWorkspaceId preserves it.
+    const renameRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { name: 'Daily Feed Scout' },
+    });
+    expect(renameRes.statusCode).toBe(200);
+    expect(renameRes.json<CronJob>().docWorkspaceId).toBe(vaultA.id);
+
+    // 3. Patching docWorkspaceId switches to another vault, and explicit null clears it.
+    const switchVaultRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { docWorkspaceId: vaultB.id },
+    });
+    expect(switchVaultRes.statusCode).toBe(200);
+    expect(switchVaultRes.json<CronJob>().docWorkspaceId).toBe(vaultB.id);
+    expect(switchVaultRes.json<CronJob>().docWorkspaceName).toBe('Study Vault');
+
+    const clearRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { docWorkspaceId: null },
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json<CronJob>().docWorkspaceId).toBeNull();
+    expect(clearRes.json<CronJob>().docWorkspaceName).toBeNull();
+
+    // Re-attach vaultA, then switch agent to claude: lingering docWorkspaceId must be cleared.
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { docWorkspaceId: vaultA.id },
+    });
+    const switchAgentWithDocRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { agent: 'claude', cwd: t.projectDir, docWorkspaceId: vaultA.id },
+    });
+    expect(switchAgentWithDocRes.statusCode).toBe(400);
+
+    const switchAgentCleanRes = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { agent: 'claude', cwd: t.projectDir },
+    });
+    expect(switchAgentCleanRes.statusCode, switchAgentCleanRes.body).toBe(200);
+    expect(switchAgentCleanRes.json<CronJob>().agent).toBe('claude');
+    expect(switchAgentCleanRes.json<CronJob>().docWorkspaceId).toBeNull();
+
+    // 4. Supplying docWorkspaceId with coding agents (claude, codex) on POST or PATCH returns 400.
+    for (const codingAgent of ['claude', 'codex']) {
+      const badCreate = await t.app.inject({
+        method: 'POST',
+        url: '/api/cron/jobs',
+        headers: authHeaders(t.cookie),
+        payload: {
+          name: `Bad ${codingAgent}`,
+          cwd: t.projectDir,
+          agent: codingAgent,
+          docWorkspaceId: vaultA.id,
+          prompt: 'Do work.',
+          cronExpr: '0 9 * * *',
+          timeZone: 'UTC',
+        },
+      });
+      expect(badCreate.statusCode).toBe(400);
+    }
+
+    const badPatchCoding = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/cron/jobs/${created.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { docWorkspaceId: vaultA.id },
+    });
+    expect(badPatchCoding.statusCode).toBe(400);
+
+    // 5. Nonexistent docWorkspaceId returns 404 on POST and PATCH.
+    const missingCreate = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Missing vault job',
+        cwd: '',
+        agent: 'pocketagent',
+        docWorkspaceId: 'dws_does_not_exist',
+        prompt: 'Check vault.',
+        cronExpr: '0 9 * * *',
+        timeZone: 'UTC',
+      },
+    });
+    expect(missingCreate.statusCode).toBe(404);
+
+    // 6. Doc workspace outside WorkspaceRegistry containment is rejected with 400.
+    const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-outside-docws-')));
+    cleanups.push(() => fs.rmSync(outsideDir, { recursive: true, force: true }));
+    const outsideDocWs = t.context.docWorkspaces.create({
+      name: 'Unregistered Folder',
+      path: outsideDir,
+    });
+    const outsideCreate = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Outside containment job',
+        cwd: '',
+        agent: 'pocketagent',
+        docWorkspaceId: outsideDocWs.id,
+        prompt: 'Check outside folder.',
+        cronExpr: '0 9 * * *',
+        timeZone: 'UTC',
+      },
+    });
+    expect(outsideCreate.statusCode).toBe(400);
+    expect(outsideCreate.json().error.message).toMatch(/cannot be attached/i);
+  });
+
+  it('starts a vault-attached chat loading WORKSPACE.md, scopes tools to the vault, lists it in VaultChatPanel, and defers NotesSyncService mid-turn', async () => {
+    // Set up a real bare git remote so NotesSyncService commits and pushes with Pocket Agent attribution.
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-cron-vault-sync-'));
+    cleanups.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    const bareRemote = path.join(tmpRoot, 'vault-remote.git');
+    const seedDir = path.join(tmpRoot, 'seed');
+    fs.mkdirSync(bareRemote, { recursive: true });
+    runGit(bareRemote, ['init', '--bare', '--initial-branch=main']);
+    runGit(tmpRoot, ['clone', bareRemote, seedDir]);
+    runGit(seedDir, ['config', 'user.name', 'Seed Human']);
+    runGit(seedDir, ['config', 'user.email', 'seed@example.com']);
+    fs.writeFileSync(
+      path.join(seedDir, 'WORKSPACE.md'),
+      '# Knowledge Studio Brief\n\nAlways include the sentinel tag #pa-328-brief-loaded in weekly lint notes.\n',
+    );
+    fs.writeFileSync(path.join(seedDir, 'Index.md'), '# Index\n');
+    runGit(seedDir, ['add', '-A']);
+    runGit(seedDir, ['commit', '-m', 'Initial vault with WORKSPACE.md']);
+    runGit(seedDir, ['push', '-u', 'origin', 'main']);
+
+    let releaseSecondLlmCall!: () => void;
+    let secondCallEntered!: () => void;
+    const secondCallStarted = new Promise<void>((r) => {
+      secondCallEntered = r;
+    });
+    const capturedBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+    let step = 0;
+
+    const llmFetch = vi.fn().mockImplementation(async (_url: unknown, init?: RequestInit) => {
+      if (typeof init?.body === 'string') {
+        capturedBodies.push(JSON.parse(init.body) as { messages: Array<{ role: string; content: unknown }> });
+      }
+      step += 1;
+      if (step === 1) {
+        // Relative path proves vault file tools default to the attached vault.
+        return cronFakeToolCall(
+          'write_file',
+          { path: 'weekly-lint.md', content: '# Weekly Lint\n\n#pa-328-brief-loaded\n' },
+          'call_cron_write_1',
+        );
+      }
+      secondCallEntered();
+      await new Promise<void>((r) => {
+        releaseSecondLlmCall = r;
+      });
+      return cronFakeCompletion('Weekly lint finished.');
+    });
+
+    const t = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      llmFetch as unknown as typeof fetch,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { plannerAiTitles: false, plannerFollowUpSuggestions: false },
+    );
+    cleanups.push(() => t.cleanup());
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: '/api/planner/settings',
+      headers: authHeaders(t.cookie),
+      payload: { baseUrl: 'https://api.example.com' },
+    });
+
+    const cloneRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/notes/vaults',
+      headers: authHeaders(t.cookie),
+      payload: {
+        mode: 'clone',
+        remoteUrl: bareRemote,
+        parentDir: t.workspaceRoot,
+        folderName: 'studio-vault',
+        name: 'Studio Vault',
+      },
+    });
+    expect(cloneRes.statusCode, cloneRes.body).toBe(201);
+    const vault = cloneRes.json<NoteVaultInfo>();
+    runGit(vault.path, ['config', 'user.name', 'Stone Human']);
+    runGit(vault.path, ['config', 'user.email', 'stone@example.com']);
+
+    const enableAutoApprove = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(t.cookie),
+      payload: { autoApproveEdits: true },
+    });
+    expect(enableAutoApprove.statusCode).toBe(200);
+
+    // Create vault-attached Pocket Agent cron job.
+    const jobRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Weekly Wiki Lint',
+        cwd: '',
+        agent: 'pocketagent',
+        docWorkspaceId: vault.id,
+        model: 'gpt-4o',
+        prompt: 'Run weekly lint and write weekly-lint.md.',
+        preset: { every: 'week', hour: 9, minute: 0, weekdays: [0] },
+        timeZone: 'UTC',
+      },
+    });
+    expect(jobRes.statusCode, jobRes.body).toBe(201);
+    const job = jobRes.json<CronJob>();
+
+    // Fire the job now.
+    const runRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/cron/jobs/${job.id}/run`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(runRes.statusCode, runRes.body).toBe(202);
+    const run = runRes.json<CronJobRun>();
+    expect(run.status).toBe('running');
+    expect(run.agentSessionId).toBeTruthy();
+
+    await secondCallStarted;
+
+    // 1. WORKSPACE.md was injected into the LLM system prompt via readBriefForPrompt.
+    expect(capturedBodies.length).toBeGreaterThanOrEqual(1);
+    const systemText = capturedBodies[0]!.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n');
+    expect(systemText).toContain('WORKSPACE.md');
+    expect(systemText).toContain('#pa-328-brief-loaded');
+
+    // 2. While the cron turn is running, busyDocWorkspaceIds() contains vault.id
+    //    and NotesSyncService defers sync (`waitingForTurn: true`).
+    expect(t.context.plannerChats.busyDocWorkspaceIds().has(vault.id)).toBe(true);
+    const duringTurnSync = await t.context.notesSync.syncVault(vault.id, 'manual');
+    expect(duringTurnSync.waitingForTurn).toBe(true);
+
+    // 3. The created chat appears in GET /api/notes/vaults/:id/chats (VaultChatPanel).
+    const chatsRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/notes/vaults/${encodeURIComponent(vault.id)}/chats`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(chatsRes.statusCode).toBe(200);
+    const vaultChats = chatsRes.json<NoteVaultChatsResponse>();
+    const createdChat = vaultChats.plannerChats.find((c) => c.id === run.agentSessionId);
+    expect(createdChat).toBeDefined();
+    expect(createdChat?.docWorkspaceId).toBe(vault.id);
+    expect(createdChat?.cronJobId).toBe(job.id);
+
+    // Let the turn finish.
+    releaseSecondLlmCall();
+
+    await waitForCronCondition(() => {
+      const latestRun = readCronRuns(t.db, { jobId: job.id, limit: 5 })[0];
+      return latestRun?.status === 'succeeded';
+    });
+
+    // 4. Tool write landed inside the attached vault, and post-turn sync committed
+    //    and pushed cleanly with Pocket Agent attribution.
+    expect(fs.readFileSync(path.join(vault.path, 'weekly-lint.md'), 'utf8')).toContain(
+      '#pa-328-brief-loaded',
+    );
+    await waitForCronCondition(async () => {
+      if (!runGit(bareRemote, ['ls-tree', '-r', '--name-only', 'main']).includes('weekly-lint.md')) {
+        return false;
+      }
+      const st = await t.context.notesSync.getSyncStatus(vault.id, false);
+      return !st.waitingForTurn && st.state === 'idle';
+    });
+    const logLine = runGit(vault.path, ['log', '-1', '--format=%an|%s']);
+    expect(logLine).toContain('Pocket Agent');
+    expect(logLine).toContain(run.agentSessionId!);
+  });
+
+  it('fails future runs gracefully with a clear last_error when the attached vault is deleted after job creation', async () => {
+    const t = await createTestApp();
+    cleanups.push(() => t.cleanup());
+
+    const vault = await createVault(t, 'Ephemeral Vault', 'ephemeral-vault');
+
+    const createRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/cron/jobs',
+      headers: authHeaders(t.cookie),
+      payload: {
+        name: 'Vault Nudge',
+        cwd: '',
+        agent: 'pocketagent',
+        docWorkspaceId: vault.id,
+        prompt: 'Send daily study nudge.',
+        cronExpr: '0 * * * *',
+        timeZone: 'UTC',
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const job = createRes.json<CronJob>();
+
+    // Delete the vault after creating the job.
+    const delVaultRes = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/notes/vaults/${vault.id}`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(delVaultRes.statusCode).toBe(204);
+
+    // Job keeps its docWorkspaceId reference (does not silently detach); name is now null.
+    const afterDelJob = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/cron/jobs/${job.id}`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<CronJob>();
+    expect(afterDelJob.docWorkspaceId).toBe(vault.id);
+    expect(afterDelJob.docWorkspaceName).toBeNull();
+
+    // 1. Manual run fails cleanly with descriptive error and creates no unattached chat.
+    const chatsBefore = t.context.plannerChats.list().length;
+    const runRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/cron/jobs/${job.id}/run`,
+      headers: authHeaders(t.cookie),
+    });
+    expect(runRes.statusCode).toBe(202);
+    const run = runRes.json<CronJobRun>();
+    expect(run.status).toBe('failed');
+    expect(run.sessionId).toBeNull();
+    expect(run.error).toMatch(/no longer exists/i);
+    expect(t.context.plannerChats.list()).toHaveLength(chatsBefore);
+
+    const jobAfterManual = readCronJob(t.db, job.id)!;
+    expect(jobAfterManual.last_run_status).toBe('failed');
+    expect(jobAfterManual.last_error).toMatch(/no longer exists/i);
+
+    // 2. Scheduled tick also fails cleanly without crashing the scheduler and advances next_run_at.
+    t.db.prepare('UPDATE cron_jobs SET next_run_at = ? WHERE id = ?').run(Date.now() - 60_000, job.id);
+    await expect(t.context.cron.tick()).resolves.toBeUndefined();
+
+    const jobAfterTick = readCronJob(t.db, job.id)!;
+    expect(jobAfterTick.last_run_status).toBe('failed');
+    expect(jobAfterTick.last_error).toMatch(/no longer exists/i);
+    expect(jobAfterTick.next_run_at).toBeGreaterThan(Date.now());
+    expect(t.context.plannerChats.list()).toHaveLength(chatsBefore);
   });
 });

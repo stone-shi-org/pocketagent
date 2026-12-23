@@ -532,6 +532,43 @@ export const NOTE_LINK_INDEX_DDL = `
 `;
 
 /**
+ * PA-329 (Notes Knowledge Studio, Phase 3): Derived YAML frontmatter metadata
+ * for Wiki Health and Systematic Learning progress (`doc_type`, `track`,
+ * `track_title`, `track_order`, `mastery`, `last_reviewed`, `next_review`,
+ * `last_verified`, `ingested`, `source_url`, `source_tier`, `prereqs_json`).
+ * Strictly derived and rebuildable from disk; cascade-deletes on vault removal.
+ */
+export const NOTE_KNOWLEDGE_META_DDL = `
+  CREATE TABLE IF NOT EXISTS note_knowledge_meta (
+    vault_id       TEXT NOT NULL REFERENCES doc_workspaces (id) ON DELETE CASCADE,
+    rel_path       TEXT NOT NULL,
+    doc_type       TEXT,
+    track          TEXT,
+    track_title    TEXT,
+    track_order    INTEGER,
+    mastery        INTEGER,
+    last_reviewed  TEXT,
+    next_review    TEXT,
+    last_verified  TEXT,
+    ingested       INTEGER,
+    source_url     TEXT,
+    source_tier    TEXT,
+    prereqs_json   TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (vault_id, rel_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_type
+    ON note_knowledge_meta (vault_id, doc_type);
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_track
+    ON note_knowledge_meta (vault_id, track, track_order);
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_source_url
+    ON note_knowledge_meta (vault_id, source_url)
+    WHERE source_url IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_note_knowledge_meta_vault_next_review
+    ON note_knowledge_meta (vault_id, next_review)
+    WHERE next_review IS NOT NULL;
+`;
+
+/**
  * PA-203 (Notes v2 Foundation): Server-side derived task index per Notes vault.
  * Strictly derived inside SQLite — never written into any vault directory or
  * `.obsidian/`. Unchanged files (`sha256` match) are skipped with zero I/O, and
@@ -803,6 +840,31 @@ export interface TranscriptChunkRow {
   updated_at: number;
 }
 
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Derived feed scout deduplication
+ * ledger per Notes vault. Strictly derived cache inside SQLite — cascade-deletes
+ * when a vault is removed, and enforces bounded retention (90 days max age,
+ * 5,000 rows max per vault) on insert, boot, and periodic sweep.
+ */
+export const NOTE_FEED_SEEN_DDL = `
+  CREATE TABLE IF NOT EXISTS note_feed_seen (
+    vault_id  TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    item_key  TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    url       TEXT NOT NULL DEFAULT '',
+    seen_at   INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, source_id, item_key),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_vault_seen
+    ON note_feed_seen (vault_id, seen_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_seen_at
+    ON note_feed_seen (seen_at);
+  CREATE INDEX IF NOT EXISTS idx_note_feed_seen_vault_url
+    ON note_feed_seen (vault_id, url)
+    WHERE url != '';
+`;
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -2976,6 +3038,20 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // PA-321 (Epic PA-320): Derived FTS5 chat transcript search index tables.
   TRANSCRIPT_SEARCH_DDL,
+  // PA-328: Allow scheduled Pocket Agent cron jobs to attach directly to a
+  // Notes vault / document workspace (`doc_workspaces.id`). Deliberately not
+  // `ON DELETE SET NULL`: deleting a vault must leave `doc_workspace_id` in
+  // place so future runs fail cleanly with a descriptive `last_error` instead
+  // of silently detaching into an unattached Pocket Agent run.
+  `
+  ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id TEXT NULL;
+  `,
+  // PA-329 (Notes Knowledge Studio, Phase 3): Derived wiki & learning
+  // frontmatter index (`note_knowledge_meta`), strictly rebuildable from disk.
+  NOTE_KNOWLEDGE_META_DDL,
+  // PA-331 (Notes Knowledge Studio, Phase 5): Derived feed scout deduplication
+  // ledger (`note_feed_seen`), bounded to 90 days / 5,000 rows per vault.
+  NOTE_FEED_SEEN_DDL,
 ];
 
 /**
@@ -3357,6 +3433,9 @@ export function openDatabase(databasePath: string): Db {
   if (!cronColumns.has('retention_days')) {
     db.exec('ALTER TABLE cron_jobs ADD COLUMN retention_days INTEGER NOT NULL DEFAULT 10');
   }
+  if (!cronColumns.has('doc_workspace_id')) {
+    db.exec('ALTER TABLE cron_jobs ADD COLUMN doc_workspace_id TEXT NULL');
+  }
   // Same positional-migration hazard as above, but for `webhooks`: the
   // `auto_select_agent_model` migration was inserted mid-array (between the
   // prompt-template-map migration and the PA-6 planner migrations) rather
@@ -3685,6 +3764,9 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_VAULT_SYNC_DDL);
   // PA-193 (Notes 6), same positional-migration hazard: ensure link/tag index tables exist.
   db.exec(NOTE_LINK_INDEX_DDL);
+  // PA-329 (Notes Knowledge Studio, Phase 3), same positional-migration hazard:
+  // ensure derived `note_knowledge_meta` table and indexes exist.
+  db.exec(NOTE_KNOWLEDGE_META_DDL);
   // PA-203 (Notes v2 Foundation), same positional-migration hazard: ensure task index tables exist.
   db.exec(NOTE_TASK_INDEX_DDL);
   // PA-281 (Notes Annotations 1/5), same positional-migration hazard: ensure annotation index tables exist.
@@ -3721,6 +3803,11 @@ export function openDatabase(databasePath: string): Db {
   // Prune expired or over-cap `note_captures` rows on boot so vaults that stop
   // capturing do not retain capture text / template prefixes past 7 days.
   pruneNoteCaptures(db);
+  // PA-331 (Notes Knowledge Studio, Phase 5), same positional-migration hazard:
+  // ensure derived `note_feed_seen` table and indexes exist, and prune expired /
+  // over-cap rows on boot.
+  db.exec(NOTE_FEED_SEEN_DDL);
+  pruneNoteFeedSeen(db);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -4566,6 +4653,8 @@ export interface CronJobRow {
   preset_json: string | null;
   cwd: string;
   agent: string;
+  /** PA-328: Attached `doc_workspaces.id` (valid only when `agent === 'pocketagent'`). */
+  doc_workspace_id: string | null;
   /** `'none' | 'new-branch' | 'current-branch'`. */
   worktree_mode: string;
   model: string | null;
@@ -4634,12 +4723,12 @@ export function insertCronJob(
   db.prepare(
     `INSERT INTO cron_jobs (
        id, name, enabled, cron_expr, time_zone, schedule_kind, preset_json,
-       cwd, agent, worktree_mode, model, effort, effort_set, skip_permissions,
+       cwd, agent, doc_workspace_id, worktree_mode, model, effort, effort_set, skip_permissions,
        prompt, overlap_policy, retention_days, created_at, updated_at, next_run_at, last_run_at,
        last_run_status, last_error, resume_agent_session_id, delete_after_run
      ) VALUES (
        @id, @name, @enabled, @cron_expr, @time_zone, @schedule_kind, @preset_json,
-       @cwd, @agent, @worktree_mode, @model, @effort, @effort_set, @skip_permissions,
+       @cwd, @agent, @doc_workspace_id, @worktree_mode, @model, @effort, @effort_set, @skip_permissions,
        @prompt, @overlap_policy, @retention_days, @created_at, @updated_at, @next_run_at, @last_run_at,
        @last_run_status, @last_error, @resume_agent_session_id, @delete_after_run
      )`,
@@ -4656,6 +4745,7 @@ export function insertCronJob(
     last_run_status: null,
     last_error: null,
     ...row,
+    doc_workspace_id: row.doc_workspace_id ?? null,
     resume_agent_session_id: row.resume_agent_session_id ?? null,
     delete_after_run: row.delete_after_run ?? 0,
     retention_days: row.retention_days ?? 10,
@@ -6375,6 +6465,119 @@ export function listDailyNoteCapturesForPath(
         LIMIT ?`,
     )
     .all(vaultId, relPath, limit) as NoteCaptureRow[];
+}
+
+export interface NoteFeedSeenRow {
+  vault_id: string;
+  source_id: string;
+  item_key: string;
+  title: string;
+  url: string;
+  seen_at: number;
+}
+
+export const NOTE_FEED_SEEN_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+export const NOTE_FEED_SEEN_MAX_PER_VAULT = 5_000;
+
+/**
+ * PA-331 (Notes Knowledge Studio, Phase 5): Enforces the bounded retention
+ * window on `note_feed_seen` (90 days max age and 5,000 rows max per vault)
+ * on insert, on database open (boot), and periodically during sweeps.
+ */
+export function pruneNoteFeedSeen(db: Db, now = Date.now(), vaultId?: string): number {
+  const cutoff = now - NOTE_FEED_SEEN_RETENTION_MS;
+  if (vaultId !== undefined) {
+    const info = db
+      .prepare(
+        `DELETE FROM note_feed_seen
+          WHERE vault_id = ?
+            AND (
+              seen_at < ?
+              OR rowid NOT IN (
+                SELECT rowid FROM note_feed_seen
+                 WHERE vault_id = ?
+                 ORDER BY seen_at DESC, rowid DESC
+                 LIMIT ?
+              )
+            )`,
+      )
+      .run(vaultId, cutoff, vaultId, NOTE_FEED_SEEN_MAX_PER_VAULT);
+    return info.changes;
+  }
+
+  let deleted = db
+    .prepare('DELETE FROM note_feed_seen WHERE seen_at < ?')
+    .run(cutoff).changes;
+
+  const overCapVaults = db
+    .prepare(
+      `SELECT vault_id FROM note_feed_seen
+        GROUP BY vault_id
+       HAVING COUNT(*) > ?`,
+    )
+    .all(NOTE_FEED_SEEN_MAX_PER_VAULT) as Array<{ vault_id: string }>;
+  for (const row of overCapVaults) {
+    deleted += db
+      .prepare(
+        `DELETE FROM note_feed_seen
+          WHERE vault_id = ?
+            AND rowid NOT IN (
+              SELECT rowid FROM note_feed_seen
+               WHERE vault_id = ?
+               ORDER BY seen_at DESC, rowid DESC
+               LIMIT ?
+            )`,
+      )
+      .run(row.vault_id, row.vault_id, NOTE_FEED_SEEN_MAX_PER_VAULT).changes;
+  }
+  return deleted;
+}
+
+export function upsertNoteFeedSeen(
+  db: Db,
+  rows: readonly NoteFeedSeenRow[],
+  now?: number,
+): number {
+  if (rows.length === 0) return 0;
+  const stmt = db.prepare(
+    `INSERT INTO note_feed_seen (
+      vault_id, source_id, item_key, title, url, seen_at
+    ) VALUES (
+      @vault_id, @source_id, @item_key, @title, @url, @seen_at
+    )
+    ON CONFLICT (vault_id, source_id, item_key) DO UPDATE SET
+      title = excluded.title,
+      url = excluded.url,
+      seen_at = excluded.seen_at`,
+  );
+  const runBatch = db.transaction((batch: readonly NoteFeedSeenRow[]) => {
+    const maxSeenByVault = new Map<string, number>();
+    let upserted = 0;
+    for (const row of batch) {
+      stmt.run(row);
+      upserted++;
+      const prev = maxSeenByVault.get(row.vault_id);
+      if (prev === undefined || row.seen_at > prev) {
+        maxSeenByVault.set(row.vault_id, row.seen_at);
+      }
+    }
+    for (const [vaultId, maxSeenAt] of maxSeenByVault.entries()) {
+      pruneNoteFeedSeen(db, now ?? maxSeenAt, vaultId);
+    }
+    return upserted;
+  });
+  return runBatch(rows);
+}
+
+export function listNoteFeedSeenForVault(db: Db, vaultId: string): NoteFeedSeenRow[] {
+  return db
+    .prepare(
+      `SELECT vault_id, source_id, item_key, title, url, seen_at
+         FROM note_feed_seen
+        WHERE vault_id = ?
+        ORDER BY seen_at DESC, rowid DESC`,
+    )
+    .all(vaultId) as NoteFeedSeenRow[];
 }
 
 // ---- PA-199: Durable turns, mailbox, timers, watches & session continuation ----

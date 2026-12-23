@@ -1777,7 +1777,7 @@ export const FLEET_TOOLS: readonly FleetToolDefinition[] = [
         patch: {
           type: 'object',
           description:
-            'Partial scheduled-job fields (such as enabled, name, preset, cronExpr, timeZone, cwd, agent, worktreeMode, model, effort, prompt, overlapPolicy, or retentionDays).',
+            'Partial scheduled-job fields (such as enabled, name, preset, cronExpr, timeZone, cwd, agent, docWorkspaceId, worktreeMode, model, effort, prompt, overlapPolicy, or retentionDays).',
           additionalProperties: true,
         },
       },
