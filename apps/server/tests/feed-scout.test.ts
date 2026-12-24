@@ -1798,7 +1798,7 @@ describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and
       itemKey: 'answer:1001',
       sourceKind: 'json_feed',
       title: 'How PagedAttention Eliminates KV Fragmentation',
-      url: 'https://www.zhihu.com/question/42/answer/1001',
+      url: 'https://www.zhihu.com/answer/1001',
       externalUrl: 'https://github.com/example/awesome-llm',
       rawHtmlTruncated: false,
       contentText: 'Block tables decouple logical and physical KV blocks.',
@@ -1867,7 +1867,7 @@ describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and
 
     const rssItem = rssParsed.items[0]!;
     expect(rssItem.id).toBe('answer:5001');
-    expect(rssItem.url).toBe('https://www.zhihu.com/question/9/answer/5001');
+    expect(rssItem.url).toBe('https://www.zhihu.com/answer/5001');
     expect(rssItem.authors).toEqual(['Chen Ming']);
     expect(rssItem.tags).toEqual(['collection:Systems', 'type:answer']);
     expect(rssItem.attachments).toEqual([

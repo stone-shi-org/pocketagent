@@ -26,6 +26,7 @@ import {
   ManagePaperNotebookPagesRequest,
   ManagePdfNotebookPagesRequest,
   MarkVaultFeedsSeenRequest,
+  MaterializeVaultImportsRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteCompletionRequest,
@@ -93,6 +94,8 @@ import { FeedSecretError } from '../notes/feed-secrets.js';
 import { FeedScoutError } from '../notes/feed-scout.js';
 import { ImportTriageError } from '../notes/import-triage.js';
 import { ImportClassifierError } from '../notes/import-classifier.js';
+import { ImportMaterializerError } from '../notes/import-materializer.js';
+import { ImportMediaError } from '../notes/import-media.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -210,6 +213,23 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof ImportClassifierError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportMaterializerError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof ImportMediaError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -974,6 +994,52 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     } finally {
       request.raw.off('aborted', onAborted);
       reply.raw.off('close', onClose);
+    }
+  });
+
+  // ---- PA-342 (Knowledge Import, Phase 3): Background batch vault materializer ----
+
+  /**
+   * PA-342: Starts an asynchronous background materialization job converting
+   * `approved` triage items into Obsidian-compatible Markdown notes with
+   * optional local image downloads and GitHub repo catalog updates.
+   * Enforces strictly one active job per vault. Restricted strictly to browser
+   * cookie session (+ CSRF) or bound Hub `pah_` (refused on `/mcp` and
+   * `isAllowedProvisionRoute`).
+   */
+  app.post('/api/notes/vaults/:id/imports/materialize', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import materialization')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = MaterializeVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid materialization request.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportMaterializer.startMaterialize(id, parsed.data);
+      return noStore(reply).code(result.status === 'running' ? 202 : 200).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-342: Returns live progress for a vault materialization job (`status`,
+   * `processed`, `succeeded`, `failed`, `downloadedImages`, `reusedImages`,
+   * `missingImages`, `landedPaths`, `errors`, `commitShas`).
+   */
+  app.get('/api/notes/vaults/:id/imports/jobs/:jobId', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import materialization job')) return reply;
+    const { id, jobId } = request.params as { id: string; jobId: string };
+    try {
+      const result = app.pocket.notesImportMaterializer.getJobProgress(id, jobId);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
     }
   });
 

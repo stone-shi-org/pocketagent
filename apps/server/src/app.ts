@@ -206,6 +206,10 @@ import {
   NotesImportClassifierService,
   type NotesImportClassifierServiceOptions,
 } from './notes/import-classifier.js';
+import {
+  NotesImportMaterializerService,
+  type NotesImportMaterializerServiceOptions,
+} from './notes/import-materializer.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -417,6 +421,23 @@ export interface BuildAppOptions {
   /** PA-341: optional test seams for batched import pre-classifier (clock, batch timeout). */
   notesImportClassifierOptions?: Partial<
     Pick<NotesImportClassifierServiceOptions, 'now' | 'batchTimeoutMs'>
+  >;
+  /** PA-342: optional test seams for batch import materializer (safeFetch, GitHub fetch, DNS, limits, clock). */
+  notesImportMaterializerOptions?: Partial<
+    Pick<
+      NotesImportMaterializerServiceOptions,
+      | 'safeFetchImpl'
+      | 'githubSafeFetchImpl'
+      | 'dnsLookup'
+      | 'mediaConcurrency'
+      | 'mediaMaxBytes'
+      | 'mediaMaxImagesPerNote'
+      | 'mediaTimeoutMs'
+      | 'githubApiTimeoutMs'
+      | 'githubEnrichEnabled'
+      | 'syncWaitMs'
+      | 'now'
+    >
   >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
   clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
@@ -1142,6 +1163,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...(options.notesImportTriageOptions ?? {}),
   });
+  // PA-342 (Knowledge Import, Phase 3): Background batch vault materializer.
+  const notesImportMaterializer = new NotesImportMaterializerService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    notesImportTriage,
+    notesLinks,
+    feedSecrets: notesFeedSecrets,
+    trustedOrigins: config.trustedFeedOrigins,
+    logger: app.log,
+    ...(options.notesImportMaterializerOptions ?? {}),
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1522,6 +1555,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaultConfig.attachSyncService(notesSync);
   notesKnowledgeScaffold.attachSyncService(notesSync);
   notesClipper.attachSyncService(notesSync);
+  notesImportMaterializer.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
@@ -1752,6 +1786,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesFeedSecrets,
     notesImportTriage,
     notesImportClassifier,
+    notesImportMaterializer,
     notesIcons,
     notesTasks,
     notesCalendar,
@@ -2680,6 +2715,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesInkRecognition.close();
     notesIcons.close();
     noteAnnotations.close();
+    await notesImportMaterializer.stop();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();

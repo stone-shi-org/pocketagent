@@ -149,6 +149,8 @@ export async function createTestApp(
     notesImportTriageOptions?: BuildAppOptions['notesImportTriageOptions'];
     /** PA-341: override batched import pre-classifier clock and timeout in tests. */
     notesImportClassifierOptions?: BuildAppOptions['notesImportClassifierOptions'];
+    /** PA-342: override batch import materializer fetch, limits, and clock in tests. */
+    notesImportMaterializerOptions?: BuildAppOptions['notesImportMaterializerOptions'];
     /** PA-199: override boot re-activation spacing (defaults to 0 in tests). */
     durableTurnSpacingMs?: number;
     /** PA-199: reuse an existing workspace/data dir across simulated restarts. */
@@ -244,6 +246,9 @@ export async function createTestApp(
     ...(extra.notesImportTriageOptions ? { notesImportTriageOptions: extra.notesImportTriageOptions } : {}),
     ...(extra.notesImportClassifierOptions
       ? { notesImportClassifierOptions: extra.notesImportClassifierOptions }
+      : {}),
+    ...(extra.notesImportMaterializerOptions
+      ? { notesImportMaterializerOptions: extra.notesImportMaterializerOptions }
       : {}),
     ...(extra.clipartRemoteOptions ? { clipartRemoteOptions: extra.clipartRemoteOptions } : {}),
     ...(extra.clipartGenerateFetch ? { clipartGenerateFetch: extra.clipartGenerateFetch } : {}),

@@ -2089,3 +2089,64 @@ export const ClassifyVaultImportsResponse = z.object({
   errors: z.array(z.string()),
 });
 export type ClassifyVaultImportsResponse = z.infer<typeof ClassifyVaultImportsResponse>;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3): Background batch vault materializer DTOs
+ * for `POST /api/notes/vaults/:id/imports/materialize` and
+ * `GET /api/notes/vaults/:id/imports/jobs/:jobId`.
+ */
+export const DEFAULT_IMPORT_MATERIALIZE_BATCH_SIZE = 50;
+export const MAX_IMPORT_MATERIALIZE_BATCH_SIZE = 200;
+export const MAX_IMPORT_MATERIALIZE_ITEM_IDS = 500;
+
+export const VaultImportJobStatus = z.enum(['running', 'completed', 'failed']);
+export type VaultImportJobStatus = z.infer<typeof VaultImportJobStatus>;
+
+export const VaultImportJobError = z.object({
+  itemId: z.string(),
+  message: z.string(),
+});
+export type VaultImportJobError = z.infer<typeof VaultImportJobError>;
+
+export const MaterializeVaultImportsRequest = z.object({
+  itemIds: z
+    .array(z.string().trim().min(1).max(64))
+    .min(1)
+    .max(MAX_IMPORT_MATERIALIZE_ITEM_IDS)
+    .optional(),
+  batchSize: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_MATERIALIZE_BATCH_SIZE)
+    .default(DEFAULT_IMPORT_MATERIALIZE_BATCH_SIZE),
+});
+export type MaterializeVaultImportsRequest = z.infer<typeof MaterializeVaultImportsRequest>;
+
+export const MaterializeVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  jobId: z.string(),
+  total: z.number().int().nonnegative(),
+  status: VaultImportJobStatus,
+});
+export type MaterializeVaultImportsResponse = z.infer<typeof MaterializeVaultImportsResponse>;
+
+export const VaultImportJobProgressResponse = z.object({
+  jobId: z.string(),
+  vaultId: z.string(),
+  status: VaultImportJobStatus,
+  total: z.number().int().nonnegative(),
+  processed: z.number().int().nonnegative(),
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  downloadedImages: z.number().int().nonnegative(),
+  reusedImages: z.number().int().nonnegative(),
+  missingImages: z.number().int().nonnegative(),
+  landedPaths: z.array(z.string()),
+  errors: z.array(VaultImportJobError),
+  commitShas: z.array(z.string()),
+  startedAt: z.number().int(),
+  finishedAt: z.number().int().nullable(),
+});
+export type VaultImportJobProgressResponse = z.infer<typeof VaultImportJobProgressResponse>;

@@ -15,9 +15,13 @@ import {
 import { isAllowedProvisionRoute } from '../src/mcp-server/tools.js';
 import type { InternalApiClient } from '../src/mcp-server/internal-api.js';
 import {
+  buildClippedMarkdown,
   canonicalizeClipUrl,
+  convertHtmlFragmentToMarkdown,
+  countWords,
   extractFirstHeading,
   extractHtmlToMarkdown,
+  extractNonMathImageUrlsFromHtml,
   normalizeExtractedText,
   parseArxivAtomMetadata,
   parseArxivUrl,
@@ -1034,5 +1038,161 @@ describe('PA-330 NotesClipperService & POST /api/notes/vaults/:id/clip', () => {
       payload: { url: 'https://eng.example.com/linked', mode: 'link' },
     });
     expect(badOrigin.statusCode).toBe(403);
+  });
+});
+
+describe('PA-342 Clipper upgrades: LaTeX math, lazy images, CJK slugs/counts, Zhihu URLs, extended frontmatter', () => {
+  it('converts ztext-math, eeimg/ee_img, zhihu equation img, and MathML annotations to $...$/$$...$$ and excludes them from downloadable images', () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>注意力机制推导</title></head>
+  <body>
+    <article>
+      <h1>注意力机制推导</h1>
+      <p>Inline formula <span class="ztext-math" data-tex="E = mc^2">E = mc^2</span> and empty span <span class="ztext-math" data-tex="\\alpha_i + \\beta_j"></span> plus legacy <img eeimg="1" class="ee_img" src="https://www.zhihu.com/equation?tex=a%2Bb" alt="a + b"> and URL-only <img class="ee_img" src="https://www.zhihu.com/equation?tex=%5Cgamma%5E2"> in prose with enough context for Readability.</p>
+      <p><span class="ztext-math" data-tex="\\text{Attention}(Q,K,V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V \\\\"></span></p>
+      <p><img eeimg="2" alt="\\sum_{i=1}^n x_i" src="https://www.zhihu.com/equation?tex=sum"></p>
+      <p>MathML block: <math display="block"><semantics><mrow><mi>x</mi></mrow><annotation encoding="application/x-tex">\\int_0^1 x^2 dx</annotation></semantics></math></p>
+      <p>Pre-normalized bridge math $x_1 + y_2 = \\sum_{k=1}^n z_k$ and prices $5 and $10 stay intact.</p>
+      <p><img src="data:image/svg+xml,%3Csvg%3E%3C/svg%3E" data-original="https://pic1.zhimg.com/v2-real-orig.webp" data-actualsrc="https://pic1.zhimg.com/v2-actual.webp" alt="KV Cache"></p>
+      <p><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-actualsrc="https://pic2.zhimg.com/v2-actual-only.png" alt="Diagram"></p>
+    </article>
+  </body>
+</html>`;
+
+    // Math <img> tags must NEVER be returned as downloadable images; lazy real images MUST resolve.
+    const imageUrls = extractNonMathImageUrlsFromHtml(html, 'https://www.zhihu.com/answer/100');
+    expect(imageUrls).toEqual([
+      'https://pic1.zhimg.com/v2-real-orig.webp',
+      'https://pic2.zhimg.com/v2-actual-only.png',
+    ]);
+
+    const extracted = extractHtmlToMarkdown(html, 'https://www.zhihu.com/question/1/answer/100');
+    expect(extracted.markdown).toContain('$E = mc^2$');
+    expect(extracted.markdown).toContain('$\\alpha_i + \\beta_j$');
+    expect(extracted.markdown).toContain('$a + b$');
+    expect(extracted.markdown).toContain('$\\gamma^2$');
+    expect(extracted.markdown).toContain(
+      '$$\\text{Attention}(Q,K,V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V$$',
+    );
+    expect(extracted.markdown).toContain('$$\\sum_{i=1}^n x_i$$');
+    expect(extracted.markdown).toContain('$$\\int_0^1 x^2 dx$$');
+    // Already-delimited LaTeX in text nodes is not double-escaped, and plain currency stays intact.
+    expect(extracted.markdown).toContain('$x_1 + y_2 = \\sum_{k=1}^n z_k$');
+    expect(extracted.markdown).toContain('$5 and $10');
+    // Lazy images resolve to data-original / data-actualsrc instead of placeholder data: URIs.
+    expect(extracted.markdown).toContain('![KV Cache](https://pic1.zhimg.com/v2-real-orig.webp)');
+    expect(extracted.markdown).toContain('![Diagram](https://pic2.zhimg.com/v2-actual-only.png)');
+    expect(extracted.markdown).not.toContain('data:image/svg+xml');
+    expect(extracted.markdown).not.toContain('zhihu.com/equation');
+
+    // Fragment converter supports local image embed replacement directly.
+    const fragMd = convertHtmlFragmentToMarkdown(
+      '<p><span class="ztext-math" data-tex="f(x)=x^2"></span></p><p><img src="data:image/gif;base64,abc" data-original="https://cdn.example.com/a.webp"></p>',
+      'https://www.zhihu.com/answer/100',
+      {
+        imageReplacements: new Map([['https://cdn.example.com/a.webp', '![[0123456789abcdef.webp]]']]),
+      },
+    );
+    expect(fragMd).toContain('$$f(x)=x^2$$');
+    expect(fragMd).toContain('![[0123456789abcdef.webp]]');
+  });
+
+  it('produces CJK-friendly safe slugs and accurate CJK + word counts', () => {
+    expect(slugifyClipTitle('深入理解 Transformer 注意力机制 (2026)')).toBe(
+      '深入理解-transformer-注意力机制-2026',
+    );
+    expect(slugifyClipTitle('日本語テスト：LLM推論の最適化（がぎぐ）')).toBe(
+      '日本語テスト-llm推論の最適化-がぎぐ',
+    );
+    expect(slugifyClipTitle('한국어 테스트: KV Cache')).toBe('한국어-테스트-kv-cache');
+
+    // Control, path, and Windows-unsafe characters are rejected/stripped cleanly.
+    expect(slugifyClipTitle('../secret/a<b>c:d"e|f?g*h\u0000\u001f')).toBe('secret-a-b-c-d-e-f-g-h');
+    expect(slugifyClipTitle('NUL')).toBe('clip');
+    expect(slugifyClipTitle('CON.txt')).toBe('con-txt'); // `con-txt` is not a reserved device stem; `CON` alone falls back to clip
+    expect(slugifyClipTitle('CON')).toBe('clip');
+    expect(slugifyClipTitle('***???///')).toBe('clip');
+
+    // Bounded UTF-8 byte length for long CJK titles (never exceeds 120 bytes or splits code points).
+    const longCjk = '人工智能大语言模型推理优化技术'.repeat(10);
+    const boundedSlug = slugifyClipTitle(longCjk);
+    expect(Buffer.byteLength(boundedSlug, 'utf8')).toBeLessThanOrEqual(120);
+    expect(boundedSlug.length).toBeGreaterThan(10);
+
+    // CJK word count counts Han/Hiragana/Katakana characters alongside whitespace-delimited words.
+    expect(countWords('')).toBe(0);
+    expect(countWords('Hello world from PocketAgent')).toBe(4);
+    expect(countWords('你好，世界！')).toBe(4);
+    expect(countWords('深入理解 Transformer 注意力机制 2026')).toBe(11);
+    expect(countWords('使用PyTorch实现Attention')).toBe(6);
+    expect(countWords('日本語テスト LLM')).toBe(7);
+  });
+
+  it('canonicalizes Zhihu answer URL variants identically and strips share_code alongside utm_* params', () => {
+    const variants = [
+      'https://www.zhihu.com/question/12345678/answer/987654321?share_code=abc123&utm_psn=999#comments',
+      'https://www.zhihu.com/answer/987654321/?utm_source=wechat&share_code=xyz',
+      'http://zhihu.com/question/12345678/answer/987654321/',
+      'https://m.zhihu.com/answer/987654321?utm_medium=social&share_code=foo',
+      'https://m.zhihu.com/question/12345678/answer/987654321?utm_campaign=bar',
+    ];
+    for (const v of variants) {
+      expect(canonicalizeClipUrl(v)).toBe('https://www.zhihu.com/answer/987654321');
+    }
+
+    // Zhuanlan articles and other URLs strip `share_code` alongside `utm_*`.
+    expect(
+      canonicalizeClipUrl('https://zhuanlan.zhihu.com/p/555666?share_code=deadbeef&utm_id=0&keep=1'),
+    ).toBe('https://zhuanlan.zhihu.com/p/555666?keep=1');
+  });
+
+  it('emits structured YAML-escaped optional frontmatter fields and gates type: raw / ingested: false on noteType', () => {
+    const resourceMd = buildClippedMarkdown({
+      title: '精选开源工具: "vLLM" & SGLang\n第二行',
+      sourceUrl: 'https://www.zhihu.com/answer/987654321',
+      clippedAt: '2026-12-24T10:00:00.000Z',
+      sourceTier: 'commentary',
+      contentSha256: 'a'.repeat(64),
+      extractor: 'import',
+      noteType: 'resource',
+      category: 'github-repos',
+      collection: 'AI: 开源项目 "收藏"',
+      itemType: 'answer',
+      author: 'Lin: Wei',
+      voteupCount: 1520,
+      savedAt: '2026-12-23T08:00:00.000Z',
+      repos: ['vllm-project/vllm', 'sgl-project/sglang'],
+      missingImages: 2,
+      tags: ['import/github-repos'],
+      bodyMarkdown: 'Body content here.',
+    });
+
+    expect(resourceMd).toContain('type: resource');
+    expect(resourceMd).not.toContain('type: raw');
+    expect(resourceMd).not.toContain('ingested: false');
+    expect(resourceMd).toContain('title: "精选开源工具: \\"vLLM\\" & SGLang 第二行"');
+    expect(resourceMd).toContain('category: "github-repos"');
+    expect(resourceMd).toContain('collection: "AI: 开源项目 \\"收藏\\""');
+    expect(resourceMd).toContain('item_type: "answer"');
+    expect(resourceMd).toContain('author: "Lin: Wei"');
+    expect(resourceMd).toContain('voteup_count: 1520');
+    expect(resourceMd).toContain('saved_at: "2026-12-23T08:00:00.000Z"');
+    expect(resourceMd).toContain('repos:\n  - "vllm-project/vllm"\n  - "sgl-project/sglang"');
+    expect(resourceMd).toContain('missing_images: 2');
+
+    const rawMd = buildClippedMarkdown({
+      title: 'Raw Note',
+      sourceUrl: 'https://example.com/raw',
+      clippedAt: '2026-12-24T10:00:00.000Z',
+      sourceTier: 'primary',
+      contentSha256: 'b'.repeat(64),
+      extractor: 'import',
+      noteType: 'raw',
+      bodyMarkdown: 'Raw body.',
+    });
+    expect(rawMd).toContain('type: raw');
+    expect(rawMd).toContain('ingested: false');
+    expect(rawMd).not.toContain('missing_images:');
   });
 });

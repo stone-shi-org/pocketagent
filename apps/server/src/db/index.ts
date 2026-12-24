@@ -965,6 +965,25 @@ export const NOTE_IMPORT_QUEUE_DDL = `
     FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
   );
 `;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3): Derived SQLite cache for public GitHub
+ * repository metadata enriched via `https://api.github.com/repos/<owner>/<repo>`
+ * during materialization of `extractGithubRepos: true` categories.
+ */
+export const NOTE_GITHUB_REPO_CACHE_DDL = `
+  CREATE TABLE IF NOT EXISTS note_github_repo_cache (
+    repo_key    TEXT PRIMARY KEY,
+    full_name   TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    stars       INTEGER,
+    language    TEXT NOT NULL DEFAULT '',
+    html_url    TEXT NOT NULL,
+    fetched_at  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_github_repo_cache_fetched_at
+    ON note_github_repo_cache (fetched_at DESC);
+`;
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -3168,6 +3187,8 @@ export const MIGRATIONS: readonly string[] = [
   NOTE_FEED_SOURCE_SECRETS_DDL,
   // PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue, dedup ledger, and sync cursors.
   NOTE_IMPORT_QUEUE_DDL,
+  // PA-342 (Knowledge Import, Phase 3): Derived GitHub repository metadata cache.
+  NOTE_GITHUB_REPO_CACHE_DDL,
 ];
 
 /**
@@ -3931,6 +3952,9 @@ export function openDatabase(databasePath: string): Db {
   // ensure `note_import_items`, its triggers, and `note_import_cursors` exist.
   // Deliberately NO pruning / TTL so skipped items remain deduplicated forever.
   db.exec(NOTE_IMPORT_QUEUE_DDL);
+  // PA-342 (Knowledge Import, Phase 3), same positional-migration hazard:
+  // ensure derived `note_github_repo_cache` table exists.
+  db.exec(NOTE_GITHUB_REPO_CACHE_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

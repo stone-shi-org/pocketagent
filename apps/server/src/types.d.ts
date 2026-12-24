@@ -71,6 +71,7 @@ import type { NotesFeedSecretStore } from './notes/feed-secrets.js';
 import type { NotesFeedScoutService } from './notes/feed-scout.js';
 import type { NotesImportTriageService } from './notes/import-triage.js';
 import type { NotesImportClassifierService } from './notes/import-classifier.js';
+import type { NotesImportMaterializerService } from './notes/import-materializer.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
 import type { NotesCalendarService } from './notes/calendar.js';
@@ -152,6 +153,8 @@ export interface PocketContext {
   notesImportTriage: NotesImportTriageService;
   /** PA-341 (Knowledge Import, Phase 2): Optional batched LLM pre-classifier for pending triage items. */
   notesImportClassifier: NotesImportClassifierService;
+  /** PA-342 (Knowledge Import, Phase 3): Background batch vault materializer, image downloader & GitHub catalog service. */
+  notesImportMaterializer: NotesImportMaterializerService;
   /** PA-205 (Notes v2): Iconize-compatible folder & file icon resolver and custom SVG store. */
   notesIcons: NotesIconService;
   /** PA-203 (Notes v2): Derived SQLite task index and single-line task splice mutations. */
