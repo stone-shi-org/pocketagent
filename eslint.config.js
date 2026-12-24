@@ -26,6 +26,7 @@ export default tseslint.config(
       'helpers/**',
       'holder/**',
       'holder-artifacts/**',
+      'services/**',
       'smoke.mts',
     ],
   },

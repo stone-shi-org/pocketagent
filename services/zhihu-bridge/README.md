@@ -32,6 +32,11 @@ npm run build
 ## Docker Build
 
 ```bash
+# Content-hashed CI / local build (skips when :src-<hash12> is already published):
+../../scripts/build-zhihu-bridge.sh --dry-run
+../../scripts/build-zhihu-bridge.sh -r ""
+
+# Direct standalone Docker build:
 docker build services/zhihu-bridge -t pocketagent-zhihu-bridge:local
 ```
 

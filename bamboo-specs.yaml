@@ -92,12 +92,38 @@ Default Job:
               exit $compat_status
             fi
 
+            # Build (and on master/tagged builds, independently publish) the Zhihu Bridge
+            # sidecar ONLY when services/zhihu-bridge/** changes (PA-344).
+            # Non-default plan branches verify locally without pushing; master/tagged
+            # commits pass --push, which still skips with zero Docker build when
+            # :src-<hash12> already exists in the registry.
+            rm -f zhihu-bridge-digest.txt
+            zhihu_branch="${bamboo_planRepository_branchName:-${bamboo_planRepository_branch:-${bamboo_repository_git_branch:-$(git symbolic-ref --short HEAD 2>/dev/null || true)}}}"
+            zhihu_head_tag="$(git tag --points-at HEAD 2>/dev/null | head -n 1 || true)"
+            if [ "$zhihu_branch" = "master" ] || [ "$zhihu_branch" = "main" ] || [ -n "$zhihu_head_tag" ]; then
+              ./scripts/build-zhihu-bridge.sh --push
+            else
+              ./scripts/build-zhihu-bridge.sh
+            fi
+            zhihu_status=$?
+            if [ $zhihu_status -ne 0 ]; then
+              echo "zhihu-bridge build failed."
+              docker image prune -f || true
+              exit $zhihu_status
+            fi
+
             # `-p` is load-bearing: without it this pushes nothing and the
             # build still goes green. build.sh itself refuses to push unless
             # HEAD carries a release tag, so a branch build is a build-only
             # verification and only a tagged commit publishes.
             ./build.sh -p
             build_status=$?
+
+            # When both a release build and a zhihu-bridge push ran in the same
+            # job, include the pushed sidecar digests in release-digests.txt too.
+            if [ $build_status -eq 0 ] && [ -f zhihu-bridge-digest.txt ] && [ -f release-digests.txt ]; then
+              grep -v '^#' zhihu-bridge-digest.txt >> release-digests.txt || true
+            fi
 
             # Leave the agent clean for the next plan whatever happened above.
             docker image prune -f || true
@@ -117,6 +143,11 @@ Default Job:
     - name: release-digests
       location: .
       pattern: release-digests.txt
+      shared: true
+      required: false
+    - name: zhihu-bridge-digest
+      location: .
+      pattern: zhihu-bridge-digest.txt
       shared: true
       required: false
     - name: holder-artifacts

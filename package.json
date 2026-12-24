@@ -21,6 +21,8 @@
     "holder:fetch": "node scripts/holder-fetch.mjs",
     "holder:install": "node scripts/holder-install.mjs",
     "holder:build": "bash scripts/build-holder.sh",
+    "zhihu-bridge:check": "bash scripts/zhihu-bridge-check.sh",
+    "zhihu-bridge:build": "bash scripts/build-zhihu-bridge.sh",
     "lint": "pnpm protocol && eslint .",
     "lint:fix": "pnpm protocol && eslint . --fix",
     "typecheck": "pnpm protocol && pnpm -r typecheck",
