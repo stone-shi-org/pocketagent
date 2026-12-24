@@ -57,6 +57,8 @@
 	<string>PocketAgent uses the camera to take photos and attach them to notes or agent chats on your configured server.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>PocketAgent uses Face ID to unlock access to your saved servers and sessions.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>PocketAgent saves downloaded images to your photo library when you choose Save Image.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

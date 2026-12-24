@@ -201,6 +201,34 @@ public enum BridgeJSON {
         guard let configJSON = encodeForJavaScript(config) else { return nil }
         return "(function(){const __PA_BRIDGE_CONFIG__=\(configJSON);\n\(source)\n})();"
     }
+
+    /// Builds an evaluated JS snippet that dispatches a `CustomEvent` on `window`
+    /// only when the currently loaded document's own `window.location.origin`
+    /// matches `allowedOrigin` (defending against `webView.url` updating ahead of
+    /// the active document during a server switch or return from sign-in).
+    public static func makeDispatchEventScript<T: Encodable>(
+        name: String,
+        payload: T,
+        allowedOrigin: Origin
+    ) -> String? {
+        guard let nameJSON = encodeForJavaScript(name),
+              let payloadJSON = encodeForJavaScript(payload),
+              let originJSON = encodeForJavaScript(allowedOrigin.serialized) else {
+            return nil
+        }
+        return """
+        (function(){
+          if (typeof window === 'undefined' || window !== window.top || !window.__pocketAgentNative) return false;
+          try {
+            if (!window.location || window.location.origin !== \(originJSON)) return false;
+          } catch (e) {
+            return false;
+          }
+          window.dispatchEvent(new CustomEvent(\(nameJSON), { detail: \(payloadJSON), cancelable: true }));
+          return true;
+        })();
+        """
+    }
 }
 
 /// Strictly decodes and origin-authorizes incoming JS->Swift bridge messages.

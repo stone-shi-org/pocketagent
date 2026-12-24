@@ -231,7 +231,9 @@ final class DeepLinkRouterTests: XCTestCase {
             URLRoutingPolicy.classifyNewWindow(url: codeServer, originGuard: guardObj, supportsMultipleScenes: true),
             .openNewScene(codeServer)
         )
-        // iPhone: breakouts and /code/ present in-app sheet; regular navigates in place.
+        // iPhone: breakouts, /code/, and non-hash-route URLs (e.g. raw artifacts, /embed/,
+        // bare root, or anchor fragments) open in the dismissible in-app sheet so they
+        // never replace the SPA without a URL bar or back gesture.
         XCTAssertEqual(
             URLRoutingPolicy.classifyNewWindow(url: breakout, originGuard: guardObj, supportsMultipleScenes: false),
             .presentInAppSheet(breakout)
@@ -239,6 +241,59 @@ final class DeepLinkRouterTests: XCTestCase {
         XCTAssertEqual(
             URLRoutingPolicy.classifyNewWindow(url: codeServer, originGuard: guardObj, supportsMultipleScenes: false),
             .presentInAppSheet(codeServer)
+        )
+        let hostScoped = URL(string: "https://hub.example.com/#/h/dev02/agents")!
+        XCTAssertEqual(
+            URLRoutingPolicy.classifyNewWindow(url: hostScoped, originGuard: guardObj, supportsMultipleScenes: false),
+            .presentInAppSheet(hostScoped)
+        )
+        let nonHashRouteURLs = [
+            "https://hub.example.com/api/sessions/1/artifacts/report.pdf",
+            "https://hub.example.com/api/sessions/1/artifacts/photo.png?download=0",
+            "https://hub.example.com/api/sessions/1/artifacts/doc.pdf#/page=2",
+            "https://hub.example.com/h/dev02/api/docs/raw?path=notes.md",
+            "https://hub.example.com/embed/#/notes/v1",
+            "https://hub.example.com/index.html#/agents",
+            "https://hub.example.com/",
+            "https://hub.example.com",
+            "https://hub.example.com/#",
+            "https://hub.example.com/#section",
+            "https://hub.example.com/?download=1#/agents",
+            "https://hub.example.com/#//evil.example.com",
+            "https://hub.example.com/#/../etc/passwd",
+        ]
+        for raw in nonHashRouteURLs {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(URLRoutingPolicy.isAppHashRoute(url), "Expected isAppHashRoute == false for \(raw)")
+            XCTAssertEqual(
+                URLRoutingPolicy.classifyNewWindow(url: url, originGuard: guardObj, supportsMultipleScenes: false),
+                .presentInAppSheet(url),
+                "Expected in-app sheet on iPhone for \(raw)"
+            )
+        }
+        // iPhone: genuine non-breakout app hash routes navigate in place.
+        let appHashRouteURLs = [
+            "https://hub.example.com/#/",
+            "https://hub.example.com/#/agents",
+            "https://hub.example.com#/agents",
+            "https://hub.example.com/#/hub/agents",
+            "https://hub.example.com/#/s/sess-1?turn=2",
+            "https://hub.example.com/#/notes/v1/My%20Note.md",
+        ]
+        for raw in appHashRouteURLs {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(URLRoutingPolicy.isAppHashRoute(url), "Expected isAppHashRoute == true for \(raw)")
+            XCTAssertEqual(
+                URLRoutingPolicy.classifyNewWindow(url: url, originGuard: guardObj, supportsMultipleScenes: false),
+                .navigateInPlace(url),
+                "Expected navigateInPlace on iPhone for \(raw)"
+            )
+        }
+        // iPad still opens raw same-origin artifacts in a new window scene.
+        let artifact = URL(string: "https://hub.example.com/api/sessions/1/artifacts/report.pdf")!
+        XCTAssertEqual(
+            URLRoutingPolicy.classifyNewWindow(url: artifact, originGuard: guardObj, supportsMultipleScenes: true),
+            .openNewScene(artifact)
         )
         XCTAssertEqual(
             URLRoutingPolicy.classifyNewWindow(url: sameOriginRegular, originGuard: guardObj, supportsMultipleScenes: false),

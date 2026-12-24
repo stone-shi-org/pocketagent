@@ -243,4 +243,32 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(wrapped.contains("\\u2028"))
         XCTAssertEqual(NotificationIdentifiers.approvalCategory, "APPROVAL_CATEGORY")
     }
+
+    func testDispatchEventScriptChecksWindowLocationOriginAndEscapesPayload() throws {
+        let originWithDefaultPort = try XCTUnwrap(Origin(urlString: "https://hub.example.com:443"))
+        let navScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:navigate",
+            payload: NativeNavigateEventPayload(route: "#/s/abc</script>"),
+            allowedOrigin: originWithDefaultPort
+        ))
+        // Uses canonical serialized origin (no redundant :443) matching `window.location.origin`.
+        XCTAssertTrue(navScript.contains(#"window.location.origin !== "https:\/\/hub.example.com""#)
+            || navScript.contains(#"window.location.origin !== "https://hub.example.com""#))
+        XCTAssertFalse(navScript.contains(":443"))
+        XCTAssertTrue(navScript.contains("window !== window.top"))
+        XCTAssertTrue(navScript.contains("!window.__pocketAgentNative"))
+        XCTAssertTrue(navScript.contains(#"new CustomEvent("pocketagent:navigate""#))
+        XCTAssertFalse(navScript.contains("</script>"))
+        XCTAssertTrue(navScript.contains("\\u003c"))
+
+        // Custom port is preserved in the in-page origin guard.
+        let customOrigin = try XCTUnwrap(Origin(urlString: "http://172.20.0.34:18787"))
+        let keyScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-key",
+            payload: NativeKeyEventPayload(key: "c", code: "KeyC", ctrlKey: true),
+            allowedOrigin: customOrigin
+        ))
+        XCTAssertTrue(keyScript.contains("172.20.0.34:18787"))
+        XCTAssertTrue(keyScript.contains(#"new CustomEvent("pocketagent:native-key""#))
+    }
 }

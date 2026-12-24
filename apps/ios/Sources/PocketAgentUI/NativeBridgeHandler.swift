@@ -122,16 +122,13 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     ) {
         guard let originGuard,
               originGuard.isAllowed(url: webView.url, isMainFrame: true),
-              let json = BridgeJSON.encodeForJavaScript(payload),
-              let nameJSON = BridgeJSON.encodeForJavaScript(name) else {
+              let script = BridgeJSON.makeDispatchEventScript(
+                  name: name,
+                  payload: payload,
+                  allowedOrigin: originGuard.allowedOrigin
+              ) else {
             return
         }
-        let script = """
-        (function(){
-          if (typeof window === 'undefined' || !window.__pocketAgentNative) return;
-          window.dispatchEvent(new CustomEvent(\(nameJSON), { detail: \(json), cancelable: true }));
-        })();
-        """
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 

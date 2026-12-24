@@ -50,7 +50,8 @@ public struct WindowLaunchRequest: Codable, Hashable, Sendable, Identifiable {
 public enum NewWindowRoutingDecision: Equatable, Sendable {
     /// Open a real new `UIWindowScene` on iPad (Split View / Stage Manager).
     case openNewScene(URL)
-    /// Present an in-app modal sheet sharing `WKWebsiteDataStore.default()` (iPhone breakouts).
+    /// Present an in-app modal sheet sharing `WKWebsiteDataStore.default()`
+    /// (iPhone breakouts and non-hash-route URLs such as raw artifacts or `/code/`).
     case presentInAppSheet(URL)
     /// Load in-place inside the current `WKWebView`.
     case navigateInPlace(URL)
@@ -80,6 +81,34 @@ public enum URLRoutingPolicy {
         return false
     }
 
+    /// True when `url` points at the PocketAgent SPA entry (`/` or empty path,
+    /// no pre-fragment query) with a safe `#/...` hash route fragment.
+    ///
+    /// Raw artifacts (e.g. `/api/sessions/.../artifacts/foo.png`), `/code/`,
+    /// `/embed/`, bare root `/` without a fragment, and anchor fragments like
+    /// `#top` return `false` so iPhone presents them in a dismissible in-app sheet
+    /// instead of replacing the SPA with no URL bar or back gesture.
+    public static func isAppHashRoute(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return false
+        }
+        let path = components.percentEncodedPath
+        guard path.isEmpty || path == "/" else {
+            return false
+        }
+        if let query = components.percentEncodedQuery, !query.isEmpty {
+            return false
+        }
+        guard let fragment = components.percentEncodedFragment,
+              fragment.hasPrefix("/"),
+              DeepLinkRouter.normalizeHashRoute("#\(fragment)") != nil else {
+            return false
+        }
+        return true
+    }
+
     public static func classifyNewWindow(
         url: URL,
         originGuard: OriginGuard?,
@@ -99,10 +128,10 @@ public enum URLRoutingPolicy {
             if supportsMultipleScenes {
                 return .openNewScene(url)
             }
-            if isBreakoutOrMultiWindowURL(url) {
-                return .presentInAppSheet(url)
+            if isAppHashRoute(url) && !isBreakoutOrMultiWindowURL(url) {
+                return .navigateInPlace(url)
             }
-            return .navigateInPlace(url)
+            return .presentInAppSheet(url)
         }
 
         return .openInSafariViewController(url)
