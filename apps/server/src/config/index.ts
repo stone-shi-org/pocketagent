@@ -13,6 +13,7 @@ import {
   type ApnsConfig,
 } from '@pocketagent/node-kit';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
+import { parseTrustedFeedOrigins } from '../net/safe-fetch.js';
 import { isValidChromeExtensionId } from '../security-headers.js';
 import { parseCodeServerTarget, type CodeServerTarget } from '../code-server/target.js';
 import type { ExecutableLookupOptions } from '../agents/registry.js';
@@ -72,6 +73,14 @@ const RawEnv = z.object({
   POCKETAGENT_AUTH_TOKEN: z.string().optional(),
   POCKETAGENT_WORKSPACE_ROOTS: z.string().optional(),
   POCKETAGENT_ALLOWED_ORIGINS: z.string().optional(),
+  /**
+   * PA-340: Comma-separated exact `scheme://host[:port]` origins allowed to
+   * resolve to private/loopback IPs when fetched by the Notes feed reader
+   * (e.g. `http://zhihu-bridge:8090` for a Docker sidecar or LAN reverse proxy).
+   * Validated strictly at boot (rejects wildcards, paths, embedded credentials,
+   * and non-`http(s)` schemes). Strictly boot-time only (never in `SETTINGS_FIELDS`).
+   */
+  POCKETAGENT_TRUSTED_FEED_ORIGINS: z.string().optional(),
 
   MAX_SESSIONS: intish(10, 1, 200),
   /** PA-178: minutes before an unused shared browser is stopped; 0 = never. */
@@ -263,6 +272,13 @@ export interface Config {
   workspaceRoots: string[];
   /** null means "accept any Origin" (only permitted outside production). */
   allowedOrigins: string[] | null;
+  /**
+   * PA-340: Operator-configured exact `scheme://host[:port]` origins allowed
+   * for private/loopback Notes feed fetches (e.g. `http://zhihu-bridge:8090`).
+   * Strictly boot-time only (`POCKETAGENT_TRUSTED_FEED_ORIGINS`), never in
+   * `SETTINGS_FIELDS`.
+   */
+  trustedFeedOrigins?: string[];
   /**
    * Every mutable, app-owned directory hangs off this one root (PA-62):
    * `pocketagent.db`, `planner-workspaces/`, `planner-skills/`. It is
@@ -906,6 +922,15 @@ export function loadConfig(
       .map((o) => o.trim().replace(/\/$/, ''))
       .filter(Boolean) ?? null;
 
+  let trustedFeedOrigins: string[] = [];
+  try {
+    trustedFeedOrigins = parseTrustedFeedOrigins(e.POCKETAGENT_TRUSTED_FEED_ORIGINS);
+  } catch (err) {
+    throw new ConfigError(
+      `POCKETAGENT_TRUSTED_FEED_ORIGINS: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
   const isProduction = e.NODE_ENV === 'production';
 
   // Hoisted out of the returned object literal because `resolveDataDir` has to
@@ -1025,6 +1050,7 @@ export function loadConfig(
     authToken: token,
     workspaceRoots,
     allowedOrigins,
+    trustedFeedOrigins,
     dataDir,
     allowInsecureDataDirAcl: e.POCKETAGENT_ALLOW_INSECURE_DATA_DIR_ACL,
     databasePath,

@@ -97,6 +97,15 @@ export interface SafeFetchOptions {
   maxBytes?: number;
   /** Optional dynamic size cap selector based on normalized response `Content-Type`. */
   maxBytesForContentType?: (contentType: string) => number;
+  /**
+   * PA-340: Optional operator-configured exact `scheme://host[:port]` origin
+   * allowlist (e.g. `http://zhihu-bridge:8090`). When — and ONLY when — the
+   * current hop's exact `url.origin` is present in this set, private/loopback
+   * IP blocking is relaxed for that hop while keeping DNS pinning, scheme
+   * validation, link-local metadata blocking, redirect re-validation on every
+   * hop, timeout, and byte caps intact.
+   */
+  trustedOrigins?: ReadonlySet<string>;
   signal?: AbortSignal;
   dnsLookup?: SafeFetchDnsLookup;
   requestFactory?: SafeFetchRequestFactory;
@@ -312,6 +321,206 @@ export function validatePublicIp(rawIp: string): IpValidationResult {
   return { ok: false, reason: 'not a valid IP address' };
 }
 
+function classifyIpv4ForTrustedOrigin(
+  octets: [number, number, number, number],
+  raw: string,
+): IpValidationResult {
+  const [a, b] = octets;
+  if (a === 0) return { ok: false, reason: 'unspecified IPv4 address (0.0.0.0/8)' };
+  if (a === 169 && b === 254) {
+    return { ok: false, reason: 'link-local / metadata IPv4 address (169.254.0.0/16)' };
+  }
+  if (a >= 224 && a <= 239) {
+    return { ok: false, reason: 'multicast IPv4 address (224.0.0.0/4)' };
+  }
+  if (a >= 240) {
+    return { ok: false, reason: 'reserved/broadcast IPv4 address (240.0.0.0/4)' };
+  }
+  return { ok: true, family: 4, address: raw };
+}
+
+function classifyIpv6ForTrustedOrigin(groups: number[], raw: string): IpValidationResult {
+  const [g0, , , , g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const prefixZero6 =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    g4 === 0 &&
+    g5 === 0;
+  if (prefixZero6 && g6 === 0 && g7 === 0) {
+    return { ok: false, reason: 'unspecified IPv6 address (::/128)' };
+  }
+  if (prefixZero6 && g6 === 0 && g7 === 1) {
+    return { ok: true, family: 6, address: raw };
+  }
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    g4 === 0 &&
+    g5 === 0xffff
+  ) {
+    const mappedOctets: [number, number, number, number] = [
+      (g6 >> 8) & 0xff,
+      g6 & 0xff,
+      (g7 >> 8) & 0xff,
+      g7 & 0xff,
+    ];
+    const v4Check = classifyIpv4ForTrustedOrigin(mappedOctets, raw);
+    return v4Check.ok ? { ok: true, family: 6, address: raw } : v4Check;
+  }
+  if ((g0 & 0xfe00) === 0xfc00) {
+    return { ok: true, family: 6, address: raw };
+  }
+  if ((g0 & 0xffc0) === 0xfe80) {
+    return { ok: false, reason: 'link-local IPv6 address (fe80::/10)' };
+  }
+  if ((g0 & 0xffc0) === 0xfec0) {
+    return { ok: false, reason: 'deprecated site-local IPv6 address (fec0::/10)' };
+  }
+  if ((g0 & 0xff00) === 0xff00) {
+    return { ok: false, reason: 'multicast IPv6 address (ff00::/8)' };
+  }
+  if ((g0 & 0xe000) === 0x2000) {
+    return classifyIpv6(groups, raw);
+  }
+  return { ok: false, reason: 'non-global/reserved IPv6 address' };
+}
+
+/**
+ * Validates an IP resolved for an explicitly trusted feed origin: permits
+ * loopback (`127/8`, `::1`), RFC1918 private, CGNAT (`100.64/10`), ULA
+ * (`fc00::/7`), and public IPs, while still blocking unspecified, link-local /
+ * cloud metadata (`169.254/16`, `fe80::/10`), multicast, broadcast, and
+ * zone-scoped addresses.
+ */
+function validateTrustedOriginIp(rawIp: string): IpValidationResult {
+  const trimmed = rawIp.trim();
+  if (!trimmed || trimmed.includes('%')) {
+    return { ok: false, reason: 'invalid or zone-scoped IP address' };
+  }
+  const unwrapped =
+    trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+
+  const ipVersion = net.isIP(unwrapped);
+  if (ipVersion === 4) {
+    const octets = parseIpv4Octets(unwrapped);
+    if (!octets) return { ok: false, reason: 'malformed IPv4 address' };
+    return classifyIpv4ForTrustedOrigin(octets, unwrapped);
+  }
+  if (ipVersion === 6) {
+    const groups = parseIpv6Groups(unwrapped);
+    if (!groups) return { ok: false, reason: 'malformed IPv6 address' };
+    return classifyIpv6ForTrustedOrigin(groups, unwrapped);
+  }
+  return { ok: false, reason: 'not a valid IP address' };
+}
+
+/**
+ * PA-340: Validates and canonicalizes a single exact `scheme://host[:port]`
+ * origin for `POCKETAGENT_TRUSTED_FEED_ORIGINS`.
+ *
+ * Rejects wildcards (`*`), paths (including trailing `/`), query strings,
+ * fragments, embedded credentials, non-`http(s)` schemes, empty ports, and
+ * zone-scoped IPv6 literals.
+ */
+export function normalizeTrustedOrigin(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed) || /\s/.test(trimmed)) {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: must be a non-empty origin without whitespace.`);
+  }
+  if (trimmed.includes('*')) {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: wildcards are not allowed.`);
+  }
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: only http:// and https:// origins are allowed.`,
+    );
+  }
+  const schemeLen = lower.startsWith('https://') ? 8 : 7;
+  const authority = trimmed.slice(schemeLen);
+  if (!authority) {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: missing hostname.`);
+  }
+  if (authority.includes('@')) {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: embedded credentials are not allowed.`,
+    );
+  }
+  if (authority.includes('/') || authority.includes('?') || authority.includes('#')) {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: paths, query strings, and fragments are not allowed (specify exact scheme://host[:port] only).`,
+    );
+  }
+  if (authority.includes('%')) {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: percent-encoded or zone-scoped hosts are not allowed.`,
+    );
+  }
+  if (authority.endsWith(':')) {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: empty port is not allowed.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: malformed URL.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: only http:// and https:// origins are allowed.`,
+    );
+  }
+  if (!parsed.hostname || parsed.origin === 'null') {
+    throw new Error(`Invalid trusted feed origin ${JSON.stringify(raw)}: missing valid hostname.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: embedded credentials are not allowed.`,
+    );
+  }
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(
+      `Invalid trusted feed origin ${JSON.stringify(raw)}: paths, query strings, and fragments are not allowed.`,
+    );
+  }
+  return parsed.origin;
+}
+
+/**
+ * PA-340: Parses a comma-separated `POCKETAGENT_TRUSTED_FEED_ORIGINS` value
+ * into a deduplicated array of canonical `scheme://host[:port]` origins.
+ * Throws on any invalid entry so misconfigurations fail fast at boot.
+ */
+export function parseTrustedFeedOrigins(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const normalized = normalizeTrustedOrigin(trimmed);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
 export function isBlockedIp(rawIp: string): boolean {
   return !validatePublicIp(rawIp).ok;
 }
@@ -358,18 +567,24 @@ const defaultDnsLookup: SafeFetchDnsLookup = async (hostname, opts) => {
 
 /**
  * Resolves `parsedUrl.hostname` (or inspects an IP literal directly), verifies
- * that EVERY returned address is globally routable, and returns the pinned
- * address to connect to.
+ * that EVERY returned address is allowed (strictly globally routable by
+ * default; private/loopback permitted ONLY when `parsed.origin` is in the
+ * opt-in `trustedOrigins` set), and returns the pinned address to connect to.
  *
  * Exported so callers that delegate to an external scraper (e.g. Firecrawl)
  * can still enforce the exact same SSRF DNS+IP gate before forwarding a URL.
  */
 export async function resolveAndValidateUrl(
   rawUrl: string,
-  opts?: { dnsLookup?: SafeFetchDnsLookup },
+  opts?: { dnsLookup?: SafeFetchDnsLookup; trustedOrigins?: ReadonlySet<string> },
 ): Promise<{ url: URL; pinned: { address: string; family: 4 | 6 } }> {
   const parsed = parseHttpUrl(rawUrl);
   const host = unbracketHost(parsed.hostname);
+  const isTrustedOrigin =
+    opts?.trustedOrigins !== undefined &&
+    opts.trustedOrigins.size > 0 &&
+    opts.trustedOrigins.has(parsed.origin);
+  const validateIp = isTrustedOrigin ? validateTrustedOriginIp : validatePublicIp;
 
   // Literal IP (IPv4 or IPv6 — WHATWG URL already normalizes octal/decimal/hex IPv4).
   if (host.includes('%')) {
@@ -377,7 +592,7 @@ export async function resolveAndValidateUrl(
   }
   const literalVersion = net.isIP(host);
   if (literalVersion === 4 || literalVersion === 6) {
-    const check = validatePublicIp(host);
+    const check = validateIp(host);
     if (!check.ok) {
       throw new SafeFetchError('blocked_ip', `Blocked destination IP: ${check.reason}.`);
     }
@@ -399,7 +614,7 @@ export async function resolveAndValidateUrl(
 
   const validated: Array<{ address: string; family: 4 | 6 }> = [];
   for (const rec of records) {
-    const check = validatePublicIp(rec.address);
+    const check = validateIp(rec.address);
     if (!check.ok) {
       throw new SafeFetchError(
         'blocked_ip',
@@ -409,8 +624,8 @@ export async function resolveAndValidateUrl(
     validated.push({ address: check.address, family: check.family });
   }
 
-  // Prefer IPv4 when both valid global IPv4 and IPv6 exist (many container
-  // hosts lack IPv6 egress), after verifying EVERY returned record is public.
+  // Prefer IPv4 when both valid IPv4 and IPv6 exist (many container hosts lack
+  // IPv6 egress), after verifying EVERY returned record is allowed.
   const pinned = validated.find((v) => v.family === 4) ?? validated[0]!;
   return { url: parsed, pinned };
 }
@@ -491,7 +706,10 @@ function buildHopHeaders(
   };
   for (const [k, v] of Object.entries(baseHeaders)) {
     const lower = k.toLowerCase();
-    if (!sameOrigin && (lower === 'authorization' || lower === 'cookie')) {
+    if (
+      !sameOrigin &&
+      (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization')
+    ) {
       continue;
     }
     if (lower === 'host' || lower === 'connection') continue;
@@ -773,6 +991,7 @@ export async function safeFetch(
 
     const { url, pinned } = await resolveAndValidateUrl(currentUrlStr, {
       dnsLookup: options.dnsLookup,
+      trustedOrigins: options.trustedOrigins,
     });
     if (initialOrigin === null) {
       initialOrigin = url.origin;

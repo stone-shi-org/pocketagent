@@ -65,6 +65,7 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_DATA_DIR` | `<checkout>/data` | Directory for `pocketagent.db`, planner workspaces, and planner skills. Refused if inside a workspace root. |
 | `POCKETAGENT_WORKSPACE_ROOTS` | — | Comma-separated list of directories to seed project folders on initial DB setup. |
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Comma-separated allowed HTTP origins for CORS/CSRF checks. |
+| `POCKETAGENT_TRUSTED_FEED_ORIGINS` | unset | Comma-separated exact `scheme://host[:port]` origins (e.g. `http://zhihu-bridge:8090`) permitted to resolve to private/loopback IPs in the Notes feed reader (PA-340). Strictly boot-time only; rejects wildcards, paths, embedded credentials, and non-`http(s)` schemes; re-evaluated on every redirect hop. |
 | `POCKETAGENT_TRUST_PROXY` | `false` | Enable to trust `X-Forwarded-For` from reverse proxies. |
 | `POCKETAGENT_COOKIE_SECURE` | auto (`true` in prod) | Flag for `Secure` cookie attribute. Set to `false` if serving over plain HTTP on private VPN. |
 | `POCKETAGENT_SESSION_TTL_HOURS` | `720` | Browser session idle timeout in hours (default 30 days). Active sessions slide forward on use (PA-223). |
@@ -85,7 +86,7 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_CODEX_BIN` | `codex` | Path to OpenAI Codex CLI binary. |
 | `POCKETAGENT_PI_BIN` | `pi` | Path to Pi CLI binary. |
 | `POCKETAGENT_AGENT_INSTALL_PREFIX` | `~/.npm-global` | npm-fallback install prefix. Since PA-104, agents are installed by their official installers into their official locations; this prefix is searched last, and leftover copies here are reported in Settings. |
-| `POCKETAGENT_SETTINGS_ENC_KEY` | unset | Base64-encoded 32-byte key to encrypt custom provider API keys at rest. |
+| `POCKETAGENT_SETTINGS_ENC_KEY` | unset | Base64-encoded 32-byte key to encrypt custom provider API keys, CI credentials, and per-source Notes feed bearer tokens (`note_feed_source_secrets`) at rest. |
 | `POCKETAGENT_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact email/URI for Web Push notifications. |
 | `POCKETAGENT_APNS_KEY_PATH` | unset | Boot-time path to Apple APNs `.p8` (PKCS#8 EC P-256) key for direct HTTP/2 push (PA-337). Requires `KEY_ID` and `TEAM_ID`. Never bundle in images. |
 | `POCKETAGENT_APNS_KEY_ID` | unset | 10-character Apple APNs Key ID (required with `POCKETAGENT_APNS_KEY_PATH`). |

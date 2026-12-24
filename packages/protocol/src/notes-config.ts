@@ -313,7 +313,7 @@ export const VaultKnowledgeFoldersPatch = z
   .strict();
 export type VaultKnowledgeFoldersPatch = z.infer<typeof VaultKnowledgeFoldersPatch>;
 
-export const VaultKnowledgeSourceKind = z.enum(['rss', 'hf_papers', 'arxiv', 'hn']);
+export const VaultKnowledgeSourceKind = z.enum(['rss', 'json_feed', 'hf_papers', 'arxiv', 'hn']);
 export type VaultKnowledgeSourceKind = z.infer<typeof VaultKnowledgeSourceKind>;
 
 export const VaultKnowledgeSourceTier = z.enum(['vip', 'triage']);
@@ -321,6 +321,24 @@ export type VaultKnowledgeSourceTier = z.infer<typeof VaultKnowledgeSourceTier>;
 
 export const VaultKnowledgeSourceAuthority = z.enum(['primary', 'commentary']);
 export type VaultKnowledgeSourceAuthority = z.infer<typeof VaultKnowledgeSourceAuthority>;
+
+/**
+ * PA-340: Secret-like field names that must NEVER be persisted in
+ * `.pocketagent-notes/vault.json` (which is git-committed). Feed bearer tokens
+ * live strictly encrypted in SQLite `note_feed_source_secrets`.
+ */
+export const FORBIDDEN_VAULT_KNOWLEDGE_SOURCE_SECRET_KEYS: ReadonlySet<string> = new Set([
+  'authToken',
+  'bearerToken',
+  'token',
+  'secret',
+  'auth_token',
+  'bearer_token',
+  'authorization',
+  'apiKey',
+  'api_key',
+  'password',
+]);
 
 export function validateKnowledgeSourceUrlOrQuery(
   kind: VaultKnowledgeSourceKind,
@@ -339,7 +357,8 @@ export function validateKnowledgeSourceUrlOrQuery(
   if (DANGEROUS_SCHEME_RE.test(trimmed)) {
     return { ok: false, error: 'Source urlOrQuery uses a forbidden URI scheme.' };
   }
-  if (kind === 'rss' || trimmed.includes('://')) {
+  const requiresHttpUrl = kind === 'rss' || kind === 'json_feed';
+  if (requiresHttpUrl || trimmed.includes('://')) {
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
@@ -349,7 +368,9 @@ export function validateKnowledgeSourceUrlOrQuery(
         error:
           kind === 'rss'
             ? 'RSS source urlOrQuery must be a valid http:// or https:// URL.'
-            : 'Source URL must be a valid http:// or https:// URL.',
+            : kind === 'json_feed'
+              ? 'JSON Feed source urlOrQuery must be a valid http:// or https:// URL.'
+              : 'Source URL must be a valid http:// or https:// URL.',
       };
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -358,43 +379,117 @@ export function validateKnowledgeSourceUrlOrQuery(
     if (!parsed.hostname) {
       return { ok: false, error: 'Source URL must include a hostname.' };
     }
+    if (parsed.username || parsed.password) {
+      return {
+        ok: false,
+        error: 'Source URLs must not contain embedded credentials; store bearer tokens via the encrypted secret API.',
+      };
+    }
   }
   return { ok: true, value: trimmed };
 }
 
-export const VaultKnowledgeSource = z
-  .object({
-    id: z
-      .string()
-      .trim()
-      .regex(
-        VAULT_KNOWLEDGE_SOURCE_ID_RE,
-        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
-      ),
-    name: z.string().trim().min(1).max(160),
-    kind: VaultKnowledgeSourceKind,
-    urlOrQuery: z.string().trim().min(1).max(2048),
-    tier: VaultKnowledgeSourceTier,
-    authority: VaultKnowledgeSourceAuthority,
-    maxItemsPerFetch: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
-      .default(DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH),
-    enabled: z.boolean(),
-  })
-  .superRefine((src, ctx) => {
-    const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
-    if (!check.ok) {
+/**
+ * PA-340: Validates an optional per-source `adminUrl` (e.g. a private sidecar's
+ * reverse-proxy `/auth` login page) stored in `.pocketagent-notes/vault.json`.
+ * Allows `http://` and `https://` only and rejects embedded credentials.
+ */
+export function validateKnowledgeSourceAdminUrl(
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Source adminUrl must not be empty when provided.' };
+  }
+  if (trimmed.length > 2048) {
+    return { ok: false, error: 'Source adminUrl exceeds maximum length of 2048 characters.' };
+  }
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    return { ok: false, error: 'Source adminUrl must not contain control characters.' };
+  }
+  if (DANGEROUS_SCHEME_RE.test(trimmed)) {
+    return { ok: false, error: 'Source adminUrl uses a forbidden URI scheme.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Source adminUrl must be a valid http:// or https:// URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Source adminUrl must use http:// or https://.' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: 'Source adminUrl must include a hostname.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Source adminUrl must not contain embedded credentials.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export const VaultKnowledgeSourceBase = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_SOURCE_ID_RE,
+      'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    ),
+  name: z.string().trim().min(1).max(160),
+  kind: VaultKnowledgeSourceKind,
+  urlOrQuery: z.string().trim().min(1).max(2048),
+  tier: VaultKnowledgeSourceTier,
+  authority: VaultKnowledgeSourceAuthority,
+  maxItemsPerFetch: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
+    .default(DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH),
+  enabled: z.boolean(),
+  /**
+   * PA-340: Optional `http(s)://` admin / re-authentication URL (e.g. a
+   * sidecar's reverse-proxy `/auth` page) shown when upstream reports
+   * `auth_required`.
+   */
+  adminUrl: z.string().trim().min(1).max(2048).optional(),
+  /**
+   * PA-340: Runtime-only boolean summary populated on API reads from SQLite
+   * `note_feed_source_secrets`. Stripped before writing `.pocketagent-notes/vault.json`.
+   */
+  hasAuthToken: z.boolean().optional(),
+});
+
+export const VaultKnowledgeSource = VaultKnowledgeSourceBase.superRefine((src, ctx) => {
+  const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
+  if (!check.ok) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: check.error,
+      path: ['urlOrQuery'],
+    });
+  }
+  if (src.adminUrl !== undefined) {
+    const adminCheck = validateKnowledgeSourceAdminUrl(src.adminUrl);
+    if (!adminCheck.ok) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: check.error,
-        path: ['urlOrQuery'],
+        message: adminCheck.error,
+        path: ['adminUrl'],
       });
     }
-  });
+  }
+});
 export type VaultKnowledgeSource = z.infer<typeof VaultKnowledgeSource>;
+
+/** Strips runtime-only summary fields before persisting a source to `vault.json`. */
+export function stripVaultKnowledgeSourceRuntimeFields(
+  source: VaultKnowledgeSource,
+): VaultKnowledgeSource {
+  const { hasAuthToken: _omit, ...persisted } = source;
+  return persisted;
+}
 
 export const VaultKnowledgeSourceList = z
   .array(VaultKnowledgeSource)

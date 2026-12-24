@@ -45,6 +45,7 @@ export interface KnowledgeHubViewProps extends VirtualViewComponentProps {
 
 const SOURCE_KIND_LABELS: Record<string, string> = {
   rss: 'RSS / Atom',
+  json_feed: 'JSON Feed',
   hf_papers: 'HF Papers',
   arxiv: 'arXiv',
   hn: 'Hacker News',

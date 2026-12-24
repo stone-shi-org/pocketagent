@@ -67,6 +67,7 @@ import type { NotesLinkIndexService } from './notes/link-index.js';
 import type { NotesVaultConfigService } from './notes/vault-config.js';
 import type { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import type { NotesClipperService } from './notes/clipper.js';
+import type { NotesFeedSecretStore } from './notes/feed-secrets.js';
 import type { NotesFeedScoutService } from './notes/feed-scout.js';
 import type { NotesIconService } from './notes/icons.js';
 import type { NotesTaskIndexService } from './notes/task-index.js';
@@ -141,8 +142,10 @@ export interface PocketContext {
   notesKnowledgeScaffold: NotesKnowledgeScaffoldService;
   /** PA-330 (Notes Knowledge Studio, Phase 4): SSRF-safe URL & arXiv paper clipper into `raw/`. */
   notesClipper: NotesClipperService;
-  /** PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed scout engine (RSS, HF, arXiv, HN). */
+  /** PA-331 (Notes Knowledge Studio, Phase 5): Deterministic SSRF-safe feed scout engine (RSS, JSON Feed 1.1, HF, arXiv, HN). */
   notesFeedScout: NotesFeedScoutService;
+  /** PA-340 (Knowledge Import, Phase 1): Encrypted per-source feed bearer auth store (`note_feed_source_secrets`). */
+  notesFeedSecrets: NotesFeedSecretStore;
   /** PA-205 (Notes v2): Iconize-compatible folder & file icon resolver and custom SVG store. */
   notesIcons: NotesIconService;
   /** PA-203 (Notes v2): Derived SQLite task index and single-line task splice mutations. */

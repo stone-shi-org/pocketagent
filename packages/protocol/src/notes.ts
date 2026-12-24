@@ -12,8 +12,10 @@ import {
   VAULT_KNOWLEDGE_SOURCE_ID_RE,
   VaultKnowledgeSource,
   VaultKnowledgeSourceAuthority,
+  VaultKnowledgeSourceBase,
   VaultKnowledgeSourceKind,
   VaultKnowledgeSourceTier,
+  validateKnowledgeSourceAdminUrl,
   validateKnowledgeSourceUrlOrQuery,
   validateVaultKnowledgeFolderPath,
 } from './notes-config.js';
@@ -1557,6 +1559,8 @@ export const VaultFeedItem = z.object({
   commentCount: z.number().int().nonnegative().nullable().optional(),
   /** Optional discussion URL (e.g. HN `https://news.ycombinator.com/item?id=...` or HF paper page). */
   discussionUrl: z.string().nullable().optional(),
+  /** PA-340: Optional normalized tags/categories (JSON Feed 1.1 `tags[]`, RSS/Atom `<category>`). */
+  tags: z.array(z.string()).optional(),
 });
 export type VaultFeedItem = z.infer<typeof VaultFeedItem>;
 
@@ -1565,6 +1569,10 @@ export const VaultFeedSourceError = z.object({
   sourceName: z.string().optional(),
   sourceKind: VaultKnowledgeSourceKind.optional(),
   error: z.string(),
+  /** PA-340: True when upstream returned `401`, `503` + `X-Bridge-Auth-Required: 1`, or `{ error: "auth_required" }`. */
+  authRequired: z.boolean().optional(),
+  /** PA-340: Optional operator-configured `adminUrl` for re-authentication when `authRequired` is true. */
+  adminUrl: z.string().nullable().optional(),
 });
 export type VaultFeedSourceError = z.infer<typeof VaultFeedSourceError>;
 
@@ -1614,6 +1622,7 @@ export const TestVaultFeedSource = z
       .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
       .default(MAX_FEED_TEST_ITEMS),
     enabled: z.boolean().default(true),
+    adminUrl: z.string().trim().min(1).max(2048).optional(),
   })
   .superRefine((src, ctx) => {
     const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
@@ -1623,6 +1632,16 @@ export const TestVaultFeedSource = z
         message: check.error,
         path: ['urlOrQuery'],
       });
+    }
+    if (src.adminUrl !== undefined) {
+      const adminCheck = validateKnowledgeSourceAdminUrl(src.adminUrl);
+      if (!adminCheck.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: adminCheck.error,
+          path: ['adminUrl'],
+        });
+      }
     }
   });
 export type TestVaultFeedSource = z.infer<typeof TestVaultFeedSource>;
@@ -1640,8 +1659,77 @@ export const TestVaultFeedResponse = z.object({
   source: VaultKnowledgeSource,
   items: z.array(VaultFeedItem),
   error: z.string().nullable(),
+  /** PA-340: True when upstream requires authentication or sidecar re-login. */
+  authRequired: z.boolean().optional(),
+  /** PA-340: Optional operator-configured `adminUrl` for re-authentication. */
+  adminUrl: z.string().nullable().optional(),
 });
 export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;
+
+/**
+ * PA-340: Encrypted per-source bearer token management DTOs (`PUT` / `DELETE`
+ * `/api/notes/vaults/:id/feeds/sources/:sourceId/secret`) and source metadata
+ * summary (`GET /api/notes/vaults/:id/feeds/sources`). Write-only: no reveal
+ * route exists, and plaintext tokens are never returned or persisted in
+ * `vault.json`.
+ */
+export const MAX_FEED_AUTH_TOKEN_CHARS = 4096;
+
+const FEED_TOKEN_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+
+export const SetVaultFeedSourceSecretRequest = z
+  .object({
+    token: z
+      .string()
+      .trim()
+      .min(1, 'Bearer token is required.')
+      .max(
+        MAX_FEED_AUTH_TOKEN_CHARS,
+        `Bearer token exceeds maximum length of ${MAX_FEED_AUTH_TOKEN_CHARS} characters.`,
+      ),
+  })
+  .superRefine((data, ctx) => {
+    if (FEED_TOKEN_CONTROL_CHARS_RE.test(data.token)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Bearer token must not contain control characters or newlines.',
+        path: ['token'],
+      });
+    }
+  });
+export type SetVaultFeedSourceSecretRequest = z.infer<typeof SetVaultFeedSourceSecretRequest>;
+
+export const SetVaultFeedSourceSecretResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  hasAuthToken: z.literal(true),
+  updatedAt: z.number().int(),
+});
+export type SetVaultFeedSourceSecretResponse = z.infer<typeof SetVaultFeedSourceSecretResponse>;
+
+export const DeleteVaultFeedSourceSecretResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  hasAuthToken: z.literal(false),
+  deleted: z.boolean(),
+});
+export type DeleteVaultFeedSourceSecretResponse = z.infer<
+  typeof DeleteVaultFeedSourceSecretResponse
+>;
+
+export const VaultFeedSourceSummary = VaultKnowledgeSourceBase.extend({
+  hasAuthToken: z.boolean(),
+});
+export type VaultFeedSourceSummary = z.infer<typeof VaultFeedSourceSummary>;
+
+export const VaultFeedSourcesResponse = z.object({
+  vaultId: z.string(),
+  encryptionAvailable: z.boolean(),
+  sources: z.array(VaultFeedSourceSummary),
+});
+export type VaultFeedSourcesResponse = z.infer<typeof VaultFeedSourcesResponse>;
 
 /**
  * PA-332: Explicitly marks previously scouted feed items as seen in

@@ -5,6 +5,7 @@ import {
   DEFAULT_VAULT_CONFIG_DATA,
   describeRequiredFormatRelease,
   extractSectionFormatStamp,
+  FORBIDDEN_VAULT_KNOWLEDGE_SOURCE_SECRET_KEYS,
   isUnsafeConfigKey,
   isValidIconColor,
   MAX_VAULT_CONFIG_BYTES,
@@ -13,6 +14,7 @@ import {
   readerTier,
   spliceVaultConfigJson,
   stampOnWrite,
+  stripVaultKnowledgeSourceRuntimeFields,
   VAULT_CONFIG_DIR,
   VAULT_CONFIG_FILE,
   VAULT_CONFIG_FORMAT_ID,
@@ -39,6 +41,7 @@ import {
 } from '../doc-workspaces/index.js';
 import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
+import type { NotesFeedSecretStore } from './feed-secrets.js';
 import type { NotesSyncService } from './sync.js';
 
 /**
@@ -167,7 +170,10 @@ function sanitizeHolidays(raw: unknown): VaultHolidaysConfig | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeKnowledge(raw: unknown): VaultKnowledgeConfig | undefined {
+function sanitizeKnowledge(
+  raw: unknown,
+  secretSourceIds?: ReadonlySet<string>,
+): VaultKnowledgeConfig | undefined {
   if (!isPlainObject(raw)) return undefined;
   const normalized = normalizeVaultKnowledgeConfig(raw);
   const out: Record<string, unknown> = {};
@@ -180,7 +186,12 @@ function sanitizeKnowledge(raw: unknown): VaultKnowledgeConfig | undefined {
   out.enabled = normalized.enabled;
   out.folders = normalized.folders;
   out.staleDays = normalized.staleDays;
-  out.sources = normalized.sources;
+  out.sources = normalized.sources.map((src) => {
+    const clean = stripVaultKnowledgeSourceRuntimeFields(src);
+    return secretSourceIds !== undefined
+      ? { ...clean, hasAuthToken: secretSourceIds.has(clean.id) }
+      : clean;
+  });
   return out as VaultKnowledgeConfig;
 }
 
@@ -460,6 +471,21 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
               );
             }
           } else if (entryKey === 'sources') {
+            if (Array.isArray(entryVal)) {
+              for (const item of entryVal) {
+                if (isPlainObject(item)) {
+                  for (const key of Object.keys(item)) {
+                    if (FORBIDDEN_VAULT_KNOWLEDGE_SOURCE_SECRET_KEYS.has(key)) {
+                      throw new VaultConfigError(
+                        `knowledge.sources must not contain secret field "${key}"; store feed bearer tokens via PUT /api/notes/vaults/:id/feeds/sources/:sourceId/secret.`,
+                        'bad_request',
+                        400,
+                      );
+                    }
+                  }
+                }
+              }
+            }
             const sourcesParsed = VaultKnowledgeSourceList.safeParse(entryVal);
             if (!sourcesParsed.success) {
               throw new VaultConfigError(
@@ -480,6 +506,7 @@ export class NotesVaultConfigService {
   private readonly docWorkspaces: DocWorkspaceService;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private notesSync: NotesSyncService | null = null;
+  private feedSecrets: NotesFeedSecretStore | null = null;
   private readonly lastFingerprintByVault = new Map<string, string>();
   private readonly writeLocks = new Map<string, Promise<unknown>>();
   private readonly unsubscribeCheck: () => void;
@@ -514,6 +541,10 @@ export class NotesVaultConfigService {
 
   attachSyncService(notesSync: NotesSyncService): void {
     this.notesSync = notesSync;
+  }
+
+  attachFeedSecretStore(feedSecrets: NotesFeedSecretStore): void {
+    this.feedSecrets = feedSecrets;
   }
 
   close(): void {
@@ -872,7 +903,8 @@ export class NotesVaultConfigService {
 
     // Preserve all unknown top-level keys alongside normalized initial sections.
     const cleanHolidays = sanitizeHolidays(parsed.holidays);
-    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge);
+    const secretSourceIds = this.feedSecrets?.listSourceIdsWithSecrets(vaultId);
+    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge, secretSourceIds);
     const config: VaultConfigData = {
       ...parsed,
       formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,
@@ -1072,7 +1104,9 @@ export class NotesVaultConfigService {
         };
         for (const [k, v] of Object.entries(request.patch.knowledge)) {
           if (k === 'sources' && v !== null) {
-            nextKnowledgeEntries[k] = VaultKnowledgeSourceList.parse(v);
+            nextKnowledgeEntries[k] = VaultKnowledgeSourceList.parse(v).map(
+              stripVaultKnowledgeSourceRuntimeFields,
+            );
           } else if (k === 'folders' && v !== null) {
             nextKnowledgeEntries[k] = VaultKnowledgeFoldersPatch.parse(v);
           } else {

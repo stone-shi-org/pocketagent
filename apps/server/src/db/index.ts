@@ -870,6 +870,25 @@ export const NOTE_FEED_SEEN_DDL = `
     ON note_feed_seen (vault_id, url)
     WHERE url != '';
 `;
+
+/**
+ * PA-340 (Knowledge Import, Phase 1): Encrypted per-source bearer tokens for
+ * private feed bridges (e.g. Zhihu Bridge sidecar). Ciphertexts are encrypted
+ * at rest via `apps/server/src/crypto/secret-box.ts` (`POCKETAGENT_SETTINGS_ENC_KEY`)
+ * and cascade-delete when the owning Notes vault is removed. Tokens are NEVER
+ * written to `.pocketagent-notes/vault.json`, revealed via API, logged, or
+ * included in Hub templates.
+ */
+export const NOTE_FEED_SOURCE_SECRETS_DDL = `
+  CREATE TABLE IF NOT EXISTS note_feed_source_secrets (
+    vault_id              TEXT NOT NULL,
+    source_id             TEXT NOT NULL,
+    auth_token_ciphertext TEXT NOT NULL,
+    updated_at            INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, source_id),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+`;
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -3069,6 +3088,8 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${NATIVE_PUSH_META_DDL}
   `,
+  // PA-340 (Knowledge Import, Phase 1): Encrypted per-source feed bearer auth.
+  NOTE_FEED_SOURCE_SECRETS_DDL,
 ];
 
 /**
@@ -3825,6 +3846,9 @@ export function openDatabase(databasePath: string): Db {
   // over-cap rows on boot.
   db.exec(NOTE_FEED_SEEN_DDL);
   pruneNoteFeedSeen(db);
+  // PA-340 (Knowledge Import, Phase 1), same positional-migration hazard:
+  // ensure `note_feed_source_secrets` exists.
+  db.exec(NOTE_FEED_SOURCE_SECRETS_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

@@ -196,6 +196,7 @@ import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
+import { NotesFeedSecretStore } from './notes/feed-secrets.js';
 import { NotesFeedScoutService, type NotesFeedScoutServiceOptions } from './notes/feed-scout.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
@@ -1087,6 +1088,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  // PA-340 (Knowledge Import, Phase 1): Encrypted per-source feed bearer auth store.
+  const notesFeedSecrets = new NotesFeedSecretStore({
+    db,
+    docWorkspaces,
+    encKey: config.settingsEncKey,
+    logger: app.log,
+  });
+  notesVaultConfig.attachFeedSecretStore(notesFeedSecrets);
   const notesKnowledgeScaffold = new NotesKnowledgeScaffoldService({
     docWorkspaces,
     notesVaultConfig,
@@ -1103,6 +1112,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     db,
     docWorkspaces,
     notesVaultConfig,
+    feedSecrets: notesFeedSecrets,
+    trustedOrigins: config.trustedFeedOrigins,
     logger: app.log,
     ...(options.notesFeedScoutOptions ?? {}),
   });
@@ -1703,6 +1714,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesKnowledgeScaffold,
     notesClipper,
     notesFeedScout,
+    notesFeedSecrets,
     notesIcons,
     notesTasks,
     notesCalendar,

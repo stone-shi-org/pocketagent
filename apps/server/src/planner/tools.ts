@@ -3607,7 +3607,7 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
     name: 'fetch_vault_feeds',
     description:
       'Runs the deterministic, SSRF-safe feed scout across enabled Knowledge Studio sources in the vault\'s vault.json ' +
-      '(RSS/Atom, Hugging Face Daily Papers, arXiv Atom API, Hacker News Algolia). Deduplicates against note_feed_seen ' +
+      '(RSS/Atom, JSON Feed 1.1, Hugging Face Daily Papers, arXiv Atom API, Hacker News Algolia). Deduplicates against note_feed_seen ' +
       'and already-clipped notes in note_knowledge_meta, groups results by tier (vip vs triage) and authority ' +
       '(primary vs commentary), and optionally marks returned items seen (markSeen defaults to true). ' +
       'Every fetched title, author, URL, summary, and upstream error is sanitized and wrapped inside nonce-fenced ' +
@@ -3732,7 +3732,8 @@ export const PLANNER_TOOLS: readonly PlannerToolDefinition[] = [
           lines.push(`## Source Errors (${res.errors.length})`);
           for (const errItem of res.errors) {
             const label = errItem.sourceName ? `${oneLine(errItem.sourceName)} (${oneLine(errItem.sourceId)})` : oneLine(errItem.sourceId);
-            lines.push(`- ${label}: ${oneLine(errItem.error)}`);
+            const authTag = errItem.authRequired ? ' [auth_required]' : '';
+            lines.push(`- ${label}${authTag}: ${oneLine(errItem.error)}`);
           }
         }
 

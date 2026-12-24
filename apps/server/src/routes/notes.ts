@@ -39,6 +39,7 @@ import {
   SetNoteFileIconRequest,
   SetNotePinRequest,
   SetNoteStarRequest,
+  SetVaultFeedSourceSecretRequest,
   TestVaultFeedRequest,
   ToggleNoteTaskRequest,
   ToggleNotebookFlagRequest,
@@ -54,8 +55,10 @@ import {
   VaultIconSvgBatchRequest,
   VaultLearningStatusQuery,
   buildTranslateMessages,
+  normalizeVaultKnowledgeConfig,
   resolveEffectiveNoteAutocompleteMode,
   resolveEffectiveNoteDictationCleanupMode,
+  stripVaultKnowledgeSourceRuntimeFields,
   type NoteCompletionResponse,
   type NoteDictationCleanupResponse,
   type NoteVaultListResponse,
@@ -63,6 +66,7 @@ import {
   type SetNotePinResponse,
   type SetNoteStarResponse,
   type TriggerVaultSyncResponse,
+  type VaultFeedSourcesResponse,
 } from '@pocketagent/protocol';
 import { AttachmentError, tooLargeMessage } from '../attachments/index.js';
 import {
@@ -79,6 +83,7 @@ import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { ClipperError } from '../notes/clipper.js';
+import { FeedSecretError } from '../notes/feed-secrets.js';
 import { FeedScoutError } from '../notes/feed-scout.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
@@ -173,6 +178,14 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof FeedScoutError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof FeedSecretError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -704,6 +717,85 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = app.pocket.notesFeedScout.markVaultFeedsSeen(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Returns configured feed source metadata
+   * with boolean `hasAuthToken` summary and encryption availability — never
+   * revealing secret bytes. Strictly browser cookie session (+ CSRF) or bound
+   * Hub `pah_` only (refused on `/mcp` and `isAllowedProvisionRoute`).
+   */
+  app.get('/api/notes/vaults/:id/feeds/sources', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed sources')) return reply;
+    const { id } = request.params as { id: string };
+    try {
+      const cfg = app.pocket.notesVaultConfig.getConfig(id);
+      const knowledge = normalizeVaultKnowledgeConfig(cfg.config.knowledge);
+      const secretIds = app.pocket.notesFeedSecrets.listSourceIdsWithSecrets(id);
+      const body: VaultFeedSourcesResponse = {
+        vaultId: id,
+        encryptionAvailable: app.pocket.notesFeedSecrets.encryptionAvailable,
+        sources: knowledge.sources.map((src) => ({
+          ...stripVaultKnowledgeSourceRuntimeFields(src),
+          hasAuthToken: secretIds.has(src.id),
+        })),
+      };
+      return noStore(reply).send(body);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Write-only per-source encrypted bearer
+   * token set/rotate route. Never writes to `.pocketagent-notes/vault.json`,
+   * never reveals or logs token values, and is restricted strictly to browser
+   * cookie session (+ CSRF) or bound Hub `pah_` (refused on `/mcp` and
+   * `isAllowedProvisionRoute`).
+   */
+  app.put('/api/notes/vaults/:id/feeds/sources/:sourceId/secret', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed source secrets')) return reply;
+    const { id, sourceId } = request.params as { id: string; sourceId: string };
+    const parsed = SetVaultFeedSourceSecretRequest.safeParse(request.body);
+    if (!parsed.success) {
+      // Never echo request body or bearer token in validation errors.
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid feed secret payload.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesFeedSecrets.setSecret(id, sourceId, parsed.data.token);
+      auditConfigChange(request, 'notes feed source secret updated', {
+        vaultId: id,
+        sourceId: result.sourceId,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Clears any stored encrypted bearer
+   * token for `(vaultId, sourceId)`. Same auth boundary as PUT secret.
+   */
+  app.delete('/api/notes/vaults/:id/feeds/sources/:sourceId/secret', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed source secrets')) return reply;
+    const { id, sourceId } = request.params as { id: string; sourceId: string };
+    try {
+      const result = app.pocket.notesFeedSecrets.deleteSecret(id, sourceId);
+      auditConfigChange(request, 'notes feed source secret deleted', {
+        vaultId: id,
+        sourceId: result.sourceId,
+        deleted: result.deleted,
+      });
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

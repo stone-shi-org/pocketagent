@@ -48,6 +48,7 @@ interface SourceDraft {
   authority: VaultKnowledgeSourceAuthority;
   maxItemsPerFetch: number;
   enabled: boolean;
+  adminUrl?: string;
 }
 
 const EMPTY_SOURCE_DRAFT: SourceDraft = {
@@ -74,6 +75,7 @@ const SOURCE_KIND_META: Record<
   { label: string; placeholder: string }
 > = {
   rss: { label: 'RSS / Atom', placeholder: 'https://example.com/feed.xml' },
+  json_feed: { label: 'JSON Feed 1.1', placeholder: 'http://zhihu-bridge:8090/feeds/all.json' },
   hf_papers: { label: 'HF Daily Papers', placeholder: 'daily' },
   arxiv: { label: 'arXiv Query', placeholder: 'cat:cs.LG OR cat:cs.CL' },
   hn: { label: 'Hacker News', placeholder: 'LLM OR inference OR transformer' },
@@ -323,6 +325,7 @@ export function VaultKnowledgeSettingsSection({
         authority: draft.authority,
         maxItemsPerFetch: maxItems,
         enabled: draft.enabled,
+        ...(draft.adminUrl?.trim() ? { adminUrl: draft.adminUrl.trim() } : {}),
       },
     };
   };
@@ -844,6 +847,7 @@ export function VaultKnowledgeSettingsSection({
                   }}
                 >
                   <option value="rss">RSS / Atom Feed</option>
+                  <option value="json_feed">JSON Feed 1.1</option>
                   <option value="hf_papers">Hugging Face Daily Papers</option>
                   <option value="arxiv">arXiv Search Query</option>
                   <option value="hn">Hacker News Search</option>
