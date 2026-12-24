@@ -82,13 +82,18 @@ function firstHeaderValue(value: string | string[] | undefined): string | undefi
   return value;
 }
 
-export function resolveRequestOrigin(
+/**
+ * Resolves the origin strictly from the incoming HTTP request (ignoring
+ * `ZHIHU_BRIDGE_PUBLIC_URL`). Used for machine feed pagination (`feed_url` and
+ * `next_url`) so container-to-container callers like PocketAgent
+ * (`http://zhihu-bridge:8090`) always receive same-origin pagination URLs and
+ * never drop their Bearer token across origins even when `ZHIHU_BRIDGE_PUBLIC_URL`
+ * is set for human `/auth` access behind a reverse proxy.
+ */
+export function resolveFeedRequestOrigin(
   headers: IncomingHttpHeaders,
-  opts: { trustProxy: boolean; defaultPort: number; configuredPublicUrl: string | null },
+  opts: { trustProxy: boolean; defaultPort: number },
 ): string {
-  if (opts.configuredPublicUrl) {
-    return opts.configuredPublicUrl;
-  }
   let proto = 'http';
   if (opts.trustProxy) {
     const xfProto = firstHeaderValue(headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
@@ -113,6 +118,33 @@ export function resolveRequestOrigin(
     host = `127.0.0.1:${opts.defaultPort}`;
   }
   return `${proto}://${host}`;
+}
+
+/**
+ * Resolves the human-facing `/auth` origin (honoring `ZHIHU_BRIDGE_PUBLIC_URL`
+ * when configured for reverse-proxy deployments).
+ */
+export function resolveRequestOrigin(
+  headers: IncomingHttpHeaders,
+  opts: { trustProxy: boolean; defaultPort: number; configuredPublicUrl: string | null },
+): string {
+  if (opts.configuredPublicUrl) {
+    return opts.configuredPublicUrl;
+  }
+  return resolveFeedRequestOrigin(headers, opts);
+}
+
+export function resolveClientIp(
+  headers: IncomingHttpHeaders,
+  remoteAddress: string | undefined,
+  trustProxy: boolean,
+): string {
+  if (trustProxy) {
+    const xff = firstHeaderValue(headers['x-forwarded-for']);
+    const first = xff?.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return remoteAddress || 'unknown';
 }
 
 export function isAllowedAdminOrigin(

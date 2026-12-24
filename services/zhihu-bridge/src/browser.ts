@@ -27,6 +27,12 @@ export interface InteractiveBrowserSession {
 }
 
 export interface ManagedBrowserInstance extends InteractiveBrowserSession {
+  /**
+   * Opens an isolated auxiliary tab in the same persistent BrowserContext so
+   * background sync/discovery never shares or navigates away from the `/auth`
+   * interactive screencast tab, while sharing authenticated cookies.
+   */
+  openSyncPage(): Promise<Page>;
   /** Shuts down Chromium cleanly via CDP `Browser.close` so cookies flush to disk. */
   closeGracefully(): Promise<void>;
   isClosed(): boolean;
@@ -101,6 +107,13 @@ class PlaywrightManagedBrowser implements ManagedBrowserInstance {
 
   getPage(): Page {
     return this.page;
+  }
+
+  async openSyncPage(): Promise<Page> {
+    if (this.closed) {
+      throw new Error('Browser session is closed.');
+    }
+    return this.context.newPage();
   }
 
   isClosed(): boolean {

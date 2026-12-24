@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Response as PlaywrightResponse } from 'playwright-core';
+import type { Page, Response as PlaywrightResponse } from 'playwright-core';
 import type { BridgeBrowserManager } from './browser.js';
 import type { BridgeLogger } from './config.js';
 import type { BridgeDatabase, CollectionInput, MediaRef, NormalizedItemRecord } from './db.js';
@@ -23,6 +23,10 @@ export class AuthRequiredError extends Error {
   ) {
     super(message ?? `Zhihu authentication required (${reason})`);
   }
+}
+
+export class SyncFetchError extends Error {
+  override readonly name = 'SyncFetchError';
 }
 
 export interface CollectionPageResult {
@@ -66,12 +70,17 @@ const LOGIN_PROMPT_MARKERS = ['扫码登录', '登录知乎', 'SignFlow-tabs'];
  * Pure detector for Zhihu login redirects, HTTP 401/403, or verification/CAPTCHA
  * screens. Strict no-bypass invariant: never retries or attempts to solve gates;
  * callers pause immediately and wait for human sign-in via `/auth`.
+ *
+ * Text-marker heuristics (`验证码`, `安全验证`, etc.) are applied ONLY when
+ * `hasData` is false/unset so favorite titles discussing CAPTCHAs or auth
+ * never trigger a false `auth_required` pause on a valid page.
  */
 export function detectAuthGate(input: {
   url: string;
   status?: number;
   title?: string;
   bodySnippet?: string;
+  hasData?: boolean;
 }): AuthRequiredReason | null {
   if (input.status === 401) return 'http_401';
   if (input.status === 403) return 'http_403';
@@ -82,6 +91,10 @@ export function detectAuthGate(input: {
   }
   if (AUTH_REDIRECT_PATTERNS.some((re) => re.test(url))) {
     return 'login_redirect';
+  }
+
+  if (input.hasData) {
+    return null;
   }
 
   const combined = `${input.title ?? ''}\n${input.bodySnippet ?? ''}`;
@@ -110,175 +123,304 @@ export function parseZhihuInitialData(rawJson: string | null): Record<string, un
   }
 }
 
-const DEFAULT_PAGE_SIZE = 20;
+export const DEFAULT_PAGE_SIZE = 20;
+const MAX_COLLECTION_DISCOVERY_PAGES = 10;
+const DEFAULT_DATA_WAIT_MS = 5000;
+
+/**
+ * Maps a 0-based collection item offset to Zhihu's 1-based `?page=` parameter
+ * and intra-page slice offset using a FIXED page size (independent of any
+ * remaining backfill budget).
+ */
+export function computeZhihuPageRequest(
+  offset: number,
+  fixedPageSize = DEFAULT_PAGE_SIZE,
+): { pageNum: number; inPageOffset: number; pageStartOffset: number } {
+  const safePageSize = Math.max(1, fixedPageSize);
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const pageNum = Math.floor(safeOffset / safePageSize) + 1;
+  const pageStartOffset = (pageNum - 1) * safePageSize;
+  const inPageOffset = safeOffset - pageStartOffset;
+  return { pageNum, inPageOffset, pageStartOffset };
+}
+
+export interface ChromiumZhihuSourceOptions {
+  /** Fixed Zhihu web page size used to compute `?page=N` (default 20). */
+  webPageSize?: number;
+  /** Max time to wait for intercepted XHR or SSR initialData after navigation (default 5000 ms). */
+  dataWaitMs?: number;
+  /** Injectable clock for deterministic SSR fallback saved_at timestamps. */
+  now?: () => number;
+}
 
 /**
  * Real Chromium-backed Zhihu data source.
  *
- * Navigates the user's authenticated Chromium session to standard Zhihu web
- * pages (`www.zhihu.com/collections/mine` and `www.zhihu.com/collection/:id?page=N`)
- * and observes Zhihu's own rendered SSR data / XHR responses. Never computes or
- * reverse-engineers `x-zse-96` signatures and never attempts to bypass CAPTCHAs.
+ * Uses an isolated auxiliary Chromium tab (`openSyncPage()`) serialized via a
+ * per-source mutex so opening `/auth` never navigates an active sync tab away
+ * while still sharing the persistent `0700` BrowserContext cookies. Never
+ * computes or reverse-engineers `x-zse-96` signatures and never attempts to
+ * bypass CAPTCHAs.
  */
 export class ChromiumZhihuSource implements ZhihuDataSource {
-  constructor(private readonly browserManager: BridgeBrowserManager) {}
+  private readonly webPageSize: number;
+  private readonly dataWaitMs: number;
+  private readonly now: () => number;
+  private syncLock: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly browserManager: BridgeBrowserManager,
+    opts: ChromiumZhihuSourceOptions = {},
+  ) {
+    this.webPageSize = Math.max(1, opts.webPageSize ?? DEFAULT_PAGE_SIZE);
+    this.dataWaitMs = Math.max(50, opts.dataWaitMs ?? DEFAULT_DATA_WAIT_MS);
+    this.now = opts.now ?? Date.now;
+  }
+
+  private async withIsolatedSyncPage<T>(fn: (page: Page) => Promise<T>): Promise<T> {
+    const previous = this.syncLock;
+    let releaseLock!: () => void;
+    this.syncLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    await previous;
+    try {
+      const lease = await this.browserManager.acquireLease();
+      try {
+        const page = await lease.browser.openSyncPage();
+        try {
+          return await fn(page);
+        } finally {
+          await page.close().catch(() => undefined);
+        }
+      } finally {
+        lease.release();
+      }
+    } finally {
+      releaseLock();
+    }
+  }
 
   async fetchCollections(): Promise<CollectionInput[]> {
-    const lease = await this.browserManager.acquireLease();
-    try {
-      const page = lease.browser.getPage();
-      const interceptedCollections: CollectionInput[] = [];
-      let authError: AuthRequiredError | null = null;
+    return this.withIsolatedSyncPage(async (page) => {
+      const byId = new Map<string, CollectionInput>();
 
-      const onResponse = async (res: PlaywrightResponse): Promise<void> => {
-        const resUrl = res.url();
-        if (!resUrl.includes('zhihu.com')) return;
-        const status = res.status();
-        if (
-          (status === 401 || status === 403) &&
-          (resUrl.includes('/api/v4/me') || resUrl.includes('/collections'))
-        ) {
-          authError ??= new AuthRequiredError(status === 401 ? 'http_401' : 'http_403');
-          return;
-        }
-        if (resUrl.includes('/api/v4/') && resUrl.includes('/collections') && status === 200) {
-          try {
-            const payload = (await res.json()) as {
-              data?: Array<{
-                id?: string | number;
-                title?: string;
-                description?: string;
-                is_public?: boolean;
-                item_count?: number;
-              }>;
-            };
-            for (const row of payload.data ?? []) {
-              if (row?.id === undefined) continue;
-              interceptedCollections.push({
-                id: String(row.id),
-                title: row.title?.trim() || `Collection ${row.id}`,
-                description: row.description ?? '',
-                isPublic: Boolean(row.is_public),
-                itemCount: Number(row.item_count ?? 0) || 0,
-              });
-            }
-          } catch {
-            // non-JSON response
-          }
-        }
-      };
-
-      page.on('response', onResponse);
-      try {
-        const navRes = await page.goto('https://www.zhihu.com/collections/mine', {
-          waitUntil: 'domcontentloaded',
-          timeout: 30_000,
+      for (let pageNum = 1; pageNum <= MAX_COLLECTION_DISCOVERY_PAGES; pageNum += 1) {
+        const beforeCount = byId.size;
+        let sawApiPayload = false;
+        let apiIsEnd = false;
+        let apiTotals: number | undefined;
+        let authError: AuthRequiredError | null = null;
+        let resolveSignal: (() => void) | null = null;
+        const signalPromise = new Promise<void>((resolve) => {
+          resolveSignal = resolve;
         });
-        await page.waitForTimeout(1200);
 
-        const navStatus = navRes?.status();
-        const finalUrl = page.url();
-        const title = await page.title().catch(() => '');
-        const bodySnippet = await page
-          .evaluate(() => (document.body?.innerText ?? '').slice(0, 2000))
-          .catch(() => '');
-
-        const gate = detectAuthGate({ url: finalUrl, status: navStatus, title, bodySnippet });
-        if (gate) throw new AuthRequiredError(gate);
-        if (authError) throw authError;
-
-        // Also parse SSR initialData / DOM collection links as fallback if XHR didn't fire.
-        const ssrRaw = await page
-          .evaluate(() => document.getElementById('js-initialData')?.textContent ?? null)
-          .catch(() => null);
-        const initial = parseZhihuInitialData(ssrRaw);
-        const byId = new Map<string, CollectionInput>();
-        for (const item of interceptedCollections) {
-          byId.set(item.id, item);
-        }
-
-        const favlists = (
-          initial?.initialState as {
-            entities?: {
-              favlists?: Record<
-                string,
-                {
+        const onResponse = async (res: PlaywrightResponse): Promise<void> => {
+          const resUrl = res.url();
+          if (!resUrl.includes('zhihu.com')) return;
+          const status = res.status();
+          if (
+            (status === 401 || status === 403) &&
+            (resUrl.includes('/api/v4/me') || resUrl.includes('/collections'))
+          ) {
+            authError ??= new AuthRequiredError(status === 401 ? 'http_401' : 'http_403');
+            resolveSignal?.();
+            return;
+          }
+          if (resUrl.includes('/api/v4/') && resUrl.includes('/collections') && status === 200) {
+            try {
+              const payload = (await res.json()) as {
+                data?: Array<{
                   id?: string | number;
                   title?: string;
                   description?: string;
-                  isPublic?: boolean;
                   is_public?: boolean;
-                  itemCount?: number;
                   item_count?: number;
+                }>;
+                paging?: { is_end?: boolean; totals?: number };
+              };
+              if (Array.isArray(payload.data)) {
+                sawApiPayload = true;
+                if (payload.paging?.is_end === true) {
+                  apiIsEnd = true;
                 }
-              >;
-            };
-          }
-        )?.entities?.favlists;
-
-        if (favlists && typeof favlists === 'object') {
-          for (const [key, row] of Object.entries(favlists)) {
-            const id = row?.id !== undefined ? String(row.id) : key;
-            if (!id || byId.has(id)) continue;
-            byId.set(id, {
-              id,
-              title: row?.title?.trim() || `Collection ${id}`,
-              description: row?.description ?? '',
-              isPublic: Boolean(row?.isPublic ?? row?.is_public),
-              itemCount: Number(row?.itemCount ?? row?.item_count ?? 0) || 0,
-            });
-          }
-        }
-
-        if (byId.size === 0) {
-          const domCollections = await page
-            .evaluate(() => {
-              const found: Array<{ id: string; title: string }> = [];
-              const anchors = Array.from(document.querySelectorAll('a[href*="/collection/"]'));
-              for (const a of anchors) {
-                const href = a.getAttribute('href') ?? '';
-                const m = href.match(/\/collection\/(\d+)/);
-                if (!m) continue;
-                const text = (a.textContent ?? '').trim();
-                if (!text) continue;
-                found.push({ id: m[1]!, title: text });
+                if (typeof payload.paging?.totals === 'number') {
+                  apiTotals = payload.paging.totals;
+                }
+                for (const row of payload.data) {
+                  if (row?.id === undefined) continue;
+                  const id = String(row.id);
+                  byId.set(id, {
+                    id,
+                    title: row.title?.trim() || `Collection ${id}`,
+                    description: row.description ?? '',
+                    isPublic: Boolean(row.is_public),
+                    itemCount: Number(row.item_count ?? 0) || 0,
+                  });
+                }
+                resolveSignal?.();
               }
-              return found;
-            })
-            .catch(() => []);
-          for (const row of domCollections) {
-            if (!byId.has(row.id)) {
-              byId.set(row.id, { id: row.id, title: row.title });
+            } catch {
+              // non-JSON response
             }
           }
-        }
+        };
 
-        return Array.from(byId.values());
-      } finally {
-        page.off('response', onResponse);
+        page.on('response', onResponse);
+        try {
+          const url =
+            pageNum === 1
+              ? 'https://www.zhihu.com/collections/mine'
+              : `https://www.zhihu.com/collections/mine?page=${pageNum}`;
+          const navRes = await page.goto(url, {
+            waitUntil: 'domcontentloaded',
+            timeout: 30_000,
+          });
+          const navStatus = navRes?.status();
+          const immediateGate = detectAuthGate({
+            url: page.url(),
+            status: navStatus,
+            hasData: true,
+          });
+          if (immediateGate) throw new AuthRequiredError(immediateGate);
+          if (authError) throw authError;
+
+          // Wait for intercepted XHR / auth error or bounded settle timeout.
+          await Promise.race([
+            signalPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, this.dataWaitMs)),
+          ]);
+
+          const finalUrl = page.url();
+
+          // Re-check authoritative status/URL gate after client-side redirects.
+          const hardGate = detectAuthGate({ url: finalUrl, status: navStatus, hasData: true });
+          if (hardGate) throw new AuthRequiredError(hardGate);
+          if (authError) throw authError;
+
+          // Also inspect SSR initialData / DOM collection links as fallback.
+          const ssrRaw = await page
+            .evaluate(() => document.getElementById('js-initialData')?.textContent ?? null)
+            .catch(() => null);
+          const initial = parseZhihuInitialData(ssrRaw);
+
+          const favlists = (
+            initial?.initialState as {
+              entities?: {
+                favlists?: Record<
+                  string,
+                  {
+                    id?: string | number;
+                    title?: string;
+                    description?: string;
+                    isPublic?: boolean;
+                    is_public?: boolean;
+                    itemCount?: number;
+                    item_count?: number;
+                  }
+                >;
+              };
+            }
+          )?.entities?.favlists;
+
+          let sawSsrFavlists = false;
+          if (favlists && typeof favlists === 'object') {
+            const entries = Object.entries(favlists);
+            if (entries.length > 0) {
+              sawSsrFavlists = true;
+            }
+            for (const [key, row] of entries) {
+              const id = row?.id !== undefined ? String(row.id) : key;
+              if (!id || byId.has(id)) continue;
+              byId.set(id, {
+                id,
+                title: row?.title?.trim() || `Collection ${id}`,
+                description: row?.description ?? '',
+                isPublic: Boolean(row?.isPublic ?? row?.is_public),
+                itemCount: Number(row?.itemCount ?? row?.item_count ?? 0) || 0,
+              });
+            }
+          }
+
+          if (!sawApiPayload && !sawSsrFavlists) {
+            const domCollections = await page
+              .evaluate(() => {
+                const found: Array<{ id: string; title: string }> = [];
+                const anchors = Array.from(document.querySelectorAll('a[href*="/collection/"]'));
+                for (const a of anchors) {
+                  const href = a.getAttribute('href') ?? '';
+                  const m = href.match(/\/collection\/(\d+)/);
+                  if (!m) continue;
+                  const text = (a.textContent ?? '').trim();
+                  if (!text) continue;
+                  found.push({ id: m[1]!, title: text });
+                }
+                return found;
+              })
+              .catch(() => []);
+            for (const row of domCollections) {
+              if (!byId.has(row.id)) {
+                byId.set(row.id, { id: row.id, title: row.title });
+              }
+            }
+          }
+
+          const hasDataThisPage = sawApiPayload || sawSsrFavlists || byId.size > beforeCount;
+          if (!hasDataThisPage && pageNum === 1) {
+            const title = await page.title().catch(() => '');
+            const bodySnippet = await page
+              .evaluate(() => (document.body?.innerText ?? '').slice(0, 2000))
+              .catch(() => '');
+            const softGate = detectAuthGate({
+              url: finalUrl,
+              status: navStatus,
+              title,
+              bodySnippet,
+              hasData: false,
+            });
+            if (softGate) throw new AuthRequiredError(softGate);
+          }
+
+          if (apiIsEnd) break;
+          if (apiTotals !== undefined && byId.size >= apiTotals) break;
+          // Stop paginating once a subsequent page yields no new collections.
+          if (pageNum > 1 && byId.size === beforeCount) break;
+          // If no API pagination metadata indicated more pages and we didn't hit a full page, stop.
+          if (!sawApiPayload && byId.size - beforeCount < this.webPageSize) break;
+        } finally {
+          page.off('response', onResponse);
+        }
       }
-    } finally {
-      lease.release();
-    }
+
+      return Array.from(byId.values());
+    });
   }
 
   async fetchCollectionPage(
     collectionId: string,
     offset: number,
-    limit: number,
+    _limit: number,
   ): Promise<CollectionPageResult> {
-    const pageSize = Math.max(1, limit || DEFAULT_PAGE_SIZE);
-    const pageNum = Math.floor(offset / pageSize) + 1;
+    // Always compute `?page=` from Zhihu's fixed web page size (never from a
+    // shrinking backfill budget `limit`), preserving sub-page slice alignment.
+    const { pageNum, inPageOffset, pageStartOffset } = computeZhihuPageRequest(
+      offset,
+      this.webPageSize,
+    );
     const targetUrl = `https://www.zhihu.com/collection/${encodeURIComponent(collectionId)}?page=${pageNum}`;
 
-    const lease = await this.browserManager.acquireLease();
-    try {
-      const page = lease.browser.getPage();
+    return this.withIsolatedSyncPage(async (page) => {
       let apiPayload: {
         data?: RawZhihuCollectionEntry[];
         paging?: { is_end?: boolean; totals?: number };
       } | null = null;
       let authError: AuthRequiredError | null = null;
+      let resolveSignal: (() => void) | null = null;
+      const signalPromise = new Promise<void>((resolve) => {
+        resolveSignal = resolve;
+      });
 
       const onResponse = async (res: PlaywrightResponse): Promise<void> => {
         const resUrl = res.url();
@@ -289,6 +431,7 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
           resUrl.includes(`/collections/${collectionId}`)
         ) {
           authError ??= new AuthRequiredError(status === 401 ? 'http_401' : 'http_403');
+          resolveSignal?.();
           return;
         }
         if (
@@ -296,10 +439,14 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
           status === 200
         ) {
           try {
-            apiPayload = (await res.json()) as {
+            const parsed = (await res.json()) as {
               data?: RawZhihuCollectionEntry[];
               paging?: { is_end?: boolean; totals?: number };
             };
+            if (Array.isArray(parsed.data)) {
+              apiPayload = parsed;
+              resolveSignal?.();
+            }
           } catch {
             // ignore non-JSON
           }
@@ -312,34 +459,47 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
           waitUntil: 'domcontentloaded',
           timeout: 30_000,
         });
-        await page.waitForTimeout(1200);
-
         const navStatus = navRes?.status();
-        const finalUrl = page.url();
-        const title = await page.title().catch(() => '');
-        const bodySnippet = await page
-          .evaluate(() => (document.body?.innerText ?? '').slice(0, 2000))
-          .catch(() => '');
+        const immediateGate = detectAuthGate({
+          url: page.url(),
+          status: navStatus,
+          hasData: true,
+        });
+        if (immediateGate) throw new AuthRequiredError(immediateGate);
+        if (authError) throw authError;
 
-        const gate = detectAuthGate({ url: finalUrl, status: navStatus, title, bodySnippet });
-        if (gate) throw new AuthRequiredError(gate);
+        await Promise.race([
+          signalPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, this.dataWaitMs)),
+        ]);
+
+        const finalUrl = page.url();
+
+        // Re-check authoritative HTTP status / redirect URL gates after settle.
+        const hardGate = detectAuthGate({ url: finalUrl, status: navStatus, hasData: true });
+        if (hardGate) throw new AuthRequiredError(hardGate);
         if (authError) throw authError;
 
         if (apiPayload) {
           const payload = apiPayload as {
-            data?: RawZhihuCollectionEntry[];
+            data: RawZhihuCollectionEntry[];
             paging?: { is_end?: boolean; totals?: number };
           };
-          const items = Array.isArray(payload.data) ? payload.data : [];
+          const rawItems = payload.data;
+          const sliced = inPageOffset > 0 ? rawItems.slice(inPageOffset) : rawItems;
           const totals = typeof payload.paging?.totals === 'number' ? payload.paging.totals : undefined;
           const isEnd =
-            Boolean(payload.paging?.is_end) ||
-            items.length === 0 ||
-            (totals !== undefined && offset + items.length >= totals);
+            payload.paging?.is_end === true ||
+            (totals !== undefined && pageStartOffset + rawItems.length >= totals);
+          if (rawItems.length === 0 && !isEnd) {
+            throw new SyncFetchError(
+              `Empty unconfirmed API page for collection ${collectionId} at offset ${offset}`,
+            );
+          }
           return {
-            items,
+            items: sliced,
             isEnd,
-            nextOffset: offset + items.length,
+            nextOffset: offset + sliced.length,
             ...(totals !== undefined ? { totalCount: totals } : {}),
           };
         }
@@ -349,31 +509,69 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
           .evaluate(() => document.getElementById('js-initialData')?.textContent ?? null)
           .catch(() => null);
         const initial = parseZhihuInitialData(ssrRaw);
-        const extracted = extractItemsFromInitialData(initial, collectionId);
-        const isEnd =
-          extracted.items.length === 0 ||
-          extracted.items.length < pageSize ||
-          (extracted.totalCount !== undefined && offset + extracted.items.length >= extracted.totalCount);
-        return {
-          items: extracted.items,
-          isEnd,
-          nextOffset: offset + extracted.items.length,
-          ...(extracted.totalCount !== undefined ? { totalCount: extracted.totalCount } : {}),
-        };
+        const extracted = extractItemsFromInitialData(
+          initial,
+          collectionId,
+          this.now() - pageStartOffset * 1000,
+        );
+
+        const confirmedEmpty =
+          extracted.items.length === 0 &&
+          extracted.hasCollectionState &&
+          extracted.totalCount !== undefined &&
+          offset >= extracted.totalCount;
+
+        if (extracted.items.length > 0 || confirmedEmpty) {
+          const sliced = inPageOffset > 0 ? extracted.items.slice(inPageOffset) : extracted.items;
+          const isEnd =
+            confirmedEmpty ||
+            (extracted.totalCount !== undefined
+              ? pageStartOffset + extracted.items.length >= extracted.totalCount
+              : extracted.items.length < this.webPageSize);
+          return {
+            items: sliced,
+            isEnd,
+            nextOffset: offset + sliced.length,
+            ...(extracted.totalCount !== undefined ? { totalCount: extracted.totalCount } : {}),
+          };
+        }
+
+        // No API payload and no confirmed SSR data arrived: ONLY NOW inspect text
+        // markers for soft login/verification walls, otherwise fail retryably without
+        // advancing or completing the backfill cursor.
+        const title = await page.title().catch(() => '');
+        const bodySnippet = await page
+          .evaluate(() => (document.body?.innerText ?? '').slice(0, 2000))
+          .catch(() => '');
+        const softGate = detectAuthGate({
+          url: finalUrl,
+          status: navStatus,
+          title,
+          bodySnippet,
+          hasData: false,
+        });
+        if (softGate) throw new AuthRequiredError(softGate);
+
+        throw new SyncFetchError(
+          `No collection data arrived for collection ${collectionId} (page ${pageNum})`,
+        );
       } finally {
         page.off('response', onResponse);
       }
-    } finally {
-      lease.release();
-    }
+    });
   }
 }
 
 export function extractItemsFromInitialData(
   initial: Record<string, unknown> | null,
   collectionId: string,
-): { items: RawZhihuCollectionEntry[]; totalCount?: number } {
-  if (!initial) return { items: [] };
+  fetchNowMs = Date.now(),
+): {
+  items: RawZhihuCollectionEntry[];
+  totalCount?: number;
+  hasCollectionState: boolean;
+} {
+  if (!initial) return { items: [], hasCollectionState: false };
   const initialState = initial.initialState as Record<string, unknown> | undefined;
   const entities = initialState?.entities as Record<string, Record<string, unknown>> | undefined;
   const favlists = entities?.favlists as
@@ -388,13 +586,29 @@ export function extractItemsFromInitialData(
         : undefined;
 
   const collectionsState = initialState?.collections as
-    | { items?: Record<string, { ids?: Array<{ contentId?: string; contentType?: string }> }> }
+    | {
+        items?: Record<
+          string,
+          {
+            ids?: Array<{
+              contentId?: string;
+              contentType?: string;
+              created?: number | string;
+              createdTime?: number | string;
+              savedAt?: number | string;
+            }>;
+          }
+        >;
+      }
     | undefined;
-  const idsList = collectionsState?.items?.[collectionId]?.ids;
+  const collectionEntry = collectionsState?.items?.[collectionId];
+  const idsList = collectionEntry?.ids;
+  const hasCollectionState = fav !== undefined || collectionEntry !== undefined;
 
   const out: RawZhihuCollectionEntry[] = [];
   if (Array.isArray(idsList) && entities) {
-    for (const ref of idsList) {
+    for (let idx = 0; idx < idsList.length; idx += 1) {
+      const ref = idsList[idx];
       const cId = ref?.contentId;
       const cType = (ref?.contentType ?? '').toLowerCase();
       if (!cId) continue;
@@ -408,17 +622,30 @@ export function extractItemsFromInitialData(
               : cType === 'zvideo'
                 ? 'zvideos'
                 : '';
-      const rawContent = bucketName ? (entities[bucketName]?.[cId] as Record<string, unknown> | undefined) : undefined;
+      const rawContent = bucketName
+        ? (entities[bucketName]?.[cId] as Record<string, unknown> | undefined)
+        : undefined;
       if (rawContent) {
+        // SSR initialData normally lacks collection save timestamps; synthesize
+        // monotonically decreasing fetch-anchored saved_at timestamps so newly
+        // saved older answers stay at the top of the feed (newest-saved-first).
+        const explicitSaved = ref?.savedAt ?? ref?.created ?? ref?.createdTime;
+        const savedAt =
+          explicitSaved !== undefined && explicitSaved !== ''
+            ? explicitSaved
+            : new Date(fetchNowMs - idx * 1000).toISOString();
         out.push({
           type: 'collection_item',
+          saved_at: savedAt,
           content: { ...rawContent, type: cType } as unknown as RawZhihuCollectionEntry['content'],
         });
       }
     }
   }
 
-  return totalCount !== undefined ? { items: out, totalCount } : { items: out };
+  return totalCount !== undefined
+    ? { items: out, totalCount, hasCollectionState }
+    : { items: out, hasCollectionState };
 }
 
 export interface SyncRunSummary {
@@ -542,27 +769,47 @@ export class SyncEngine {
         collectionsProcessed += 1;
 
         while (remainingBudget > 0) {
-          const limit = Math.min(this.pageSize, remainingBudget);
-          const page = await this.opts.source.fetchCollectionPage(collection.id, offset, limit);
+          // Always pass fixed pageSize so upstream `?page=` calculation is never
+          // distorted by a shrinking remaining budget.
+          const page = await this.opts.source.fetchCollectionPage(
+            collection.id,
+            offset,
+            this.pageSize,
+          );
           pagesFetched += 1;
 
-          const nowIso = this.now().toISOString();
+          // Never mark backfill complete on an unconfirmed empty response.
+          if (page.items.length === 0 && !page.isEnd) {
+            throw new SyncFetchError(
+              `Empty unconfirmed backfill page for collection ${collection.id} at offset ${offset}`,
+            );
+          }
+
+          const truncatedByBudget = page.items.length > remainingBudget;
+          const rawSlice = truncatedByBudget ? page.items.slice(0, remainingBudget) : page.items;
+
+          const baseMs = this.now().getTime();
+          const nowIso = new Date(baseMs).toISOString();
           const normalizedItems: NormalizedItemRecord[] = [];
           const mediaRefs: MediaRef[] = [];
 
-          for (const raw of page.items) {
+          for (let idx = 0; idx < rawSlice.length; idx += 1) {
+            const raw = rawSlice[idx]!;
             const norm = normalizeZhihuItem(
               raw,
               { id: collection.id, title: collection.title },
-              nowIso,
+              new Date(baseMs - idx).toISOString(),
             );
             normalizedItems.push(norm.item);
             mediaRefs.push(...norm.mediaRefs);
           }
 
-          const nextOffset =
-            page.nextOffset > offset ? page.nextOffset : offset + page.items.length;
-          const reachedEnd = page.isEnd || page.items.length === 0;
+          const nextOffset = truncatedByBudget
+            ? offset + rawSlice.length
+            : page.nextOffset > offset
+              ? page.nextOffset
+              : offset + rawSlice.length;
+          const reachedEnd = !truncatedByBudget && page.isEnd;
 
           // Transactional page checkpoint so restarts or auth pauses never lose progress.
           this.opts.db.checkpointBackfillPage({
@@ -674,7 +921,16 @@ export class SyncEngine {
 
       for (const collection of selected) {
         collectionsProcessed += 1;
-        let offset = 0;
+
+        // Resume any previously interrupted incremental sweep from its saved
+        // offset & watermark epoch so committed page-1 items never cause a
+        // subsequent run to stop early and drop page-2+ items in the gap.
+        const resumingGap =
+          collection.incrementalPending && collection.incrementalCutoffEpoch > 0;
+        const cutoffEpoch = resumingGap
+          ? collection.incrementalCutoffEpoch
+          : this.opts.db.allocateSyncEpoch();
+        let offset = resumingGap ? collection.incrementalNextOffset : 0;
         let hitSeen = false;
 
         while (offset < this.opts.backfillMaxItems) {
@@ -685,18 +941,35 @@ export class SyncEngine {
           );
           pagesFetched += 1;
 
-          const nowIso = this.now().toISOString();
+          if (page.items.length === 0 && !page.isEnd) {
+            throw new SyncFetchError(
+              `Empty unconfirmed incremental page for collection ${collection.id} at offset ${offset}`,
+            );
+          }
+
+          const baseMs = this.now().getTime();
+          const nowIso = new Date(baseMs).toISOString();
           const newItems: NormalizedItemRecord[] = [];
           const mediaRefs: MediaRef[] = [];
 
-          for (const raw of page.items) {
+          for (let idx = 0; idx < page.items.length; idx += 1) {
+            const raw = page.items[idx]!;
             const norm = normalizeZhihuItem(
               raw,
               { id: collection.id, title: collection.title },
-              nowIso,
+              new Date(baseMs - idx).toISOString(),
             );
-            // Stop immediately on the first already-cached item ID for this collection.
-            if (this.opts.db.hasCollectionItem(collection.id, norm.item.externalId)) {
+            // Stop immediately upon hitting an item cached BEFORE this sweep's
+            // watermark epoch (items from earlier pages of THIS interrupted
+            // sweep carry `first_seen_epoch === cutoffEpoch`, so shifted items
+            // do not falsely abort gap closure).
+            if (
+              this.opts.db.hasCollectionItemBeforeEpoch(
+                collection.id,
+                norm.item.externalId,
+                cutoffEpoch,
+              )
+            ) {
               hitSeen = true;
               stoppedAtSeenCount += 1;
               break;
@@ -705,20 +978,28 @@ export class SyncEngine {
             mediaRefs.push(...norm.mediaRefs);
           }
 
-          this.opts.db.checkpointIncrementalItems({
+          const nextOffset =
+            page.nextOffset > offset ? page.nextOffset : offset + page.items.length;
+          const reachedCap = nextOffset >= this.opts.backfillMaxItems;
+          const sweepDone = hitSeen || page.isEnd || reachedCap;
+
+          this.opts.db.checkpointIncrementalPage({
             collectionId: collection.id,
             items: newItems,
             mediaRefs,
             syncedAt: nowIso,
+            epoch: cutoffEpoch,
+            pending: !sweepDone,
+            nextOffset: sweepDone ? 0 : nextOffset,
             ...(page.totalCount !== undefined ? { totalCount: page.totalCount } : {}),
           });
           itemsSaved += newItems.length;
 
-          if (hitSeen || page.isEnd || page.items.length === 0) {
+          if (sweepDone) {
             break;
           }
 
-          offset = page.nextOffset > offset ? page.nextOffset : offset + page.items.length;
+          offset = nextOffset;
           const delay = this.nextJitterDelayMs();
           if (delay > 0) {
             await this.sleepFn(delay);
@@ -781,6 +1062,10 @@ export class SyncEngine {
   async resume(): Promise<SyncRunSummary> {
     const syncState = this.opts.db.getSyncState();
     const collections = this.opts.db.listCollections();
+    const hasPendingIncremental = collections.some((c) => c.selected && c.incrementalPending);
+    if (syncState.mode === 'incremental' || hasPendingIncremental) {
+      return this.runIncremental();
+    }
     const hasPendingBackfill = collections.some((c) => c.selected && !c.backfillCompleted);
     if (syncState.mode === 'backfill' || (syncState.mode === null && hasPendingBackfill)) {
       return this.runBackfill({ reset: false });

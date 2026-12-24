@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
@@ -145,6 +147,9 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
       viewportWidth: 412,
       viewportHeight: 820,
       getPage: () => {
+        throw new Error('unused');
+      },
+      openSyncPage: async () => {
         throw new Error('unused');
       },
       getCurrentUrl: () => navigatedUrls.at(-1) ?? 'about:blank',
@@ -478,5 +483,260 @@ describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key'
     const gifBody = (await gifRes.json()) as { skipped: boolean; error: string };
     expect(gifBody.skipped).toBe(true);
     expect(gifBody.error).toBe('gif_too_large');
+  });
+
+  it('keeps next_url same-origin with feed request even when ZHIHU_BRIDGE_PUBLIC_URL is configured for /auth', async () => {
+    const pubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhihu-bridge-pub-'));
+    const pubDb = BridgeDatabase.openInDataDir(pubDir);
+    try {
+      pubDb.upsertCollections([{ id: '101', title: 'Systems', isPublic: false, itemCount: 3 }]);
+      pubDb.checkpointBackfillPage({
+        collectionId: '101',
+        items: [1, 2, 3].map((n) => ({
+          externalId: `zhihu:answer:${n}`,
+          canonicalUrl: `https://www.zhihu.com/question/${n}/answer/${n}`,
+          collectionId: '101',
+          collectionName: 'Systems',
+          itemType: 'answer' as const,
+          title: `Item ${n}`,
+          author: 'Author',
+          authorUrl: '',
+          voteupCount: n,
+          publishedAt: `2026-01-0${n}T00:00:00.000Z`,
+          savedAt: `2026-01-0${n}T12:00:00.000Z`,
+          contentHtml: `<p>Item ${n}</p>`,
+          excerpt: `Item ${n}`,
+          deletedUpstream: false,
+        })),
+        mediaRefs: [],
+        nextOffset: 3,
+        isEnd: true,
+        fetchedInPage: 3,
+        syncedAt: '2026-01-04T00:00:00.000Z',
+      });
+
+      const cfg = createTestConfig(pubDir);
+      cfg.publicUrl = 'https://zhihu-bridge.public.example.com';
+      cfg.trustProxy = true;
+      cfg.allowedOrigins = new Set(['https://zhihu-bridge.public.example.com']);
+
+      const pubMedia = new MediaOptimizer({
+        db: pubDb,
+        cacheDir: path.join(pubDir, 'media-cache'),
+        maxCacheBytes: cfg.mediaCacheMaxBytes,
+        maxWidth: cfg.mediaMaxWidth,
+        webpQuality: cfg.mediaWebpQuality,
+        maxGifBytes: cfg.mediaMaxGifBytes,
+        maxFetchBytes: cfg.mediaMaxFetchBytes,
+        fetchTimeoutMs: cfg.mediaFetchTimeoutMs,
+      });
+      const pubBrowser = new BridgeBrowserManager({ dataDir: pubDir, idleMs: 60_000 });
+      const pubSync = new SyncEngine({
+        db: pubDb,
+        source: {
+          fetchCollections: async () => [],
+          fetchCollectionPage: async () => ({ items: [], isEnd: true, nextOffset: 0 }),
+        },
+        backfillMaxItems: 1000,
+        pageDelayMinMs: 0,
+        pageDelayMaxMs: 0,
+      });
+
+      const pubServer = new BridgeServer({
+        config: cfg,
+        db: pubDb,
+        media: pubMedia,
+        sync: pubSync,
+        browserManager: pubBrowser,
+      });
+      const port = await pubServer.start('127.0.0.1', 0);
+      try {
+        const httpGetWithHost = (reqPath: string, hostHeader: string): Promise<{ status: number; body: string }> =>
+          new Promise((resolve, reject) => {
+            const req = http.request(
+              {
+                host: '127.0.0.1',
+                port,
+                path: reqPath,
+                method: 'GET',
+                headers: {
+                  Host: hostHeader,
+                  Authorization: `Bearer ${FEED_TOKEN}`,
+                },
+              },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (c: Buffer) => chunks.push(c));
+                res.on('end', () =>
+                  resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+                );
+              },
+            );
+            req.on('error', reject);
+            req.end();
+          });
+
+        // Simulates PocketAgent sidecar fetching over internal Docker network (Host: zhihu-bridge:8090, no X-Forwarded-*).
+        const jsonRes = await httpGetWithHost('/feeds/all.json?limit=2', 'zhihu-bridge:8090');
+        expect(jsonRes.status).toBe(200);
+        const feedDoc = JSON.parse(jsonRes.body) as {
+          feed_url: string;
+          next_url?: string;
+        };
+        expect(feedDoc.feed_url).toBe('http://zhihu-bridge:8090/feeds/all.json');
+        expect(feedDoc.next_url).toMatch(/^http:\/\/zhihu-bridge:8090\/feeds\/all\.json\?cursor=/);
+        expect(feedDoc.next_url).not.toContain('public.example.com');
+
+        // Same check for RSS 2.0 <atom:link rel="next">.
+        const xmlRes = await httpGetWithHost('/feeds/all.xml?limit=2', 'zhihu-bridge:8090');
+        expect(xmlRes.status).toBe(200);
+        expect(xmlRes.body).toContain('http://zhihu-bridge:8090/feeds/all.xml?cursor=');
+        expect(xmlRes.body).not.toContain('public.example.com');
+
+        // Meanwhile, ZHIHU_BRIDGE_PUBLIC_URL still authorizes human `/auth` CSRF origin.
+        const loginRes = await fetch(`http://127.0.0.1:${port}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: ADMIN_TOKEN }),
+        });
+        const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+        const authCsrfOk = await fetch(`http://127.0.0.1:${port}/auth/api/collections/selection`, {
+          method: 'PUT',
+          headers: {
+            Cookie: cookiePair,
+            Origin: 'https://zhihu-bridge.public.example.com',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ collectionIds: 'all' }),
+        });
+        expect(authCsrfOk.status).toBe(200);
+      } finally {
+        await pubServer.close();
+      }
+    } finally {
+      pubDb.close();
+      fs.rmSync(pubDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles malformed // upgrade and HTTP requests safely without crashing the process', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const port = server.address!.port;
+
+      // Unauthenticated WebSocket upgrade with `//` request-target must return 400 and close cleanly.
+      const upgradeResp = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+          sock.write(
+            'GET // HTTP/1.1\r\n' +
+              'Host: localhost\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Sec-WebSocket-Version: 13\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+          );
+        });
+        const chunks: Buffer[] = [];
+        sock.on('data', (c) => chunks.push(c));
+        sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('error', reject);
+      });
+      expect(upgradeResp).toContain('400 Bad Request');
+
+      // Regular HTTP request for `//` also returns 400 cleanly.
+      const httpResp = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+          sock.write('GET // HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+        });
+        const chunks: Buffer[] = [];
+        sock.on('data', (c) => chunks.push(c));
+        sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        sock.on('error', reject);
+      });
+      expect(httpResp).toContain('400 Bad Request');
+
+      // Allow microtasks to drain and confirm zero unhandled rejections & server still healthy.
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+      const health = await fetch(`${baseUrl}/health`);
+      expect(health.status).toBe(200);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('rate-limits repeated failed /auth/login attempts with 429 and resets after window', async () => {
+    const rlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhihu-bridge-rl-'));
+    const rlDb = BridgeDatabase.openInDataDir(rlDir);
+    let nowMs = 1_000_000;
+    try {
+      const cfg = createTestConfig(rlDir);
+      const rlServer = new BridgeServer({
+        config: cfg,
+        db: rlDb,
+        media: new MediaOptimizer({
+          db: rlDb,
+          cacheDir: path.join(rlDir, 'media-cache'),
+          maxCacheBytes: cfg.mediaCacheMaxBytes,
+          maxWidth: cfg.mediaMaxWidth,
+          webpQuality: cfg.mediaWebpQuality,
+          maxGifBytes: cfg.mediaMaxGifBytes,
+          maxFetchBytes: cfg.mediaMaxFetchBytes,
+          fetchTimeoutMs: cfg.mediaFetchTimeoutMs,
+        }),
+        sync: new SyncEngine({
+          db: rlDb,
+          source: {
+            fetchCollections: async () => [],
+            fetchCollectionPage: async () => ({ items: [], isEnd: true, nextOffset: 0 }),
+          },
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+        }),
+        browserManager: new BridgeBrowserManager({ dataDir: rlDir, idleMs: 60_000 }),
+        now: () => nowMs,
+        loginRateLimitMaxAttempts: 3,
+        loginRateLimitWindowMs: 60_000,
+      });
+      const port = await rlServer.start('127.0.0.1', 0);
+      try {
+        for (let i = 0; i < 3; i += 1) {
+          const r = await fetch(`http://127.0.0.1:${port}/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: 'wrong-token' }),
+          });
+          expect(r.status).toBe(401);
+        }
+        // 4th attempt within window is rate-limited even with the real token.
+        const blocked = await fetch(`http://127.0.0.1:${port}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: ADMIN_TOKEN }),
+        });
+        expect(blocked.status).toBe(429);
+        expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0);
+
+        // Once the window advances, valid login succeeds.
+        nowMs += 61_000;
+        const ok = await fetch(`http://127.0.0.1:${port}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: ADMIN_TOKEN }),
+        });
+        expect(ok.status).toBe(200);
+      } finally {
+        await rlServer.close();
+      }
+    } finally {
+      rlDb.close();
+      fs.rmSync(rlDir, { recursive: true, force: true });
+    }
   });
 });

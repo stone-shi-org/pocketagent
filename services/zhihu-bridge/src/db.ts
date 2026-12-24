@@ -15,6 +15,9 @@ export interface CollectionRecord {
   backfillNextOffset: number;
   backfillCompleted: boolean;
   backfillFetchedCount: number;
+  incrementalPending: boolean;
+  incrementalNextOffset: number;
+  incrementalCutoffEpoch: number;
   lastSyncedAt: string | null;
   updatedAt: string;
 }
@@ -128,6 +131,9 @@ CREATE TABLE IF NOT EXISTS collections (
   backfill_next_offset INTEGER NOT NULL DEFAULT 0,
   backfill_completed INTEGER NOT NULL DEFAULT 0,
   backfill_fetched_count INTEGER NOT NULL DEFAULT 0,
+  incremental_pending INTEGER NOT NULL DEFAULT 0,
+  incremental_next_offset INTEGER NOT NULL DEFAULT 0,
+  incremental_cutoff_epoch INTEGER NOT NULL DEFAULT 0,
   last_synced_at TEXT,
   updated_at TEXT NOT NULL
 );
@@ -155,6 +161,7 @@ CREATE TABLE IF NOT EXISTS item_collections (
   external_id TEXT NOT NULL,
   collection_name TEXT NOT NULL,
   saved_at TEXT NOT NULL,
+  first_seen_epoch INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (collection_id, external_id),
   FOREIGN KEY (external_id) REFERENCES items(external_id) ON DELETE CASCADE
 );
@@ -201,6 +208,9 @@ interface RawCollectionRow {
   backfill_next_offset: number;
   backfill_completed: number;
   backfill_fetched_count: number;
+  incremental_pending: number;
+  incremental_next_offset: number;
+  incremental_cutoff_epoch: number;
   last_synced_at: string | null;
   updated_at: string;
 }
@@ -231,11 +241,33 @@ export class BridgeDatabase {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
+    this.ensureColumn('collections', 'incremental_pending', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('collections', 'incremental_next_offset', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('collections', 'incremental_cutoff_epoch', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('item_collections', 'first_seen_epoch', 'INTEGER NOT NULL DEFAULT 0');
     // Initialize defaults if unset
     this.initMetaDefault('sync_state', 'idle');
     this.initMetaDefault('sync_mode', '');
     this.initMetaDefault('auth_reason', '');
     this.initMetaDefault('last_sync_at', '');
+    this.initMetaDefault('sync_epoch', '1');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  allocateSyncEpoch(): number {
+    const tx = this.db.transaction(() => {
+      const current = Number(this.getMeta('sync_epoch')) || 1;
+      const next = current + 1;
+      this.setMeta('sync_epoch', String(next));
+      return next;
+    });
+    return tx();
   }
 
   static openInDataDir(dataDir: string): BridgeDatabase {
@@ -341,6 +373,9 @@ export class BridgeDatabase {
       backfillNextOffset: row.backfill_next_offset,
       backfillCompleted: row.backfill_completed === 1,
       backfillFetchedCount: row.backfill_fetched_count,
+      incrementalPending: row.incremental_pending === 1,
+      incrementalNextOffset: row.incremental_next_offset,
+      incrementalCutoffEpoch: row.incremental_cutoff_epoch,
       lastSyncedAt: row.last_synced_at,
       updatedAt: row.updated_at,
     };
@@ -423,8 +458,8 @@ export class BridgeDatabase {
 
   private upsertItemCollectionStmt() {
     return this.db.prepare(`
-      INSERT INTO item_collections (collection_id, external_id, collection_name, saved_at)
-      VALUES (@collectionId, @externalId, @collectionName, @savedAt)
+      INSERT INTO item_collections (collection_id, external_id, collection_name, saved_at, first_seen_epoch)
+      VALUES (@collectionId, @externalId, @collectionName, @savedAt, @firstSeenEpoch)
       ON CONFLICT(collection_id, external_id) DO UPDATE SET
         collection_name = excluded.collection_name,
         saved_at = CASE WHEN excluded.saved_at > item_collections.saved_at THEN excluded.saved_at ELSE item_collections.saved_at END
@@ -475,6 +510,7 @@ export class BridgeDatabase {
     `);
 
     const tx = this.db.transaction(() => {
+      const currentEpoch = Number(this.getMeta('sync_epoch')) || 1;
       for (const item of params.items) {
         itemStmt.run({
           ...item,
@@ -486,6 +522,7 @@ export class BridgeDatabase {
           externalId: item.externalId,
           collectionName: item.collectionName,
           savedAt: item.savedAt,
+          firstSeenEpoch: currentEpoch,
         });
       }
       for (const ref of params.mediaRefs) {
@@ -503,11 +540,14 @@ export class BridgeDatabase {
     tx();
   }
 
-  checkpointIncrementalItems(params: {
+  checkpointIncrementalPage(params: {
     collectionId: string;
     items: NormalizedItemRecord[];
     mediaRefs: MediaRef[];
     syncedAt: string;
+    epoch: number;
+    pending: boolean;
+    nextOffset: number;
     totalCount?: number;
   }): void {
     const itemStmt = this.upsertItemStmt();
@@ -516,6 +556,9 @@ export class BridgeDatabase {
     const collStmt = this.db.prepare(`
       UPDATE collections SET
         item_count = CASE WHEN @totalCount > 0 THEN @totalCount ELSE item_count END,
+        incremental_pending = @pending,
+        incremental_next_offset = @nextOffset,
+        incremental_cutoff_epoch = @cutoffEpoch,
         last_synced_at = @syncedAt,
         updated_at = @syncedAt
       WHERE id = @collectionId
@@ -533,6 +576,7 @@ export class BridgeDatabase {
           externalId: item.externalId,
           collectionName: item.collectionName,
           savedAt: item.savedAt,
+          firstSeenEpoch: params.epoch,
         });
       }
       for (const ref of params.mediaRefs) {
@@ -541,16 +585,48 @@ export class BridgeDatabase {
       collStmt.run({
         collectionId: params.collectionId,
         totalCount: params.totalCount ?? 0,
+        pending: params.pending ? 1 : 0,
+        nextOffset: params.pending ? params.nextOffset : 0,
+        cutoffEpoch: params.pending ? params.epoch : 0,
         syncedAt: params.syncedAt,
       });
     });
     tx();
   }
 
+  checkpointIncrementalItems(params: {
+    collectionId: string;
+    items: NormalizedItemRecord[];
+    mediaRefs: MediaRef[];
+    syncedAt: string;
+    totalCount?: number;
+  }): void {
+    const epoch = Number(this.getMeta('sync_epoch')) || 1;
+    this.checkpointIncrementalPage({
+      ...params,
+      epoch,
+      pending: false,
+      nextOffset: 0,
+    });
+  }
+
   hasCollectionItem(collectionId: string, externalId: string): boolean {
     const row = this.db
       .prepare('SELECT 1 AS found FROM item_collections WHERE collection_id = ? AND external_id = ?')
       .get(collectionId, externalId) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  hasCollectionItemBeforeEpoch(
+    collectionId: string,
+    externalId: string,
+    cutoffEpoch: number,
+  ): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT 1 AS found FROM item_collections WHERE collection_id = ? AND external_id = ? AND first_seen_epoch < ?',
+      )
+      .get(collectionId, externalId, cutoffEpoch) as { found: number } | undefined;
     return row !== undefined;
   }
 

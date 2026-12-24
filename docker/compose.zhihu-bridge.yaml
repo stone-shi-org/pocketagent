@@ -28,7 +28,10 @@
 #      # }
 #
 #    When behind TLS, set ZHIHU_BRIDGE_TRUST_PROXY=true, set
-#    ZHIHU_BRIDGE_PUBLIC_URL=https://zhihu-bridge.example.com, and keep
+#    ZHIHU_BRIDGE_PUBLIC_URL=https://zhihu-bridge.example.com (for human-facing
+#    `/auth` origin/CSRF validation ONLY — machine feed `next_url` pagination
+#    always uses the caller's request origin so PocketAgent keeps its Bearer
+#    token on `http://zhihu-bridge:8090`), and keep
 #    ZHIHU_BRIDGE_COOKIE_SECURE=true (the default in production).
 
 services:
@@ -50,7 +53,10 @@ services:
       ZHIHU_BRIDGE_FEED_TOKEN: ${ZHIHU_BRIDGE_FEED_TOKEN:?set ZHIHU_BRIDGE_FEED_TOKEN}
       ZHIHU_BRIDGE_ADMIN_TOKEN: ${ZHIHU_BRIDGE_ADMIN_TOKEN:?set ZHIHU_BRIDGE_ADMIN_TOKEN}
 
-      # Uncomment when terminating TLS behind a reverse proxy for `/auth`:
+      # Uncomment when terminating TLS behind a reverse proxy for human `/auth`
+      # access. `ZHIHU_BRIDGE_PUBLIC_URL` applies ONLY to `/auth` origin/CSRF
+      # handling and never rewrites `next_url` for internal Docker feed callers
+      # connecting to `http://zhihu-bridge:8090`:
       # ZHIHU_BRIDGE_TRUST_PROXY: 'true'
       # ZHIHU_BRIDGE_PUBLIC_URL: https://zhihu-bridge.example.com
       # ZHIHU_BRIDGE_ALLOWED_ORIGINS: https://zhihu-bridge.example.com

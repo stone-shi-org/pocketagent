@@ -10,6 +10,8 @@ import {
   hashSessionToken,
   isAllowedAdminOrigin,
   parseCookies,
+  resolveClientIp,
+  resolveFeedRequestOrigin,
   resolveRequestOrigin,
   safeTokenEqual,
 } from './auth.js';
@@ -29,11 +31,32 @@ export interface BridgeServerDeps {
   browserManager: BridgeBrowserManager;
   logger?: BridgeLogger;
   now?: () => number;
+  loginRateLimitMaxAttempts?: number;
+  loginRateLimitWindowMs?: number;
 }
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const DEFAULT_FEED_LIMIT = 50;
 const MAX_FEED_LIMIT = 200;
+const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
+const DEFAULT_LOGIN_WINDOW_MS = 5 * 60_000;
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+
+/**
+ * Safely parses an HTTP request-target into a URL without throwing on malformed
+ * or protocol-relative inputs such as `//`.
+ */
+export function parseRequestUrl(rawUrl: string | undefined): URL | null {
+  const input = rawUrl ?? '/';
+  if (!input.startsWith('/') || input.startsWith('//')) {
+    return null;
+  }
+  try {
+    return new URL(input, 'http://localhost');
+  } catch {
+    return null;
+  }
+}
 
 const AUTH_CSP_HEADER =
   "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'";
@@ -107,10 +130,15 @@ export class BridgeServer {
   private readonly server: http.Server;
   private readonly wss: WebSocketServer;
   private readonly now: () => number;
+  private readonly loginMaxAttempts: number;
+  private readonly loginWindowMs: number;
+  private readonly loginFailures = new Map<string, number[]>();
   private listeningPort: number | null = null;
 
   constructor(private readonly deps: BridgeServerDeps) {
     this.now = deps.now ?? Date.now;
+    this.loginMaxAttempts = deps.loginRateLimitMaxAttempts ?? DEFAULT_LOGIN_MAX_ATTEMPTS;
+    this.loginWindowMs = deps.loginRateLimitWindowMs ?? DEFAULT_LOGIN_WINDOW_MS;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
@@ -123,7 +151,19 @@ export class BridgeServer {
       });
     });
     this.server.on('upgrade', (req, socket, head) => {
-      void this.handleUpgrade(req, socket, head);
+      void this.handleUpgrade(req, socket, head).catch((err) => {
+        this.deps.logger?.warn('Upgrade handling failed', {
+          error: err instanceof Error ? err.name : 'unknown',
+        });
+        if (!socket.destroyed) {
+          try {
+            socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          } catch {
+            // ignore write error on closing socket
+          }
+          socket.destroy();
+        }
+      });
     });
   }
 
@@ -164,12 +204,52 @@ export class BridgeServer {
     await this.deps.browserManager.shutdown();
   }
 
-  private resolveOrigin(req: IncomingMessage): string {
+  private resolveAdminOrigin(req: IncomingMessage): string {
     return resolveRequestOrigin(req.headers, {
       trustProxy: this.deps.config.trustProxy,
       defaultPort: this.listeningPort ?? this.deps.config.port,
       configuredPublicUrl: this.deps.config.publicUrl,
     });
+  }
+
+  private resolveFeedOrigin(req: IncomingMessage): string {
+    return resolveFeedRequestOrigin(req.headers, {
+      trustProxy: this.deps.config.trustProxy,
+      defaultPort: this.listeningPort ?? this.deps.config.port,
+    });
+  }
+
+  private checkLoginRateLimit(clientIp: string, nowMs: number): number {
+    const windowStart = nowMs - this.loginWindowMs;
+    const recent = (this.loginFailures.get(clientIp) ?? []).filter((ts) => ts > windowStart);
+    if (recent.length === 0) {
+      this.loginFailures.delete(clientIp);
+      return 0;
+    }
+    this.loginFailures.set(clientIp, recent);
+    if (recent.length >= this.loginMaxAttempts) {
+      const oldest = recent[0]!;
+      return Math.max(1, Math.ceil((oldest + this.loginWindowMs - nowMs) / 1000));
+    }
+    return 0;
+  }
+
+  private recordLoginFailure(clientIp: string, nowMs: number): void {
+    const windowStart = nowMs - this.loginWindowMs;
+    if (!this.loginFailures.has(clientIp) && this.loginFailures.size >= MAX_RATE_LIMIT_BUCKETS) {
+      for (const [ip, timestamps] of this.loginFailures) {
+        const kept = timestamps.filter((ts) => ts > windowStart);
+        if (kept.length === 0) this.loginFailures.delete(ip);
+        else this.loginFailures.set(ip, kept);
+      }
+      if (this.loginFailures.size >= MAX_RATE_LIMIT_BUCKETS) {
+        const firstKey = this.loginFailures.keys().next().value;
+        if (firstKey !== undefined) this.loginFailures.delete(firstKey);
+      }
+    }
+    const recent = (this.loginFailures.get(clientIp) ?? []).filter((ts) => ts > windowStart);
+    recent.push(nowMs);
+    this.loginFailures.set(clientIp, recent);
   }
 
   private isValidFeedBearer(req: IncomingMessage): boolean {
@@ -209,8 +289,12 @@ export class BridgeServer {
     const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
     if (secFetchSite === 'cross-site') return false;
     if (req.headers.origin !== undefined || req.headers.referer !== undefined) {
-      const expected = this.resolveOrigin(req);
-      return isAllowedAdminOrigin(req.headers, expected, this.deps.config.allowedOrigins);
+      const expectedAdmin = this.resolveAdminOrigin(req);
+      const expectedRequest = this.resolveFeedOrigin(req);
+      return (
+        isAllowedAdminOrigin(req.headers, expectedAdmin, this.deps.config.allowedOrigins) ||
+        isAllowedAdminOrigin(req.headers, expectedRequest, this.deps.config.allowedOrigins)
+      );
     }
     return true;
   }
@@ -222,7 +306,11 @@ export class BridgeServer {
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    const url = parseRequestUrl(req.url);
+    if (!url) {
+      sendJson(res, 400, { error: 'invalid_url' });
+      return;
+    }
     const pathname = url.pathname;
 
     // 1. Public liveness endpoint — zero private data.
@@ -339,7 +427,7 @@ export class BridgeServer {
       limit,
     });
     const syncState = this.deps.db.getSyncState();
-    const origin = this.resolveOrigin(req);
+    const origin = this.resolveFeedOrigin(req);
     const extraHeaders = this.authRequiredHeaders();
 
     const ctx = {
@@ -432,8 +520,26 @@ export class BridgeServer {
     method: string,
     pathname: string,
   ): Promise<void> {
-    // Login endpoint: validates ZHIHU_BRIDGE_ADMIN_TOKEN with constant-time compare.
+    // Login endpoint: validates ZHIHU_BRIDGE_ADMIN_TOKEN with constant-time compare
+    // and enforces a per-IP sliding-window rate limit.
     if (method === 'POST' && pathname === '/auth/login') {
+      const nowMs = this.now();
+      const clientIp = resolveClientIp(
+        req.headers,
+        req.socket.remoteAddress,
+        this.deps.config.trustProxy,
+      );
+      const retryAfterSec = this.checkLoginRateLimit(clientIp, nowMs);
+      if (retryAfterSec > 0) {
+        sendJson(
+          res,
+          429,
+          { error: 'too_many_attempts', retryAfterSeconds: retryAfterSec },
+          { 'Retry-After': String(retryAfterSec) },
+        );
+        return;
+      }
+
       let rawBody: string;
       try {
         rawBody = await readBody(req);
@@ -444,10 +550,11 @@ export class BridgeServer {
       const ct = String(req.headers['content-type'] ?? '');
       const token = parseLoginToken(ct, rawBody);
       if (!token || !safeTokenEqual(token, this.deps.config.adminToken)) {
+        this.recordLoginFailure(clientIp, nowMs);
         sendJson(res, 401, { error: 'unauthorized' });
         return;
       }
-      const nowMs = this.now();
+      this.loginFailures.delete(clientIp);
       this.deps.db.pruneExpiredAdminSessions(nowMs);
       const sessionToken = generateSessionToken();
       const tokenHash = hashSessionToken(sessionToken);
@@ -636,7 +743,12 @@ export class BridgeServer {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    const url = parseRequestUrl(req.url);
+    if (!url) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/auth/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();

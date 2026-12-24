@@ -19,6 +19,12 @@ Explicitly isolated from PocketAgent's root `pnpm-workspace.yaml`, root `pnpm-lo
 
 When Zhihu redirects to login, returns `401`/`403`, or shows a verification challenge, sync pauses immediately at the saved SQLite cursor (zero CAPTCHA bypass or `x-zse-96` reverse-engineering) and sets `X-Bridge-Auth-Required: 1` on `/status` and `/feeds/*`.
 
+## Wire & Origin Contracts
+
+- **Relative `/media/<key>` URLs:** Normalized `content_html` rewrites allowed Zhihu images (`*.zhimg.com` / `zhihu.com`) to relative `/media/<key>` paths. Consumers (such as PocketAgent's image downloader in PA-342) resolve `/media/<key>` against the feed URL's origin (`new URL('/media/<key>', feedUrl)`), keeping media requests same-origin so the encrypted Bearer token is forwarded safely without leaking across origins.
+- **Same-origin feed pagination (`next_url`):** `feed_url`, JSON Feed `next_url`, and RSS `<atom:link rel="next">` are always derived from the incoming feed request's own origin (never from `ZHIHU_BRIDGE_PUBLIC_URL`). This ensures container-to-container callers on `http://zhihu-bridge:8090` stay on `http://zhihu-bridge:8090` across all pages even when `ZHIHU_BRIDGE_PUBLIC_URL` is configured for human `/auth` access behind a TLS reverse proxy.
+- **`ZHIHU_BRIDGE_PUBLIC_URL` scope:** Used strictly for human-facing `/auth` origin/CSRF validation behind a reverse proxy.
+
 ## Development
 
 ```bash

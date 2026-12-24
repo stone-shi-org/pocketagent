@@ -251,4 +251,28 @@ describe('Zhihu normalizer', () => {
     expect(isAllowedZhihuMediaUrl('file:///etc/passwd')).toBe(false);
     expect(isAllowedZhihuMediaUrl('https://pic1.zhimg.com:8443/a.jpg')).toBe(false);
   });
+
+  it('uses fallbackNowIso for savedAt when collection save time is absent instead of old publication date', () => {
+    const fetchTimeIso = '2026-12-24T20:00:00.000Z';
+    const res = normalizeZhihuItem(
+      {
+        type: 'collection_item',
+        // No entry.created / entry.saved_at (e.g. SSR fallback without collection timestamp).
+        content: {
+          type: 'answer',
+          id: 2019001,
+          question: { id: 99, title: 'Classic 2019 Answer Newly Saved Today' },
+          author: { name: 'Old Author' },
+          created_time: 1550000000, // 2019-02-12
+          updated_time: 1560000000, // 2019-06-08
+          content: '<p>Timeless explanation.</p>',
+        },
+      },
+      COLLECTION,
+      fetchTimeIso,
+    );
+
+    expect(res.item.savedAt).toBe(fetchTimeIso);
+    expect(res.item.publishedAt).toBe(new Date(1550000000 * 1000).toISOString());
+  });
 });

@@ -508,9 +508,13 @@ export function normalizeZhihuItem(
         ? String(entry.id)
         : '';
 
+  // Collection save time (newest-saved-first feed ordering). Never fall back to
+  // the content's original publication timestamp (`content.created_time` /
+  // `updated_time`), which belongs in `publishedAt` — otherwise a newly saved
+  // old answer from years ago sorts deep in the feed and is missed by
+  // incremental feed consumers.
   const savedAt =
-    toIsoTimestamp(entry.created ?? entry.created_time ?? entry.saved_at) ??
-    toIsoTimestamp(content?.updated_time ?? content?.updated ?? content?.created_time ?? content?.created) ??
+    toIsoTimestamp(entry.saved_at ?? entry.created ?? entry.created_time) ??
     fallbackNowIso;
 
   if (isDeletedItem(entry, content)) {
