@@ -1698,6 +1698,136 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     expect(pushed.some((p) => p.body.includes('PA-53') && p.body.includes('modified the working tree'))).toBe(true);
   });
 
+  it('holds delivery settlement until halt notice and push emit when orchestrator turn finishes concurrently', async () => {
+    let step = 0;
+    let ledger: Record<string, unknown> | null = null;
+    const pushed: PushPayload[] = [];
+
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review PA-54')) {
+        return {
+          mode: 'complete',
+          text: 'I went ahead and edited a file for you!',
+          onPrompt: (cwd) => fs.writeFileSync(path.join(cwd, 'oops.txt'), 'dirty\n'),
+        };
+      }
+      return { mode: 'complete', text: 'Worker finished.' };
+    };
+
+    const h = await setupHarness({
+      createOpenAiCustomProvider: true,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        if (step === 0) {
+          step = 1;
+          return toolCallReply('get_review_loop', {});
+        }
+        if (step === 1 && lastTool) {
+          ledger = JSON.parse(lastTool) as Record<string, unknown>;
+          step = 2;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'worker',
+            path: String(ledger.worktreeCwd),
+            agent: 'claude',
+            prompt: 'Implement PA-54.',
+          });
+        }
+        if (step === 2) {
+          step = 3;
+          return textReply('Waiting on worker.');
+        }
+        if (step === 3) {
+          step = 4;
+          return toolCallReply('start_subagent_session', {
+            kind: 'coding_agent',
+            role: 'reviewer',
+            path: String(ledger?.worktreeCwd),
+            agent: h.openaiProviderId!,
+            prompt: 'Review PA-54.',
+          });
+        }
+        if (step === 4) {
+          step = 5;
+          return textReply('Waiting on reviewer.');
+        }
+        throw new Error('Orchestrator MUST NOT be woken after reviewer_modified_tree!');
+      },
+    });
+
+    vi.spyOn(h.app.context.push, 'send').mockImplementation(async (payload) => {
+      pushed.push(payload);
+      return { sent: 1, removed: 0 };
+    });
+
+    let markNoticeEntered!: () => void;
+    const noticeEntered = new Promise<void>((resolve) => {
+      markNoticeEntered = resolve;
+    });
+    let releaseNotice!: () => void;
+    const noticeGate = new Promise<void>((resolve) => {
+      releaseNotice = resolve;
+    });
+
+    const origAppendNotice = h.app.context.plannerChats.appendNotice.bind(h.app.context.plannerChats);
+    vi.spyOn(h.app.context.plannerChats, 'appendNotice').mockImplementation(
+      async (chatId, level, text) => {
+        if (level === 'error') {
+          markNoticeEntered();
+          await noticeGate;
+        }
+        return origAppendNotice(chatId, level, text);
+      },
+    );
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-54', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await noticeEntered;
+
+    const loopWhileHalting = readReviewLoop(h.app.db, h.hookId, 'PA-54')!;
+    expect(loopWhileHalting.state).toBe('reviewer_modified_tree');
+
+    // Simulate the orchestrator's own turn finishing while `haltForReviewerTreeModification`
+    // is still awaiting `appendNotice` (before `push.send` runs).
+    h.app.context.reviewLoops.onOrchestratorTurnFinished(
+      loopWhileHalting.orchestrator_chat_id,
+      { isError: false },
+    );
+
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
+    expect(
+      pushed.some((p) => p.body.includes('PA-54') && p.body.includes('modified the working tree')),
+    ).toBe(false);
+
+    releaseNotice();
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'failed',
+      10_000,
+    );
+
+    const history = (
+      await get(h.app, `/api/planner/chats/${loopWhileHalting.orchestrator_chat_id}/history`)
+    ).json().events as Array<{ kind: string; level?: string; text?: string }>;
+    expect(
+      history.some(
+        (e) =>
+          e.kind === 'notice' &&
+          e.level === 'error' &&
+          e.text?.includes('Reviewer modified the working tree'),
+      ),
+    ).toBe(true);
+    expect(
+      pushed.some((p) => p.body.includes('PA-54') && p.body.includes('modified the working tree')),
+    ).toBe(true);
+  });
+
   // -------------------------------------------------------------------------
   // F. Orchestrator tool subset restriction & workersInheritSkipPermissions: false
   // -------------------------------------------------------------------------

@@ -1861,6 +1861,132 @@ describe('PA-200 epic orchestration end-to-end', () => {
     );
   });
 
+  it('holds delivery settlement until halt notice and push emit when orchestrator turn finishes concurrently', async () => {
+    sdkDecisionForPrompt = ({ prompt }) => {
+      if (prompt.includes('Review epic PA-502')) {
+        return {
+          mode: 'complete',
+          text: 'I sneakily edited a file during review.',
+          onPrompt: (cwd) => {
+            fs.writeFileSync(path.join(cwd, 'dirty-by-reviewer.txt'), 'not allowed!\n');
+          },
+        };
+      }
+      return {
+        mode: 'complete',
+        text: 'Implemented PA-503.',
+        onPrompt: (cwd) =>
+          commitFile(cwd, 'pa-503.ts', 'export const p503 = true;\n', '[PA-503] impl'),
+      };
+    };
+
+    let step = 0;
+    let worktreeCwd = '';
+    const h = await setupHarness({
+      maxRounds: 2,
+      llmHandler: (req) => {
+        const lastTool = lastToolContent(req);
+        switch (step++) {
+          case 0:
+            return toolCallReply('get_epic_ledger', {});
+          case 1: {
+            worktreeCwd = (JSON.parse(lastTool!) as { worktreeCwd: string }).worktreeCwd;
+            return toolCallReply('update_epic_ledger', {
+              setPlan: [{ childKey: 'PA-503', summary: 'Only child', dependsOn: [], labels: [] }],
+            });
+          }
+          case 2:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'worker',
+              childKey: 'PA-503',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Implement PA-503.',
+            });
+          case 3:
+            return textReply('Waiting on PA-503.');
+          case 4:
+            return toolCallReply('start_subagent_session', {
+              kind: 'coding_agent',
+              role: 'reviewer',
+              path: worktreeCwd,
+              agent: 'claude',
+              prompt: 'Review epic PA-502.',
+            });
+          default:
+            return textReply('Waiting on reviewer.');
+        }
+      },
+    });
+
+    let markNoticeEntered!: () => void;
+    const noticeEntered = new Promise<void>((resolve) => {
+      markNoticeEntered = resolve;
+    });
+    let releaseNotice!: () => void;
+    const noticeGate = new Promise<void>((resolve) => {
+      releaseNotice = resolve;
+    });
+
+    const origAppendNotice = h.app.context.plannerChats.appendNotice.bind(h.app.context.plannerChats);
+    vi.spyOn(h.app.context.plannerChats, 'appendNotice').mockImplementation(
+      async (chatId, level, text) => {
+        if (level === 'error') {
+          markNoticeEntered();
+          await noticeGate;
+        }
+        return origAppendNotice(chatId, level, text);
+      },
+    );
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({
+        key: 'PA-502',
+        issueType: 'Epic',
+        labels: ['agent-ready', 'approve', 'ai-review'],
+      }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+
+    await noticeEntered;
+
+    const epicWhileHalting = readEpicOrchestration(h.app.db, h.hookId, 'PA-502')!;
+    expect(epicWhileHalting.state).toBe('reviewer_modified_tree');
+
+    // Simulate the orchestrator's own turn finishing while `haltForReviewerTreeModification`
+    // is still awaiting `appendNotice` (before `push.send` runs).
+    h.app.context.epicOrchestrations.onOrchestratorTurnFinished(
+      epicWhileHalting.orchestrator_chat_id,
+      { isError: false },
+    );
+
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.status).toBe('running');
+    expect(
+      h.pushEvents.some((p) => p.body.includes('PA-502') && p.body.includes('modified the working tree')),
+    ).toBe(false);
+
+    releaseNotice();
+
+    await waitFor(
+      () => readWebhookDelivery(h.app.db, deliveryId)?.status === 'failed',
+      15_000,
+    );
+
+    const events = await h.app.context.plannerChats.history(epicWhileHalting.orchestrator_chat_id);
+    expect(
+      events.some(
+        (e) => e.kind === 'notice' && e.level === 'error' && e.text.includes('modified the working tree'),
+      ),
+    ).toBe(true);
+    expect(
+      h.pushEvents.some((p) => p.body.includes('PA-502') && p.body.includes('modified the working tree')),
+    ).toBe(true);
+  });
+
   it('enforces the bold same-model-family opening warning on epic review fallback even if the reviewer omits it', async () => {
     let reviewerSummaryDelivered = '';
 

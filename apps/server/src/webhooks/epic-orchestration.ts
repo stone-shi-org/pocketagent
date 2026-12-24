@@ -977,7 +977,7 @@ export class EpicOrchestrationService {
     string,
     { prevBaseCommit: string | null; children: EpicOrchestrationChildRow[] }
   >();
-  /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
+  /** Deliveries waiting on async settlement side-effects (notices/pushes) before calling `deliverySettler`. */
   private readonly settlingDeliveryIds = new Set<string>();
   /**
    * Human Jira updates arriving while another qualifying delivery holds the
@@ -3427,44 +3427,52 @@ export class EpicOrchestrationService {
     reason: string,
     now: number,
   ): Promise<void> {
-    updateEpicOrchestration(this.db, epic.id, {
-      state: 'reviewer_modified_tree',
-      error: reason,
-      active_child_key: null,
-      reviewer_baseline_head: null,
-      reviewer_baseline_status: null,
-      reviewer_baseline_refs: null,
-      updated_at: now,
-      finished_at: now,
-    });
-    markEpicEchoKeysSettled(this.db, epic.id, now);
-    deleteSubagentWatchesForParent(this.db, epic.orchestrator_chat_id);
-    deletePlannerMailboxForChat(this.db, epic.orchestrator_chat_id);
+    // Hold `settlingDeliveryIds` across the async `appendNotice` write so an
+    // orchestrator turn finishing concurrently cannot race ahead and settle the
+    // delivery before the error notice and push notification are emitted.
+    if (epic.delivery_id) this.settlingDeliveryIds.add(epic.delivery_id);
+    try {
+      updateEpicOrchestration(this.db, epic.id, {
+        state: 'reviewer_modified_tree',
+        error: reason,
+        active_child_key: null,
+        reviewer_baseline_head: null,
+        reviewer_baseline_status: null,
+        reviewer_baseline_refs: null,
+        updated_at: now,
+        finished_at: now,
+      });
+      markEpicEchoKeysSettled(this.db, epic.id, now);
+      deleteSubagentWatchesForParent(this.db, epic.orchestrator_chat_id);
+      deletePlannerMailboxForChat(this.db, epic.orchestrator_chat_id);
 
-    this.deps.logger?.warn(
-      {
-        epicOrchestrationId: epic.id,
-        epicKey: epic.epic_key,
-        orchestratorChatId: epic.orchestrator_chat_id,
-        reviewerSessionId: epic.reviewer_session_id,
-        worktreeCwd: epic.worktree_cwd,
-        reason,
-      },
-      'epic orchestration halted: reviewer modified working tree',
-    );
+      this.deps.logger?.warn(
+        {
+          epicOrchestrationId: epic.id,
+          epicKey: epic.epic_key,
+          orchestratorChatId: epic.orchestrator_chat_id,
+          reviewerSessionId: epic.reviewer_session_id,
+          worktreeCwd: epic.worktree_cwd,
+          reason,
+        },
+        'epic orchestration halted: reviewer modified working tree',
+      );
 
-    await this.deps.plannerChats
-      .appendNotice(epic.orchestrator_chat_id, 'error', reason)
-      .catch(() => undefined);
+      await this.deps.plannerChats
+        .appendNotice(epic.orchestrator_chat_id, 'error', reason)
+        .catch(() => undefined);
 
-    void this.deps.push
-      .send({
-        title: 'PocketAgent — epic orchestration stopped',
-        body: `${epic.epic_key}: reviewer modified the working tree; epic orchestration halted.`,
-        url: `/#/planner/${encodeURIComponent(epic.orchestrator_chat_id)}`,
-        tag: `epic-orchestration-modified-${epic.id}`,
-      })
-      .catch(() => undefined);
+      void this.deps.push
+        .send({
+          title: 'PocketAgent — epic orchestration stopped',
+          body: `${epic.epic_key}: reviewer modified the working tree; epic orchestration halted.`,
+          url: `/#/planner/${encodeURIComponent(epic.orchestrator_chat_id)}`,
+          tag: `epic-orchestration-modified-${epic.id}`,
+        })
+        .catch(() => undefined);
+    } finally {
+      if (epic.delivery_id) this.settlingDeliveryIds.delete(epic.delivery_id);
+    }
 
     if (epic.delivery_id) {
       this.deliverySettler?.(epic.delivery_id, epic.webhook_id, 'failed', reason);

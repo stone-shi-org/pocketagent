@@ -865,7 +865,7 @@ export class ReviewLoopService {
    * while the claim holder itself is excluded from its own overlap check.
    */
   private readonly claimingKeys = new Map<string, string>();
-  /** Deliveries waiting on a final warning notice write before calling `deliverySettler`. */
+  /** Deliveries waiting on async settlement side-effects (notices/pushes/label cleanup) before calling `deliverySettler`. */
   private readonly settlingDeliveryIds = new Set<string>();
   /**
    * Human Jira updates arriving while a qualifying delivery holds a synchronous
@@ -2291,44 +2291,52 @@ export class ReviewLoopService {
     reason: string,
     now: number,
   ): Promise<void> {
-    updateReviewLoop(this.db, loop.id, {
-      state: 'reviewer_modified_tree',
-      error: reason,
-      reviewer_baseline_head: null,
-      reviewer_baseline_status: null,
-      reviewer_baseline_refs: null,
-      updated_at: now,
-      finished_at: now,
-    });
-    this.onReviewerTreeReleased?.();
-    deleteSubagentWatchesForParent(this.db, loop.orchestrator_chat_id);
-    deletePlannerMailboxForChat(this.db, loop.orchestrator_chat_id);
+    // Hold `settlingDeliveryIds` across the async `appendNotice` write so an
+    // orchestrator turn finishing concurrently cannot race ahead and settle the
+    // delivery before the error notice and push notification are emitted.
+    if (loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
+    try {
+      updateReviewLoop(this.db, loop.id, {
+        state: 'reviewer_modified_tree',
+        error: reason,
+        reviewer_baseline_head: null,
+        reviewer_baseline_status: null,
+        reviewer_baseline_refs: null,
+        updated_at: now,
+        finished_at: now,
+      });
+      this.onReviewerTreeReleased?.();
+      deleteSubagentWatchesForParent(this.db, loop.orchestrator_chat_id);
+      deletePlannerMailboxForChat(this.db, loop.orchestrator_chat_id);
 
-    this.deps.logger?.warn(
-      {
-        loopId: loop.id,
-        issueKey: loop.issue_key,
-        orchestratorChatId: loop.orchestrator_chat_id,
-        reviewerSessionId: loop.reviewer_session_id,
-        worktreeCwd: loop.worktree_cwd,
-        reason,
-      },
-      'review loop halted: reviewer modified working tree',
-    );
+      this.deps.logger?.warn(
+        {
+          loopId: loop.id,
+          issueKey: loop.issue_key,
+          orchestratorChatId: loop.orchestrator_chat_id,
+          reviewerSessionId: loop.reviewer_session_id,
+          worktreeCwd: loop.worktree_cwd,
+          reason,
+        },
+        'review loop halted: reviewer modified working tree',
+      );
 
-    await this.deps.plannerChats
-      .appendNotice(loop.orchestrator_chat_id, 'error', reason)
-      .catch(() => undefined);
+      await this.deps.plannerChats
+        .appendNotice(loop.orchestrator_chat_id, 'error', reason)
+        .catch(() => undefined);
 
-    // Privacy-safe push: issue key + status + deep link only, never diff contents.
-    void this.deps.push
-      .send({
-        title: 'PocketAgent — review loop stopped',
-        body: `${loop.issue_key}: reviewer modified the working tree; loop halted.`,
-        url: `/#/planner/${encodeURIComponent(loop.orchestrator_chat_id)}`,
-        tag: `review-loop-modified-${loop.id}`,
-      })
-      .catch(() => undefined);
+      // Privacy-safe push: issue key + status + deep link only, never diff contents.
+      void this.deps.push
+        .send({
+          title: 'PocketAgent — review loop stopped',
+          body: `${loop.issue_key}: reviewer modified the working tree; loop halted.`,
+          url: `/#/planner/${encodeURIComponent(loop.orchestrator_chat_id)}`,
+          tag: `review-loop-modified-${loop.id}`,
+        })
+        .catch(() => undefined);
+    } finally {
+      if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
+    }
 
     if (loop.delivery_id) {
       this.deliverySettler?.(loop.delivery_id, loop.webhook_id, 'failed', reason);
@@ -2412,57 +2420,60 @@ export class ReviewLoopService {
     // one: the delivery stays open (and inside PA-197's echo window) until it
     // is done, so the bot's own label change cannot re-trigger a run.
     const needsLabelRemoval = jiraEnabled && loop.jira_removed_agent_ready !== 1;
-    if (needsLabelRemoval && loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
+    if (loop.delivery_id) this.settlingDeliveryIds.add(loop.delivery_id);
 
     const finish = async (): Promise<void> => {
-      let serverRemoved = false;
-      if (needsLabelRemoval) {
-        serverRemoved = await this.removeAgentReadyLabel(loop.id, chatId).catch((err) => {
-          this.deps.logger?.warn(
-            { err, loopId: loop.id, issueKey: loop.issue_key },
-            'server-side agent-ready removal failed',
-          );
-          return false;
-        });
-      }
-
       let warningReason: string | null = null;
-      if (jiraEnabled) {
-        const missing: string[] = [];
-        if (loop.jira_transitioned_in_review !== 1) {
-          missing.push(`${loop.issue_key} was not transitioned to In Review`);
+      try {
+        let serverRemoved = false;
+        if (needsLabelRemoval) {
+          serverRemoved = await this.removeAgentReadyLabel(loop.id, chatId).catch((err) => {
+            this.deps.logger?.warn(
+              { err, loopId: loop.id, issueKey: loop.issue_key },
+              'server-side agent-ready removal failed',
+            );
+            return false;
+          });
         }
-        if (needsLabelRemoval && !serverRemoved) {
-          missing.push('the agent-ready label was not removed');
-        }
-        if (missing.length > 0) {
-          warningReason = `Review loop finished (${finalState}) without completing Jira handoff: ${missing.join('; ')}.`;
-          this.deps.logger?.warn(
-            { loopId: loop.id, issueKey: loop.issue_key, chatId, warningReason },
-            'review loop settled without completing Jira finalization',
-          );
-        }
-      }
 
-      if (serverRemoved) {
-        // Visible, not silent: the model did not do it, so say who did.
-        await this.deps.plannerChats
-          .appendNotice(
-            chatId,
-            'info',
-            `The server removed the agent-ready label from ${loop.issue_key} because the orchestrator did not. Re-add it to start a fresh loop.`,
-          )
-          .catch(() => undefined);
-      }
+        if (jiraEnabled) {
+          const missing: string[] = [];
+          if (loop.jira_transitioned_in_review !== 1) {
+            missing.push(`${loop.issue_key} was not transitioned to In Review`);
+          }
+          if (needsLabelRemoval && !serverRemoved) {
+            missing.push('the agent-ready label was not removed');
+          }
+          if (missing.length > 0) {
+            warningReason = `Review loop finished (${finalState}) without completing Jira handoff: ${missing.join('; ')}.`;
+            this.deps.logger?.warn(
+              { loopId: loop.id, issueKey: loop.issue_key, chatId, warningReason },
+              'review loop settled without completing Jira finalization',
+            );
+          }
+        }
 
-      if (warningReason) {
-        // Persist the transcript warning notice before settling the delivery so
-        // clients/tests observing settlement always see the notice in chat history.
-        await this.deps.plannerChats
-          .appendNotice(chatId, 'warn', warningReason)
-          .catch(() => undefined);
+        if (serverRemoved) {
+          // Visible, not silent: the model did not do it, so say who did.
+          await this.deps.plannerChats
+            .appendNotice(
+              chatId,
+              'info',
+              `The server removed the agent-ready label from ${loop.issue_key} because the orchestrator did not. Re-add it to start a fresh loop.`,
+            )
+            .catch(() => undefined);
+        }
+
+        if (warningReason) {
+          // Persist the transcript warning notice before settling the delivery so
+          // clients/tests observing settlement always see the notice in chat history.
+          await this.deps.plannerChats
+            .appendNotice(chatId, 'warn', warningReason)
+            .catch(() => undefined);
+        }
+      } finally {
+        if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
       }
-      if (loop.delivery_id) this.settlingDeliveryIds.delete(loop.delivery_id);
       if (loop.delivery_id) {
         this.deliverySettler?.(
           loop.delivery_id,
