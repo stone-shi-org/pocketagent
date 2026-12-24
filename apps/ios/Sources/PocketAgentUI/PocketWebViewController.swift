@@ -474,9 +474,17 @@ public final class PocketWebViewController: UIViewController {
 
         case .setAuthenticated(let authenticated):
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
+            LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
 
         case .openNativeInkSheet(let request):
             presentNativeInkSheet(request)
+
+        case .syncLiveActivity(let request):
+            LiveActivityManager.shared.sync(request, profile: activeProfile)
+
+        case .endLiveActivity(let request):
+            LiveActivityManager.shared.end(request, profile: activeProfile)
         }
     }
 

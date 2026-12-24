@@ -15,6 +15,7 @@ export interface NativeCapabilities {
   readonly multiWindow: boolean;
   readonly audioSession: boolean;
   readonly pencilKit: boolean;
+  readonly liveActivities: boolean;
 }
 
 export type NativeNotifyKind = 'approval' | 'turn-complete' | 'idle' | 'info';
@@ -134,6 +135,39 @@ export interface NativeInkCancelledResult {
 
 export type NativeInkSheetResult = NativeInkDoneResult | NativeInkCancelledResult;
 
+export type NativeLiveActivityKind = 'agent' | 'ci';
+export type NativeLiveActivityPhase =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'idle'
+  | 'completed'
+  | 'passed'
+  | 'failed'
+  | 'cancelled'
+  | 'no_build';
+
+export interface NativeLiveActivitySyncPayload {
+  activityKind: NativeLiveActivityKind;
+  targetId: string;
+  hostId?: string;
+  /** Strictly on-device display label (never sent to APNs). */
+  displayTitle: string;
+  deepLinkHash: string;
+  phase: NativeLiveActivityPhase;
+  pendingApprovals?: number;
+  progressPct?: number | null;
+  startedAtEpochSec?: number | null;
+}
+
+export interface NativeLiveActivityEndPayload {
+  activityKind: NativeLiveActivityKind;
+  targetId: string;
+  hostId?: string;
+  phase?: NativeLiveActivityPhase;
+  immediate?: boolean;
+}
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -147,6 +181,10 @@ export interface PocketAgentNativeBridge {
   setAuthenticated?(authenticated: boolean): void;
   /** PA-336: Opt-in native PencilKit ink latency benchmark sheet (iPad only). */
   openNativeInkSheet?(options?: NativeInkSheetOptions): Promise<NativeInkSheetResult>;
+  /** PA-338: Start or update an on-device Live Activity (PaidRelease only). */
+  syncLiveActivity?(payload: NativeLiveActivitySyncPayload): void;
+  /** PA-338: End an active on-device Live Activity (PaidRelease only). */
+  endLiveActivity?(payload: NativeLiveActivityEndPayload): void;
 }
 
 declare global {
@@ -166,6 +204,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   multiWindow: false,
   audioSession: false,
   pencilKit: false,
+  liveActivities: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -262,6 +301,30 @@ export const nativeBridge = {
     } catch {
       return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
     }
+  },
+
+  syncLiveActivity(payload: NativeLiveActivitySyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.liveActivities ||
+      typeof bridge.syncLiveActivity !== 'function'
+    ) {
+      return;
+    }
+    safeCall(() => bridge.syncLiveActivity?.(payload));
+  },
+
+  endLiveActivity(payload: NativeLiveActivityEndPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.liveActivities ||
+      typeof bridge.endLiveActivity !== 'function'
+    ) {
+      return;
+    }
+    safeCall(() => bridge.endLiveActivity?.(payload));
   },
 
   onNativeKey(

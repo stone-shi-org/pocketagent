@@ -60,6 +60,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       multiWindow: true,
       audioSession: true,
       pencilKit: false,
+      liveActivities: false,
       ...caps,
     },
     setAudioActive,
@@ -102,6 +103,7 @@ describe('native-bridge (PA-335)', () => {
       multiWindow: false,
       audioSession: false,
       pencilKit: false,
+      liveActivities: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -435,5 +437,44 @@ describe('native-bridge (PA-335)', () => {
       reason: 'user',
     });
     expect(removeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Live Activity bridge methods strict no-ops when liveActivities capability is false (PA-338)', () => {
+    const syncSpy = vi.fn();
+    const endSpy = vi.fn();
+    const { bridge: disabled } = makeMockBridge({ liveActivities: false });
+    disabled.syncLiveActivity = syncSpy;
+    disabled.endLiveActivity = endSpy;
+    const { win: disabledWin } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = disabledWin;
+
+    nativeBridge.syncLiveActivity({
+      activityKind: 'agent',
+      targetId: 'sess-1',
+      displayTitle: 'Refactor',
+      deepLinkHash: '#/s/sess-1',
+      phase: 'running',
+    });
+    nativeBridge.endLiveActivity({ activityKind: 'agent', targetId: 'sess-1' });
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(endSpy).not.toHaveBeenCalled();
+
+    const { bridge: enabled } = makeMockBridge({ liveActivities: true });
+    enabled.syncLiveActivity = syncSpy;
+    enabled.endLiveActivity = endSpy;
+    const { win: enabledWin } = createFakeWindow(enabled);
+    (globalThis as unknown as { window: unknown }).window = enabledWin;
+
+    nativeBridge.syncLiveActivity({
+      activityKind: 'ci',
+      targetId: 'watch-1',
+      displayTitle: 'PA-PD-42',
+      deepLinkHash: '#/s/sess-1',
+      phase: 'running',
+      progressPct: 55,
+    });
+    nativeBridge.endLiveActivity({ activityKind: 'ci', targetId: 'watch-1', phase: 'passed' });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(endSpy).toHaveBeenCalledTimes(1);
   });
 });

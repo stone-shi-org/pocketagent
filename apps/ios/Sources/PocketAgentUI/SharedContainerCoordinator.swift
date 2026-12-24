@@ -1,0 +1,271 @@
+#if canImport(UIKit)
+import Foundation
+import PocketAgentCore
+import WebKit
+#if canImport(WidgetKit) && PAID_RELEASE
+import WidgetKit
+#endif
+
+/// `SessionCookieProvider` reading strictly matching PocketAgent session cookies
+/// from the main app's persistent `WKWebsiteDataStore.default().httpCookieStore`.
+public struct WebKitSessionCookieProvider: SessionCookieProvider, Sendable {
+    public init() {}
+
+    public func cookieHeader(for url: URL) async -> String? {
+        await fetchCookieHeader(for: url)
+    }
+
+    @MainActor
+    private func fetchCookieHeader(for url: URL) async -> String? {
+        let all = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        return NativePushCookieFilter.cookieHeader(from: all, for: url)
+    }
+}
+
+/// Coordinates mirroring non-secret `ServerProfile` metadata, Keychain session cookies,
+/// offline capture queue flushing, Share Sheet vault/host hints, and WidgetKit timelines
+/// between the main app and the `group.com.shifamily.pocketagent` App Group.
+///
+/// On `FreeDev` and SwiftPM/`xtool` builds, automatically resolves to the local sandbox
+/// fallback directory and leaves `SharedSessionKeychain` / `WidgetCenter` disabled.
+/// Never writes terminal logs, transcripts, chat titles, or secrets to the shared container.
+@MainActor
+public final class SharedContainerCoordinator: ObservableObject {
+    public static let shared = SharedContainerCoordinator()
+
+    public let container: ResolvedAppGroupContainer
+    public let serverSnapshotStore: SharedServerSnapshotStore
+    public let queueStore: OfflineCaptureQueueStore
+    public let widgetSnapshotStore: WidgetSummarySnapshotStore
+    public let hintsStore: SharedCaptureHintsStore
+
+    @Published public private(set) var pendingCaptureCount: Int = 0
+    @Published public private(set) var failedCaptureCount: Int = 0
+    @Published public private(set) var isFlushingCaptures = false
+    @Published public private(set) var lastFlushMessage: String?
+
+    private let session: URLSession
+    private let webKitCookies: WebKitSessionCookieProvider
+    private let sharedKeychain: SharedSessionKeychain
+    private var lastHintsRefresh: [UUID: Date] = [:]
+
+    public init(
+        container: ResolvedAppGroupContainer = AppGroupContainerResolver.resolve(),
+        session: URLSession = .shared,
+        sharedKeychain: SharedSessionKeychain = .shared
+    ) {
+        self.container = container
+        self.serverSnapshotStore = SharedServerSnapshotStore(paths: container.paths)
+        self.queueStore = OfflineCaptureQueueStore(paths: container.paths)
+        self.widgetSnapshotStore = WidgetSummarySnapshotStore(paths: container.paths)
+        self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
+        self.session = session
+        self.webKitCookies = WebKitSessionCookieProvider()
+        self.sharedKeychain = sharedKeychain
+        _ = queueStore.recoverInterruptedUploads()
+        _ = queueStore.pruneOrphanedAttachmentFiles()
+        refreshPendingCounts()
+    }
+
+    public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
+        let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        try? serverSnapshotStore.save(snapshot)
+        if profiles.isEmpty {
+            widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
+            sharedKeychain.deleteAll()
+        }
+        reloadWidgets()
+    }
+
+    public func setAuthenticated(_ authenticated: Bool, for profile: ServerProfile?) {
+        guard let profile else { return }
+        if authenticated {
+            Task { @MainActor in
+                await syncSessionCookie(for: profile)
+                await refreshCaptureHints(for: profile, force: false)
+                await refreshWidgetSummary(for: profile)
+                await flushCaptureQueue(for: profile)
+            }
+        } else {
+            if let origin = profile.origin {
+                sharedKeychain.delete(for: origin)
+            }
+            widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unauthenticated(profile: profile))
+            reloadWidgets()
+        }
+    }
+
+    public func syncSessionCookie(for profile: ServerProfile) async {
+        guard AppGroupConfig.isPaidRelease,
+              let url = profile.url,
+              let origin = profile.origin else {
+            return
+        }
+        let all = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let matched = NativePushCookieFilter.matchingSessionCookies(from: all, for: url)
+        guard !matched.isEmpty,
+              let header = HTTPCookie.requestHeaderFields(with: matched)["Cookie"] else {
+            sharedKeychain.delete(for: origin)
+            return
+        }
+        let earliestExpiry = matched.compactMap(\.expiresDate).min()
+        sharedKeychain.save(cookieHeader: header, for: origin, expiresAt: earliestExpiry)
+    }
+
+    public func clearSessionCookie(for profile: ServerProfile) {
+        if let origin = profile.origin {
+            sharedKeychain.delete(for: origin)
+        }
+    }
+
+    public func handleServerDeleted(_ profile: ServerProfile) {
+        clearSessionCookie(for: profile)
+        queueStore.removeAll(forProfileID: profile.id)
+        hintsStore.remove(forProfileID: profile.id)
+        lastHintsRefresh.removeValue(forKey: profile.id)
+        if widgetSnapshotStore.load()?.profileID == profile.id {
+            widgetSnapshotStore.clear()
+        }
+        refreshPendingCounts()
+        reloadWidgets()
+    }
+
+    public func refreshPendingCounts() {
+        let items = queueStore.allItems()
+        pendingCaptureCount = items.filter { $0.status != .failedPermanent }.count
+        failedCaptureCount = items.filter { $0.status == .failedPermanent }.count
+    }
+
+    public func flushCaptureQueue(for profile: ServerProfile?, forceRetry: Bool = false) async {
+        guard let profile, !isFlushingCaptures else {
+            refreshPendingCounts()
+            return
+        }
+        if forceRetry {
+            for item in queueStore.items(forProfileID: profile.id) where item.status != .uploading {
+                _ = queueStore.resetForImmediateRetry(id: item.id)
+            }
+        }
+        guard !queueStore.dueItems(forProfileID: profile.id).isEmpty else {
+            refreshPendingCounts()
+            return
+        }
+        isFlushingCaptures = true
+        defer {
+            isFlushingCaptures = false
+            refreshPendingCounts()
+        }
+
+        let transport = URLSessionCaptureTransport(session: session, cookieProvider: webKitCookies)
+        let flusher = CaptureQueueFlusher(store: queueStore, transport: transport)
+        let report = await flusher.flush(for: profile)
+
+        let delivered = report.succeeded + report.deduplicated
+        if report.pausedForAuth {
+            lastFlushMessage = "Sign in to sync \(report.remainingPending) queued capture(s)."
+        } else if delivered > 0 && report.remainingPending == 0 && report.permanentFailed == 0 {
+            lastFlushMessage = "Synced \(delivered) queued capture\(delivered == 1 ? "" : "s")."
+        } else if delivered > 0 {
+            lastFlushMessage = "Synced \(delivered); \(report.remainingPending) pending."
+        } else if report.permanentFailed > 0 {
+            lastFlushMessage = "\(report.permanentFailed) capture(s) could not be sent."
+        } else if report.retryScheduled > 0 {
+            lastFlushMessage = "Server unreachable — will retry \(report.remainingPending) item(s)."
+        }
+    }
+
+    public func discardFailedCaptures(for profileID: UUID?) {
+        for item in queueStore.allItems() where item.status == .failedPermanent {
+            if let profileID, item.profileID != profileID { continue }
+            queueStore.remove(id: item.id)
+        }
+        refreshPendingCounts()
+    }
+
+    public func refreshWidgetSummary(for profile: ServerProfile?) async {
+        guard let profile else {
+            widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
+            reloadWidgets()
+            return
+        }
+        let client = WidgetSummaryClient(session: session, cookieProvider: webKitCookies)
+        let previous = widgetSnapshotStore.load()
+        let snapshot = await client.fetchSummary(for: profile, previous: previous)
+        widgetSnapshotStore.saveSafely(snapshot)
+        reloadWidgets()
+    }
+
+    /// Caches only non-secret Hub host `{id, label, isDefault}` and Notes vault `{id, name}`
+    /// metadata so the Share Sheet works cleanly offline.
+    public func refreshCaptureHints(for profile: ServerProfile, force: Bool = false) async {
+        if !force, let last = lastHintsRefresh[profile.id], Date().timeIntervalSince(last) < 120 {
+            return
+        }
+        guard let baseURL = profile.url,
+              let cookieHeader = await webKitCookies.cookieHeader(for: baseURL),
+              !cookieHeader.isEmpty else {
+            return
+        }
+
+        var hints = hintsStore.load(forProfileID: profile.id) ?? SharedCaptureHints(profileID: profile.id)
+        var didUpdate = false
+
+        if profile.kind == .hub,
+           let hostsReq = CaptureRequestBuilder.listHubHostsRequest(baseURLString: profile.urlString, cookieHeader: cookieHeader),
+           let (data, resp) = try? await session.data(for: hostsReq),
+           let http = resp as? HTTPURLResponse,
+           (200...299).contains(http.statusCode) {
+            struct HostsEnvelope: Decodable {
+                let hosts: [SharedHostHint]
+            }
+            if let parsed = try? JSONDecoder().decode(HostsEnvelope.self, from: data) {
+                hints.hosts = parsed.hosts.filter(\.enabled)
+                didUpdate = true
+            }
+        } else if profile.kind == .standalone {
+            hints.hosts = []
+        }
+
+        let targetHostID = hints.lastHostID ?? hints.hosts.first(where: \.isDefault)?.id ?? hints.hosts.first?.id
+        let hostForVaults = profile.kind == .hub ? targetHostID : nil
+        if let vaultsReq = CaptureRequestBuilder.listVaultsRequest(
+            baseURLString: profile.urlString,
+            hostID: hostForVaults,
+            cookieHeader: cookieHeader
+        ),
+           let (data, resp) = try? await session.data(for: vaultsReq),
+           let http = resp as? HTTPURLResponse,
+           (200...299).contains(http.statusCode) {
+            struct VaultsEnvelope: Decodable {
+                let vaults: [SharedVaultHint]
+            }
+            if let parsed = try? JSONDecoder().decode(VaultsEnvelope.self, from: data) {
+                let key = hostForVaults ?? SharedCaptureHints.defaultHostKey
+                hints.vaultsByHost[key] = parsed.vaults
+                if hostForVaults == nil {
+                    hints.vaultsByHost[SharedCaptureHints.defaultHostKey] = parsed.vaults
+                }
+                didUpdate = true
+            }
+        }
+
+        if didUpdate {
+            hints.updatedAt = Date()
+            try? hintsStore.save(hints)
+            lastHintsRefresh[profile.id] = Date()
+        }
+    }
+
+    public func reloadWidgets() {
+        #if canImport(WidgetKit) && PAID_RELEASE
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+    }
+}
+
+private extension WidgetSummarySnapshotStore {
+    func saveSafely(_ snapshot: WidgetSummarySnapshot) {
+        try? save(snapshot)
+    }
+}
+#endif

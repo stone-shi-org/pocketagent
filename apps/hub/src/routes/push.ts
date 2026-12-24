@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import {
+  NativeLiveActivityRegisterBody,
+  NativeLiveActivityUnregisterBody,
   NativePushRegisterBody,
   NativePushUnregisterBody,
   SubscribePushBody,
@@ -121,6 +123,93 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
           tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
         },
         'hub native push device unregistered',
+      );
+      return reply.header('cache-control', 'no-store').send({ ok: true });
+    },
+  );
+
+  /**
+   * PA-338: Register an iOS/iPadOS ActivityKit push-to-update token on the Hub.
+   *
+   * Requires an authenticated Hub browser cookie session; never proxied to
+   * backends and refused for `phm_` MCP tokens and unauthenticated callers.
+   */
+  app.post(
+    '/api/push/native/live-activity/register',
+    {
+      bodyLimit: 8192,
+      config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      const session = request.hubSession;
+      if (!session || request.hubMcpPrincipal) {
+        return reply.code(403).send({
+          error: {
+            code: 'cookie_session_required',
+            message: 'Live Activity push registration requires an authenticated Hub session.',
+          },
+        });
+      }
+      const parsed = NativeLiveActivityRegisterBody.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid Live Activity registration.',
+          },
+        });
+      }
+      nativePush.registerLiveActivity(parsed.data, {
+        sessionPublicId: sessionPublicId(session.id),
+      });
+      request.log.info(
+        {
+          platform: parsed.data.platform,
+          activityKind: parsed.data.activityKind,
+          environment: parsed.data.environment,
+          bundleId: parsed.data.bundleId,
+          tokenPrefix: deviceTokenPrefix(parsed.data.pushToken),
+          hasRelayUrl: Boolean(parsed.data.relayUrl),
+        },
+        'hub native live activity push token registered',
+      );
+      return reply.header('cache-control', 'no-store').send({ ok: true });
+    },
+  );
+
+  /** PA-338: Unregister an iOS/iPadOS ActivityKit push-to-update token on the Hub. */
+  app.post(
+    '/api/push/native/live-activity/unregister',
+    {
+      bodyLimit: 4096,
+      config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      const session = request.hubSession;
+      if (!session || request.hubMcpPrincipal) {
+        return reply.code(403).send({
+          error: {
+            code: 'cookie_session_required',
+            message: 'Live Activity push registration requires an authenticated Hub session.',
+          },
+        });
+      }
+      const parsed = NativeLiveActivityUnregisterBody.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid Live Activity unregister request.',
+          },
+        });
+      }
+      nativePush.unregisterLiveActivity(parsed.data.platform, parsed.data.pushToken);
+      request.log.info(
+        {
+          platform: parsed.data.platform,
+          tokenPrefix: deviceTokenPrefix(parsed.data.pushToken),
+        },
+        'hub native live activity push token unregistered',
       );
       return reply.header('cache-control', 'no-store').send({ ok: true });
     },

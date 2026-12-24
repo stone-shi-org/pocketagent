@@ -102,6 +102,13 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   must never be committed or bundled in images; `FreeDev` stays free of paid entitlements (`aps-environment` lives only
   in `Resources/PocketAgent-PaidRelease.entitlements`).
 - Never call `dev_ship` or pass `accept_risk`. Releases and real-device installs are built on Apple hardware via Xcode.
+- Share Sheet, widgets, Live Activities & TestFlight (PA-338): `PocketAgentPaid` (scheme/target in `project.yml`,
+  `PaidRelease` only) embeds `com.shifamily.pocketagent.share` and `com.shifamily.pocketagent.widgets` sharing App Group
+  `group.com.shifamily.pocketagent` and Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`.
+  Never write terminal logs, transcripts, chat titles, or secrets to the App Group; secrets (mirrored session cookies)
+  belong strictly in the Keychain access group and are cleared on logout/server delete. Live Activity push-to-update
+  uses `POST /api/push/native/live-activity/{register,unregister}` (same cookie/Hub-only auth, generic payloads only).
+  Use `apps/ios/scripts/archive-testflight.sh` on macOS (`mbp`) only; never commit Team IDs or `.p8` keys.
 
 ## Architecture
 

@@ -5,6 +5,7 @@ import {
   type AgentBuildWatch,
   type AgentEvent,
   type CiBuildRun,
+  type CiBuildState,
   type SendCiFailureResponse,
   type TestCiConnectionResponse,
 } from '@pocketagent/protocol';
@@ -81,6 +82,15 @@ export interface CiBuildWatchServiceOptions {
   promptQueue: PromptQueueService;
   plannerChats: PlannerChatService;
   push: PushService;
+  /** PA-338: optional hook for watch state transitions (e.g. Live Activity push-to-update). */
+  onWatchStateChange?: (event: {
+    watchId: string;
+    prevState: CiBuildState;
+    nextState: CiBuildState;
+    progressPct: number | null;
+    startedAt: number | null;
+    finishedAt: number | null;
+  }) => void;
   /** PA-262: boot-gate lookup so sending to a resuming session queues visibly. */
   resumingSessionFor?: (sessionId: string) => ResumingSessionLookup | null;
   resumingSessionForConversation?: (conversationId: string) => ResumingSessionLookup | null;
@@ -129,6 +139,7 @@ export class CiBuildWatchService {
         }
         return null;
       },
+      ...(opts.onWatchStateChange ? { onStateChange: opts.onWatchStateChange } : {}),
       ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       logger: opts.logger,
     });

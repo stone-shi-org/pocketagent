@@ -25,5 +25,11 @@ export function wireHubNativePush(
   push: HubPushService,
   nativePush: NativePushService,
 ): () => void {
-  return push.subscribeEvents((payload, context) => nativePush.send(payload, context));
+  return push.subscribeEvents(async (payload, context) => {
+    const [alertCounts] = await Promise.all([
+      nativePush.send(payload, context),
+      nativePush.sendLiveActivityForEvent(payload, context),
+    ]);
+    return alertCounts;
+  });
 }

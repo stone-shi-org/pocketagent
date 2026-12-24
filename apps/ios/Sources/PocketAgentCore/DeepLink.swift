@@ -40,7 +40,7 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
         switch host {
         case "switch", "servers":
             return .openSwitcher
-        case "agents":
+        case "agents", "approvals":
             return .quickAction(.openAgents, hostID: hostParam)
         case "quick-capture", "capture":
             return .quickAction(.quickCapture, hostID: hostParam)

@@ -38,6 +38,7 @@ function makeWindow(pencilKit: boolean | 'none') {
             multiWindow: pencilKit,
             audioSession: true,
             pencilKit,
+            liveActivities: false,
           },
           setAudioActive: vi.fn(),
           notify: vi.fn(),

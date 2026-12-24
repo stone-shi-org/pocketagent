@@ -15,6 +15,7 @@ export const NATIVE_PUSH_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
 /** APNs device tokens are hex-encoded bytes (historically 32 bytes / 64 hex chars; Apple allows longer). */
 export const NATIVE_PUSH_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{32,512}$/;
 export const NATIVE_PUSH_BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,255}$/;
+export const NATIVE_PUSH_OPAQUE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export const NativePushPlatform = z.literal('ios');
 export type NativePushPlatform = z.infer<typeof NativePushPlatform>;
@@ -108,6 +109,8 @@ export const PushPayload = z.object({
   approvalId: z.string().min(1).max(128).optional(),
   sessionId: z.string().min(1).max(128).optional(),
   hostId: z.string().min(1).max(128).optional(),
+  /** PA-338: Optional opaque CI build watch ID forwarded for Live Activity push-to-update. */
+  watchId: z.string().min(1).max(128).optional(),
 });
 export type PushPayload = z.infer<typeof PushPayload>;
 
@@ -137,6 +140,8 @@ export const NativePushStatus = z.object({
   enabled: z.boolean(),
   mode: NativePushMode,
   devices: z.number().int().nonnegative(),
+  /** PA-338: Registered iOS/iPadOS Live Activity push-to-update tokens. */
+  liveActivities: z.number().int().nonnegative().optional(),
 });
 export type NativePushStatus = z.infer<typeof NativePushStatus>;
 
@@ -213,3 +218,93 @@ export const NativePushRelayEnvelope = z.object({
   payload: NativePushApnsPayload,
 });
 export type NativePushRelayEnvelope = z.infer<typeof NativePushRelayEnvelope>;
+
+// ---- PA-338: Live Activity push-to-update schemas ---------------------------
+
+export const NativeLiveActivityKind = z.enum(['agent', 'ci']);
+export type NativeLiveActivityKind = z.infer<typeof NativeLiveActivityKind>;
+
+export const NativeLiveActivityPhase = z.enum([
+  'queued',
+  'running',
+  'waiting_approval',
+  'idle',
+  'completed',
+  'passed',
+  'failed',
+  'cancelled',
+  'no_build',
+]);
+export type NativeLiveActivityPhase = z.infer<typeof NativeLiveActivityPhase>;
+
+/**
+ * Strictly generic, privacy-safe `aps.content-state` matching Swift's
+ * `LiveActivityContentState` in `apps/ios/Sources/PocketAgentCore/LiveActivity.swift`.
+ *
+ * Uses Unix epoch integer seconds (not ISO dates) because ActivityKit decodes
+ * APNs `content-state` using a default `JSONDecoder` (whose `Date` strategy is
+ * 2001-01-01 reference seconds). Never carries commands, diffs, prompts, titles,
+ * branch names, or file paths.
+ */
+export const NativeLiveActivityContentState = z.object({
+  phase: NativeLiveActivityPhase,
+  statusLabel: z.string().max(64),
+  pendingApprovals: z.number().int().nonnegative().max(999),
+  progressPct: z.number().int().min(0).max(100).nullable().optional(),
+  startedAtEpochSec: z.number().int().nonnegative().nullable().optional(),
+  updatedAtEpochSec: z.number().int().nonnegative(),
+});
+export type NativeLiveActivityContentState = z.infer<typeof NativeLiveActivityContentState>;
+
+export const NativeLiveActivityRegisterBody = z.object({
+  platform: NativePushPlatform,
+  pushToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs Live Activity push token.'),
+  activityKind: NativeLiveActivityKind,
+  targetId: z
+    .string()
+    .regex(NATIVE_PUSH_OPAQUE_ID_RE, 'Invalid target identifier.')
+    .refine((v) => v !== '.' && v !== '..', 'Invalid target identifier.'),
+  hostId: z
+    .string()
+    .regex(NATIVE_PUSH_OPAQUE_ID_RE, 'Invalid host identifier.')
+    .refine((v) => v !== '.' && v !== '..', 'Invalid host identifier.')
+    .optional(),
+  environment: NativePushEnvironment,
+  bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE, 'Invalid bundle identifier.'),
+  relayUrl: z
+    .string()
+    .max(2048)
+    .refine(isValidNativePushRelayUrl, 'Relay URL must be a public https:// URL without credentials.')
+    .optional(),
+});
+export type NativeLiveActivityRegisterBody = z.infer<typeof NativeLiveActivityRegisterBody>;
+
+export const NativeLiveActivityUnregisterBody = z.object({
+  platform: NativePushPlatform,
+  pushToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE, 'Invalid APNs Live Activity push token.'),
+});
+export type NativeLiveActivityUnregisterBody = z.infer<typeof NativeLiveActivityUnregisterBody>;
+
+export const NativeLiveActivityApnsPayload = z.object({
+  aps: z.object({
+    timestamp: z.number().int().nonnegative(),
+    event: z.enum(['update', 'end']),
+    'content-state': NativeLiveActivityContentState,
+    'dismissal-date': z.number().int().nonnegative().optional(),
+    'stale-date': z.number().int().nonnegative().optional(),
+    'relevance-score': z.number().min(0).max(1).optional(),
+  }),
+});
+export type NativeLiveActivityApnsPayload = z.infer<typeof NativeLiveActivityApnsPayload>;
+
+export const NativeLiveActivityRelayEnvelope = z.object({
+  platform: NativePushPlatform,
+  deviceToken: z.string().regex(NATIVE_PUSH_DEVICE_TOKEN_RE),
+  environment: NativePushEnvironment,
+  bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),
+  topic: z.string().min(1).max(300),
+  priority: z.union([z.literal(5), z.literal(10)]),
+  pushType: z.literal('liveactivity'),
+  payload: NativeLiveActivityApnsPayload,
+});
+export type NativeLiveActivityRelayEnvelope = z.infer<typeof NativeLiveActivityRelayEnvelope>;

@@ -72,6 +72,25 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - Backend and Hub (`packages/node-kit/src/apns.ts`) support direct HTTP/2 APNs (ES256 JWT cached 50 min from a
     boot-time `.p8` key) and stateless HTTPS relay forwarding, auto-prune `410 Unregistered` / `BadDeviceToken`, and
     strip all dynamic alert text (only fixed generic strings + opaque `url`, `hostId`, `sessionId`, `approvalId`, `kind`).
+- **Share Sheet, Widgets, Live Activities & TestFlight (PA-338, `PaidRelease`):**
+  - `project.yml` adds `PocketAgentShareExtension` (`com.shifamily.pocketagent.share`), `PocketAgentWidgetsExtension`
+    (`com.shifamily.pocketagent.widgets`), and the `PocketAgentPaid` distribution target/scheme (`PaidRelease` only).
+    The `PocketAgent` target/scheme (`FreeDev`) and `Package.swift`/`xtool` remain single-target and free of paid
+    entitlements.
+  - App Group `group.com.shifamily.pocketagent` holds only non-secret `ServerProfile` metadata, cached host/vault IDs,
+    counts-only widget snapshots, and queued offline captures (`capture-queue/`, deleted immediately after flush/discard).
+    **Never** store terminal logs, chat transcripts, chat titles, or secrets there. Session cookies are mirrored strictly
+    into Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`
+    (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on `PaidRelease` and cleared on logout or server removal.
+  - Widgets reuse the existing lightweight counts-only authenticated endpoints `GET /api/agents/summary` (standalone)
+    and `GET /api/hub/agents/summary` (Hub) — zero new summary endpoints, zero drift from the Kanban board.
+  - Live Activity push-to-update adds `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only,
+    refused for external tokens and `/mcp`, never proxied via `/h/<id>/api/push/*`, 12 h TTL, cleared on logout/session
+    revocation) backed by `native_live_activity_tokens` and reusing `NativePushService` (`apns-push-type: liveactivity`,
+    topic `<bundleId>.push-type.liveactivity`). Payloads carry only fixed generic `statusLabel` strings, closed-enum
+    phases, and numeric counts/Unix-epoch-second timestamps.
+  - `apps/ios/scripts/archive-testflight.sh` + `Resources/ExportOptions-TestFlight.plist.template` automate repeatable
+    `mbp` `PaidRelease` archive/export (macOS-only guard; never `x86sim dev_ship`; no committed Team IDs or secrets).
 - **Native PencilKit ink latency spike (PA-336):**
   - `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is
     guarded with `#if canImport(PencilKit)` (no paid entitlements; `FreeDev` compatible) and `Sources/PocketAgentCore/NativeInk.swift`

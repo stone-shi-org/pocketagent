@@ -417,7 +417,7 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
       headers: { cookie: testApp.cookie },
     });
     expect(statusRes.statusCode).toBe(200);
-    expect(statusRes.json().native).toEqual({ enabled: true, mode: 'relay', devices: 1 });
+    expect(statusRes.json().native).toEqual({ enabled: true, mode: 'relay', devices: 1, liveActivities: 0 });
     expect(statusRes.body).not.toContain(VALID_TOKEN_A_LOWER);
 
     // Bound Hub `pah_` credential is also allowed on direct server registration

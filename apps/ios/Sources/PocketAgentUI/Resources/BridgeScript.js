@@ -55,6 +55,7 @@
     multiWindow: Boolean(rawCaps.multiWindow),
     audioSession: Boolean(rawCaps.audioSession),
     pencilKit: Boolean(rawCaps.pencilKit),
+    liveActivities: Boolean(rawCaps.liveActivities),
   });
 
   const bridge = Object.freeze({
@@ -92,6 +93,48 @@
     },
     setAuthenticated: function setAuthenticated(authenticated) {
       post({ type: 'setAuthenticated', authenticated: Boolean(authenticated) });
+    },
+    syncLiveActivity: function syncLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      const payload = {
+        type: 'syncLiveActivity',
+        activityKind: input.activityKind === 'ci' ? 'ci' : 'agent',
+        targetId: typeof input.targetId === 'string' ? input.targetId : '',
+        displayTitle: typeof input.displayTitle === 'string' ? input.displayTitle : '',
+        deepLinkHash: typeof input.deepLinkHash === 'string' ? input.deepLinkHash : '#/',
+        phase: typeof input.phase === 'string' ? input.phase : 'running',
+      };
+      if (typeof input.hostId === 'string' && input.hostId.length > 0) {
+        payload.hostId = input.hostId;
+      }
+      if (typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)) {
+        payload.pendingApprovals = Math.max(0, Math.trunc(input.pendingApprovals));
+      }
+      if (typeof input.progressPct === 'number' && Number.isFinite(input.progressPct)) {
+        payload.progressPct = Math.max(0, Math.min(100, Math.round(input.progressPct)));
+      }
+      if (typeof input.startedAtEpochSec === 'number' && Number.isFinite(input.startedAtEpochSec)) {
+        payload.startedAtEpochSec = Math.max(0, Math.trunc(input.startedAtEpochSec));
+      }
+      post(payload);
+    },
+    endLiveActivity: function endLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      const payload = {
+        type: 'endLiveActivity',
+        activityKind: input.activityKind === 'ci' ? 'ci' : 'agent',
+        targetId: typeof input.targetId === 'string' ? input.targetId : '',
+      };
+      if (typeof input.hostId === 'string' && input.hostId.length > 0) {
+        payload.hostId = input.hostId;
+      }
+      if (typeof input.phase === 'string' && input.phase.length > 0) {
+        payload.phase = input.phase;
+      }
+      if (input.immediate === true) {
+        payload.immediate = true;
+      }
+      post(payload);
     },
     openNativeInkSheet: function openNativeInkSheet(options) {
       if (!capabilities.pencilKit) {

@@ -1589,6 +1589,27 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     promptQueue,
     plannerChats,
     push,
+    onWatchStateChange: (event) => {
+      const phaseMap = {
+        waiting: 'queued',
+        queued: 'queued',
+        running: 'running',
+        passed: 'passed',
+        failed: 'failed',
+        cancelled: 'cancelled',
+        'no-build': 'no_build',
+      } as const;
+      void nativePush
+        .sendLiveActivityUpdate({
+          activityKind: 'ci',
+          targetId: event.watchId,
+          phase: phaseMap[event.nextState],
+          pendingApprovals: 0,
+          progressPct: event.progressPct,
+          startedAtMs: event.startedAt,
+        })
+        .catch(() => undefined);
+    },
     resumingSessionFor: (id) => {
       const info = durableTurns.resumingSessionFor(id);
       return info ? { sessionId: id, cwd: info.cwd } : null;

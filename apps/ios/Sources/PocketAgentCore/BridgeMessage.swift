@@ -13,19 +13,22 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let multiWindow: Bool
     public let audioSession: Bool
     public let pencilKit: Bool
+    public let liveActivities: Bool
 
     public init(
         localNotify: Bool = true,
         apns: Bool = false,
         multiWindow: Bool = false,
         audioSession: Bool = true,
-        pencilKit: Bool = false
+        pencilKit: Bool = false,
+        liveActivities: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
         self.multiWindow = multiWindow
         self.audioSession = audioSession
         self.pencilKit = pencilKit
+        self.liveActivities = liveActivities
     }
 }
 
@@ -95,6 +98,8 @@ public enum BridgeMessage: Equatable, Sendable {
     case openServerSwitcher
     case setAuthenticated(Bool)
     case openNativeInkSheet(NativeInkRequest)
+    case syncLiveActivity(LiveActivitySyncRequest)
+    case endLiveActivity(LiveActivityEndRequest)
 }
 
 public enum BridgeMessageError: Error, Equatable, Sendable {
@@ -299,6 +304,80 @@ public enum BridgeMessageDecoder {
         case "openServerSwitcher":
             return .openServerSwitcher
 
+        case "syncLiveActivity":
+            let payload: SyncLiveActivityEnvelope = try decodeTyped(
+                SyncLiveActivityEnvelope.self,
+                from: data,
+                fallbackField: "targetId"
+            )
+            guard let kind = LiveActivityKind(rawValue: payload.activityKind) else {
+                throw BridgeMessageError.invalidField("activityKind")
+            }
+            let targetID = payload.targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard LiveActivityMapper.isValidOpaqueID(targetID) else {
+                throw BridgeMessageError.invalidField("targetId")
+            }
+            var hostID: String?
+            if let rawHost = payload.hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty {
+                guard LiveActivityMapper.isValidOpaqueID(rawHost) else {
+                    throw BridgeMessageError.invalidField("hostId")
+                }
+                hostID = rawHost
+            }
+            guard let phase = LiveActivityPhase(rawValue: payload.phase) else {
+                throw BridgeMessageError.invalidField("phase")
+            }
+            guard let deepLinkHash = DeepLinkRouter.normalizeHashRoute(payload.deepLinkHash) else {
+                throw BridgeMessageError.unsafeURL(payload.deepLinkHash)
+            }
+            let title = LiveActivityMapper.sanitizeDisplayTitle(payload.displayTitle, fallbackKind: kind)
+            return .syncLiveActivity(LiveActivitySyncRequest(
+                activityKind: kind,
+                targetID: targetID,
+                hostID: hostID,
+                displayTitle: title,
+                deepLinkHash: deepLinkHash,
+                phase: phase,
+                pendingApprovals: payload.pendingApprovals ?? 0,
+                progressPct: payload.progressPct,
+                startedAtEpochSec: payload.startedAtEpochSec
+            ))
+
+        case "endLiveActivity":
+            let payload: EndLiveActivityEnvelope = try decodeTyped(
+                EndLiveActivityEnvelope.self,
+                from: data,
+                fallbackField: "targetId"
+            )
+            guard let kind = LiveActivityKind(rawValue: payload.activityKind) else {
+                throw BridgeMessageError.invalidField("activityKind")
+            }
+            let targetID = payload.targetId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard LiveActivityMapper.isValidOpaqueID(targetID) else {
+                throw BridgeMessageError.invalidField("targetId")
+            }
+            var hostID: String?
+            if let rawHost = payload.hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty {
+                guard LiveActivityMapper.isValidOpaqueID(rawHost) else {
+                    throw BridgeMessageError.invalidField("hostId")
+                }
+                hostID = rawHost
+            }
+            var phase: LiveActivityPhase?
+            if let rawPhase = payload.phase {
+                guard let parsed = LiveActivityPhase(rawValue: rawPhase) else {
+                    throw BridgeMessageError.invalidField("phase")
+                }
+                phase = parsed
+            }
+            return .endLiveActivity(LiveActivityEndRequest(
+                activityKind: kind,
+                targetID: targetID,
+                hostID: hostID,
+                phase: phase,
+                immediate: payload.immediate ?? false
+            ))
+
         case "openNativeInkSheet":
             let payload: OpenNativeInkSheetEnvelope = try decodeTyped(
                 OpenNativeInkSheetEnvelope.self,
@@ -485,4 +564,24 @@ private struct OpenNativeInkSheetEnvelope: Decodable {
     let canvasWidthPt: Double?
     let canvasHeightPt: Double?
     let drawingPolicy: String?
+}
+
+private struct SyncLiveActivityEnvelope: Decodable {
+    let activityKind: String
+    let targetId: String
+    let hostId: String?
+    let displayTitle: String
+    let deepLinkHash: String
+    let phase: String
+    let pendingApprovals: Int?
+    let progressPct: Int?
+    let startedAtEpochSec: Int?
+}
+
+private struct EndLiveActivityEnvelope: Decodable {
+    let activityKind: String
+    let targetId: String
+    let hostId: String?
+    let phase: String?
+    let immediate: Bool?
 }

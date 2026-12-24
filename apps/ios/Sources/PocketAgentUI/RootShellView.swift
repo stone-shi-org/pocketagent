@@ -69,6 +69,12 @@ public struct RootShellView: View {
                             store.updateProbeMetadata(id: profileID, connectedAt: date)
                             if let loaded = store.profile(id: profileID), loaded.id == activeProfile.id {
                                 RemotePushManager.shared.syncRegistration(for: loaded)
+                                Task { @MainActor in
+                                    await SharedContainerCoordinator.shared.syncSessionCookie(for: loaded)
+                                    await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
+                                    await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
+                                    await SharedContainerCoordinator.shared.refreshWidgetSummary(for: loaded)
+                                }
                             }
                         },
                         onOpenServerSwitcher: {
@@ -198,12 +204,25 @@ public struct RootShellView: View {
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
         }
-        .onChange(of: store.activeProfileID) { _, _ in
+        .onChange(of: store.activeProfileID) { oldID, _ in
             if launchRequest == nil {
                 pinnedProfileID = nil
                 initialURL = nil
             }
+            if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
+                LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
+            }
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
             RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
+        }
+        .onChange(of: store.profiles) { _, newProfiles in
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: newProfiles,
+                activeProfileID: store.activeProfileID
+            )
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -211,6 +230,12 @@ public struct RootShellView: View {
                 flushCookiesToken &+= 1
                 appLock.lockIfEnabled()
                 didAttemptAutoUnlock = false
+                if let profile = activeProfile {
+                    Task { @MainActor in
+                        await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
+                        await SharedContainerCoordinator.shared.refreshWidgetSummary(for: profile)
+                    }
+                }
             case .inactive:
                 flushCookiesToken &+= 1
             case .active:
@@ -221,11 +246,23 @@ public struct RootShellView: View {
                 }
                 consumePendingIntentIfReady()
                 RemotePushManager.shared.syncRegistration(for: activeProfile)
+                SharedContainerCoordinator.shared.refreshPendingCounts()
+                if let profile = activeProfile {
+                    Task { @MainActor in
+                        await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
+                        await SharedContainerCoordinator.shared.flushCaptureQueue(for: profile)
+                        await SharedContainerCoordinator.shared.refreshWidgetSummary(for: profile)
+                    }
+                }
             @unknown default:
                 break
             }
         }
         .task {
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
             if appLock.isLocked && !didAttemptAutoUnlock {
                 didAttemptAutoUnlock = true
                 await appLock.unlock()

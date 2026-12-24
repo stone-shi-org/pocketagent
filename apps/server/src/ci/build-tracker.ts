@@ -110,12 +110,23 @@ interface MatchedForgejoWatch {
 
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 
+export interface BuildWatchStateChangeEvent {
+  readonly watchId: string;
+  readonly prevState: CiBuildState;
+  readonly nextState: CiBuildState;
+  readonly progressPct: number | null;
+  readonly startedAt: number | null;
+  readonly finishedAt: number | null;
+}
+
 export interface BuildTrackerOptions {
   db: Db;
   connections: CiConnectionStore;
   push: Pick<PushService, 'send'>;
   /** Optional title refresher so renamed chats show their latest title. */
   resolveChatTitle?: (kind: AgentBuildWatchChatKind, sessionId: string | null, chatId: string | null) => string | null;
+  /** PA-338: optional hook invoked on non-notified watch state changes (e.g. Live Activity push-to-update). */
+  onStateChange?: (event: BuildWatchStateChangeEvent) => void;
   fetchImpl?: typeof fetch;
   pollIntervalMs?: number;
   fetchTimeoutMs?: number;
@@ -1175,6 +1186,25 @@ export class BuildTracker {
       if (updatedRow) {
         await this.sendFinishPush(this.rowToDto(updatedRow), notifyOutcome);
       }
+    } else if (prevState !== nextState && this.opts.onStateChange) {
+      let progressPct: number | null = null;
+      for (const b of mergedBuilds) {
+        if (typeof b.progressPct === 'number') {
+          progressPct = progressPct === null ? b.progressPct : Math.min(progressPct, b.progressPct);
+        }
+      }
+      try {
+        this.opts.onStateChange({
+          watchId,
+          prevState,
+          nextState,
+          progressPct,
+          startedAt,
+          finishedAt,
+        });
+      } catch {
+        /* best effort */
+      }
     }
   }
 
@@ -1216,6 +1246,8 @@ export class BuildTracker {
         : watch.sessionId
           ? `/#/s/${encodeURIComponent(watch.sessionId)}`
           : '/';
+    // `classifyApnsPushKind` and `extractWatchId` derive `build-passed`/`build-failed`
+    // and `watchId` from `title` + `tag` (`ci-<id>`), preserving the 4-field Web Push contract.
     const payload: PushPayload = {
       title,
       body,

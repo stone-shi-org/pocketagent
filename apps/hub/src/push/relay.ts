@@ -292,6 +292,7 @@ export class PushNotificationRelay {
         ...(payload.approvalId ? { approvalId: payload.approvalId } : {}),
         ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
         ...(payload.hostId ? { hostId: payload.hostId } : {}),
+        ...(payload.watchId ? { watchId: payload.watchId } : {}),
       },
       { hostId: row.id },
     );

@@ -20,13 +20,18 @@ import path from 'node:path';
 
 export const DEFAULT_APNS_BUNDLE_ID = 'com.shifamily.pocketagent';
 export const APNS_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
+export const APNS_LIVE_ACTIVITY_TOPIC_SUFFIX = '.push-type.liveactivity';
 export const APNS_PRODUCTION_ORIGIN = 'https://api.push.apple.com:443';
 export const APNS_SANDBOX_ORIGIN = 'https://api.sandbox.push.apple.com:443';
 
 /** Refresh cached APNs provider JWT after 50 minutes (Apple validity window is 60 min; min refresh interval is 20 min). */
 export const APNS_TOKEN_REFRESH_MS = 50 * 60 * 1000;
+/** Apple caps Live Activities at 8 h active + 4 h Lock Screen; prune stale push tokens after 12 h. */
+export const LIVE_ACTIVITY_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const APNS_REQUEST_TIMEOUT_MS = 10_000;
 const APNS_EXPIRATION_SECONDS = 600;
+const LIVE_ACTIVITY_END_DISMISSAL_SECONDS = 300;
+const LIVE_ACTIVITY_STALE_SECONDS = 900;
 
 const APPLE_TEN_CHAR_ID_RE = /^[A-Za-z0-9]{10}$/;
 const BUNDLE_ID_RE = /^[A-Za-z0-9.-]{1,255}$/;
@@ -52,6 +57,28 @@ export const NATIVE_PUSH_DEVICES_DDL = `
     ON native_push_devices (session_public_id);
 `;
 
+export const NATIVE_LIVE_ACTIVITY_TOKENS_DDL = `
+  CREATE TABLE IF NOT EXISTS native_live_activity_tokens (
+    platform          TEXT NOT NULL,
+    push_token        TEXT NOT NULL,
+    activity_kind     TEXT NOT NULL,
+    target_id         TEXT NOT NULL,
+    host_id           TEXT NOT NULL DEFAULT '',
+    environment       TEXT NOT NULL,
+    bundle_id         TEXT NOT NULL,
+    relay_url         TEXT,
+    session_public_id TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    expires_at        INTEGER NOT NULL,
+    PRIMARY KEY (platform, push_token)
+  );
+  CREATE INDEX IF NOT EXISTS idx_native_live_activity_target
+    ON native_live_activity_tokens (activity_kind, target_id, host_id);
+  CREATE INDEX IF NOT EXISTS idx_native_live_activity_session
+    ON native_live_activity_tokens (session_public_id);
+`;
+
 export type ApnsPlatform = 'ios';
 export type ApnsEnvironment = 'sandbox' | 'production';
 export type ApnsDeliveryMode = 'disabled' | 'direct' | 'relay';
@@ -63,6 +90,17 @@ export type ApnsPushKind =
   | 'build-passed'
   | 'browser-help'
   | 'info';
+export type ApnsLiveActivityKind = 'agent' | 'ci';
+export type ApnsLiveActivityPhase =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'idle'
+  | 'completed'
+  | 'passed'
+  | 'failed'
+  | 'cancelled'
+  | 'no_build';
 
 export interface ApnsDirectConfig {
   readonly keyPath: string;
@@ -119,6 +157,72 @@ export interface NativePushEventInput {
   readonly approvalId?: string | undefined;
   readonly sessionId?: string | undefined;
   readonly hostId?: string | undefined;
+  readonly watchId?: string | undefined;
+}
+
+export interface NativeLiveActivityRecord {
+  readonly platform: ApnsPlatform;
+  readonly pushToken: string;
+  readonly activityKind: ApnsLiveActivityKind;
+  readonly targetId: string;
+  readonly hostId: string | null;
+  readonly environment: ApnsEnvironment;
+  readonly bundleId: string;
+  readonly relayUrl: string | null;
+  readonly sessionPublicId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly expiresAt: number;
+}
+
+export interface NativeLiveActivityRegisterInput {
+  readonly platform: ApnsPlatform;
+  readonly pushToken: string;
+  readonly activityKind: ApnsLiveActivityKind;
+  readonly targetId: string;
+  readonly hostId?: string | undefined;
+  readonly environment: ApnsEnvironment;
+  readonly bundleId: string;
+  readonly relayUrl?: string | undefined;
+}
+
+export interface ApnsLiveActivityContentState {
+  readonly phase: ApnsLiveActivityPhase;
+  readonly statusLabel: string;
+  readonly pendingApprovals: number;
+  readonly progressPct?: number | null;
+  readonly startedAtEpochSec?: number | null;
+  readonly updatedAtEpochSec: number;
+}
+
+export interface ApnsLiveActivityWirePayload {
+  readonly aps: {
+    readonly timestamp: number;
+    readonly event: 'update' | 'end';
+    readonly 'content-state': ApnsLiveActivityContentState;
+    readonly 'dismissal-date'?: number;
+    readonly 'stale-date'?: number;
+    readonly 'relevance-score'?: number;
+  };
+}
+
+export interface LiveActivityTargetUpdate {
+  readonly activityKind: ApnsLiveActivityKind;
+  readonly targetId: string;
+  readonly hostId?: string | undefined;
+  readonly phase: ApnsLiveActivityPhase;
+  readonly pendingApprovals?: number | undefined;
+  readonly progressPct?: number | null | undefined;
+  readonly startedAtMs?: number | null | undefined;
+  /** Optional closed-enum label override for browser-help (`waiting_approval`). */
+  readonly labelKind?: 'browser-help' | undefined;
+}
+
+export interface BuiltApnsLiveActivityNotification {
+  readonly event: 'update' | 'end';
+  readonly priority: 5 | 10;
+  readonly pushType: 'liveactivity';
+  readonly payload: ApnsLiveActivityWirePayload;
 }
 
 export interface NativePushSendContext {
@@ -187,6 +291,7 @@ export interface NativePushStatusSnapshot {
   readonly enabled: boolean;
   readonly mode: ApnsDeliveryMode;
   readonly devices: number;
+  readonly liveActivities: number;
 }
 
 export function normalizeDeviceToken(raw: string): string {
@@ -522,6 +627,172 @@ export function buildApnsNotification(
   };
 }
 
+const GENERIC_LIVE_ACTIVITY_LABELS: Record<ApnsLiveActivityPhase, string> = {
+  queued: 'Build queued',
+  running: 'Running',
+  waiting_approval: 'Waiting for approval',
+  idle: 'Waiting for input',
+  completed: 'Turn complete',
+  passed: 'Build passed',
+  failed: 'Build failed',
+  cancelled: 'Build cancelled',
+  no_build: 'No build detected',
+};
+
+const TERMINAL_LIVE_ACTIVITY_PHASES = new Set<ApnsLiveActivityPhase>([
+  'completed',
+  'passed',
+  'failed',
+  'cancelled',
+  'no_build',
+]);
+
+export function isTerminalLiveActivityPhase(phase: ApnsLiveActivityPhase): boolean {
+  return TERMINAL_LIVE_ACTIVITY_PHASES.has(phase);
+}
+
+/**
+ * Builds a strictly privacy-preserving APNs Live Activity push-to-update payload.
+ *
+ * `statusLabel` is drawn exclusively from a closed map of fixed generic strings;
+ * never copies commands, diffs, prompts, titles, branch names, or file paths.
+ */
+export function buildApnsLiveActivityNotification(
+  input: LiveActivityTargetUpdate,
+  nowMs: number = Date.now(),
+): BuiltApnsLiveActivityNotification {
+  const timestamp = Math.max(0, Math.floor(nowMs / 1000));
+  const terminal = isTerminalLiveActivityPhase(input.phase);
+  const statusLabel =
+    input.phase === 'waiting_approval' && input.labelKind === 'browser-help'
+      ? 'Browser help needed'
+      : GENERIC_LIVE_ACTIVITY_LABELS[input.phase];
+  const pendingApprovals = Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals ?? 0)));
+  const progressPct =
+    typeof input.progressPct === 'number' && Number.isFinite(input.progressPct)
+      ? Math.max(0, Math.min(100, Math.round(input.progressPct)))
+      : input.progressPct === null
+        ? null
+        : undefined;
+  const startedAtEpochSec =
+    typeof input.startedAtMs === 'number' && Number.isFinite(input.startedAtMs) && input.startedAtMs >= 0
+      ? Math.floor(input.startedAtMs / 1000)
+      : input.startedAtMs === null
+        ? null
+        : undefined;
+
+  const contentState: ApnsLiveActivityContentState = {
+    phase: input.phase,
+    statusLabel,
+    pendingApprovals,
+    ...(progressPct !== undefined ? { progressPct } : {}),
+    ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+    updatedAtEpochSec: timestamp,
+  };
+
+  const event: 'update' | 'end' = terminal ? 'end' : 'update';
+  return {
+    event,
+    priority: input.phase === 'waiting_approval' || terminal ? 10 : 5,
+    pushType: 'liveactivity',
+    payload: {
+      aps: {
+        timestamp,
+        event,
+        'content-state': contentState,
+        ...(terminal
+          ? { 'dismissal-date': timestamp + LIVE_ACTIVITY_END_DISMISSAL_SECONDS }
+          : { 'stale-date': timestamp + LIVE_ACTIVITY_STALE_SECONDS }),
+        ...(input.phase === 'waiting_approval' ? { 'relevance-score': 1.0 } : {}),
+      },
+    },
+  };
+}
+
+function extractWatchId(input: NativePushEventInput, hostId: string | undefined): string | undefined {
+  const explicit = sanitizeOpaqueId(input.watchId);
+  if (explicit) return explicit;
+  const tag = input.tag?.trim();
+  if (!tag) return undefined;
+  let candidate: string | undefined;
+  if (tag.startsWith('ci-')) {
+    candidate = tag.slice(3);
+  } else if (hostId && tag.startsWith(`${hostId}-ci-`)) {
+    candidate = tag.slice(hostId.length + 4);
+  } else {
+    const idx = tag.indexOf('-ci-');
+    if (idx > 0) candidate = tag.slice(idx + 4);
+  }
+  return sanitizeOpaqueId(candidate);
+}
+
+/**
+ * Maps an existing Phase 2A `PushPayload` event onto a privacy-safe Live Activity
+ * target update, or `null` when the event does not correspond to a tracked target.
+ */
+export function deriveLiveActivityUpdateFromEvent(
+  input: NativePushEventInput,
+  context: NativePushSendContext = {},
+): LiveActivityTargetUpdate | null {
+  const kind = classifyApnsPushKind(input);
+  const url = sanitizeApnsUrl(input.url);
+  const routeIds = extractRouteIds(url);
+  const hostId = sanitizeOpaqueId(context.hostId) ?? sanitizeOpaqueId(input.hostId) ?? routeIds.hostId;
+
+  if (kind === 'build-passed' || kind === 'build-failed') {
+    const watchId = extractWatchId(input, hostId);
+    if (!watchId) return null;
+    return {
+      activityKind: 'ci',
+      targetId: watchId,
+      ...(hostId ? { hostId } : {}),
+      phase: kind === 'build-passed' ? 'passed' : 'failed',
+      pendingApprovals: 0,
+    };
+  }
+
+  const targetId = sanitizeOpaqueId(input.sessionId) ?? routeIds.sessionId;
+  if (!targetId) return null;
+
+  switch (kind) {
+    case 'approval':
+      return {
+        activityKind: 'agent',
+        targetId,
+        ...(hostId ? { hostId } : {}),
+        phase: 'waiting_approval',
+        pendingApprovals: 1,
+      };
+    case 'browser-help':
+      return {
+        activityKind: 'agent',
+        targetId,
+        ...(hostId ? { hostId } : {}),
+        phase: 'waiting_approval',
+        pendingApprovals: 1,
+        labelKind: 'browser-help',
+      };
+    case 'turn-complete':
+      return {
+        activityKind: 'agent',
+        targetId,
+        ...(hostId ? { hostId } : {}),
+        phase: 'completed',
+        pendingApprovals: 0,
+      };
+    case 'idle':
+      return {
+        activityKind: 'agent',
+        targetId,
+        ...(hostId ? { hostId } : {}),
+        phase: 'idle',
+        pendingApprovals: 0,
+      };
+    default:
+      return null;
+  }
+}
+
 export function shouldPruneApnsDevice(status: number, reason?: string): boolean {
   if (status === 410) return true;
   if (
@@ -655,6 +926,38 @@ function rowToRecord(row: RawNativePushDeviceRow): NativePushDeviceRecord {
   };
 }
 
+interface RawNativeLiveActivityRow {
+  platform: ApnsPlatform;
+  push_token: string;
+  activity_kind: ApnsLiveActivityKind;
+  target_id: string;
+  host_id: string;
+  environment: ApnsEnvironment;
+  bundle_id: string;
+  relay_url: string | null;
+  session_public_id: string | null;
+  created_at: number;
+  updated_at: number;
+  expires_at: number;
+}
+
+function liveActivityRowToRecord(row: RawNativeLiveActivityRow): NativeLiveActivityRecord {
+  return {
+    platform: row.platform,
+    pushToken: row.push_token,
+    activityKind: row.activity_kind,
+    targetId: row.target_id,
+    hostId: row.host_id === '' ? null : row.host_id,
+    environment: row.environment,
+    bundleId: row.bundle_id,
+    relayUrl: row.relay_url,
+    sessionPublicId: row.session_public_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    expiresAt: row.expires_at,
+  };
+}
+
 export class NativePushService {
   private readonly logger: NativePushLogger | undefined;
   private readonly now: () => number;
@@ -693,7 +996,7 @@ export class NativePushService {
   mode(): ApnsDeliveryMode {
     if (this.config?.direct && this.tokenProvider) return 'direct';
     if (this.config?.relayUrl) return 'relay';
-    if (this.hasDeviceRelayUrl()) return 'relay';
+    if (this.hasDeviceRelayUrl() || this.hasLiveActivityRelayUrl()) return 'relay';
     return 'disabled';
   }
 
@@ -707,6 +1010,7 @@ export class NativePushService {
       enabled: mode !== 'disabled',
       mode,
       devices: this.count(),
+      liveActivities: this.countLiveActivities(),
     };
   }
 
@@ -767,13 +1071,19 @@ export class NativePushService {
 
   unregisterBySession(sessionPublicId: string): number {
     if (!sessionPublicId) return 0;
-    return this.db
+    const devicesRemoved = this.db
       .prepare('DELETE FROM native_push_devices WHERE session_public_id = ?')
       .run(sessionPublicId).changes;
+    this.db
+      .prepare('DELETE FROM native_live_activity_tokens WHERE session_public_id = ?')
+      .run(sessionPublicId);
+    return devicesRemoved;
   }
 
   unregisterAll(): number {
-    return this.db.prepare('DELETE FROM native_push_devices').run().changes;
+    const devicesRemoved = this.db.prepare('DELETE FROM native_push_devices').run().changes;
+    this.db.prepare('DELETE FROM native_live_activity_tokens').run();
+    return devicesRemoved;
   }
 
   list(): NativePushDeviceRecord[] {
@@ -795,6 +1105,231 @@ export class NativePushService {
       .prepare('SELECT 1 AS found FROM native_push_devices WHERE relay_url IS NOT NULL LIMIT 1')
       .get() as { found: number } | undefined;
     return row !== undefined;
+  }
+
+  private hasLiveActivityRelayUrl(): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT 1 AS found FROM native_live_activity_tokens WHERE relay_url IS NOT NULL AND expires_at > ? LIMIT 1',
+      )
+      .get(this.now()) as { found: number } | undefined;
+    return row !== undefined;
+  }
+
+  // ---- PA-338: Live Activity push-to-update token registry & delivery ------
+
+  registerLiveActivity(
+    input: NativeLiveActivityRegisterInput,
+    meta: { readonly sessionPublicId?: string | null } = {},
+  ): NativeLiveActivityRecord {
+    const token = normalizeDeviceToken(input.pushToken);
+    if (!DEVICE_TOKEN_RE.test(token)) {
+      throw new Error('Invalid APNs Live Activity push token.');
+    }
+    const targetId = sanitizeOpaqueId(input.targetId);
+    if (!targetId) {
+      throw new Error('Invalid Live Activity target identifier.');
+    }
+    const hostId = input.hostId !== undefined ? sanitizeOpaqueId(input.hostId) : undefined;
+    if (input.hostId !== undefined && !hostId) {
+      throw new Error('Invalid Live Activity host identifier.');
+    }
+    const nowMs = this.now();
+    this.pruneExpiredLiveActivities();
+    const expiresAt = nowMs + LIVE_ACTIVITY_TOKEN_TTL_MS;
+    const relayUrl = input.relayUrl?.trim() || null;
+    const sessionPublicId = meta.sessionPublicId ?? null;
+
+    this.db
+      .prepare(
+        `INSERT INTO native_live_activity_tokens (
+           platform, push_token, activity_kind, target_id, host_id,
+           environment, bundle_id, relay_url, session_public_id,
+           created_at, updated_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(platform, push_token) DO UPDATE SET
+           activity_kind = excluded.activity_kind,
+           target_id = excluded.target_id,
+           host_id = excluded.host_id,
+           environment = excluded.environment,
+           bundle_id = excluded.bundle_id,
+           relay_url = excluded.relay_url,
+           session_public_id = excluded.session_public_id,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at`,
+      )
+      .run(
+        input.platform,
+        token,
+        input.activityKind,
+        targetId,
+        hostId ?? '',
+        input.environment,
+        input.bundleId,
+        relayUrl,
+        sessionPublicId,
+        nowMs,
+        nowMs,
+        expiresAt,
+      );
+
+    return this.getLiveActivity(input.platform, token)!;
+  }
+
+  getLiveActivity(platform: ApnsPlatform, pushToken: string): NativeLiveActivityRecord | null {
+    const token = normalizeDeviceToken(pushToken);
+    const row = this.db
+      .prepare('SELECT * FROM native_live_activity_tokens WHERE platform = ? AND push_token = ?')
+      .get(platform, token) as RawNativeLiveActivityRow | undefined;
+    return row ? liveActivityRowToRecord(row) : null;
+  }
+
+  unregisterLiveActivity(platform: ApnsPlatform, pushToken: string): boolean {
+    const token = normalizeDeviceToken(pushToken);
+    return (
+      this.db
+        .prepare('DELETE FROM native_live_activity_tokens WHERE platform = ? AND push_token = ?')
+        .run(platform, token).changes > 0
+    );
+  }
+
+  pruneExpiredLiveActivities(): number {
+    return this.db
+      .prepare('DELETE FROM native_live_activity_tokens WHERE expires_at <= ?')
+      .run(this.now()).changes;
+  }
+
+  listLiveActivities(filter?: {
+    readonly activityKind?: ApnsLiveActivityKind;
+    readonly targetId?: string;
+    readonly hostId?: string;
+  }): NativeLiveActivityRecord[] {
+    const nowMs = this.now();
+    if (filter?.activityKind && filter?.targetId) {
+      const hostKey = filter.hostId ?? '';
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM native_live_activity_tokens
+            WHERE activity_kind = ? AND target_id = ? AND host_id = ? AND expires_at > ?
+            ORDER BY updated_at DESC, push_token ASC`,
+        )
+        .all(filter.activityKind, filter.targetId, hostKey, nowMs) as RawNativeLiveActivityRow[];
+      return rows.map(liveActivityRowToRecord);
+    }
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM native_live_activity_tokens WHERE expires_at > ? ORDER BY updated_at DESC, push_token ASC',
+      )
+      .all(nowMs) as RawNativeLiveActivityRow[];
+    return rows.map(liveActivityRowToRecord);
+  }
+
+  countLiveActivities(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS c FROM native_live_activity_tokens WHERE expires_at > ?')
+      .get(this.now()) as { c: number };
+    return row.c;
+  }
+
+  async sendLiveActivityForEvent(
+    input: NativePushEventInput,
+    context: NativePushSendContext = {},
+  ): Promise<{ sent: number; pruned: number }> {
+    const update = deriveLiveActivityUpdateFromEvent(input, context);
+    if (!update) return { sent: 0, pruned: 0 };
+    return this.sendLiveActivityUpdate(update);
+  }
+
+  async sendLiveActivityUpdate(
+    update: LiveActivityTargetUpdate,
+  ): Promise<{ sent: number; pruned: number }> {
+    const targetId = sanitizeOpaqueId(update.targetId);
+    if (!targetId) return { sent: 0, pruned: 0 };
+    const hostId = sanitizeOpaqueId(update.hostId);
+
+    this.pruneExpiredLiveActivities();
+    const records = this.listLiveActivities({
+      activityKind: update.activityKind,
+      targetId,
+      ...(hostId ? { hostId } : {}),
+    });
+    if (records.length === 0) return { sent: 0, pruned: 0 };
+
+    const notification = buildApnsLiveActivityNotification(update, this.now());
+    const directConfig = this.config?.direct ?? null;
+    const tokenProvider = this.tokenProvider;
+
+    let sent = 0;
+    let pruned = 0;
+
+    await Promise.all(
+      records.map(async (record) => {
+        try {
+          let result: ApnsDeliveryResult | null = null;
+          if (directConfig && tokenProvider) {
+            result = await this.deliverLiveActivityDirect(
+              record,
+              directConfig,
+              tokenProvider,
+              notification,
+            );
+          } else {
+            const targetRelay = this.config?.relayUrl ?? record.relayUrl;
+            if (!targetRelay) return;
+            result = await this.deliverLiveActivityViaRelay(record, targetRelay, notification);
+          }
+
+          if (result.status >= 200 && result.status < 300) {
+            sent += 1;
+            if (notification.event === 'end') {
+              this.unregisterLiveActivity(record.platform, record.pushToken);
+              pruned += 1;
+            }
+            return;
+          }
+
+          if (result.status === 403 && result.reason === 'ExpiredProviderToken' && tokenProvider) {
+            tokenProvider.invalidate();
+          }
+
+          if (shouldPruneApnsDevice(result.status, result.reason)) {
+            this.unregisterLiveActivity(record.platform, record.pushToken);
+            pruned += 1;
+            this.logger?.info(
+              {
+                tokenPrefix: deviceTokenPrefix(record.pushToken),
+                environment: record.environment,
+                status: result.status,
+                reason: result.reason ?? 'unknown',
+              },
+              'pruned invalid APNs Live Activity push token',
+            );
+            return;
+          }
+
+          this.logger?.warn(
+            {
+              tokenPrefix: deviceTokenPrefix(record.pushToken),
+              environment: record.environment,
+              status: result.status,
+              reason: result.reason ?? 'unknown',
+            },
+            'APNs Live Activity push delivery failed',
+          );
+        } catch (err) {
+          this.logger?.warn(
+            {
+              tokenPrefix: deviceTokenPrefix(record.pushToken),
+              environment: record.environment,
+              errCode: (err as NodeJS.ErrnoException | undefined)?.code ?? 'ERR',
+            },
+            'APNs Live Activity push delivery threw',
+          );
+        }
+      }),
+    );
+
+    return { sent, pruned };
   }
 
   /**
@@ -926,6 +1461,84 @@ export class NativePushService {
       environment: device.environment,
       bundleId: device.bundleId,
       ...(notification.collapseId ? { collapseId: notification.collapseId } : {}),
+      priority: notification.priority,
+      pushType: notification.pushType,
+      payload: notification.payload,
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), APNS_REQUEST_TIMEOUT_MS);
+    timer.unref?.();
+    try {
+      const response = await this.fetchImpl(relayUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(envelope),
+        signal: controller.signal,
+      });
+      let reason: string | undefined;
+      try {
+        const text = await response.text();
+        if (text) {
+          const parsed = JSON.parse(text) as { reason?: unknown };
+          if (typeof parsed.reason === 'string') reason = parsed.reason;
+        }
+      } catch {
+        /* ignore non-JSON body */
+      }
+      return { status: response.status, ...(reason ? { reason } : {}) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async deliverLiveActivityDirect(
+    record: NativeLiveActivityRecord,
+    direct: ApnsDirectConfig,
+    tokenProvider: ApnsTokenProvider,
+    notification: BuiltApnsLiveActivityNotification,
+  ): Promise<ApnsDeliveryResult> {
+    const origin =
+      record.environment === 'sandbox' ? APNS_SANDBOX_ORIGIN : APNS_PRODUCTION_ORIGIN;
+    const jwt = tokenProvider.getToken();
+    const expiration = Math.floor(this.now() / 1000) + APNS_EXPIRATION_SECONDS;
+    const topic = `${direct.bundleId}${APNS_LIVE_ACTIVITY_TOPIC_SUFFIX}`;
+    const headers: Record<string, string> = {
+      authorization: `bearer ${jwt}`,
+      'apns-topic': topic,
+      'apns-push-type': notification.pushType,
+      'apns-priority': String(notification.priority),
+      'apns-expiration': String(expiration),
+      'content-type': 'application/json',
+    };
+    const request: ApnsHttp2Request = {
+      origin,
+      environment: record.environment,
+      path: `/3/device/${record.pushToken}`,
+      headers,
+      body: JSON.stringify(notification.payload),
+    };
+    if (this.customHttp2Send) {
+      return this.customHttp2Send(request);
+    }
+    if (!this.http2Client) {
+      throw new Error('APNs HTTP/2 client unavailable.');
+    }
+    return this.http2Client.send(request);
+  }
+
+  private async deliverLiveActivityViaRelay(
+    record: NativeLiveActivityRecord,
+    relayUrl: string,
+    notification: BuiltApnsLiveActivityNotification,
+  ): Promise<ApnsDeliveryResult> {
+    const topic = `${record.bundleId}${APNS_LIVE_ACTIVITY_TOPIC_SUFFIX}`;
+    const envelope = {
+      platform: record.platform,
+      deviceToken: record.pushToken,
+      environment: record.environment,
+      bundleId: record.bundleId,
+      topic,
       priority: notification.priority,
       pushType: notification.pushType,
       payload: notification.payload,

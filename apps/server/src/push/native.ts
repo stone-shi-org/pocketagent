@@ -26,5 +26,11 @@ export function wireServerNativePush(
   push: PushService,
   nativePush: NativePushService,
 ): () => void {
-  return push.subscribeEvents((payload) => nativePush.send(payload));
+  return push.subscribeEvents(async (payload) => {
+    const [alertCounts] = await Promise.all([
+      nativePush.send(payload),
+      nativePush.sendLiveActivityForEvent(payload),
+    ]);
+    return alertCounts;
+  });
 }

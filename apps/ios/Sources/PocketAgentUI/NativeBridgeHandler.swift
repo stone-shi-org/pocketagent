@@ -71,7 +71,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 apns: NativePushConfig.isApnsBuildEnabled,
                 multiWindow: isPad,
                 audioSession: true,
-                pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice
+                pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice,
+                liveActivities: LiveActivityManager.isSupportedOnCurrentBuild
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {

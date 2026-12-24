@@ -149,7 +149,7 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     const statusBody = (await statusRes.json()) as {
       native: { enabled: boolean; mode: string; devices: number };
     };
-    expect(statusBody.native).toEqual({ enabled: false, mode: 'disabled', devices: 1 });
+    expect(statusBody.native).toEqual({ enabled: false, mode: 'disabled', devices: 1, liveActivities: 0 });
 
     // Hub logout removes the session's registered APNs device
     const logoutRes = await fetch(`${hub.baseUrl}/api/auth/logout`, {
