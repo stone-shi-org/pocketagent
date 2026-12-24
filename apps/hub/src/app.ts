@@ -332,7 +332,26 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   auth.onAllSessionsRevoked(() => {
     nativePush.unregisterAll();
   });
-  const pushRelay = new PushNotificationRelay({ registry, pushService: push, fetchImpl, log: app.log });
+  const pushRelay = new PushNotificationRelay({
+    registry,
+    pushService: push,
+    onLiveActivityUpdate: (update, ctx) => {
+      void nativePush
+        .sendLiveActivityUpdate({
+          activityKind: update.activityKind,
+          targetId: update.targetId,
+          hostId: ctx.hostId,
+          phase: update.phase,
+          ...(update.pendingApprovals !== undefined ? { pendingApprovals: update.pendingApprovals } : {}),
+          ...(update.progressPct !== undefined ? { progressPct: update.progressPct } : {}),
+          ...(update.startedAtMs !== undefined ? { startedAtMs: update.startedAtMs } : {}),
+          ...(update.labelKind !== undefined ? { labelKind: update.labelKind } : {}),
+        })
+        .catch(() => undefined);
+    },
+    fetchImpl,
+    log: app.log,
+  });
   const discovery = new DiscoveryService({
     enabled: config.mdnsDiscovery,
     registeredHosts: () => registry.list(),

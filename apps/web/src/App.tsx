@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
+import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import { installNativeBridgeHandlers, nativeBridge } from './native-bridge.js';
 import { ApiError } from './api/client.js';
@@ -108,6 +109,7 @@ export function App(): JSX.Element {
       void flushPendingClientErrors();
       nativeBridge.setAuthenticated(true);
     } else if (auth === 'anonymous') {
+      resetLiveActivitySyncState();
       nativeBridge.setAuthenticated(false);
     }
   }, [auth]);
@@ -148,6 +150,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   );
 
   const logout = useCallback(async () => {
+    resetLiveActivitySyncState();
     nativeBridge.setAuthenticated(false);
     try {
       await api.logout();
@@ -308,7 +311,9 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const handleGoList = useCallback(() => navigate({ name: 'list' }), [navigate]);
   const handleBreakoutComposeNoop = useCallback(() => undefined, []);
 
-  const phoneCiDock = useCiDockSummary(phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items);
+  const phoneCiItems = phoneHubMode ? phoneHubCiBuilds.items : phoneCiBuilds.items;
+  const phoneCiDock = useCiDockSummary(phoneCiItems);
+  useCiBuildsLiveActivity(phoneCiItems, { enabled: phoneLiveEnabled });
   const phoneLiveStatus = phoneLiveEnabled
     ? {
         totals: phoneSummary.totals,

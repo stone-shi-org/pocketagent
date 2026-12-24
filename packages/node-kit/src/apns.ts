@@ -1163,6 +1163,8 @@ export class NativePushService {
   private readonly http2Client: PooledApnsHttp2Client | null;
   private readonly tokenProvider: ApnsTokenProvider | null;
   private cachedServerId: string | null;
+  private readonly lastLiveActivitySigByToken = new Map<string, string>();
+  private readonly endingLiveActivityTokens = new Set<string>();
 
   constructor(
     private readonly db: NativePushDbLike,
@@ -1306,12 +1308,16 @@ export class NativePushService {
     this.db
       .prepare('DELETE FROM native_live_activity_tokens WHERE session_public_id = ?')
       .run(sessionPublicId);
+    this.lastLiveActivitySigByToken.clear();
+    this.endingLiveActivityTokens.clear();
     return devicesRemoved;
   }
 
   unregisterAll(): number {
     const devicesRemoved = this.db.prepare('DELETE FROM native_push_devices').run().changes;
     this.db.prepare('DELETE FROM native_live_activity_tokens').run();
+    this.lastLiveActivitySigByToken.clear();
+    this.endingLiveActivityTokens.clear();
     return devicesRemoved;
   }
 
@@ -1355,6 +1361,8 @@ export class NativePushService {
     if (!DEVICE_TOKEN_RE.test(token)) {
       throw new Error('Invalid APNs Live Activity push token.');
     }
+    this.lastLiveActivitySigByToken.delete(token);
+    this.endingLiveActivityTokens.delete(token);
     const targetId = sanitizeOpaqueId(input.targetId);
     if (!targetId) {
       throw new Error('Invalid Live Activity target identifier.');
@@ -1415,6 +1423,8 @@ export class NativePushService {
 
   unregisterLiveActivity(platform: ApnsPlatform, pushToken: string): boolean {
     const token = normalizeDeviceToken(pushToken);
+    this.lastLiveActivitySigByToken.delete(token);
+    this.endingLiveActivityTokens.delete(token);
     return (
       this.db
         .prepare('DELETE FROM native_live_activity_tokens WHERE platform = ? AND push_token = ?')
@@ -1490,9 +1500,29 @@ export class NativePushService {
 
     let sent = 0;
     let pruned = 0;
+    const cs = notification.payload.aps['content-state'];
+    const stateSig = `${notification.event}|${cs.phase}|${cs.statusLabel}|${cs.pendingApprovals}|${cs.progressPct ?? ''}`;
 
     await Promise.all(
       records.map(async (record) => {
+        const token = record.pushToken;
+        if (this.endingLiveActivityTokens.has(token)) return;
+        const previousSig = this.lastLiveActivitySigByToken.get(token);
+        if (previousSig === stateSig) return;
+        this.lastLiveActivitySigByToken.set(token, stateSig);
+        if (notification.event === 'end') {
+          this.endingLiveActivityTokens.add(token);
+        }
+        const rollbackDedup = (): void => {
+          this.endingLiveActivityTokens.delete(token);
+          if (this.lastLiveActivitySigByToken.get(token) === stateSig) {
+            if (previousSig !== undefined) {
+              this.lastLiveActivitySigByToken.set(token, previousSig);
+            } else {
+              this.lastLiveActivitySigByToken.delete(token);
+            }
+          }
+        };
         try {
           let result: ApnsDeliveryResult | null = null;
           if (directConfig && tokenProvider) {
@@ -1505,7 +1535,10 @@ export class NativePushService {
           } else {
             const isOperatorRelay = Boolean(this.config?.relayUrl);
             const targetRelay = this.config?.relayUrl ?? record.relayUrl;
-            if (!targetRelay) return;
+            if (!targetRelay) {
+              rollbackDedup();
+              return;
+            }
             result = await this.deliverLiveActivityViaRelay(
               record,
               targetRelay,
@@ -1522,6 +1555,8 @@ export class NativePushService {
             }
             return;
           }
+
+          rollbackDedup();
 
           if (result.status === 403 && result.reason === 'ExpiredProviderToken' && tokenProvider) {
             tokenProvider.invalidate();
@@ -1552,6 +1587,7 @@ export class NativePushService {
             'APNs Live Activity push delivery failed',
           );
         } catch (err) {
+          rollbackDedup();
           this.logger?.warn(
             {
               tokenPrefix: deviceTokenPrefix(record.pushToken),

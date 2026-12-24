@@ -11,6 +11,12 @@ import ActivityKit
 ///
 /// Active strictly on `PaidRelease` builds where `ActivityKit` is available; compiles
 /// to a lightweight no-op stub on `FreeDev`, SwiftPM, and `xtool`/`x86sim` builds.
+///
+/// Swift 6 concurrency note: `Activity<Attributes>` is not `Sendable`, and its
+/// `update`/`end`/`pushTokenUpdates`/`activityStateUpdates` APIs are nonisolated.
+/// Only `Sendable` activity IDs (`String`), `LiveActivityContentState`, and
+/// `ActivityContent` cross task boundaries; lookups happen inside `nonisolated`
+/// helpers right where each async call runs.
 @MainActor
 public final class LiveActivityManager: ObservableObject {
     public static let shared = LiveActivityManager()
@@ -62,18 +68,16 @@ public final class LiveActivityManager: ObservableObject {
         let relevance: Double = request.phase == .waitingApproval ? 1.0 : 0.5
         let content = ActivityContent(state: state, staleDate: staleDate, relevanceScore: relevance)
 
-        if let existing = findActivity(forKey: key) {
+        if let existingID = Self.findActiveActivityID(forKey: key) {
             if request.phase.isTerminal {
-                let policy: ActivityUIDismissalPolicy = .after(
-                    Date().addingTimeInterval(LiveActivityConfig.endDismissalDelaySeconds)
-                )
+                let dismissAfter = Date().addingTimeInterval(LiveActivityConfig.endDismissalDelaySeconds)
                 Task { @MainActor [weak self] in
-                    await existing.end(content, dismissalPolicy: policy)
+                    await Self.endActivity(id: existingID, content: content, dismissAt: dismissAfter, immediate: false)
                     await self?.unregisterTrackedToken(forKey: key)
                 }
             } else {
                 Task {
-                    await existing.update(content)
+                    await Self.updateActivity(id: existingID, content: content)
                 }
             }
             return
@@ -88,16 +92,10 @@ public final class LiveActivityManager: ObservableObject {
             deepLinkHash: request.deepLinkHash,
             startedAtEpochSec: request.startedAtEpochSec ?? nowSec
         )
-        do {
-            let activity = try Activity<PocketAgentActivityAttributes>.request(
-                attributes: attributes,
-                content: content,
-                pushType: .token
-            )
-            observe(activity: activity, key: key, request: request, serverURL: profile.urlString)
-        } catch {
-            // Activity limit reached or disabled by user — ignore gracefully without crashing.
+        guard let activityID = Self.requestActivity(attributes: attributes, content: content) else {
+            return
         }
+        observe(activityID: activityID, key: key, request: request, serverURL: profile.urlString)
         #else
         _ = (request, profile)
         #endif
@@ -111,7 +109,7 @@ public final class LiveActivityManager: ObservableObject {
             targetID: request.targetID,
             hostID: request.hostID
         )
-        guard let existing = findActivity(forKey: key) else {
+        guard let existing = Self.findActiveActivitySnapshot(forKey: key) else {
             Task { @MainActor [weak self] in
                 await self?.unregisterTrackedToken(forKey: key)
             }
@@ -121,16 +119,15 @@ public final class LiveActivityManager: ObservableObject {
         let state = LiveActivityContentState(
             phase: finalPhase,
             pendingApprovals: 0,
-            progressPct: existing.content.state.progressPct,
-            startedAtEpochSec: existing.content.state.startedAtEpochSec,
+            progressPct: existing.progressPct,
+            startedAtEpochSec: existing.startedAtEpochSec,
             updatedAtEpochSec: Int(Date().timeIntervalSince1970)
         )
         let content = ActivityContent(state: state, staleDate: nil)
-        let policy: ActivityUIDismissalPolicy = request.immediate
-            ? .immediate
-            : .after(Date().addingTimeInterval(LiveActivityConfig.endDismissalDelaySeconds))
+        let dismissAfter = Date().addingTimeInterval(LiveActivityConfig.endDismissalDelaySeconds)
+        let immediate = request.immediate
         Task { @MainActor [weak self] in
-            await existing.end(content, dismissalPolicy: policy)
+            await Self.endActivity(id: existing.id, content: content, dismissAt: dismissAfter, immediate: immediate)
             await self?.unregisterTrackedToken(forKey: key)
         }
         #else
@@ -152,18 +149,15 @@ public final class LiveActivityManager: ObservableObject {
                 await self?.unregisterTrackedToken(forKey: key)
             }
         }
+        let idsToEnd: [String]
         if serverURL == nil {
-            for activity in Activity<PocketAgentActivityAttributes>.activities {
-                Task {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
+            idsToEnd = Self.allActivityIDs(matchingKeys: nil)
         } else {
-            let keySet = Set(matchingKeys)
-            for activity in Activity<PocketAgentActivityAttributes>.activities where keySet.contains(activity.attributes.trackingKey) {
-                Task {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
+            idsToEnd = Self.allActivityIDs(matchingKeys: Set(matchingKeys))
+        }
+        for activityID in idsToEnd {
+            Task {
+                await Self.endActivity(id: activityID, content: nil, dismissAt: Date(), immediate: true)
             }
         }
         #else
@@ -181,42 +175,142 @@ public final class LiveActivityManager: ObservableObject {
     }
 
     #if canImport(ActivityKit) && PAID_RELEASE
-    private func findActivity(forKey key: String) -> Activity<PocketAgentActivityAttributes>? {
+    private struct ActiveActivitySnapshot: Sendable {
+        let id: String
+        let progressPct: Int?
+        let startedAtEpochSec: Int?
+    }
+
+    private nonisolated static func findActiveActivityID(forKey key: String) -> String? {
         Activity<PocketAgentActivityAttributes>.activities.first {
             $0.attributes.trackingKey == key && ($0.activityState == .active || $0.activityState == .stale)
+        }?.id
+    }
+
+    private nonisolated static func findActiveActivitySnapshot(forKey key: String) -> ActiveActivitySnapshot? {
+        guard let activity = Activity<PocketAgentActivityAttributes>.activities.first(where: {
+            $0.attributes.trackingKey == key && ($0.activityState == .active || $0.activityState == .stale)
+        }) else {
+            return nil
+        }
+        return ActiveActivitySnapshot(
+            id: activity.id,
+            progressPct: activity.content.state.progressPct,
+            startedAtEpochSec: activity.content.state.startedAtEpochSec
+        )
+    }
+
+    private nonisolated static func allActivityIDs(matchingKeys: Set<String>?) -> [String] {
+        Activity<PocketAgentActivityAttributes>.activities.compactMap { activity in
+            if let matchingKeys, !matchingKeys.contains(activity.attributes.trackingKey) {
+                return nil
+            }
+            return activity.id
+        }
+    }
+
+    private nonisolated static func requestActivity(
+        attributes: PocketAgentActivityAttributes,
+        content: ActivityContent<LiveActivityContentState>
+    ) -> String? {
+        do {
+            let activity = try Activity<PocketAgentActivityAttributes>.request(
+                attributes: attributes,
+                content: content,
+                pushType: .token
+            )
+            return activity.id
+        } catch {
+            // Activity limit reached or disabled by user — ignore gracefully without crashing.
+            return nil
+        }
+    }
+
+    private nonisolated static func updateActivity(
+        id: String,
+        content: ActivityContent<LiveActivityContentState>
+    ) async {
+        guard let activity = Activity<PocketAgentActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.update(content)
+    }
+
+    private nonisolated static func endActivity(
+        id: String,
+        content: ActivityContent<LiveActivityContentState>?,
+        dismissAt: Date,
+        immediate: Bool
+    ) async {
+        guard let activity = Activity<PocketAgentActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        let policy: ActivityUIDismissalPolicy = immediate ? .immediate : .after(dismissAt)
+        await activity.end(content, dismissalPolicy: policy)
+    }
+
+    private nonisolated static func observePushTokens(
+        activityID: String,
+        onToken: @escaping @Sendable (Data) async -> Void
+    ) async {
+        guard let activity = Activity<PocketAgentActivityAttributes>.activities.first(where: { $0.id == activityID }) else {
+            return
+        }
+        if let initial = activity.pushToken {
+            await onToken(initial)
+        }
+        for await tokenData in activity.pushTokenUpdates {
+            await onToken(tokenData)
+        }
+    }
+
+    private nonisolated static func observeActivityState(
+        activityID: String,
+        onEnded: @escaping @Sendable () async -> Void
+    ) async {
+        guard let activity = Activity<PocketAgentActivityAttributes>.activities.first(where: { $0.id == activityID }) else {
+            return
+        }
+        for await state in activity.activityStateUpdates {
+            if state == .ended || state == .dismissed {
+                await onEnded()
+                break
+            }
         }
     }
 
     private func observe(
-        activity: Activity<PocketAgentActivityAttributes>,
+        activityID: String,
         key: String,
         request: LiveActivitySyncRequest,
         serverURL: String
     ) {
         observationTasks.removeValue(forKey: key)?.cancel()
-        let task = Task { @MainActor [weak self] in
+        let activityKind = request.activityKind
+        let targetID = request.targetID
+        let hostID = request.hostID
+        let onToken: @Sendable (Data) async -> Void = { [weak self] tokenData in
+            let hex = NativePushTokenEncoder.hexString(from: tokenData)
+            guard NativePushTokenEncoder.isValidHexToken(hex) else { return }
+            await self?.registerToken(
+                hex,
+                forKey: key,
+                activityKind: activityKind,
+                targetID: targetID,
+                hostID: hostID,
+                serverURL: serverURL
+            )
+        }
+        let onEnded: @Sendable () async -> Void = { [weak self] in
+            await self?.unregisterTrackedToken(forKey: key)
+        }
+        let task = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
-                    for await tokenData in activity.pushTokenUpdates {
-                        let hex = NativePushTokenEncoder.hexString(from: tokenData)
-                        guard NativePushTokenEncoder.isValidHexToken(hex) else { continue }
-                        await self?.registerToken(
-                            hex,
-                            forKey: key,
-                            activityKind: request.activityKind,
-                            targetID: request.targetID,
-                            hostID: request.hostID,
-                            serverURL: serverURL
-                        )
-                    }
+                    await Self.observePushTokens(activityID: activityID, onToken: onToken)
                 }
                 group.addTask {
-                    for await state in activity.activityStateUpdates {
-                        if state == .ended || state == .dismissed {
-                            await self?.unregisterTrackedToken(forKey: key)
-                            break
-                        }
-                    }
+                    await Self.observeActivityState(activityID: activityID, onEnded: onEnded)
                 }
             }
         }
@@ -231,7 +325,10 @@ public final class LiveActivityManager: ObservableObject {
         hostID: String?,
         serverURL: String
     ) async {
-        if let prev = registeredTokens[key], prev.token != hex {
+        if let prev = registeredTokens[key] {
+            if prev.token == hex && prev.serverURL == serverURL {
+                return
+            }
             await postUnregister(token: prev.token, serverURL: prev.serverURL)
         }
         registeredTokens[key] = (token: hex, serverURL: serverURL)

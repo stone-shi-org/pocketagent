@@ -232,21 +232,43 @@ final class ShareComposeViewModel: ObservableObject {
         case .deduplicated:
             toastMessage = destination == .notesClip ? "Already clipped in Notes" : "Already saved"
             return true
-        case .retryable, .needsAuth:
+        case .connectivityFailure(_, let progress), .retryable(_, let progress), .needsAuth(let progress):
+            let isNeedsAuth: Bool
+            if case .needsAuth = result {
+                isNeedsAuth = true
+            } else {
+                isNeedsAuth = false
+            }
+            let queuedAttachments: [CaptureAttachmentPayload]
+            if destination == .notesClip {
+                queuedAttachments = []
+            } else {
+                queuedAttachments = attachmentPayloads.enumerated().map { idx, att in
+                    let uploadedID = progress.clearStagedAttachmentIDs ? nil : (progress.uploadedAttachmentIDs[idx] ?? att.uploadedAttachmentID)
+                    return CaptureAttachmentPayload(
+                        fileName: att.fileName,
+                        mimeType: att.mimeType,
+                        data: att.data,
+                        uploadedAttachmentID: uploadedID
+                    )
+                }
+            }
             let draft = CaptureDraft(
+                id: captureUUID,
+                captureID: captureID,
                 profileID: profile.id,
                 hostID: hostID,
                 vaultID: destination.requiresVault ? selectedVaultID : nil,
-                plannerChatID: chatID,
+                plannerChatID: progress.resolvedPlannerChatID ?? chatID,
                 destination: destination,
                 urlString: payload.urlString,
                 text: bodyText,
                 title: titleText,
-                attachments: destination == .notesClip ? [] : attachmentPayloads
+                attachments: queuedAttachments
             )
             switch queueStore.enqueue(draft) {
             case .enqueued:
-                toastMessage = result == .needsAuth
+                toastMessage = isNeedsAuth
                     ? "Saved offline — open PocketAgent to sign in"
                     : "Saved offline — will send when back online"
                 return true

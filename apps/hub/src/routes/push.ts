@@ -159,9 +159,19 @@ export const hubPushRoutes: FastifyPluginAsync = async (app) => {
           },
         });
       }
-      nativePush.registerLiveActivity(parsed.data, {
-        sessionPublicId: sessionPublicId(session.id),
-      });
+      let resolvedHostId = parsed.data.hostId;
+      if (!resolvedHostId || resolvedHostId === 'local') {
+        resolvedHostId = app.hub.registry.listRows().find((r) => r.is_default === 1)?.id ?? resolvedHostId;
+      }
+      nativePush.registerLiveActivity(
+        {
+          ...parsed.data,
+          ...(resolvedHostId ? { hostId: resolvedHostId } : {}),
+        },
+        {
+          sessionPublicId: sessionPublicId(session.id),
+        },
+      );
       request.log.info(
         {
           platform: parsed.data.platform,

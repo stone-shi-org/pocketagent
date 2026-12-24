@@ -228,12 +228,16 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
       onClose: () => {
         activeStreams.delete(stream);
         unsubscribe();
+        unsubscribeLiveActivities();
       },
     });
     activeStreams.add(stream);
 
     const unsubscribe = push.subscribeEvents((payload) => {
       stream.write(payload);
+    });
+    const unsubscribeLiveActivities = push.subscribeLiveActivities((update) => {
+      stream.writeEvent('live-activity', update);
     });
 
     // Replay currently pending approvals on connect.

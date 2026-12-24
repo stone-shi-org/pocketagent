@@ -88,7 +88,8 @@ import {
 } from '../agent/pinned-notes-pref.js';
 import { toPlannerModelInfos } from '../agent/planner-models.js';
 import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { latestBuildForPlannerChat, useCiBuilds } from '../hosts/useCiBuilds.js';
 import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 import { BrowserButton, useBrowserScope, useOpenBrowser } from './BrowserButton.js';
@@ -613,6 +614,7 @@ export function PlannerChatPane({
 }: PlannerChatPaneProps): JSX.Element {
   const api = useHostApi();
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   // PA-165: a turn that finishes while this chat is on screen has been read.
   const [turnsFinished, setTurnsFinished] = useState(0);
   useMarkChatRead('planner', chatId, { active, turnSignal: turnsFinished });
@@ -1801,6 +1803,15 @@ export function PlannerChatPane({
       title: chat?.title ?? null,
     });
   }, [onStatusChange, isChatBusy, isChatWaiting, transcript?.pending.length, chat?.title]);
+
+  useAgentTurnLiveActivity({
+    kind: 'planner',
+    targetId: chatId,
+    hostId: hubHostId,
+    busy: isChatBusy,
+    awaitingApproval: (transcript?.pending.length ?? 0) > 0,
+    pendingApprovals: transcript?.pending.length ?? 0,
+  });
 
   const effectiveAutoApproveWorkspace = resolveEffectiveAutoApproveWorkspace(
     attachedDocWorkspace,

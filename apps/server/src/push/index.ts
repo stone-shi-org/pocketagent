@@ -1,13 +1,16 @@
 import webpush from 'web-push';
-import type { PushPayload } from '@pocketagent/protocol';
+import type { NativeLiveActivityStreamEvent, PushPayload } from '@pocketagent/protocol';
 import type { Db } from '../db/index.js';
 
-export type { PushPayload };
+export type { NativeLiveActivityStreamEvent, PushPayload };
 
 export type PushDeliveryCounts = { sent: number; pruned: number };
 export type PushEventListener = (
   payload: PushPayload,
 ) => void | PushDeliveryCounts | Promise<void | PushDeliveryCounts>;
+export type LiveActivityEventListener = (
+  update: NativeLiveActivityStreamEvent,
+) => void | Promise<void>;
 
 interface SubscriptionRow {
   endpoint: string;
@@ -32,6 +35,7 @@ export class PushService {
   private publicKey: string | null = null;
   private enabled = false;
   private readonly listeners = new Set<PushEventListener>();
+  private readonly liveActivityListeners = new Set<LiveActivityEventListener>();
 
   constructor(
     private readonly db: Db,
@@ -53,6 +57,33 @@ export class PushService {
 
   hasListeners(): boolean {
     return this.listeners.size > 0;
+  }
+
+  /**
+   * PA-338: Subscribe to generic, non-notifying Live Activity state transitions
+   * (approval requested/resolved, turn complete even when clients are attached,
+   * CI queued/running/cancelled/no-build). Never triggers Web Push alerts.
+   */
+  subscribeLiveActivities(listener: LiveActivityEventListener): () => void {
+    this.liveActivityListeners.add(listener);
+    return () => {
+      this.liveActivityListeners.delete(listener);
+    };
+  }
+
+  emitLiveActivity(update: NativeLiveActivityStreamEvent): void {
+    for (const listener of this.liveActivityListeners) {
+      try {
+        const res = listener(update);
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch((err: unknown) => {
+            this.logger?.warn({ err }, 'live activity listener rejected');
+          });
+        }
+      } catch (err) {
+        this.logger?.warn({ err }, 'live activity listener threw');
+      }
+    }
   }
 
   init(contact: string): void {

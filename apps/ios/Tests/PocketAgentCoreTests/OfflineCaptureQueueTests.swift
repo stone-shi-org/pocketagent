@@ -125,10 +125,13 @@ final class OfflineCaptureQueueTests: XCTestCase {
         let fileURL = store.attachmentURL(for: att)
         XCTAssertEqual(try Data(contentsOf: fileURL), bytes)
 
-        // Drop an orphan file and verify pruning leaves live attachment intact
+        // Drop an orphan file: inside grace period it is KEPT; after grace period it is pruned
         let orphanURL = paths.captureAttachmentsDirectoryURL.appendingPathComponent("orphan.bin")
         try Data("x".utf8).write(to: orphanURL)
-        XCTAssertEqual(store.pruneOrphanedAttachmentFiles(), 1)
+        XCTAssertEqual(store.pruneOrphanedAttachmentFiles(now: t0, gracePeriodSeconds: 300), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphanURL.path))
+        let staleDate = Date().addingTimeInterval(600)
+        XCTAssertEqual(store.pruneOrphanedAttachmentFiles(now: staleDate, gracePeriodSeconds: 300), 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
 
@@ -163,7 +166,7 @@ final class OfflineCaptureQueueTests: XCTestCase {
         XCTAssertEqual(store.dueItems(at: t0.addingTimeInterval(12)).map(\.id), [i1.id])
 
         // Needs auth pauses without burning an attempt
-        transport.setHandler { _, _ in .needsAuth }
+        transport.setHandler { _, _ in .needsAuth() }
         let rAuth = await flusher.flush(for: profile, now: t0.addingTimeInterval(12))
         XCTAssertTrue(rAuth.pausedForAuth)
         XCTAssertEqual(store.allItems().first?.attemptCount, 1)
@@ -246,5 +249,196 @@ final class OfflineCaptureQueueTests: XCTestCase {
         XCTAssertEqual(bodyJSON["target"] as? String, "daily")
         XCTAssertEqual(bodyJSON["captureId"] as? String, "ios-12345678")
         XCTAssertEqual(bodyJSON["attachmentIds"] as? [String], ["att_abcdefghijklmnop"])
+    }
+
+    func testConnectivityFailuresDoNotCountTowardRetryCap() async throws {
+        XCTAssertTrue(URLSessionCaptureTransport.isConnectivityError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)))
+        XCTAssertTrue(URLSessionCaptureTransport.isConnectivityError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+        XCTAssertTrue(URLSessionCaptureTransport.isConnectivityError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)))
+        XCTAssertFalse(URLSessionCaptureTransport.isConnectivityError(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
+        XCTAssertFalse(URLSessionCaptureTransport.isConnectivityError(NSError(domain: "Other", code: 1)))
+
+        let policy = CaptureRetryPolicy(maxAttempts: 2, baseDelaySeconds: 5, maxDelaySeconds: 20)
+        let store = OfflineCaptureQueueStore(paths: AppGroupPaths(rootURL: tempRoot), policy: policy)
+        let d1 = CaptureDraft(profileID: profile.id, destination: .pocketAgent, text: "flight note")
+        let d2 = CaptureDraft(profileID: profile.id, destination: .pocketAgent, text: "second note")
+        guard case .enqueued(let i1) = store.enqueue(d1, now: t0),
+              case .enqueued = store.enqueue(d2, now: t0.addingTimeInterval(1)) else {
+            return XCTFail("Expected enqueue")
+        }
+
+        let transport = FakeCaptureTransport { _, _ in
+            .connectivityFailure("The Internet connection appears to be offline.")
+        }
+        let flusher = CaptureQueueFlusher(store: store, transport: transport)
+
+        var clock = t0.addingTimeInterval(2)
+        for step in 1...10 {
+            let report = await flusher.flush(for: profile, now: clock)
+            XCTAssertTrue(report.pausedForOffline, "step \(step)")
+            XCTAssertEqual(report.attempted, 1, "Should stop flush early while offline")
+            XCTAssertEqual(report.permanentFailed, 0, "Offline must never permanently fail (step \(step))")
+            XCTAssertEqual(report.remainingPending, 2)
+            let updated = try XCTUnwrap(store.allItems().first(where: { $0.id == i1.id }))
+            XCTAssertEqual(updated.attemptCount, 0)
+            XCTAssertEqual(updated.connectivityFailureCount, step)
+            XCTAssertEqual(updated.status, .failedRetryable)
+            clock = (updated.nextRetryAt ?? clock).addingTimeInterval(1)
+        }
+
+        // Once server-side retryable errors happen, attemptCount increments and caps at maxAttempts (2)
+        transport.setHandler { _, _ in .retryable("HTTP 503") }
+        let r1 = await flusher.flush(for: profile, now: clock)
+        XCTAssertFalse(r1.pausedForOffline)
+        XCTAssertEqual(store.allItems().first(where: { $0.id == i1.id })?.attemptCount, 1)
+        XCTAssertEqual(store.allItems().first(where: { $0.id == i1.id })?.connectivityFailureCount, 0)
+        clock = clock.addingTimeInterval(100)
+        let r2 = await flusher.flush(for: profile, now: clock)
+        XCTAssertEqual(r2.permanentFailed, 2)
+        XCTAssertEqual(store.allItems().first(where: { $0.id == i1.id })?.status, .failedPermanent)
+    }
+
+    func testPreservesCaptureIDChatIDAndAttachmentIDsAcrossRetries() async throws {
+        let store = OfflineCaptureQueueStore(
+            paths: AppGroupPaths(rootURL: tempRoot),
+            policy: CaptureRetryPolicy(maxAttempts: 5, baseDelaySeconds: 1, maxDelaySeconds: 5)
+        )
+        let customUUID = UUID()
+        let customCaptureID = "ios-custom-keep-me"
+        let draft = CaptureDraft(
+            id: customUUID,
+            captureID: customCaptureID,
+            profileID: profile.id,
+            destination: .pocketAgent,
+            text: "analyze PDF",
+            attachments: [
+                CaptureAttachmentPayload(
+                    fileName: "a.pdf",
+                    mimeType: "application/pdf",
+                    data: Data("pdf".utf8),
+                    uploadedAttachmentID: "att_from_share_ext_123456"
+                ),
+            ]
+        )
+        guard case .enqueued(let item) = store.enqueue(draft, now: t0) else {
+            return XCTFail("Expected enqueue")
+        }
+        XCTAssertEqual(item.id, customUUID)
+        XCTAssertEqual(item.captureID, customCaptureID)
+        XCTAssertEqual(item.attachments.first?.uploadedAttachmentID, "att_from_share_ext_123456")
+
+        // Enqueueing a second draft with the same captureID deduplicates cleanly
+        let dupDraft = CaptureDraft(
+            captureID: customCaptureID,
+            profileID: profile.id,
+            destination: .pocketAgent,
+            text: "slightly different text"
+        )
+        guard case .deduplicated(let dup) = store.enqueue(dupDraft, now: t0.addingTimeInterval(1)) else {
+            return XCTFail("Same captureID should deduplicate")
+        }
+        XCTAssertEqual(dup.id, customUUID)
+
+        // First flush records newly created plannerChatID on connectivity failure
+        let transport = FakeCaptureTransport { claimed, _ in
+            XCTAssertEqual(claimed.captureID, customCaptureID)
+            XCTAssertEqual(claimed.attachments.first?.uploadedAttachmentID, "att_from_share_ext_123456")
+            return .connectivityFailure(
+                "timed out after creating chat",
+                progress: CaptureDeliveryProgress(
+                    uploadedAttachmentIDs: [0: "att_from_share_ext_123456"],
+                    resolvedPlannerChatID: "chat_created_once"
+                )
+            )
+        }
+        let flusher = CaptureQueueFlusher(store: store, transport: transport)
+        _ = await flusher.flush(for: profile, now: t0.addingTimeInterval(2))
+        let afterFail = try XCTUnwrap(store.allItems().first)
+        XCTAssertEqual(afterFail.plannerChatID, "chat_created_once")
+        XCTAssertEqual(afterFail.captureID, customCaptureID)
+        XCTAssertEqual(afterFail.attachments.first?.uploadedAttachmentID, "att_from_share_ext_123456")
+
+        // Next flush sees the persisted chat ID and can clear expired attachment IDs on request
+        transport.setHandler { claimed, _ in
+            XCTAssertEqual(claimed.plannerChatID, "chat_created_once")
+            return .retryable(
+                "attachment expired",
+                progress: CaptureDeliveryProgress(
+                    resolvedPlannerChatID: "chat_created_once",
+                    clearStagedAttachmentIDs: true
+                )
+            )
+        }
+        _ = await flusher.flush(for: profile, now: t0.addingTimeInterval(10))
+        let afterReset = try XCTUnwrap(store.allItems().first)
+        XCTAssertEqual(afterReset.plannerChatID, "chat_created_once")
+        XCTAssertNil(afterReset.attachments.first?.uploadedAttachmentID)
+    }
+
+    func testCorruptIndexIsQuarantinedAndPreservesAttachments() throws {
+        let paths = AppGroupPaths(rootURL: tempRoot)
+        try paths.ensureDirectoriesExist()
+        let store = OfflineCaptureQueueStore(paths: paths)
+        let attFile = paths.captureAttachmentsDirectoryURL.appendingPathComponent("keep-me.pdf")
+        try Data("important".utf8).write(to: attFile)
+        try Data("{not valid json!!!".utf8).write(to: paths.captureQueueIndexURL)
+
+        // Enqueue rejects with corruptIndex and quarantines the broken file instead of wiping it
+        let draft = CaptureDraft(profileID: profile.id, destination: .pocketAgent, text: "new")
+        let res = store.enqueue(draft, now: t0)
+        guard case .rejected(.corruptIndex(let quarantinedName)) = res else {
+            return XCTFail("Expected corruptIndex rejection, got \(res)")
+        }
+        XCTAssertNotNil(quarantinedName)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.captureQueueIndexURL.path))
+        XCTAssertEqual(store.quarantinedIndexFiles().count, 1)
+
+        // Corrupt index must also never cause prune to delete staged attachments
+        try Data("corrupt-again".utf8).write(to: paths.captureQueueIndexURL)
+        XCTAssertEqual(store.pruneOrphanedAttachmentFiles(now: Date().addingTimeInterval(9999), gracePeriodSeconds: 0), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: attFile.path))
+        XCTAssertThrowsError(try {
+            try Data("corrupt-3".utf8).write(to: paths.captureQueueIndexURL)
+            _ = try store.loadAllItems()
+        }())
+    }
+
+    func testTwoStoreInstancesInterleaveSafelyUnderFileLock() async throws {
+        let paths = AppGroupPaths(rootURL: tempRoot)
+        let appStore = OfflineCaptureQueueStore(paths: paths)
+        let extStore = OfflineCaptureQueueStore(paths: paths)
+        let profileID = profile.id
+        let baseTime = t0
+
+        // Concurrently enqueue 20 distinct items from two separate store instances (simulating app + extension)
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<10 {
+                group.addTask {
+                    let d = CaptureDraft(profileID: profileID, destination: .pocketAgent, text: "app-\(idx)")
+                    _ = appStore.enqueue(d, now: baseTime.addingTimeInterval(Double(idx)))
+                }
+                group.addTask {
+                    let d = CaptureDraft(profileID: profileID, destination: .pocketAgent, text: "ext-\(idx)")
+                    _ = extStore.enqueue(d, now: baseTime.addingTimeInterval(Double(idx)))
+                }
+            }
+        }
+        XCTAssertEqual(try appStore.loadAllItems().count, 20)
+        XCTAssertEqual(try extStore.loadAllItems().count, 20)
+
+        // Concurrently claiming the same item via markUploading succeeds for exactly one instance
+        let targetID = try XCTUnwrap(appStore.allItems().first?.id)
+        async let claimA = Task.detached { appStore.markUploading(id: targetID, now: baseTime.addingTimeInterval(30)) }.value
+        async let claimB = Task.detached { extStore.markUploading(id: targetID, now: baseTime.addingTimeInterval(30)) }.value
+        let (resA, resB) = await (claimA, claimB)
+        XCTAssertEqual([resA != nil, resB != nil].filter { $0 }.count, 1)
+
+        // Active upload is NOT stolen by a sibling flush before staleUploadSeconds
+        let transport = FakeCaptureTransport { _, _ in .succeeded }
+        let siblingFlusher = CaptureQueueFlusher(store: extStore, transport: transport)
+        let report = await siblingFlusher.flush(for: profile, now: baseTime.addingTimeInterval(40), staleUploadSeconds: 180)
+        XCTAssertEqual(report.succeeded, 19)
+        XCTAssertFalse(transport.snapshotDeliveredIDs().contains(targetID))
+        XCTAssertEqual(appStore.allItems().map(\.id), [targetID])
     }
 }

@@ -1,10 +1,19 @@
-import type { HostPushStatus, PushPayload } from '@pocketagent/protocol';
+import {
+  NativeLiveActivityStreamEvent,
+  type HostPushStatus,
+  type PushPayload,
+} from '@pocketagent/protocol';
 import type { HostRegistry } from '../registry/store.js';
 import type { HubPushService } from './service.js';
 
 export interface PushNotificationRelayOptions {
   readonly registry: HostRegistry;
   readonly pushService: HubPushService;
+  /** PA-338: receives named `event: live-activity` SSE frames from bound backends (never triggers Web Push). */
+  readonly onLiveActivityUpdate?: (
+    update: NativeLiveActivityStreamEvent,
+    context: { readonly hostId: string },
+  ) => void | Promise<void>;
   readonly fetchImpl?: typeof fetch;
   readonly reconnectIntervalMs?: number;
   readonly log?: {
@@ -202,13 +211,37 @@ export class PushNotificationRelay {
           while (boundary >= 0) {
             const frame = buffer.slice(0, boundary).trim();
             buffer = buffer.slice(boundary + 2);
-            if (frame.length > 0 && frame.startsWith('data:')) {
-              const jsonText = frame.slice(5).trim();
-              try {
-                const payload = JSON.parse(jsonText) as PushPayload;
-                void this.dispatchPayload(row, payload);
-              } catch (err) {
-                this.options.log?.warn({ err, hostId }, 'malformed push event frame');
+            if (frame.length > 0) {
+              let eventName = 'message';
+              const dataLines: string[] = [];
+              for (const rawLine of frame.split('\n')) {
+                const line = rawLine.replace(/\r$/, '');
+                if (line.startsWith(':')) continue;
+                if (line.startsWith('event:')) {
+                  eventName = line.slice(6).trim() || 'message';
+                } else if (line.startsWith('data:')) {
+                  dataLines.push(line.slice(5).trim());
+                }
+              }
+              if (dataLines.length > 0) {
+                const jsonText = dataLines.join('\n');
+                try {
+                  const parsed: unknown = JSON.parse(jsonText);
+                  if (eventName === 'live-activity') {
+                    const checked = NativeLiveActivityStreamEvent.safeParse(parsed);
+                    if (checked.success && this.options.onLiveActivityUpdate) {
+                      void Promise.resolve(
+                        this.options.onLiveActivityUpdate(checked.data, { hostId: row.id }),
+                      ).catch((err: unknown) => {
+                        this.options.log?.warn({ err, hostId }, 'live activity relay handler rejected');
+                      });
+                    }
+                  } else if (eventName === 'message') {
+                    void this.dispatchPayload(row, parsed as PushPayload);
+                  }
+                } catch (err) {
+                  this.options.log?.warn({ err, hostId }, 'malformed push event frame');
+                }
               }
             }
             boundary = buffer.indexOf('\n\n');

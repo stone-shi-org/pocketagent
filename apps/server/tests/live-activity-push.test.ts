@@ -280,6 +280,7 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
         POCKETAGENT_APNS_KEY_ID: 'TESTKEY123',
         POCKETAGENT_APNS_TEAM_ID: 'TEAMID1234',
         POCKETAGENT_APNS_BUNDLE_ID: DEFAULT_IOS_BUNDLE_ID,
+        POCKETAGENT_SETTINGS_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       },
       {
         privateKeyPem: pem,
@@ -380,6 +381,7 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
       {
         POCKETAGENT_APNS_RELAY_URL: 'https://relay.example.com/v1/apns',
         POCKETAGENT_APNS_BUNDLE_ID: DEFAULT_IOS_BUNDLE_ID,
+        POCKETAGENT_SETTINGS_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       },
       { fetchImpl: fakeFetch },
     );
@@ -418,5 +420,187 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
     expect(relayInits.every((i) => i?.redirect === 'error')).toBe(true);
     expect(JSON.stringify(parsed)).not.toContain('secret-branch');
     expect(testApp.context.nativePush.countLiveActivities()).toBe(0);
+  });
+
+  it('drives approval-resolved -> running, turn-complete even when attached, CI no-build expiry, dedup, and named SSE frames', async () => {
+    const sentRequests: ApnsHttp2Request[] = [];
+    const pem = generateP256Pem();
+    testApp = await makeApp(
+      {
+        POCKETAGENT_APNS_KEY_PATH: '/unused/AuthKey_TESTKEY123.p8',
+        POCKETAGENT_APNS_KEY_ID: 'TESTKEY123',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAMID1234',
+        POCKETAGENT_APNS_BUNDLE_ID: DEFAULT_IOS_BUNDLE_ID,
+        POCKETAGENT_SETTINGS_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
+      },
+      {
+        privateKeyPem: pem,
+        apnsHttp2Send: async (req) => {
+          sentRequests.push(req);
+          return { status: 200 };
+        },
+      },
+    );
+
+    const session = await testApp.context.sessions.create({
+      agent: 'claude',
+      cwd: testApp.projectDir,
+      cols: 0,
+      rows: 0,
+      transport: 'structured',
+      title: 'Attached session',
+    });
+
+    // Simulate an attached WebSocket client so `onTurnComplete` skips the Web Push alert.
+    const detach = testApp.context.sessions.attach(session.id, {
+      send: () => {},
+      close: () => {},
+    } as never);
+    expect(testApp.context.sessions.attachedCount(session.id)).toBe(1);
+
+    testApp.context.nativePush.registerLiveActivity({
+      platform: 'ios',
+      pushToken: LA_TOKEN_A,
+      activityKind: 'agent',
+      targetId: session.id,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    // Subscribe to the dedicated Live Activity stream (and ensure Web Push `subscribeEvents` stays clean).
+    const streamed: unknown[] = [];
+    const alerts: unknown[] = [];
+    const unsubLive = testApp.context.push.subscribeLiveActivities((u) => {
+      streamed.push(u);
+    });
+    const unsubAlerts = testApp.context.push.subscribeEvents((p) => {
+      alerts.push(p);
+    });
+
+    const mgr = testApp.context.sessions as unknown as {
+      notifySessionPermissionChange: (id: string, count: number) => void;
+      notifySessionTurnComplete: (id: string) => void;
+    };
+
+    // Permission requested -> waiting_approval (immediate, no 15s alert delay)
+    mgr.notifySessionPermissionChange(session.id, 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(alerts).toHaveLength(0);
+    expect(streamed.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: session.id,
+      phase: 'waiting_approval',
+      pendingApprovals: 1,
+    });
+
+    // Duplicate waiting_approval push is coalesced by NativePushService
+    const countBeforeDup = sentRequests.length;
+    await testApp.context.nativePush.sendLiveActivityUpdate({
+      activityKind: 'agent',
+      targetId: session.id,
+      phase: 'waiting_approval',
+      pendingApprovals: 1,
+    });
+    expect(sentRequests.length).toBe(countBeforeDup);
+
+    // Mark session busy & resolve approval -> transitions back to running
+    Object.defineProperty(session, 'busy', { value: true, configurable: true });
+    mgr.notifySessionPermissionChange(session.id, 0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(streamed.at(-1)).toMatchObject({
+      activityKind: 'agent',
+      targetId: session.id,
+      phase: 'running',
+      pendingApprovals: 0,
+    });
+    const lastRunning = sentRequests.filter((r) => r.headers['apns-push-type'] === 'liveactivity').at(-1);
+    expect(JSON.parse(lastRunning!.body).aps['content-state'].phase).toBe('running');
+
+    // Turn complete while a client IS attached -> still ends the Live Activity (and sends no Web Push alert)
+    mgr.notifySessionTurnComplete(session.id);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(alerts).toHaveLength(0);
+    const lastEnd = sentRequests.filter((r) => r.headers['apns-push-type'] === 'liveactivity').at(-1);
+    expect(JSON.parse(lastEnd!.body).aps.event).toBe('end');
+    expect(testApp.context.nativePush.getLiveActivity('ios', LA_TOKEN_A)).toBeNull();
+
+    // CI expiry to `no-build` emits `onStateChange` -> `push.emitLiveActivity` -> ends CI Live Activity
+    const bambooConn = testApp.context.ci.connections.create({
+      kind: 'bamboo',
+      label: 'Test Bamboo',
+      baseUrl: 'http://127.0.0.1:1',
+      token: 'test-bamboo-token',
+    });
+    const oldPushedAt = Date.now() - 20 * 60 * 1000;
+    const watch = testApp.context.ci.tracker.recordPush({
+      push: {
+        gitdir: '/repo/.git',
+        repoPath: '/repo',
+        remote: 'origin',
+        remoteUrl: null,
+        branch: 'main',
+        oldSha: '0'.repeat(40),
+        newSha: 'a'.repeat(40),
+        pushedAt: oldPushedAt,
+      },
+      attribution: {
+        chatKind: 'session',
+        sessionId: session.id,
+        conversationId: null,
+        chatId: null,
+        chatTitle: 'Secret',
+      },
+    })!;
+    // Remove connection before pollOnce so expiry runs without outbound network traffic.
+    testApp.context.ci.connections.remove(bambooConn.id);
+    testApp.context.nativePush.registerLiveActivity({
+      platform: 'ios',
+      pushToken: LA_TOKEN_B,
+      activityKind: 'ci',
+      targetId: watch.id,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    await testApp.context.ci.tracker.pollOnce();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(streamed.at(-1)).toMatchObject({
+      activityKind: 'ci',
+      targetId: watch.id,
+      phase: 'no_build',
+    });
+    expect(testApp.context.nativePush.getLiveActivity('ios', LA_TOKEN_B)).toBeNull();
+
+    // Verify GET /api/push/events streams named `event: live-activity` frames
+    await testApp.app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = testApp.app.server.address() as { port: number };
+    const hubCred = testApp.context.hubCredentials.mint('la-hub');
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/push/events`, {
+      headers: { authorization: `Bearer ${hubCred.token}` },
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    await new Promise((r) => setTimeout(r, 40));
+    testApp.context.push.emitLiveActivity({
+      activityKind: 'ci',
+      targetId: 'watch-stream-1',
+      phase: 'running',
+      progressPct: 40,
+    });
+    let chunkText = '';
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !chunkText.includes('watch-stream-1')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunkText += new TextDecoder().decode(value);
+    }
+    ac.abort();
+    expect(chunkText).toContain('event: live-activity\n');
+    expect(chunkText).toContain('"watch-stream-1"');
+    expect(chunkText).toContain('"progressPct":40');
+
+    detach?.();
+    unsubLive();
+    unsubAlerts();
   });
 });

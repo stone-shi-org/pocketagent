@@ -107,7 +107,10 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `group.com.shifamily.pocketagent` and Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`.
   Never write terminal logs, transcripts, chat titles, or secrets to the App Group; secrets (mirrored session cookies)
   belong strictly in the Keychain access group and are cleared on logout/server delete. Live Activity push-to-update
-  uses `POST /api/push/native/live-activity/{register,unregister}` (same cookie/Hub-only auth, generic payloads only).
+  uses `POST /api/push/native/live-activity/{register,unregister}` (same cookie/Hub-only auth, generic payloads only);
+  lifecycle transitions flow over `PushService.emitLiveActivity` and named `event: live-activity` SSE frames on
+  `/api/push/events` (separate from `PushService.subscribeEvents` alerts). `PrivacyInfo.xcprivacy` manifests for the
+  app and both extensions are wired only in `project.yml` (not `Package.swift`).
   Use `apps/ios/scripts/archive-testflight.sh` on macOS (`mbp`) only; never commit Team IDs or `.p8` keys.
 
 ## Architecture

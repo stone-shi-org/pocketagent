@@ -62,7 +62,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.session = session
         self.webKitCookies = WebKitSessionCookieProvider()
         self.sharedKeychain = sharedKeychain
-        _ = queueStore.recoverInterruptedUploads()
+        _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
         _ = queueStore.pruneOrphanedAttachmentFiles()
         refreshPendingCounts()
     }
@@ -134,6 +134,9 @@ public final class SharedContainerCoordinator: ObservableObject {
         let items = queueStore.allItems()
         pendingCaptureCount = items.filter { $0.status != .failedPermanent }.count
         failedCaptureCount = items.filter { $0.status == .failedPermanent }.count
+        if let indexErr = queueStore.lastIndexError {
+            lastFlushMessage = indexErr
+        }
     }
 
     public func flushCaptureQueue(for profile: ServerProfile?, forceRetry: Bool = false) async {
@@ -169,6 +172,8 @@ public final class SharedContainerCoordinator: ObservableObject {
             lastFlushMessage = "Synced \(delivered); \(report.remainingPending) pending."
         } else if report.permanentFailed > 0 {
             lastFlushMessage = "\(report.permanentFailed) capture(s) could not be sent."
+        } else if report.pausedForOffline {
+            lastFlushMessage = "Offline — \(report.remainingPending) item(s) waiting for connection."
         } else if report.retryScheduled > 0 {
             lastFlushMessage = "Server unreachable — will retry \(report.remainingPending) item(s)."
         }

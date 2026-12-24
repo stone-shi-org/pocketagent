@@ -213,7 +213,7 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    private static func loadLocalFile(
+    private nonisolated static func loadLocalFile(
         url: URL,
         suggestedName: String?,
         fallbackType: UTType? = nil

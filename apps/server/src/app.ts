@@ -111,7 +111,11 @@ import { BROWSER_CDP_ENV, SessionManager } from './sessions/manager.js';
 import { createServerLocalCommandRegistry } from './sessions/local-commands.js';
 import { buildChildEnv } from './sessions/env.js';
 import { PushService } from './push/index.js';
-import { createServerNativePush, wireServerNativePush } from './push/native.js';
+import {
+  createServerNativePush,
+  wireServerLiveActivityLifecycle,
+  wireServerNativePush,
+} from './push/native.js';
 import { wireBrowserHelpPush, wirePlannerApprovalPush } from './push/planner-approvals.js';
 import { ConversationStore } from './conversations/index.js';
 import { AgyTranscriptStore } from './conversations/agy.js';
@@ -1599,16 +1603,14 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         cancelled: 'cancelled',
         'no-build': 'no_build',
       } as const;
-      void nativePush
-        .sendLiveActivityUpdate({
-          activityKind: 'ci',
-          targetId: event.watchId,
-          phase: phaseMap[event.nextState],
-          pendingApprovals: 0,
-          progressPct: event.progressPct,
-          startedAtMs: event.startedAt,
-        })
-        .catch(() => undefined);
+      push.emitLiveActivity({
+        activityKind: 'ci',
+        targetId: event.watchId,
+        phase: phaseMap[event.nextState],
+        pendingApprovals: 0,
+        progressPct: event.progressPct,
+        startedAtMs: event.startedAt,
+      });
     },
     resumingSessionFor: (id) => {
       const info = durableTurns.resumingSessionFor(id);
@@ -1871,9 +1873,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // PA-178: a browser handoff reaches a human by push, deep-linked to the viewer.
   const unwireBrowserHelpPush = wireBrowserHelpPush(plannerChats, push);
   app.addHook('onClose', async () => unwireBrowserHelpPush());
-  // PA-337: fan out push events to registered native iOS/iPadOS APNs devices.
+  // PA-337 / PA-338: fan out push events to registered native iOS/iPadOS APNs devices
+  // and emit Live Activity lifecycle updates independently of notification rules.
   const unwireNativePush = wireServerNativePush(push, nativePush);
+  const unwireLiveActivityLifecycle = wireServerLiveActivityLifecycle({
+    sessions,
+    plannerChats,
+    push,
+  });
   app.addHook('onClose', async () => {
+    unwireLiveActivityLifecycle();
     unwireNativePush();
     nativePush.close();
   });

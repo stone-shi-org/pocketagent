@@ -106,6 +106,10 @@ public struct AppGroupPaths: Equatable, Hashable, Sendable {
         captureQueueDirectoryURL.appendingPathComponent("queue.json", isDirectory: false)
     }
 
+    public var captureQueueLockURL: URL {
+        captureQueueDirectoryURL.appendingPathComponent("queue.lock", isDirectory: false)
+    }
+
     public var captureAttachmentsDirectoryURL: URL {
         captureQueueDirectoryURL.appendingPathComponent("attachments", isDirectory: true)
     }

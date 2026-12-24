@@ -72,6 +72,8 @@ targets:
     sources:
       - path: Sources/PocketAgent
       - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
         buildPhase: resources
     dependencies:
@@ -108,6 +110,9 @@ targets:
         excludes:
           - Info.plist
           - ShareExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/ShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
     dependencies:
       - target: PocketAgentCore
@@ -137,6 +142,9 @@ targets:
         excludes:
           - Info.plist
           - WidgetExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/WidgetExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
     dependencies:
       - target: PocketAgentCore
@@ -170,6 +178,8 @@ targets:
     sources:
       - path: Sources/PocketAgent
       - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
         buildPhase: resources
     dependencies:

@@ -1,0 +1,286 @@
+import { useEffect, useRef } from 'react';
+import type { AgentBuildWatch, CiBuildState } from '@pocketagent/protocol';
+import { DEFAULT_HOST_ID } from '../api/host.js';
+import { nativeBridge, type NativeLiveActivityPhase } from '../native-bridge.js';
+
+/**
+ * PA-338: Drives native iOS/iPadOS ActivityKit Live Activities via
+ * `window.__pocketAgentNative.{syncLiveActivity,endLiveActivity}`.
+ *
+ * Invariants:
+ * - Strict zero-overhead no-op in regular browsers and `FreeDev` builds where
+ *   `nativeBridge.capabilities.liveActivities` is `false`.
+ * - Privacy: `displayTitle` is always a fixed generic label (`Coding Agent`,
+ *   `Pocket Agent`, or `CI Build`) — never session/chat titles, prompts, shell
+ *   commands, diffs, repo names, branch names, or file paths.
+ * - Deduplicates identical consecutive state snapshots per `(kind, hostId, targetId)`
+ *   so React re-renders do not spam `WKScriptMessageHandler`.
+ * - Does not end an in-flight agent activity when a pane unmounts (switching tabs
+ *   on mobile keeps the turn alive; the server/Hub ends it via APNs push-to-update).
+ */
+
+const MAX_CONCURRENT_CI_ACTIVITIES = 4;
+
+const activeSignatures = new Map<string, string>();
+const trackedCiKeys = new Map<string, { targetId: string; hostId?: string }>();
+
+function trackingKey(kind: 'agent' | 'ci', targetId: string, hostId?: string): string {
+  return `${kind}|${hostId ?? ''}|${targetId}`;
+}
+
+function normalizeHostId(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === DEFAULT_HOST_ID) return undefined;
+  return trimmed;
+}
+
+export function mapCiBuildStateToLiveActivityPhase(state: CiBuildState): NativeLiveActivityPhase {
+  switch (state) {
+    case 'waiting':
+    case 'queued':
+      return 'queued';
+    case 'running':
+      return 'running';
+    case 'passed':
+      return 'passed';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    case 'no-build':
+      return 'no_build';
+  }
+}
+
+export interface AgentTurnLiveActivityInput {
+  readonly kind: 'session' | 'planner';
+  readonly targetId: string;
+  /** Hub registry host ID (`useHubHostId()`); omit/undefined in standalone mode. */
+  readonly hostId?: string | undefined;
+  readonly busy: boolean;
+  readonly awaitingApproval: boolean;
+  readonly pendingApprovals?: number | undefined;
+  /** Epoch ms when the current turn started (drives the elapsed timer). */
+  readonly startedAtMs?: number | null | undefined;
+}
+
+export function syncAgentTurnLiveActivity(input: AgentTurnLiveActivityInput): void {
+  if (!nativeBridge.capabilities.liveActivities) return;
+  const targetId = input.targetId.trim();
+  if (!targetId) return;
+
+  const hostId = normalizeHostId(input.hostId);
+  const key = trackingKey('agent', targetId, hostId);
+  const pendingCount = Math.max(0, Math.trunc(input.pendingApprovals ?? (input.awaitingApproval ? 1 : 0)));
+  const isWaiting = input.awaitingApproval || pendingCount > 0;
+
+  if (!input.busy && !isWaiting) {
+    if (activeSignatures.has(key)) {
+      activeSignatures.delete(key);
+      nativeBridge.endLiveActivity({
+        activityKind: 'agent',
+        targetId,
+        ...(hostId ? { hostId } : {}),
+        phase: 'completed',
+      });
+    }
+    return;
+  }
+
+  const phase: NativeLiveActivityPhase = isWaiting ? 'waiting_approval' : 'running';
+  const effectivePending = isWaiting ? Math.max(1, pendingCount) : 0;
+  const startedAtEpochSec =
+    typeof input.startedAtMs === 'number' && Number.isFinite(input.startedAtMs) && input.startedAtMs > 0
+      ? Math.floor(input.startedAtMs / 1000)
+      : undefined;
+  const deepLinkHash =
+    input.kind === 'planner'
+      ? `#/planner/${encodeURIComponent(targetId)}`
+      : `#/s/${encodeURIComponent(targetId)}`;
+  const displayTitle = input.kind === 'planner' ? 'Pocket Agent' : 'Coding Agent';
+
+  const sig = `${phase}|${effectivePending}|${startedAtEpochSec ?? ''}|${deepLinkHash}`;
+  if (activeSignatures.get(key) === sig) return;
+  activeSignatures.set(key, sig);
+
+  nativeBridge.syncLiveActivity({
+    activityKind: 'agent',
+    targetId,
+    ...(hostId ? { hostId } : {}),
+    displayTitle,
+    deepLinkHash,
+    phase,
+    pendingApprovals: effectivePending,
+    ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+  });
+}
+
+export type CiBuildWatchLike = Pick<
+  AgentBuildWatch,
+  'id' | 'state' | 'chatKind' | 'sessionId' | 'chatId' | 'pushedAt' | 'startedAt' | 'builds'
+> & {
+  readonly hostId?: string | null | undefined;
+};
+
+function ciDeepLinkHash(watch: CiBuildWatchLike): string {
+  if (watch.chatKind === 'planner' && watch.chatId) {
+    return `#/planner/${encodeURIComponent(watch.chatId)}`;
+  }
+  if (watch.sessionId) {
+    return `#/s/${encodeURIComponent(watch.sessionId)}`;
+  }
+  return '#/agents';
+}
+
+function ciProgressPct(watch: CiBuildWatchLike): number | null {
+  if (watch.state !== 'running') return null;
+  let minPct: number | null = null;
+  for (const build of watch.builds) {
+    if (typeof build.progressPct === 'number' && Number.isFinite(build.progressPct)) {
+      const clamped = Math.max(0, Math.min(100, Math.round(build.progressPct)));
+      minPct = minPct === null ? clamped : Math.min(minPct, clamped);
+    }
+  }
+  return minPct;
+}
+
+export function syncCiBuildsLiveActivity(items: readonly CiBuildWatchLike[]): void {
+  if (!nativeBridge.capabilities.liveActivities) return;
+
+  const activeItems: CiBuildWatchLike[] = [];
+  const terminalByKey = new Map<string, { targetId: string; hostId?: string; phase: NativeLiveActivityPhase }>();
+
+  for (const watch of items) {
+    const targetId = watch.id.trim();
+    if (!targetId) continue;
+    const hostId = normalizeHostId(watch.hostId);
+    const key = trackingKey('ci', targetId, hostId);
+
+    const phase = mapCiBuildStateToLiveActivityPhase(watch.state);
+    if (phase === 'queued' || phase === 'running') {
+      activeItems.push(watch);
+    } else {
+      terminalByKey.set(key, { targetId, ...(hostId ? { hostId } : {}), phase });
+    }
+  }
+
+  // Keep only the most recent active builds within iOS Live Activity concurrency budget.
+  const selectedActive = [...activeItems]
+    .sort((a, b) => (b.startedAt ?? b.pushedAt) - (a.startedAt ?? a.pushedAt))
+    .slice(0, MAX_CONCURRENT_CI_ACTIVITIES);
+
+  const selectedKeys = new Set<string>();
+  for (const watch of selectedActive) {
+    const targetId = watch.id.trim();
+    const hostId = normalizeHostId(watch.hostId);
+    const key = trackingKey('ci', targetId, hostId);
+    selectedKeys.add(key);
+
+    const phase = mapCiBuildStateToLiveActivityPhase(watch.state);
+    const progressPct = ciProgressPct(watch);
+    const startedMs = watch.startedAt ?? watch.pushedAt;
+    const startedAtEpochSec =
+      typeof startedMs === 'number' && Number.isFinite(startedMs) && startedMs > 0
+        ? Math.floor(startedMs / 1000)
+        : undefined;
+    const deepLinkHash = ciDeepLinkHash(watch);
+
+    const sig = `${phase}|${progressPct ?? ''}|${startedAtEpochSec ?? ''}|${deepLinkHash}`;
+    if (activeSignatures.get(key) === sig) continue;
+    activeSignatures.set(key, sig);
+    trackedCiKeys.set(key, { targetId, ...(hostId ? { hostId } : {}) });
+
+    nativeBridge.syncLiveActivity({
+      activityKind: 'ci',
+      targetId,
+      ...(hostId ? { hostId } : {}),
+      displayTitle: 'CI Build',
+      deepLinkHash,
+      phase,
+      pendingApprovals: 0,
+      ...(progressPct !== null ? { progressPct } : {}),
+      ...(startedAtEpochSec !== undefined ? { startedAtEpochSec } : {}),
+    });
+  }
+
+  // End previously tracked CI activities that finished, vanished, or dropped below cap.
+  for (const [key, meta] of [...trackedCiKeys.entries()]) {
+    if (selectedKeys.has(key)) continue;
+    trackedCiKeys.delete(key);
+    activeSignatures.delete(key);
+    const terminal = terminalByKey.get(key);
+    if (terminal) {
+      nativeBridge.endLiveActivity({
+        activityKind: 'ci',
+        targetId: terminal.targetId,
+        ...(terminal.hostId ? { hostId: terminal.hostId } : {}),
+        phase: terminal.phase,
+      });
+    } else {
+      nativeBridge.endLiveActivity({
+        activityKind: 'ci',
+        targetId: meta.targetId,
+        ...(meta.hostId ? { hostId: meta.hostId } : {}),
+        immediate: true,
+      });
+    }
+  }
+}
+
+export function resetLiveActivitySyncState(): void {
+  activeSignatures.clear();
+  trackedCiKeys.clear();
+}
+
+/**
+ * React hook synchronizing a coding session or Pocket Agent chat turn with
+ * native Live Activities. Preserves a stable local start timestamp when the
+ * server has not yet reported `startedAtMs`.
+ */
+export function useAgentTurnLiveActivity(input: AgentTurnLiveActivityInput): void {
+  const { kind, targetId, hostId, busy, awaitingApproval, pendingApprovals, startedAtMs } = input;
+  const localStartedRef = useRef<{ id: string; ms: number } | null>(null);
+
+  useEffect(() => {
+    if (!nativeBridge.capabilities.liveActivities) return;
+    const isActive = busy || awaitingApproval || (pendingApprovals ?? 0) > 0;
+    let effectiveStarted = startedAtMs ?? null;
+    if (isActive) {
+      if (effectiveStarted !== null && effectiveStarted > 0) {
+        localStartedRef.current = { id: targetId, ms: effectiveStarted };
+      } else if (localStartedRef.current?.id === targetId) {
+        effectiveStarted = localStartedRef.current.ms;
+      } else {
+        const now = Date.now();
+        localStartedRef.current = { id: targetId, ms: now };
+        effectiveStarted = now;
+      }
+    } else if (localStartedRef.current?.id === targetId) {
+      localStartedRef.current = null;
+    }
+
+    syncAgentTurnLiveActivity({
+      kind,
+      targetId,
+      hostId,
+      busy,
+      awaitingApproval,
+      pendingApprovals,
+      startedAtMs: effectiveStarted,
+    });
+  }, [kind, targetId, hostId, busy, awaitingApproval, pendingApprovals, startedAtMs]);
+}
+
+/**
+ * React hook synchronizing polled CI Build Watch items with native Live Activities.
+ */
+export function useCiBuildsLiveActivity(
+  items: readonly CiBuildWatchLike[],
+  options: { enabled: boolean },
+): void {
+  useEffect(() => {
+    if (!options.enabled || !nativeBridge.capabilities.liveActivities) return;
+    syncCiBuildsLiveActivity(items);
+  }, [items, options.enabled]);
+}

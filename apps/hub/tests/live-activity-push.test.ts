@@ -200,4 +200,109 @@ describe('PA-338: Hub Live Activity APNs registration, auth, and host-scoped fan
     expect(hub.context.nativePush.getLiveActivity('ios', LA_TOKEN_A)).not.toBeNull();
     expect(hub.context.nativePush.getLiveActivity('ios', LA_TOKEN_B)).toBeNull();
   });
+
+  it('normalizes omitted/local hostId to the default host and relays named event: live-activity SSE frames without Web Push alerts', async () => {
+    const sent: ApnsHttp2Request[] = [];
+    const alerts: PushPayload[] = [];
+
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(
+          enc.encode(
+            `event: live-activity\ndata: ${JSON.stringify({
+              activityKind: 'ci',
+              targetId: 'watch-default',
+              phase: 'running',
+              progressPct: 50,
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(
+          enc.encode(
+            `event: live-activity\ndata: ${JSON.stringify({
+              activityKind: 'ci',
+              targetId: 'watch-default',
+              phase: 'no_build',
+            })}\n\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+
+    const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+      if (url.toString().endsWith('/api/push/events')) {
+        return new Response(sseBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    hub = await createTestHub({
+      fetchImpl: fakeFetch,
+      config: {
+        apns: {
+          direct: {
+            keyPath: '/unused/key.p8',
+            keyId: 'HUBKEY1234',
+            teamId: 'TEAMID1234',
+            bundleId: DEFAULT_IOS_BUNDLE_ID,
+          },
+          relayUrl: null,
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+        },
+      },
+      nativePushOptions: {
+        privateKeyPem: generateP256Pem(),
+        apnsHttp2Send: async (req) => {
+          sent.push(req);
+          return { status: 200 };
+        },
+      },
+    });
+
+    hub.context.registry.create({
+      id: 'primary-mac',
+      label: 'Primary Mac',
+      baseUrl: 'http://127.0.0.1:9933',
+    });
+    hub.context.registry.bind('primary-mac', { id: 'c-primary', token: 'pah_primary' }, 'b-primary');
+    // Register with sentinel hostId `'local'` -> normalized to `'primary-mac'`
+    const reg = await fetch(`${hub.baseUrl}/api/push/native/live-activity/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: hub.cookie },
+      body: JSON.stringify({
+        platform: 'ios',
+        pushToken: LA_TOKEN_A,
+        activityKind: 'ci',
+        targetId: 'watch-default',
+        hostId: 'local',
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }),
+    });
+    expect(reg.status).toBe(200);
+    expect(hub.context.nativePush.getLiveActivity('ios', LA_TOKEN_A)?.hostId).toBe('primary-mac');
+
+    const unsub = hub.context.push.subscribeEvents((p) => {
+      alerts.push(p);
+    });
+
+    await hub.context.pushRelay.start();
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && sent.length < 2) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    hub.context.pushRelay.stop();
+    unsub();
+
+    expect(alerts).toHaveLength(0);
+    const phases = sent.map((r) => JSON.parse(r.body).aps['content-state'].phase);
+    expect(phases).toEqual(['running', 'no_build']);
+    expect(JSON.parse(sent[1]!.body).aps.event).toBe('end');
+    expect(hub.context.nativePush.getLiveActivity('ios', LA_TOKEN_A)).toBeNull();
+  });
 });

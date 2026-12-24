@@ -1186,24 +1186,41 @@ export class BuildTracker {
       if (updatedRow) {
         await this.sendFinishPush(this.rowToDto(updatedRow), notifyOutcome);
       }
-    } else if (prevState !== nextState && this.opts.onStateChange) {
+    } else if (this.opts.onStateChange) {
       let progressPct: number | null = null;
       for (const b of mergedBuilds) {
         if (typeof b.progressPct === 'number') {
           progressPct = progressPct === null ? b.progressPct : Math.min(progressPct, b.progressPct);
         }
       }
-      try {
-        this.opts.onStateChange({
-          watchId,
-          prevState,
-          nextState,
-          progressPct,
-          startedAt,
-          finishedAt,
-        });
-      } catch {
-        /* best effort */
+      let prevProgressPct: number | null = null;
+      if (prevState === 'running' && nextState === 'running') {
+        for (const b of parseBuildsJson(current.builds_json)) {
+          if (typeof b.progressPct === 'number') {
+            prevProgressPct =
+              prevProgressPct === null ? b.progressPct : Math.min(prevProgressPct, b.progressPct);
+          }
+        }
+      }
+      const progressChanged =
+        prevState === 'running' &&
+        nextState === 'running' &&
+        progressPct !== null &&
+        (prevProgressPct === null || Math.abs(progressPct - prevProgressPct) >= 10);
+
+      if (prevState !== nextState || progressChanged) {
+        try {
+          this.opts.onStateChange({
+            watchId,
+            prevState,
+            nextState,
+            progressPct,
+            startedAt,
+            finishedAt,
+          });
+        } catch {
+          /* best effort */
+        }
       }
     }
   }
@@ -1230,6 +1247,20 @@ export class BuildTracker {
     for (const r of rows) {
       stmt.run(now, now, r.id);
       this.watchPollCounts.delete(r.id);
+      if (this.opts.onStateChange) {
+        try {
+          this.opts.onStateChange({
+            watchId: r.id,
+            prevState: 'waiting',
+            nextState: 'no-build',
+            progressPct: null,
+            startedAt: null,
+            finishedAt: now,
+          });
+        } catch {
+          /* best effort */
+        }
+      }
     }
   }
 

@@ -114,7 +114,8 @@ import {
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
-import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
+import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { latestBuildForSession, useCiBuilds } from '../hosts/useCiBuilds.js';
 import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
 import { BrowserButton, useBrowserScope } from './BrowserButton.js';
@@ -285,6 +286,7 @@ export function AgentPane({
   // it says in its reply that it needs a person, and this is where they go.
   const sharedBrowser = useBrowserScope({ sessionId }, turnsFinished);
   const endpoint = useHostEndpoint();
+  const hubHostId = useHubHostId();
   const connRef = useRef<TerminalConnection | null>(null);
   // PA-284: Coding-agent transcripts are owned by the agent CLI on disk, so
   // selection anchors are tracked in tab state keyed by the sent prompt for
@@ -662,6 +664,16 @@ export function AgentPane({
       title: session?.title ?? null,
     });
   }, [onStatusChange, status, transcript.busy, transcript.pending.length, session?.title]);
+
+  useAgentTurnLiveActivity({
+    kind: 'session',
+    targetId: sessionId,
+    hostId: hubHostId,
+    busy: transcript.busy,
+    awaitingApproval: transcript.pending.length > 0,
+    pendingApprovals: transcript.pending.length,
+    startedAtMs: session?.busySince ?? null,
+  });
 
   useEffect(() => {
     // Reset live state when switching sessionId in place so a contiguous replay

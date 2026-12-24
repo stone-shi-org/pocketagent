@@ -335,3 +335,22 @@ export const NativeLiveActivityRelayEnvelope = z.object({
   payload: NativeLiveActivityApnsPayload,
 });
 export type NativeLiveActivityRelayEnvelope = z.infer<typeof NativeLiveActivityRelayEnvelope>;
+
+/**
+ * PA-338: Strictly generic Live Activity state-change frame streamed as a named
+ * `event: live-activity` SSE message on `GET /api/push/events` (never triggers
+ * Web Push alerts; carries only opaque IDs, closed-enum phase, and numbers).
+ */
+export const NativeLiveActivityStreamEvent = z.object({
+  activityKind: NativeLiveActivityKind,
+  targetId: z
+    .string()
+    .regex(NATIVE_PUSH_OPAQUE_ID_RE, 'Invalid target identifier.')
+    .refine((v) => v !== '.' && v !== '..', 'Invalid target identifier.'),
+  phase: NativeLiveActivityPhase,
+  pendingApprovals: z.number().int().nonnegative().max(999).optional(),
+  progressPct: z.number().int().min(0).max(100).nullable().optional(),
+  startedAtMs: z.number().int().nonnegative().nullable().optional(),
+  labelKind: z.literal('browser-help').optional(),
+});
+export type NativeLiveActivityStreamEvent = z.infer<typeof NativeLiveActivityStreamEvent>;

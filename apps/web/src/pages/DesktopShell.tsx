@@ -1,5 +1,6 @@
 import { loadLiveOnly, loadPinnedOnly, saveLiveOnly, savePinnedOnly } from '../hosts/tree-pref.js';
 import { useCiDockSummary } from '../agent/ci-dock.js';
+import { useCiBuildsLiveActivity } from '../agent/live-activity.js';
 import {
   CALENDAR_VIRTUAL_PATH,
   KNOWLEDGE_HUB_VIRTUAL_PATH,
@@ -427,7 +428,9 @@ export function DesktopShell({
   });
   // Dock/pill CI marks: running, queued, unseen failures, and passes for
   // CI_DOCK_PASSED_TTL_MS (agent/ci-dock.ts).
-  const ciDock = useCiDockSummary(hubMode ? hubCiBuilds.items : ciBuilds.items);
+  const desktopCiItems = hubMode ? hubCiBuilds.items : ciBuilds.items;
+  const ciDock = useCiDockSummary(desktopCiItems);
+  useCiBuildsLiveActivity(desktopCiItems, { enabled: hosts.length > 0 });
   const [statusPanelOpen, setStatusPanelOpenState] = useState<boolean>(loadAgentStatusPanelOpenPref);
   const setStatusPanelOpen = useCallback((open: boolean) => {
     setStatusPanelOpenState(open);

@@ -19,10 +19,11 @@ apps/ios/
 │   ├── Info-PaidRelease.plist    # PaidRelease Info.plist (adds $(AppIdentifierPrefix) & version vars)
 │   ├── PocketAgent-PaidRelease.entitlements  # APNs, App Group, Keychain access group (PaidRelease only)
 │   ├── ExportOptions-TestFlight.plist.template # Template rendered into build/ (no Team ID or secrets)
+│   ├── PrivacyInfo.xcprivacy     # Apple required-reason API manifest (CA92.1 UserDefaults, C617.1 file timestamps)
 │   └── Assets.xcassets/          # AccentColor (#0a66ff) and 1024x1024 opaque AppIcon
 ├── Extensions/                   # Wired only into `PocketAgentPaid` (PaidRelease); excluded from Package.swift
-│   ├── ShareExtension/           # com.shifamily.pocketagent.share (URL/text/image/PDF capture + offline queue)
-│   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (WidgetKit status + ActivityKit Live Activities)
+│   ├── ShareExtension/           # com.shifamily.pocketagent.share (capture, offline queue, PrivacyInfo.xcprivacy)
+│   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (widgets, Live Activities, PrivacyInfo.xcprivacy)
 ├── Sources/
 │   ├── PocketAgentCore/          # Foundation-only: ServerProfile, ServerStore, HealthProbe, OriginGuard,
 │   │                             #   DeepLink, DeepLinkRouter, BridgeMessage, WindowLaunchRequest, NativeInk,
@@ -61,10 +62,10 @@ apps/ios/
 - **Origin-scoped media permissions:** `OriginGuard` enforces an exact `(scheme, host, port)` match on the main frame only (rejecting subdomains, mismatched ports, and subframes) for `WKUIDelegate` camera/microphone auto-grant and the JS↔Swift bridge.
 - **Server onboarding & switcher:** First-run onboarding validates `http://` / `https://` URLs (stripping trailing slashes, preserving custom ports) and runs a live `GET /health` probe with Hub vs standalone detection and TLS / `POCKETAGENT_COOKIE_SECURE` guidance for plain-HTTP local connections. Tap the draggable floating `...` button on the screen edge (or press `⌘⇧S` on a hardware keyboard) to reload, copy the current URL, switch/add/edit/reorder/delete servers, or toggle optional Face ID / Touch ID App Lock (which renders in a dedicated per-scene window above all sheets/modals, blocks deep links, key commands, and bridge actions while locked, and requires device authentication to disable).
 - **App Transport Security:** `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`, and both extension `Info.plist` files set `NSAllowsLocalNetworking = true` with no `NSExceptionDomains` exceptions (keeping App Store builds free of broad ATS overrides). Per Apple's ATS rules, plain `http://` is allowed only for local/Tailscale IP literals (e.g. `192.168.x.x`, `10.x.x.x`, `100.64.x.y`, `fd7a:...`), unqualified single-label hostnames (including Tailscale MagicDNS short names), and `.local` (mDNS) names — with `POCKETAGENT_COOKIE_SECURE=false` required on the server for plain-HTTP cookies (production/Docker default is `true`). Qualified domains such as `.ts.net`, `.lan`, `.home`, `.home.arpa`, and `.internal` are **not** covered by `NSAllowsLocalNetworking` and require `https://` (for example via `tailscale serve` / `tailscale cert`) or connecting by IP / unqualified name / `.local`.
-- **App Group, Keychain access group & offline capture queue (PA-338, `PaidRelease`):** `PocketAgentPaid`, `PocketAgentShareExtension` (`com.shifamily.pocketagent.share`), and `PocketAgentWidgetsExtension` (`com.shifamily.pocketagent.widgets`) share App Group `group.com.shifamily.pocketagent` and Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`. The App Group stores **only** non-secret `ServerProfile` metadata (`shared-servers.json`), cached host/vault IDs (`capture-hints.json`), counts-only widget snapshots (`widget-summary.json`), and queued offline captures (`capture-queue/`, deleted immediately upon flush/discard). **Terminal logs, chat transcripts, chat titles, and secrets are never written to the shared container.** Session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) are mirrored strictly into the shared Keychain access group (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on `PaidRelease` and cleared immediately on logout or server removal. On `FreeDev` and `x86sim`/`xtool`, `AppGroupContainerResolver` falls back cleanly to a local sandbox folder and `kSecAttrAccessGroup` is omitted.
-- **Share Sheet extension (PA-338, `PaidRelease`):** Accepts `http(s)` URLs, plain text (including embedded URLs), images/screenshots, PDFs, and files (up to 5 files, 20 MB each) via an App Store–safe dictionary `NSExtensionActivationRule`. Users pick **Notes Clip** (`POST /api/notes/vaults/:id/clip`), **Daily Note** / **Inbox** (`POST /api/notes/vaults/:id/capture` with `captureId` idempotency and `POST /api/attachments` staging), or **Pocket Agent** (new or live-fetched active chat; chat titles stay strictly in memory). When unreachable or signed out, items queue into the shared App Group container with an immediate toast and flush automatically (FIFO, deduped, exponential backoff) when PocketAgent reconnects (with a **Pending Captures** sync control inside the Server Switcher whenever items are queued).
+- **App Group, Keychain access group & offline capture queue (PA-338, `PaidRelease`):** `PocketAgentPaid`, `PocketAgentShareExtension` (`com.shifamily.pocketagent.share`), and `PocketAgentWidgetsExtension` (`com.shifamily.pocketagent.widgets`) share App Group `group.com.shifamily.pocketagent` and Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`. The App Group stores **only** non-secret `ServerProfile` metadata (`shared-servers.json`), cached host/vault IDs (`capture-hints.json`), counts-only widget snapshots (`widget-summary.json`), and queued offline captures (`capture-queue/`, deleted immediately upon flush/discard). **Terminal logs, chat transcripts, chat titles, and secrets are never written to the shared container.** Session cookies (`pocketagent_sid` / `pocketagent_hub_sid`) are mirrored strictly into the shared Keychain access group (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on `PaidRelease` and cleared immediately on logout or server removal. `OfflineCaptureQueueStore` synchronizes cross-process access with `NSLock` + POSIX `flock` on `capture-queue/queue.lock` (re-reading `queue.json` under the lock on every mutation), prunes orphaned attachment files under the same lock with a 5-minute (300 s) grace period (aborting when the index is corrupt/unreadable), quarantines corrupt `queue.json` files to `queue.corrupt-<epochMs>-<shortUUID>.json` rather than silently resetting to empty, and recovers interrupted uploads only after a 180 s stale window so an active sibling-process upload is not stolen. On `FreeDev` and `x86sim`/`xtool`, `AppGroupContainerResolver` falls back cleanly to a local sandbox folder and `kSecAttrAccessGroup` is omitted.
+- **Share Sheet extension (PA-338, `PaidRelease`):** Accepts `http(s)` URLs, plain text (including embedded URLs), images/screenshots, PDFs, and files (up to 5 files, 20 MB each) via an App Store–safe dictionary `NSExtensionActivationRule`. Users pick **Notes Clip** (`POST /api/notes/vaults/:id/clip`), **Daily Note** / **Inbox** (`POST /api/notes/vaults/:id/capture` with `captureId` idempotency and `POST /api/attachments` staging), or **Pocket Agent** (new or live-fetched active chat; chat titles stay strictly in memory). When unreachable or signed out, items queue into the shared App Group container with an immediate toast — preserving the exact `captureID`, any already-created `plannerChatID`, and already-uploaded `uploadedAttachmentID`s (clearing stale IDs on `404` / `attachment_not_found`) so retries after lost responses stay idempotent — and flush automatically (FIFO, deduped, exponential backoff) when PocketAgent reconnects (with a **Pending Captures** sync control inside the Server Switcher whenever items are queued). Connectivity failures (offline, timeout, unreachable host; excluding TLS certificate errors) back off and pause the flush without counting toward the 5-attempt retry cap.
 - **Home & Lock Screen widgets (PA-338, `PaidRelease`):** `PocketAgentStatusWidget` supports Lock Screen circular/rectangular and Home Screen small/medium, backed by existing counts-only authenticated endpoints (`GET /api/agents/summary` standalone, `GET /api/hub/agents/summary` Hub). Displays pending approvals, active coding/Pocket agents, and reachability (`Online`, `Partial`, `Offline`, `Sign in`, `Set up`), with one-tap deep links to `pocketagent://agents` (alias `pocketagent://approvals`) and `pocketagent://quick-capture`.
-- **Live Activities & Dynamic Island (PA-338, `PaidRelease`):** `PocketAgentLiveActivityWidget` renders elapsed time and approval highlights for active coding/Pocket Agent turns and progress/outcomes (`queued → running → passed/failed/cancelled`) for CI Build Watch runs. `LiveActivityManager` observes `Activity.pushTokenUpdates` and registers tokens with `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only, refused for external tokens and `/mcp`, cleared on logout/revocation/12 h TTL). Remote APNs updates reuse the Phase 2A ES256 HTTP/2 / stateless relay channel (`apns-push-type: liveactivity`, topic `<bundleId>.push-type.liveactivity`) and send **only** fixed generic `statusLabel` strings, closed-enum phases, and numeric counts/timestamps — never commands, diffs, prompts, titles, branch names, or file paths.
+- **Live Activities & Dynamic Island (PA-338, `PaidRelease`):** `PocketAgentLiveActivityWidget` renders elapsed time and approval highlights for active coding/Pocket Agent turns and progress/outcomes (`queued → running → passed/failed/cancelled`) for CI Build Watch runs. `apps/web/src/agent/live-activity.ts` starts/updates/ends activities from `AgentPane`, `PlannerChatPane`, `App`, and `DesktopShell` (strict no-op outside the native bridge; fixed generic titles `Coding Agent`, `Pocket Agent`, `CI Build`; active CI activities capped at 4). `LiveActivityManager` stays Swift 6 `Sendable`-safe (confining `Activity` handles inside `nonisolated static` helpers and passing only `activityID: String` across tasks), observes `Activity.pushTokenUpdates`, and registers tokens with `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only, refused for external tokens and `/mcp`, cleared on logout/revocation/12 h TTL; Hub normalizes omitted or `'local'` `hostId` to its default host registry ID). Remote APNs updates reuse the Phase 2A ES256 HTTP/2 / stateless relay channel (`apns-push-type: liveactivity`, topic `<bundleId>.push-type.liveactivity`, deduplicating identical consecutive updates) and are driven directly by lifecycle transitions (`PushService.emitLiveActivity` and named `event: live-activity` SSE frames on `/api/push/events` to connected Hubs) independently of Web Push notification rules — including approval resolved → `running`, turn complete/exit even when clients are attached, and CI state changes including expiry to `no-build` and `>= 10%` running progress deltas. Payloads send **only** fixed generic `statusLabel` strings, closed-enum phases, and numeric counts/timestamps — never commands, diffs, prompts, titles, branch names, or file paths.
 - **Native PencilKit ink latency spike (PA-336, iPad opt-in):** `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is guarded with `#if canImport(PencilKit)` (and requires zero paid entitlements, so `FreeDev` stays free Apple ID compatible). `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable, exposing an experimental **Native Ink** entry in `InkNotebookView`'s floating action bar and a sketch button in `NotesQuickCaptureSheet` (hidden / strict no-op in regular browsers and on iPhone). On **Done**, the drawing is rasterized purely in memory to a high-DPI 8-bit sRGB PNG (base64, `data:image/png;base64,...` compatible with `APP_CSP`) plus optional normalized vector stroke JSON (coordinates, pressure, W3C `tiltX`/`tiltY` derived from `altitude`/`azimuth`, tool metadata, compatible with `InkNotebookStroke`) and returned over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings are **never** written to disk; **Cancel** (or dismissing/switching servers) discards the `PKDrawing` immediately without mutating the open note.
 - **App icon:** `Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is an opaque 1024×1024 icon generated from `apps/web/public/apple-touch-icon.png`'s `#0b0b0d` palette and matching `>_` prompt geometry (no alpha channel or pre-rounded corners, since iOS applies its own mask).
 
@@ -85,7 +86,71 @@ Use the `x86sim` MCP server with the absolute path to `apps/ios` (under `/data/h
 5. **Test against a scratch server:** `localhost` inside the simulator points to `homesrv`, not the container. Start a throwaway PocketAgent server bound to `0.0.0.0` with a temporary `POCKETAGENT_DATA_DIR` and `POCKETAGENT_COOKIE_SECURE=false`, then connect to `http://<container-ip>:<port>` (check `hostname -i`).
 6. **Inspect & verify:** Use `snapshot`, `screenshot`, `sim_orientation` (`portrait` / `landscapeLeft` on iPad), and `app_terminate` + `app_launch` to confirm session cookies survive force-quit.
 
-Build artifacts (`.build/`, `xtool/`) are gitignored and excluded from Docker contexts. Never call `dev_ship` or pass `accept_risk` on Linux.
+Build artifacts (`.build/`, `build/`, `xtool/`) are gitignored (and ignored by `eslint.config.js`) and excluded from Docker contexts. Never call `dev_ship` or pass `accept_risk` on Linux.
+
+### Pre-`mbp` `PAID_RELEASE` compile sanity check (Linux / `x86sim`)
+
+Because `Package.swift` omits `-D PAID_RELEASE` and the extension targets to keep `FreeDev` free of paid entitlements,
+you can catch Swift 6 / `ActivityKit` / `WidgetKit` compile errors before moving to `mbp` by staging two temporary
+`xtool` packages inside gitignored `apps/ios/build/paid-check/` (separate packages because `PocketAgent` and
+`PocketAgentWidgetBundle` each declare `@main`) and compiling them with `x86sim dev_build`:
+
+```bash
+# Run from the repository root (must live under /data/homes/stoneshi/src so homesrv sees it)
+rm -rf apps/ios/build/paid-check
+mkdir -p apps/ios/build/paid-check/app/Sources apps/ios/build/paid-check/widget/Sources
+
+# 1) App + ShareExtension check (with -D PAID_RELEASE)
+cp -a apps/ios/Sources/PocketAgentCore apps/ios/Sources/PocketAgentUI apps/ios/Sources/PocketAgent \
+  apps/ios/build/paid-check/app/Sources/
+mkdir -p apps/ios/build/paid-check/app/Sources/ShareExtensionCheck
+cp apps/ios/Extensions/ShareExtension/*.swift apps/ios/Sources/PocketAgentUI/SharedSessionKeychain.swift \
+  apps/ios/build/paid-check/app/Sources/ShareExtensionCheck/
+cp -a apps/ios/Resources apps/ios/xtool.yml apps/ios/build/paid-check/app/
+cat <<'EOF' > apps/ios/build/paid-check/app/Package.swift
+// swift-tools-version: 6.0
+import PackageDescription
+let paid: [SwiftSetting] = [.define("PAID_RELEASE")]
+let package = Package(
+    name: "PocketAgentPaidCheck",
+    platforms: [.iOS(.v17)],
+    products: [.library(name: "PocketAgent", targets: ["PocketAgent"])],
+    targets: [
+        .target(name: "PocketAgentCore", swiftSettings: paid),
+        .target(name: "PocketAgentUI", dependencies: ["PocketAgentCore"], resources: [.copy("Resources/BridgeScript.js")], swiftSettings: paid),
+        .target(name: "ShareExtensionCheck", dependencies: ["PocketAgentCore"], swiftSettings: paid),
+        .target(name: "PocketAgent", dependencies: ["PocketAgentUI", "ShareExtensionCheck"], swiftSettings: paid),
+    ]
+)
+EOF
+
+# 2) WidgetExtension + LiveActivityWidget check (with -D PAID_RELEASE)
+cp -a apps/ios/Sources/PocketAgentCore apps/ios/build/paid-check/widget/Sources/
+mkdir -p apps/ios/build/paid-check/widget/Sources/WidgetExtensionCheck
+cp apps/ios/Extensions/WidgetExtension/*.swift apps/ios/Sources/PocketAgentUI/SharedSessionKeychain.swift \
+  apps/ios/build/paid-check/widget/Sources/WidgetExtensionCheck/
+cp -a apps/ios/Resources apps/ios/xtool.yml apps/ios/build/paid-check/widget/
+cat <<'EOF' > apps/ios/build/paid-check/widget/Package.swift
+// swift-tools-version: 6.0
+import PackageDescription
+let paid: [SwiftSetting] = [.define("PAID_RELEASE")]
+let package = Package(
+    name: "PocketAgentWidgetCheck",
+    platforms: [.iOS(.v17)],
+    products: [.library(name: "PocketAgent", targets: ["WidgetExtensionCheck"])],
+    targets: [
+        .target(name: "PocketAgentCore", swiftSettings: paid),
+        .target(name: "WidgetExtensionCheck", dependencies: ["PocketAgentCore"], swiftSettings: paid),
+    ]
+)
+EOF
+```
+
+Then run `dev_build(project="<repo>/apps/ios/build/paid-check/app", platform="ios")` and
+`dev_build(project="<repo>/apps/ios/build/paid-check/widget", platform="ios")` via `x86sim`, and clean up with
+`rm -rf apps/ios/build/paid-check`. This verifies Swift 6 compilation against the iOS simulator SDK's `ActivityKit` and
+`WidgetKit` modules only — XcodeGen/`project.yml` wiring, entitlements, App Groups, widget/Live Activity rendering,
+signing, and TestFlight still require Xcode on `mbp`.
 
 ---
 
@@ -204,7 +269,11 @@ If distributing publicly on the App Store as a bring-your-own-server client:
       with Face ID/Touch ID–authenticated lock-screen approval actions, Face ID/Touch ID App Lock, iPadOS multi-window
       Split View/Stage Manager scenes, hardware keyboard (`Esc`/`Ctrl+*`/`Cmd+*`) routing, `AVAudioSession` voice
       backgrounding, `AppIntents` / Action Button shortcuts, and opt-in iPad PencilKit ink capture.
-- [ ] **Privacy Nutrition Labels (App Store Connect):**
+- [ ] **Privacy Manifests & Nutrition Labels (App Store Connect):**
+      - Confirm the three `PrivacyInfo.xcprivacy` manifests (`Resources/`, `Extensions/ShareExtension/`,
+        `Extensions/WidgetExtension/`) stay bundled via `project.yml` (`buildPhase: resources`, not `Package.swift`),
+        declaring `NSPrivacyTracking = false` and Apple required-reason APIs `CA92.1` (`UserDefaults`) and `C617.1`
+        (file timestamps). If you add new required-reason APIs (e.g. disk space or system boot time), update all three.
       - Declare **Data Not Collected** if shipping with zero telemetry/analytics and self-hosted direct APNs (all traffic
         stays between the user's device and their own server/Hub).
       - If bundling a hosted stateless APNs relay URL (`PocketAgentAPNsRelayURL`), disclose the opaque **Device ID**

@@ -20,6 +20,7 @@ export default tseslint.config(
       '**/.worktrees/**',
       '**/*.d.ts',
       'apps/ios/.build/**',
+      'apps/ios/build/**',
       'apps/ios/xtool/**',
       'apps/ios/PocketAgent.xcodeproj/**',
       'helpers/**',

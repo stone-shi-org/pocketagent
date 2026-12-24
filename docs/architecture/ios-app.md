@@ -87,15 +87,39 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     **Never** store terminal logs, chat transcripts, chat titles, or secrets there. Session cookies are mirrored strictly
     into Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`
     (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on `PaidRelease` and cleared on logout or server removal.
+  - `OfflineCaptureQueueStore` synchronizes mutations across the main app and Share Extension with `NSLock` + POSIX
+    `flock` on `capture-queue/queue.lock`, re-reading `queue.json` under the lock on every mutation. Orphaned attachment
+    pruning runs under the same lock with a 300 s grace period and aborts when the index is unreadable/corrupt; corrupt
+    `queue.json` files are quarantined to `queue.corrupt-<epochMs>-<shortUUID>.json` instead of being treated as empty.
+    Interrupted uploads are recovered only after a 180 s stale window so active sibling-process uploads are not stolen.
+    Queued retries preserve `captureID`, `plannerChatID`, and already-uploaded `uploadedAttachmentID`s (clearing stale
+    IDs on `404` / `attachment_not_found`), and connectivity failures (offline, timeout, unreachable host; excluding TLS
+    errors) back off and pause flush without counting toward the 5-attempt cap.
   - Widgets reuse the existing lightweight counts-only authenticated endpoints `GET /api/agents/summary` (standalone)
     and `GET /api/hub/agents/summary` (Hub) — zero new summary endpoints, zero drift from the Kanban board.
-  - Live Activity push-to-update adds `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only,
+  - Live Activities are driven from `apps/web/src/agent/live-activity.ts` (strict no-op outside the native bridge;
+    fixed generic titles `Coding Agent`, `Pocket Agent`, `CI Build`; active CI activities capped at 4) via
+    `AgentPane`, `PlannerChatPane`, `App`, and `DesktopShell`. `LiveActivityManager` stays Swift 6 `Sendable`-safe by
+    confining non-`Sendable` `Activity` handles inside `nonisolated static` helpers and passing only `activityID: String`
+    across tasks. Remote push-to-update adds `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only,
     refused for external tokens and `/mcp`, never proxied via `/h/<id>/api/push/*`, 12 h TTL, cleared on logout/session
-    revocation) backed by `native_live_activity_tokens` and reusing `NativePushService` (`apns-push-type: liveactivity`,
-    topic `<bundleId>.push-type.liveactivity`). Payloads carry only fixed generic `statusLabel` strings, closed-enum
-    phases, and numeric counts/Unix-epoch-second timestamps.
+    revocation; Hub normalizes omitted or `'local'` `hostId` to the default host registry ID) backed by
+    `native_live_activity_tokens` and reusing `NativePushService` (`apns-push-type: liveactivity`, topic
+    `<bundleId>.push-type.liveactivity`, coalescing duplicate consecutive updates). Non-notifying lifecycle transitions
+    (approval requested/resolved → `running`, turn complete/exit even when clients are attached, CI state changes
+    including expiry to `no-build` and `>= 10%` running progress deltas) emit over `PushService.emitLiveActivity` /
+    `subscribeLiveActivities` (separate from `subscribeEvents` alerts) and stream as named `event: live-activity` SSE
+    frames on `GET /api/push/events` parsed by Hub `PushNotificationRelay`. Payloads carry only fixed generic
+    `statusLabel` strings, closed-enum phases, and numeric counts/Unix-epoch-second timestamps.
+  - Required-reason API manifests (`PrivacyInfo.xcprivacy`, declaring `NSPrivacyTracking = false`, `CA92.1` for
+    `UserDefaults`, and `C617.1` for file timestamps) live in `Resources/`, `Extensions/ShareExtension/`, and
+    `Extensions/WidgetExtension/` and are wired into `project.yml` as `buildPhase: resources` only (never bundled by
+    `Package.swift`/`xtool`).
   - `apps/ios/scripts/archive-testflight.sh` + `Resources/ExportOptions-TestFlight.plist.template` automate repeatable
     `mbp` `PaidRelease` archive/export (macOS-only guard; never `x86sim dev_ship`; no committed Team IDs or secrets).
+    See `apps/ios/README.md` for the temporary `apps/ios/build/paid-check/` `x86sim dev_build` sanity check that compiles
+    `PAID_RELEASE`-guarded sources and both extensions against the iOS simulator SDK's `ActivityKit`/`WidgetKit` before
+    moving to `mbp` (it checks Swift compilation only, not XcodeGen/`project.yml` wiring, entitlements, or rendering).
 - **Native PencilKit ink latency spike (PA-336):**
   - `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is
     guarded with `#if canImport(PencilKit)` (no paid entitlements; `FreeDev` compatible) and `Sources/PocketAgentCore/NativeInk.swift`
