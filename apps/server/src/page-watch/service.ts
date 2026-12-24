@@ -266,6 +266,7 @@ export class PageWatchService {
       voiceEnabled: this.isVoiceEnabled(),
       coderpad: this.getLatestCoderPadSummary(),
       questions: [...this.detectedQuestions].sort((a, b) => b.createdAt - a.createdAt),
+      vaults: [],
     };
   }
 

@@ -24,6 +24,11 @@ const serverUrlInput = document.getElementById('server-url') as HTMLInputElement
 const pairCodeInput = document.getElementById('pair-code') as HTMLInputElement;
 const pairBtn = document.getElementById('pair-btn') as HTMLButtonElement;
 
+const clipVaultSelect = document.getElementById('clip-vault-select') as HTMLSelectElement;
+const clipStatusMsg = document.getElementById('clip-status-msg') as HTMLDivElement;
+const btnClipPage = document.getElementById('btn-clip-page') as HTMLButtonElement;
+const btnClipIngest = document.getElementById('btn-clip-ingest') as HTMLButtonElement;
+
 const coderpadToggle = document.getElementById('coderpad-toggle') as HTMLInputElement;
 const cpFileEl = document.getElementById('cp-file') as HTMLElement;
 const cpCountEl = document.getElementById('cp-count') as HTMLElement;
@@ -158,6 +163,44 @@ function renderStatus(next: WatchStatus): void {
   } else {
     statusPill.textContent = 'Connected';
     statusPill.className = 'pill ok';
+  }
+
+  // Web Clipper card
+  const clipVaults = next.clipVaults ?? [];
+  const effectiveVault =
+    clipVaults.find((v) => v.id === next.defaultClipVaultId) ??
+    clipVaults.find((v) => v.knowledgeEnabled) ??
+    clipVaults[0] ??
+    null;
+  clipVaultSelect.innerHTML = '';
+  if (clipVaults.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No Notes vaults registered';
+    clipVaultSelect.appendChild(opt);
+    clipVaultSelect.disabled = true;
+    btnClipPage.disabled = true;
+    btnClipIngest.disabled = true;
+  } else {
+    clipVaultSelect.disabled = false;
+    btnClipPage.disabled = false;
+    btnClipIngest.disabled = false;
+    for (const v of clipVaults) {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = v.knowledgeEnabled ? `★ ${v.name}` : v.name;
+      if (effectiveVault && v.id === effectiveVault.id) {
+        opt.selected = true;
+      }
+      clipVaultSelect.appendChild(opt);
+    }
+  }
+  if (next.lastClip) {
+    const verb = next.lastClip.deduplicated ? 'Already clipped' : 'Clipped';
+    clipStatusMsg.textContent = `${verb}: ${next.lastClip.title} → ${next.lastClip.vaultName}`;
+    clipStatusMsg.className = 'msg';
+  } else {
+    clipStatusMsg.className = 'msg hidden';
   }
 
   // CoderPad card
@@ -425,6 +468,58 @@ pairBtn.addEventListener('click', async () => {
   } finally {
     pairBtn.disabled = false;
   }
+});
+
+clipVaultSelect.addEventListener('change', () => {
+  const val = clipVaultSelect.value || null;
+  void chrome.runtime.sendMessage({
+    type: 'SET_DEFAULT_CLIP_VAULT',
+    vaultId: val,
+  } satisfies ExtensionMessage);
+});
+
+async function triggerPopupClip(openAndIngest: boolean): Promise<void> {
+  showError(null);
+  btnClipPage.disabled = true;
+  btnClipIngest.disabled = true;
+  clipStatusMsg.textContent = openAndIngest ? 'Clipping & opening PocketAgent…' : 'Clipping active page…';
+  clipStatusMsg.className = 'msg';
+  try {
+    const res = await chrome.runtime.sendMessage<{
+      ok?: boolean;
+      clip?: { title: string; vaultName: string; deduplicated: boolean };
+      error?: string;
+    }>({
+      type: 'CLIP_CURRENT_PAGE',
+      mode: 'page',
+      vaultId: clipVaultSelect.value || null,
+      openAndIngest,
+    } satisfies ExtensionMessage);
+    if (!res?.ok) {
+      clipStatusMsg.textContent = res?.error ?? 'Could not clip this page.';
+      clipStatusMsg.className = 'err';
+    } else if (res.clip) {
+      const verb = res.clip.deduplicated ? 'Already clipped' : 'Clipped';
+      clipStatusMsg.textContent = `${verb}: ${res.clip.title} → ${res.clip.vaultName}`;
+      clipStatusMsg.className = 'msg';
+    }
+  } catch (err) {
+    clipStatusMsg.textContent = err instanceof Error ? err.message : 'Could not clip this page.';
+    clipStatusMsg.className = 'err';
+  } finally {
+    const hasVaults = (currentStatus?.clipVaults?.length ?? 0) > 0;
+    btnClipPage.disabled = !hasVaults;
+    btnClipIngest.disabled = !hasVaults;
+    setTimeout(() => void refreshStatus(), 250);
+  }
+}
+
+btnClipPage.addEventListener('click', () => {
+  void triggerPopupClip(false);
+});
+
+btnClipIngest.addEventListener('click', () => {
+  void triggerPopupClip(true);
 });
 
 coderpadToggle.addEventListener('change', () => {

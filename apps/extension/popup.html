@@ -117,9 +117,11 @@
         gap: 6px;
         flex-wrap: wrap;
       }
-      input[type='text'] {
+      input[type='text'],
+      select {
         flex: 1 1 auto;
         min-width: 0;
+        width: 100%;
         padding: 6px 8px;
         border: 1px solid #475569;
         border-radius: 6px;
@@ -327,6 +329,33 @@
 
       <!-- Paired view -->
       <section id="connected-panel" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+        <!-- Knowledge Vault Clipper Card -->
+        <div class="card">
+          <div class="card-hdr">
+            <span>Web Clipper</span>
+            <span id="clip-vault-hint" style="font-weight:400;color:#94a3b8;font-size:10.5px">Right-click any page</span>
+          </div>
+          <select id="clip-vault-select" aria-label="Target Notes vault for clipping"></select>
+          <div id="clip-status-msg" class="msg hidden"></div>
+          <div class="row">
+            <button
+              id="btn-clip-page"
+              type="button"
+              class="primary"
+              title="Clip the active webpage into the selected vault's raw/ folder"
+            >
+              Clip page
+            </button>
+            <button
+              id="btn-clip-ingest"
+              type="button"
+              title="Clip the active webpage and open PocketAgent AI Chat to ingest it into wiki/"
+            >
+              Clip &amp; Ingest
+            </button>
+          </div>
+        </div>
+
         <!-- CoderPad.io Context Card -->
         <div class="card">
           <div class="card-hdr">

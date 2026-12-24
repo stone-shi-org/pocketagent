@@ -10,6 +10,7 @@ import {
   hasWindowsUnsafeFilenameSegment,
   normalizeVaultKnowledgeConfig,
   validateVaultKnowledgeFolderPath,
+  type BrowserClipRequest,
   type ClipUrlExtractor,
   type ClipUrlRequest,
   type ClipUrlResponse,
@@ -806,6 +807,7 @@ interface ParsedClipFrontmatter {
   title: string | null;
   extractor: ClipUrlExtractor | null;
   arxivId: string | null;
+  contentSha256: string | null;
   bodyStartOffset: number;
 }
 
@@ -830,13 +832,21 @@ function parseClipFrontmatter(content: string): ParsedClipFrontmatter {
   const stripped = content.startsWith('\uFEFF') ? content.slice(1) : content;
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(stripped);
   if (!match) {
-    return { sourceUrl: null, title: null, extractor: null, arxivId: null, bodyStartOffset: 0 };
+    return {
+      sourceUrl: null,
+      title: null,
+      extractor: null,
+      arxivId: null,
+      contentSha256: null,
+      bodyStartOffset: 0,
+    };
   }
   const fmText = match[1] ?? '';
   let sourceUrl: string | null = null;
   let title: string | null = null;
   let extractor: ClipUrlExtractor | null = null;
   let arxivId: string | null = null;
+  let contentSha256: string | null = null;
 
   for (const line of fmText.split(/\r?\n/)) {
     const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
@@ -846,7 +856,15 @@ function parseClipFrontmatter(content: string): ParsedClipFrontmatter {
     if (key === 'source_url' && val) sourceUrl = val;
     else if (key === 'title' && val) title = val;
     else if (key === 'arxiv_id' && val) arxivId = val;
-    else if (key === 'extractor' && (val === 'firecrawl' || val === 'arxiv_pdf' || val === 'readability')) {
+    else if (key === 'content_sha256' && val) contentSha256 = val;
+    else if (
+      key === 'extractor' &&
+      (val === 'firecrawl' ||
+        val === 'arxiv_pdf' ||
+        val === 'readability' ||
+        val === 'browser_dom' ||
+        val === 'browser_selection')
+    ) {
       extractor = val;
     }
   }
@@ -856,6 +874,7 @@ function parseClipFrontmatter(content: string): ParsedClipFrontmatter {
     title,
     extractor,
     arxivId,
+    contentSha256,
     bodyStartOffset: match[0].length + (content.startsWith('\uFEFF') ? 1 : 0),
   };
 }
@@ -1109,6 +1128,7 @@ export class NotesClipperService {
     vaultRealRoot: string,
     relPath: string,
     canonicalUrl: string,
+    matchOpts?: { selectionSha256?: string },
   ): ClipUrlResponse | null {
     const absPath = path.join(vaultRealRoot, relPath);
     let stat: fs.Stats;
@@ -1128,6 +1148,14 @@ export class NotesClipperService {
 
     const raw = fs.readFileSync(realTarget, 'utf8');
     const fm = parseClipFrontmatter(raw);
+    if (matchOpts?.selectionSha256) {
+      if (fm.extractor !== 'browser_selection' || fm.contentSha256 !== matchOpts.selectionSha256) {
+        return null;
+      }
+    } else if (fm.extractor === 'browser_selection') {
+      // A prior highlighted selection from a URL must not block clipping the full page later.
+      return null;
+    }
     const body = raw.slice(fm.bodyStartOffset);
     const title =
       fm.title ||
@@ -1148,6 +1176,7 @@ export class NotesClipperService {
     vaultId: string,
     vaultRealRoot: string,
     canonicalUrl: string,
+    matchOpts?: { selectionSha256?: string },
   ): ClipUrlResponse | null {
     if (!this.db) return null;
     try {
@@ -1175,15 +1204,18 @@ export class NotesClipperService {
           : null;
       if (!wsCol || !pathCol || !colNames.has('source_url')) return null;
 
-      const row = this.db
+      const rows = this.db
         .prepare(
-          `SELECT ${pathCol} AS rel_path FROM note_knowledge_meta WHERE ${wsCol} = ? AND source_url = ? LIMIT 1`,
+          `SELECT ${pathCol} AS rel_path FROM note_knowledge_meta WHERE ${wsCol} = ? AND source_url = ? LIMIT 25`,
         )
-        .get(vaultId, canonicalUrl) as { rel_path?: string } | undefined;
-      if (!row?.rel_path) return null;
-
-      const relPath = row.rel_path.replace(/\\/g, '/').replace(/^\/+/, '');
-      return this.buildDeduplicatedResponse(vaultRealRoot, relPath, canonicalUrl);
+        .all(vaultId, canonicalUrl) as Array<{ rel_path?: string }>;
+      for (const row of rows) {
+        if (!row?.rel_path) continue;
+        const relPath = row.rel_path.replace(/\\/g, '/').replace(/^\/+/, '');
+        const hit = this.buildDeduplicatedResponse(vaultRealRoot, relPath, canonicalUrl, matchOpts);
+        if (hit) return hit;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -1193,6 +1225,7 @@ export class NotesClipperService {
     vaultRealRoot: string,
     targetFolder: string,
     canonicalUrl: string,
+    matchOpts?: { selectionSha256?: string },
   ): ClipUrlResponse | null {
     const startAbs = path.join(vaultRealRoot, targetFolder);
     let startStat: fs.Stats;
@@ -1250,7 +1283,12 @@ export class NotesClipperService {
             existingCanon = fm.sourceUrl.trim();
           }
           if (existingCanon === canonicalUrl) {
-            const res = this.buildDeduplicatedResponse(vaultRealRoot, childRel, canonicalUrl);
+            const res = this.buildDeduplicatedResponse(
+              vaultRealRoot,
+              childRel,
+              canonicalUrl,
+              matchOpts,
+            );
             if (res) return res;
           }
         } catch {
@@ -1272,10 +1310,16 @@ export class NotesClipperService {
     vaultRealRoot: string,
     targetFolder: string,
     canonicalUrl: string,
+    matchOpts?: { selectionSha256?: string },
   ): ClipUrlResponse | null {
-    const fromTable = this.findExistingByKnowledgeMetaTable(vaultId, vaultRealRoot, canonicalUrl);
+    const fromTable = this.findExistingByKnowledgeMetaTable(
+      vaultId,
+      vaultRealRoot,
+      canonicalUrl,
+      matchOpts,
+    );
     if (fromTable) return fromTable;
-    return this.findExistingByFrontmatterScan(vaultRealRoot, targetFolder, canonicalUrl);
+    return this.findExistingByFrontmatterScan(vaultRealRoot, targetFolder, canonicalUrl, matchOpts);
   }
 
   private async extractPdfBufferWithPdftotext(pdfBuffer: Buffer): Promise<string> {
@@ -1561,63 +1605,58 @@ export class NotesClipperService {
     }
   }
 
-  async clipUrlToVault(vaultId: string, req: ClipUrlRequest): Promise<ClipUrlResponse> {
-    const { realRoot } = this.requireNotesVaultRealRoot(vaultId);
-    const canonicalUrl = canonicalizeClipUrl(req.url);
-    const targetFolder = this.resolveTargetFolder(vaultId, req.folder);
-    this.preflightTargetFolderContainment(realRoot, targetFolder);
-
-    // Fast-path dedup before doing any network work.
-    const existingBeforeFetch = this.findExistingClip(vaultId, realRoot, targetFolder, canonicalUrl);
-    if (existingBeforeFetch) {
-      this.logger?.info?.(
-        {
-          vaultId,
-          path: existingBeforeFetch.path,
-          extractor: existingBeforeFetch.extractor,
-          deduplicated: true,
-          wordCount: existingBeforeFetch.wordCount,
-        },
-        'URL clip deduplicated against existing vault note',
-      );
-      return existingBeforeFetch;
-    }
-
-    // Network fetch + extraction runs OUTSIDE vault locks so slow remote
-    // servers never hold the vault write lock.
-    const extracted = await this.extractContent(canonicalUrl);
-    const sourceTier: ClipUrlSourceTier = req.sourceTier ?? 'primary';
+  private async landExtractedClipToVault(params: {
+    vaultId: string;
+    targetFolder: string;
+    canonicalUrl: string;
+    title: string;
+    bodyMarkdown: string;
+    extractor: ClipUrlExtractor;
+    sourceTier: ClipUrlSourceTier;
+    userNote?: string;
+    arxivId?: string;
+    slugSuffix?: string;
+    dedupBySelectionSha?: boolean;
+  }): Promise<ClipUrlResponse> {
     const clippedDate = this.now();
     const clippedAt = clippedDate.toISOString();
     const datePrefix = formatUtcDate(clippedDate);
-    const slug = slugifyClipTitle(extracted.title, canonicalUrl);
+    const baseSlug = slugifyClipTitle(params.title, params.canonicalUrl);
+    const slug = params.slugSuffix ? `${baseSlug}-${params.slugSuffix}` : baseSlug;
     const contentSha256 = crypto
       .createHash('sha256')
-      .update(extracted.bodyMarkdown, 'utf8')
+      .update(params.bodyMarkdown, 'utf8')
       .digest('hex');
+    const matchOpts = params.dedupBySelectionSha ? { selectionSha256: contentSha256 } : undefined;
     const fullMarkdown = buildClippedMarkdown({
-      title: extracted.title,
-      sourceUrl: canonicalUrl,
+      title: params.title,
+      sourceUrl: params.canonicalUrl,
       clippedAt,
-      sourceTier,
+      sourceTier: params.sourceTier,
       contentSha256,
-      extractor: extracted.extractor,
-      bodyMarkdown: extracted.bodyMarkdown,
-      userNote: req.note,
-      arxivId: extracted.arxivId,
+      extractor: params.extractor,
+      bodyMarkdown: params.bodyMarkdown,
+      userNote: params.userNote,
+      arxivId: params.arxivId,
     });
-    const wordCount = countWords(extracted.bodyMarkdown);
+    const wordCount = countWords(params.bodyMarkdown);
 
     const writeUnderVaultLock = async (): Promise<ClipUrlResponse> => {
-      const { realRoot: lockedRoot } = this.requireNotesVaultRealRoot(vaultId);
+      const { realRoot: lockedRoot } = this.requireNotesVaultRealRoot(params.vaultId);
 
       // Re-check dedup under lock to close concurrent duplicate-clip races.
-      const existingUnderLock = this.findExistingClip(vaultId, lockedRoot, targetFolder, canonicalUrl);
+      const existingUnderLock = this.findExistingClip(
+        params.vaultId,
+        lockedRoot,
+        params.targetFolder,
+        params.canonicalUrl,
+        matchOpts,
+      );
       if (existingUnderLock) {
         return existingUnderLock;
       }
 
-      const targetDirReal = this.ensureContainedDirectory(lockedRoot, targetFolder);
+      const targetDirReal = this.ensureContainedDirectory(lockedRoot, params.targetFolder);
 
       for (let attempt = 0; attempt <= MAX_COLLISION_ATTEMPTS; attempt++) {
         const suffix =
@@ -1627,14 +1666,16 @@ export class NotesClipperService {
               ? `-${attempt + 1}`
               : `-${crypto.randomBytes(2).toString('hex')}`;
         const fileName = `${datePrefix}-${slug}${suffix}.md`;
-        const relPath = `${targetFolder}/${fileName}`;
+        const relPath = `${params.targetFolder}/${fileName}`;
 
-        this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(vaultId, relPath, { isDir: false });
+        this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(params.vaultId, relPath, {
+          isDir: false,
+        });
         const targetAbs = path.join(targetDirReal, fileName);
 
         const created = await this.docWorkspaces.withFileMutationLock(
           targetAbs,
-          vaultId,
+          params.vaultId,
           async () => {
             let fd: number | null = null;
             try {
@@ -1680,7 +1721,7 @@ export class NotesClipperService {
 
             await this.docWorkspaces.recordMutationAfterWrite(
               {
-                workspaceId: vaultId,
+                workspaceId: params.vaultId,
                 relPath,
                 existed: false,
                 prevSha256: null,
@@ -1697,40 +1738,40 @@ export class NotesClipperService {
           continue;
         }
 
-        this.docWorkspaces.publishWorkspaceEvent(vaultId, {
+        this.docWorkspaces.publishWorkspaceEvent(params.vaultId, {
           type: 'tree_changed',
-          vaultId,
+          vaultId: params.vaultId,
           changedAt: Date.now(),
         });
 
         return {
           path: relPath,
-          title: extracted.title,
+          title: params.title,
           deduplicated: false,
           wordCount,
-          extractor: extracted.extractor,
+          extractor: params.extractor,
         };
       }
 
       throw new ClipperError(
-        `Could not find an available filename in "${targetFolder}" for this clip.`,
+        `Could not find an available filename in "${params.targetFolder}" for this clip.`,
         'conflict',
         409,
       );
     };
 
     const result = this.notesSync
-      ? await this.notesSync.withVaultWriteLock(vaultId, () => writeUnderVaultLock())
+      ? await this.notesSync.withVaultWriteLock(params.vaultId, () => writeUnderVaultLock())
       : await writeUnderVaultLock();
 
     let syncStatus: VaultSyncStatus | undefined;
     if (!result.deduplicated) {
-      syncStatus = await this.triggerClipSyncBounded(vaultId);
+      syncStatus = await this.triggerClipSyncBounded(params.vaultId);
     }
 
     this.logger?.info?.(
       {
-        vaultId,
+        vaultId: params.vaultId,
         path: result.path,
         extractor: result.extractor,
         deduplicated: result.deduplicated,
@@ -1743,5 +1784,157 @@ export class NotesClipperService {
       ...result,
       ...(syncStatus ? { syncStatus } : {}),
     };
+  }
+
+  async clipUrlToVault(vaultId: string, req: ClipUrlRequest): Promise<ClipUrlResponse> {
+    const { realRoot } = this.requireNotesVaultRealRoot(vaultId);
+    const canonicalUrl = canonicalizeClipUrl(req.url);
+    const targetFolder = this.resolveTargetFolder(vaultId, req.folder);
+    this.preflightTargetFolderContainment(realRoot, targetFolder);
+
+    // Fast-path dedup before doing any network work.
+    const existingBeforeFetch = this.findExistingClip(vaultId, realRoot, targetFolder, canonicalUrl);
+    if (existingBeforeFetch) {
+      this.logger?.info?.(
+        {
+          vaultId,
+          path: existingBeforeFetch.path,
+          extractor: existingBeforeFetch.extractor,
+          deduplicated: true,
+          wordCount: existingBeforeFetch.wordCount,
+        },
+        'URL clip deduplicated against existing vault note',
+      );
+      return existingBeforeFetch;
+    }
+
+    // Network fetch + extraction runs OUTSIDE vault locks so slow remote
+    // servers never hold the vault write lock.
+    const extracted = await this.extractContent(canonicalUrl);
+    return this.landExtractedClipToVault({
+      vaultId,
+      targetFolder,
+      canonicalUrl,
+      title: extracted.title,
+      bodyMarkdown: extracted.bodyMarkdown,
+      extractor: extracted.extractor,
+      sourceTier: req.sourceTier ?? 'primary',
+      userNote: req.note,
+      arxivId: extracted.arxivId,
+    });
+  }
+
+  /**
+   * Clips content captured directly from the paired Chrome extension (live tab
+   * DOM, highlighted selection, or right-clicked link) into the vault's
+   * configured `raw/` folder. Never accepts arbitrary caller folder paths so
+   * `pax_` extension tokens stay tightly scoped.
+   */
+  async clipBrowserContentToVault(
+    vaultId: string,
+    req: Omit<BrowserClipRequest, 'vaultId'>,
+  ): Promise<ClipUrlResponse> {
+    const { realRoot } = this.requireNotesVaultRealRoot(vaultId);
+    const canonicalUrl = canonicalizeClipUrl(req.url);
+    // Always use vault's configured raw folder (never caller-supplied folder).
+    const targetFolder = this.resolveTargetFolder(vaultId, undefined);
+    this.preflightTargetFolderContainment(realRoot, targetFolder);
+    const sourceTier: ClipUrlSourceTier = req.sourceTier ?? 'primary';
+
+    if (req.mode === 'selection') {
+      const rawSelection = normalizeExtractedText(req.selection || req.content || '');
+      if (!rawSelection) {
+        throw new ClipperError(
+          'No selected text was provided to clip.',
+          'extraction_failed',
+          422,
+        );
+      }
+      const title = collapseWhitespace(
+        req.title || extractFirstHeading(rawSelection) || deriveTitleFallbackFromUrl(canonicalUrl),
+      );
+      const metaBullets: string[] = [];
+      if (req.siteName?.trim()) metaBullets.push(`- **Source:** ${collapseWhitespace(req.siteName)}`);
+      if (req.byline?.trim()) metaBullets.push(`- **Byline:** ${collapseWhitespace(req.byline)}`);
+      metaBullets.push(`- **URL:** ${canonicalUrl}`);
+      const quoted = rawSelection
+        .split('\n')
+        .map((line) => (line.trim() ? `> ${line}` : '>'))
+        .join('\n');
+      const bodyMarkdown = `${metaBullets.join('\n')}\n\n## Highlighted Selection\n\n${quoted}`;
+
+      return this.landExtractedClipToVault({
+        vaultId,
+        targetFolder,
+        canonicalUrl,
+        title,
+        bodyMarkdown,
+        extractor: 'browser_selection',
+        sourceTier,
+        userNote: req.note,
+        slugSuffix: 'excerpt',
+        dedupBySelectionSha: true,
+      });
+    }
+
+    const parsedUrl = new URL(canonicalUrl);
+    const shouldUseServerUrlClipper =
+      req.mode === 'link' ||
+      parseArxivUrl(canonicalUrl) !== null ||
+      parsedUrl.pathname.toLowerCase().endsWith('.pdf') ||
+      !req.content?.trim();
+
+    if (shouldUseServerUrlClipper) {
+      return this.clipUrlToVault(vaultId, {
+        url: canonicalUrl,
+        sourceTier,
+        ...(req.note ? { note: req.note } : {}),
+      });
+    }
+
+    // Fast-path dedup for full-page browser DOM clips.
+    const existing = this.findExistingClip(vaultId, realRoot, targetFolder, canonicalUrl);
+    if (existing) {
+      this.logger?.info?.(
+        {
+          vaultId,
+          path: existing.path,
+          extractor: existing.extractor,
+          deduplicated: true,
+          wordCount: existing.wordCount,
+        },
+        'Browser DOM clip deduplicated against existing vault note',
+      );
+      return existing;
+    }
+
+    const cleanedBody = normalizeExtractedText(req.content ?? '');
+    if (!cleanedBody) {
+      return this.clipUrlToVault(vaultId, {
+        url: canonicalUrl,
+        sourceTier,
+        ...(req.note ? { note: req.note } : {}),
+      });
+    }
+
+    const title = collapseWhitespace(
+      req.title || extractFirstHeading(cleanedBody) || deriveTitleFallbackFromUrl(canonicalUrl),
+    );
+    const metaBullets: string[] = [];
+    if (req.siteName?.trim()) metaBullets.push(`- **Source:** ${collapseWhitespace(req.siteName)}`);
+    if (req.byline?.trim()) metaBullets.push(`- **Byline:** ${collapseWhitespace(req.byline)}`);
+    const bodyMarkdown =
+      metaBullets.length > 0 ? `${metaBullets.join('\n')}\n\n${cleanedBody}` : cleanedBody;
+
+    return this.landExtractedClipToVault({
+      vaultId,
+      targetFolder,
+      canonicalUrl,
+      title,
+      bodyMarkdown,
+      extractor: 'browser_dom',
+      sourceTier,
+      userNote: req.note,
+    });
   }
 }

@@ -99,7 +99,7 @@ declare namespace chrome {
       url?: string | string[];
     }): Promise<Tab[]>;
     function create(createProperties: { url: string }): Promise<Tab>;
-    function update(tabId: number, updateProperties: { active?: boolean }): Promise<Tab>;
+    function update(tabId: number, updateProperties: { active?: boolean; url?: string }): Promise<Tab>;
     function sendMessage<T = unknown>(
       tabId: number,
       message: unknown,
@@ -135,13 +135,16 @@ declare namespace chrome {
   namespace contextMenus {
     interface CreateProperties {
       id: string;
-      title: string;
+      title?: string;
+      type?: 'normal' | 'separator';
       contexts?: string[];
+      parentId?: string | number;
     }
     interface OnClickData {
       menuItemId: string | number;
       selectionText?: string;
       pageUrl?: string;
+      linkUrl?: string;
     }
     function create(createProperties: CreateProperties, callback?: () => void): void;
     function removeAll(callback?: () => void): void;

@@ -303,10 +303,84 @@ export const BrowserContextStatusResponse = z.object({
 });
 export type BrowserContextStatusResponse = z.infer<typeof BrowserContextStatusResponse>;
 
+export const BrowserClipVaultSummary = z.object({
+  id: z.string().min(1).max(128),
+  name: z.string().min(1).max(200),
+  knowledgeEnabled: z.boolean().default(false),
+});
+export type BrowserClipVaultSummary = z.infer<typeof BrowserClipVaultSummary>;
+
+export const BrowserClipMode = z.enum(['page', 'selection', 'link']);
+export type BrowserClipMode = z.infer<typeof BrowserClipMode>;
+
+export const BrowserClipSourceTier = z.enum(['primary', 'commentary']);
+export type BrowserClipSourceTier = z.infer<typeof BrowserClipSourceTier>;
+
+export const BrowserClipExtractor = z.enum([
+  'firecrawl',
+  'arxiv_pdf',
+  'readability',
+  'browser_dom',
+  'browser_selection',
+]);
+export type BrowserClipExtractor = z.infer<typeof BrowserClipExtractor>;
+
+export const MAX_BROWSER_CLIP_CONTENT_CHARS = 120_000;
+export const MAX_BROWSER_CLIP_SELECTION_CHARS = 32_000;
+
+export const BrowserClipRequest = z.object({
+  vaultId: z.string().trim().min(1).max(128).optional(),
+  url: z
+    .string()
+    .trim()
+    .min(1, 'URL is required.')
+    .max(2048, 'URL exceeds maximum length of 2048 characters.')
+    .superRefine((raw, ctx) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'URL must be a valid http:// or https:// URL.',
+        });
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Only http:// and https:// URLs are supported.',
+        });
+      }
+    }),
+  mode: BrowserClipMode.default('page'),
+  title: z.string().trim().max(300).optional(),
+  content: z.string().max(MAX_BROWSER_CLIP_CONTENT_CHARS).optional(),
+  selection: z.string().max(MAX_BROWSER_CLIP_SELECTION_CHARS).optional(),
+  siteName: z.string().trim().max(160).optional(),
+  byline: z.string().trim().max(200).optional(),
+  sourceTier: BrowserClipSourceTier.optional(),
+  note: z.string().trim().max(4_000).optional(),
+});
+export type BrowserClipRequest = z.infer<typeof BrowserClipRequest>;
+
+export const BrowserClipResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  vaultName: z.string(),
+  path: z.string(),
+  title: z.string(),
+  deduplicated: z.boolean(),
+  wordCount: z.number().int().nonnegative(),
+  extractor: BrowserClipExtractor,
+});
+export type BrowserClipResponse = z.infer<typeof BrowserClipResponse>;
+
 export const BrowserContextConfigResponse = z.object({
   voiceEnabled: z.boolean().default(false),
   coderpad: CoderPadStatusSummary.nullable().default(null),
   questions: z.array(DetectedBrowserQuestion).default([]),
+  vaults: z.array(BrowserClipVaultSummary).default([]),
 });
 export type BrowserContextConfigResponse = z.infer<typeof BrowserContextConfigResponse>;
 

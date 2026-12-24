@@ -262,6 +262,10 @@ export function formatClipExtractorLabel(extractor: ClipUrlExtractor): string {
       return 'Firecrawl';
     case 'readability':
       return 'Readability';
+    case 'browser_dom':
+      return 'Browser DOM';
+    case 'browser_selection':
+      return 'Browser Selection';
   }
 }
 

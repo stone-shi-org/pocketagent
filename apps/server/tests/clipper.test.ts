@@ -6,6 +6,8 @@ import { PassThrough } from 'node:stream';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BrowserClipResponse,
+  BrowserContextConfigResponse,
   ClipUrlResponse,
   MCP_SCOPES,
   type NoteVaultInfo,
@@ -856,5 +858,181 @@ describe('PA-330 NotesClipperService & POST /api/notes/vaults/:id/clip', () => {
     expect(body.extractor).toBe('arxiv_pdf');
     const md = fs.readFileSync(path.join(vault.path, body.path), 'utf8');
     expect(md).toContain('Real pdftotext extraction for Knowledge Studio.');
+  });
+
+  it('supports Chrome extension GET /api/page-watch/config vaults and POST /api/page-watch/clip (DOM, selection, link, dedupe)', async () => {
+    const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
+    const extensionOrigin = `chrome-extension://${extensionId}`;
+    const linkHtml =
+      '<!doctype html><html><head><title>Linked Deep Dive</title></head><body>' +
+      '<article><h1>Linked Deep Dive</h1>' +
+      '<p>Server fetched content for a right-clicked link with enough engineering context and details to pass readability cleanly.</p>' +
+      '</article></body></html>';
+
+    const ta = await createTestApp(
+      { POCKETAGENT_EXTENSION_ID: extensionId },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesClipperOptions: {
+          now: () => new Date('2026-12-23T18:00:00.000Z'),
+          safeFetchImpl: async (url) => makeFakeSafeResponse(url, linkHtml),
+        },
+      },
+    );
+    apps.push(ta);
+
+    const regularVault = await createVault(ta, 'Alpha Notes');
+    const knowledgeVault = await createVault(ta, 'Knowledge and Learn');
+    const cfgPatch = await ta.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${knowledgeVault.id}/config`,
+      headers: authHeaders(ta.cookie),
+      payload: {
+        baseVersion: null,
+        patch: { knowledge: { enabled: true } },
+      },
+    });
+    expect(cfgPatch.statusCode).toBe(200);
+
+    const minted = ta.context.pageWatchTokens.mint('Chrome Ext');
+    const extHeaders = {
+      origin: extensionOrigin,
+      authorization: `Bearer ${minted.token}`,
+    };
+
+    // 1. GET /api/page-watch/config returns vaults with knowledge-enabled vaults sorted first.
+    const cfgRes = await ta.app.inject({
+      method: 'GET',
+      url: '/api/page-watch/config',
+      headers: extHeaders,
+    });
+    expect(cfgRes.statusCode).toBe(200);
+    const cfgBody = BrowserContextConfigResponse.parse(cfgRes.json());
+    expect(cfgBody.vaults.map((v) => ({ id: v.id, knowledgeEnabled: v.knowledgeEnabled }))).toEqual([
+      { id: knowledgeVault.id, knowledgeEnabled: true },
+      { id: regularVault.id, knowledgeEnabled: false },
+    ]);
+
+    // 2. Highlighted selection clip lands as `browser_selection` without blocking a later full-page clip.
+    const selRes1 = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        url: 'https://paywalled.example.com/post?utm_source=twitter',
+        mode: 'selection',
+        title: 'Paywalled Post',
+        siteName: 'Example Substack',
+        byline: 'Jane Doe',
+        selection: 'KV-cache quantization cuts serving memory roughly in half.',
+      },
+    });
+    expect(selRes1.statusCode).toBe(201);
+    const selBody1 = BrowserClipResponse.parse(selRes1.json());
+    expect(selBody1.vaultId).toBe(knowledgeVault.id);
+    expect(selBody1.extractor).toBe('browser_selection');
+    expect(selBody1.deduplicated).toBe(false);
+    expect(selBody1.path).toMatch(/^raw\/2026-12-23-paywalled-post-excerpt\.md$/);
+
+    // Identical selection deduplicates; a second different selection from the same URL creates a new excerpt.
+    const selDup = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        url: 'https://paywalled.example.com/post',
+        mode: 'selection',
+        title: 'Paywalled Post',
+        siteName: 'Example Substack',
+        byline: 'Jane Doe',
+        selection: 'KV-cache quantization cuts serving memory roughly in half.',
+      },
+    });
+    expect(selDup.statusCode).toBe(200);
+    expect(BrowserClipResponse.parse(selDup.json()).deduplicated).toBe(true);
+
+    const selRes2 = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        url: 'https://paywalled.example.com/post',
+        mode: 'selection',
+        title: 'Paywalled Post',
+        selection: 'Speculative decoding trades idle FLOPs for lower inter-token latency.',
+      },
+    });
+    expect(selRes2.statusCode).toBe(201);
+    expect(BrowserClipResponse.parse(selRes2.json()).deduplicated).toBe(false);
+
+    // 3. Full-page live DOM clip for the same URL succeeds (not blocked by prior selection clips) and deduplicates on repeat.
+    const domRes = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        url: 'https://paywalled.example.com/post',
+        mode: 'page',
+        title: 'Paywalled Post',
+        siteName: 'Example Substack',
+        content: 'Full authenticated article prose captured directly from the live Chrome tab.',
+      },
+    });
+    expect(domRes.statusCode).toBe(201);
+    const domBody = BrowserClipResponse.parse(domRes.json());
+    expect(domBody.extractor).toBe('browser_dom');
+    expect(domBody.deduplicated).toBe(false);
+    const domMd = fs.readFileSync(path.join(knowledgeVault.path, domBody.path), 'utf8');
+    expect(domMd).toContain('extractor: browser_dom');
+    expect(domMd).toContain('Full authenticated article prose captured directly from the live Chrome tab.');
+
+    const domDup = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        url: 'https://paywalled.example.com/post',
+        mode: 'page',
+        title: 'Paywalled Post',
+        content: 'Full authenticated article prose captured directly from the live Chrome tab.',
+      },
+    });
+    expect(domDup.statusCode).toBe(200);
+    expect(BrowserClipResponse.parse(domDup.json()).deduplicated).toBe(true);
+
+    // 4. Right-clicked link delegates to the SSRF-safe server URL clipper into an explicit vaultId.
+    const linkRes = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: extHeaders,
+      payload: {
+        vaultId: regularVault.id,
+        url: 'https://eng.example.com/linked',
+        mode: 'link',
+      },
+    });
+    expect(linkRes.statusCode).toBe(201);
+    const linkBody = BrowserClipResponse.parse(linkRes.json());
+    expect(linkBody.vaultId).toBe(regularVault.id);
+    expect(linkBody.extractor).toBe('readability');
+    expect(linkBody.title).toBe('Linked Deep Dive');
+
+    // 5. Rejects requests missing pinned extension Origin.
+    const badOrigin = await ta.app.inject({
+      method: 'POST',
+      url: '/api/page-watch/clip',
+      headers: { authorization: `Bearer ${minted.token}` },
+      payload: { url: 'https://eng.example.com/linked', mode: 'link' },
+    });
+    expect(badOrigin.statusCode).toBe(403);
   });
 });

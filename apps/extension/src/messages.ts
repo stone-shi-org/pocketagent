@@ -1,10 +1,22 @@
 import type {
+  BrowserClipMode,
+  BrowserClipVaultSummary,
   CoderPadStatusSummary,
   CoderPadSyncPayload,
   DetectedBrowserQuestion,
   PageWatchSpeaker,
   TabAudioLatencySample,
 } from '@pocketagent/protocol';
+
+export interface ExtensionLastClipInfo {
+  vaultId: string;
+  vaultName: string;
+  path: string;
+  title: string;
+  deduplicated: boolean;
+  wordCount: number;
+  clippedAt: number;
+}
 
 export interface AudioTabSummary {
   tabId: number;
@@ -55,6 +67,9 @@ export interface WatchStatus {
   dismissedQuestionCount: number;
   audioUtteranceCount: number;
   lastAudioSample: TabAudioLatencySample | null;
+  clipVaults: BrowserClipVaultSummary[];
+  defaultClipVaultId: string | null;
+  lastClip: ExtensionLastClipInfo | null;
   paTab: DetectedPaTabInfo | null;
   lastError: string | null;
 }
@@ -64,6 +79,7 @@ export interface ExtensionConfigPayload {
   voiceEnabled?: boolean;
   coderpad?: CoderPadStatusSummary | null;
   questions?: DetectedBrowserQuestion[];
+  vaults?: BrowserClipVaultSummary[];
   error?: string;
 }
 
@@ -100,6 +116,14 @@ export type ExtensionMessage =
   | { type: 'DISMISS_QUESTION'; questionId: string }
   | { type: 'ANSWER_QUESTION_IN_PA'; questionId: string }
   | { type: 'FOCUS_PA_TAB' }
+  | { type: 'SET_DEFAULT_CLIP_VAULT'; vaultId: string | null }
+  | {
+      type: 'CLIP_CURRENT_PAGE';
+      mode?: BrowserClipMode;
+      vaultId?: string | null;
+      openAndIngest?: boolean;
+      tabId?: number;
+    }
   | { type: 'START_TAB_AUDIO'; tabId?: number; includeMic?: boolean }
   | { type: 'STOP_TAB_AUDIO'; tabId?: number }
   | { type: 'SET_MIC_ENABLED'; enabled: boolean }

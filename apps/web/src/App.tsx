@@ -975,6 +975,7 @@ function PhoneRoute({
           {...(route.date !== undefined ? { initialDate: route.date } : {})}
           {...(route.page !== undefined ? { initialPage: route.page } : {})}
           {...(route.highlight !== undefined ? { initialHighlightGroupId: route.highlight } : {})}
+          {...(route.ingest ? { initialIngest: true } : {})}
           onSelectNote={(nextPath) =>
             navigate(
               nextPath

@@ -326,6 +326,7 @@ import {
   subscribeVaultTreeChanged,
 } from '../notes/vault-sidebar-bus.js';
 import {
+  buildIngestRawFilePrompt,
   buildWorktreeLintBranchName,
   buildWorktreeLintPrompt,
   masteryMeta,
@@ -409,6 +410,8 @@ interface Props {
   initialDate?: string;
   initialPage?: number;
   initialHighlightGroupId?: string;
+  /** Chrome extension "Clip page & ingest with AI" deep-link (`?ingest=1`). */
+  initialIngest?: boolean;
   /** PA-165 / PA-191: false while this vault sits in a hidden desktop tab. */
   active?: boolean;
   /** PA-255 / PA-263: focused breakout window (tree + note tabs + note + collapsible vault AI chat, no app shell). */
@@ -542,6 +545,7 @@ export function NotesVaultPage({
   initialDate,
   initialPage,
   initialHighlightGroupId,
+  initialIngest = false,
   active = true,
   breakout: breakoutProp = false,
   inkBreakout = false,
@@ -6791,6 +6795,29 @@ export function NotesVaultPage({
     },
     [],
   );
+
+  const handledInitialIngestKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialIngest || !notePath || !active || breakout) return;
+    const key = `${vaultId}:${notePath}`;
+    if (handledInitialIngestKeyRef.current === key) return;
+    handledInitialIngestKeyRef.current = key;
+    handleTriggerKnowledgeChatPrompt(
+      buildIngestRawFilePrompt(notePath, knowledgeConfig.folders),
+      { mode: 'prefill', kind: 'pocket' },
+    );
+    // Strip `?ingest=1` from the hash so browser reloads don't re-prefill.
+    onSelectNote(notePath);
+  }, [
+    initialIngest,
+    notePath,
+    active,
+    breakout,
+    vaultId,
+    knowledgeConfig.folders,
+    handleTriggerKnowledgeChatPrompt,
+    onSelectNote,
+  ]);
 
   const handleStartWorktreeLint = useCallback(
     async (opts?: { branchName?: string; prompt?: string }): Promise<void> => {

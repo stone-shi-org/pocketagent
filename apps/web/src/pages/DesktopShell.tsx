@@ -2364,6 +2364,7 @@ export function DesktopShell({
                           {...(vaultRoute.highlight !== undefined
                             ? { initialHighlightGroupId: vaultRoute.highlight }
                             : {})}
+                          {...(vaultRoute.ingest ? { initialIngest: true } : {})}
                           active={tab.id === activeTabId}
                           onSelectNote={(nextPath) =>
                             nav.openOn(

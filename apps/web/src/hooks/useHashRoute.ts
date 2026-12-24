@@ -41,8 +41,16 @@ export type Route =
   | { name: 'browser'; browserId: string }
   /** PA-178: every shared browser on the host — see `BrowsersPage`. */
   | { name: 'browsers' }
-  /** PA-188 / PA-297 / PA-298: an Obsidian-style Notes vault, optionally deep-linked to a note/notebook page, date, or highlighted ink group. */
-  | { name: 'notes-vault'; vaultId: string; notePath?: string; date?: string; page?: number; highlight?: string }
+  /** PA-188 / PA-297 / PA-298: an Obsidian-style Notes vault, optionally deep-linked to a note/notebook page, date, highlighted ink group, or `?ingest=1` prompt trigger. */
+  | {
+      name: 'notes-vault';
+      vaultId: string;
+      notePath?: string;
+      date?: string;
+      page?: number;
+      highlight?: string;
+      ingest?: boolean;
+    }
   /**
    * PA-255: distraction-free Notes breakout window (tree + note tabs + note only).
    * Served on the normal app shell (`/`), never `/embed/`, so `X-Frame-Options: DENY`
@@ -344,6 +352,8 @@ function parse(hash: string): Route {
     const rawPage = qs?.get('page');
     const pageNum = rawPage && /^[1-9]\d*$/.test(rawPage.trim()) ? Number(rawPage.trim()) : undefined;
     const highlightParam = qs?.get('highlight')?.trim() || undefined;
+    const rawIngest = qs?.get('ingest')?.trim().toLowerCase();
+    const ingestParam = rawIngest === '1' || rawIngest === 'true' ? true : undefined;
     return {
       name: 'notes-vault',
       vaultId,
@@ -351,6 +361,7 @@ function parse(hash: string): Route {
       ...(dateParam ? { date: dateParam } : {}),
       ...(pageNum !== undefined ? { page: pageNum } : {}),
       ...(highlightParam ? { highlight: highlightParam } : {}),
+      ...(ingestParam ? { ingest: true } : {}),
     };
   }
 
@@ -405,6 +416,7 @@ function toHash(route: Route): string {
       if (route.date) qs.set('date', route.date);
       if (route.page && Number.isInteger(route.page) && route.page >= 1) qs.set('page', String(route.page));
       if (route.highlight) qs.set('highlight', route.highlight);
+      if (route.ingest) qs.set('ingest', '1');
       const suffix = qs.toString();
       return suffix ? `${base}?${suffix}` : base;
     }

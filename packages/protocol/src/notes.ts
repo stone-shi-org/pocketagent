@@ -1181,7 +1181,13 @@ export type ScaffoldKnowledgeVaultResponse = z.infer<typeof ScaffoldKnowledgeVau
 export const ClipUrlSourceTier = z.enum(['primary', 'commentary']);
 export type ClipUrlSourceTier = z.infer<typeof ClipUrlSourceTier>;
 
-export const ClipUrlExtractor = z.enum(['firecrawl', 'arxiv_pdf', 'readability']);
+export const ClipUrlExtractor = z.enum([
+  'firecrawl',
+  'arxiv_pdf',
+  'readability',
+  'browser_dom',
+  'browser_selection',
+]);
 export type ClipUrlExtractor = z.infer<typeof ClipUrlExtractor>;
 
 export const ClipUrlRequest = z.object({

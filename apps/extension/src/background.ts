@@ -20,30 +20,72 @@ import { PageWatchController, type TabSummary } from './watch-lifecycle.js';
  */
 
 const OFFSCREEN_PATH = 'offscreen.html';
+const CLIP_SELECTION_MENU_ID = 'pocketagent-clip-selection';
+const CLIP_LINK_MENU_ID = 'pocketagent-clip-link';
+const CLIP_PAGE_MENU_ID = 'pocketagent-clip-page';
+const CLIP_PAGE_INGEST_MENU_ID = 'pocketagent-clip-page-ingest';
+const MENU_SEPARATOR_ID = 'pocketagent-menu-separator';
 const CAPTURE_TAB_AUDIO_MENU_ID = 'pocketagent-capture-tab-audio';
 const COMMAND_KEEPALIVE_ALARM = 'pocketagent-command-bridge-keepalive';
+
+function formatVaultMenuTarget(vaultName: string | null): string {
+  const cleaned = vaultName?.trim();
+  if (!cleaned) return 'Knowledge Vault';
+  return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
+}
 
 export function registerBackgroundServiceWorker(
   chromeApi: typeof chrome = chrome,
   fetchImpl: typeof fetch = (...args) => fetch(...args),
 ): PageWatchController {
-  function registerContextMenus(): void {
+  let currentVaultLabel: string | null = null;
+
+  function registerContextMenus(vaultName: string | null = currentVaultLabel): void {
+    currentVaultLabel = vaultName;
     if (!chromeApi.contextMenus?.create) return;
+    const target = formatVaultMenuTarget(vaultName);
+    const items: chrome.contextMenus.CreateProperties[] = [
+      {
+        id: CLIP_SELECTION_MENU_ID,
+        title: `Clip selection to ${target}`,
+        contexts: ['selection'],
+      },
+      {
+        id: CLIP_LINK_MENU_ID,
+        title: `Clip link to ${target}`,
+        contexts: ['link'],
+      },
+      {
+        id: CLIP_PAGE_MENU_ID,
+        title: `Clip page to ${target}`,
+        contexts: ['page', 'selection', 'link'],
+      },
+      {
+        id: CLIP_PAGE_INGEST_MENU_ID,
+        title: 'Clip page & ingest with AI',
+        contexts: ['page', 'selection'],
+      },
+      {
+        id: MENU_SEPARATOR_ID,
+        type: 'separator',
+        contexts: ['page', 'selection', 'link', 'audio', 'video'],
+      },
+      {
+        id: CAPTURE_TAB_AUDIO_MENU_ID,
+        title: 'Capture tab audio',
+        contexts: ['page', 'audio', 'video'],
+      },
+    ];
     try {
       chromeApi.contextMenus.removeAll(() => {
-        try {
-          chromeApi.contextMenus.create(
-            {
-              id: CAPTURE_TAB_AUDIO_MENU_ID,
-              title: 'PocketAgent: Capture Tab Audio',
-              contexts: ['page', 'audio', 'video'],
-            },
-            () => {
+        for (const item of items) {
+          try {
+            chromeApi.contextMenus.create(item, () => {
               void chromeApi.runtime?.lastError;
-            },
-          );
-        } catch {
-          // Ignore in restricted environments.
+            });
+          } catch {
+            // Ignore in restricted environments.
+          }
         }
       });
     } catch {
@@ -168,9 +210,22 @@ export function registerBackgroundServiceWorker(
         await chromeApi.tabs.update(tabId, { active: true }).catch(() => {});
       }
     },
+    updateTabUrl: async (tabId, url, windowId) => {
+      if (typeof windowId === 'number' && chromeApi.windows?.update) {
+        await chromeApi.windows.update(windowId, { focused: true }).catch(() => {});
+      }
+      if (chromeApi.tabs?.update) {
+        await chromeApi.tabs.update(tabId, { active: true, url }).catch(() => {});
+      }
+    },
     openTab: async (url) => {
       if (chromeApi.tabs?.create) {
         await chromeApi.tabs.create({ url }).catch(() => {});
+      }
+    },
+    onClipContextChanged: (vaultName) => {
+      if (vaultName !== currentVaultLabel) {
+        registerContextMenus(vaultName);
       }
     },
     sendTabMessage: async <T = unknown>(
@@ -212,8 +267,44 @@ export function registerBackgroundServiceWorker(
   });
 
   chromeApi.contextMenus?.onClicked?.addListener((info, tab) => {
-    if (info.menuItemId === CAPTURE_TAB_AUDIO_MENU_ID && tab?.id !== undefined) {
-      void controller.startTabAudio({ tabId: tab.id });
+    const tabId = tab?.id;
+    const pageUrl = info.pageUrl || tab?.url;
+    if (info.menuItemId === CAPTURE_TAB_AUDIO_MENU_ID && tabId !== undefined) {
+      void controller.startTabAudio({ tabId });
+      return;
+    }
+    if (info.menuItemId === CLIP_SELECTION_MENU_ID) {
+      void controller.clipFromBrowser({
+        mode: 'selection',
+        ...(tabId !== undefined ? { tabId } : {}),
+        ...(pageUrl ? { pageUrl } : {}),
+        ...(info.selectionText ? { selectionText: info.selectionText } : {}),
+      });
+      return;
+    }
+    if (info.menuItemId === CLIP_LINK_MENU_ID && info.linkUrl) {
+      void controller.clipFromBrowser({
+        mode: 'link',
+        ...(tabId !== undefined ? { tabId } : {}),
+        linkUrl: info.linkUrl,
+      });
+      return;
+    }
+    if (info.menuItemId === CLIP_PAGE_MENU_ID) {
+      void controller.clipFromBrowser({
+        mode: 'page',
+        ...(tabId !== undefined ? { tabId } : {}),
+        ...(pageUrl ? { pageUrl } : {}),
+      });
+      return;
+    }
+    if (info.menuItemId === CLIP_PAGE_INGEST_MENU_ID) {
+      void controller.clipFromBrowser({
+        mode: 'page',
+        ...(tabId !== undefined ? { tabId } : {}),
+        ...(pageUrl ? { pageUrl } : {}),
+        openAndIngest: true,
+      });
     }
   });
 
@@ -341,6 +432,19 @@ export function registerBackgroundServiceWorker(
         return true;
       case 'FOCUS_PA_TAB':
         void controller.focusPaTab().then(sendResponse);
+        return true;
+      case 'SET_DEFAULT_CLIP_VAULT':
+        void controller.setDefaultClipVault(msg.vaultId).then(sendResponse);
+        return true;
+      case 'CLIP_CURRENT_PAGE':
+        void controller
+          .clipFromBrowser({
+            mode: msg.mode ?? 'page',
+            ...(msg.vaultId !== undefined ? { vaultId: msg.vaultId } : {}),
+            ...(msg.openAndIngest !== undefined ? { openAndIngest: msg.openAndIngest } : {}),
+            ...(msg.tabId !== undefined ? { tabId: msg.tabId } : {}),
+          })
+          .then(sendResponse);
         return true;
       case 'START_TAB_AUDIO':
         void controller

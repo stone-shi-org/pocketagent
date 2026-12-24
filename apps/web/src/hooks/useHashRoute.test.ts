@@ -270,6 +270,38 @@ describe('hashForCurrentHost', () => {
     ).toBe('#/notes/v-1/Planner.ink.md?page=2&highlight=g_a1b2c3d4e5f6');
   });
 
+  it('parses and formats ?ingest=1 query param on notes-vault for extension Clip & Ingest deep links', () => {
+    expect(parseLocation('#/notes/v-1/raw%2F2026-12-23-post.md?ingest=1')).toEqual({
+      hostId: null,
+      route: {
+        name: 'notes-vault',
+        vaultId: 'v-1',
+        notePath: 'raw/2026-12-23-post.md',
+        ingest: true,
+      },
+    });
+    expect(parseLocation('#/h/agent02/notes/v-1/raw%2Fpost.md?ingest=true')).toEqual({
+      hostId: 'agent02',
+      route: {
+        name: 'notes-vault',
+        vaultId: 'v-1',
+        notePath: 'raw/post.md',
+        ingest: true,
+      },
+    });
+    expect(
+      locationToHash(
+        {
+          name: 'notes-vault',
+          vaultId: 'v-1',
+          notePath: 'raw/2026-12-23-post.md',
+          ingest: true,
+        },
+        'agent02',
+      ),
+    ).toBe('#/h/agent02/notes/v-1/raw%2F2026-12-23-post.md?ingest=1');
+  });
+
   it('parses and formats dedicated ink-breakout routes with host prefix and deep-link params (PA-303)', () => {
     expect(parseLocation('#/breakout/ink/v-1')).toEqual({
       hostId: null,

@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import {
   AUTH_COOKIE_NAME,
+  BrowserClipRequest,
   BrowserContextAudioUploadRequest,
   BrowserTabReadResultPayload,
   BrowserTabsSyncPayload,
@@ -9,6 +10,9 @@ import {
   ExchangePageWatchPairingCodeRequest,
   LIMITS,
   judgeUtterance,
+  normalizeVaultKnowledgeConfig,
+  type BrowserClipResponse,
+  type BrowserClipVaultSummary,
   type BrowserContextAudioUploadResponse,
   type BrowserContextConfigResponse,
   type BrowserContextQuestionListResponse,
@@ -19,6 +23,8 @@ import {
   type ExchangePageWatchPairingCodeResponse,
   type PageWatchTokenListResponse,
 } from '@pocketagent/protocol';
+import { DocWorkspaceNotFoundError } from '../doc-workspaces/index.js';
+import { ClipperError } from '../notes/clipper.js';
 import { resolveSpeakerForSource } from '../page-watch/fence.js';
 import { PageWatchError } from '../page-watch/service.js';
 import { openSseStream } from './sse.js';
@@ -55,7 +61,33 @@ import { transcribeVoiceAudioInput } from './voice.js';
  *    - `POST /api/browser-context/clear`
  */
 export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
-  const { auth, config, pageWatchTokens, pageWatch } = app.pocket;
+  const { auth, config, pageWatchTokens, pageWatch, docWorkspaces, notesVaultConfig, notesClipper } =
+    app.pocket;
+
+  function listClipVaultSummaries(): BrowserClipVaultSummary[] {
+    if (!docWorkspaces) return [];
+    const vaults: BrowserClipVaultSummary[] = [];
+    for (const ws of docWorkspaces.list()) {
+      if (ws.kind !== 'notes') continue;
+      let knowledgeEnabled = false;
+      try {
+        if (notesVaultConfig) {
+          const cfg = notesVaultConfig.getConfig(ws.id);
+          knowledgeEnabled = normalizeVaultKnowledgeConfig(cfg.config.knowledge).enabled;
+        }
+      } catch {
+        knowledgeEnabled = false;
+      }
+      vaults.push({ id: ws.id, name: ws.name, knowledgeEnabled });
+    }
+    vaults.sort((a, b) => {
+      if (a.knowledgeEnabled !== b.knowledgeEnabled) {
+        return a.knowledgeEnabled ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return vaults;
+  }
 
   // ---- Settings management routes (cookie session) -------------------------
 
@@ -164,8 +196,93 @@ export const pageWatchRoutes: FastifyPluginAsync = async (app) => {
   // ---- Extension runtime routes (pinned Origin + `pax_` bearer) ------------
 
   app.get('/api/page-watch/config', async (_request, reply) => {
-    const body: BrowserContextConfigResponse = pageWatch.getConfig();
+    const body: BrowserContextConfigResponse = {
+      ...pageWatch.getConfig(),
+      vaults: listClipVaultSummaries(),
+    };
     return reply.send(body);
+  });
+
+  // Clip active webpage DOM, highlighted selection, or link into a Notes vault's raw/ folder
+  app.post('/api/page-watch/clip', { bodyLimit: 512 * 1024 }, async (request, reply) => {
+    const parsed = BrowserClipRequest.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid clip request.',
+        },
+      });
+    }
+    if (!notesClipper || !docWorkspaces) {
+      return reply.code(503).send({
+        error: { code: 'unavailable', message: 'Notes clipper service is not available.' },
+      });
+    }
+
+    const vaults = listClipVaultSummaries();
+    let targetVault: BrowserClipVaultSummary | undefined;
+    if (parsed.data.vaultId) {
+      targetVault = vaults.find((v) => v.id === parsed.data.vaultId);
+      if (!targetVault) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'Target Notes vault was not found.' },
+        });
+      }
+    } else {
+      targetVault = vaults[0];
+      if (!targetVault) {
+        return reply.code(404).send({
+          error: {
+            code: 'no_vault',
+            message: 'No Notes vault is registered on this PocketAgent server.',
+          },
+        });
+      }
+    }
+
+    try {
+      const clipped = await notesClipper.clipBrowserContentToVault(targetVault.id, {
+        url: parsed.data.url,
+        mode: parsed.data.mode,
+        ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
+        ...(parsed.data.content !== undefined ? { content: parsed.data.content } : {}),
+        ...(parsed.data.selection !== undefined ? { selection: parsed.data.selection } : {}),
+        ...(parsed.data.siteName !== undefined ? { siteName: parsed.data.siteName } : {}),
+        ...(parsed.data.byline !== undefined ? { byline: parsed.data.byline } : {}),
+        ...(parsed.data.sourceTier !== undefined ? { sourceTier: parsed.data.sourceTier } : {}),
+        ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+      });
+      const res: BrowserClipResponse = {
+        ok: true,
+        vaultId: targetVault.id,
+        vaultName: targetVault.name,
+        path: clipped.path,
+        title: clipped.title,
+        deduplicated: clipped.deduplicated,
+        wordCount: clipped.wordCount,
+        extractor: clipped.extractor,
+      };
+      return reply
+        .code(clipped.deduplicated ? 200 : 201)
+        .header('cache-control', 'no-store')
+        .send(res);
+    } catch (err) {
+      if (err instanceof DocWorkspaceNotFoundError) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'Target Notes vault was not found.' },
+        });
+      }
+      if (err instanceof ClipperError) {
+        return reply.code(err.statusCode).send({
+          error: { code: err.code, message: err.message },
+        });
+      }
+      request.log.warn({ err }, 'browser extension clip failed');
+      return reply.code(500).send({
+        error: { code: 'clip_failed', message: 'Could not clip content to vault.' },
+      });
+    }
   });
 
   // CoderPad.io incremental snapshot sync (payload up to ~8MB for multi-file scans)

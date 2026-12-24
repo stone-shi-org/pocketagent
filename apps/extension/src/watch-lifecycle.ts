@@ -1,4 +1,5 @@
 import {
+  BrowserClipResponse,
   BrowserContextAudioUploadResponse,
   BrowserContextConfigResponse,
   BrowserContextQuestionListResponse,
@@ -6,6 +7,9 @@ import {
   CoderPadSyncResponse,
   ExchangePageWatchPairingCodeResponse,
   ExtensionCommandEvent,
+  MAX_TAB_READ_CHARS,
+  type BrowserClipMode,
+  type BrowserClipVaultSummary,
   type BrowserTabReadResultPayload,
   type CoderPadSyncPayload,
   type DetectedBrowserQuestion,
@@ -15,6 +19,7 @@ import type {
   AudioTabSummary,
   DetectedPaTabInfo,
   ExtensionConfigPayload,
+  ExtensionLastClipInfo,
   ExtensionMessage,
   OffscreenAudioUtterancePayload,
   WatchStatus,
@@ -61,6 +66,7 @@ const STORAGE_KEYS = [
   'openTabsSyncEnabled',
   'detectQuestions',
   'detectMicQuestions',
+  'defaultClipVaultId',
 ] as const;
 
 export interface TabSummary {
@@ -90,7 +96,9 @@ export interface ExtensionRuntimeHost {
     maxChars: number,
   ): Promise<Omit<BrowserTabReadResultPayload, 'requestId'>>;
   focusTab?(tabId: number, windowId?: number): Promise<void>;
+  updateTabUrl?(tabId: number, url: string, windowId?: number): Promise<void>;
   openTab?(url: string): Promise<void>;
+  onClipContextChanged?(vaultName: string | null): void;
   sendTabMessage<T = unknown>(
     tabId: number,
     message: ExtensionMessage,
@@ -157,6 +165,7 @@ export class PageWatchController {
   private commandStreamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private commandStreamReconnectAttempt = 0;
   private commandStreamActive = false;
+  private clipBadgeResetTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
   private readonly status: WatchStatus = {
     paired: false,
@@ -190,6 +199,9 @@ export class PageWatchController {
     dismissedQuestionCount: 0,
     audioUtteranceCount: 0,
     lastAudioSample: null,
+    clipVaults: [],
+    defaultClipVaultId: null,
+    lastClip: null,
     paTab: null,
     lastError: null,
   };
@@ -217,8 +229,29 @@ export class PageWatchController {
       coderpad: { ...this.status.coderpad },
       audioTabs: this.status.audioTabs.map((t) => ({ ...t })),
       detectedQuestions: this.status.detectedQuestions.map((q) => ({ ...q })),
+      clipVaults: this.status.clipVaults.map((v) => ({ ...v })),
+      lastClip: this.status.lastClip ? { ...this.status.lastClip } : null,
       paTab: this.status.paTab ? { ...this.status.paTab } : null,
     };
+  }
+
+  private resolveEffectiveClipVault(explicitVaultId?: string | null): BrowserClipVaultSummary | null {
+    const vaults = this.status.clipVaults;
+    if (vaults.length === 0) return null;
+    if (explicitVaultId) {
+      const exact = vaults.find((v) => v.id === explicitVaultId);
+      if (exact) return exact;
+    }
+    if (this.status.defaultClipVaultId) {
+      const saved = vaults.find((v) => v.id === this.status.defaultClipVaultId);
+      if (saved) return saved;
+    }
+    return vaults.find((v) => v.knowledgeEnabled) ?? vaults[0] ?? null;
+  }
+
+  private notifyClipContextChanged(): void {
+    const effective = this.resolveEffectiveClipVault();
+    this.host.onClipContextChanged?.(effective ? effective.name : null);
   }
 
   private broadcastStatus(): void {
@@ -457,6 +490,9 @@ export class PageWatchController {
       if (typeof stored['detectMicQuestions'] === 'boolean') {
         this.status.detectMicQuestions = stored['detectMicQuestions'];
       }
+      if (typeof stored['defaultClipVaultId'] === 'string' && stored['defaultClipVaultId'].trim()) {
+        this.status.defaultClipVaultId = stored['defaultClipVaultId'].trim();
+      }
     } catch {
       // Storage unavailable
     }
@@ -480,6 +516,9 @@ export class PageWatchController {
     }
 
     await this.reconcileCaptureStateInternal(clearedUnpairedTabs);
+    if (this.paxToken && this.status.paired) {
+      void this.fetchConfig().catch(() => {});
+    }
     if (this.paxToken && this.status.paired && this.status.openTabsSyncEnabled) {
       this.ensureCommandStream();
       void this.syncOpenTabs(true).catch(() => {});
@@ -581,6 +620,8 @@ export class PageWatchController {
     this.status.micEnabled = false;
     this.status.detectedQuestions = [];
     this.status.dismissedQuestionCount = 0;
+    this.status.clipVaults = [];
+    this.status.lastClip = null;
     this.status.coderpad = {
       lastSyncAt: null,
       lastError: null,
@@ -599,6 +640,7 @@ export class PageWatchController {
     await this.clearPersistedAudioState();
     await this.updateGlobalAndTabBadges(audioTabIds);
     await this.notifyCoderPadTabs();
+    this.notifyClipContextChanged();
     this.broadcastStatus();
   }
 
@@ -706,6 +748,7 @@ export class PageWatchController {
     await this.updateGlobalAndTabBadges();
     await this.notifyCoderPadTabs();
     await this.detectPaTab().catch(() => null);
+    void this.fetchConfig().catch(() => {});
     if (this.status.openTabsSyncEnabled) {
       this.ensureCommandStream();
       void this.syncOpenTabs(true).catch(() => {});
@@ -742,6 +785,16 @@ export class PageWatchController {
       };
     }
     this.status.detectedQuestions = parsed.data.questions;
+    this.status.clipVaults = parsed.data.vaults ?? [];
+    if (
+      this.status.defaultClipVaultId &&
+      this.status.clipVaults.length > 0 &&
+      !this.status.clipVaults.some((v) => v.id === this.status.defaultClipVaultId)
+    ) {
+      this.status.defaultClipVaultId = null;
+      await this.host.storageRemove(['defaultClipVaultId']).catch(() => {});
+    }
+    this.notifyClipContextChanged();
     await this.notifyCoderPadQuestionCount();
     this.broadcastStatus();
     return {
@@ -749,7 +802,229 @@ export class PageWatchController {
       voiceEnabled: parsed.data.voiceEnabled,
       coderpad: parsed.data.coderpad,
       questions: parsed.data.questions,
+      vaults: this.status.clipVaults,
     };
+  }
+
+  async setDefaultClipVault(
+    vaultId: string | null,
+  ): Promise<{ ok: true; defaultClipVaultId: string | null }> {
+    await this.ensureHydrated();
+    const cleaned = vaultId && vaultId.trim() ? vaultId.trim() : null;
+    this.status.defaultClipVaultId = cleaned;
+    if (cleaned) {
+      await this.host.storageSet({ defaultClipVaultId: cleaned }).catch(() => {});
+    } else {
+      await this.host.storageRemove(['defaultClipVaultId']).catch(() => {});
+    }
+    this.notifyClipContextChanged();
+    this.broadcastStatus();
+    return { ok: true, defaultClipVaultId: this.status.defaultClipVaultId };
+  }
+
+  private async flashClipBadge(
+    tabId: number | undefined,
+    text: string,
+    color: string,
+  ): Promise<void> {
+    await this.host.setBadge(tabId, text, color).catch(() => {});
+    if (tabId === undefined) return;
+    const prev = this.clipBadgeResetTimers.get(tabId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.clipBadgeResetTimers.delete(tabId);
+      const isRecordingTab = this.status.audioTabs.some((t) => t.tabId === tabId);
+      if (isRecordingTab) {
+        void this.host.setBadge(tabId, 'REC', '#dc2626').catch(() => {});
+      } else {
+        void this.host.setBadge(tabId, '').catch(() => {});
+      }
+    }, 3_000);
+    this.clipBadgeResetTimers.set(tabId, timer);
+  }
+
+  private async openClippedNoteInPa(
+    vaultId: string,
+    notePath: string,
+    ingest: boolean,
+  ): Promise<void> {
+    const base = this.normalizeServerUrl(this.status.serverUrl);
+    if (!base) return;
+    const suffix = ingest ? '?ingest=1' : '';
+    const hash = `#/notes/${encodeURIComponent(vaultId)}/${encodeURIComponent(notePath)}${suffix}`;
+    const detected = await this.detectPaTab().catch(() => null);
+    if (detected && this.host.updateTabUrl) {
+      let targetUrl = `${base}/${hash}`;
+      try {
+        const parsed = new URL(detected.url);
+        const hostPrefix = /^#\/h\/([^/?]+)(?=\/|$)/.exec(parsed.hash || '');
+        if (hostPrefix?.[1]) {
+          targetUrl = `${parsed.origin}/#/h/${encodeURIComponent(decodeURIComponent(hostPrefix[1]))}/${hash.slice(2)}`;
+        } else {
+          targetUrl = `${parsed.origin}/${hash}`;
+        }
+      } catch {
+        // Fall back to base URL.
+      }
+      const tabs = this.host.queryTabs
+        ? await this.host.queryTabs({ url: `${new URL(base).origin}/*` }).catch(() => [])
+        : [];
+      const match = tabs.find((t) => t.id === detected.tabId);
+      await this.host.updateTabUrl(detected.tabId, targetUrl, match?.windowId).catch(() => {});
+      return;
+    }
+    if (this.host.openTab) {
+      await this.host.openTab(`${base}/${hash}`).catch(() => {});
+    }
+  }
+
+  async clipFromBrowser(opts: {
+    mode?: BrowserClipMode;
+    tabId?: number;
+    pageUrl?: string;
+    linkUrl?: string;
+    selectionText?: string;
+    vaultId?: string | null;
+    openAndIngest?: boolean;
+  }): Promise<{
+    ok: boolean;
+    clip?: ExtensionLastClipInfo;
+    error?: string;
+  }> {
+    await this.ensureHydrated();
+    const mode: BrowserClipMode = opts.mode ?? 'page';
+    const activeTab =
+      opts.tabId !== undefined
+        ? await this.host.queryActiveTab(opts.tabId).catch(() => null)
+        : await this.host.queryActiveTab().catch(() => null);
+    const targetTabId = opts.tabId ?? activeTab?.id;
+
+    if (!this.paxToken || !this.status.paired) {
+      const error = 'Extension is not paired with PocketAgent.';
+      this.status.lastError = error;
+      await this.flashClipBadge(targetTabId, 'PAIR', '#d97706');
+      this.broadcastStatus();
+      return { ok: false, error };
+    }
+
+    const rawUrl = ((mode === 'link' ? opts.linkUrl : opts.pageUrl || activeTab?.url) ?? '').trim();
+    if (!rawUrl || (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))) {
+      const error = 'Only http:// and https:// pages or links can be clipped.';
+      this.status.lastError = error;
+      await this.flashClipBadge(targetTabId, 'ERR', '#dc2626');
+      this.broadcastStatus();
+      return { ok: false, error };
+    }
+
+    const isPdfOrArxiv = (() => {
+      try {
+        const u = new URL(rawUrl);
+        return (
+          u.hostname === 'arxiv.org' ||
+          u.hostname === 'www.arxiv.org' ||
+          u.hostname === 'export.arxiv.org' ||
+          u.pathname.toLowerCase().endsWith('.pdf')
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    let extractedTitle = activeTab?.title?.trim() || undefined;
+    let extractedContent: string | undefined;
+    let extractedSelection = opts.selectionText?.trim() || undefined;
+    let extractedSiteName: string | undefined;
+    let extractedByline: string | undefined;
+
+    if (
+      mode !== 'link' &&
+      !isPdfOrArxiv &&
+      targetTabId !== undefined &&
+      this.host.readTabContent
+    ) {
+      const readRes = await this.host
+        .readTabContent(targetTabId, MAX_TAB_READ_CHARS)
+        .catch(() => null);
+      if (readRes?.ok) {
+        if (readRes.title?.trim()) extractedTitle = readRes.title.trim();
+        if (readRes.siteName?.trim()) extractedSiteName = readRes.siteName.trim();
+        if (readRes.byline?.trim()) extractedByline = readRes.byline.trim();
+        if (mode === 'selection') {
+          if (!extractedSelection && readRes.selection?.trim()) {
+            extractedSelection = readRes.selection.trim();
+          }
+        } else if (readRes.content?.trim()) {
+          extractedContent = readRes.content.trim();
+        }
+      }
+    }
+
+    if (mode === 'selection' && !extractedSelection) {
+      const error = 'No selected text found on this page.';
+      this.status.lastError = error;
+      await this.flashClipBadge(targetTabId, 'ERR', '#dc2626');
+      this.broadcastStatus();
+      return { ok: false, error };
+    }
+
+    const effectiveVault = this.resolveEffectiveClipVault(opts.vaultId);
+    const targetVaultId = opts.vaultId?.trim() || effectiveVault?.id || undefined;
+
+    const payload: Record<string, unknown> = {
+      url: rawUrl,
+      mode,
+      ...(targetVaultId ? { vaultId: targetVaultId } : {}),
+      ...(extractedTitle ? { title: extractedTitle } : {}),
+      ...(extractedContent ? { content: extractedContent } : {}),
+      ...(extractedSelection ? { selection: extractedSelection } : {}),
+      ...(extractedSiteName ? { siteName: extractedSiteName } : {}),
+      ...(extractedByline ? { byline: extractedByline } : {}),
+    };
+
+    const res = await this.apiFetch('/api/page-watch/clip', {
+      method: 'POST',
+      body: payload,
+    });
+    if (!res.ok) {
+      const error = res.errorMessage ?? 'Could not clip page to PocketAgent vault.';
+      this.status.lastError = error;
+      await this.flashClipBadge(targetTabId, 'ERR', '#dc2626');
+      this.broadcastStatus();
+      return { ok: false, error };
+    }
+
+    const parsed = BrowserClipResponse.safeParse(res.json);
+    if (!parsed.success) {
+      const error = 'Server returned an unexpected clip response.';
+      this.status.lastError = error;
+      await this.flashClipBadge(targetTabId, 'ERR', '#dc2626');
+      this.broadcastStatus();
+      return { ok: false, error };
+    }
+
+    const clip: ExtensionLastClipInfo = {
+      vaultId: parsed.data.vaultId,
+      vaultName: parsed.data.vaultName,
+      path: parsed.data.path,
+      title: parsed.data.title,
+      deduplicated: parsed.data.deduplicated,
+      wordCount: parsed.data.wordCount,
+      clippedAt: this.now(),
+    };
+    this.status.lastClip = clip;
+    this.status.lastError = null;
+    await this.flashClipBadge(
+      targetTabId,
+      clip.deduplicated ? 'DUP' : 'OK',
+      clip.deduplicated ? '#2563eb' : '#16a34a',
+    );
+    this.broadcastStatus();
+
+    if (opts.openAndIngest) {
+      await this.openClippedNoteInPa(clip.vaultId, clip.path, true);
+    }
+
+    return { ok: true, clip };
   }
 
   // ---- CoderPad sync -------------------------------------------------------
