@@ -83,12 +83,16 @@ iOS Safari through the `x86sim` MCP tools (when that server is available) before
 
 ### Native iOS app
 
-Read [ios-app.md](docs/architecture/ios-app.md) before any Swift work. The short version:
+The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shifamily.pocketagent`, iOS 17+). It has
+**no `package.json`** so `pnpm` workspaces, `pnpm version:set`, `./test.sh`, and Docker builds ignore it. Read
+[ios-app.md](docs/architecture/ios-app.md) before any Swift work. The short version:
 
-- Build, run and test with the `x86sim` MCP tools (`dev_run`, `xctest_run`, `snapshot`). The toolchain is on homesrv;
-  do not look for or install `swift` or `xcodebuild` in this container.
-- Use a SwiftPM package with `xtool.yml`. Keep the `@main` target nearly empty: tests cannot link against it.
-- Never call `dev_ship` or pass `accept_risk`. Releases are built on Apple hardware by a human.
+- Build, run and test with the `x86sim` MCP tools (`dev_build`, `dev_run`, `dev_test`, `xctest_run`, `snapshot`). The
+  toolchain is on homesrv; do not look for or install `swift` or `xcodebuild` in this container.
+- Dual build sharing `Sources/`: `Package.swift` + `xtool.yml` for `x86sim`, and `project.yml` + `scripts/generate.sh`
+  (XcodeGen, `FreeDev` / `PaidRelease`) for Xcode on macOS. Keep `Sources/PocketAgent` (`@main`) minimal; tests link
+  against `PocketAgentCore` only.
+- Never call `dev_ship` or pass `accept_risk`. Releases and real-device installs are built on Apple hardware via Xcode.
 
 ## Architecture
 
@@ -98,8 +102,8 @@ PocketAgent runs normally-installed agent CLIs on this machine and drives them f
   (cron solver, webhook templates, protocol negotiation). The single source of truth.
 - `packages/node-kit`: Node-only security primitives shared by server and Hub.
 - `apps/server`: the Fastify backend. `apps/web`: the React frontend. `apps/hub`: one origin fronting many backends.
-- `apps/extension`: Page Watch Chrome extension. `holder/`: Rust daemon that keeps agent processes alive across
-  restarts. `helpers/`: Windows and macOS desktop helpers.
+- `apps/extension`: Page Watch Chrome extension. `apps/ios`: pure Swift native iOS/iPadOS shell (no `package.json`).
+  `holder/`: Rust daemon that keeps agent processes alive across restarts. `helpers/`: Windows and macOS desktop helpers.
 
 Two independent dimensions shape sessions. **Transport**: `terminal` (node-pty to xterm.js, works with any CLI)
 or `structured` (SDK/RPC engines normalised to `AgentEvent`). **Process backend**: `direct`, `tmux`, or held by

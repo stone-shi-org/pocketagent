@@ -1,7 +1,9 @@
 # Native iOS app: toolchain and workflow
 
-The native iPhone/iPad client is planned for `apps/ios`. It is built and tested on Linux through the `x86sim` MCP
-server; no Mac is involved until release. Everything marked *verified* was run on homesrv on 2026-12-23.
+The native iPhone/iPad client lives in `apps/ios` (`com.shifamily.pocketagent`, iOS 17 / iPadOS 17, universal). It is
+built and tested on Linux through the `x86sim` MCP server during development; Xcode on macOS (`project.yml` +
+`scripts/generate.sh`) handles real-device installs (`FreeDev`, free Personal Team) and releases (`PaidRelease`).
+Everything marked *verified* was run on homesrv on 2026-12-23.
 
 ## Where things run
 
@@ -55,8 +57,8 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
 - `localhost` on the simulator is homesrv, where production listens on 8787. Point the app at a scratch server on
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
-- iOS blocks plain HTTP by default (App Transport Security). An exception for a scratch server belongs in debug
-  builds only.
+- iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist` sets `NSAllowsLocalNetworking = true`
+  so LAN IP and Tailscale HTTP servers (including scratch servers) work while remote internet hosts stay HTTPS-only.
 
 ## What this setup cannot do
 

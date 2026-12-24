@@ -1,0 +1,4 @@
+version: 1
+bundleID: com.shifamily.pocketagent
+infoPath: Resources/Info.plist
+iconPath: Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
