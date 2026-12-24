@@ -4,6 +4,7 @@ import {
   normalizeVaultKnowledgeConfig,
   VAULT_SETTINGS_VIRTUAL_PATH,
   type FetchVaultFeedsResponse,
+  type ListVaultImportsResponse,
   type VaultHealthResponse,
   type VaultLearningStatusResponse,
 } from '@pocketagent/protocol';
@@ -26,8 +27,9 @@ import {
 } from '../notes/knowledge-helpers.js';
 import type { VirtualViewComponentProps } from '../notes/view-registry.js';
 import { Icon } from './Icon.js';
+import { VaultImportTriageView } from './VaultImportTriageView.js';
 
-export type KnowledgeHubTab = 'today' | 'learning' | 'feeds' | 'health';
+export type KnowledgeHubTab = 'today' | 'learning' | 'feeds' | 'imports' | 'health';
 export type LearningPathFilter = 'all' | 'due' | 'unlocked';
 
 export interface KnowledgeHubViewProps extends VirtualViewComponentProps {
@@ -41,6 +43,8 @@ export interface KnowledgeHubViewProps extends VirtualViewComponentProps {
   initialDigest?: { path: string; version: string; content: string } | null;
   /** Optional initial feed scout result (tests / SSR). */
   initialFeedResult?: FetchVaultFeedsResponse | null;
+  /** Optional initial import triage queue snapshot (tests / SSR). */
+  initialImportData?: ListVaultImportsResponse | null;
 }
 
 const SOURCE_KIND_LABELS: Record<string, string> = {
@@ -77,6 +81,7 @@ export function KnowledgeHubView({
   vaultConfig,
   refreshNonce,
   worktrees = [],
+  onVaultConfigUpdated,
   onNavigateNote,
   onRefreshTree,
   onTriggerChatPrompt,
@@ -88,6 +93,7 @@ export function KnowledgeHubView({
   initialHealth = null,
   initialDigest = null,
   initialFeedResult = null,
+  initialImportData = null,
 }: KnowledgeHubViewProps): JSX.Element {
   const api = useHostApi();
   const knowledge = useMemo(
@@ -135,6 +141,17 @@ export function KnowledgeHubView({
 
   const [lintBusy, setLintBusy] = useState(false);
   const [lintError, setLintError] = useState<string | null>(null);
+  const [importQueueCounts, setImportQueueCounts] = useState<{
+    pending: number;
+    approved: number;
+  } | null>(() =>
+    initialImportData
+      ? {
+          pending: initialImportData.byStatus.pending,
+          approved: initialImportData.byStatus.approved,
+        }
+      : null,
+  );
 
   const loadGenRef = useRef(0);
 
@@ -571,6 +588,15 @@ export function KnowledgeHubView({
                   id: 'feeds',
                   label: 'Feeds & Digest',
                   badge: knowledge.sources.length > 0 ? String(enabledSourceCount) : null,
+                },
+                {
+                  id: 'imports',
+                  label: 'Imports',
+                  badge:
+                    importQueueCounts &&
+                    importQueueCounts.pending + importQueueCounts.approved > 0
+                      ? String(importQueueCounts.pending + importQueueCounts.approved)
+                      : null,
                 },
                 {
                   id: 'health',
@@ -1285,7 +1311,23 @@ export function KnowledgeHubView({
           </div>
         )}
 
-        {/* ======================== TAB 4: HEALTH ======================== */}
+        {/* ======================== TAB 4: IMPORTS & TRIAGE ======================== */}
+        {activeTab === 'imports' && (
+          <VaultImportTriageView
+            vaultId={vaultId}
+            vaultConfig={vaultConfig}
+            refreshNonce={refreshNonce}
+            onVaultConfigUpdated={onVaultConfigUpdated}
+            onNavigateNote={onNavigateNote}
+            onRefreshTree={onRefreshTree}
+            onTriggerChatPrompt={onTriggerChatPrompt}
+            onApiError={onApiError}
+            onQueueCountsChange={setImportQueueCounts}
+            initialData={initialImportData}
+          />
+        )}
+
+        {/* ======================== TAB 5: HEALTH ======================== */}
         {activeTab === 'health' && (
           <div className="knowledge-hub-tab-panel" role="tabpanel" data-testid="knowledge-panel-health">
             {healthError && (

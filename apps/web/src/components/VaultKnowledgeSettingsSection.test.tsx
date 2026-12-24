@@ -37,6 +37,9 @@ const { hookState, mockApi } = vi.hoisted(() => ({
     getVaultConfig: vi.fn(),
     scaffoldKnowledgeVault: vi.fn(),
     testVaultFeed: vi.fn(),
+    listVaultFeedSources: vi.fn(),
+    setVaultFeedSourceSecret: vi.fn(),
+    deleteVaultFeedSourceSecret: vi.fn(),
     listCronJobs: vi.fn(),
     createCronJob: vi.fn(),
     runCronJobNow: vi.fn(),
@@ -279,6 +282,11 @@ describe('VaultKnowledgeSettingsSection (PA-332)', () => {
     mockApi.listPlannerWorkspaces.mockResolvedValue({
       workspaces: [{ id: 'pws-1', name: 'Default', path: '/data/planner/default', isDefault: true }],
     });
+    mockApi.listVaultFeedSources.mockResolvedValue({
+      vaultId: 'vault-s1',
+      encryptionAvailable: true,
+      sources: [],
+    });
   });
 
   afterEach(() => {
@@ -449,5 +457,196 @@ describe('VaultKnowledgeSettingsSection (PA-332)', () => {
     (runBtn!.props!.onClick as () => void)();
     await flushMicrotasks();
     expect(mockApi.runCronJobNow).toHaveBeenCalledWith('cron-1');
+  });
+
+  it('adds a json_feed source with adminUrl and write-only bearer token without persisting token to vault.json', async () => {
+    const savedCfg = makeConfig(true);
+    mockApi.patchVaultConfig.mockResolvedValue(savedCfg);
+    mockApi.getVaultConfig.mockResolvedValue(savedCfg);
+    mockApi.setVaultFeedSourceSecret.mockResolvedValue({
+      ok: true,
+      vaultId: 'vault-s1',
+      sourceId: 'zhihu-bridge',
+      hasAuthToken: true,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    const props: VaultKnowledgeSettingsSectionProps = {
+      vault: makeVault(),
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      onApiError: vi.fn(),
+      initialCronJobs: [],
+      initialFeedSources: {
+        vaultId: 'vault-s1',
+        encryptionAvailable: true,
+        sources: [],
+      },
+    };
+
+    let tree = renderSection(props);
+    const addBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'vault-settings-add-source-btn');
+    (addBtn!.props!.onClick as () => void)();
+
+    tree = renderSection(props);
+    (findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-name')!.props!.onChange as (
+      e: { target: { value: string } },
+    ) => void)({ target: { value: 'Zhihu Bridge' } });
+
+    tree = renderSection(props);
+    (findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-kind')!.props!.onChange as (
+      e: { target: { value: string } },
+    ) => void)({ target: { value: 'json_feed' } });
+
+    tree = renderSection(props);
+    (findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-url')!.props!.onChange as (
+      e: { target: { value: string } },
+    ) => void)({ target: { value: 'http://zhihu-bridge:8090/feeds/all.json' } });
+
+    tree = renderSection(props);
+    (
+      findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-admin-url')!.props!
+        .onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: 'https://zhihu-bridge.example.com/auth' } });
+
+    tree = renderSection(props);
+    (
+      findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-token-input')!.props!
+        .onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: 'super-secret-bearer-token' } });
+
+    tree = renderSection(props);
+    (findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-save-btn')!.props!.onClick as () => void)();
+    await flushMicrotasks();
+
+    // Token must NOT appear anywhere in vault.json PATCH payload
+    expect(mockApi.patchVaultConfig).toHaveBeenCalledTimes(1);
+    const patchPayload = JSON.stringify(mockApi.patchVaultConfig.mock.calls[0]?.[1]);
+    expect(patchPayload).not.toContain('super-secret-bearer-token');
+    expect(patchPayload).toContain('"kind":"json_feed"');
+    expect(patchPayload).toContain('https://zhihu-bridge.example.com/auth');
+
+    // Token is sent exclusively to PUT /feeds/sources/:sourceId/secret
+    expect(mockApi.setVaultFeedSourceSecret).toHaveBeenCalledWith('vault-s1', 'zhihu-bridge', {
+      token: 'super-secret-bearer-token',
+    });
+  });
+
+  it('shows Saved badge + Replace/Clear for existing token and clears via DELETE secret', async () => {
+    mockApi.deleteVaultFeedSourceSecret.mockResolvedValue({
+      ok: true,
+      vaultId: 'vault-s1',
+      sourceId: 'demo-rss',
+      hasAuthToken: false,
+      deleted: true,
+    });
+
+    const cfg = makeConfig(true);
+    cfg.config.knowledge!.sources![0]!.hasAuthToken = true;
+
+    const props: VaultKnowledgeSettingsSectionProps = {
+      vault: makeVault(),
+      vaultConfig: cfg,
+      refreshNonce: 0,
+      onApiError: vi.fn(),
+      initialCronJobs: [],
+      initialFeedSources: {
+        vaultId: 'vault-s1',
+        encryptionAvailable: true,
+        sources: [{ ...cfg.config.knowledge!.sources![0]!, hasAuthToken: true }],
+      },
+    };
+
+    let tree = renderSection(props);
+    const editBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'vault-feed-edit-demo-rss');
+    (editBtn!.props!.onClick as () => void)();
+
+    tree = renderSection(props);
+    const editorHtml = renderToStaticMarkup(tree);
+    expect(editorHtml).toContain('data-testid="feed-src-token-saved-badge"');
+    expect(editorHtml).toContain('Replace');
+    expect(editorHtml).toContain('Clear');
+
+    const clearBtn = findElement(tree, (el) => el.props?.['data-testid'] === 'feed-src-token-clear-btn');
+    (clearBtn!.props!.onClick as () => void)();
+    await flushMicrotasks();
+    expect(mockApi.deleteVaultFeedSourceSecret).toHaveBeenCalledWith('vault-s1', 'demo-rss');
+  });
+
+  it('creates, reorders, and deletes Import Categories and adds Collection Routing rules', async () => {
+    mockApi.patchVaultConfig.mockResolvedValue(makeConfig(true));
+
+    const props: VaultKnowledgeSettingsSectionProps = {
+      vault: makeVault(),
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      onApiError: vi.fn(),
+      initialCronJobs: [],
+      initialFeedSources: {
+        vaultId: 'vault-s1',
+        encryptionAvailable: true,
+        sources: [],
+      },
+    };
+
+    // Move 2nd default category ("github-repos") up to index 0
+    let tree = renderSection(props);
+    const html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="vault-settings-import-categories"');
+    expect(html).toContain('data-testid="vault-import-category-knowledge"');
+    expect(html).toContain('data-testid="vault-import-category-github-repos"');
+
+    const moveUpBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'vault-category-up-github-repos',
+    );
+    (moveUpBtn!.props!.onClick as () => void)();
+    await flushMicrotasks();
+    expect(mockApi.patchVaultConfig).toHaveBeenCalledWith(
+      'vault-s1',
+      expect.objectContaining({
+        patch: {
+          knowledge: {
+            categories: expect.arrayContaining([
+              expect.objectContaining({ id: 'github-repos' }),
+            ]),
+          },
+        },
+      }),
+    );
+    const reordered = (
+      mockApi.patchVaultConfig.mock.calls[0]?.[1] as {
+        patch: { knowledge: { categories: Array<{ id: string }> } };
+      }
+    ).patch.knowledge.categories;
+    expect(reordered[0]?.id).toBe('github-repos');
+    expect(reordered[1]?.id).toBe('knowledge');
+
+    // Add a per-collection routing rule
+    mockApi.patchVaultConfig.mockClear();
+    tree = renderSection(props);
+    (
+      findElement(tree, (el) => el.props?.['data-testid'] === 'collection-route-name')!.props!
+        .onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: 'AI Papers' } });
+
+    tree = renderSection(props);
+    (
+      findElement(tree, (el) => el.props?.['data-testid'] === 'collection-route-add-btn')!.props!
+        .onClick as () => void
+    )();
+    await flushMicrotasks();
+    expect(mockApi.patchVaultConfig).toHaveBeenCalledWith(
+      'vault-s1',
+      expect.objectContaining({
+        patch: {
+          knowledge: {
+            collectionRouting: {
+              '*': { 'AI Papers': 'knowledge' },
+            },
+          },
+        },
+      }),
+    );
   });
 });

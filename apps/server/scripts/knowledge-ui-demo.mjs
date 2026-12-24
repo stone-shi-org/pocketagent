@@ -871,10 +871,10 @@ async function run() {
   await phonePage.goto(`${BASE}/#/notes/${vault.id}/__knowledge__`, { waitUntil: 'domcontentloaded' });
   await phonePage.waitForSelector('[data-testid="knowledge-hub-page"]', { timeout: 10_000 });
   const phoneTabsOk = await until(
-    async () => (await phonePage.locator('[data-testid="knowledge-hub-tabs"] button').count()) === 4,
+    async () => (await phonePage.locator('[data-testid="knowledge-hub-tabs"] button').count()) === 5,
     8_000,
   );
-  check(phoneTabsOk, 'Phone Knowledge Hub renders all 4 responsive tabs');
+  check(phoneTabsOk, 'Phone Knowledge Hub renders all 5 responsive tabs');
   await phonePage.screenshot({ path: path.join(SHOTS, 'pa332-phone-knowledge-hub.png') });
 
   // Navigate to lesson on phone, verify Lesson Header Strip & Study bottom sheet
