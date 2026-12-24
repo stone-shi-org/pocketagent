@@ -22,6 +22,7 @@ import {
   masteryMeta,
   parseDigestChecklistItems,
   prereqIndicator,
+  setAllDigestChecklistItemsChecked,
 } from '../notes/knowledge-helpers.js';
 import type { VirtualViewComponentProps } from '../notes/view-registry.js';
 import { Icon } from './Icon.js';
@@ -123,6 +124,7 @@ export function KnowledgeHubView({
   const [loadingDigest, setLoadingDigest] = useState(false);
   const [digestError, setDigestError] = useState<string | null>(null);
   const [togglingLine, setTogglingLine] = useState<number | null>(null);
+  const [bulkToggling, setBulkToggling] = useState(false);
 
   const [runningScout, setRunningScout] = useState(false);
   const [scoutResult, setScoutResult] = useState<FetchVaultFeedsResponse | null>(initialFeedResult);
@@ -136,14 +138,16 @@ export function KnowledgeHubView({
   const loadGenRef = useRef(0);
 
   const loadDigest = useCallback(
-    async (targetPath: string | null): Promise<void> => {
+    async (targetPath: string | null, opts?: { preserveError?: boolean }): Promise<void> => {
       if (!targetPath) {
         setDigestDoc(null);
         setDigestError(null);
         return;
       }
       setLoadingDigest(true);
-      setDigestError(null);
+      if (!opts?.preserveError) {
+        setDigestError(null);
+      }
       try {
         const loaded = await api.readNote(vaultId, targetPath);
         setDigestDoc({
@@ -223,10 +227,12 @@ export function KnowledgeHubView({
     () => digestItems.filter((item) => item.checked),
     [digestItems],
   );
+  const allDigestItemsChecked =
+    digestItems.length > 0 && checkedDigestItems.length === digestItems.length;
 
   const handleToggleDigestItem = useCallback(
     async (line: number): Promise<void> => {
-      if (!digestDoc || togglingLine !== null) return;
+      if (!digestDoc || togglingLine !== null || bulkToggling) return;
       setTogglingLine(line);
       setDigestError(null);
       try {
@@ -245,7 +251,7 @@ export function KnowledgeHubView({
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           setDigestError('Digest changed on disk — reloaded latest version. Please click again.');
-          await loadDigest(digestDoc.path);
+          await loadDigest(digestDoc.path, { preserveError: true });
         } else {
           onApiError(err);
           setDigestError(err instanceof ApiError ? err.message : 'Could not toggle digest checkbox.');
@@ -254,7 +260,44 @@ export function KnowledgeHubView({
         setTogglingLine(null);
       }
     },
-    [api, vaultId, digestDoc, togglingLine, loadDigest, onApiError],
+    [api, vaultId, digestDoc, togglingLine, bulkToggling, loadDigest, onApiError],
+  );
+
+  const handleToggleAllDigestItems = useCallback(
+    async (checked: boolean): Promise<void> => {
+      if (!digestDoc || togglingLine !== null || bulkToggling) return;
+      const updated = setAllDigestChecklistItemsChecked(digestDoc.content, checked);
+      if (updated.changedCount === 0) return;
+      setBulkToggling(true);
+      setDigestError(null);
+      try {
+        const res = await api.saveNote(vaultId, {
+          path: digestDoc.path,
+          content: updated.content,
+          baseVersion: digestDoc.version,
+        });
+        setDigestDoc({
+          path: digestDoc.path,
+          version: res.version,
+          content: updated.content,
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          setDigestError('Digest changed on disk — reloaded latest version. Please click again.');
+          await loadDigest(digestDoc.path, { preserveError: true });
+        } else {
+          onApiError(err);
+          setDigestError(
+            err instanceof ApiError
+              ? err.message
+              : `Could not ${checked ? 'select' : 'deselect'} all digest items.`,
+          );
+        }
+      } finally {
+        setBulkToggling(false);
+      }
+    },
+    [api, vaultId, digestDoc, togglingLine, bulkToggling, loadDigest, onApiError],
   );
 
   const handleIngestChecked = useCallback(() => {
@@ -748,12 +791,34 @@ export function KnowledgeHubView({
                   )}
                 </div>
                 <div className="knowledge-card-actions">
+                  {digestDoc && digestItems.length > 0 && !allDigestItemsChecked && (
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      data-testid="knowledge-digest-select-all-btn"
+                      disabled={togglingLine !== null || bulkToggling}
+                      onClick={() => void handleToggleAllDigestItems(true)}
+                    >
+                      Select all
+                    </button>
+                  )}
+                  {digestDoc && checkedDigestItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      data-testid="knowledge-digest-deselect-all-btn"
+                      disabled={togglingLine !== null || bulkToggling}
+                      onClick={() => void handleToggleAllDigestItems(false)}
+                    >
+                      Deselect all
+                    </button>
+                  )}
                   {digestDoc && (
                     <button
                       type="button"
                       className="notes-btn small primary"
                       data-testid="knowledge-ingest-checked-btn"
-                      disabled={checkedDigestItems.length === 0}
+                      disabled={checkedDigestItems.length === 0 || togglingLine !== null || bulkToggling}
                       onClick={handleIngestChecked}
                     >
                       <Icon name="sparkles" size={13} />
@@ -800,7 +865,7 @@ export function KnowledgeHubView({
                         <input
                           type="checkbox"
                           checked={item.checked}
-                          disabled={togglingLine !== null}
+                          disabled={togglingLine !== null || bulkToggling}
                           data-testid={`digest-checkbox-line-${item.line}`}
                           onChange={() => void handleToggleDigestItem(item.line)}
                         />

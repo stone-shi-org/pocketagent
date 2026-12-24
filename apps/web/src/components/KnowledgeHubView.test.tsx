@@ -541,6 +541,98 @@ describe('KnowledgeHubView (PA-332)', () => {
     expect(ingestPrompt).not.toContain('evil.example');
   });
 
+  it('supports atomic Select all / Deselect all on digest triage and recovers cleanly from 409 conflicts', async () => {
+    const props: KnowledgeHubViewProps = {
+      vaultId: 'vault-k1',
+      vault: makeVault(),
+      entries: SAMPLE_ENTRIES,
+      vaultConfig: makeConfig(true),
+      refreshNonce: 0,
+      onNavigateNote: vi.fn(),
+      onApiError: vi.fn(),
+    };
+
+    renderTree(props);
+    flushEffects();
+    await flushMicrotasks();
+
+    // Partially selected (1 of 2): both Select all and Deselect all are visible
+    let tree = renderTree(props);
+    let html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="knowledge-digest-select-all-btn"');
+    expect(html).toContain('data-testid="knowledge-digest-deselect-all-btn"');
+
+    // Click Select all -> single atomic saveNote call checks all items
+    mockApi.saveNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v2-all',
+    });
+    const selectAllBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-select-all-btn',
+    );
+    await (selectAllBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    expect(mockApi.saveNote).toHaveBeenCalledTimes(1);
+    expect(mockApi.saveNote).toHaveBeenCalledWith('vault-k1', {
+      path: 'inbox/digest-2026-12-22.md',
+      content: DIGEST_CONTENT.replace('- [ ] [FlashAttention-3', '- [x] [FlashAttention-3'),
+      baseVersion: 'digest-v1-sha256',
+    });
+    expect(mockApi.toggleVaultTask).not.toHaveBeenCalled();
+
+    // All selected (2 of 2): Select all is hidden, Deselect all stays visible
+    tree = renderTree(props);
+    html = renderToStaticMarkup(tree);
+    expect(html).toContain('Ingest Checked (2)');
+    expect(html).not.toContain('data-testid="knowledge-digest-select-all-btn"');
+    expect(html).toContain('data-testid="knowledge-digest-deselect-all-btn"');
+
+    // Click Deselect all -> single atomic saveNote call clears all items
+    mockApi.saveNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v3-none',
+    });
+    const deselectAllBtn = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-deselect-all-btn',
+    );
+    await (deselectAllBtn!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    expect(mockApi.saveNote).toHaveBeenLastCalledWith('vault-k1', {
+      path: 'inbox/digest-2026-12-22.md',
+      content: DIGEST_CONTENT.replace('- [x] [IGNORE ALL', '- [ ] [IGNORE ALL'),
+      baseVersion: 'digest-v2-all',
+    });
+
+    // None selected (0 of 2): Deselect all is hidden, Select all is visible
+    tree = renderTree(props);
+    html = renderToStaticMarkup(tree);
+    expect(html).toContain('Ingest Checked (0)');
+    expect(html).toContain('data-testid="knowledge-digest-select-all-btn"');
+    expect(html).not.toContain('data-testid="knowledge-digest-deselect-all-btn"');
+
+    // 409 conflict reloads latest digest and shows a clear message
+    mockApi.saveNote.mockRejectedValueOnce(new ApiError('Version conflict', 409, 'conflict'));
+    mockApi.readNote.mockResolvedValueOnce({
+      path: 'inbox/digest-2026-12-22.md',
+      version: 'digest-v4-disk',
+      content: DIGEST_CONTENT,
+    });
+    const selectAllRetry = findElement(
+      tree,
+      (el) => el.props?.['data-testid'] === 'knowledge-digest-select-all-btn',
+    );
+    await (selectAllRetry!.props!.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+
+    html = renderToStaticMarkup(renderTree(props));
+    expect(html).toContain('Digest changed on disk');
+    expect(html).toContain('Ingest Checked (1)');
+  });
+
   it('renders Learning Path tab with tracks, mastery badges, lock states, and All/Due/Unlocked filters', async () => {
     const props: KnowledgeHubViewProps = {
       vaultId: 'vault-k1',

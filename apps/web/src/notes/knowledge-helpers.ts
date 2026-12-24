@@ -95,7 +95,7 @@ export interface DigestChecklistItem {
   section: string | null;
 }
 
-const CHECKBOX_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\[([^\]]?)\]\s+(.*)$/;
+const CHECKBOX_LINE_RE = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([^\]]?)(\]\s+)(.*)$/;
 const HEADING_LINE_RE = /^#{1,6}\s+(.+?)\s*$/;
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/;
 
@@ -134,8 +134,8 @@ export function parseDigestChecklistItems(markdown: string): DigestChecklistItem
 
     const cbMatch = CHECKBOX_LINE_RE.exec(raw);
     if (!cbMatch) continue;
-    const statusChar = cbMatch[1] ?? ' ';
-    const text = (cbMatch[2] ?? '').trim();
+    const statusChar = cbMatch[2] ?? ' ';
+    const text = (cbMatch[4] ?? '').trim();
     if (!text) continue;
     const checked = statusChar === 'x' || statusChar === 'X';
     const linkMatch = MARKDOWN_LINK_RE.exec(text);
@@ -154,6 +154,55 @@ export function parseDigestChecklistItems(markdown: string): DigestChecklistItem
   }
 
   return items;
+}
+
+/**
+ * Atomically checks or unchecks every checkbox item in a Markdown digest file,
+ * matching `parseDigestChecklistItems`'s frontmatter and fenced-code skipping
+ * rules while preserving exact line endings (LF / CRLF) and untouched lines.
+ */
+export function setAllDigestChecklistItemsChecked(
+  markdown: string,
+  checked: boolean,
+): { content: string; changedCount: number } {
+  const parts = markdown.split(/(\r\n|\n)/);
+  let inFrontmatter = (parts[0] ?? '').trim() === '---';
+  let inFence = false;
+  let changedCount = 0;
+
+  for (let i = 0; i < parts.length; i += 2) {
+    const raw = parts[i] ?? '';
+    const trimmed = raw.trim();
+    if (inFrontmatter) {
+      if (i > 0 && (trimmed === '---' || trimmed === '...')) {
+        inFrontmatter = false;
+      }
+      continue;
+    }
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    const cbMatch = CHECKBOX_LINE_RE.exec(raw);
+    if (!cbMatch) continue;
+    const prefix = cbMatch[1] ?? '';
+    const statusChar = cbMatch[2] ?? ' ';
+    const middle = cbMatch[3] ?? '';
+    const rest = cbMatch[4] ?? '';
+    if (!rest.trim()) continue;
+    const isChecked = statusChar === 'x' || statusChar === 'X';
+    if (isChecked === checked) continue;
+
+    parts[i] = `${prefix}${checked ? 'x' : ' '}${middle}${rest}`;
+    changedCount++;
+  }
+
+  if (changedCount === 0) {
+    return { content: markdown, changedCount: 0 };
+  }
+  return { content: parts.join(''), changedCount };
 }
 
 /**

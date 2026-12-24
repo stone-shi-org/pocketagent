@@ -17,6 +17,7 @@ import {
   parseDigestChecklistItems,
   prepareMarkFeedSeenItem,
   prereqIndicator,
+  setAllDigestChecklistItemsChecked,
   shouldShowLessonHeaderStrip,
   suggestedNextReviewDate,
 } from './knowledge-helpers.js';
@@ -75,6 +76,40 @@ describe('knowledge-helpers (PA-332)', () => {
       label: 'Plain text item',
       url: null,
     });
+  });
+
+  it('setAllDigestChecklistItemsChecked toggles only real checklist lines and preserves CRLF, frontmatter, and code fences', () => {
+    const md = [
+      '---',
+      'type: digest',
+      '---',
+      '# Feed Digest',
+      '- [ ] [Paper A](https://arxiv.org/abs/2601.00001) — arXiv',
+      '- [x] [Blog B](https://example.com/b) — Blog',
+      '```md',
+      '- [ ] Ignored inside fence',
+      '- [x] Also ignored',
+      '```',
+      '- [ ] Plain text item',
+    ].join('\r\n');
+
+    const checked = setAllDigestChecklistItemsChecked(md, true);
+    expect(checked.changedCount).toBe(2);
+    expect(checked.content).toContain('\r\n- [x] [Paper A]');
+    expect(checked.content).toContain('\r\n- [x] [Blog B]');
+    expect(checked.content).toContain('\r\n- [ ] Ignored inside fence');
+    expect(checked.content).toContain('\r\n- [x] Plain text item');
+
+    const alreadyChecked = setAllDigestChecklistItemsChecked(checked.content, true);
+    expect(alreadyChecked.changedCount).toBe(0);
+    expect(alreadyChecked.content).toBe(checked.content);
+
+    const unchecked = setAllDigestChecklistItemsChecked(checked.content, false);
+    expect(unchecked.changedCount).toBe(3);
+    expect(unchecked.content).toContain('\r\n- [ ] [Paper A]');
+    expect(unchecked.content).toContain('\r\n- [ ] [Blog B]');
+    expect(unchecked.content).toContain('\r\n- [x] Also ignored');
+    expect(unchecked.content).toContain('\r\n- [ ] Plain text item');
   });
 
   it('finds digest-*.md files under the configured inbox folder sorted newest-first', () => {
