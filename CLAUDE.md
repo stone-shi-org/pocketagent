@@ -83,12 +83,35 @@ iOS Safari through the `x86sim` MCP tools (when that server is available) before
 
 ### Native iOS app
 
-Read [ios-app.md](docs/architecture/ios-app.md) before any Swift work. The short version:
+The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shifamily.pocketagent`, iOS 17+). It has
+**no `package.json`** so `pnpm` workspaces, `pnpm version:set`, `./test.sh`, and Docker builds ignore it. Read
+[ios-app.md](docs/architecture/ios-app.md) before any Swift work. The short version:
 
-- Build, run and test with the `x86sim` MCP tools (`dev_run`, `xctest_run`, `snapshot`). The toolchain is on homesrv;
-  do not look for or install `swift` or `xcodebuild` in this container.
-- Use a SwiftPM package with `xtool.yml`. Keep the `@main` target nearly empty: tests cannot link against it.
-- Never call `dev_ship` or pass `accept_risk`. Releases are built on Apple hardware by a human.
+- Build, run and test with the `x86sim` MCP tools (`dev_build`, `dev_run`, `dev_test`, `xctest_run`, `snapshot`). The
+  toolchain is on homesrv; do not look for or install `swift` or `xcodebuild` in this container.
+- Dual build sharing `Sources/`: `Package.swift` + `xtool.yml` for `x86sim`, and `project.yml` + `scripts/generate.sh`
+  (XcodeGen, `FreeDev` / `PaidRelease`) for Xcode on macOS. Keep `Sources/PocketAgent` (`@main`) minimal; tests link
+  against `PocketAgentCore` only.
+- `apps/web/src/native-bridge.ts` wraps the origin-scoped `window.__pocketAgentNative` bridge injected at document start
+  (strict no-op in regular browsers). Any new native bridge message or notification action must keep the main-frame
+  `OriginGuard` check and the never-auto-approve invariant (`.authenticationRequired` + explicit user action).
+- Native APNs push (PA-337): `POST /api/push/native/{register,unregister}` (cookie/Hub only, refused on `/mcp` and proxy
+  `/h/<id>/api/push/*`) stores tokens in `native_push_devices` and fans out via `PushService.subscribeEvents` / Hub
+  `PushNotificationRelay`. APNs alerts carry only generic text and opaque routing metadata (`url`, `hostId`, `sessionId`,
+  `approvalId`, `kind`) — never commands, diffs, prompts, or file paths. `.p8` keys are strictly boot-time env vars and
+  must never be committed or bundled in images; `FreeDev` stays free of paid entitlements (`aps-environment` lives only
+  in `Resources/PocketAgent-PaidRelease.entitlements`).
+- Never call `dev_ship` or pass `accept_risk`. Releases and real-device installs are built on Apple hardware via Xcode.
+- Share Sheet, widgets, Live Activities & TestFlight (PA-338): `PocketAgentPaid` (scheme/target in `project.yml`,
+  `PaidRelease` only) embeds `com.shifamily.pocketagent.share` and `com.shifamily.pocketagent.widgets` sharing App Group
+  `group.com.shifamily.pocketagent` and Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`.
+  Never write terminal logs, transcripts, chat titles, or secrets to the App Group; secrets (mirrored session cookies)
+  belong strictly in the Keychain access group and are cleared on logout/server delete. Live Activity push-to-update
+  uses `POST /api/push/native/live-activity/{register,unregister}` (same cookie/Hub-only auth, generic payloads only);
+  lifecycle transitions flow over `PushService.emitLiveActivity` and named `event: live-activity` SSE frames on
+  `/api/push/events` (separate from `PushService.subscribeEvents` alerts). `PrivacyInfo.xcprivacy` manifests for the
+  app and both extensions are wired only in `project.yml` (not `Package.swift`).
+  Use `apps/ios/scripts/archive-testflight.sh` on macOS (`mbp`) only; never commit Team IDs or `.p8` keys.
 
 ## Architecture
 
@@ -98,8 +121,8 @@ PocketAgent runs normally-installed agent CLIs on this machine and drives them f
   (cron solver, webhook templates, protocol negotiation). The single source of truth.
 - `packages/node-kit`: Node-only security primitives shared by server and Hub.
 - `apps/server`: the Fastify backend. `apps/web`: the React frontend. `apps/hub`: one origin fronting many backends.
-- `apps/extension`: Page Watch Chrome extension. `holder/`: Rust daemon that keeps agent processes alive across
-  restarts. `helpers/`: Windows and macOS desktop helpers.
+- `apps/extension`: Page Watch Chrome extension. `apps/ios`: pure Swift native iOS/iPadOS shell (no `package.json`).
+  `holder/`: Rust daemon that keeps agent processes alive across restarts. `helpers/`: Windows and macOS desktop helpers.
 
 Two independent dimensions shape sessions. **Transport**: `terminal` (node-pty to xterm.js, works with any CLI)
 or `structured` (SDK/RPC engines normalised to `AgentEvent`). **Process backend**: `direct`, `tmux`, or held by

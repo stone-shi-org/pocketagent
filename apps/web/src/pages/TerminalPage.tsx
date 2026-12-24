@@ -35,6 +35,7 @@ import {
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
 import { computeCursorScrollTop } from '../terminal/viewport.js';
+import { nativeBridge, resolveNativeTerminalSequence } from '../native-bridge.js';
 
 interface Props {
   sessionId: string;
@@ -165,6 +166,52 @@ export function TerminalPage({
 
   const ctrlActiveRef = useRef(false);
   ctrlActiveRef.current = ctrlActive;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  // PA-335: Keep native iOS inputAssistantItem suppression aligned with active
+  // tab visibility, and route hardware keyboard shortcuts (`Esc`, `Ctrl+C/D/Z/L/R`,
+  // `Cmd+K`) into xterm.js when this terminal is active.
+  useEffect(() => {
+    if (!active) {
+      nativeBridge.setTerminalFocused(false);
+      return;
+    }
+    const textarea = termRef.current?.textarea;
+    if (textarea && typeof document !== 'undefined' && document.activeElement === textarea) {
+      nativeBridge.setTerminalFocused(true);
+    }
+    return nativeBridge.onNativeKey((detail, event) => {
+      if (event.defaultPrevented) return;
+      const term = termRef.current;
+      const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      if (activeEl && activeEl !== term?.textarea) {
+        const tag = activeEl.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          activeEl.isContentEditable ||
+          activeEl.closest?.('[role="dialog"]')
+        ) {
+          return;
+        }
+      }
+      if (detail.metaKey && !detail.ctrlKey && !detail.altKey && !detail.shiftKey && detail.key.toLowerCase() === 'k') {
+        if (term) {
+          term.clear();
+          event.preventDefault();
+        }
+        return;
+      }
+      const seq = resolveNativeTerminalSequence(detail);
+      if (seq && connRef.current) {
+        connRef.current.sendInput(seq);
+        term?.focus();
+        event.preventDefault();
+      }
+    });
+  }, [active]);
 
   // ---- Terminal + connection lifecycle -------------------------------------
   useEffect(() => {
@@ -381,7 +428,23 @@ export function TerminalPage({
     connection.open(sessionId);
     void ensureNotificationPermission();
 
+    const textarea = bundle.term.textarea;
+    const onTermFocus = (): void => {
+      if (activeRef.current) nativeBridge.setTerminalFocused(true);
+    };
+    const onTermBlur = (): void => {
+      nativeBridge.setTerminalFocused(false);
+    };
+    textarea?.addEventListener('focus', onTermFocus);
+    textarea?.addEventListener('blur', onTermBlur);
+    if (textarea && activeRef.current && document.activeElement === textarea) {
+      nativeBridge.setTerminalFocused(true);
+    }
+
     return () => {
+      textarea?.removeEventListener('focus', onTermFocus);
+      textarea?.removeEventListener('blur', onTermBlur);
+      nativeBridge.setTerminalFocused(false);
       inputDisposable.dispose();
       resizeDisposable.dispose();
       connection.close();

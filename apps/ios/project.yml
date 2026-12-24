@@ -1,0 +1,259 @@
+name: PocketAgent
+options:
+  bundleIdPrefix: com.shifamily
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  minimumXcodeGenVersion: "2.38.0"
+  createIntermediateGroups: true
+  defaultConfig: FreeDev
+  groupSortPosition: top
+
+configs:
+  FreeDev: debug
+  PaidRelease: release
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_STRICT_CONCURRENCY: complete
+  configs:
+    FreeDev:
+      SWIFT_OPTIMIZATION_LEVEL: -Onone
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG FREE_DEV
+      GCC_OPTIMIZATION_LEVEL: 0
+      ONLY_ACTIVE_ARCH: YES
+      DEBUG_INFORMATION_FORMAT: dwarf
+    PaidRelease:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: PAID_RELEASE
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      VALIDATE_PRODUCT: YES
+
+targets:
+  PocketAgentCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: Sources/PocketAgentCore
+    settings:
+      base:
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGNING_ALLOWED: NO
+
+  PocketAgentUI:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: Sources/PocketAgentUI
+        excludes:
+          - Resources/BridgeScript.js
+    dependencies:
+      - target: PocketAgentCore
+    settings:
+      base:
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        CODE_SIGNING_ALLOWED: NO
+
+  PocketAgent:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/PocketAgent
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+    dependencies:
+      - target: PocketAgentUI
+      - target: PocketAgentCore
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgent
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SKIP_INSTALL: NO
+        CODE_SIGN_STYLE: Automatic
+        # FreeDev intentionally omits CODE_SIGN_ENTITLEMENTS and app extensions so
+        # a free Personal Team Apple ID consumes only 1 App ID and zero paid
+        # capabilities (Push, App Groups, Keychain Access Groups, Associated Domains).
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          # Set your paid Apple Developer Team ID in Xcode Signing & Capabilities
+          # or pass `DEVELOPMENT_TEAM=<TEAM_ID>` to `xcodebuild` on macOS.
+          # Never commit a Team ID, signing identity, or `.p8` APNs key.
+          DEVELOPMENT_TEAM: ""
+          CODE_SIGN_ENTITLEMENTS: Resources/PocketAgent-PaidRelease.entitlements
+
+  PocketAgentShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/ShareExtension
+        excludes:
+          - Info.plist
+          - ShareExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/ShareExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
+    dependencies:
+      - target: PocketAgentCore
+      - sdk: SwiftUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgentShareExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.share
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Extensions/ShareExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          DEVELOPMENT_TEAM: ""
+          CODE_SIGN_ENTITLEMENTS: Extensions/ShareExtension/ShareExtension.entitlements
+
+  PocketAgentWidgetsExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extensions/WidgetExtension
+        excludes:
+          - Info.plist
+          - WidgetExtension.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: Extensions/WidgetExtension/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
+    dependencies:
+      - target: PocketAgentCore
+      - sdk: SwiftUI.framework
+      - sdk: WidgetKit.framework
+      - sdk: ActivityKit.framework
+        weak: true
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgentWidgetsExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.widgets
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Extensions/WidgetExtension/Info.plist
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          DEVELOPMENT_TEAM: ""
+          CODE_SIGN_ENTITLEMENTS: Extensions/WidgetExtension/WidgetExtension.entitlements
+
+  # PaidRelease distribution target (PA-338) embedding the Share Sheet and
+  # Widget/Live Activity extensions with App Group (`group.com.shifamily.pocketagent`),
+  # Keychain access group, and APNs entitlements. Kept separate from `PocketAgent`
+  # so `FreeDev` Personal Team installs never burn extra App IDs or paid capabilities.
+  PocketAgentPaid:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/PocketAgent
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+    dependencies:
+      - target: PocketAgentUI
+      - target: PocketAgentCore
+      - target: PocketAgentShareExtension
+        embed: true
+        codeSign: true
+      - target: PocketAgentWidgetsExtension
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_NAME: PocketAgent
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Resources/Info-PaidRelease.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SKIP_INSTALL: NO
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        FreeDev:
+          DEVELOPMENT_TEAM: ""
+        PaidRelease:
+          DEVELOPMENT_TEAM: ""
+          CODE_SIGN_ENTITLEMENTS: Resources/PocketAgent-PaidRelease.entitlements
+
+  PocketAgentCoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/PocketAgentCoreTests
+    dependencies:
+      - target: PocketAgentCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  PocketAgent:
+    build:
+      targets:
+        PocketAgent: all
+        PocketAgentCoreTests: [test]
+    run:
+      config: FreeDev
+    test:
+      config: FreeDev
+      targets:
+        - PocketAgentCoreTests
+    profile:
+      config: PaidRelease
+    analyze:
+      config: FreeDev
+    archive:
+      config: PaidRelease
+
+  PocketAgentPaid:
+    build:
+      targets:
+        PocketAgentPaid: all
+        PocketAgentCoreTests: [test]
+    run:
+      config: PaidRelease
+    test:
+      config: FreeDev
+      targets:
+        - PocketAgentCoreTests
+    profile:
+      config: PaidRelease
+    analyze:
+      config: PaidRelease
+    archive:
+      config: PaidRelease

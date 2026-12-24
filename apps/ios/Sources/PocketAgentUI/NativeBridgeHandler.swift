@@ -1,0 +1,180 @@
+#if canImport(UIKit)
+import Foundation
+import PocketAgentCore
+import UIKit
+import WebKit
+
+/// Origin-scoped JS<->Swift bridge attached to a `WKUserContentController`.
+///
+/// Validates every incoming `WKScriptMessage` against `frameInfo.isMainFrame == true`
+/// and `OriginGuard` (both `securityOrigin` and `frameInfo.request.url`), and re-checks
+/// `webView.url` before dispatching Native->Web events so off-origin SSO pages can
+/// neither invoke native APIs nor receive hardware keyboard / navigation events.
+@MainActor
+public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
+    public static let nativeKeyEventName = "pocketagent:native-key"
+    public static let navigateEventName = "pocketagent:navigate"
+    public static let nativeInkResultEventName = "pocketagent:native-ink-result"
+
+    private let originGuardProvider: () -> OriginGuard?
+    private let isLockedProvider: () -> Bool
+    private let onMessage: (BridgeMessage) -> Void
+
+    public init(
+        originGuardProvider: @escaping () -> OriginGuard?,
+        isLockedProvider: @escaping () -> Bool = { false },
+        onMessage: @escaping (BridgeMessage) -> Void
+    ) {
+        self.originGuardProvider = originGuardProvider
+        self.isLockedProvider = isLockedProvider
+        self.onMessage = onMessage
+        super.init()
+    }
+
+    public func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == BridgeMessageDecoder.handlerName else { return }
+
+        let frame = BridgeFrameContext(
+            securityOriginScheme: message.frameInfo.securityOrigin.protocol,
+            securityOriginHost: message.frameInfo.securityOrigin.host,
+            securityOriginPort: message.frameInfo.securityOrigin.port,
+            isMainFrame: message.frameInfo.isMainFrame,
+            frameURL: message.frameInfo.request.url
+        )
+
+        let guardObj = originGuardProvider()
+        guard let data = serializeBody(message.body) else { return }
+
+        do {
+            let decoded = try BridgeMessageDecoder.decodeAndAuthorize(
+                data,
+                frame: frame,
+                originGuard: guardObj
+            )
+            guard AppLockPolicy.allows(bridgeMessage: decoded, isLocked: isLockedProvider()) else {
+                return
+            }
+            onMessage(decoded)
+        } catch {
+            // Silently drop unauthorized, subframe, or malformed bridge messages
+            // without logging untrusted payloads.
+        }
+    }
+
+    /// Loads `BridgeScript.js` and wraps it with a closure-scoped `BridgeBootstrapConfig`.
+    public static func makeUserScript(allowedOrigin: Origin) -> WKUserScript? {
+        guard let source = loadBridgeScriptSource() else { return nil }
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let config = BridgeBootstrapConfig(
+            platform: isPad ? .ipados : .ios,
+            appVersion: AppMetadata.shortVersion,
+            allowedOrigin: allowedOrigin.serialized,
+            capabilities: BridgeCapabilities(
+                localNotify: true,
+                apns: NativePushConfig.isApnsBuildEnabled,
+                multiWindow: isPad,
+                audioSession: true,
+                pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice,
+                liveActivities: LiveActivityManager.isSupportedOnCurrentBuild
+            )
+        )
+        guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
+            return nil
+        }
+        return WKUserScript(
+            source: wrapped,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        )
+    }
+
+    public static func dispatchNativeKey(
+        _ payload: NativeKeyEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeKeyEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNavigate(
+        _ payload: NativeNavigateEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: navigateEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeInkResult(
+        _ payload: NativeInkResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeInkResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    private static func dispatchEvent<T: Encodable>(
+        name: String,
+        payload: T,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        guard let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true),
+              let script = BridgeJSON.makeDispatchEventScript(
+                  name: name,
+                  payload: payload,
+                  allowedOrigin: originGuard.allowedOrigin
+              ) else {
+            return
+        }
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private static func loadBridgeScriptSource() -> String? {
+        #if SWIFT_PACKAGE
+        if let url = Bundle.module.url(forResource: "BridgeScript", withExtension: "js"),
+           let text = try? String(contentsOf: url, encoding: .utf8) {
+            return text
+        }
+        #endif
+        if let url = Bundle.main.url(forResource: "BridgeScript", withExtension: "js"),
+           let text = try? String(contentsOf: url, encoding: .utf8) {
+            return text
+        }
+        return nil
+    }
+
+    private func serializeBody(_ body: Any) -> Data? {
+        if let string = body as? String {
+            return string.data(using: .utf8)
+        }
+        if JSONSerialization.isValidJSONObject(body) {
+            return try? JSONSerialization.data(withJSONObject: body, options: [])
+        }
+        return nil
+    }
+}
+
+/// Breaks the strong reference `WKUserContentController` retains on registered
+/// `WKScriptMessageHandler` objects.
+@MainActor
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+#endif

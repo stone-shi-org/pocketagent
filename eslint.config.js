@@ -19,6 +19,10 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/.worktrees/**',
       '**/*.d.ts',
+      'apps/ios/.build/**',
+      'apps/ios/build/**',
+      'apps/ios/xtool/**',
+      'apps/ios/PocketAgent.xcodeproj/**',
       'helpers/**',
       'holder/**',
       'holder-artifacts/**',
@@ -128,6 +132,11 @@ export default tseslint.config(
   {
     // Frontend source runs in the browser.
     files: ['apps/web/src/**/*.{ts,tsx}'],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    // PA-335: WKUserScript injected into the iOS/iPadOS shell's WKWebView main frame.
+    files: ['apps/ios/Sources/**/*.js'],
     languageOptions: { globals: globals.browser },
   },
   {

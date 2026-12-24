@@ -3,13 +3,16 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import {
+  ApnsConfigError,
   DEFAULT_SESSION_MAX_LIFETIME_HOURS,
   DEFAULT_SESSION_TTL_HOURS,
   MAX_SESSION_MAX_LIFETIME_HOURS,
   SETTINGS_ENC_KEY_HELP,
   SETTINGS_ENC_KEY_VAR,
   SecretKeyError,
+  parseApnsEnvConfig,
   parseSettingsEncKey,
+  type ApnsConfig,
 } from '@pocketagent/node-kit';
 
 /**
@@ -74,6 +77,12 @@ const RawEnv = z.object({
   POCKETAGENT_WEB_DIST: z.string().optional(),
   POCKETAGENT_HUB_LATEST_RELEASE: z.string().optional(),
   POCKETAGENT_HUB_PUSH_CONTACT: z.string().default('mailto:pocketagent@localhost'),
+  /** PA-337: Boot-time-only Hub APNs settings (direct `.p8` or stateless HTTPS relay). */
+  POCKETAGENT_HUB_APNS_KEY_PATH: z.string().optional(),
+  POCKETAGENT_HUB_APNS_KEY_ID: z.string().optional(),
+  POCKETAGENT_HUB_APNS_TEAM_ID: z.string().optional(),
+  POCKETAGENT_HUB_APNS_BUNDLE_ID: z.string().optional(),
+  POCKETAGENT_HUB_APNS_RELAY_URL: z.string().optional(),
   POCKETAGENT_HUB_MDNS: z.string().optional(),
 });
 
@@ -99,6 +108,8 @@ export interface HubConfig {
   /** Advertised as `HubHostListResponse.latestRelease`; null when unconfigured. */
   readonly latestRelease: string | null;
   readonly pushContact: string;
+  /** PA-337: Boot-time-only Hub APNs configuration (never stored in SQLite or exposed via API). */
+  readonly apns?: ApnsConfig | null;
   /**
    * PA-110: listen for backends advertising over mDNS. On by default, unlike
    * the backend's own `POCKETAGENT_MDNS_ADVERTISE`: hearing an advertisement
@@ -193,6 +204,13 @@ export function loadHubConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
       ? isProduction
       : boolish(isProduction)(cookieSecureRaw);
 
+  let apns: ApnsConfig | null = null;
+  try {
+    apns = parseApnsEnvConfig(env, 'POCKETAGENT_HUB_APNS_');
+  } catch (err) {
+    throw new HubConfigError(err instanceof ApnsConfigError ? err.message : String(err));
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -213,6 +231,7 @@ export function loadHubConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
       : path.join(REPO_ROOT, 'apps/web/dist'),
     latestRelease: e.POCKETAGENT_HUB_LATEST_RELEASE?.trim() || null,
     pushContact: e.POCKETAGENT_HUB_PUSH_CONTACT.trim(),
+    apns,
     mdnsDiscovery: boolish(true)(e.POCKETAGENT_HUB_MDNS),
   };
 }

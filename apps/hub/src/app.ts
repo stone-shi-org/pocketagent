@@ -19,7 +19,10 @@ import {
   resolveClientIp,
   resolveClientProto,
   sessionIdPrefix,
+  sessionPublicId,
   type MdnsTransport,
+  type NativePushService,
+  type NativePushServiceOptions,
   type PasskeyService,
 } from '@pocketagent/node-kit';
 import {
@@ -59,6 +62,7 @@ import { hubNotesRoutes } from './routes/notes.js';
 import { hubTranscriptRoutes } from './routes/transcripts.js';
 import { hubClientErrorsRoutes } from './routes/client-errors.js';
 import { HubPushService } from './push/service.js';
+import { createHubNativePush, wireHubNativePush } from './push/native.js';
 import { PushNotificationRelay } from './push/relay.js';
 import { Provisioner } from './templates/provisioner.js';
 import { TemplateStore } from './templates/store.js';
@@ -130,8 +134,9 @@ export interface HubContext {
   readonly templates: TemplateStore;
   readonly provisioner: Provisioner;
   readonly fetchImpl: typeof fetch;
-  /** PA-73: Hub Web Push service and bound backend notification relay. */
+  /** PA-73 / PA-337: Hub Web Push service, native APNs service, and bound backend notification relay. */
   readonly push: HubPushService;
+  readonly nativePush: NativePushService;
   readonly pushRelay: PushNotificationRelay;
   /** PA-110: backends heard advertising on mDNS — suggestions, never registry rows. */
   readonly discovery: DiscoveryService;
@@ -214,6 +219,8 @@ export interface BuildHubOptions {
   readonly sessionExpirySweepIntervalMs?: number;
   /** Injected in tests to capture audit log lines through the real redactor. */
   readonly loggerStream?: NodeJS.WritableStream;
+  /** PA-337: injectable APNs transport, relay fetch, PEM key, and clock for tests. */
+  readonly nativePushOptions?: Omit<NativePushServiceOptions, 'logger'>;
 }
 
 export interface BuiltHub {
@@ -314,7 +321,37 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   const provisioner = new Provisioner({ registry, store: templates, fetchImpl, log: app.log });
   const push = new HubPushService(db, app.log);
   push.init(config.pushContact);
-  const pushRelay = new PushNotificationRelay({ registry, pushService: push, fetchImpl, log: app.log });
+  const nativePush = createHubNativePush(db, config.apns, {
+    logger: app.log,
+    ...(options.nativePushOptions ?? {}),
+  });
+  const unwireNativePush = wireHubNativePush(push, nativePush);
+  auth.onSessionRevoked((sessionId) => {
+    nativePush.unregisterBySession(sessionPublicId(sessionId));
+  });
+  auth.onAllSessionsRevoked(() => {
+    nativePush.unregisterAll();
+  });
+  const pushRelay = new PushNotificationRelay({
+    registry,
+    pushService: push,
+    onLiveActivityUpdate: (update, ctx) => {
+      void nativePush
+        .sendLiveActivityUpdate({
+          activityKind: update.activityKind,
+          targetId: update.targetId,
+          hostId: ctx.hostId,
+          phase: update.phase,
+          ...(update.pendingApprovals !== undefined ? { pendingApprovals: update.pendingApprovals } : {}),
+          ...(update.progressPct !== undefined ? { progressPct: update.progressPct } : {}),
+          ...(update.startedAtMs !== undefined ? { startedAtMs: update.startedAtMs } : {}),
+          ...(update.labelKind !== undefined ? { labelKind: update.labelKind } : {}),
+        })
+        .catch(() => undefined);
+    },
+    fetchImpl,
+    log: app.log,
+  });
   const discovery = new DiscoveryService({
     enabled: config.mdnsDiscovery,
     registeredHosts: () => registry.list(),
@@ -391,6 +428,7 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     provisioner,
     fetchImpl,
     push,
+    nativePush,
     pushRelay,
     discovery,
     mcpTokens,
@@ -784,6 +822,8 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
     stopSessionExpirySweep();
     health.stop();
     pushRelay.stop();
+    unwireNativePush();
+    nativePush.close();
     await discovery.stop();
     if (ownsDb) db.close();
   });

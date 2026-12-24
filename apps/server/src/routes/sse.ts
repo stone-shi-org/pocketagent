@@ -57,6 +57,8 @@ export interface SseStreamOptions {
 export interface SseStream {
   /** One JSON payload as one `data:` frame. No-op once the socket is gone. */
   write(payload: unknown): void;
+  /** One JSON payload as a named SSE `event: <name>` frame. No-op once the socket is gone. */
+  writeEvent(event: string, payload: unknown): void;
   /** Ends the response and stops the heartbeat. Idempotent. */
   end(): void;
   /** True once the client has disconnected. */
@@ -146,6 +148,10 @@ export function openSseStream(
     write(payload: unknown): void {
       if (closed || reply.raw.destroyed) return;
       reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    },
+    writeEvent(event: string, payload: unknown): void {
+      if (closed || reply.raw.destroyed) return;
+      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     },
     end(): void {
       stop();

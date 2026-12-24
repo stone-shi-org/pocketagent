@@ -36,3 +36,7 @@ helpers/**/*.exe
 # Session holder Rust build outputs and CI artifacts (PA-289). Never commit binaries.
 holder/target/
 holder-artifacts/
+
+# Apple APNs signing keys & certificates (PA-337). Never commit `.p8` / `.p12`.
+*.p8
+*.p12

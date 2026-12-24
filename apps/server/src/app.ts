@@ -45,6 +45,8 @@ import {
   hasSetCookieForName,
   isTopLevelNavigation,
   sessionIdPrefix,
+  sessionPublicId,
+  type NativePushServiceOptions,
 } from '@pocketagent/node-kit';
 import {
   CODE_SERVER_MOUNT_PATH,
@@ -109,6 +111,11 @@ import { BROWSER_CDP_ENV, SessionManager } from './sessions/manager.js';
 import { createServerLocalCommandRegistry } from './sessions/local-commands.js';
 import { buildChildEnv } from './sessions/env.js';
 import { PushService } from './push/index.js';
+import {
+  createServerNativePush,
+  wireServerLiveActivityLifecycle,
+  wireServerNativePush,
+} from './push/native.js';
 import { wireBrowserHelpPush, wirePlannerApprovalPush } from './push/planner-approvals.js';
 import { ConversationStore } from './conversations/index.js';
 import { AgyTranscriptStore } from './conversations/agy.js';
@@ -534,6 +541,8 @@ export interface BuildAppOptions {
   sessionExpirySweepIntervalMs?: number;
   /** PA-317: optional timing/limit overrides for `GET /api/voice/stream` in tests. */
   voiceStreamOptions?: VoiceStreamRouteOptions;
+  /** PA-337: injectable APNs transport, relay fetch, PEM key, and clock for tests. */
+  nativePushOptions?: Omit<NativePushServiceOptions, 'logger'>;
 }
 
 export interface BuiltApp {
@@ -858,6 +867,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   const push = new PushService(db, app.log);
   push.init(config.pushContact);
+  const nativePush = createServerNativePush(db, config.apns, {
+    logger: app.log,
+    ...(options.nativePushOptions ?? {}),
+  });
+  auth.onSessionRevoked((sessionId) => {
+    nativePush.unregisterBySession(sessionPublicId(sessionId));
+  });
+  auth.onAllSessionsRevoked(() => {
+    nativePush.unregisterAll();
+  });
 
   const childEnv = buildChildEnv({ cwd: config.workspaceRoots[0] ?? process.cwd() });
   const conversations = new ConversationStore({
@@ -1574,6 +1593,25 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     promptQueue,
     plannerChats,
     push,
+    onWatchStateChange: (event) => {
+      const phaseMap = {
+        waiting: 'queued',
+        queued: 'queued',
+        running: 'running',
+        passed: 'passed',
+        failed: 'failed',
+        cancelled: 'cancelled',
+        'no-build': 'no_build',
+      } as const;
+      push.emitLiveActivity({
+        activityKind: 'ci',
+        targetId: event.watchId,
+        phase: phaseMap[event.nextState],
+        pendingApprovals: 0,
+        progressPct: event.progressPct,
+        startedAtMs: event.startedAt,
+      });
+    },
     resumingSessionFor: (id) => {
       const info = durableTurns.resumingSessionFor(id);
       return info ? { sessionId: id, cwd: info.cwd } : null;
@@ -1690,6 +1728,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     db,
     backend,
     push,
+    nativePush,
     conversations,
     agyTranscripts,
     codexTranscripts,
@@ -1834,6 +1873,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // PA-178: a browser handoff reaches a human by push, deep-linked to the viewer.
   const unwireBrowserHelpPush = wireBrowserHelpPush(plannerChats, push);
   app.addHook('onClose', async () => unwireBrowserHelpPush());
+  // PA-337 / PA-338: fan out push events to registered native iOS/iPadOS APNs devices
+  // and emit Live Activity lifecycle updates independently of notification rules.
+  const unwireNativePush = wireServerNativePush(push, nativePush);
+  const unwireLiveActivityLifecycle = wireServerLiveActivityLifecycle({
+    sessions,
+    plannerChats,
+    push,
+  });
+  app.addHook('onClose', async () => {
+    unwireLiveActivityLifecycle();
+    unwireNativePush();
+    nativePush.close();
+  });
 
   /**
    * An MCP session's principal, re-read by id. A hub credential reaching the

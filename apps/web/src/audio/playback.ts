@@ -1,5 +1,9 @@
 import { base64ToInt16Array, int16ToFloat32 } from './pcm.js';
-import { getSharedAudioContext, unlockAudioContext } from './audio-context.js';
+import {
+  acquireNativeAudioSession,
+  getSharedAudioContext,
+  unlockAudioContext,
+} from './audio-context.js';
 
 /**
  * Plays a structured session's `tts_audio` chunks (PA-20 Phase 3) in order,
@@ -79,6 +83,7 @@ export class TtsPlaybackQueue {
    * symptom would be garbled overlapping speech that no test would catch.
    */
   private pumpActive = false;
+  private releaseNativeAudio: (() => void) | null = null;
 
   constructor(
     private readonly onPlaybackStateChange?: (playing: boolean) => void,
@@ -150,6 +155,8 @@ export class TtsPlaybackQueue {
       // Already stopped/ended — same reason `stop()` below swallows this.
     }
     this.currentSource = null;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     this.playing = false;
   }
 
@@ -176,6 +183,8 @@ export class TtsPlaybackQueue {
     if (this.pumpActive) return;
     this.pumpActive = true;
     this.playing = true;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = acquireNativeAudioSession();
     this.onPlaybackStateChange?.(true);
     // `finally`, not a trailing statement: `playChunk` can genuinely throw —
     // `new AudioContext()` past Chrome's ~6-per-page limit (reachable, since
@@ -198,6 +207,8 @@ export class TtsPlaybackQueue {
     } finally {
       this.pumpActive = false;
       this.playing = false;
+      this.releaseNativeAudio?.();
+      this.releaseNativeAudio = null;
       this.onPlaybackStateChange?.(false);
     }
   }
@@ -274,6 +285,8 @@ export class TtsPlaybackQueue {
       // called on a node that never started or already finished.
     }
     this.currentSource = null;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     // `isPlaying()` must reflect the stop immediately, but the *callback*
     // deliberately isn't invoked here: calling `.stop()` above fires the
     // current chunk's `onended`, which resolves `playChunk`'s promise and

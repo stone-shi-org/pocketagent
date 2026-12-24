@@ -2,7 +2,12 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionStatus } from '@pocketagent/protocol';
-import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
+import {
+  CLIENT_ERRORS_DDL,
+  NATIVE_LIVE_ACTIVITY_TOKENS_DDL,
+  NATIVE_PUSH_DEVICES_DDL,
+  NATIVE_PUSH_META_DDL,
+} from '@pocketagent/node-kit';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { normalizeCapabilities } from '../planner/model-capabilities.js';
 
@@ -3052,6 +3057,18 @@ export const MIGRATIONS: readonly string[] = [
   // PA-331 (Notes Knowledge Studio, Phase 5): Derived feed scout deduplication
   // ledger (`note_feed_seen`), bounded to 90 days / 5,000 rows per vault.
   NOTE_FEED_SEEN_DDL,
+  // PA-337: Registered native iOS/iPadOS APNs device tokens.
+  `
+  ${NATIVE_PUSH_DEVICES_DDL}
+  `,
+  // PA-338: Registered native iOS/iPadOS Live Activity APNs push-to-update tokens.
+  `
+  ${NATIVE_LIVE_ACTIVITY_TOKENS_DDL}
+  `,
+  // PA-337: Persistent opaque server identifier for native APNs push routing.
+  `
+  ${NATIVE_PUSH_META_DDL}
+  `,
 ];
 
 /**
@@ -4244,6 +4261,10 @@ export function openDatabase(databasePath: string): Db {
   );
   // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
   db.exec(CLIENT_ERRORS_DDL);
+  // PA-337 / PA-338: ensure native APNs device, Live Activity token, and server metadata tables exist on existing DBs.
+  db.exec(NATIVE_PUSH_DEVICES_DDL);
+  db.exec(NATIVE_LIVE_ACTIVITY_TOKENS_DDL);
+  db.exec(NATIVE_PUSH_META_DDL);
   // PA-321, same positional-migration hazard: ensure derived transcript search
   // tables, FTS5 virtual table, and triggers exist on existing DBs.
   db.exec(TRANSCRIPT_SEARCH_DDL);

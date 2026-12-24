@@ -8,6 +8,7 @@ import {
   isAutoApprovingAgentMode,
   ProjectRequest,
   RemoveChatRequest,
+  ResolveSessionPermissionRequest,
   SlashCommandInfo,
   usesClaudeTranscripts,
   WorkspaceRequest,
@@ -48,7 +49,7 @@ import { refreshAgentVersions } from '../agents/version-probe.js';
 import { agentBinaryReport } from '../agents/install.js';
 import { refreshHardwareProbe } from '../capabilities/hardware.js';
 import { tmuxAdoptionUnavailableMessage } from '../capabilities/host-profile.js';
-import { auditConfigChange, resolveWorkspaceCwdOrReply } from './shared.js';
+import { auditConfigChange, refuseDisallowedPrincipal, resolveWorkspaceCwdOrReply } from './shared.js';
 
 export const sessionRoutes: FastifyPluginAsync = async (app) => {
   const { sessions, workspaces, agents, conversations, agyTranscripts, piTranscripts, adoption, projects, db, cron, webhooks, browsers, promptQueue, localCommands, durableTurns, holder } =
@@ -1279,6 +1280,74 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
         alreadyAttached,
         currentDirs,
       });
+    },
+  );
+
+  /**
+   * PA-337: Resolve a pending tool-use approval on a live structured coding
+   * session over HTTP (used by authenticated iOS/iPadOS lock-screen Allow/Deny
+   * notification actions without opening a WebSocket).
+   *
+   * Restricted to cookie sessions and bound Hub credentials (proxying a Hub
+   * browser cookie session). Refuses MCP principals, Page Watch tokens, and
+   * unauthenticated callers. `AskUserQuestion` prompts require structured
+   * answers and return 409 so the client falls back to opening the session UI.
+   */
+  app.post<{ Params: { id: string; requestId: string } }>(
+    '/api/sessions/:id/permissions/:requestId',
+    {
+      bodyLimit: 4096,
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Session permission decisions')) return;
+      const { id, requestId } = request.params;
+      if (!requestId || requestId.length > 128) {
+        return reply.code(400).send({
+          error: { code: 'bad_request', message: 'Invalid permission request id.' },
+        });
+      }
+      const parsed = ResolveSessionPermissionRequest.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid permission decision.',
+          },
+        });
+      }
+      const session = sessions.get(id);
+      if (!session || session.transport !== 'structured') {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'No such live structured session.' },
+        });
+      }
+      const pending = session.pendingPermissions().find((p) => p.id === requestId);
+      if (!pending) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'That approval is no longer pending.' },
+        });
+      }
+      if (pending.questions !== null) {
+        return reply.code(409).send({
+          error: {
+            code: 'question_requires_in_app_answer',
+            message: 'This prompt asks a question and must be answered inside PocketAgent.',
+          },
+        });
+      }
+      const ok = session.resolvePermission(requestId, parsed.data.decision, parsed.data.message);
+      if (!ok) {
+        return reply.code(404).send({
+          error: { code: 'not_found', message: 'That approval is no longer pending.' },
+        });
+      }
+      auditConfigChange(request, 'session permission resolved via HTTP', {
+        sessionId: id,
+        requestId,
+        decision: parsed.data.decision,
+      });
+      return reply.header('cache-control', 'no-store').send({ ok: true });
     },
   );
 

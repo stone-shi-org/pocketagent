@@ -1,0 +1,14 @@
+.DS_Store
+/.bsp
+/.build
+/build
+/Packages
+/xtool
+/*.xcodeproj
+/*.xcworkspace
+/DerivedData
+xcuserdata/
+.swiftpm/configuration/registries.json
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
+.netrc
+Local.xcconfig

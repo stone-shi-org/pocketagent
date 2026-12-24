@@ -83,6 +83,7 @@ describe('push for Pocket Agent approvals (PA-134)', () => {
         body: 'Build the iOS app is waiting for your decision.',
         url: `/#/planner/${chatId}`,
         tag: `approval-planner-${chatId}`,
+        approvalId: expect.any(String),
       },
     ]);
     expect(JSON.stringify(sent)).not.toContain('write_file');

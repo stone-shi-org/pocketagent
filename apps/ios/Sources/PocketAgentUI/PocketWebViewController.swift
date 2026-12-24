@@ -1,0 +1,827 @@
+#if canImport(UIKit)
+import Combine
+import Foundation
+import PocketAgentCore
+import UIKit
+import WebKit
+
+/// Observable connection and navigation state exposed by `PocketWebViewController`.
+@MainActor
+public final class WebShellState: ObservableObject {
+    @Published public var isLoading = false
+    @Published public var estimatedProgress: Double = 0
+    @Published public var currentURL: URL?
+    @Published public var loadError: HealthProbeFailure?
+    @Published public var hasLoadedOnce = false
+
+    public init() {}
+}
+
+/// Request delivered from SwiftUI into `PocketWebViewController` to navigate the SPA.
+public struct WebNavigationCommand: Equatable, Sendable {
+    public let id: UUID
+    public let resolved: ResolvedRoute
+    public let actionOverride: DeepLinkAction?
+    public let notificationTag: String?
+
+    public init(
+        id: UUID = UUID(),
+        resolved: ResolvedRoute,
+        actionOverride: DeepLinkAction? = nil,
+        notificationTag: String? = nil
+    ) {
+        self.id = id
+        self.resolved = resolved
+        self.actionOverride = actionOverride
+        self.notificationTag = notificationTag
+    }
+}
+
+/// `WKWebView` subclass that suppresses iOS's Undo/Redo/Paste shortcut bar
+/// (`inputAssistantItem`) while the terminal (`xterm.js`) is focused so
+/// `MobileKeyBar` stays unobstructed.
+@MainActor
+public final class PocketWKWebView: WKWebView {
+    private final class SavedBarGroups {
+        let leading: [UIBarButtonItemGroup]
+        let trailing: [UIBarButtonItemGroup]
+        init(leading: [UIBarButtonItemGroup], trailing: [UIBarButtonItemGroup]) {
+            self.leading = leading
+            self.trailing = trailing
+        }
+    }
+
+    public var suppressInputAssistant = false {
+        didSet {
+            guard suppressInputAssistant != oldValue else { return }
+            applyInputAssistantSuppression()
+        }
+    }
+
+    private let savedGroups = NSMapTable<UIResponder, SavedBarGroups>.weakToStrongObjects()
+
+    public func applyInputAssistantSuppression() {
+        var targets: [UIResponder] = [self]
+        if let first = findFirstResponder(in: self), first !== self {
+            targets.append(first)
+        }
+        for subview in scrollView.subviews where subview !== self {
+            if !targets.contains(where: { $0 === subview }) {
+                targets.append(subview)
+            }
+        }
+
+        for responder in targets {
+            let item = responder.inputAssistantItem
+            if suppressInputAssistant {
+                if savedGroups.object(forKey: responder) == nil {
+                    savedGroups.setObject(
+                        SavedBarGroups(
+                            leading: item.leadingBarButtonGroups,
+                            trailing: item.trailingBarButtonGroups
+                        ),
+                        forKey: responder
+                    )
+                }
+                if !item.leadingBarButtonGroups.isEmpty {
+                    item.leadingBarButtonGroups = []
+                }
+                if !item.trailingBarButtonGroups.isEmpty {
+                    item.trailingBarButtonGroups = []
+                }
+            } else if let saved = savedGroups.object(forKey: responder) {
+                item.leadingBarButtonGroups = saved.leading
+                item.trailingBarButtonGroups = saved.trailing
+                savedGroups.removeObject(forKey: responder)
+            }
+            if responder.isFirstResponder {
+                responder.reloadInputViews()
+            }
+        }
+    }
+
+    private func findFirstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        for subview in view.subviews {
+            if let found = findFirstResponder(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+}
+
+/// Hosts the persistent, edge-to-edge `WKWebView` pointing at the active PocketAgent server.
+///
+/// Design invariants:
+/// - Loads the configured server as a **top-level document** so `X-Frame-Options: DENY`
+///   and `APP_CSP` remain intact.
+/// - Uses `WKWebsiteDataStore.default()` so `HttpOnly` session cookies (`pocketagent_sid`
+///   and `pocketagent_hub_sid`) and PA-223 sliding expiry survive force-quit and are
+///   shared across iPadOS multi-window scenes.
+/// - Disables `allowsBackForwardNavigationGestures` to avoid conflicting with Notes
+///   sidebar swipe and Ink canvas gestures.
+/// - Auto-grants camera/microphone capture and authorizes JS<->Swift bridge messages
+///   strictly for the configured main-frame origin via `OriginGuard`.
+@MainActor
+public final class PocketWebViewController: UIViewController {
+    public let webView: PocketWKWebView
+    public let shellState: WebShellState
+    public let isPresentedAsSheet: Bool
+
+    private let audioSessionInstanceID = UUID()
+    private let hardwareKeyRouter = HardwareKeyRouter()
+    private lazy var downloadHandler = DownloadHandler(
+        isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false }
+    )
+    private let lastRouteStore = LastRouteStore()
+    private var bridgeHandler: NativeBridgeHandler?
+    private var uiDelegateProxy: PocketWebUIDelegate?
+    private var isLockedProvider: () -> Bool
+    private var isLocked = false
+
+    private var activeProfile: ServerProfile?
+    private var activeProfileID: UUID?
+    private var activeURLString: String?
+    private var originGuard: OriginGuard?
+    private var pendingNavigation: NativeNavigateEventPayload?
+
+    private var onDidFinishLoad: ((UUID, Date) -> Void)?
+    private var onOpenServerSwitcher: (() -> Void)?
+    private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
+    private var onRequestNewWindow: (() -> Void)?
+
+    private var progressObservation: NSKeyValueObservation?
+    private var loadingObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
+    private var keyboardObserver: NSObjectProtocol?
+    private var lastProcessTermination: Date?
+    private var consecutiveTerminations = 0
+    private var isTornDown = false
+    private var activeInkRequestID: String?
+    private weak var presentedInkController: UIViewController?
+
+    public var currentOriginGuard: OriginGuard? {
+        originGuard
+    }
+
+    public var isCurrentlyLocked: Bool {
+        isLocked || isLockedProvider()
+    }
+
+    public init(
+        shellState: WebShellState,
+        isPresentedAsSheet: Bool = false,
+        isLockedProvider: @escaping () -> Bool = { false },
+        onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
+        onOpenServerSwitcher: (() -> Void)? = nil,
+        onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
+        onRequestNewWindow: (() -> Void)? = nil
+    ) {
+        self.shellState = shellState
+        self.isPresentedAsSheet = isPresentedAsSheet
+        self.isLockedProvider = isLockedProvider
+        self.onDidFinishLoad = onDidFinishLoad
+        self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenWindow = onOpenWindow
+        self.onRequestNewWindow = onRequestNewWindow
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.applicationNameForUserAgent = "PocketAgent-iOS/\(AppMetadata.shortVersion)"
+
+        self.webView = PocketWKWebView(frame: .zero, configuration: config)
+        super.init(nibName: nil, bundle: nil)
+
+        let bridge = NativeBridgeHandler(
+            originGuardProvider: { [weak self] in self?.originGuard },
+            isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false },
+            onMessage: { [weak self] message in self?.handleBridgeMessage(message) }
+        )
+        self.bridgeHandler = bridge
+        config.userContentController.add(
+            WeakScriptMessageHandler(target: bridge),
+            name: BridgeMessageDecoder.handlerName
+        )
+
+        self.uiDelegateProxy = PocketWebUIDelegate(owner: self)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        let instanceID = audioSessionInstanceID
+        Task { @MainActor in
+            AudioSessionManager.shared.setActive(false, for: instanceID)
+        }
+    }
+
+    public override var canBecomeFirstResponder: Bool {
+        !isCurrentlyLocked
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad && !isPresentedAsSheet
+        return hardwareKeyRouter.keyCommands(
+            action: #selector(handleHardwareKeyCommand(_:)),
+            isPad: isPad,
+            isLocked: isCurrentlyLocked
+        )
+    }
+
+    /// Updates App Lock state and dismisses any presented UIKit modals (breakout
+    /// sheets, Safari, PencilKit, share sheets, JS dialogs) and keyboard focus
+    /// whenever the shell locks.
+    public func setLocked(_ locked: Bool) {
+        isLocked = locked
+        if locked {
+            dismissPresentedModalsForLock()
+            webView.endEditing(true)
+            resignFirstResponder()
+        } else {
+            flushPendingNavigationIfNeeded()
+        }
+    }
+
+    public func dismissPresentedModalsForLock() {
+        dismissActiveInkSheet(notifyWeb: true)
+        uiDelegateProxy?.cancelPendingJSDialog()
+        if let presented = presentedViewController {
+            if let modal = presented as? LockDismissibleModal {
+                modal.prepareForLockDismissal()
+            }
+            dismiss(animated: false)
+        }
+    }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+
+        view.backgroundColor = .white
+
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+        webView.uiDelegate = uiDelegateProxy
+        webView.allowsBackForwardNavigationGestures = false
+        webView.isOpaque = true
+        webView.backgroundColor = .white
+        webView.scrollView.backgroundColor = .white
+        webView.scrollView.bounces = false
+        // Let the web app (`viewport-fit=cover` + `env(safe-area-inset-*)`) manage
+        // safe areas directly without double-insetting content.
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        #if DEBUG
+        if #available(iOS 16.4, *) {
+            webView.isInspectable = true
+        }
+        #endif
+
+        view.addSubview(webView)
+        let topAnchor = isPresentedAsSheet ? view.safeAreaLayoutGuide.topAnchor : view.topAnchor
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        installObservations()
+    }
+
+    public func configure(
+        isLockedProvider: (() -> Bool)? = nil,
+        onDidFinishLoad: ((UUID, Date) -> Void)?,
+        onOpenServerSwitcher: (() -> Void)?,
+        onOpenWindow: ((WindowLaunchRequest) -> Void)?,
+        onRequestNewWindow: (() -> Void)?
+    ) {
+        if let isLockedProvider {
+            self.isLockedProvider = isLockedProvider
+        }
+        self.onDidFinishLoad = onDidFinishLoad
+        self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenWindow = onOpenWindow
+        self.onRequestNewWindow = onRequestNewWindow
+    }
+
+    /// Releases the script message handler, active downloads, and audio session lease.
+    public func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        dismissActiveInkSheet(notifyWeb: false)
+        uiDelegateProxy?.cancelPendingJSDialog()
+        AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        webView.suppressInputAssistant = false
+        downloadHandler.cancelAll()
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: BridgeMessageDecoder.handlerName
+        )
+        webView.configuration.userContentController.removeAllUserScripts()
+        if let keyboardObserver {
+            NotificationCenter.default.removeObserver(keyboardObserver)
+            self.keyboardObserver = nil
+        }
+    }
+
+    public func loadIfNeeded(profile: ServerProfile, initialURL: URL? = nil) {
+        guard activeProfileID != profile.id || activeURLString != profile.urlString else {
+            return
+        }
+        load(profile: profile, initialURL: initialURL)
+    }
+
+    public func load(profile: ServerProfile, initialURL: URL? = nil) {
+        dismissActiveInkSheet(notifyWeb: false)
+        AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        webView.suppressInputAssistant = false
+
+        activeProfile = profile
+        activeProfileID = profile.id
+        activeURLString = profile.urlString
+        originGuard = OriginGuard(allowedURLString: profile.urlString)
+        shellState.loadError = nil
+        shellState.hasLoadedOnce = false
+        consecutiveTerminations = 0
+
+        installBridgeUserScript()
+
+        guard let baseURL = profile.url else {
+            shellState.loadError = HealthProbeFailure(
+                kind: .invalidURL,
+                title: "Invalid server URL",
+                message: "The saved URL \"\(profile.urlString)\" could not be opened."
+            )
+            return
+        }
+
+        let targetURL: URL
+        if let initialURL, originGuard?.isSameOriginNavigation(url: initialURL) == true {
+            targetURL = initialURL
+        } else {
+            targetURL = baseURL
+        }
+
+        shellState.currentURL = targetURL
+        lastRouteStore.record(url: targetURL, for: profile.id)
+        var request = URLRequest(url: targetURL)
+        request.cachePolicy = .useProtocolCachePolicy
+        webView.load(request)
+    }
+
+    public func reload() {
+        shellState.loadError = nil
+        if shellState.hasLoadedOnce, webView.url != nil {
+            webView.reload()
+        } else if let activeURLString, let url = URL(string: activeURLString) {
+            shellState.currentURL = url
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    /// Dispatches a resolved route to the running SPA, or loads the URL if the SPA
+    /// is not yet mounted (or is currently sitting on `/code/`).
+    public func navigate(
+        to resolved: ResolvedRoute,
+        actionOverride: DeepLinkAction? = nil,
+        notificationTag: String? = nil
+    ) {
+        let payload = NativeNavigateEventPayload(
+            route: resolved.hashRoute,
+            action: (actionOverride ?? resolved.action)?.rawValue,
+            notificationTag: notificationTag
+        )
+        let currentURL = webView.url
+        let isSameOriginSPA = shellState.hasLoadedOnce
+            && originGuard?.isAllowed(url: currentURL, isMainFrame: true) == true
+            && !(currentURL?.path.hasPrefix("/code") ?? false)
+
+        if isSameOriginSPA {
+            NativeBridgeHandler.dispatchNavigate(payload, to: webView, originGuard: originGuard)
+            return
+        }
+
+        pendingNavigation = payload
+        if let activeURLString,
+           let target = DeepLinkRouter.buildURL(baseURLString: activeURLString, hashOrPath: resolved.hashRoute) {
+            shellState.currentURL = target
+            webView.load(URLRequest(url: target))
+        }
+    }
+
+    /// Nudges WebKit to synchronize its persistent HTTP cookie store to disk
+    /// before the app enters the background so force-quit immediately after
+    /// sign-in retains `pocketagent_sid` / `pocketagent_hub_sid`.
+    public func flushPersistentCookies() {
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { _ in }
+    }
+
+    /// Routes a `window.open` / `target="_blank"` or `nativeBridge.openWindow` URL.
+    public func routeNewWindowURL(_ url: URL) {
+        guard AppLockPolicy.allows(.windowCreation, isLocked: isCurrentlyLocked) else { return }
+        let supportsMultipleScenes = !isPresentedAsSheet
+            && UIDevice.current.userInterfaceIdiom == .pad
+            && UIApplication.shared.supportsMultipleScenes
+
+        switch URLRoutingPolicy.classifyNewWindow(
+            url: url,
+            originGuard: originGuard,
+            supportsMultipleScenes: supportsMultipleScenes
+        ) {
+        case .openNewScene(let target):
+            let request = WindowLaunchRequest(
+                profileID: activeProfileID,
+                urlString: target.absoluteString,
+                isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(target)
+            )
+            if let onOpenWindow {
+                onOpenWindow(request)
+            } else {
+                PocketWebUIDelegate.requestSceneActivation(
+                    for: request,
+                    requestingScene: view.window?.windowScene
+                )
+            }
+
+        case .presentInAppSheet(let target):
+            if let profile = activeProfile, !isPresentedAsSheet {
+                PocketWebUIDelegate.presentInAppSheet(
+                    url: target,
+                    profile: profile,
+                    from: self,
+                    isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false }
+                ) { [weak self] promotedURL in
+                    guard let self, !self.isCurrentlyLocked else { return }
+                    self.webView.load(URLRequest(url: promotedURL))
+                }
+            } else {
+                webView.load(URLRequest(url: target))
+            }
+
+        case .navigateInPlace(let target):
+            webView.load(URLRequest(url: target))
+
+        case .openInSafariViewController(let target):
+            PocketWebUIDelegate.presentSafari(url: target, from: self)
+
+        case .openSystemURL(let target):
+            UIApplication.shared.open(target, options: [:], completionHandler: nil)
+
+        case .ignore:
+            break
+        }
+    }
+
+    @objc private func handleHardwareKeyCommand(_ command: UIKeyCommand) {
+        guard let action = hardwareKeyRouter.resolve(command, isLocked: isCurrentlyLocked) else { return }
+        switch action {
+        case .forwardToWeb(let payload):
+            NativeBridgeHandler.dispatchNativeKey(payload, to: webView, originGuard: originGuard)
+        case .reload:
+            reload()
+        case .newWindow:
+            onRequestNewWindow?()
+        case .openServerSwitcher:
+            onOpenServerSwitcher?()
+        }
+    }
+
+    private func handleBridgeMessage(_ message: BridgeMessage) {
+        guard AppLockPolicy.allows(bridgeMessage: message, isLocked: isCurrentlyLocked) else { return }
+        switch message {
+        case .setAudioActive(let active):
+            AudioSessionManager.shared.setActive(active, for: audioSessionInstanceID)
+
+        case .notify(let payload):
+            guard let origin = originGuard?.allowedOrigin else { return }
+            LocalNotificationService.shared.schedule(payload, serverOrigin: origin)
+
+        case .openWindow(let hashOrUrl):
+            guard let profile = activeProfile,
+                  let target = URLRoutingPolicy.resolveBridgeWindowURL(
+                      hashOrUrl: hashOrUrl,
+                      profile: profile,
+                      originGuard: originGuard
+                  ) else {
+                return
+            }
+            routeNewWindowURL(target)
+
+        case .setTerminalFocused(let focused):
+            webView.suppressInputAssistant = focused
+            if focused {
+                webView.applyInputAssistantSuppression()
+            }
+
+        case .openServerSwitcher:
+            onOpenServerSwitcher?()
+
+        case .setAuthenticated(let authenticated):
+            RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
+            LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
+
+        case .openNativeInkSheet(let request):
+            presentNativeInkSheet(request)
+
+        case .syncLiveActivity(let request):
+            LiveActivityManager.shared.sync(request, profile: activeProfile)
+
+        case .endLiveActivity(let request):
+            LiveActivityManager.shared.end(request, profile: activeProfile)
+        }
+    }
+
+    private func presentNativeInkSheet(_ request: NativeInkRequest) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard NativeInkSheetPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard activeInkRequestID == nil, presentedViewController == nil, !isTornDown else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeInkRequestID = requestID
+        presentedInkController = NativeInkSheetPresenter.present(
+            request: request,
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeInkRequestID == requestID, !self.isTornDown else { return }
+            self.activeInkRequestID = nil
+            self.presentedInkController = nil
+            NativeBridgeHandler.dispatchNativeInkResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveInkSheet(notifyWeb: Bool) {
+        let requestID = activeInkRequestID
+        activeInkRequestID = nil
+        if let controller = presentedInkController {
+            presentedInkController = nil
+            controller.dismiss(animated: false)
+        }
+        if notifyWeb, let requestID {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: requestID, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+    }
+
+    private func installBridgeUserScript() {
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        guard let origin = originGuard?.allowedOrigin,
+              let script = NativeBridgeHandler.makeUserScript(allowedOrigin: origin) else {
+            return
+        }
+        controller.addUserScript(script)
+    }
+
+    private func installObservations() {
+        progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.shellState.estimatedProgress = self.webView.estimatedProgress
+            }
+        }
+        loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.shellState.isLoading = self.webView.isLoading
+            }
+        }
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.shellState.hasLoadedOnce, let url = self.webView.url else { return }
+                self.shellState.currentURL = url
+                if let profileID = self.activeProfileID,
+                   self.originGuard?.isSameOriginNavigation(url: url) == true {
+                    self.lastRouteStore.record(url: url, for: profileID)
+                }
+            }
+        }
+        keyboardObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.webView.suppressInputAssistant else { return }
+                self.webView.applyInputAssistantSuppression()
+            }
+        }
+    }
+
+    private func handleNavigationError(_ error: Error) {
+        let nsError = error as NSError
+        // Ignore user/redirect cancellations, intentional policy cancels, and frame-load-interrupted (102)
+        // which WebKit also reports when a navigation converts into a WKDownload.
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return
+        }
+        let failingURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        let targetURL = failingURL
+            ?? (shellState.hasLoadedOnce ? webView.url : nil)
+            ?? activeURLString.flatMap(URL.init(string:))
+        if let targetURL {
+            shellState.currentURL = targetURL
+        }
+        shellState.isLoading = false
+        shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
+    }
+
+    private func flushPendingNavigationIfNeeded() {
+        guard !isCurrentlyLocked,
+              let pending = pendingNavigation,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true else {
+            return
+        }
+        pendingNavigation = nil
+        NativeBridgeHandler.dispatchNavigate(pending, to: webView, originGuard: originGuard)
+    }
+}
+
+extension PocketWebViewController: WKNavigationDelegate {
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        shellState.isLoading = true
+        shellState.loadError = nil
+    }
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        shellState.loadError = nil
+        shellState.hasLoadedOnce = true
+        if let url = webView.url {
+            shellState.currentURL = url
+        }
+        consecutiveTerminations = 0
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        shellState.isLoading = false
+        shellState.loadError = nil
+        shellState.hasLoadedOnce = true
+        if let url = webView.url {
+            shellState.currentURL = url
+            if let activeProfileID, originGuard?.isSameOriginNavigation(url: url) == true {
+                lastRouteStore.record(url: url, for: activeProfileID)
+            }
+        }
+        if let activeProfileID {
+            onDidFinishLoad?(activeProfileID, Date())
+        }
+        flushPendingNavigationIfNeeded()
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleNavigationError(error)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleNavigationError(error)
+    }
+
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        self.webView.suppressInputAssistant = false
+
+        let now = Date()
+        if let last = lastProcessTermination, now.timeIntervalSince(last) < 15 {
+            consecutiveTerminations += 1
+        } else {
+            consecutiveTerminations = 1
+        }
+        lastProcessTermination = now
+
+        if consecutiveTerminations <= 1 {
+            reload()
+        } else {
+            shellState.loadError = HealthProbeFailure(
+                kind: .unreachable,
+                title: "Page stopped responding",
+                message: "The WebKit content process terminated unexpectedly.",
+                guidance: "Tap Retry to reload the page."
+            )
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "mailto" || scheme == "tel" {
+            if AppLockPolicy.allows(.externalNavigation, isLocked: isCurrentlyLocked) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+
+        if scheme == "http" || scheme == "https" {
+            // Let WebKit forward `target="_blank"` navigations into
+            // `WKUIDelegate.webView(_:createWebViewWith:for:windowFeatures:)`
+            // so `window.open` and `target="_blank"` share one routing path.
+            if navigationAction.targetFrame == nil {
+                decisionHandler(.allow)
+                return
+            }
+
+            // Open user-clicked external links in SFSafariViewController so the user
+            // is never stranded off-origin in a chromeless shell. Non-link navigations
+            // (such as reverse-proxy SSO redirects) remain inside WKWebView.
+            let isSameOrigin = originGuard?.isSameOriginNavigation(url: url) ?? false
+            if navigationAction.targetFrame?.isMainFrame == true,
+               navigationAction.navigationType == .linkActivated,
+               !isSameOrigin {
+                if AppLockPolicy.allows(.externalNavigation, isLocked: isCurrentlyLocked) {
+                    PocketWebUIDelegate.presentSafari(url: url, from: self)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
+        decisionHandler(.allow)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
+        if !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        downloadHandler.attach(download, presenter: self)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        downloadHandler.attach(download, presenter: self)
+    }
+}
+#endif

@@ -1,0 +1,94 @@
+import Foundation
+
+/// High-level actions exposed via `pocketagent://` URLs and iOS `AppIntents`.
+public enum QuickAction: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case openAgents = "agents"
+    case quickCapture = "quick-capture"
+    case openInkNotebook = "ink"
+}
+
+/// Optional follow-up UI action dispatched alongside a `pocketagent:navigate` event.
+public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
+    case quickCapture = "quick-capture"
+    /// Navigates to the pending approval so the operator reviews and acts in the UI.
+    /// Never auto-approves or auto-denies without in-app confirmation.
+    case approvalOpen = "approval-open"
+    case approvalReviewAllow = "approval-review-allow"
+    case approvalReviewDeny = "approval-review-deny"
+}
+
+/// Parsed representation of `pocketagent://` custom URL scheme links.
+///
+/// Deep links never auto-connect to an untrusted URL without user confirmation;
+/// `.prefillServer` opens onboarding with the normalized URL ready for review.
+public enum PocketAgentDeepLink: Equatable, Sendable {
+    case prefillServer(urlString: String, name: String?)
+    case openSwitcher
+    case openRoute(rawRoute: String, hostID: String?)
+    case quickAction(QuickAction, hostID: String?)
+
+    public static func parse(_ url: URL) -> PocketAgentDeepLink? {
+        guard url.scheme?.lowercased() == "pocketagent" else { return nil }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        let queryItems = components.queryItems ?? []
+
+        let hostParam = trimmedQueryValue("host", in: queryItems)
+
+        switch host {
+        case "switch", "servers":
+            return .openSwitcher
+        case "agents", "approvals":
+            return .quickAction(.openAgents, hostID: hostParam)
+        case "quick-capture", "capture":
+            return .quickAction(.quickCapture, hostID: hostParam)
+        case "ink", "notebook":
+            return .quickAction(.openInkNotebook, hostID: hostParam)
+        case "connect", "add":
+            return parsePrefill(queryItems: queryItems)
+        case "open":
+            if let rawRoute = trimmedQueryValue("route", in: queryItems) {
+                if let shorthand = parseQuickActionShorthand(rawRoute) {
+                    return .quickAction(shorthand, hostID: hostParam)
+                }
+                return .openRoute(rawRoute: rawRoute, hostID: hostParam)
+            }
+            if let prefill = parsePrefill(queryItems: queryItems) {
+                return prefill
+            }
+            return .openSwitcher
+        default:
+            return nil
+        }
+    }
+
+    private static func parsePrefill(queryItems: [URLQueryItem]) -> PocketAgentDeepLink? {
+        guard let rawURL = trimmedQueryValue("url", in: queryItems),
+              let normalized = try? ServerURLNormalizer.normalize(rawURL) else {
+            return nil
+        }
+        let name = trimmedQueryValue("name", in: queryItems)
+        return .prefillServer(urlString: normalized, name: name)
+    }
+
+    private static func parseQuickActionShorthand(_ raw: String) -> QuickAction? {
+        switch raw.lowercased() {
+        case "agents", "approvals":
+            return .openAgents
+        case "quick-capture", "quickcapture", "capture":
+            return .quickCapture
+        case "ink", "ink-notebook", "notebook":
+            return .openInkNotebook
+        default:
+            return nil
+        }
+    }
+
+    private static func trimmedQueryValue(_ name: String, in items: [URLQueryItem]) -> String? {
+        guard let raw = items.first(where: { $0.name == name })?.value else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}

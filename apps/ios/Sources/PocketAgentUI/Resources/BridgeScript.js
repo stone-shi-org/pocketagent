@@ -1,0 +1,216 @@
+/* global __PA_BRIDGE_CONFIG__ */
+(function installPocketAgentNativeBridge(config) {
+  'use strict';
+
+  if (!config || typeof config !== 'object') return;
+  if (typeof window === 'undefined') return;
+  // Never expose the bridge inside subframes (defense in depth alongside Swift `isMainFrame`).
+  if (window !== window.top) return;
+  // Never expose the bridge on off-origin documents (e.g. third-party SSO redirects).
+  try {
+    if (window.location.origin !== config.allowedOrigin) return;
+  } catch {
+    return;
+  }
+
+  function post(payload) {
+    try {
+      const webkit = window.webkit;
+      const handler = webkit && webkit.messageHandlers && webkit.messageHandlers.pocketAgentNative;
+      if (!handler || typeof handler.postMessage !== 'function') return false;
+      handler.postMessage(JSON.stringify(payload));
+      return true;
+    } catch {
+      // Ignore bridge delivery failures during teardown or cross-origin transitions.
+      return false;
+    }
+  }
+
+  const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const pendingInkRequests = new Map();
+  let inkRequestSeq = 0;
+
+  function handleNativeInkResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingInkRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingInkRequests.delete(detail.requestId);
+    if (pendingInkRequests.size === 0) {
+      window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+    }
+    resolver(detail);
+  }
+
+  function nextInkRequestId() {
+    inkRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
+  const capabilities = Object.freeze({
+    localNotify: Boolean(rawCaps.localNotify),
+    apns: Boolean(rawCaps.apns),
+    multiWindow: Boolean(rawCaps.multiWindow),
+    audioSession: Boolean(rawCaps.audioSession),
+    pencilKit: Boolean(rawCaps.pencilKit),
+    liveActivities: Boolean(rawCaps.liveActivities),
+  });
+
+  const bridge = Object.freeze({
+    platform: config.platform === 'ipados' ? 'ipados' : 'ios',
+    appVersion: typeof config.appVersion === 'string' ? config.appVersion : '0.1.0',
+    capabilities,
+    setAudioActive: function setAudioActive(active) {
+      post({ type: 'setAudioActive', active: Boolean(active) });
+    },
+    notify: function notify(input) {
+      if (!input || typeof input !== 'object') return;
+      const payload = {
+        type: 'notify',
+        title: typeof input.title === 'string' ? input.title : '',
+        body: typeof input.body === 'string' ? input.body : '',
+        url: typeof input.url === 'string' ? input.url : '',
+      };
+      if (typeof input.tag === 'string' && input.tag.length > 0) {
+        payload.tag = input.tag;
+      }
+      if (typeof input.kind === 'string' && input.kind.length > 0) {
+        payload.kind = input.kind;
+      }
+      post(payload);
+    },
+    openWindow: function openWindow(hashOrUrl) {
+      if (typeof hashOrUrl !== 'string' || hashOrUrl.length === 0) return;
+      post({ type: 'openWindow', hashOrUrl });
+    },
+    setTerminalFocused: function setTerminalFocused(focused) {
+      post({ type: 'setTerminalFocused', focused: Boolean(focused) });
+    },
+    openServerSwitcher: function openServerSwitcher() {
+      post({ type: 'openServerSwitcher' });
+    },
+    setAuthenticated: function setAuthenticated(authenticated) {
+      post({ type: 'setAuthenticated', authenticated: Boolean(authenticated) });
+    },
+    syncLiveActivity: function syncLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      const payload = {
+        type: 'syncLiveActivity',
+        activityKind: input.activityKind === 'ci' ? 'ci' : 'agent',
+        targetId: typeof input.targetId === 'string' ? input.targetId : '',
+        displayTitle: typeof input.displayTitle === 'string' ? input.displayTitle : '',
+        deepLinkHash: typeof input.deepLinkHash === 'string' ? input.deepLinkHash : '#/',
+        phase: typeof input.phase === 'string' ? input.phase : 'running',
+      };
+      if (typeof input.hostId === 'string' && input.hostId.length > 0) {
+        payload.hostId = input.hostId;
+      }
+      if (typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)) {
+        payload.pendingApprovals = Math.max(0, Math.trunc(input.pendingApprovals));
+      }
+      if (typeof input.progressPct === 'number' && Number.isFinite(input.progressPct)) {
+        payload.progressPct = Math.max(0, Math.min(100, Math.round(input.progressPct)));
+      }
+      if (typeof input.startedAtEpochSec === 'number' && Number.isFinite(input.startedAtEpochSec)) {
+        payload.startedAtEpochSec = Math.max(0, Math.trunc(input.startedAtEpochSec));
+      }
+      post(payload);
+    },
+    endLiveActivity: function endLiveActivity(input) {
+      if (!capabilities.liveActivities || !input || typeof input !== 'object') return;
+      const payload = {
+        type: 'endLiveActivity',
+        activityKind: input.activityKind === 'ci' ? 'ci' : 'agent',
+        targetId: typeof input.targetId === 'string' ? input.targetId : '',
+      };
+      if (typeof input.hostId === 'string' && input.hostId.length > 0) {
+        payload.hostId = input.hostId;
+      }
+      if (typeof input.phase === 'string' && input.phase.length > 0) {
+        payload.phase = input.phase;
+      }
+      if (input.immediate === true) {
+        payload.immediate = true;
+      }
+      post(payload);
+    },
+    openNativeInkSheet: function openNativeInkSheet(options) {
+      if (!capabilities.pencilKit) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+        }
+      } catch {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const requestId =
+        typeof opts.requestId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(opts.requestId)
+          ? opts.requestId
+          : nextInkRequestId();
+      const payload = {
+        type: 'openNativeInkSheet',
+        requestId,
+        includeVectorStrokes: opts.includeVectorStrokes !== false,
+      };
+      if (typeof opts.title === 'string') {
+        const cleanTitle = opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        if (cleanTitle.length > 0) {
+          payload.title = cleanTitle.slice(0, 160);
+        }
+      }
+      if (typeof opts.scale === 'number' && Number.isFinite(opts.scale) && opts.scale > 0) {
+        payload.scale = opts.scale;
+      }
+      if (opts.background === 'white' || opts.background === 'transparent') {
+        payload.background = opts.background;
+      }
+      if (
+        typeof opts.canvasWidthPt === 'number' &&
+        Number.isFinite(opts.canvasWidthPt) &&
+        opts.canvasWidthPt >= 1
+      ) {
+        payload.canvasWidthPt = opts.canvasWidthPt;
+      }
+      if (
+        typeof opts.canvasHeightPt === 'number' &&
+        Number.isFinite(opts.canvasHeightPt) &&
+        opts.canvasHeightPt >= 1
+      ) {
+        payload.canvasHeightPt = opts.canvasHeightPt;
+      }
+      if (opts.drawingPolicy === 'anyInput' || opts.drawingPolicy === 'pencilOnly') {
+        payload.drawingPolicy = opts.drawingPolicy;
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingInkRequests.size === 0) {
+          window.addEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+        }
+        pendingInkRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingInkRequests.delete(requestId);
+          if (pendingInkRequests.size === 0) {
+            window.removeEventListener(NATIVE_INK_RESULT_EVENT, handleNativeInkResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+  });
+
+  try {
+    Object.defineProperty(window, '__pocketAgentNative', {
+      value: bridge,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {
+    window.__pocketAgentNative = bridge;
+  }
+})(typeof __PA_BRIDGE_CONFIG__ === 'object' ? __PA_BRIDGE_CONFIG__ : null);

@@ -1,0 +1,313 @@
+#if canImport(UIKit)
+import PocketAgentCore
+import SwiftUI
+import UIKit
+
+/// Native switcher sheet offering Reload, Copy Current URL, server CRUD/reorder,
+/// and optional Face ID / Touch ID App Lock configuration.
+public struct ServerSwitcherView: View {
+    @ObservedObject public var store: ServerStore
+    @ObservedObject public var appLock: AppLockManager
+    @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
+    public let currentURL: URL?
+    public let onReload: () -> Void
+    public let onAddServer: () -> Void
+    public let onEditServer: (ServerProfile) -> Void
+    public let onDismiss: () -> Void
+
+    @State private var copiedURL = false
+    @State private var editMode: EditMode = .inactive
+
+    public init(
+        store: ServerStore,
+        appLock: AppLockManager,
+        currentURL: URL?,
+        onReload: @escaping () -> Void,
+        onAddServer: @escaping () -> Void,
+        onEditServer: @escaping (ServerProfile) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.store = store
+        self.appLock = appLock
+        self.currentURL = currentURL
+        self.onReload = onReload
+        self.onAddServer = onAddServer
+        self.onEditServer = onEditServer
+        self.onDismiss = onDismiss
+    }
+
+    private var urlToCopy: String? {
+        currentURL?.absoluteString ?? store.activeProfile?.urlString
+    }
+
+    public var body: some View {
+        NavigationStack {
+            List {
+                if store.activeProfile != nil {
+                    Section("Current Page") {
+                        Button {
+                            onReload()
+                            onDismiss()
+                        } label: {
+                            Label("Reload", systemImage: "arrow.clockwise")
+                                .foregroundStyle(PocketTheme.text)
+                        }
+                        .accessibilityIdentifier("switcher.reloadButton")
+
+                        Button {
+                            copyCurrentURL()
+                        } label: {
+                            HStack {
+                                Label(
+                                    copiedURL ? "URL Copied" : "Copy Current URL",
+                                    systemImage: copiedURL ? "checkmark" : "doc.on.doc"
+                                )
+                                .foregroundStyle(copiedURL ? PocketTheme.ok : PocketTheme.text)
+                                Spacer()
+                            }
+                        }
+                        .disabled(urlToCopy == nil)
+                        .accessibilityIdentifier("switcher.copyURLButton")
+
+                        if let urlToCopy {
+                            Text(urlToCopy)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(PocketTheme.textDim)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                Section {
+                    ForEach(store.profiles) { profile in
+                        serverRow(profile)
+                    }
+                    .onMove { source, destination in
+                        store.move(fromOffsets: source, toOffset: destination)
+                    }
+                    .onDelete { offsets in
+                        for index in offsets where store.profiles.indices.contains(index) {
+                            let removed = store.profiles[index]
+                            RemotePushManager.shared.unregister(from: removed)
+                            LiveActivityManager.shared.handleServerDeleted(removed)
+                            sharedCoordinator.handleServerDeleted(removed)
+                        }
+                        store.delete(atOffsets: offsets)
+                        if store.activeProfile == nil {
+                            onDismiss()
+                        }
+                    }
+
+                    Button {
+                        onAddServer()
+                    } label: {
+                        Label("Add Server", systemImage: "plus.circle.fill")
+                            .foregroundStyle(PocketTheme.accent)
+                            .font(.body.weight(.medium))
+                    }
+                    .accessibilityIdentifier("switcher.addServerButton")
+                } header: {
+                    Text("Servers")
+                }
+
+                if sharedCoordinator.pendingCaptureCount > 0 || sharedCoordinator.failedCaptureCount > 0 {
+                    Section("Offline Captures") {
+                        HStack {
+                            Label(
+                                sharedCoordinator.pendingCaptureCount > 0
+                                    ? "\(sharedCoordinator.pendingCaptureCount) queued capture\(sharedCoordinator.pendingCaptureCount == 1 ? "" : "s")"
+                                    : "\(sharedCoordinator.failedCaptureCount) failed capture\(sharedCoordinator.failedCaptureCount == 1 ? "" : "s")",
+                                systemImage: sharedCoordinator.failedCaptureCount > 0 && sharedCoordinator.pendingCaptureCount == 0
+                                    ? "exclamationmark.triangle"
+                                    : "tray.and.arrow.up"
+                            )
+                            .foregroundStyle(PocketTheme.text)
+                            Spacer()
+                            if sharedCoordinator.isFlushingCaptures {
+                                ProgressView()
+                            } else {
+                                Button("Sync Now") {
+                                    Task {
+                                        await sharedCoordinator.flushCaptureQueue(
+                                            for: store.activeProfile,
+                                            forceRetry: true
+                                        )
+                                    }
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(PocketTheme.accent)
+                                .disabled(store.activeProfile == nil)
+                                .accessibilityIdentifier("switcher.syncCapturesButton")
+                            }
+                        }
+
+                        if let status = sharedCoordinator.lastFlushMessage {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(PocketTheme.textDim)
+                        }
+
+                        if sharedCoordinator.failedCaptureCount > 0 {
+                            Button(role: .destructive) {
+                                sharedCoordinator.discardFailedCaptures(for: store.activeProfileID)
+                            } label: {
+                                Label("Discard Failed", systemImage: "trash")
+                            }
+                            .accessibilityIdentifier("switcher.discardFailedCapturesButton")
+                        }
+                    }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { appLock.isEnabled },
+                        set: { newValue in
+                            Task {
+                                _ = await appLock.setEnabled(newValue)
+                            }
+                        }
+                    )) {
+                        Label("Require \(appLock.biometryDisplayName)", systemImage: appLock.biometrySystemImage)
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isAuthenticating || appLock.isLocked || !appLock.isDeviceAuthenticationAvailable)
+                    .accessibilityIdentifier("switcher.appLockToggle")
+
+                    if let error = appLock.lastErrorMessage {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.danger)
+                    } else if !appLock.isDeviceAuthenticationAvailable {
+                        Text("Set up a passcode, Face ID, or Touch ID in iOS Settings to enable or disable App Lock.")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                    }
+                } header: {
+                    Text("Security")
+                } footer: {
+                    Text("PocketAgent iOS v\(AppMetadata.shortVersion) · Bundle com.shifamily.pocketagent")
+                        .padding(.top, 4)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(PocketTheme.elevated)
+            .environment(\.editMode, $editMode)
+            .navigationTitle("PocketAgent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !store.profiles.isEmpty {
+                        Button(editMode.isEditing ? "Done Editing" : "Edit") {
+                            withAnimation {
+                                editMode = editMode.isEditing ? .inactive : .active
+                            }
+                        }
+                        .accessibilityIdentifier("switcher.editButton")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", action: onDismiss)
+                        .fontWeight(.semibold)
+                        .accessibilityIdentifier("switcher.doneButton")
+                }
+            }
+        }
+    }
+
+    private func serverRow(_ profile: ServerProfile) -> some View {
+        let isActive = profile.id == store.activeProfileID
+        return HStack(spacing: 12) {
+            Button {
+                store.select(id: profile.id)
+                onDismiss()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isActive ? PocketTheme.accent : PocketTheme.borderStrong)
+                        .font(.title3)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(profile.name)
+                                .font(.body.weight(isActive ? .semibold : .regular))
+                                .foregroundStyle(PocketTheme.text)
+                                .lineLimit(1)
+
+                            if profile.kind != .unknown {
+                                Text(profile.kind == .hub ? "Hub" : "Server")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(PocketTheme.elevated, in: Capsule())
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Text(profile.urlString)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(PocketTheme.textDim)
+                                .lineLimit(1)
+                            if let version = profile.lastVersion {
+                                Text("· v\(version)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("switcher.serverRow.\(profile.name)")
+
+            if !editMode.isEditing {
+                Button {
+                    onEditServer(profile)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.subheadline)
+                        .foregroundStyle(PocketTheme.textDim)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Edit \(profile.name)")
+                .accessibilityIdentifier("switcher.editServer.\(profile.name)")
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                RemotePushManager.shared.unregister(from: profile)
+                LiveActivityManager.shared.handleServerDeleted(profile)
+                sharedCoordinator.handleServerDeleted(profile)
+                store.delete(id: profile.id)
+                if store.activeProfile == nil {
+                    onDismiss()
+                }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+
+            Button {
+                onEditServer(profile)
+            } label: {
+                Label("Edit", systemImage: "pencil")
+            }
+            .tint(PocketTheme.accent)
+        }
+    }
+
+    private func copyCurrentURL() {
+        guard let urlToCopy else { return }
+        UIPasteboard.general.string = urlToCopy
+        copiedURL = true
+        Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            copiedURL = false
+        }
+    }
+}
+#endif

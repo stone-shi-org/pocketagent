@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Template only — NEVER commit a real Apple Developer Team ID or secrets.
+	     `scripts/archive-testflight.sh` renders a gitignored copy into `apps/ios/build/`. -->
+	<key>destination</key>
+	<string>__EXPORT_DESTINATION__</string>
+	<key>manageAppVersionAndBuildNumber</key>
+	<true/>
+	<key>method</key>
+	<string>app-store-connect</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
+	<key>stripSwiftSymbols</key>
+	<true/>
+	<key>teamID</key>
+	<string>__APPLE_TEAM_ID__</string>
+	<key>uploadSymbols</key>
+	<true/>
+</dict>
+</plist>

@@ -87,6 +87,11 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_AGENT_INSTALL_PREFIX` | `~/.npm-global` | npm-fallback install prefix. Since PA-104, agents are installed by their official installers into their official locations; this prefix is searched last, and leftover copies here are reported in Settings. |
 | `POCKETAGENT_SETTINGS_ENC_KEY` | unset | Base64-encoded 32-byte key to encrypt custom provider API keys at rest. |
 | `POCKETAGENT_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact email/URI for Web Push notifications. |
+| `POCKETAGENT_APNS_KEY_PATH` | unset | Boot-time path to Apple APNs `.p8` (PKCS#8 EC P-256) key for direct HTTP/2 push (PA-337). Requires `KEY_ID` and `TEAM_ID`. Never bundle in images. |
+| `POCKETAGENT_APNS_KEY_ID` | unset | 10-character Apple APNs Key ID (required with `POCKETAGENT_APNS_KEY_PATH`). |
+| `POCKETAGENT_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID (required with `POCKETAGENT_APNS_KEY_PATH`). |
+| `POCKETAGENT_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier used for direct APNs delivery. |
+| `POCKETAGENT_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL (no credentials) used when direct APNs is unset. |
 | `POCKETAGENT_CODE_SERVER_SOCKET` | unset | Local Unix socket path (preferred) or loopback `http://` URL proxied at `/code/` behind PocketAgent's auth gate (PA-228 standalone cookie session; PA-238 bound Hub `pah_` via `/h/<id>/code/`; boot-time only, non-loopback refused). |
 | `POCKETAGENT_CODE_SERVER_URL` | unset | Legacy external base URL for code-server deep links (ignored while `POCKETAGENT_CODE_SERVER_SOCKET` is set). |
 | `POCKETAGENT_WEB_DIST` | `<checkout>/apps/web/dist` | Directory where compiled frontend bundle is located. |
@@ -107,6 +112,11 @@ Build images using `docker/build.sh` (never bare `docker build`, which misses pi
 | `POCKETAGENT_HUB_SESSION_MAX_LIFETIME_HOURS`| `8760` | Absolute lifetime cap in hours for Hub browser sessions from login (default 1 year; `0` disables the cap, PA-223). |
 | `POCKETAGENT_HUB_LATEST_RELEASE` | unset | Pinned latest release string for fleet version drift detection. |
 | `POCKETAGENT_HUB_PUSH_CONTACT` | `mailto:pocketagent@localhost` | VAPID contact claim for Hub-managed Web Push relay. |
+| `POCKETAGENT_HUB_APNS_KEY_PATH` | unset | Boot-time path to Apple APNs `.p8` key for direct Hub HTTP/2 push (PA-337). Requires `KEY_ID` and `TEAM_ID`. |
+| `POCKETAGENT_HUB_APNS_KEY_ID` | unset | 10-character Apple APNs Key ID for Hub direct APNs. |
+| `POCKETAGENT_HUB_APNS_TEAM_ID` | unset | 10-character Apple Developer Team ID for Hub direct APNs. |
+| `POCKETAGENT_HUB_APNS_BUNDLE_ID` | `com.shifamily.pocketagent` | APNs `apns-topic` bundle identifier for Hub direct APNs. |
+| `POCKETAGENT_HUB_APNS_RELAY_URL` | unset | Optional stateless `https://` APNs relay URL for Hub when direct APNs is unset. |
 | `POCKETAGENT_ALLOWED_ORIGINS` | same-origin | Allowed origins for Hub access. |
 | `POCKETAGENT_COOKIE_SECURE` | auto (`true` in prod) | `Secure` attribute for `pocketagent_hub_sid` cookie. |
 | `POCKETAGENT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` on Hub. |

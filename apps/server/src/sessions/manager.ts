@@ -292,7 +292,11 @@ export interface ManagerOptions {
   /** Optional per-session spend ceiling for structured agents. */
   maxBudgetUsd?: number;
   /** Delivers approval notifications. Optional so tests can omit it. */
-  push?: { isEnabled(): boolean; send(p: { title: string; body: string; url: string; tag?: string }): Promise<unknown> };
+  push?: {
+    isEnabled(): boolean;
+    hasListeners?(): boolean;
+    send(p: PushPayload): Promise<unknown>;
+  };
   /** Rows of finished sessions kept in the history table. */
   historyLimit?: number;
   /**
@@ -2904,13 +2908,18 @@ export class SessionManager {
     if (pendingCount === 0) return;
 
     const push = this.opts.push;
-    if (!push?.isEnabled()) return;
+    if (!push || (!push.isEnabled() && !push.hasListeners?.())) return;
 
     const fire = (): void => {
       this.approvalTimers.delete(sessionId);
       const session = this.live.get(sessionId);
       if (!session || session.transport !== 'structured') return;
-      if (session.pendingPermissions().length === 0) return;
+      const pendingList = session.pendingPermissions();
+      if (pendingList.length === 0) return;
+      const first = pendingList[0];
+      // Only attach `approvalId` for binary tool approvals; `AskUserQuestion`
+      // prompts need structured answers entered in-app, never bare Allow/Deny.
+      const approvalId = first && first.questions === null ? first.id : undefined;
 
       void push
         .send({
@@ -2918,6 +2927,7 @@ export class SessionManager {
           body: `${session.spec.title} is waiting for your decision.`,
           url: `/#/s/${encodeURIComponent(sessionId)}`,
           tag: `approval-${sessionId}`,
+          ...(approvalId ? { approvalId } : {}),
         })
         .catch(() => undefined);
     };
@@ -2947,12 +2957,17 @@ export class SessionManager {
   getPendingApprovals(): PushPayload[] {
     const payloads: PushPayload[] = [];
     for (const session of this.live.values()) {
-      if (session.transport === 'structured' && session.pendingPermissions().length > 0) {
+      if (session.transport === 'structured') {
+        const pendingList = session.pendingPermissions();
+        if (pendingList.length === 0) continue;
+        const first = pendingList[0];
+        const approvalId = first && first.questions === null ? first.id : undefined;
         payloads.push({
           title: 'PocketAgent — approval needed',
           body: `${session.spec.title} is waiting for your decision.`,
           url: `/#/s/${encodeURIComponent(session.id)}`,
           tag: `approval-${session.id}`,
+          ...(approvalId ? { approvalId } : {}),
         });
       }
     }
@@ -2997,7 +3012,7 @@ export class SessionManager {
     this.scheduleTreeIdle(session.spec.cwd);
 
     const push = this.opts.push;
-    if (!push?.isEnabled()) return;
+    if (!push || (!push.isEnabled() && !push.hasListeners?.())) return;
     if (this.attachedCount(session.id) !== 0) return;
 
     void push
@@ -3024,7 +3039,7 @@ export class SessionManager {
    */
   private onIdleHint(session: PtySession): void {
     const push = this.opts.push;
-    if (!push?.isEnabled()) return;
+    if (!push || (!push.isEnabled() && !push.hasListeners?.())) return;
     if (this.attachedCount(session.id) !== 0) return;
 
     void push

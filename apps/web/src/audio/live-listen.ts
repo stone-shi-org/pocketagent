@@ -2,7 +2,12 @@ import { floatTo16BitPcm, int16ArrayToBase64, resampleLinear } from './pcm.js';
 import { DEFAULT_VAD_OPTIONS, rms, SpeechEndpointer, type VadOptions } from './vad.js';
 import type { RecordedUtterance } from './capture.js';
 import { getVoiceMicDeviceIdPref } from '../agent/voice-prefs.js';
-import { ensureAudioWorkletModule, getSharedAudioContext, unlockAudioContext } from './audio-context.js';
+import {
+  acquireNativeAudioSession,
+  ensureAudioWorkletModule,
+  getSharedAudioContext,
+  unlockAudioContext,
+} from './audio-context.js';
 
 
 /** `live-stt` requires exactly this — see the PA-20 implementation plan's §5.1. */
@@ -87,10 +92,24 @@ export class LiveListenController {
     );
   }
 
+  private releaseNativeAudio: (() => void) | null = null;
+
   async start(): Promise<void> {
     if (!LiveListenController.isSupported()) {
       throw new LiveListenError('Voice capture is not supported in this browser.');
     }
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = acquireNativeAudioSession();
+    try {
+      await this.startCapture();
+    } catch (err) {
+      this.releaseNativeAudio?.();
+      this.releaseNativeAudio = null;
+      throw err;
+    }
+  }
+
+  private async startCapture(): Promise<void> {
     this.chunks = [];
     this.endpointer.reset();
 
@@ -265,6 +284,8 @@ export class LiveListenController {
   }
 
   async stop(): Promise<void> {
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     this.node?.port.close();
     this.node?.disconnect();
     this.silentGain?.disconnect();

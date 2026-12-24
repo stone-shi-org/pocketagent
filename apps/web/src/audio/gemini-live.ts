@@ -8,7 +8,12 @@ import type {
 import { floatTo16BitPcm, int16ArrayToBase64, base64ToInt16Array, int16ToFloat32 } from './pcm.js';
 import { rms } from './vad.js';
 import { SampleBatcher, StreamingResampler, scheduleChunk } from './pcm-stream.js';
-import { ensureAudioWorkletModule, getSharedAudioContext, unlockAudioContext } from './audio-context.js';
+import {
+  acquireNativeAudioSession,
+  ensureAudioWorkletModule,
+  getSharedAudioContext,
+  unlockAudioContext,
+} from './audio-context.js';
 import {
   GEMINI_INPUT_SAMPLE_RATE,
   LiveTurnTracker,
@@ -233,6 +238,7 @@ export class GeminiLiveController {
   /** Messages that must reach Gemini but arrived while reconnecting. */
   private outbox: unknown[] = [];
   private mutedUntilTurnEnd = false;
+  private releaseNativeAudio: (() => void) | null = null;
 
   constructor(private readonly opts: GeminiLiveControllerOptions) {
     this.player = new StreamingPcmPlayer(opts.onSpeaking);
@@ -262,6 +268,8 @@ export class GeminiLiveController {
       throw new GeminiLiveError('Gemini Live needs a browser with microphone and Web Audio support.');
     }
     this.stopping = false;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = acquireNativeAudioSession();
     this.setState('connecting');
     try {
       await this.connect(false);
@@ -296,6 +304,8 @@ export class GeminiLiveController {
     this.clearConnectTimer();
     await this.mic?.stop().catch(() => {});
     this.mic = null;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     this.closeSocket();
     this.player.flush();
     this.opts.onLevel?.(0);

@@ -21,12 +21,13 @@ import type { PushService } from './index.js';
  * payload discipline as every other push: it says "approval needed", never the
  * tool or its arguments, since the push relay sees the timing.
  */
-export function plannerApprovalPayload(chatId: string, title: string): PushPayload {
+export function plannerApprovalPayload(chatId: string, title: string, approvalId?: string): PushPayload {
   return {
     title: 'PocketAgent — approval needed',
     body: `${title} is waiting for your decision.`,
     url: `/#/planner/${encodeURIComponent(chatId)}`,
     tag: `approval-planner-${chatId}`,
+    ...(approvalId ? { approvalId } : {}),
   };
 }
 
@@ -35,7 +36,7 @@ export function wirePlannerApprovalPush(db: Db, plannerChats: PlannerChatService
     if (event.kind !== 'permission_request') return;
     if (!readMcpOwnedWork(db, 'planner_chat', chatId)) return;
     const chat = plannerChats.get(chatId);
-    void push.send(plannerApprovalPayload(chatId, chat?.title ?? 'A Pocket Agent chat')).catch(() => undefined);
+    void push.send(plannerApprovalPayload(chatId, chat?.title ?? 'A Pocket Agent chat', event.id)).catch(() => undefined);
   });
 }
 

@@ -1,7 +1,9 @@
 # Native iOS app: toolchain and workflow
 
-The native iPhone/iPad client is planned for `apps/ios`. It is built and tested on Linux through the `x86sim` MCP
-server; no Mac is involved until release. Everything marked *verified* was run on homesrv on 2026-12-23.
+The native iPhone/iPad client lives in `apps/ios` (`com.shifamily.pocketagent`, iOS 17 / iPadOS 17, universal). It is
+built and tested on Linux through the `x86sim` MCP server during development; Xcode on macOS (`project.yml` +
+`scripts/generate.sh`) handles real-device installs (`FreeDev`, free Personal Team) and releases (`PaidRelease`).
+Everything marked *verified* was run on homesrv on 2026-12-23.
 
 ## Where things run
 
@@ -38,6 +40,10 @@ installed.
 - Swift Testing (`import Testing`, `@Test`) works (*verified*). The "Executed 0 tests" line in the output is
   XCTest's own count; read the `Test session results` summary instead.
 - Give controls an `accessibilityIdentifier`. `snapshot` and `tap` use it, and VoiceOver support comes with it.
+- Bundled resources used by both toolchains (such as `Sources/PocketAgentUI/Resources/BridgeScript.js`) are declared via
+  `resources: [.copy(...)]` in `Package.swift` (loaded via `Bundle.module` under `#if SWIFT_PACKAGE`) and explicitly
+  excluded from the static library / added with `buildPhase: resources` on the app target in `project.yml` (loaded
+  via `Bundle.main` in Xcode builds).
 - Do not commit `.build/` or `xtool/`; both are build output.
 
 A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not visible from the container).
@@ -50,13 +56,99 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
 - Follow the protocol version rules in [sessions.md](sessions.md). A mismatch is a per-host state.
 - The approval invariants in [approvals.md](approvals.md) apply unchanged: no default answer, no timeout, and
   skipped approvals are always disclosed. That includes notification actions and widgets.
+- **Native APNs push & lock-screen actions (PA-337):**
+  - `Resources/PocketAgent-PaidRelease.entitlements` enables `aps-environment` and
+    `com.apple.developer.usernotifications.time-sensitive` on the `PaidRelease` Xcode configuration only;
+    `FreeDev` and `xtool.yml` remain free of paid entitlements.
+  - `PocketAgentAppDelegate` forwards APNs tokens to `RemotePushManager`, which persists the hex token, opaque
+    per-server `serverId` mappings (fetched from `GET /api/push/status` `native.serverId`), and any failed
+    unregister retries in Keychain (never `UserDefaults` or logs), syncing via `POST /api/push/native/{register,unregister}`
+    using the active server's `HttpOnly` session cookie from `WKWebsiteDataStore.default().httpCookieStore`. Logging out,
+    revoking a session, switching servers, or deleting a server unregisters the token (retrying transient failures).
+  - `APPROVAL_CATEGORY` defines `Allow` (`.authenticationRequired`), `Deny` (`[.authenticationRequired, .destructive]`),
+    and `Open` (`.foreground`) for remote approvals carrying an `approvalId`. Approval alerts without an `approvalId`
+    (web-originated local notifications and remote `AskUserQuestion` prompts) use `APPROVAL_OPEN_CATEGORY` (foreground
+    `Open` only) so tapping always brings the app forward instead of silently stalling. After Face ID / Touch ID /
+    passcode authentication, `Allow` / `Deny` submits directly over `URLSession` ONLY when the payload's opaque
+    `serverId` (or local `origin`) matches a saved, non-detaching server; HTTP `404` is treated as `.alreadyResolved`
+    only when server identity matched. Mismatches, unverified payloads, re-auth (`401`/`403`), `AskUserQuestion` (`409`),
+    and missing `approvalId` fall back to deep-linking (gated by `AppLockPolicy`) plus a background notice without
+    dismissing the approval as resolved.
+  - Backend and Hub (`packages/node-kit/src/apns.ts`) support direct HTTP/2 APNs (ES256 JWT cached 50 min from a
+    boot-time `.p8` key) and stateless HTTPS relay forwarding, auto-prune `410 Unregistered` / `BadDeviceToken`, and
+    strip all dynamic alert text (only fixed generic strings + opaque `url`, `hostId`, `sessionId`, `approvalId`, `kind`).
+- **Share Sheet, Widgets, Live Activities & TestFlight (PA-338, `PaidRelease`):**
+  - `project.yml` adds `PocketAgentShareExtension` (`com.shifamily.pocketagent.share`), `PocketAgentWidgetsExtension`
+    (`com.shifamily.pocketagent.widgets`), and the `PocketAgentPaid` distribution target/scheme (`PaidRelease` only).
+    The `PocketAgent` target/scheme (`FreeDev`) and `Package.swift`/`xtool` remain single-target and free of paid
+    entitlements.
+  - App Group `group.com.shifamily.pocketagent` holds only non-secret `ServerProfile` metadata, cached host/vault IDs,
+    counts-only widget snapshots, and queued offline captures (`capture-queue/`, deleted immediately after flush/discard).
+    **Never** store terminal logs, chat transcripts, chat titles, or secrets there. Session cookies are mirrored strictly
+    into Keychain access group `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`
+    (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on `PaidRelease` and cleared on logout or server removal.
+  - `OfflineCaptureQueueStore` synchronizes mutations across the main app and Share Extension with `NSLock` + POSIX
+    `flock` on `capture-queue/queue.lock`, re-reading `queue.json` under the lock on every mutation. Orphaned attachment
+    pruning runs under the same lock with a 300 s grace period and aborts when the index is unreadable/corrupt; corrupt
+    `queue.json` files are quarantined to `queue.corrupt-<epochMs>-<shortUUID>.json` instead of being treated as empty.
+    Interrupted uploads are recovered only after a 180 s stale window so active sibling-process uploads are not stolen.
+    Queued retries preserve `captureID`, `plannerChatID`, and already-uploaded `uploadedAttachmentID`s (clearing stale
+    IDs on `404` / `attachment_not_found`), and connectivity failures (offline, timeout, unreachable host; excluding TLS
+    errors) back off and pause flush without counting toward the 5-attempt cap.
+  - Widgets reuse the existing lightweight counts-only authenticated endpoints `GET /api/agents/summary` (standalone)
+    and `GET /api/hub/agents/summary` (Hub) — zero new summary endpoints, zero drift from the Kanban board.
+  - Live Activities are driven from `apps/web/src/agent/live-activity.ts` (strict no-op outside the native bridge;
+    fixed generic titles `Coding Agent`, `Pocket Agent`, `CI Build`; active CI activities capped at 4) via
+    `AgentPane`, `PlannerChatPane`, `App`, and `DesktopShell`. `LiveActivityManager` stays Swift 6 `Sendable`-safe by
+    confining non-`Sendable` `Activity` handles inside `nonisolated static` helpers and passing only `activityID: String`
+    across tasks. Remote push-to-update adds `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only,
+    refused for external tokens and `/mcp`, never proxied via `/h/<id>/api/push/*`, 12 h TTL, cleared on logout/session
+    revocation; Hub normalizes omitted or `'local'` `hostId` to the default host registry ID) backed by
+    `native_live_activity_tokens` and reusing `NativePushService` (`apns-push-type: liveactivity`, topic
+    `<bundleId>.push-type.liveactivity`, coalescing duplicate consecutive updates). Non-notifying lifecycle transitions
+    (approval requested/resolved → `running`, turn complete/exit even when clients are attached, CI state changes
+    including expiry to `no-build` and `>= 10%` running progress deltas) emit over `PushService.emitLiveActivity` /
+    `subscribeLiveActivities` (separate from `subscribeEvents` alerts) and stream as named `event: live-activity` SSE
+    frames on `GET /api/push/events` parsed by Hub `PushNotificationRelay`. Payloads carry only fixed generic
+    `statusLabel` strings, closed-enum phases, and numeric counts/Unix-epoch-second timestamps.
+  - Required-reason API manifests (`PrivacyInfo.xcprivacy`, declaring `NSPrivacyTracking = false`, `CA92.1` for
+    `UserDefaults`, and `C617.1` for file timestamps) live in `Resources/`, `Extensions/ShareExtension/`, and
+    `Extensions/WidgetExtension/` and are wired into `project.yml` as `buildPhase: resources` only (never bundled by
+    `Package.swift`/`xtool`).
+  - `apps/ios/scripts/archive-testflight.sh` + `Resources/ExportOptions-TestFlight.plist.template` automate repeatable
+    `mbp` `PaidRelease` archive/export (macOS-only guard; never `x86sim dev_ship`; no committed Team IDs or secrets).
+    See `apps/ios/README.md` for the temporary `apps/ios/build/paid-check/` `x86sim dev_build` sanity check that compiles
+    `PAID_RELEASE`-guarded sources and both extensions against the iOS simulator SDK's `ActivityKit`/`WidgetKit` before
+    moving to `mbp` (it checks Swift compilation only, not XcodeGen/`project.yml` wiring, entitlements, or rendering).
+- **Native PencilKit ink latency spike (PA-336):**
+  - `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is
+    guarded with `#if canImport(PencilKit)` (no paid entitlements; `FreeDev` compatible) and `Sources/PocketAgentCore/NativeInk.swift`
+    holds the Foundation-only request validation, export geometry, and W3C `tiltX`/`tiltY` normalization logic.
+  - `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable. `openNativeInkSheet` returns a
+    high-DPI 8-bit sRGB PNG (`data:image/png;base64,...` to match `APP_CSP` `img-src 'self' data:`) plus optional
+    normalized vector stroke JSON over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings stay
+    strictly in memory and are never written to disk; **Cancel** leaves note state untouched. Real-iPad benchmark
+    protocol and unfilled findings/go-no-go template live in `apps/ios/README.md`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
 - `localhost` on the simulator is homesrv, where production listens on 8787. Point the app at a scratch server on
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
-- iOS blocks plain HTTP by default (App Transport Security). An exception for a scratch server belongs in debug
-  builds only.
+- **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
+  `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
+  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
+  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window user activities are
+  held in a latest-wins `DeferredUnlockBuffer` until unlock (with `.prefillServer` still opening the confirmation sheet
+  for unsaved URLs, and the buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized
+  JS↔Swift bridge messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
+  `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off" messages (`notify`,
+  `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`, `setTerminalFocused(false)`) pass
+  through (notification tap routing remains deferred until unlock via `PendingIntentRouter`).
+- iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
+  and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
+  local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and
+  `.local` (mDNS) names — not qualified domains like `.ts.net`, `.lan`, `.home`, `.home.arpa`, or `.internal`, which
+  require `https://` (or an IP / unqualified name / `.local`).
 
 ## What this setup cannot do
 

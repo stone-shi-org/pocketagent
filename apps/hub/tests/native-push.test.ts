@@ -1,0 +1,308 @@
+import crypto from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_IOS_BUNDLE_ID,
+  NativePushRelayEnvelope,
+  type PushPayload,
+} from '@pocketagent/protocol';
+import {
+  APNS_APPROVAL_CATEGORY,
+  NativePushService,
+  type ApnsHttp2Request,
+} from '@pocketagent/node-kit';
+import { HubConfigError, loadHubConfig } from '../src/config.js';
+import { PushNotificationRelay } from '../src/push/relay.js';
+import { createTestHub, HUB_TOKEN, testEncKey, type TestHub } from './helpers.js';
+
+const TOKEN_A = 'aa11bb22'.repeat(8);
+const TOKEN_B = 'cc33dd44'.repeat(8);
+
+function generateP256Pem(): string {
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+}
+
+describe('PA-337: Hub native APNs push registration, auth boundaries, and relay fan-out', () => {
+  let hub: TestHub | undefined;
+
+  afterEach(async () => {
+    await hub?.cleanup();
+    hub = undefined;
+  });
+
+  it('validates POCKETAGENT_HUB_APNS_* config strictly at boot', () => {
+    const baseEnv = {
+      POCKETAGENT_HUB_AUTH_TOKEN: HUB_TOKEN,
+      POCKETAGENT_SETTINGS_ENC_KEY: testEncKey().toString('base64'),
+    };
+    expect(loadHubConfig(baseEnv).apns).toBeNull();
+    expect(
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_RELAY_URL: 'https://relay.example.com/apns',
+      }).apns?.relayUrl,
+    ).toBe('https://relay.example.com/apns');
+
+    expect(() =>
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_KEY_ID: 'ABC1234567',
+      }),
+    ).toThrow(HubConfigError);
+    expect(() =>
+      loadHubConfig({
+        ...baseEnv,
+        POCKETAGENT_HUB_APNS_RELAY_URL: 'http://relay.example.com/apns',
+      }),
+    ).toThrow(HubConfigError);
+  });
+
+  it('enforces Hub cookie auth, CSRF, blocks /h/<id>/api/push/native/* proxying, and cleans up on logout', async () => {
+    const backendHits: string[] = [];
+    const fakeFetch = vi.fn(async (url: string | URL | Request) => {
+      backendHits.push(url.toString());
+      return new Response('should not reach backend', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    hub = await createTestHub({ fetchImpl: fakeFetch });
+    hub.context.registry.create({
+      id: 'dev01',
+      label: 'dev01',
+      baseUrl: 'http://127.0.0.1:9991',
+    });
+    hub.context.registry.bind('dev01', { id: 'c1', token: 'pah_dev01' }, 'b1');
+
+    const payload = {
+      platform: 'ios',
+      deviceToken: TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    };
+
+    // Unauthenticated -> 401
+    expect(
+      (
+        await fetch(`${hub.baseUrl}/api/push/native/register`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+      ).status,
+    ).toBe(401);
+
+    // Cross-origin CSRF -> 403
+    expect(
+      (
+        await fetch(`${hub.baseUrl}/api/push/native/register`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            cookie: hub.cookie,
+            origin: 'https://evil.example.com',
+          },
+          body: JSON.stringify(payload),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Hub MCP token (`phm_`) and operator master token as bearer -> 401
+    const phm = hub.context.mcpTokens.mint('hub-mcp-client', 'client', ['read'], null);
+    for (const bearer of [phm.token, HUB_TOKEN]) {
+      expect(
+        (
+          await fetch(`${hub.baseUrl}/api/push/native/register`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${bearer}`,
+            },
+            body: JSON.stringify(payload),
+          })
+        ).status,
+      ).toBe(401);
+    }
+
+    // Proxied `/h/<hostId>/api/push/native/*` is rejected and NEVER dials the backend
+    for (const p of ['/h/dev01/api/push/native/register', '/h/dev01/api/push/native/unregister']) {
+      const res = await fetch(`${hub.baseUrl}${p}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: hub.cookie },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status, p).toBe(404);
+    }
+    expect(backendHits.filter((u) => u.includes('/api/push/native'))).toHaveLength(0);
+
+    // Valid Hub cookie session -> 200
+    const regRes = await fetch(`${hub.baseUrl}/api/push/native/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: hub.cookie },
+      body: JSON.stringify(payload),
+    });
+    expect(regRes.status).toBe(200);
+    expect(hub.context.nativePush.count()).toBe(1);
+
+    // /api/push/status exposes native count
+    const statusRes = await fetch(`${hub.baseUrl}/api/push/status`, {
+      headers: { cookie: hub.cookie },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusBody = (await statusRes.json()) as {
+      native: { enabled: boolean; mode: string; devices: number; liveActivities: number; serverId: string };
+    };
+    const hubServerId = hub.context.nativePush.getServerId();
+    expect(hubServerId).toMatch(/^[0-9a-f]{32}$/);
+    expect(statusBody.native).toEqual({
+      enabled: false,
+      mode: 'disabled',
+      devices: 1,
+      liveActivities: 0,
+      serverId: hubServerId,
+    });
+    expect(new NativePushService(hub.context.db, null).getServerId()).toBe(hubServerId);
+
+    // Hub logout removes the session's registered APNs device
+    const logoutRes = await fetch(`${hub.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { cookie: hub.cookie },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(hub.context.nativePush.count()).toBe(0);
+  });
+
+  it('fans out PushNotificationRelay events from bound hosts to Hub APNs with rewritten deep links and privacy', async () => {
+    const sentHttp2: ApnsHttp2Request[] = [];
+    hub = await createTestHub({
+      config: {
+        apns: {
+          direct: {
+            keyPath: '/unused-in-test.p8',
+            keyId: 'HUBKEY1234',
+            teamId: 'HUBTEAM567',
+            bundleId: DEFAULT_IOS_BUNDLE_ID,
+          },
+          relayUrl: null,
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+        },
+      },
+      nativePushOptions: {
+        privateKeyPem: generateP256Pem(),
+        apnsHttp2Send: async (req) => {
+          sentHttp2.push(req);
+          return req.path.endsWith(TOKEN_B)
+            ? { status: 410, reason: 'Unregistered' }
+            : { status: 200 };
+        },
+      },
+    });
+
+    hub.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    hub.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: TOKEN_B,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    hub.context.registry.create({ id: 'dev01', label: 'dev01', baseUrl: 'http://127.0.0.1:8801' });
+    hub.context.registry.create({ id: 'mac02', label: 'mac02', baseUrl: 'http://127.0.0.1:8802' });
+    hub.context.registry.bind('mac02', { id: 'c2', token: 'pah_mac02' }, 'b2');
+
+    const fakeFetch = (async (url: string | URL | Request) => {
+      if (url.toString().includes(':8802/api/push/events')) {
+        const stream = new ReadableStream({
+          start(controller) {
+            const payload: PushPayload = {
+              title: 'PocketAgent — approval needed',
+              body: 'cat /etc/passwd && echo secret-token',
+              url: '/#/s/sess-remote-1',
+              tag: 'approval-sess-remote-1',
+              approvalId: 'perm-remote-55',
+            };
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    const relay = new PushNotificationRelay({
+      registry: hub.context.registry,
+      pushService: hub.context.push,
+      fetchImpl: fakeFetch,
+    });
+    await relay.start();
+    await new Promise((r) => setTimeout(r, 120));
+    relay.stop();
+
+    expect(sentHttp2).toHaveLength(2);
+    const body = JSON.parse(sentHttp2[0]!.body) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      kind: 'approval',
+      url: '/#/h/mac02/s/sess-remote-1',
+      serverId: hub.context.nativePush.getServerId(),
+      hostId: 'mac02',
+      sessionId: 'sess-remote-1',
+      approvalId: 'perm-remote-55',
+      aps: {
+        alert: { title: 'Approval needed' },
+        category: APNS_APPROVAL_CATEGORY,
+        'interruption-level': 'time-sensitive',
+      },
+    });
+    expect(sentHttp2[0]!.body).not.toContain('/etc/passwd');
+    expect(sentHttp2[0]!.body).not.toContain('secret-token');
+
+    // TOKEN_B was pruned on 410 Unregistered; TOKEN_A remains.
+    expect(hub.context.nativePush.list().map((d) => d.deviceToken)).toEqual([TOKEN_A]);
+  });
+
+  it('supports stateless relay mode on Hub', async () => {
+    const relayEnvelopes: unknown[] = [];
+    hub = await createTestHub({
+      config: {
+        apns: {
+          direct: null,
+          relayUrl: 'https://relay.example.com/hub-apns',
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+        },
+      },
+      nativePushOptions: {
+        fetchImpl: (async (_url, init) => {
+          relayEnvelopes.push(JSON.parse(String(init?.body ?? '{}')));
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+
+    hub.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: TOKEN_A,
+      environment: 'sandbox',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    const result = await hub.context.push.send(
+      {
+        title: 'PocketAgent — turn complete',
+        body: 'Top-secret prompt summary',
+        url: '/#/h/dev01/s/sess-7',
+        tag: 'dev01-turn-complete-sess-7',
+      },
+      { hostId: 'dev01' },
+    );
+    expect(result).toEqual({ sent: 1, pruned: 0 });
+    expect(relayEnvelopes).toHaveLength(1);
+    expect(() => NativePushRelayEnvelope.parse(relayEnvelopes[0])).not.toThrow();
+    expect(JSON.stringify(relayEnvelopes[0])).not.toContain('Top-secret prompt summary');
+  });
+});

@@ -1,0 +1,926 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_IOS_BUNDLE_ID,
+  MCP_SCOPES,
+  NativePushRegisterBody,
+  NativePushRelayEnvelope,
+  NativePushUnregisterBody,
+  ResolveSessionPermissionRequest,
+  isValidNativePushRelayUrl,
+} from '@pocketagent/protocol';
+import {
+  APNS_APPROVAL_CATEGORY,
+  APNS_APPROVAL_OPEN_CATEGORY,
+  APNS_PRODUCTION_ORIGIN,
+  APNS_SANDBOX_ORIGIN,
+  APNS_TOKEN_REFRESH_MS,
+  ApnsConfigError,
+  ApnsTokenProvider,
+  NativePushService,
+  buildApnsNotification,
+  loadApnsPrivateKeyFromPem,
+  parseApnsEnvConfig,
+  type ApnsHttp2Request,
+} from '@pocketagent/node-kit';
+import type { InternalApiClient } from '../src/mcp-server/internal-api.js';
+import { ConfigError } from '../src/config/index.js';
+import { createTestApp, makeConfig, TEST_TOKEN, type TestApp } from './helpers.js';
+
+const VALID_TOKEN_A = 'A1B2C3D4'.repeat(8); // 64 hex chars (mixed case -> lowercased in DB)
+const VALID_TOKEN_A_LOWER = VALID_TOKEN_A.toLowerCase();
+const VALID_TOKEN_B = 'f0e1d2c3'.repeat(8);
+
+function generateTestApnsKeyPair(): { privatePem: string; publicKey: crypto.KeyObject } {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  });
+  return {
+    privatePem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    publicKey,
+  };
+}
+
+describe('PA-337: native APNs push protocol schemas', () => {
+  it('validates NativePushRegisterBody and NativePushUnregisterBody', () => {
+    expect(
+      NativePushRegisterBody.parse({
+        platform: 'ios',
+        deviceToken: VALID_TOKEN_A,
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }),
+    ).toMatchObject({ platform: 'ios', environment: 'production' });
+
+    expect(
+      NativePushRegisterBody.parse({
+        platform: 'ios',
+        deviceToken: VALID_TOKEN_B,
+        environment: 'sandbox',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+        relayUrl: 'https://relay.example.com/v1/apns',
+      }),
+    ).toMatchObject({ relayUrl: 'https://relay.example.com/v1/apns' });
+
+    // Rejects invalid platform, non-hex/short token, bad bundleId, bad environment.
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'android',
+        deviceToken: VALID_TOKEN_A,
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'ios',
+        deviceToken: 'not-hex-token!',
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'ios',
+        deviceToken: 'deadbeef',
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'ios',
+        deviceToken: VALID_TOKEN_A,
+        environment: 'staging',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      NativePushRegisterBody.safeParse({
+        platform: 'ios',
+        deviceToken: VALID_TOKEN_A,
+        environment: 'production',
+        bundleId: 'com.example/../../evil',
+      }).success,
+    ).toBe(false);
+
+    // Rejects non-https, credentialed, or private/loopback client-supplied relay URLs (SSRF guard).
+    for (const badRelay of [
+      'http://relay.example.com/apns',
+      'https://user:pass@relay.example.com/apns',
+      'https://127.0.0.1/apns',
+      'https://localhost/apns',
+      'https://localhost./apns',
+      'https://localhost../apns',
+      'https://sub.localhost./apns',
+      'https://127.0.0.1./apns',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://10.0.0.5/apns',
+      'https://192.168.1.10/apns',
+      'https://100.64.0.1/apns',
+      'https://[::1]/apns',
+      'https://[0:0:0:0:0:ffff:127.0.0.1]/apns',
+      'https://[fc00::1]/apns',
+      'https://[fe80::1]/apns',
+      'https://relay.local/apns',
+      'https://relay.local./apns',
+      'javascript:alert(1)',
+    ]) {
+      expect(isValidNativePushRelayUrl(badRelay), badRelay).toBe(false);
+      expect(
+        NativePushRegisterBody.safeParse({
+          platform: 'ios',
+          deviceToken: VALID_TOKEN_A,
+          environment: 'production',
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+          relayUrl: badRelay,
+        }).success,
+        badRelay,
+      ).toBe(false);
+    }
+
+    expect(
+      NativePushUnregisterBody.safeParse({ platform: 'ios', deviceToken: VALID_TOKEN_A }).success,
+    ).toBe(true);
+    expect(
+      NativePushUnregisterBody.safeParse({ platform: 'ios', deviceToken: 'xyz' }).success,
+    ).toBe(false);
+
+    expect(ResolveSessionPermissionRequest.safeParse({ decision: 'allow' }).success).toBe(true);
+    expect(ResolveSessionPermissionRequest.safeParse({ decision: 'deny' }).success).toBe(true);
+    expect(ResolveSessionPermissionRequest.safeParse({ decision: 'auto' }).success).toBe(false);
+  });
+});
+
+describe('PA-337: APNs config validation and privacy-preserving payloads', () => {
+  it('parses direct and relay env vars and rejects partial/invalid settings', () => {
+    expect(parseApnsEnvConfig({}, 'POCKETAGENT_APNS_')).toBeNull();
+
+    const direct = parseApnsEnvConfig(
+      {
+        POCKETAGENT_APNS_KEY_PATH: '/run/secrets/AuthKey.p8',
+        POCKETAGENT_APNS_KEY_ID: 'ABC1234567',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM123456',
+      },
+      'POCKETAGENT_APNS_',
+    );
+    expect(direct?.direct?.bundleId).toBe(DEFAULT_IOS_BUNDLE_ID);
+    expect(direct?.relayUrl).toBeNull();
+
+    const relay = parseApnsEnvConfig(
+      { POCKETAGENT_APNS_RELAY_URL: 'https://push.example.com/apns' },
+      'POCKETAGENT_APNS_',
+    );
+    expect(relay?.direct).toBeNull();
+    expect(relay?.relayUrl).toBe('https://push.example.com/apns');
+
+    // Partial direct config fails loudly at boot.
+    expect(() =>
+      makeConfig({ POCKETAGENT_APNS_KEY_ID: 'ABC1234567' }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      parseApnsEnvConfig(
+        {
+          POCKETAGENT_APNS_KEY_PATH: '/tmp/k.p8',
+          POCKETAGENT_APNS_KEY_ID: 'short',
+          POCKETAGENT_APNS_TEAM_ID: 'TEAM123456',
+        },
+        'POCKETAGENT_APNS_',
+      ),
+    ).toThrow(ApnsConfigError);
+    expect(() =>
+      parseApnsEnvConfig(
+        { POCKETAGENT_APNS_RELAY_URL: 'http://insecure.example.com/apns' },
+        'POCKETAGENT_APNS_',
+      ),
+    ).toThrow(ApnsConfigError);
+    expect(() =>
+      parseApnsEnvConfig(
+        { POCKETAGENT_APNS_RELAY_URL: 'https://u:p@relay.example.com/apns' },
+        'POCKETAGENT_APNS_',
+      ),
+    ).toThrow(ApnsConfigError);
+  });
+
+  it('never leaks shell commands, diffs, prompts, passwords, or file paths into APNs payloads', () => {
+    const secrets = [
+      'rm -rf /Users/alice/super-secret-repo',
+      'sk-live-secret-api-key-999999',
+      'diff --git a/src/secrets.ts b/src/secrets.ts',
+      'DATABASE_PASSWORD=hunter2',
+      'Fix prod checkout bug on customer SSN table',
+      '/etc/shadow',
+      'token=leaked',
+      'secret-diary.md',
+    ];
+
+    const approval = buildApnsNotification(
+      {
+        title: `PocketAgent — approval needed: ${secrets[0]}`,
+        body: `Run ${secrets[0]} with ${secrets[1]} (${secrets[2]}) ${secrets[3]}`,
+        url: '/#/s/sess-42',
+        tag: `approval-sess-42-${secrets[5]}`,
+        approvalId: 'perm-99',
+      },
+      { serverId: 'srv_0123456789abcdef' },
+    );
+    expect(approval.kind).toBe('approval');
+    expect(approval.priority).toBe(10);
+    expect(approval.payload.aps.category).toBe(APNS_APPROVAL_CATEGORY);
+    expect(approval.payload.aps['interruption-level']).toBe('time-sensitive');
+    expect(approval.payload.aps.alert.title).toBe('Approval needed');
+    expect(approval.payload.url).toBe('/#/s/sess-42');
+    expect(approval.payload.serverId).toBe('srv_0123456789abcdef');
+    expect(approval.payload.sessionId).toBe('sess-42');
+    expect(approval.payload.approvalId).toBe('perm-99');
+
+    // Approval without `approvalId` (e.g. AskUserQuestion) uses the open-only foreground category,
+    // and non-opaque `serverId` values are stripped so no path/command leaks.
+    const approvalNoId = buildApnsNotification(
+      {
+        title: 'PocketAgent — approval needed',
+        body: secrets[0]!,
+        url: '/#/s/sess-42',
+        tag: 'approval-sess-42',
+      },
+      { serverId: '../etc/passwd' },
+    );
+    expect(approvalNoId.payload.aps.category).toBe(APNS_APPROVAL_OPEN_CATEGORY);
+    expect(approvalNoId.payload.serverId).toBeUndefined();
+
+    const serializedApproval = JSON.stringify(approval);
+    for (const secret of secrets) {
+      expect(serializedApproval).not.toContain(secret);
+    }
+
+    const ciFail = buildApnsNotification(
+      {
+        title: `Build failed · ${secrets[4]}`,
+        body: `feature/secret-branch — ${secrets[3]}`,
+        url: '/#/breakout/notes/v1/secret-diary.md?token=leaked',
+        tag: 'ci-watch-7',
+      },
+      { hostId: 'dev02' },
+    );
+    expect(ciFail.kind).toBe('build-failed');
+    expect(ciFail.payload.aps.alert.title).toBe('Build failed');
+    expect(ciFail.payload.aps.category).toBeUndefined();
+    expect(ciFail.payload.aps['interruption-level']).toBe('active');
+    // Unsafe / non-allowlisted path with query string collapses to '/'.
+    expect(ciFail.payload.url).toBe('/');
+    expect(ciFail.payload.hostId).toBe('dev02');
+    const serializedCi = JSON.stringify(ciFail);
+    for (const secret of secrets) {
+      expect(serializedCi).not.toContain(secret);
+    }
+
+    const turnDone = buildApnsNotification({
+      title: 'PocketAgent — turn complete',
+      body: `${secrets[4]} finished`,
+      url: '/#/h/mac01/s/sess-9',
+      tag: 'turn-complete-sess-9',
+    });
+    expect(turnDone.kind).toBe('turn-complete');
+    expect(turnDone.payload.aps.alert.title).toBe('Turn complete');
+    expect(turnDone.payload.aps['interruption-level']).toBe('active');
+    expect(turnDone.payload.hostId).toBe('mac01');
+    expect(turnDone.payload.sessionId).toBe('sess-9');
+    expect(JSON.stringify(turnDone)).not.toContain(secrets[4]);
+  });
+
+  it('signs valid ES256 (IEEE P1363) APNs JWTs and caches them for 50 minutes', () => {
+    const { privatePem, publicKey } = generateTestApnsKeyPair();
+    const key = loadApnsPrivateKeyFromPem(privatePem);
+    let nowMs = 1_700_000_000_000;
+    const provider = new ApnsTokenProvider('KEYID12345', 'TEAMID6789', key, () => nowMs);
+
+    const jwt1 = provider.getToken();
+    const parts = jwt1.split('.');
+    expect(parts).toHaveLength(3);
+    const header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as {
+      alg: string;
+      kid: string;
+    };
+    const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as {
+      iss: string;
+      iat: number;
+    };
+    expect(header).toEqual({ alg: 'ES256', kid: 'KEYID12345' });
+    expect(claims).toEqual({ iss: 'TEAMID6789', iat: Math.floor(nowMs / 1000) });
+
+    const sig = Buffer.from(parts[2]!, 'base64url');
+    expect(sig.length).toBe(64); // raw IEEE P1363 r || s for P-256
+    const verified = crypto.verify(
+      'sha256',
+      Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      sig,
+    );
+    expect(verified).toBe(true);
+
+    // Cached within 50-minute window.
+    nowMs += APNS_TOKEN_REFRESH_MS - 1_000;
+    expect(provider.getToken()).toBe(jwt1);
+
+    // Rotated once refresh window elapses.
+    nowMs += 2_000;
+    const jwt2 = provider.getToken();
+    expect(jwt2).not.toBe(jwt1);
+  });
+
+  it('rejects non-P-256 keys (e.g. RSA) and missing .p8 files without leaking contents', () => {
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const rsaPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    expect(() => loadApnsPrivateKeyFromPem(rsaPem)).toThrow(ApnsConfigError);
+    expect(() => loadApnsPrivateKeyFromPem('NOT-A-KEY')).toThrow(ApnsConfigError);
+  });
+});
+
+describe('PA-337: server native push routes, auth boundaries, and delivery', () => {
+  let testApp: TestApp | undefined;
+  let tempDir: string | undefined;
+
+  afterEach(async () => {
+    await testApp?.cleanup();
+    testApp = undefined;
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = undefined;
+    }
+  });
+
+  it('enforces auth, CSRF, and principal boundaries and supports CRUD + logout cleanup', async () => {
+    testApp = await createTestApp();
+    const body = {
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'sandbox',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    };
+
+    // Unauthenticated -> 401
+    expect(
+      (await testApp.app.inject({ method: 'POST', url: '/api/push/native/register', payload: body }))
+        .statusCode,
+    ).toBe(401);
+
+    // Cross-origin CSRF -> 403
+    expect(
+      (
+        await testApp.app.inject({
+          method: 'POST',
+          url: '/api/push/native/register',
+          headers: { cookie: testApp.cookie, origin: 'https://evil.example.com' },
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // External bearer classes (`pam_`, `pax_`, `phm_`, master token) -> 401
+    const pam = testApp.context.mcpTokens.mint('mcp-client', [...MCP_SCOPES]);
+    const pax = testApp.context.pageWatchTokens.mint('ext-client');
+    for (const token of [pam.token, pax.token, 'phm_fake_hub_mcp_token', TEST_TOKEN]) {
+      const res = await testApp.app.inject({
+        method: 'POST',
+        url: '/api/push/native/register',
+        headers: { authorization: `Bearer ${token}` },
+        payload: body,
+      });
+      expect(res.statusCode, token.slice(0, 4)).toBe(401);
+    }
+
+    // In-process MCP principal (`InternalApiClient`) -> 403
+    const internalApi = (
+      testApp.context.mcpServer as unknown as { opts: { deps: { api: InternalApiClient } } }
+    ).opts.deps.api;
+    const mcpRes = await internalApi.request(
+      { id: 'mcp-1', label: 'test-mcp', scopes: [...MCP_SCOPES] },
+      'POST',
+      '/api/push/native/register',
+      body,
+    );
+    expect(mcpRes.status).toBe(403);
+
+    // Cookie session -> 200 and normalized lowercase token stored in `native_push_devices`
+    const regRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/register',
+      headers: { cookie: testApp.cookie },
+      payload: body,
+    });
+    expect(regRes.statusCode).toBe(200);
+    expect(regRes.json()).toEqual({ ok: true });
+    expect(testApp.context.nativePush.count()).toBe(1);
+    expect(testApp.context.nativePush.get('ios', VALID_TOKEN_A_LOWER)).toMatchObject({
+      deviceToken: VALID_TOKEN_A_LOWER,
+      environment: 'sandbox',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    // Upsert updates environment and relayUrl
+    const upsertRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/register',
+      headers: { cookie: testApp.cookie },
+      payload: {
+        ...body,
+        environment: 'production',
+        relayUrl: 'https://relay.example.com/push',
+      },
+    });
+    expect(upsertRes.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(1);
+    expect(testApp.context.nativePush.get('ios', VALID_TOKEN_A_LOWER)).toMatchObject({
+      environment: 'production',
+      relayUrl: 'https://relay.example.com/push',
+    });
+
+    // Status exposes native count and mode without leaking token
+    const statusRes = await testApp.app.inject({
+      method: 'GET',
+      url: '/api/push/status',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    const expectedServerId = testApp.context.nativePush.getServerId();
+    expect(expectedServerId).toMatch(/^[0-9a-f]{32}$/);
+    expect(statusRes.json().native).toEqual({
+      enabled: true,
+      mode: 'relay',
+      devices: 1,
+      liveActivities: 0,
+      serverId: expectedServerId,
+    });
+    // Server ID persists across a fresh NativePushService on the same DB.
+    expect(new NativePushService(testApp.db, null).getServerId()).toBe(expectedServerId);
+    expect(statusRes.body).not.toContain(VALID_TOKEN_A_LOWER);
+
+    // Bound Hub `pah_` credential is also allowed on direct server registration
+    const hubCred = testApp.context.hubCredentials.mint('hub-1');
+    const hubReg = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/register',
+      headers: { authorization: `Bearer ${hubCred.token}` },
+      payload: {
+        platform: 'ios',
+        deviceToken: VALID_TOKEN_B,
+        environment: 'production',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+      },
+    });
+    expect(hubReg.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(2);
+
+    // Explicit unregister removes TOKEN_B
+    const unregRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/push/native/unregister',
+      headers: { cookie: testApp.cookie },
+      payload: { platform: 'ios', deviceToken: VALID_TOKEN_B },
+    });
+    expect(unregRes.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(1);
+
+    // Logging out the cookie session automatically removes its registered device (TOKEN_A)
+    const logoutRes = await testApp.app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(logoutRes.statusCode).toBe(200);
+    expect(testApp.context.nativePush.count()).toBe(0);
+  });
+
+  it('delivers direct APNs over stubbed HTTP/2 with JWT, headers, and prunes 410 / BadDeviceToken', async () => {
+    const { privatePem } = generateTestApnsKeyPair();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-apns-test-'));
+    const keyPath = path.join(tempDir, 'AuthKey_TEST123456.p8');
+    fs.writeFileSync(keyPath, privatePem, { mode: 0o600 });
+
+    const requests: ApnsHttp2Request[] = [];
+    const sendStub = vi.fn(async (req: ApnsHttp2Request) => {
+      requests.push(req);
+      if (req.path.endsWith(VALID_TOKEN_A_LOWER)) {
+        return { status: 410, reason: 'Unregistered' };
+      }
+      if (req.path.endsWith(VALID_TOKEN_B)) {
+        return { status: 400, reason: 'BadDeviceToken' };
+      }
+      return { status: 200 };
+    });
+
+    testApp = await createTestApp(
+      {
+        POCKETAGENT_APNS_KEY_PATH: keyPath,
+        POCKETAGENT_APNS_KEY_ID: 'TEST123456',
+        POCKETAGENT_APNS_TEAM_ID: 'TEAM654321',
+        POCKETAGENT_APNS_BUNDLE_ID: DEFAULT_IOS_BUNDLE_ID,
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { apnsHttp2Send: sendStub } },
+    );
+
+    const tokenC = '0123456789abcdef'.repeat(4);
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'sandbox',
+      bundleId: 'com.spoofed.other', // Direct mode must pin operator's `apns-topic`.
+    });
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_B,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: tokenC,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    const result = await testApp.context.push.send({
+      title: 'PocketAgent — approval needed',
+      body: 'Secret session title with sudo rm -rf /',
+      url: '/#/s/sess-1',
+      tag: 'approval-sess-1',
+      approvalId: 'req-77',
+    });
+
+    expect(result).toEqual({ sent: 1, pruned: 2 });
+    expect(requests).toHaveLength(3);
+
+    const sandboxReq = requests.find((r) => r.path === `/3/device/${VALID_TOKEN_A_LOWER}`)!;
+    expect(sandboxReq.origin).toBe(APNS_SANDBOX_ORIGIN);
+    expect(sandboxReq.headers['apns-topic']).toBe(DEFAULT_IOS_BUNDLE_ID);
+    expect(sandboxReq.headers['apns-push-type']).toBe('alert');
+    expect(sandboxReq.headers['apns-priority']).toBe('10');
+    expect(sandboxReq.headers.authorization).toMatch(/^bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    expect(sandboxReq.body).not.toContain('sudo rm -rf');
+
+    const prodReq = requests.find((r) => r.path === `/3/device/${tokenC}`)!;
+    expect(prodReq.origin).toBe(APNS_PRODUCTION_ORIGIN);
+    const parsedBody = JSON.parse(prodReq.body) as Record<string, unknown>;
+    expect(parsedBody).toMatchObject({
+      kind: 'approval',
+      url: '/#/s/sess-1',
+      serverId: testApp.context.nativePush.getServerId(),
+      sessionId: 'sess-1',
+      approvalId: 'req-77',
+      aps: {
+        category: APNS_APPROVAL_CATEGORY,
+        'interruption-level': 'time-sensitive',
+      },
+    });
+
+    // Only tokenC survives pruning.
+    expect(testApp.context.nativePush.list().map((d) => d.deviceToken)).toEqual([tokenC]);
+
+    // APNs key path/secrets are never exposed in GET /api/settings.
+    const settingsRes = await testApp.app.inject({
+      method: 'GET',
+      url: '/api/settings',
+      headers: { cookie: testApp.cookie },
+    });
+    expect(settingsRes.statusCode).toBe(200);
+    expect(settingsRes.body).not.toContain('AuthKey_TEST123456');
+    expect(settingsRes.body).not.toContain('TEAM654321');
+    expect(settingsRes.body).not.toContain(privatePem.slice(0, 30));
+  });
+
+  it('forwards minimal envelopes in relay mode and keeps tokens on transient 5xx', async () => {
+    const relayCalls: { url: string; body: unknown }[] = [];
+    const relayFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      relayCalls.push({ url: url.toString(), body: parsed });
+      if (parsed.deviceToken === VALID_TOKEN_A_LOWER) {
+        return new Response(JSON.stringify({ reason: 'Unregistered' }), { status: 410 });
+      }
+      return new Response(JSON.stringify({ reason: 'InternalServerError' }), { status: 500 });
+    }) as unknown as typeof fetch;
+
+    testApp = await createTestApp(
+      { POCKETAGENT_APNS_RELAY_URL: 'https://relay.pocketagent.example/v1/apns' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: relayFetch } },
+    );
+
+    expect(testApp.context.nativePush.mode()).toBe('relay');
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_B,
+      environment: 'sandbox',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+
+    const result = await testApp.context.push.send({
+      title: 'Build failed · secret-repo',
+      body: 'branch with private prompt',
+      url: '/#/s/sess-2',
+      tag: 'ci-9',
+    });
+    expect(result).toEqual({ sent: 0, pruned: 1 });
+    expect(relayCalls).toHaveLength(2);
+    for (const call of relayCalls) {
+      expect(call.url).toBe('https://relay.pocketagent.example/v1/apns');
+      const parsed = NativePushRelayEnvelope.parse(call.body);
+      expect(parsed.serverId).toBe(testApp.context.nativePush.getServerId());
+      expect(parsed.payload.serverId).toBe(testApp.context.nativePush.getServerId());
+      expect(JSON.stringify(call.body)).not.toContain('secret-repo');
+      expect(JSON.stringify(call.body)).not.toContain('private prompt');
+    }
+    // 410 pruned, 500 kept.
+    expect(testApp.context.nativePush.list().map((d) => d.deviceToken)).toEqual([VALID_TOKEN_B]);
+  });
+
+  it('resolves pending structured session permissions over HTTP and rejects MCP / AskUserQuestion', async () => {
+    testApp = await createTestApp();
+    const session = await testApp.context.sessions.create({
+      agent: 'claude',
+      cwd: testApp.projectDir,
+      cols: 0,
+      rows: 0,
+      transport: 'structured',
+      title: 'Approval HTTP test',
+    });
+
+    let resolvedDecision: unknown = null;
+    (session as unknown as { pending: Map<string, unknown> }).pending.set('perm-1', {
+      event: {
+        kind: 'permission_request',
+        id: 'perm-1',
+        toolName: 'Bash',
+        displayName: 'Bash',
+        filePath: null,
+        reason: null,
+        description: 'echo hi',
+        canAllowForSession: true,
+        questions: null,
+      },
+      resolve: (val: unknown) => {
+        resolvedDecision = val;
+      },
+    });
+    (session as unknown as { pending: Map<string, unknown> }).pending.set('perm-q', {
+      event: {
+        kind: 'permission_request',
+        id: 'perm-q',
+        toolName: 'AskUserQuestion',
+        displayName: null,
+        filePath: null,
+        reason: null,
+        description: 'Pick one',
+        canAllowForSession: false,
+        questions: [{ question: 'Pick?', header: 'Q', options: [{ label: 'A', description: 'a' }], multiSelect: false }],
+      },
+      resolve: () => {},
+    });
+
+    // MCP principal cannot resolve permissions -> 403
+    const internalApi = (
+      testApp.context.mcpServer as unknown as { opts: { deps: { api: InternalApiClient } } }
+    ).opts.deps.api;
+    const mcpDeny = await internalApi.request(
+      { id: 'mcp-1', label: 'test-mcp', scopes: [...MCP_SCOPES] },
+      'POST',
+      `/api/sessions/${session.id}/permissions/perm-1`,
+      { decision: 'allow' },
+    );
+    expect(mcpDeny.status).toBe(403);
+    expect(resolvedDecision).toBeNull();
+
+    // AskUserQuestion returns 409 so client opens in-app UI
+    const qRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/permissions/perm-q`,
+      headers: { cookie: testApp.cookie },
+      payload: { decision: 'allow' },
+    });
+    expect(qRes.statusCode).toBe(409);
+
+    // Cookie session resolves perm-1
+    const okRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/permissions/perm-1`,
+      headers: { cookie: testApp.cookie },
+      payload: { decision: 'allow' },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(resolvedDecision).not.toBeNull();
+
+    // Second resolve returns 404 (no longer pending)
+    const againRes = await testApp.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/permissions/perm-1`,
+      headers: { cookie: testApp.cookie },
+      payload: { decision: 'deny' },
+    });
+    expect(againRes.statusCode).toBe(404);
+  });
+
+  it('hardens client-supplied relayUrl at send time (DNS resolution, private IPs, redirects) while preserving operator env relay behavior', async () => {
+    const blockedAddresses = [
+      '127.0.0.1',
+      '10.0.0.5',
+      '169.254.169.254',
+      '100.64.0.1',
+      '172.16.0.1',
+      '192.168.1.2',
+      'fc00::1',
+      'fe80::1',
+      '::1',
+      '::ffff:127.0.0.1',
+    ];
+    for (const addr of blockedAddresses) {
+      const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+      const dnsSpy = vi.fn(async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: addr, family: addr.includes(':') ? 6 : 4 },
+      ]);
+      const app = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { nativePushOptions: { fetchImpl: fetchSpy, dnsLookup: dnsSpy } },
+      );
+      try {
+        app.context.nativePush.register({
+          platform: 'ios',
+          deviceToken: VALID_TOKEN_A,
+          environment: 'production',
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+          relayUrl: 'https://relay.example.com/apns',
+        });
+        const res = await app.context.push.send({
+          title: 'PocketAgent — turn complete',
+          body: 'done',
+          url: '/#/s/1',
+          tag: 'turn-complete-1',
+        });
+        expect(res, addr).toEqual({ sent: 0, pruned: 0 });
+        expect(fetchSpy, addr).not.toHaveBeenCalled();
+        expect(dnsSpy, addr).toHaveBeenCalledWith('relay.example.com', { all: true, verbatim: true });
+        expect(app.context.nativePush.count(), addr).toBe(1);
+      } finally {
+        await app.cleanup();
+      }
+    }
+
+    // Trailing-dot hostname persisted in DB is also refused at send time.
+    const trailingFetch = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    const trailingDns = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    testApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: trailingFetch, dnsLookup: trailingDns } },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+      relayUrl: 'https://localhost./apns',
+    });
+    expect(
+      await testApp.context.push.send({ title: 'T', body: 'B', url: '/' }),
+    ).toEqual({ sent: 0, pruned: 0 });
+    expect(trailingFetch).not.toHaveBeenCalled();
+    expect(trailingDns).not.toHaveBeenCalled();
+
+    // Public IP resolution succeeds and passes `redirect: 'error'`; 302 redirects are refused.
+    const seenInits: (RequestInit | undefined)[] = [];
+    const okThenRedirectFetch = vi
+      .fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        seenInits.push(init);
+        if (seenInits.length === 1) return new Response('{}', { status: 200 });
+        return new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/evil' } });
+      }) as unknown as typeof fetch;
+    await testApp.cleanup();
+    testApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        nativePushOptions: {
+          fetchImpl: okThenRedirectFetch,
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        },
+      },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+      relayUrl: 'https://relay.example.com/apns',
+    });
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 1, pruned: 0 });
+    expect(seenInits[0]?.redirect).toBe('error');
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 0, pruned: 0 });
+    expect(seenInits[1]?.redirect).toBe('error');
+    expect(testApp.context.nativePush.count()).toBe(1);
+
+    // Operator-configured POCKETAGENT_APNS_RELAY_URL keeps private-network reachability (no DNS block),
+    // while still refusing redirects.
+    const opInits: (RequestInit | undefined)[] = [];
+    const opDns = vi.fn(async () => [{ address: '10.0.0.99', family: 4 }]);
+    const opFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      opInits.push(init);
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    await testApp.cleanup();
+    testApp = await createTestApp(
+      { POCKETAGENT_APNS_RELAY_URL: 'https://internal-relay.local/apns' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: opFetch, dnsLookup: opDns } },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 1, pruned: 0 });
+    expect(opDns).not.toHaveBeenCalled();
+    expect(opInits[0]?.redirect).toBe('error');
+  });
+
+  it('throws ApnsConfigError when POCKETAGENT_APNS_KEY_PATH points to a missing file', () => {
+    const fakeDb = { prepare: () => ({ run: () => ({ changes: 0 }), get: () => undefined, all: () => [] }) };
+    expect(
+      () =>
+        new NativePushService(fakeDb, {
+          direct: {
+            keyPath: '/nonexistent/path/AuthKey.p8',
+            keyId: 'TEST123456',
+            teamId: 'TEAM654321',
+            bundleId: DEFAULT_IOS_BUNDLE_ID,
+          },
+          relayUrl: null,
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+        }),
+    ).toThrow(ApnsConfigError);
+  });
+});
