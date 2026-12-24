@@ -9,13 +9,166 @@ final class AppLockPolicyTests: XCTestCase {
         }
     }
 
-    func testBlocksInteractiveEventsAndDefersPendingIntentWhenLocked() {
+    func testDefersLaunchLinksAndDeniesImmediateInteractiveEventsWhenLocked() {
+        let deferred: Set<AppLockGatedEvent> = [.deepLink, .userActivity, .pendingIntent]
         for event in AppLockGatedEvent.allCases {
-            XCTAssertFalse(AppLockPolicy.allows(event, isLocked: true), "Expected \(event) blocked when locked")
-            if event == .pendingIntent {
-                XCTAssertEqual(AppLockPolicy.evaluate(event, isLocked: true), .deferUntilUnlocked)
+            XCTAssertFalse(AppLockPolicy.allows(event, isLocked: true), "Expected \(event) not immediately allowed when locked")
+            if deferred.contains(event) {
+                XCTAssertEqual(AppLockPolicy.evaluate(event, isLocked: true), .deferUntilUnlocked, "Expected \(event) deferred when locked")
             } else {
-                XCTAssertEqual(AppLockPolicy.evaluate(event, isLocked: true), .deny)
+                XCTAssertEqual(AppLockPolicy.evaluate(event, isLocked: true), .deny, "Expected \(event) denied when locked")
+            }
+        }
+    }
+
+    func testPerDeepLinkEvaluationWhileLockedAndUnlocked() {
+        let route = PocketAgentDeepLink.openRoute(rawRoute: "#/s/abc", hostID: "dev01")
+        let quick = PocketAgentDeepLink.quickAction(.openAgents, hostID: nil)
+        let prefill = PocketAgentDeepLink.prefillServer(urlString: "https://hub.example.com", name: "Hub")
+        let switcher = PocketAgentDeepLink.openSwitcher
+
+        for link in [route, quick, prefill, switcher] {
+            XCTAssertEqual(AppLockPolicy.evaluate(deepLink: link, isLocked: false), .allow)
+            XCTAssertTrue(AppLockPolicy.allows(deepLink: link, isLocked: false))
+        }
+
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: route, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: quick, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: prefill, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: switcher, isLocked: true), .deny)
+    }
+
+    func testDeferredUnlockBufferDefersAndDrainsOnUnlock() {
+        var buffer = DeferredUnlockBuffer()
+        XCTAssertEqual(DeferredUnlockBuffer.capacity, 1)
+        XCTAssertNil(buffer.pending)
+
+        let widgetLink = PocketAgentDeepLink.quickAction(.quickCapture, hostID: nil)
+        // Unlocked events return `.allow` without buffering.
+        XCTAssertEqual(buffer.enqueue(.deepLink(widgetLink), isLocked: false), .allow)
+        XCTAssertNil(buffer.pending)
+
+        // Locked events are stored and stay unavailable until unlocked.
+        XCTAssertEqual(buffer.enqueue(.deepLink(widgetLink), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.pending, .deepLink(widgetLink))
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+        XCTAssertEqual(buffer.pending, .deepLink(widgetLink))
+
+        // Unlock pops the deferred event once and clears the slot.
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(widgetLink))
+        XCTAssertNil(buffer.pending)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: false))
+    }
+
+    func testDeferredUnlockBufferLatestWinsAndIgnoresDeniedLinks() {
+        var buffer = DeferredUnlockBuffer()
+        let first = PocketAgentDeepLink.quickAction(.openAgents, hostID: nil)
+        let second = PocketAgentDeepLink.openRoute(rawRoute: "#/s/live-1", hostID: "h1")
+        let activity = WindowLaunchRequest(urlString: "https://hub.example.com/#/breakout/ink/nb1", isBreakout: true)
+
+        XCTAssertEqual(buffer.enqueue(.deepLink(first), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.enqueue(.deepLink(second), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.pending, .deepLink(second))
+
+        // Denied `.openSwitcher` must not overwrite a valid deferred event.
+        XCTAssertEqual(buffer.enqueue(.deepLink(.openSwitcher), isLocked: true), .deny)
+        XCTAssertEqual(buffer.pending, .deepLink(second))
+
+        // Later window user activity supersedes earlier deep link (latest wins).
+        XCTAssertEqual(buffer.enqueue(.userActivity(activity), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.pending, .userActivity(activity))
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .userActivity(activity))
+    }
+
+    func testDeferredUnlockBufferPreservesPrefillWithoutAutoConnectAndClearsOnRelockOrDisable() {
+        var buffer = DeferredUnlockBuffer()
+        let unsaved = PocketAgentDeepLink.prefillServer(urlString: "https://new-hub.example.com", name: "New")
+
+        XCTAssertEqual(buffer.enqueue(.deepLink(unsaved), isLocked: true), .deferUntilUnlocked)
+        // Re-locking, backgrounding, or disabling App Lock clears pending stale events.
+        buffer.clear()
+        XCTAssertNil(buffer.pending)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: false))
+
+        // When unlocked in the same session, `.prefillServer` is returned intact so
+        // RootShellView opens the Add Server confirmation sheet rather than auto-connecting.
+        XCTAssertEqual(buffer.enqueue(.deepLink(unsaved), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(unsaved))
+    }
+
+    func testPerBridgeMessageGatingCoversEveryBridgeMessageKind() {
+        let syncReq = LiveActivitySyncRequest(
+            activityKind: .agent,
+            targetID: "sess-1",
+            displayTitle: "Agent",
+            deepLinkHash: "#/s/sess-1",
+            phase: .running
+        )
+        let endReq = LiveActivityEndRequest(
+            activityKind: .agent,
+            targetID: "sess-1",
+            phase: .completed,
+            immediate: true
+        )
+        let notifyPayload = NativeNotificationPayload(
+            title: "Approval needed",
+            body: "Review pending action",
+            url: "#/s/sess-1",
+            tag: "ap-1",
+            kind: .approval
+        )
+        let inkReq = NativeInkRequest(requestId: "req-1")
+
+        // Explicit locked-state expectations for every BridgeMessageKind (including
+        // both boolean directions for state-toggle messages).
+        let cases: [(kind: BridgeMessageKind, message: BridgeMessage, expectedWhenLocked: AppLockAction)] = [
+            (.setAudioActive, .setAudioActive(true), .deny),
+            (.setAudioActive, .setAudioActive(false), .allow),
+            (.setTerminalFocused, .setTerminalFocused(true), .deny),
+            (.setTerminalFocused, .setTerminalFocused(false), .allow),
+            (.notify, .notify(notifyPayload), .allow),
+            (.setAuthenticated, .setAuthenticated(true), .allow),
+            (.setAuthenticated, .setAuthenticated(false), .allow),
+            (.syncLiveActivity, .syncLiveActivity(syncReq), .allow),
+            (.endLiveActivity, .endLiveActivity(endReq), .allow),
+            (.openWindow, .openWindow(hashOrUrl: "#/breakout/notes/n1"), .deny),
+            (.openServerSwitcher, .openServerSwitcher, .deny),
+            (.openNativeInkSheet, .openNativeInkSheet(inkReq), .deny),
+        ]
+
+        // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
+        // classifying it in this test.
+        XCTAssertEqual(
+            Set(cases.map(\.kind)),
+            Set(BridgeMessageKind.allCases),
+            "Every BridgeMessageKind must be classified in AppLockPolicyTests"
+        )
+
+        for entry in cases {
+            XCTAssertEqual(entry.message.kind, entry.kind)
+            XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: entry.message, isLocked: false), .allow)
+            XCTAssertTrue(AppLockPolicy.allows(bridgeMessage: entry.message, isLocked: false))
+
+            XCTAssertEqual(
+                AppLockPolicy.evaluate(bridgeMessage: entry.message, isLocked: true),
+                entry.expectedWhenLocked,
+                "Unexpected locked disposition for \(entry.message)"
+            )
+            XCTAssertEqual(
+                AppLockPolicy.allows(bridgeMessage: entry.message, isLocked: true),
+                entry.expectedWhenLocked == .allow
+            )
+
+            // Compile-time exhaustiveness guard over BridgeMessage (no `default:`).
+            switch entry.message {
+            case .setAudioActive(let active):
+                XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
+            case .setTerminalFocused(let focused):
+                XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity:
+                XCTAssertEqual(entry.expectedWhenLocked, .allow)
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet:
+                XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
     }

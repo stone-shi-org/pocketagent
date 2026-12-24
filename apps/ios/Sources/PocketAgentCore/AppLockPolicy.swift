@@ -37,6 +37,57 @@ public struct AppLockState: Equatable, Sendable {
     }
 }
 
+/// A launch/navigation event received via `onOpenURL` or `onContinueUserActivity`
+/// while App Lock was active, held until the user unlocks.
+public enum DeferredUnlockEvent: Equatable, Sendable {
+    case deepLink(PocketAgentDeepLink)
+    case userActivity(WindowLaunchRequest)
+}
+
+/// Bounded (capacity 1, latest-wins) holder for `DeferredUnlockEvent`s.
+///
+/// Storing only the most recent deferrable event prevents unbounded growth
+/// while locked and avoids replaying a stale chain of navigations after unlock.
+/// Denied events (such as `pocketagent://switch`) do not overwrite a valid
+/// previously deferred event.
+public struct DeferredUnlockBuffer: Equatable, Sendable {
+    public static let capacity = 1
+
+    public private(set) var pending: DeferredUnlockEvent?
+
+    public init(pending: DeferredUnlockEvent? = nil) {
+        self.pending = pending
+    }
+
+    @discardableResult
+    public mutating func enqueue(_ event: DeferredUnlockEvent, isLocked: Bool) -> AppLockAction {
+        let action: AppLockAction
+        switch event {
+        case .deepLink(let link):
+            action = AppLockPolicy.evaluate(deepLink: link, isLocked: isLocked)
+        case .userActivity:
+            action = AppLockPolicy.evaluate(.userActivity, isLocked: isLocked)
+        }
+        switch action {
+        case .deferUntilUnlocked:
+            pending = event
+        case .allow, .deny:
+            break
+        }
+        return action
+    }
+
+    public mutating func takeIfUnlocked(isLocked: Bool) -> DeferredUnlockEvent? {
+        guard !isLocked, let event = pending else { return nil }
+        pending = nil
+        return event
+    }
+
+    public mutating func clear() {
+        pending = nil
+    }
+}
+
 /// Pure, Foundation-only App Lock gating rules shared across `PocketAgentUI`
 /// and unit-tested directly in `PocketAgentCoreTests`.
 public enum AppLockPolicy {
@@ -45,21 +96,21 @@ public enum AppLockPolicy {
         evaluate(event, isLocked: isLocked) == .allow
     }
 
-    /// Classifies how an event should be handled while locked vs unlocked.
+    /// Classifies how a coarse event should be handled while locked vs unlocked.
     ///
-    /// Deep links (`onOpenURL`), user activities, hardware key commands, JS bridge
-    /// actions, UIKit/SwiftUI modal presentations, external navigations, media
-    /// capture prompts, and new-window requests are all denied while locked.
-    /// `pendingIntent` (AppIntents / notification taps queued in `PendingIntentRouter`)
-    /// is deferred without consuming or executing until the user unlocks.
+    /// Deep links (`onOpenURL`), window user activities (`onContinueUserActivity`),
+    /// and queued intents (`PendingIntentRouter`) are deferred until the user
+    /// unlocks so widget/Live Activity taps and notifications are not lost while
+    /// executing nothing under the lock. Hardware key commands, unclassified
+    /// bridge actions (use `evaluate(bridgeMessage:isLocked:)` for per-type gating),
+    /// modal presentations, external navigations, media capture prompts, and
+    /// new-window requests are denied while locked.
     public static func evaluate(_ event: AppLockGatedEvent, isLocked: Bool) -> AppLockAction {
         guard isLocked else { return .allow }
         switch event {
-        case .pendingIntent:
+        case .deepLink, .userActivity, .pendingIntent:
             return .deferUntilUnlocked
-        case .deepLink,
-             .userActivity,
-             .keyCommand,
+        case .keyCommand,
              .bridgeAction,
              .modalPresentation,
              .externalNavigation,
@@ -67,6 +118,69 @@ public enum AppLockPolicy {
              .windowCreation:
             return .deny
         }
+    }
+
+    /// Per-deep-link gating rule.
+    ///
+    /// While locked, `.openRoute`, `.quickAction`, and `.prefillServer` are
+    /// deferred until unlock (nothing is shown or executed while locked, and
+    /// `.prefillServer` still only opens the confirmation sheet for unsaved URLs
+    /// after unlock — never auto-connecting). `.openSwitcher` is denied while
+    /// locked so an external link cannot queue popping the Server Switcher.
+    public static func evaluate(
+        deepLink: PocketAgentDeepLink,
+        isLocked: Bool
+    ) -> AppLockAction {
+        guard isLocked else { return .allow }
+        switch deepLink {
+        case .openRoute, .quickAction, .prefillServer:
+            return .deferUntilUnlocked
+        case .openSwitcher:
+            return .deny
+        }
+    }
+
+    public static func allows(
+        deepLink: PocketAgentDeepLink,
+        isLocked: Bool
+    ) -> Bool {
+        evaluate(deepLink: deepLink, isLocked: isLocked) == .allow
+    }
+
+    /// Per-message gating rule for origin-authorized JS<->Swift bridge messages.
+    ///
+    /// Exhaustive over `BridgeMessage` (no `default:`) so adding a new message
+    /// requires an explicit classification. Messages that open UI or start
+    /// capture are denied while locked; non-UI state/lifecycle updates and "off"
+    /// messages pass through because the app locks on background and the web
+    /// client does not resend one-shot transitions.
+    public static func evaluate(
+        bridgeMessage: BridgeMessage,
+        isLocked: Bool
+    ) -> AppLockAction {
+        guard isLocked else { return .allow }
+        switch bridgeMessage {
+        case .setAudioActive(let active):
+            return active ? .deny : .allow
+        case .setTerminalFocused(let focused):
+            return focused ? .deny : .allow
+        case .notify,
+             .setAuthenticated,
+             .syncLiveActivity,
+             .endLiveActivity:
+            return .allow
+        case .openWindow,
+             .openServerSwitcher,
+             .openNativeInkSheet:
+            return .deny
+        }
+    }
+
+    public static func allows(
+        bridgeMessage: BridgeMessage,
+        isLocked: Bool
+    ) -> Bool {
+        evaluate(bridgeMessage: bridgeMessage, isLocked: isLocked) == .allow
     }
 
     /// Both enabling and disabling App Lock require device-owner authentication

@@ -134,6 +134,16 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
 - `localhost` on the simulator is homesrv, where production listens on 8787. Point the app at a scratch server on
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
+- **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
+  `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
+  authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
+  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window user activities are
+  held in a latest-wins `DeferredUnlockBuffer` until unlock (with `.prefillServer` still opening the confirmation sheet
+  for unsaved URLs, and the buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized
+  JS↔Swift bridge messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
+  `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off" messages (`notify`,
+  `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`, `setTerminalFocused(false)`) pass
+  through (notification tap routing remains deferred until unlock via `PendingIntentRouter`).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

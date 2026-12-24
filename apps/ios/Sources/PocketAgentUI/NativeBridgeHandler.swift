@@ -36,7 +36,6 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         guard message.name == BridgeMessageDecoder.handlerName else { return }
-        guard AppLockPolicy.allows(.bridgeAction, isLocked: isLockedProvider()) else { return }
 
         let frame = BridgeFrameContext(
             securityOriginScheme: message.frameInfo.securityOrigin.protocol,
@@ -55,6 +54,9 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 frame: frame,
                 originGuard: guardObj
             )
+            guard AppLockPolicy.allows(bridgeMessage: decoded, isLocked: isLockedProvider()) else {
+                return
+            }
             onMessage(decoded)
         } catch {
             // Silently drop unauthorized, subframe, or malformed bridge messages

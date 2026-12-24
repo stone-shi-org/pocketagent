@@ -492,7 +492,7 @@ public final class PocketWebViewController: UIViewController {
     }
 
     private func handleBridgeMessage(_ message: BridgeMessage) {
-        guard AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked) else { return }
+        guard AppLockPolicy.allows(bridgeMessage: message, isLocked: isCurrentlyLocked) else { return }
         switch message {
         case .setAudioActive(let active):
             AudioSessionManager.shared.setActive(active, for: audioSessionInstanceID)

@@ -92,6 +92,22 @@ public struct NativeNotificationPayload: Codable, Equatable, Hashable, Sendable 
     }
 }
 
+/// Exhaustive wire message identifiers matching `BridgeMessage` and `BridgeMessageDecoder`.
+///
+/// Kept paired with `BridgeMessage.kind` and `BridgeMessageDecoder.decode` so
+/// adding a new bridge message forces updating `AppLockPolicy` and its tests.
+public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case setAudioActive
+    case notify
+    case openWindow
+    case setTerminalFocused
+    case openServerSwitcher
+    case setAuthenticated
+    case openNativeInkSheet
+    case syncLiveActivity
+    case endLiveActivity
+}
+
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
 public enum BridgeMessage: Equatable, Sendable {
     case setAudioActive(Bool)
@@ -103,6 +119,20 @@ public enum BridgeMessage: Equatable, Sendable {
     case openNativeInkSheet(NativeInkRequest)
     case syncLiveActivity(LiveActivitySyncRequest)
     case endLiveActivity(LiveActivityEndRequest)
+
+    public var kind: BridgeMessageKind {
+        switch self {
+        case .setAudioActive: return .setAudioActive
+        case .notify: return .notify
+        case .openWindow: return .openWindow
+        case .setTerminalFocused: return .setTerminalFocused
+        case .openServerSwitcher: return .openServerSwitcher
+        case .setAuthenticated: return .setAuthenticated
+        case .openNativeInkSheet: return .openNativeInkSheet
+        case .syncLiveActivity: return .syncLiveActivity
+        case .endLiveActivity: return .endLiveActivity
+        }
+    }
 }
 
 public enum BridgeMessageError: Error, Equatable, Sendable {
@@ -319,23 +349,27 @@ public enum BridgeMessageDecoder {
             throw BridgeMessageError.invalidJSON
         }
 
-        switch envelope.type {
-        case "setAudioActive":
+        guard let messageKind = BridgeMessageKind(rawValue: envelope.type) else {
+            throw BridgeMessageError.unknownMessageType(envelope.type)
+        }
+
+        switch messageKind {
+        case .setAudioActive:
             let payload: SetAudioActiveEnvelope = try decodeTyped(SetAudioActiveEnvelope.self, from: data, fallbackField: "active")
             return .setAudioActive(payload.active)
 
-        case "setTerminalFocused":
+        case .setTerminalFocused:
             let payload: SetTerminalFocusedEnvelope = try decodeTyped(SetTerminalFocusedEnvelope.self, from: data, fallbackField: "focused")
             return .setTerminalFocused(payload.focused)
 
-        case "setAuthenticated":
+        case .setAuthenticated:
             let payload: SetAuthenticatedEnvelope = try decodeTyped(SetAuthenticatedEnvelope.self, from: data, fallbackField: "authenticated")
             return .setAuthenticated(payload.authenticated)
 
-        case "openServerSwitcher":
+        case .openServerSwitcher:
             return .openServerSwitcher
 
-        case "syncLiveActivity":
+        case .syncLiveActivity:
             let payload: SyncLiveActivityEnvelope = try decodeTyped(
                 SyncLiveActivityEnvelope.self,
                 from: data,
@@ -374,7 +408,7 @@ public enum BridgeMessageDecoder {
                 startedAtEpochSec: payload.startedAtEpochSec
             ))
 
-        case "endLiveActivity":
+        case .endLiveActivity:
             let payload: EndLiveActivityEnvelope = try decodeTyped(
                 EndLiveActivityEnvelope.self,
                 from: data,
@@ -409,7 +443,7 @@ public enum BridgeMessageDecoder {
                 immediate: payload.immediate ?? false
             ))
 
-        case "openNativeInkSheet":
+        case .openNativeInkSheet:
             let payload: OpenNativeInkSheetEnvelope = try decodeTyped(
                 OpenNativeInkSheetEnvelope.self,
                 from: data,
@@ -457,7 +491,7 @@ public enum BridgeMessageDecoder {
                 drawingPolicy: drawingPolicy
             ))
 
-        case "openWindow":
+        case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= maxURLLength else {
@@ -466,7 +500,7 @@ public enum BridgeMessageDecoder {
             try validateSameOriginOrRelativeURL(trimmed, originGuard: originGuard)
             return .openWindow(hashOrUrl: trimmed)
 
-        case "notify":
+        case .notify:
             let payload: NotifyEnvelope = try decodeTyped(NotifyEnvelope.self, from: data, fallbackField: "notify")
             let title = payload.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else {
@@ -498,9 +532,6 @@ public enum BridgeMessageDecoder {
                 tag: normalizedTag,
                 kind: kind
             ))
-
-        default:
-            throw BridgeMessageError.unknownMessageType(envelope.type)
         }
     }
 

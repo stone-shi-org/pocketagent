@@ -28,6 +28,7 @@ public struct RootShellView: View {
     @State private var pendingOnboardingMode: ServerOnboardingMode?
     @State private var didAttemptAutoUnlock = false
     @State private var hasLockWindow = false
+    @State private var deferredUnlock = DeferredUnlockBuffer()
     @State private var shellBounds: CGSize = .zero
 
     public init(
@@ -232,18 +233,29 @@ public struct RootShellView: View {
             handleDeepLink(url)
         }
         .onContinueUserActivity(WindowLaunchRequest.activityType) { activity in
-            guard AppLockPolicy.allows(.userActivity, isLocked: appLock.isLocked) else { return }
             guard let request = WindowLaunchRequest.from(userActivity: activity) else { return }
-            applyLaunchRequest(request)
+            switch deferredUnlock.enqueue(.userActivity(request), isLocked: appLock.isLocked) {
+            case .allow:
+                applyLaunchRequest(request)
+            case .deferUntilUnlocked, .deny:
+                break
+            }
         }
         .onChange(of: appLock.isLocked) { _, newLocked in
             if newLocked {
                 dismissPresentedSwiftUISheets()
+                deferredUnlock.clear()
             } else {
                 didAttemptAutoUnlock = false
                 if scenePhase == .active {
                     consumePendingIntentIfReady()
+                    consumeDeferredUnlockEventIfReady()
                 }
+            }
+        }
+        .onChange(of: appLock.isEnabled) { _, newEnabled in
+            if !newEnabled {
+                deferredUnlock.clear()
             }
         }
         .onChange(of: intentRouter.pending) { _, newRequest in
@@ -274,6 +286,7 @@ public struct RootShellView: View {
             switch newPhase {
             case .background:
                 flushCookiesToken &+= 1
+                deferredUnlock.clear()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
                     dismissPresentedSwiftUISheets()
@@ -294,6 +307,7 @@ public struct RootShellView: View {
                     Task { await appLock.unlock() }
                 }
                 consumePendingIntentIfReady()
+                consumeDeferredUnlockEventIfReady()
                 RemotePushManager.shared.syncRegistration(for: activeProfile)
                 SharedContainerCoordinator.shared.refreshPendingCounts()
                 if let profile = activeProfile {
@@ -318,6 +332,7 @@ public struct RootShellView: View {
             }
             if scenePhase == .active {
                 consumePendingIntentIfReady()
+                consumeDeferredUnlockEventIfReady()
             }
         }
     }
@@ -385,10 +400,27 @@ public struct RootShellView: View {
         )
     }
 
+    private func consumeDeferredUnlockEventIfReady() {
+        guard scenePhase == .active,
+              let event = deferredUnlock.takeIfUnlocked(isLocked: appLock.isLocked) else {
+            return
+        }
+        switch event {
+        case .deepLink(let link):
+            handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
+        case .userActivity(let request):
+            applyLaunchRequest(request)
+        }
+    }
+
     private func handleDeepLink(_ url: URL) {
-        guard AppLockPolicy.allows(.deepLink, isLocked: appLock.isLocked) else { return }
         guard let link = PocketAgentDeepLink.parse(url) else { return }
-        handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
+        switch deferredUnlock.enqueue(.deepLink(link), isLocked: appLock.isLocked) {
+        case .allow:
+            handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
+        case .deferUntilUnlocked, .deny:
+            break
+        }
     }
 
     private func handleParsedDeepLink(
