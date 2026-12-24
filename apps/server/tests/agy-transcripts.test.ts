@@ -24,6 +24,12 @@ describe('AgyTranscriptStore', () => {
     fs.writeFileSync(path.join(dir, 'transcript.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n'));
   }
 
+  function writeFullTranscript(conversationId: string, lines: unknown[]): void {
+    const dir = path.join(brainDir, conversationId, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript_full.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n'));
+  }
+
   it('reconstructs a readable chat from a real transcript shape', async () => {
     writeTranscript('convo-1', [
       {
@@ -150,6 +156,157 @@ describe('AgyTranscriptStore', () => {
         0,
       ),
     ).toEqual({ kind: 'user_prompt', id: 'hist_agy_c_0', text: 'plain prompt, no wrapper' });
+  });
+
+  it('hydrates truncated USER_INPUT and PLANNER_RESPONSE records from transcript_full.jsonl in history() and readTranscriptForIndex()', async () => {
+    const fullUserPrompt = `Prompt head\n${'U'.repeat(5000)}\nPrompt tail`;
+    const fullReply = `Reply head\n${'A'.repeat(6000)}\nReply tail`;
+
+    writeTranscript('convo-trunc', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-24T07:09:14Z',
+        content: '<USER_REQUEST>\nPrompt head\n<truncated 4800 bytes>\nPrompt tail\n</USER_REQUEST>',
+        truncated_fields: ['content'],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'tool head\n<truncated 9999 bytes>\ntool tail',
+        truncated_fields: ['content'],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T07:10:00Z',
+        content: 'Short reply with truncated thinking only',
+        truncated_fields: ['thinking'],
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T07:11:00Z',
+        content: 'Reply head\n<truncated 2361 bytes>\nReply tail',
+        truncated_fields: ['content', 'thinking'],
+      },
+    ]);
+
+    writeFullTranscript('convo-trunc', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: '2026-12-24T07:09:14Z',
+        content: `<USER_REQUEST>\n${fullUserPrompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'X'.repeat(50_000),
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Short reply with truncated thinking only',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T07:11:00Z',
+        content: fullReply,
+      },
+    ]);
+
+    const store = new AgyTranscriptStore({ brainDir });
+    const historyEvents = await store.history('convo-trunc');
+    expect(historyEvents).toEqual([
+      { kind: 'user_prompt', id: 'hist_agy_convo-trunc_0', text: fullUserPrompt },
+      {
+        kind: 'text',
+        id: 'hist_agy_convo-trunc_2',
+        text: 'Short reply with truncated thinking only',
+      },
+      { kind: 'text', id: 'hist_agy_convo-trunc_3', text: fullReply },
+    ]);
+
+    const tailOnly = await store.history('convo-trunc', 1);
+    expect(tailOnly).toEqual([
+      { kind: 'text', id: 'hist_agy_convo-trunc_3', text: fullReply },
+    ]);
+
+    const indexed = await store.readTranscriptForIndex('convo-trunc');
+    expect(indexed).not.toBeNull();
+    expect(indexed!.events).toEqual(historyEvents);
+  });
+
+  it('falls back gracefully to compact transcript.jsonl when transcript_full.jsonl is missing, and supports line-offset matching without step_index', async () => {
+    writeTranscript('convo-no-full', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: 'Head\n<truncated 123 bytes>\nTail',
+        truncated_fields: ['content'],
+      },
+    ]);
+    const store = new AgyTranscriptStore({ brainDir });
+    expect(await store.history('convo-no-full')).toEqual([
+      { kind: 'text', id: 'hist_agy_convo-no-full_0', text: 'Head\n<truncated 123 bytes>\nTail' },
+    ]);
+
+    // Line-offset fallback when step_index is absent, and non-leading step_index key order.
+    writeTranscript('convo-line-fallback', [
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: 'Compact\n<truncated 50 bytes>\nEnd',
+        truncated_fields: ['content'],
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        step_index: 7,
+        content: 'Compact7\n<truncated 70 bytes>\nEnd7',
+        truncated_fields: ['content'],
+      },
+    ]);
+    writeFullTranscript('convo-line-fallback', [
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: 'Full line 0 without step_index',
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        step_index: 7,
+        content: 'Full step 7 with non-leading step_index',
+      },
+    ]);
+    expect(await store.history('convo-line-fallback')).toEqual([
+      { kind: 'text', id: 'hist_agy_convo-line-fallback_0', text: 'Full line 0 without step_index' },
+      {
+        kind: 'text',
+        id: 'hist_agy_convo-line-fallback_1',
+        text: 'Full step 7 with non-leading step_index',
+      },
+    ]);
   });
 
   describe('titleFor (PA-163)', () => {

@@ -1,6 +1,8 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import Database from 'better-sqlite3';
 import type { AgentEvent } from '@pocketagent/protocol';
 import {
@@ -24,18 +26,32 @@ import {
  * conversation id — no cwd-encoding ambiguity to resolve, unlike Claude's
  * directory-name scheme.
  *
- * `transcript_full.jsonl` sits next to it and is deliberately not used here:
- * it is the uncompacted log agy itself references for long-context recall
- * (a `CHECKPOINT` record points models at it — see
- * `agyTranscriptRecordToEvent`'s doc comment), where `transcript.jsonl` is
- * the one that matches what the conversation actually looked like to the
- * user, checkpoints and all.
+ * `transcript.jsonl` is agy's compact log: any record field over ~4 KB is
+ * middle-truncated with `\n<truncated N bytes>\n` and flagged via
+ * `truncated_fields: ["content"]`. `transcript_full.jsonl` sits next to it
+ * with the same 1:1 lines and untruncated `content`. We read `transcript.jsonl`
+ * first (keeping it fast and compatible with older fixtures that lack
+ * `transcript_full.jsonl`), and stream only the specific truncated `USER_INPUT`
+ * and final `PLANNER_RESPONSE` lines from `transcript_full.jsonl` so long
+ * replies render and index in full without loading multi-MB `GENERIC` tool
+ * outputs into memory.
  */
 
-/** A pathological transcript should not be read into memory whole; none seen live has exceeded a few MB. */
+/** A pathological compact transcript should not be read into memory whole; none seen live has exceeded a few MB. */
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
+/** Streaming safety cap for `transcript_full.jsonl` (which holds untruncated tool outputs and can exceed 8 MB). */
+const MAX_FULL_TRANSCRIPT_BYTES = 128 * 1024 * 1024;
 /** Annotation files are one-line `.pbtxt` records (~50-200 bytes). */
 const MAX_ANNOTATION_BYTES = 64 * 1024;
+/** Fast prefix check to skip unneeded lines in `transcript_full.jsonl` without `JSON.parse`. */
+const LEADING_STEP_INDEX_RE = /^\{\s*"step_index"\s*:\s*(\d+)\b/;
+
+interface TruncatedTarget {
+  eventId: string;
+  recordIndex: number;
+  stepIndex: number | null;
+  jsonLineIndex: number;
+}
 
 export interface AgyTranscriptStoreOptions {
   /** Overridable for tests. Defaults to `~/.gemini/antigravity-cli/brain`. */
@@ -143,9 +159,20 @@ export class AgyTranscriptStore {
   }
 
   /**
+   * Resolves the local `transcript_full.jsonl` mirror path for one agy
+   * conversation, returning `null` if the id is malformed.
+   */
+  fullTranscriptPathFor(conversationId: string): string | null {
+    const compact = this.transcriptPathFor(conversationId);
+    return compact ? path.join(path.dirname(compact), 'transcript_full.jsonl') : null;
+  }
+
+  /**
    * Reads the full agy transcript file for derived search indexing (not capped
    * to the 400-event display tail), returning file stat metadata + per-event
-   * timestamps when present on records.
+   * timestamps when present on records. Any kept `USER_INPUT` / final
+   * `PLANNER_RESPONSE` record truncated in `transcript.jsonl` is hydrated from
+   * `transcript_full.jsonl` when present.
    */
   async readTranscriptForIndex(conversationId: string): Promise<{
     file: string;
@@ -170,27 +197,13 @@ export class AgyTranscriptStore {
       return null;
     }
 
-    const events: AgentEvent[] = [];
-    const eventTimestampsByIndex = new Map<number, number>();
-    let index = 0;
-    for (const line of text.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('{')) continue;
-      let record: unknown;
-      try {
-        record = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      const event = agyTranscriptRecordToEvent(record, conversationId, index++);
-      if (event) {
-        const evIdx = events.length;
-        events.push(event);
-        const r = record as Record<string, unknown>;
-        const rawTs = r.timestamp ?? r.createdAt ?? r.created_at;
-        const ts = parseAgyTimestampMs(rawTs);
-        if (ts !== null) eventTimestampsByIndex.set(evIdx, ts);
-      }
+    const { events, eventTimestampsByIndex, truncatedByEventId } = parseCompactTranscript(
+      text,
+      conversationId,
+    );
+    const fullFile = this.fullTranscriptPathFor(conversationId);
+    if (fullFile && truncatedByEventId.size > 0) {
+      await hydrateTruncatedEvents(fullFile, conversationId, events, truncatedByEventId);
     }
 
     return { file, mtimeMs, size, events, eventTimestampsByIndex };
@@ -220,22 +233,177 @@ export class AgyTranscriptStore {
       return [];
     }
 
-    const events: AgentEvent[] = [];
-    let index = 0;
-    for (const line of text.split('\n')) {
+    const { events, truncatedByEventId } = parseCompactTranscript(text, conversationId);
+    const sliced = sliceEventsForWindow(events, optsOrMaxEvents);
+
+    const fullFile = this.fullTranscriptPathFor(conversationId);
+    if (fullFile && truncatedByEventId.size > 0) {
+      await hydrateTruncatedEvents(fullFile, conversationId, sliced, truncatedByEventId);
+    }
+
+    return sliced;
+  }
+}
+
+function hasTruncatedContent(record: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(record.truncated_fields) &&
+    record.truncated_fields.includes('content')
+  );
+}
+
+function parseCompactTranscript(
+  text: string,
+  conversationId: string,
+): {
+  events: AgentEvent[];
+  eventTimestampsByIndex: Map<number, number>;
+  truncatedByEventId: Map<string, TruncatedTarget>;
+} {
+  const events: AgentEvent[] = [];
+  const eventTimestampsByIndex = new Map<number, number>();
+  const truncatedByEventId = new Map<string, TruncatedTarget>();
+  let recordIndex = 0;
+  let jsonLineIndex = 0;
+
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    const currentJsonLineIndex = jsonLineIndex++;
+    let record: unknown;
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      continue; // Never let one malformed line take down the whole read.
+    }
+    const currentRecordIndex = recordIndex++;
+    const event = agyTranscriptRecordToEvent(record, conversationId, currentRecordIndex);
+    if (!event) continue;
+
+    const evIdx = events.length;
+    events.push(event);
+    const r = record as Record<string, unknown>;
+    const rawTs = r.timestamp ?? r.createdAt ?? r.created_at;
+    const ts = parseAgyTimestampMs(rawTs);
+    if (ts !== null) eventTimestampsByIndex.set(evIdx, ts);
+
+    if (hasTruncatedContent(r) && 'id' in event && typeof event.id === 'string') {
+      const stepIndex =
+        typeof r.step_index === 'number' && Number.isInteger(r.step_index) && r.step_index >= 0
+          ? r.step_index
+          : null;
+      truncatedByEventId.set(event.id, {
+        eventId: event.id,
+        recordIndex: currentRecordIndex,
+        stepIndex,
+        jsonLineIndex: currentJsonLineIndex,
+      });
+    }
+  }
+
+  return { events, eventTimestampsByIndex, truncatedByEventId };
+}
+
+/**
+ * Stream `transcript_full.jsonl` and replace only the events in `events` whose
+ * compact record had `truncated_fields` containing `"content"`. Matches by
+ * `step_index` when present (falling back to 0-based JSON line offset) and
+ * skips `JSON.parse` on unneeded lines so multi-MB tool outputs stay cheap.
+ */
+async function hydrateTruncatedEvents(
+  fullFile: string,
+  conversationId: string,
+  events: AgentEvent[],
+  truncatedByEventId: Map<string, TruncatedTarget>,
+): Promise<void> {
+  const targetEventIndexById = new Map<string, number>();
+  const wantedSteps = new Map<number, TruncatedTarget>();
+  const wantedLines = new Map<number, TruncatedTarget>();
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (!('id' in ev) || typeof ev.id !== 'string') continue;
+    const target = truncatedByEventId.get(ev.id);
+    if (!target) continue;
+    targetEventIndexById.set(ev.id, i);
+    if (target.stepIndex !== null) {
+      wantedSteps.set(target.stepIndex, target);
+    } else {
+      wantedLines.set(target.jsonLineIndex, target);
+    }
+  }
+
+  let remaining = wantedSteps.size + wantedLines.size;
+  if (remaining === 0) return;
+
+  try {
+    const stat = await fs.stat(fullFile);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FULL_TRANSCRIPT_BYTES) return;
+  } catch {
+    return;
+  }
+
+  let stream: fsSync.ReadStream | null = null;
+  let rl: readline.Interface | null = null;
+  try {
+    stream = fsSync.createReadStream(fullFile, { encoding: 'utf8' });
+    rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let jsonLineIndex = 0;
+
+    for await (const line of rl) {
       const trimmed = line.trim();
       if (!trimmed.startsWith('{')) continue;
+      const currentJsonLineIndex = jsonLineIndex++;
+
+      // Fast path: when all remaining targets are keyed by `step_index` and
+      // the line starts with `"step_index": N` (true for every real agy log),
+      // skip `JSON.parse` on unneeded lines (especially large tool outputs).
+      if (wantedLines.size === 0) {
+        const prefixMatch = LEADING_STEP_INDEX_RE.exec(trimmed.slice(0, 64));
+        if (prefixMatch && !wantedSteps.has(Number(prefixMatch[1]))) {
+          continue;
+        }
+      }
+
       let record: unknown;
       try {
         record = JSON.parse(trimmed);
       } catch {
-        continue; // Never let one malformed line take down the whole read.
+        continue;
       }
-      const event = agyTranscriptRecordToEvent(record, conversationId, index++);
-      if (event) events.push(event);
-    }
+      if (typeof record !== 'object' || record === null) continue;
+      const r = record as Record<string, unknown>;
+      const stepIndex =
+        typeof r.step_index === 'number' && Number.isInteger(r.step_index) && r.step_index >= 0
+          ? r.step_index
+          : null;
 
-    return sliceEventsForWindow(events, optsOrMaxEvents);
+      let matched: TruncatedTarget | undefined;
+      if (stepIndex !== null && wantedSteps.has(stepIndex)) {
+        matched = wantedSteps.get(stepIndex);
+        wantedSteps.delete(stepIndex);
+      } else if (wantedLines.has(currentJsonLineIndex)) {
+        matched = wantedLines.get(currentJsonLineIndex);
+        wantedLines.delete(currentJsonLineIndex);
+      }
+      if (!matched) continue;
+
+      const hydrated = agyTranscriptRecordToEvent(record, conversationId, matched.recordIndex);
+      const evIdx = targetEventIndexById.get(matched.eventId);
+      if (hydrated && evIdx !== undefined) {
+        events[evIdx] = hydrated;
+      }
+      remaining -= 1;
+      if (remaining === 0) break;
+    }
+  } catch {
+    // Fall back to compact records on any read error.
+  } finally {
+    rl?.close();
+    if (stream) {
+      stream.on('error', () => {});
+      stream.destroy();
+    }
   }
 }
 
