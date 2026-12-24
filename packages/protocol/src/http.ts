@@ -11,7 +11,7 @@ import {
   SessionInfo,
   WorkspaceEntry,
 } from './session.js';
-import { EffortLevel, SessionTransport } from './agent-events.js';
+import { EffortLevel, PermissionDecision, SessionTransport } from './agent-events.js';
 import { LIMITS } from './limits.js';
 import { ProtocolRange } from './protocol-negotiation.js';
 import { TranscriptWord, VoiceAudioUpload } from './voice-audio.js';
@@ -705,6 +705,13 @@ export const UsageListResponse = z.object({
   usage: z.array(AgentUsageInfo),
 });
 export type UsageListResponse = z.infer<typeof UsageListResponse>;
+
+/** PA-337: HTTP permission decision for a live structured coding session (e.g. lock-screen APNs Allow/Deny). */
+export const ResolveSessionPermissionRequest = z.object({
+  decision: PermissionDecision,
+  message: z.string().max(2000).optional(),
+});
+export type ResolveSessionPermissionRequest = z.infer<typeof ResolveSessionPermissionRequest>;
 
 export const ApiError = z.object({
   error: z.object({

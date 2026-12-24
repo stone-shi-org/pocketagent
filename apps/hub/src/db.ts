@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { CLIENT_ERRORS_DDL } from '@pocketagent/node-kit';
+import { CLIENT_ERRORS_DDL, NATIVE_PUSH_DEVICES_DDL } from '@pocketagent/node-kit';
 
 export type HubDb = Database.Database;
 
@@ -354,6 +354,10 @@ export const HUB_MIGRATIONS: readonly string[] = [
   // 8 — Frontend crash & unhandled error log ring buffer.
   `
   ${CLIENT_ERRORS_DDL}
+  `,
+  // 9 — PA-337. Registered native iOS/iPadOS APNs device tokens for the Hub origin.
+  `
+  ${NATIVE_PUSH_DEVICES_DDL}
   `,
 ];
 

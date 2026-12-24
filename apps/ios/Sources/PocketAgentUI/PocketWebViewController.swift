@@ -467,6 +467,9 @@ public final class PocketWebViewController: UIViewController {
 
         case .openServerSwitcher:
             onOpenServerSwitcher?()
+
+        case .setAuthenticated(let authenticated):
+            RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
         }
     }
 

@@ -180,6 +180,8 @@ export async function createTestApp(
     conversationsProjectsDir?: BuildAppOptions['conversationsProjectsDir'];
     enableTranscriptSearchWorkers?: BuildAppOptions['enableTranscriptSearchWorkers'];
     transcriptSearchOptions?: BuildAppOptions['transcriptSearchOptions'];
+    /** PA-337: inject stubbed APNs HTTP/2 sender, relay fetch, key, or clock in tests. */
+    nativePushOptions?: BuildAppOptions['nativePushOptions'];
   } = {},
 ): Promise<TestApp> {
   const ownsWorkspace = extra.workspace === undefined;
@@ -245,6 +247,7 @@ export async function createTestApp(
     ...(extra.transcriptSearchOptions
       ? { transcriptSearchOptions: extra.transcriptSearchOptions }
       : {}),
+    ...(extra.nativePushOptions ? { nativePushOptions: extra.nativePushOptions } : {}),
     durableTurnSpacingMs: extra.durableTurnSpacingMs ?? 0,
     ...(telegramFetch ? { telegramFetch } : {}),
     ...(agentInstallRunner ? { agentInstallRunner } : {}),

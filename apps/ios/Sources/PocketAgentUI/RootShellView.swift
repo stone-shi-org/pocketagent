@@ -67,6 +67,9 @@ public struct RootShellView: View {
                         navigationCommand: navigationCommand,
                         onDidFinishLoad: { profileID, date in
                             store.updateProbeMetadata(id: profileID, connectedAt: date)
+                            if let loaded = store.profile(id: profileID), loaded.id == activeProfile.id {
+                                RemotePushManager.shared.syncRegistration(for: loaded)
+                            }
                         },
                         onOpenServerSwitcher: {
                             showingSwitcher = true
@@ -200,6 +203,7 @@ public struct RootShellView: View {
                 pinnedProfileID = nil
                 initialURL = nil
             }
+            RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -216,6 +220,7 @@ public struct RootShellView: View {
                     Task { await appLock.unlock() }
                 }
                 consumePendingIntentIfReady()
+                RemotePushManager.shared.syncRegistration(for: activeProfile)
             @unknown default:
                 break
             }

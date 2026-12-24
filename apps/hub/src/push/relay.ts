@@ -282,11 +282,18 @@ export class PushNotificationRelay {
         : payload.title;
     const tag = payload.tag ? `${row.id}-${payload.tag}` : `push-${row.id}`;
 
-    await this.options.pushService.send({
-      title,
-      body: payload.body,
-      url,
-      tag,
-    });
+    await this.options.pushService.send(
+      {
+        title,
+        body: payload.body,
+        url,
+        tag,
+        ...(payload.kind ? { kind: payload.kind } : {}),
+        ...(payload.approvalId ? { approvalId: payload.approvalId } : {}),
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+        ...(payload.hostId ? { hostId: payload.hostId } : {}),
+      },
+      { hostId: row.id },
+    );
   }
 }

@@ -93,6 +93,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case openWindow(hashOrUrl: String)
     case setTerminalFocused(Bool)
     case openServerSwitcher
+    case setAuthenticated(Bool)
 }
 
 public enum BridgeMessageError: Error, Equatable, Sendable {
@@ -290,6 +291,10 @@ public enum BridgeMessageDecoder {
             let payload: SetTerminalFocusedEnvelope = try decodeTyped(SetTerminalFocusedEnvelope.self, from: data, fallbackField: "focused")
             return .setTerminalFocused(payload.focused)
 
+        case "setAuthenticated":
+            let payload: SetAuthenticatedEnvelope = try decodeTyped(SetAuthenticatedEnvelope.self, from: data, fallbackField: "authenticated")
+            return .setAuthenticated(payload.authenticated)
+
         case "openServerSwitcher":
             return .openServerSwitcher
 
@@ -404,6 +409,10 @@ private struct SetAudioActiveEnvelope: Decodable {
 
 private struct SetTerminalFocusedEnvelope: Decodable {
     let focused: Bool
+}
+
+private struct SetAuthenticatedEnvelope: Decodable {
+    let authenticated: Bool
 }
 
 private struct OpenWindowEnvelope: Decodable {

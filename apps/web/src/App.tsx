@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
-import { installNativeBridgeHandlers } from './native-bridge.js';
+import { installNativeBridgeHandlers, nativeBridge } from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -106,6 +106,9 @@ export function App(): JSX.Element {
   useEffect(() => {
     if (auth === 'authenticated') {
       void flushPendingClientErrors();
+      nativeBridge.setAuthenticated(true);
+    } else if (auth === 'anonymous') {
+      nativeBridge.setAuthenticated(false);
     }
   }, [auth]);
 
@@ -145,6 +148,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   );
 
   const logout = useCallback(async () => {
+    nativeBridge.setAuthenticated(false);
     try {
       await api.logout();
     } finally {

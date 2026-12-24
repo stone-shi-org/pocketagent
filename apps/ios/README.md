@@ -44,7 +44,7 @@ apps/ios/
   - `Open Ink Notebook` / `pocketagent://ink` → reopens the last visited `#/breakout/ink/...` (or `#/h/<id>/breakout/ink/...`), opening a new window on iPad.
   - `pocketagent://open?route=<encoded>[&host=<id>]` → navigates to any safe relative hash route (legacy `#/notes-breakout/` and `#/ink-breakout/` aliases are normalized to `#/breakout/notes/` and `#/breakout/ink/`).
   - `pocketagent://switch` opens the Server Switcher; `pocketagent://connect?url=<encoded>&name=<optional>` pre-fills the Add Server form (never auto-connects without confirmation).
-- **Local notification fallback:** Because `window.Notification` is unavailable inside `WKWebView`, `apps/web/src/agent/notifications.ts` falls back to `nativeBridge.notify(...)` when hidden (background-audio mode) or unfocused (iPad Split View) without affecting desktop/Safari Web Push. `LocalNotificationService` registers `APPROVAL_CATEGORY` with `Open` plus prototype `Allow` / `Deny` actions carrying `.authenticationRequired` — tapping any action unlocks and opens the session for explicit in-app confirmation (never auto-approving).
+- **Local notification fallback & native APNs push (PA-337):** Because `window.Notification` is unavailable inside `WKWebView`, `apps/web/src/agent/notifications.ts` falls back to `nativeBridge.notify(...)` when hidden (background-audio mode) or unfocused (iPad Split View) without affecting desktop/Safari Web Push. On `PaidRelease` builds, `PocketAgentAppDelegate` and `RemotePushManager` register for APNs (storing the opaque hex token in Keychain) and sync it with `POST /api/push/native/{register,unregister}` on login, token refresh, server switch, logout, or server removal. `LocalNotificationService` registers `APPROVAL_CATEGORY` with `Allow` (`.authenticationRequired`), `Deny` (`[.authenticationRequired, .destructive]`), and `Open` (`.foreground`), submitting authenticated lock-screen decisions with `approvalId` directly via `URLSession` (falling back to deep-linking `#/h/<hostId>/s/<sessionId>` when re-auth is needed or no `approvalId` is present; never auto-approving).
 - **Origin-scoped media permissions:** `OriginGuard` enforces an exact `(scheme, host, port)` match on the main frame only (rejecting subdomains, mismatched ports, and subframes) for `WKUIDelegate` camera/microphone auto-grant and the JS↔Swift bridge.
 - **Server onboarding & switcher:** First-run onboarding validates `http://` / `https://` URLs (stripping trailing slashes, preserving custom ports) and runs a live `GET /health` probe with Hub vs standalone detection and TLS / `POCKETAGENT_COOKIE_SECURE` guidance for plain-HTTP LAN/Tailscale connections. Tap the draggable floating `...` button on the screen edge (or press `⌘⇧S` on a hardware keyboard) to reload, copy the current URL, switch/add/edit/reorder/delete servers, or toggle optional Face ID / Touch ID App Lock.
 - **App Transport Security:** Sets `NSAllowsLocalNetworking = true` so LAN IP and Tailscale HTTP servers work while keeping remote internet hosts HTTPS-only. For plain HTTP over LAN/Tailscale, start the server with `POCKETAGENT_COOKIE_SECURE=false` (production/Docker default is `true`).
@@ -111,4 +111,12 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
    - Note: free Personal Team profiles expire after 7 days; re-run from Xcode to refresh.
 
 5. **Paid releases (`PaidRelease`):**
-   - `project.yml` defines a separate `PaidRelease` configuration (used by the scheme's **Archive** action) where paid entitlements (such as `aps-environment` in future phases) and your paid Apple Developer Team should be attached.
+   - `project.yml` defines a separate `PaidRelease` configuration (used by the scheme's **Archive** action) with
+     `CODE_SIGN_ENTITLEMENTS: Resources/PocketAgent-PaidRelease.entitlements` (`aps-environment` +
+     `com.apple.developer.usernotifications.time-sensitive`) and `PAID_RELEASE` defined. `FreeDev` remains free of
+     paid entitlements.
+   - Select your paid Apple Developer Team under **Signing & Capabilities** (or pass `DEVELOPMENT_TEAM=<TEAM_ID>` to
+     `xcodebuild` on `mbp`). Never commit a Team ID, signing identity, or `.p8` APNs key.
+   - Optionally set `PocketAgentAPNsRelayURL` in `Info.plist` for TestFlight/App Store builds targeting a stateless
+     APNs relay, or configure direct `.p8` signing on your server/Hub via `POCKETAGENT_APNS_*` / `POCKETAGENT_HUB_APNS_*`
+     (see `.env.example`).

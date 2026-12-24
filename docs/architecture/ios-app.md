@@ -56,6 +56,22 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
 - Follow the protocol version rules in [sessions.md](sessions.md). A mismatch is a per-host state.
 - The approval invariants in [approvals.md](approvals.md) apply unchanged: no default answer, no timeout, and
   skipped approvals are always disclosed. That includes notification actions and widgets.
+- **Native APNs push & lock-screen actions (PA-337):**
+  - `Resources/PocketAgent-PaidRelease.entitlements` enables `aps-environment` and
+    `com.apple.developer.usernotifications.time-sensitive` on the `PaidRelease` Xcode configuration only;
+    `FreeDev` and `xtool.yml` remain free of paid entitlements.
+  - `PocketAgentAppDelegate` forwards APNs tokens to `RemotePushManager`, which caches the hex token in Keychain
+    (never `UserDefaults` or logs) and registers/unregisters via `POST /api/push/native/{register,unregister}` using
+    the active server's `HttpOnly` session cookie from `WKWebsiteDataStore.default().httpCookieStore`. Logging out,
+    revoking a session, switching servers, or deleting a server unregisters the token.
+  - `APPROVAL_CATEGORY` defines `Allow` (`.authenticationRequired`), `Deny` (`[.authenticationRequired, .destructive]`),
+    and `Open` (`.foreground`). After Face ID / Touch ID / passcode authentication, `Allow` / `Deny` submits directly
+    over `URLSession` (`POST /api/sessions/:id/permissions/:requestId` or `/api/planner/chats/:id/approvals/:approvalId`,
+    prefixed with `/h/<hostId>` on Hub) and falls back to deep-linking `#/h/<hostId>/s/<sessionId>` when re-auth is
+    needed, the prompt is an `AskUserQuestion` (`409`), or no `approvalId` is present.
+  - Backend and Hub (`packages/node-kit/src/apns.ts`) support direct HTTP/2 APNs (ES256 JWT cached 50 min from a
+    boot-time `.p8` key) and stateless HTTPS relay forwarding, auto-prune `410 Unregistered` / `BadDeviceToken`, and
+    strip all dynamic alert text (only fixed generic strings + opaque `url`, `hostId`, `sessionId`, `approvalId`, `kind`).
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

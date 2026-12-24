@@ -64,3 +64,7 @@ apps/ios/.build/
 apps/ios/xtool/
 apps/ios/*.xcodeproj/
 apps/ios/DerivedData/
+
+# Apple APNs signing keys & certificates (PA-337). Never bundle `.p8` / `.p12` into images.
+**/*.p8
+**/*.p12

@@ -2,7 +2,12 @@ import type { Config } from './config/index.js';
 import type { BrowserService } from './browser/service.js';
 import type { BrowserController } from './browser/controller.js';
 import type { AuthService, AuthSession } from './auth/index.js';
-import type { ClientErrorStore, DeviceApprovalStore, PasskeyService } from '@pocketagent/node-kit';
+import type {
+  ClientErrorStore,
+  DeviceApprovalStore,
+  NativePushService,
+  PasskeyService,
+} from '@pocketagent/node-kit';
 import type { HubCredentialIdentity, HubCredentialStore } from './auth/hub-credentials.js';
 import type { SessionManager } from './sessions/manager.js';
 import type { ServerLocalCommandRegistry } from './sessions/local-commands.js';
@@ -192,6 +197,8 @@ export interface PocketContext {
   db: Db;
   backend: ProcessBackend;
   push: PushService;
+  /** PA-337: Native iOS/iPadOS APNs device registry and direct/relay sender. */
+  nativePush: NativePushService;
   conversations: ConversationStore;
   agyTranscripts: AgyTranscriptStore;
   codexTranscripts: CodexTranscriptStore;

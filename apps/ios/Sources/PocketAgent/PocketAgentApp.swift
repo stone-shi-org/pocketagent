@@ -7,6 +7,7 @@ import SwiftUI
 /// without colliding on `@main`.
 @main
 struct PocketAgentApp: App {
+    @UIApplicationDelegateAdaptor(PocketAgentAppDelegate.self) private var appDelegate
     @StateObject private var store = ServerStore()
     @StateObject private var appLock = AppLockManager()
 

@@ -67,7 +67,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
             allowedOrigin: allowedOrigin.serialized,
             capabilities: BridgeCapabilities(
                 localNotify: true,
-                apns: false,
+                apns: NativePushConfig.isApnsBuildEnabled,
                 multiWindow: isPad,
                 audioSession: true,
                 pencilKit: false

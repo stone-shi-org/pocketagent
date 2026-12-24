@@ -94,7 +94,13 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   against `PocketAgentCore` only.
 - `apps/web/src/native-bridge.ts` wraps the origin-scoped `window.__pocketAgentNative` bridge injected at document start
   (strict no-op in regular browsers). Any new native bridge message or notification action must keep the main-frame
-  `OriginGuard` check and the never-auto-approve invariant (`.authenticationRequired` + in-app confirmation).
+  `OriginGuard` check and the never-auto-approve invariant (`.authenticationRequired` + explicit user action).
+- Native APNs push (PA-337): `POST /api/push/native/{register,unregister}` (cookie/Hub only, refused on `/mcp` and proxy
+  `/h/<id>/api/push/*`) stores tokens in `native_push_devices` and fans out via `PushService.subscribeEvents` / Hub
+  `PushNotificationRelay`. APNs alerts carry only generic text and opaque routing metadata (`url`, `hostId`, `sessionId`,
+  `approvalId`, `kind`) — never commands, diffs, prompts, or file paths. `.p8` keys are strictly boot-time env vars and
+  must never be committed or bundled in images; `FreeDev` stays free of paid entitlements (`aps-environment` lives only
+  in `Resources/PocketAgent-PaidRelease.entitlements`).
 - Never call `dev_ship` or pass `accept_risk`. Releases and real-device installs are built on Apple hardware via Xcode.
 
 ## Architecture

@@ -86,6 +86,9 @@ public struct ServerSwitcherView: View {
                         store.move(fromOffsets: source, toOffset: destination)
                     }
                     .onDelete { offsets in
+                        for index in offsets where store.profiles.indices.contains(index) {
+                            RemotePushManager.shared.unregister(from: store.profiles[index])
+                        }
                         store.delete(atOffsets: offsets)
                         if store.activeProfile == nil {
                             onDismiss()
@@ -225,6 +228,7 @@ public struct ServerSwitcherView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
+                RemotePushManager.shared.unregister(from: profile)
                 store.delete(id: profile.id)
                 if store.activeProfile == nil {
                     onDismiss()

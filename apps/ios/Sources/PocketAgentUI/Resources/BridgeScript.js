@@ -66,6 +66,9 @@
     openServerSwitcher: function openServerSwitcher() {
       post({ type: 'openServerSwitcher' });
     },
+    setAuthenticated: function setAuthenticated(authenticated) {
+      post({ type: 'setAuthenticated', authenticated: Boolean(authenticated) });
+    },
   });
 
   try {

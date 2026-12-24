@@ -1,18 +1,17 @@
 import type { FastifyPluginAsync } from 'fastify';
+import {
+  NativePushRegisterBody,
+  NativePushUnregisterBody,
+  SubscribePushBody,
+  UnsubscribePushBody,
+} from '@pocketagent/protocol';
+import { deviceTokenPrefix, sessionPublicId } from '@pocketagent/node-kit';
 import { pendingBrowserHelpPayloads, pendingPlannerApprovalPayloads } from '../push/planner-approvals.js';
-import { z } from 'zod';
+import { auditConfigChange, refuseDisallowedPrincipal } from './shared.js';
 import { openSseStream } from './sse.js';
 
-const SubscribeBody = z.object({
-  subscription: z.record(z.unknown()),
-});
-
-const UnsubscribeBody = z.object({
-  endpoint: z.string().min(1).max(2048),
-});
-
 export const pushRoutes: FastifyPluginAsync = async (app) => {
-  const { push, sessions } = app.pocket;
+  const { push, nativePush, sessions } = app.pocket;
 
   const activeStreams = new Set<ReturnType<typeof openSseStream>>();
   // `preClose`, not `onClose`: Fastify's own shutdown ends by calling the
@@ -38,7 +37,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
   }));
 
   app.post('/api/push/subscribe', async (request, reply) => {
-    const parsed = SubscribeBody.safeParse(request.body);
+    const parsed = SubscribePushBody.safeParse(request.body);
     if (!parsed.success) {
       return reply
         .code(400)
@@ -53,7 +52,7 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.post('/api/push/unsubscribe', async (request, reply) => {
-    const parsed = UnsubscribeBody.safeParse(request.body);
+    const parsed = UnsubscribePushBody.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: { code: 'bad_request', message: 'Invalid endpoint.' } });
     }
@@ -61,10 +60,77 @@ export const pushRoutes: FastifyPluginAsync = async (app) => {
     return reply.send({ ok: true });
   });
 
+  /**
+   * PA-337: Register an iOS/iPadOS APNs device token.
+   *
+   * Restricted to authenticated cookie sessions and bound Hub credentials;
+   * refused for unauthenticated callers, external bearer tokens (`pam_`,
+   * `pan_`, `phm_`, `pax_`, master token), and in-process MCP principals.
+   * Raw device tokens are never logged.
+   */
+  app.post(
+    '/api/push/native/register',
+    {
+      bodyLimit: 8192,
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Native push registration')) return;
+      const parsed = NativePushRegisterBody.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid native push registration.',
+          },
+        });
+      }
+      nativePush.register(parsed.data, {
+        sessionPublicId: request.authSession ? sessionPublicId(request.authSession.id) : null,
+      });
+      auditConfigChange(request, 'native push device registered', {
+        platform: parsed.data.platform,
+        environment: parsed.data.environment,
+        bundleId: parsed.data.bundleId,
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+        hasRelayUrl: Boolean(parsed.data.relayUrl),
+      });
+      return reply.header('cache-control', 'no-store').send({ ok: true });
+    },
+  );
+
+  /** PA-337: Unregister an iOS/iPadOS APNs device token. */
+  app.post(
+    '/api/push/native/unregister',
+    {
+      bodyLimit: 4096,
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Native push registration')) return;
+      const parsed = NativePushUnregisterBody.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid native push unregister request.',
+          },
+        });
+      }
+      nativePush.unregister(parsed.data.platform, parsed.data.deviceToken);
+      auditConfigChange(request, 'native push device unregistered', {
+        platform: parsed.data.platform,
+        tokenPrefix: deviceTokenPrefix(parsed.data.deviceToken),
+      });
+      return reply.header('cache-control', 'no-store').send({ ok: true });
+    },
+  );
+
   /** Lets the UI show "push is on for N devices" and test delivery. */
   app.get('/api/push/status', async () => ({
     enabled: push.isEnabled(),
     subscriptions: push.count(),
+    native: nativePush.status(),
   }));
 
   app.post('/api/push/test', async (_request, reply) => {

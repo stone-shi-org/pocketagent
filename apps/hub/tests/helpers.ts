@@ -3,7 +3,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { FastifyInstance } from 'fastify';
-import { DEFAULT_SESSION_MAX_LIFETIME_HOURS, type MdnsTransport } from '@pocketagent/node-kit';
+import {
+  DEFAULT_SESSION_MAX_LIFETIME_HOURS,
+  type MdnsTransport,
+  type NativePushServiceOptions,
+} from '@pocketagent/node-kit';
 import { buildHubApp, type HubContext } from '../src/app.js';
 import type { HubConfig } from '../src/config.js';
 import { openHubDatabase } from '../src/db.js';
@@ -35,6 +39,7 @@ export function makeHubConfig(overrides: Partial<HubConfig> = {}): HubConfig {
     webDistPath: '/nonexistent-web-dist',
     latestRelease: null,
     pushContact: 'mailto:pocketagent@localhost',
+    apns: null,
     // PA-110: never the real multicast socket in a test — see `startDiscovery`.
     mdnsDiscovery: false,
     ...overrides,
@@ -76,6 +81,7 @@ export async function createTestHub(
     sessionTouchIntervalMs?: number;
     sessionExpirySweepIntervalMs?: number;
     loggerStream?: NodeJS.WritableStream;
+    nativePushOptions?: Omit<NativePushServiceOptions, 'logger'>;
   } = {},
 ): Promise<TestHub> {
   const config = makeHubConfig(options.config ?? {});
@@ -112,6 +118,7 @@ export async function createTestHub(
       ? {}
       : { sessionExpirySweepIntervalMs: options.sessionExpirySweepIntervalMs }),
     ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
+    ...(options.nativePushOptions ? { nativePushOptions: options.nativePushOptions } : {}),
     serveStatic: false,
     // Off by default: a suite that wants health behaviour starts it itself,
     // and the rest should not have background probes racing their assertions.

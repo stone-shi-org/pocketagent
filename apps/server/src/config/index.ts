@@ -5,9 +5,12 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import {
+  ApnsConfigError,
   DEFAULT_SESSION_MAX_LIFETIME_HOURS,
   DEFAULT_SESSION_TTL_HOURS,
   MAX_SESSION_MAX_LIFETIME_HOURS,
+  parseApnsEnvConfig,
+  type ApnsConfig,
 } from '@pocketagent/node-kit';
 import { parseSettingsEncKey } from '../crypto/secret-box.js';
 import { isValidChromeExtensionId } from '../security-headers.js';
@@ -196,6 +199,12 @@ const RawEnv = z.object({
 
   POCKETAGENT_BACKEND: z.enum(['direct', 'tmux']).default('direct'),
   POCKETAGENT_PUSH_CONTACT: z.string().default('mailto:pocketagent@localhost'),
+  /** PA-337: Boot-time-only APNs settings (direct `.p8` signing or stateless HTTPS relay). */
+  POCKETAGENT_APNS_KEY_PATH: z.string().optional(),
+  POCKETAGENT_APNS_KEY_ID: z.string().optional(),
+  POCKETAGENT_APNS_TEAM_ID: z.string().optional(),
+  POCKETAGENT_APNS_BUNDLE_ID: z.string().optional(),
+  POCKETAGENT_APNS_RELAY_URL: z.string().optional(),
   POCKETAGENT_TMUX_BIN: z.string().default('tmux'),
   POCKETAGENT_TMUX_SOCKET: z.string().default('pocketagent'),
   POCKETAGENT_ADOPT_TMUX_SOCKET: z.string().default(''),
@@ -352,6 +361,8 @@ export interface Config {
   tmuxSessionScopeSlice: string | null;
   /** VAPID `sub` claim: a mailto: or https: URL identifying this deployment. */
   pushContact: string;
+  /** PA-337: Boot-time-only APNs delivery configuration (never persisted or exposed via API). */
+  apns?: ApnsConfig | null;
   /** True when bound to something other than loopback. */
   isNetworkExposed: boolean;
   /**
@@ -998,6 +1009,13 @@ export function loadConfig(
 
   const holderSocket = parseHolderSocketPath(e.POCKETAGENT_HOLDER_SOCKET);
 
+  let apns: ApnsConfig | null = null;
+  try {
+    apns = parseApnsEnvConfig(env, 'POCKETAGENT_APNS_');
+  } catch (err) {
+    throw new ConfigError(err instanceof ApnsConfigError ? err.message : String(err));
+  }
+
   return {
     nodeEnv: e.NODE_ENV,
     isProduction,
@@ -1038,6 +1056,7 @@ export function loadConfig(
     adoptTmuxSocket,
     tmuxSessionScopeSlice,
     pushContact: e.POCKETAGENT_PUSH_CONTACT.trim(),
+    apns,
     isNetworkExposed,
     mdnsAdvertise: e.POCKETAGENT_MDNS_ADVERTISE,
     codeServerBaseUrl: e.POCKETAGENT_CODE_SERVER_URL?.trim() || null,

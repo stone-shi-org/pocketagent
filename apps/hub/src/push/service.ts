@@ -2,6 +2,16 @@ import webpush from 'web-push';
 import type { PushPayload } from '@pocketagent/protocol';
 import type { HubDb } from '../db.js';
 
+export interface HubPushSendContext {
+  readonly hostId?: string;
+}
+
+export type HubPushDeliveryCounts = { sent: number; pruned: number };
+export type HubPushEventListener = (
+  payload: PushPayload,
+  context?: HubPushSendContext,
+) => void | HubPushDeliveryCounts | Promise<void | HubPushDeliveryCounts>;
+
 interface SubscriptionRow {
   endpoint: string;
   p256dh: string;
@@ -21,6 +31,7 @@ interface SubscriptionRow {
 export class HubPushService {
   private publicKey: string | null = null;
   private enabled = false;
+  private readonly listeners = new Set<HubPushEventListener>();
 
   constructor(
     private readonly db: HubDb,
@@ -85,40 +96,85 @@ export class HubPushService {
     return row.c;
   }
 
+  /**
+   * PA-337: Subscribe a listener invoked whenever the Hub sends a push
+   * notification (used by `NativePushService` to fan out APNs alerts alongside
+   * Web Push using the exact same `PushNotificationRelay` stream).
+   */
+  subscribeEvents(listener: HubPushEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   /** Deliver to every browser subscription, pruning any the push service rejects. */
-  async send(payload: PushPayload): Promise<{ sent: number; pruned: number }> {
-    if (!this.enabled) return { sent: 0, pruned: 0 };
-
-    const rows = this.db
-      .prepare('SELECT endpoint, p256dh, auth FROM hub_push_subscriptions')
-      .all() as SubscriptionRow[];
-    if (rows.length === 0) return { sent: 0, pruned: 0 };
-
+  async send(
+    payload: PushPayload,
+    context?: HubPushSendContext,
+  ): Promise<{ sent: number; pruned: number }> {
     let sent = 0;
     let pruned = 0;
-    const body = JSON.stringify(payload);
 
-    await Promise.all(
-      rows.map(async (row) => {
-        try {
-          await webpush.sendNotification(
-            { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
-            body,
-            { TTL: 600, urgency: 'high' },
+    const listenerPromises: Promise<void>[] = [];
+    for (const listener of this.listeners) {
+      try {
+        const res = listener(payload, context);
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          listenerPromises.push(
+            (res as Promise<void | HubPushDeliveryCounts>)
+              .then((counts) => {
+                if (counts) {
+                  sent += counts.sent;
+                  pruned += counts.pruned;
+                }
+              })
+              .catch((err: unknown) => {
+                this.logger?.warn({ err }, 'hub push event listener rejected');
+              }),
           );
-          sent++;
-        } catch (err) {
-          const status = (err as { statusCode?: number }).statusCode;
-          // 404/410 mean the browser dropped the subscription for good.
-          if (status === 404 || status === 410) {
-            this.unsubscribe(row.endpoint);
-            pruned++;
-          } else {
-            this.logger?.warn({ status }, 'push delivery failed');
-          }
+        } else if (res && typeof (res as HubPushDeliveryCounts).sent === 'number') {
+          sent += (res as HubPushDeliveryCounts).sent;
+          pruned += (res as HubPushDeliveryCounts).pruned;
         }
-      }),
-    );
+      } catch (err) {
+        this.logger?.warn({ err }, 'hub push event listener threw');
+      }
+    }
+
+    if (this.enabled) {
+      const rows = this.db
+        .prepare('SELECT endpoint, p256dh, auth FROM hub_push_subscriptions')
+        .all() as SubscriptionRow[];
+      if (rows.length > 0) {
+        const body = JSON.stringify(payload);
+        await Promise.all(
+          rows.map(async (row) => {
+            try {
+              await webpush.sendNotification(
+                { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } },
+                body,
+                { TTL: 600, urgency: 'high' },
+              );
+              sent++;
+            } catch (err) {
+              const status = (err as { statusCode?: number }).statusCode;
+              // 404/410 mean the browser dropped the subscription for good.
+              if (status === 404 || status === 410) {
+                this.unsubscribe(row.endpoint);
+                pruned++;
+              } else {
+                this.logger?.warn({ status }, 'push delivery failed');
+              }
+            }
+          }),
+        );
+      }
+    }
+
+    if (listenerPromises.length > 0) {
+      await Promise.all(listenerPromises);
+    }
 
     return { sent, pruned };
   }

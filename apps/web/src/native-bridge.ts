@@ -52,6 +52,8 @@ export interface PocketAgentNativeBridge {
   openWindow(hashOrUrl: string): void;
   setTerminalFocused(focused: boolean): void;
   openServerSwitcher(): void;
+  /** PA-337: Optional auth lifecycle hint so the native shell registers/unregisters APNs tokens. */
+  setAuthenticated?(authenticated: boolean): void;
 }
 
 declare global {
@@ -140,6 +142,12 @@ export const nativeBridge = {
     const bridge = getNativeBridge();
     if (!bridge) return;
     safeCall(() => bridge.openServerSwitcher());
+  },
+
+  setAuthenticated(authenticated: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setAuthenticated !== 'function') return;
+    safeCall(() => bridge.setAuthenticated?.(Boolean(authenticated)));
   },
 
   onNativeKey(
