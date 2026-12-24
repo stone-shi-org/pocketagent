@@ -785,9 +785,14 @@ export class NotesImportMaterializerService {
         if (
           this.feedSecrets &&
           source &&
+          sourceInitialOrigin !== null &&
           (source.kind === 'json_feed' || source.kind === 'rss')
         ) {
-          bearerToken = this.feedSecrets.decryptToken(vaultId, source.id);
+          bearerToken = this.feedSecrets.getTokenForOrigin(
+            vaultId,
+            source.id,
+            sourceInitialOrigin,
+          );
         }
 
         const dlResult = await downloadImportImages(candidateUrls, {

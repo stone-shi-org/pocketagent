@@ -1721,6 +1721,7 @@ export type DeleteVaultFeedSourceSecretResponse = z.infer<
 
 export const VaultFeedSourceSummary = VaultKnowledgeSourceBase.extend({
   hasAuthToken: z.boolean(),
+  tokenOriginMismatch: z.boolean().optional(),
 });
 export type VaultFeedSourceSummary = z.infer<typeof VaultFeedSourceSummary>;
 

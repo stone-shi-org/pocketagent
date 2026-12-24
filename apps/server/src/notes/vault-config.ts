@@ -43,7 +43,11 @@ import {
 } from '../doc-workspaces/index.js';
 import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
-import type { NotesFeedSecretStore } from './feed-secrets.js';
+import {
+  summarizeSourceSecretStatus,
+  type FeedSecretMetadata,
+  type NotesFeedSecretStore,
+} from './feed-secrets.js';
 import type { NotesSyncService } from './sync.js';
 
 /**
@@ -174,7 +178,7 @@ function sanitizeHolidays(raw: unknown): VaultHolidaysConfig | undefined {
 
 function sanitizeKnowledge(
   raw: unknown,
-  secretSourceIds?: ReadonlySet<string>,
+  secretMetadata?: ReadonlyMap<string, FeedSecretMetadata>,
 ): VaultKnowledgeConfig | undefined {
   if (!isPlainObject(raw)) return undefined;
   const normalized = normalizeVaultKnowledgeConfig(raw);
@@ -190,9 +194,13 @@ function sanitizeKnowledge(
   out.staleDays = normalized.staleDays;
   out.sources = normalized.sources.map((src) => {
     const clean = stripVaultKnowledgeSourceRuntimeFields(src);
-    return secretSourceIds !== undefined
-      ? { ...clean, hasAuthToken: secretSourceIds.has(clean.id) }
-      : clean;
+    if (secretMetadata === undefined) return clean;
+    const status = summarizeSourceSecretStatus(secretMetadata.get(clean.id), clean.urlOrQuery);
+    return {
+      ...clean,
+      hasAuthToken: status.hasAuthToken,
+      ...(status.tokenOriginMismatch ? { tokenOriginMismatch: true } : {}),
+    };
   });
   out.categories = normalized.categories;
   out.collectionRouting = normalized.collectionRouting;
@@ -927,8 +935,8 @@ export class NotesVaultConfigService {
 
     // Preserve all unknown top-level keys alongside normalized initial sections.
     const cleanHolidays = sanitizeHolidays(parsed.holidays);
-    const secretSourceIds = this.feedSecrets?.listSourceIdsWithSecrets(vaultId);
-    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge, secretSourceIds);
+    const secretMetadata = this.feedSecrets?.listSecretMetadata(vaultId);
+    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge, secretMetadata);
     const config: VaultConfigData = {
       ...parsed,
       formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,

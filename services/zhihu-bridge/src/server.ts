@@ -36,8 +36,8 @@ export interface BridgeServerDeps {
 }
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
-const DEFAULT_FEED_LIMIT = 50;
-const MAX_FEED_LIMIT = 200;
+const DEFAULT_FEED_LIMIT = 25;
+const MAX_FEED_LIMIT = 50;
 const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
 const DEFAULT_LOGIN_WINDOW_MS = 5 * 60_000;
 const MAX_RATE_LIMIT_BUCKETS = 10_000;

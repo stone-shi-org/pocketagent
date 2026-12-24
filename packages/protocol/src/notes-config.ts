@@ -474,6 +474,13 @@ export const VaultKnowledgeSourceBase = z.object({
    * `note_feed_source_secrets`. Stripped before writing `.pocketagent-notes/vault.json`.
    */
   hasAuthToken: z.boolean().optional(),
+  /**
+   * PA-340: Runtime-only boolean summary set to `true` when a stored bearer
+   * token exists for this source but is bound to a different origin than the
+   * source's current `urlOrQuery` (so the token is withheld until re-saved).
+   * Stripped before writing `.pocketagent-notes/vault.json`.
+   */
+  tokenOriginMismatch: z.boolean().optional(),
 });
 
 export const VaultKnowledgeSource = VaultKnowledgeSourceBase.superRefine((src, ctx) => {
@@ -502,7 +509,11 @@ export type VaultKnowledgeSource = z.infer<typeof VaultKnowledgeSource>;
 export function stripVaultKnowledgeSourceRuntimeFields(
   source: VaultKnowledgeSource,
 ): VaultKnowledgeSource {
-  const { hasAuthToken: _omit, ...persisted } = source;
+  const {
+    hasAuthToken: _omitAuth,
+    tokenOriginMismatch: _omitMismatch,
+    ...persisted
+  } = source;
   return persisted;
 }
 

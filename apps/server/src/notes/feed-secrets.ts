@@ -1,6 +1,7 @@
 import {
   MAX_FEED_AUTH_TOKEN_CHARS,
   VAULT_KNOWLEDGE_SOURCE_ID_RE,
+  normalizeVaultKnowledgeConfig,
   type DeleteVaultFeedSourceSecretResponse,
   type SetVaultFeedSourceSecretResponse,
 } from '@pocketagent/protocol';
@@ -14,20 +15,30 @@ import {
   DocWorkspaceNotFoundError,
   type DocWorkspaceService,
 } from '../doc-workspaces/index.js';
+import type { NotesVaultConfigService } from './vault-config.js';
 
 /**
- * PA-340 (Knowledge Import, Phase 1): Encrypted per-source bearer token store
- * backed by SQLite `note_feed_source_secrets`.
+ * PA-340 (Knowledge Import, Phase 1): Encrypted, origin-bound per-source bearer
+ * token store backed by SQLite `note_feed_source_secrets`.
  *
  * Security invariants:
  * - Tokens are encrypted at rest via `secret-box.ts` (`POCKETAGENT_SETTINGS_ENC_KEY`)
  *   and cascade-delete automatically when the owning Notes vault is removed.
- * - Tokens are NEVER written to `.pocketagent-notes/vault.json` (which is git-committed),
- *   NEVER revealed by any HTTP route, NEVER logged (neither plaintext nor ciphertext),
- *   and NEVER included in Hub templates.
- * - Unset `POCKETAGENT_SETTINGS_ENC_KEY` disables writing/decrypting secrets rather
- *   than failing boot (PA-28 rule); existing rows remain countable via `hasAuthToken`
- *   and deletable so orphaned secrets can always be cleared.
+ * - Every stored token is bound to the exact normalized `scheme://host[:port]`
+ *   origin of the source's configured `urlOrQuery` at `PUT` time (`bound_origin`).
+ *   Saving a token for a source without a valid `http(s)://` URL is rejected.
+ * - Callers MUST retrieve tokens strictly via `getTokenForOrigin` or
+ *   `resolveAuthTokenForOrigin`, which fail closed whenever the request URL's
+ *   exact origin does not equal `bound_origin` (including when `feeds/test`
+ *   supplies a different URL, when `vault.json` is edited/synced to another
+ *   origin, or for legacy rows with empty `bound_origin`).
+ * - Tokens are NEVER written to `.pocketagent-notes/vault.json`, NEVER revealed
+ *   by any HTTP route, NEVER logged (neither plaintext nor ciphertext), and
+ *   NEVER included in Hub templates.
+ * - Unset `POCKETAGENT_SETTINGS_ENC_KEY` disables writing/decrypting secrets
+ *   rather than failing boot (PA-28 rule); existing rows remain countable via
+ *   `hasAuthToken` / `tokenOriginMismatch` and deletable so orphaned secrets
+ *   can always be cleared.
  */
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
@@ -47,12 +58,20 @@ export class FeedSecretError extends Error {
 
 export type ResolvedFeedAuthToken =
   | { status: 'none' }
+  | { status: 'origin_mismatch' }
   | { status: 'ok'; token: string }
   | { status: 'unavailable'; message: string };
+
+export interface FeedSecretMetadata {
+  boundOrigin: string | null;
+  updatedAt: number;
+}
 
 export interface NotesFeedSecretStoreOptions {
   db: Db;
   docWorkspaces: DocWorkspaceService;
+  /** Used to derive and bind `bound_origin` from the source's configured URL at PUT time. */
+  notesVaultConfig?: NotesVaultConfigService;
   /** `undefined` disables setting/decrypting feed secrets without blocking boot (PA-28 rule). */
   encKey: Buffer | undefined;
   logger?: {
@@ -64,12 +83,55 @@ export interface NotesFeedSecretStoreOptions {
 
 interface FeedSecretRow {
   auth_token_ciphertext: string;
+  bound_origin: string;
   updated_at: number;
+}
+
+/**
+ * Extracts a canonical `scheme://host[:port]` origin from an `http://` or
+ * `https://` URL (or bare origin), rejecting non-`http(s)` schemes, control
+ * characters, missing hostnames, and embedded credentials.
+ */
+export function extractValidFeedOrigin(rawUrl: string | undefined | null): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname || parsed.origin === 'null') return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.origin;
+}
+
+/**
+ * Computes safe boolean source metadata (`hasAuthToken`, `tokenOriginMismatch`)
+ * without exposing secret bytes or stored origins.
+ */
+export function summarizeSourceSecretStatus(
+  meta: FeedSecretMetadata | undefined,
+  currentSourceUrlOrQuery: string,
+): { hasAuthToken: boolean; tokenOriginMismatch: boolean } {
+  if (!meta) {
+    return { hasAuthToken: false, tokenOriginMismatch: false };
+  }
+  const currentOrigin = extractValidFeedOrigin(currentSourceUrlOrQuery);
+  const tokenOriginMismatch =
+    meta.boundOrigin === null || currentOrigin === null || meta.boundOrigin !== currentOrigin;
+  return {
+    hasAuthToken: true,
+    tokenOriginMismatch,
+  };
 }
 
 export class NotesFeedSecretStore {
   private readonly db: Db;
   private readonly docWorkspaces: DocWorkspaceService;
+  private notesVaultConfig?: NotesVaultConfigService;
   private readonly encKey: Buffer | undefined;
   private readonly logger?: NotesFeedSecretStoreOptions['logger'];
   private readonly now: () => number;
@@ -77,9 +139,14 @@ export class NotesFeedSecretStore {
   constructor(opts: NotesFeedSecretStoreOptions) {
     this.db = opts.db;
     this.docWorkspaces = opts.docWorkspaces;
+    this.notesVaultConfig = opts.notesVaultConfig;
     this.encKey = opts.encKey;
     this.logger = opts.logger;
     this.now = opts.now ?? (() => Date.now());
+  }
+
+  attachVaultConfigService(notesVaultConfig: NotesVaultConfigService): void {
+    this.notesVaultConfig = notesVaultConfig;
   }
 
   get encryptionAvailable(): boolean {
@@ -116,11 +183,62 @@ export class NotesFeedSecretStore {
     return this.encKey;
   }
 
-  /** Sets or rotates the encrypted bearer token for `(vaultId, sourceId)`. Write-only. */
+  private resolveBoundOriginForPut(
+    vaultId: string,
+    sourceId: string,
+    explicitBoundUrlOrOrigin?: string,
+  ): string {
+    if (explicitBoundUrlOrOrigin !== undefined) {
+      const origin = extractValidFeedOrigin(explicitBoundUrlOrOrigin);
+      if (!origin) {
+        throw new FeedSecretError(
+          'Cannot save bearer token: source must have a valid http:// or https:// URL without embedded credentials.',
+          'invalid',
+          400,
+        );
+      }
+      return origin;
+    }
+
+    if (!this.notesVaultConfig) {
+      throw new FeedSecretError(
+        'Cannot bind bearer token origin: vault configuration service is unavailable.',
+        'invalid',
+        400,
+      );
+    }
+
+    const cfg = this.notesVaultConfig.getConfig(vaultId);
+    const knowledge = normalizeVaultKnowledgeConfig(cfg.config.knowledge);
+    const source = knowledge.sources.find((s) => s.id === sourceId);
+    if (!source) {
+      throw new FeedSecretError(
+        `Cannot save bearer token: source "${sourceId}" is not configured in vault.json with a valid http:// or https:// URL.`,
+        'invalid',
+        400,
+      );
+    }
+    const origin = extractValidFeedOrigin(source.urlOrQuery);
+    if (!origin) {
+      throw new FeedSecretError(
+        `Cannot save bearer token: source "${sourceId}" does not have a valid http:// or https:// URL.`,
+        'invalid',
+        400,
+      );
+    }
+    return origin;
+  }
+
+  /**
+   * Sets or rotates the encrypted bearer token for `(vaultId, sourceId)`,
+   * binding it strictly to the source's exact `http(s)://host[:port]` origin.
+   * Rejects sources without a valid `http(s)://` URL. Write-only.
+   */
   setSecret(
     vaultId: string,
     sourceId: string,
     rawToken: string,
+    explicitBoundUrlOrOrigin?: string,
   ): SetVaultFeedSourceSecretResponse {
     this.assertNotesVault(vaultId);
     const normalizedSourceId = this.normalizeSourceId(sourceId);
@@ -143,6 +261,11 @@ export class NotesFeedSecretStore {
       );
     }
 
+    const boundOrigin = this.resolveBoundOriginForPut(
+      vaultId,
+      normalizedSourceId,
+      explicitBoundUrlOrOrigin,
+    );
     const key = this.requireKey();
     const ciphertext = encryptSecret(token, key);
     const updatedAt = this.now();
@@ -150,13 +273,14 @@ export class NotesFeedSecretStore {
     this.db
       .prepare(
         `INSERT INTO note_feed_source_secrets (
-           vault_id, source_id, auth_token_ciphertext, updated_at
-         ) VALUES (?, ?, ?, ?)
+           vault_id, source_id, auth_token_ciphertext, bound_origin, updated_at
+         ) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (vault_id, source_id) DO UPDATE SET
            auth_token_ciphertext = excluded.auth_token_ciphertext,
+           bound_origin = excluded.bound_origin,
            updated_at = excluded.updated_at`,
       )
-      .run(vaultId, normalizedSourceId, ciphertext, updatedAt);
+      .run(vaultId, normalizedSourceId, ciphertext, boundOrigin, updatedAt);
 
     return {
       ok: true,
@@ -209,13 +333,44 @@ export class NotesFeedSecretStore {
   }
 
   /**
-   * Internal-only decryption used by `NotesFeedScoutService` and Phase 2/3
-   * import fetchers. Never exposed via any HTTP route or log line.
+   * Returns internal metadata (`boundOrigin`, `updatedAt`) per source in `vaultId`
+   * so read routes can derive `{ hasAuthToken, tokenOriginMismatch }` without
+   * exposing `boundOrigin` or secret bytes.
    */
-  resolveAuthToken(vaultId: string, sourceId: string): ResolvedFeedAuthToken {
+  listSecretMetadata(vaultId: string): Map<string, FeedSecretMetadata> {
+    const rows = this.db
+      .prepare(
+        `SELECT source_id, bound_origin, updated_at
+           FROM note_feed_source_secrets
+          WHERE vault_id = ?`,
+      )
+      .all(vaultId) as Array<{ source_id: string; bound_origin: string; updated_at: number }>;
+    const map = new Map<string, FeedSecretMetadata>();
+    for (const row of rows) {
+      map.set(row.source_id, {
+        boundOrigin: extractValidFeedOrigin(row.bound_origin),
+        updatedAt: row.updated_at,
+      });
+    }
+    return map;
+  }
+
+  /**
+   * Internal-only origin-verified decryption used by `NotesFeedScoutService`
+   * and import modules. Fails closed (`status: 'origin_mismatch'`) whenever the
+   * target URL's exact origin differs from the token's stored `bound_origin`
+   * (or when `bound_origin` is empty on a legacy row). Never exposed on any
+   * HTTP route or log line.
+   */
+  resolveAuthTokenForOrigin(
+    vaultId: string,
+    sourceId: string,
+    targetUrlOrOrigin: string,
+  ): ResolvedFeedAuthToken {
+    const targetOrigin = extractValidFeedOrigin(targetUrlOrOrigin);
     const row = this.db
       .prepare(
-        `SELECT auth_token_ciphertext, updated_at
+        `SELECT auth_token_ciphertext, bound_origin, updated_at
            FROM note_feed_source_secrets
           WHERE vault_id = ? AND source_id = ?
           LIMIT 1`,
@@ -223,6 +378,10 @@ export class NotesFeedSecretStore {
       .get(vaultId, sourceId) as FeedSecretRow | undefined;
     if (!row || !row.auth_token_ciphertext) {
       return { status: 'none' };
+    }
+    const boundOrigin = extractValidFeedOrigin(row.bound_origin);
+    if (targetOrigin === null || boundOrigin === null || boundOrigin !== targetOrigin) {
+      return { status: 'origin_mismatch' };
     }
     if (this.encKey === undefined) {
       return {
@@ -246,11 +405,17 @@ export class NotesFeedSecretStore {
   }
 
   /**
-   * Convenience internal-only helper returning the decrypted plaintext bearer
-   * token or `null` when absent or undecryptable.
+   * Origin-bound helper for internal callers (`import-materializer`,
+   * `import-media`, `feed-scout`, etc.). Returns the decrypted bearer token
+   * ONLY when `targetUrlOrOrigin`'s exact `scheme://host[:port]` matches the
+   * token's stored `bound_origin`; otherwise returns `null`.
    */
-  decryptToken(vaultId: string, sourceId: string): string | null {
-    const res = this.resolveAuthToken(vaultId, sourceId);
+  getTokenForOrigin(
+    vaultId: string,
+    sourceId: string,
+    targetUrlOrOrigin: string,
+  ): string | null {
+    const res = this.resolveAuthTokenForOrigin(vaultId, sourceId, targetUrlOrOrigin);
     return res.status === 'ok' ? res.token : null;
   }
 }

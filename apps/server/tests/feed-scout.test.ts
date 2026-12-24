@@ -28,6 +28,7 @@ import { MCP_TOOLS, isAllowedProvisionRoute } from '../src/mcp-server/tools.js';
 import { safeFetch, type SafeFetchOptions, type SafeFetchResponse } from '../src/net/safe-fetch.js';
 import {
   FeedScoutError,
+  FULL_CONTENT_FEED_MAX_BYTES,
   MAX_FEED_JSON_ITEMS,
   MAX_FEED_SUMMARY_CHARS,
   buildArxivQueryUrl,
@@ -1997,6 +1998,7 @@ describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and
             }
             if (url.includes('bridge-200-stale')) {
               const staleDoc = JSON.parse(SAMPLE_JSON_FEED_11) as Record<string, unknown>;
+              staleDoc.next_url = 'https://bridge-200-stale.example/feeds/all.json?cursor=eyJ0cyI6MX0&limit=25';
               staleDoc._bridge = {
                 state: 'auth_required',
                 authRequired: true,
@@ -2084,7 +2086,9 @@ describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and
     expect(staleFull.authReason).toBe('Captcha challenge encountered');
     expect(staleFull.adminUrl).toBe('https://zhihu-admin.example/auth');
     expect(staleFull.items).toHaveLength(2);
-    expect(staleFull.nextUrl).toBe('http://zhihu-bridge:8090/feeds/all.json?cursor=eyJ0cyI6MX0&limit=50');
+    expect(staleFull.nextUrl).toBe(
+      'https://bridge-200-stale.example/feeds/all.json?cursor=eyJ0cyI6MX0&limit=25',
+    );
 
     // `fetchFullContentSource` on 503 auth_required returns structured `{ ok: false, authRequired: true }` without throwing.
     const full503 = await activeApp.context.notesFeedScout.fetchFullContentSource(vault.id, 'bridge-503');
@@ -2182,11 +2186,338 @@ describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and
     expect(p2.nextUrl).toBeNull();
     expect(seenHeaders[1]?.auth).toBe('Bearer secret-token-page-test');
 
-    // Cross-origin `pageUrl` MUST NOT receive the source's stored Bearer token!
-    await activeApp.context.notesFeedScout.fetchFullContentSource(vault.id, 'paged-src', {
-      pageUrl: 'https://other-origin.example.com/feed.json?page=2',
+    // Cross-origin `pageUrl` MUST be refused BEFORE dialing safeFetchImpl (zero request, zero token leak)!
+    const crossOriginPage = await activeApp.context.notesFeedScout.fetchFullContentSource(
+      vault.id,
+      'paged-src',
+      {
+        pageUrl: 'https://other-origin.example.com/feed.json?page=2',
+      },
+    );
+    expect(crossOriginPage.ok).toBe(false);
+    expect(crossOriginPage.error).toMatch(/cross-origin pagination/i);
+    expect(seenHeaders).toHaveLength(2);
+  });
+
+  it('PA-340 rework: allows >2 MiB full-content pages up to 16 MiB while keeping 2 MiB digest cap and rejecting >16 MiB pages', async () => {
+    expect(FULL_CONTENT_FEED_MAX_BYTES).toBe(16 * 1024 * 1024);
+
+    // Build a ~3.2 MiB valid JSON Feed 1.1 page (50 articles x ~64 KiB each):
+    // exceeds the 2 MiB digest cap, stays comfortably under the 16 MiB full-content cap.
+    const articleHtml = `<p>${'Long technical Zhihu article body content. '.repeat(1_500)}</p>`;
+    const mediumLargePage = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Large Full-Content Page',
+      items: Array.from({ length: 50 }, (_, idx) => ({
+        id: `big-article-${idx}`,
+        url: `https://www.zhihu.com/question/100/answer/${idx}`,
+        title: `Long Article ${idx}`,
+        content_html: articleHtml,
+        summary: `Excerpt ${idx}`,
+      })),
     });
-    expect(seenHeaders[2]?.auth).toBeUndefined();
+    expect(Buffer.byteLength(mediumLargePage, 'utf8')).toBeGreaterThan(2.5 * 1024 * 1024);
+    expect(Buffer.byteLength(mediumLargePage, 'utf8')).toBeLessThan(FULL_CONTENT_FEED_MAX_BYTES);
+
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/feeds/3mb.json') {
+        res.writeHead(200, { 'content-type': 'application/feed+json; charset=utf-8' });
+        res.end(mediumLargePage);
+        return;
+      }
+      if (req.url === '/feeds/over-cap-declared.json') {
+        res.writeHead(200, {
+          'content-type': 'application/feed+json; charset=utf-8',
+          'content-length': String(FULL_CONTENT_FEED_MAX_BYTES + 1024),
+        });
+        res.end();
+        return;
+      }
+      if (req.url === '/feeds/over-cap-stream.json') {
+        res.writeHead(200, { 'content-type': 'application/feed+json; charset=utf-8' });
+        const chunk = Buffer.alloc(256 * 1024, 0x20);
+        // Stream 17 MiB (> 16 MiB cap) chunked without Content-Length.
+        let sent = 0;
+        const pump = (): void => {
+          while (sent < FULL_CONTENT_FEED_MAX_BYTES + 1024 * 1024 && !res.destroyed) {
+            sent += chunk.length;
+            if (!res.write(chunk)) {
+              res.once('drain', pump);
+              return;
+            }
+          }
+          if (!res.destroyed) res.end();
+        };
+        pump();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind local server');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      activeApp = await createTestApp({
+        POCKETAGENT_TRUSTED_FEED_ORIGINS: origin,
+      });
+
+      const vault = await createVaultWithSources(activeApp, [
+        makeSource({
+          id: 'big-full',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/3mb.json`,
+        }),
+        makeSource({
+          id: 'over-cap-declared',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/over-cap-declared.json`,
+        }),
+        makeSource({
+          id: 'over-cap-stream',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/over-cap-stream.json`,
+        }),
+      ]);
+
+      // 1) Full-content reader SUCCEEDS on 3+ MiB page (< 16 MiB cap).
+      const fullRes = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'big-full',
+      );
+      expect(fullRes.ok, fullRes.error ?? '').toBe(true);
+      expect(fullRes.items).toHaveLength(50);
+      expect(fullRes.items[0]!.rawHtml!.length).toBeGreaterThan(50_000);
+      expect(fullRes.items[0]!.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+
+      // 2) Digest scout (`POST /feeds/fetch`) STILL enforces the 2 MiB cap on the exact same 3+ MiB URL!
+      const digestRes = await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceIds: ['big-full'], markSeen: false },
+      });
+      expect(digestRes.statusCode).toBe(200);
+      const digestBody = FetchVaultFeedsResponse.parse(digestRes.json());
+      expect(digestBody.items).toHaveLength(0);
+      expect(digestBody.errors).toHaveLength(1);
+      expect(digestBody.errors[0]!.error).toMatch(/size cap|exceeds limit|maximum size/i);
+
+      // 3) Over-16-MiB pages (both declared Content-Length and chunked stream) are still strictly rejected!
+      const declaredOver = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'over-cap-declared',
+      );
+      expect(declaredOver.ok).toBe(false);
+      expect(declaredOver.error).toMatch(/size cap|exceeds limit|maximum size/i);
+
+      const streamOver = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'over-cap-stream',
+      );
+      expect(streamOver.ok).toBe(false);
+      expect(streamOver.error).toMatch(/size cap|exceeded maximum size/i);
+    } finally {
+      await new Promise<void>((resolve) => {
+        srv.closeAllConnections?.();
+        srv.close(() => resolve());
+      });
+    }
+  });
+
+  it('PA-340 rework: ignores <media:content>/<media:description> in RSS/Atom body extraction and blocks untrusted feeds from reaching trusted private origins via redirect or next_url', async () => {
+    // 1) Media RSS `<media:content>` and `<media:description>` MUST NOT shadow `<description>` / `<content>`.
+    const mediaRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Media RSS Blog</title>
+    <item>
+      <guid>media-rss-1</guid>
+      <title>Article With Hero Image</title>
+      <link>https://media.example.com/post-1</link>
+      <media:content url="https://cdn.example.com/hero.jpg" medium="image" width="1200" />
+      <media:description>Hero image caption</media:description>
+      <description><![CDATA[<p>Real RSS article body paragraph.</p>]]></description>
+    </item>
+  </channel>
+</rss>`;
+    const mediaRssSrc = makeSource({
+      id: 'media-rss',
+      kind: 'rss',
+      urlOrQuery: 'https://media.example.com/rss.xml',
+    });
+    const parsedMediaRss = parseRssOrAtomFullContent(mediaRss, mediaRssSrc);
+    expect(parsedMediaRss.items).toHaveLength(1);
+    expect(parsedMediaRss.items[0]!.rawHtml).toBe('<p>Real RSS article body paragraph.</p>');
+    expect(parsedMediaRss.items[0]!.summary).toBe('Real RSS article body paragraph.');
+
+    const digestMediaRss = parseRssOrAtomFeed(mediaRss, mediaRssSrc);
+    expect(digestMediaRss[0]!.summary).toBe('Real RSS article body paragraph.');
+
+    const mediaAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <title>Media Atom</title>
+  <entry>
+    <id>urn:uuid:media-atom-1</id>
+    <title>Atom With Media Content</title>
+    <link rel="alternate" href="https://media.example.com/atom-1" />
+    <media:content url="https://cdn.example.com/thumb.png" medium="image" />
+    <content type="html">&lt;p&gt;Real Atom body content.&lt;/p&gt;</content>
+  </entry>
+</feed>`;
+    const parsedMediaAtom = parseRssOrAtomFullContent(mediaAtom, mediaRssSrc);
+    expect(parsedMediaAtom.items[0]!.rawHtml).toBe('<p>Real Atom body content.</p>');
+    expect(parsedMediaAtom.items[0]!.summary).toBe('Real Atom body content.');
+
+    // 2) Cross-origin `next_url` / `<link rel="next">` pointing at a trusted private origin is dropped to `null`.
+    const untrustedSrc = makeSource({
+      id: 'untrusted-pub',
+      kind: 'json_feed',
+      urlOrQuery: 'https://public-blog.example/feed.json',
+    });
+    const crossOriginJson = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Public Feed',
+      next_url: 'http://zhihu-bridge:8090/feeds/all.json?cursor=steal',
+      items: [
+        {
+          id: 'pub-1',
+          url: 'https://public-blog.example/post-1',
+          title: 'Public Post',
+          content_html: '<p>Hello</p>',
+        },
+      ],
+    });
+    expect(parseJsonFeed11(crossOriginJson, untrustedSrc).nextUrl).toBeNull();
+
+    const crossOriginRss = `<?xml version="1.0"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Public RSS</title>
+    <atom:link rel="next" href="http://zhihu-bridge:8090/feeds/all.xml?p=2" />
+    <item><title>Post</title><link>https://public-blog.example/post-1</link></item>
+  </channel>
+</rss>`;
+    expect(
+      parseRssOrAtomFullContent(crossOriginRss, {
+        ...untrustedSrc,
+        kind: 'rss',
+        urlOrQuery: 'https://public-blog.example/rss.xml',
+      }).nextUrl,
+    ).toBeNull();
+
+    // 3) Untrusted feed redirecting to an allowlisted trusted private origin MUST be blocked!
+    let privateBridgeHits = 0;
+    const privateBridgeSrv = http.createServer((_req, res) => {
+      privateBridgeHits++;
+      res.writeHead(200, { 'content-type': 'application/feed+json' });
+      res.end(JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', items: [] }));
+    });
+    const publicRedirectSrv = http.createServer((_req, res) => {
+      res.writeHead(302, { location: `${privateOrigin}/feeds/all.json` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => privateBridgeSrv.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => publicRedirectSrv.listen(0, '127.0.0.1', () => resolve()));
+    const privAddr = privateBridgeSrv.address();
+    const pubAddr = publicRedirectSrv.address();
+    if (!privAddr || typeof privAddr === 'string' || !pubAddr || typeof pubAddr === 'string') {
+      throw new Error('Failed to bind test servers');
+    }
+    const privateOrigin = `http://127.0.0.1:${privAddr.port}`;
+
+    try {
+      activeApp = await createTestApp(
+        { POCKETAGENT_TRUSTED_FEED_ORIGINS: privateOrigin },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          notesFeedScoutOptions: {
+            // Use REAL safeFetch with a test requestFactory routing ONLY public-IP hop 1
+            // to `publicRedirectSrv` while keeping EVERY SSRF & trustedOrigins check live!
+            safeFetchImpl: (url, opts) =>
+              safeFetch(url, {
+                ...opts,
+                dnsLookup: async (host) =>
+                  host === 'untrusted-pub.example'
+                    ? [{ address: '93.184.216.34', family: 4 }]
+                    : [{ address: '127.0.0.1', family: 4 }],
+                requestFactory: (ctx, onResponse) =>
+                  http.request(
+                    {
+                      host: '127.0.0.1',
+                      port: ctx.url.hostname === 'untrusted-pub.example' ? pubAddr.port : privAddr.port,
+                      path: `${ctx.url.pathname || '/'}${ctx.url.search}`,
+                      method: ctx.method,
+                      headers: ctx.headers,
+                      agent: false,
+                      timeout: ctx.timeoutMs,
+                    },
+                    onResponse,
+                  ),
+              }),
+          },
+        },
+      );
+
+      const vault = await createVaultWithSources(activeApp, [
+        makeSource({
+          id: 'untrusted-redirect',
+          kind: 'json_feed',
+          urlOrQuery: 'http://untrusted-pub.example/feed.json',
+        }),
+      ]);
+
+      const fullAttempt = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'untrusted-redirect',
+      );
+      expect(fullAttempt.ok).toBe(false);
+      expect(fullAttempt.error).toMatch(/Blocked|private|loopback/i);
+      expect(privateBridgeHits).toBe(0);
+
+      const digestAttempt = await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceIds: ['untrusted-redirect'], markSeen: false },
+      });
+      expect(digestAttempt.statusCode).toBe(200);
+      const digestBody = FetchVaultFeedsResponse.parse(digestAttempt.json());
+      expect(digestBody.errors).toHaveLength(1);
+      expect(digestBody.errors[0]!.error).toMatch(/Blocked|private|loopback/i);
+      expect(privateBridgeHits).toBe(0);
+
+      // Direct cross-origin pageUrl pointing at privateOrigin is also rejected without dialing!
+      const pageAttempt = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'untrusted-redirect',
+        { pageUrl: `${privateOrigin}/feeds/all.json` },
+      );
+      expect(pageAttempt.ok).toBe(false);
+      expect(pageAttempt.error).toMatch(/cross-origin pagination/i);
+      expect(privateBridgeHits).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => {
+        privateBridgeSrv.closeAllConnections?.();
+        privateBridgeSrv.close(() => resolve());
+      });
+      await new Promise<void>((resolve) => {
+        publicRedirectSrv.closeAllConnections?.();
+        publicRedirectSrv.close(() => resolve());
+      });
+    }
   });
 
   it('passes adversarial large-input timing checks for JSON Feed 1.1 and full-content RSS 2.0', () => {

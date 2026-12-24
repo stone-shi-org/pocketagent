@@ -90,7 +90,7 @@ import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { ClipperError } from '../notes/clipper.js';
-import { FeedSecretError } from '../notes/feed-secrets.js';
+import { FeedSecretError, summarizeSourceSecretStatus } from '../notes/feed-secrets.js';
 import { FeedScoutError } from '../notes/feed-scout.js';
 import { ImportTriageError } from '../notes/import-triage.js';
 import { ImportClassifierError } from '../notes/import-classifier.js';
@@ -779,14 +779,19 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     try {
       const cfg = app.pocket.notesVaultConfig.getConfig(id);
       const knowledge = normalizeVaultKnowledgeConfig(cfg.config.knowledge);
-      const secretIds = app.pocket.notesFeedSecrets.listSourceIdsWithSecrets(id);
+      const secretMeta = app.pocket.notesFeedSecrets.listSecretMetadata(id);
       const body: VaultFeedSourcesResponse = {
         vaultId: id,
         encryptionAvailable: app.pocket.notesFeedSecrets.encryptionAvailable,
-        sources: knowledge.sources.map((src) => ({
-          ...stripVaultKnowledgeSourceRuntimeFields(src),
-          hasAuthToken: secretIds.has(src.id),
-        })),
+        sources: knowledge.sources.map((src) => {
+          const clean = stripVaultKnowledgeSourceRuntimeFields(src);
+          const status = summarizeSourceSecretStatus(secretMeta.get(clean.id), clean.urlOrQuery);
+          return {
+            ...clean,
+            hasAuthToken: status.hasAuthToken,
+            tokenOriginMismatch: status.tokenOriginMismatch,
+          };
+        }),
       };
       return noStore(reply).send(body);
     } catch (err) {

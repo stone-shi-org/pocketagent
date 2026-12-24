@@ -1129,6 +1129,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   const notesFeedSecrets = new NotesFeedSecretStore({
     db,
     docWorkspaces,
+    notesVaultConfig,
     encKey: config.settingsEncKey,
     logger: app.log,
   });

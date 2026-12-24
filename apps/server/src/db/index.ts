@@ -884,6 +884,7 @@ export const NOTE_FEED_SOURCE_SECRETS_DDL = `
     vault_id              TEXT NOT NULL,
     source_id             TEXT NOT NULL,
     auth_token_ciphertext TEXT NOT NULL,
+    bound_origin          TEXT NOT NULL DEFAULT '',
     updated_at            INTEGER NOT NULL,
     PRIMARY KEY (vault_id, source_id),
     FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
@@ -3946,8 +3947,20 @@ export function openDatabase(databasePath: string): Db {
   db.exec(NOTE_FEED_SEEN_DDL);
   pruneNoteFeedSeen(db);
   // PA-340 (Knowledge Import, Phase 1), same positional-migration hazard:
-  // ensure `note_feed_source_secrets` exists.
+  // ensure `note_feed_source_secrets` and its `bound_origin` column exist.
+  // Legacy rows without `bound_origin` default to `''` and fail closed
+  // (token withheld with `tokenOriginMismatch: true`) until re-saved.
   db.exec(NOTE_FEED_SOURCE_SECRETS_DDL);
+  const feedSecretColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_feed_source_secrets)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (feedSecretColumns.size > 0 && !feedSecretColumns.has('bound_origin')) {
+    db.exec(
+      "ALTER TABLE note_feed_source_secrets ADD COLUMN bound_origin TEXT NOT NULL DEFAULT ''",
+    );
+  }
   // PA-341 (Knowledge Import, Phase 2), same positional-migration hazard:
   // ensure `note_import_items`, its triggers, and `note_import_cursors` exist.
   // Deliberately NO pruning / TTL so skipped items remain deduplicated forever.

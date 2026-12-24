@@ -39,7 +39,10 @@ import {
   type SafeFetchResponse,
 } from '../net/safe-fetch.js';
 import { canonicalizeClipUrl, parseArxivUrl } from './clipper.js';
-import type { NotesFeedSecretStore } from './feed-secrets.js';
+import {
+  extractValidFeedOrigin,
+  type NotesFeedSecretStore,
+} from './feed-secrets.js';
 import type { NotesVaultConfigService } from './vault-config.js';
 
 /**
@@ -73,6 +76,14 @@ export const MAX_FEED_SUMMARY_CHARS = 600;
 export const MAX_FEED_ITEM_KEY_CHARS = 512;
 export const MAX_FEED_AUTHORS = 12;
 export const MAX_FEED_FULL_HTML_CHARS = 256 * 1024;
+/**
+ * PA-340: Wire and decompressed byte cap for full-content paginated feed reads
+ * (`fetchFullContentSource`). Digest reads (`fetchVaultFeeds`, `testVaultFeed`)
+ * keep the tighter 2 MiB `DEFAULT_SAFE_FETCH_MAX_BYTES` cap, while full-content
+ * JSON Feed 1.1 / RSS `<content:encoded>` pages (e.g. 25-50 long articles) can
+ * legitimately exceed 2 MiB. Strictly bounded to protect against OOM / zip bombs.
+ */
+export const FULL_CONTENT_FEED_MAX_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_FEED_JSON_ITEMS = 500;
 export const MAX_FEED_ITEM_TAGS = 32;
 export const MAX_FEED_ITEM_ATTACHMENTS = 32;
@@ -243,10 +254,12 @@ export interface ParsedFullContentFeed {
 }
 
 export interface FetchFullContentFeedOptions {
-  /** Optional explicit page URL (e.g. saved `nextUrl` pagination cursor). Defaults to `source.urlOrQuery`. */
+  /** Optional explicit page URL (e.g. saved `nextUrl` pagination cursor). Must match the source's origin. Defaults to `source.urlOrQuery`. */
   pageUrl?: string;
   /** Maximum per-item `rawHtml` / `contentText` characters (default `MAX_FEED_FULL_HTML_CHARS`). */
   maxHtmlChars?: number;
+  /** Optional wire/decompressed response byte cap override (clamped to `[1, fullContentMaxBytes]`, default `FULL_CONTENT_FEED_MAX_BYTES` = 16 MiB). */
+  maxBytes?: number;
   /** Optional recency cutoff in epoch ms; items with a known `publishedAt` older than this are omitted. */
   sinceCutoffMs?: number | null;
 }
@@ -284,6 +297,8 @@ export interface NotesFeedScoutServiceOptions {
   safeFetchImpl?: (url: string, opts?: SafeFetchOptions) => Promise<SafeFetchResponse>;
   dnsLookup?: SafeFetchDnsLookup;
   fetchTimeoutMs?: number;
+  /** Wire/decompressed byte cap for full-content feed pages (default `FULL_CONTENT_FEED_MAX_BYTES` = 16 MiB). */
+  fullContentMaxBytes?: number;
   maxConcurrency?: number;
 }
 
@@ -1093,6 +1108,44 @@ function extractRfc5005NextLink(container: XmlElement, baseUrl?: string): string
   return null;
 }
 
+/**
+ * Restricts a parsed pagination `next_url` / `<link rel="next">` strictly to
+ * the same exact `scheme://host[:port]` origin as `sourceUrlOrQuery`, so an
+ * untrusted feed cannot direct backfill pagination to a different origin (such
+ * as a private trusted sidecar origin or third-party host).
+ */
+function restrictNextUrlToSourceOrigin(
+  nextUrl: string | null,
+  sourceUrlOrQuery: string,
+): string | null {
+  if (!nextUrl) return null;
+  const sourceOrigin = extractValidFeedOrigin(sourceUrlOrQuery);
+  if (!sourceOrigin) return nextUrl;
+  const nextOrigin = extractValidFeedOrigin(nextUrl);
+  return nextOrigin === sourceOrigin ? nextUrl : null;
+}
+
+/**
+ * Finds an unprefixed `<content>` or Atom `<atom:content>` child element,
+ * strictly ignoring foreign-namespace elements such as Media RSS
+ * `<media:content url="..." medium="image" />` so media metadata is never
+ * mistaken for the RSS/Atom article body.
+ */
+function findBodyContentElement(el: XmlElement): XmlElement | undefined {
+  return el.children.find((c) => {
+    const lower = c.name.toLowerCase();
+    return lower === 'content' || lower === 'atom:content';
+  });
+}
+
+/**
+ * Finds an unprefixed RSS `<description>` element (ignoring `<media:description>`
+ * so Media RSS captions do not shadow the item's primary description).
+ */
+function findRssDescriptionElement(el: XmlElement): XmlElement | undefined {
+  return el.children.find((c) => c.name.toLowerCase() === 'description');
+}
+
 function normalizeTagList(rawTags: readonly string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -1162,9 +1215,11 @@ export function parseRssOrAtomFullContent(
     const homePageUrl = channelLinkEl
       ? tryValidateHttpFeedUrl(channelLinkEl.directText.trim() || channelLinkEl.attrs.href?.trim() || '', baseUrl)
       : null;
-    const nextUrl =
+    const nextUrl = restrictNextUrlToSourceOrigin(
       (channel ? extractRfc5005NextLink(channel, baseUrl) : null) ??
-      extractRfc5005NextLink(root, baseUrl);
+        extractRfc5005NextLink(root, baseUrl),
+      source.urlOrQuery,
+    );
 
     for (const itemEl of rssItems) {
       const titleEl = findChild(itemEl, 'title');
@@ -1194,7 +1249,7 @@ export function parseRssOrAtomFullContent(
       const modifiedAt = normalizeIsoTimestamp(findChild(itemEl, 'updated')?.directText);
 
       const contentEncodedEl = findChildExactOrLocal(itemEl, 'content:encoded', 'encoded');
-      const descEl = findChild(itemEl, 'description');
+      const descEl = findRssDescriptionElement(itemEl);
       const summaryEl = descEl ?? contentEncodedEl ?? findChild(itemEl, 'summary');
       const summary = summaryEl
         ? cleanHtmlToPlainText(
@@ -1203,7 +1258,8 @@ export function parseRssOrAtomFullContent(
           )
         : '';
 
-      const fullEl = contentEncodedEl ?? findChild(itemEl, 'content') ?? descEl ?? findChild(itemEl, 'summary');
+      const fullEl =
+        contentEncodedEl ?? findBodyContentElement(itemEl) ?? descEl ?? findChild(itemEl, 'summary');
       let rawHtml: string | null = null;
       let rawHtmlTruncated = false;
       if (fullEl) {
@@ -1300,7 +1356,10 @@ export function parseRssOrAtomFullContent(
         }) || null
       : null;
     const homePageUrl = extractAtomAlternateLink(root, baseUrl);
-    const nextUrl = extractRfc5005NextLink(root, baseUrl);
+    const nextUrl = restrictNextUrlToSourceOrigin(
+      extractRfc5005NextLink(root, baseUrl),
+      source.urlOrQuery,
+    );
 
     const entries = findChildren(root, 'entry');
     for (const entryEl of entries) {
@@ -1324,7 +1383,7 @@ export function parseRssOrAtomFullContent(
       const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
       const modifiedAt = normalizeIsoTimestamp(findChild(entryEl, 'updated')?.directText);
 
-      const contentEl = findChild(entryEl, 'content');
+      const contentEl = findBodyContentElement(entryEl);
       const summaryEl = findChild(entryEl, 'summary') ?? contentEl;
       const summary = summaryEl
         ? cleanHtmlToPlainText(
@@ -1485,7 +1544,10 @@ export function parseJsonFeed11(
 
   const title = typeof doc.title === 'string' ? cleanTitleText(doc.title) || null : null;
   const homePageUrl = tryValidateHttpFeedUrl(doc.home_page_url, baseUrl);
-  const nextUrl = tryValidateHttpFeedUrl(doc.next_url, baseUrl);
+  const nextUrl = restrictNextUrlToSourceOrigin(
+    tryValidateHttpFeedUrl(doc.next_url, baseUrl),
+    source.urlOrQuery,
+  );
 
   let authRequired = false;
   let authReason: string | null = null;
@@ -1839,7 +1901,7 @@ export function parseRssOrAtomFeed(
       const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
 
       const descEl =
-        findChild(itemEl, 'description') ??
+        findRssDescriptionElement(itemEl) ??
         findChildExactOrLocal(itemEl, 'content:encoded', 'encoded') ??
         findChild(itemEl, 'summary');
       const summary = descEl
@@ -1910,7 +1972,7 @@ export function parseRssOrAtomFeed(
       const pubEl = findChild(entryEl, 'published') ?? findChild(entryEl, 'updated');
       const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
 
-      const summaryEl = findChild(entryEl, 'summary') ?? findChild(entryEl, 'content');
+      const summaryEl = findChild(entryEl, 'summary') ?? findBodyContentElement(entryEl);
       const summary = summaryEl
         ? cleanHtmlToPlainText(
             elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
@@ -2560,6 +2622,7 @@ export class NotesFeedScoutService {
   private readonly safeFetchImpl: (url: string, opts?: SafeFetchOptions) => Promise<SafeFetchResponse>;
   private readonly dnsLookup?: SafeFetchDnsLookup;
   private readonly fetchTimeoutMs: number;
+  private readonly fullContentMaxBytes: number;
   private readonly maxConcurrency: number;
 
   constructor(opts: NotesFeedScoutServiceOptions) {
@@ -2579,14 +2642,34 @@ export class NotesFeedScoutService {
     this.safeFetchImpl = opts.safeFetchImpl ?? safeFetch;
     this.dnsLookup = opts.dnsLookup;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FEED_SCOUT_TIMEOUT_MS;
+    this.fullContentMaxBytes = Math.max(
+      1,
+      Math.floor(opts.fullContentMaxBytes ?? FULL_CONTENT_FEED_MAX_BYTES),
+    );
     this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? DEFAULT_FEED_SCOUT_CONCURRENCY);
   }
 
   /**
-   * Resolves optional encrypted bearer auth for `(vaultId, source.id)`.
-   * Only attaches `Authorization: Bearer ...` when `targetUrl` shares the exact
-   * origin of `source.urlOrQuery` (preventing a hostile `next_url` from
-   * exfiltrating a stored bearer token to another origin).
+   * Scopes `trustedOrigins` strictly to the current source's own exact origin
+   * when that origin is in `POCKETAGENT_TRUSTED_FEED_ORIGINS`. Untrusted public
+   * feeds receive `undefined` so a redirect from an untrusted feed can NEVER
+   * pivot into a private trusted sidecar origin (nor can trusted bridge A pivot
+   * into trusted bridge B).
+   */
+  private trustedOriginsForSource(source: VaultKnowledgeSource): ReadonlySet<string> | undefined {
+    if (this.trustedOrigins.size === 0) return undefined;
+    if (source.kind !== 'rss' && source.kind !== 'json_feed') return undefined;
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
+    if (!sourceOrigin || !this.trustedOrigins.has(sourceOrigin)) return undefined;
+    return new Set([sourceOrigin]);
+  }
+
+  /**
+   * Resolves optional encrypted, origin-bound bearer auth for `(vaultId, source.id)`.
+   * Only attaches `Authorization: Bearer ...` when `targetUrl`'s exact origin
+   * matches BOTH the token's stored `bound_origin` (captured at `PUT` time) AND
+   * `source.urlOrQuery`'s origin. Fails closed on `feeds/test` URL overrides,
+   * edited/synced `vault.json` URL origin changes, and cross-origin pagination.
    */
   private buildSourceAuthHeader(
     vaultId: string,
@@ -2596,22 +2679,18 @@ export class NotesFeedScoutService {
     if (!this.feedSecrets) return {};
     if (source.kind !== 'rss' && source.kind !== 'json_feed') return {};
 
-    const resolved = this.feedSecrets.resolveAuthToken(vaultId, source.id);
-    if (resolved.status === 'none') return {};
-    if (resolved.status === 'unavailable') {
-      throw new FeedScoutError(resolved.message, 'fetch_failed', 409);
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
+    const targetOrigin = extractValidFeedOrigin(targetUrl);
+    if (!sourceOrigin || !targetOrigin || targetOrigin !== sourceOrigin) {
+      return {};
     }
 
-    let sourceOrigin: string;
-    let targetOrigin: string;
-    try {
-      sourceOrigin = new URL(source.urlOrQuery).origin;
-      targetOrigin = new URL(targetUrl).origin;
-    } catch {
+    const resolved = this.feedSecrets.resolveAuthTokenForOrigin(vaultId, source.id, targetOrigin);
+    if (resolved.status === 'none' || resolved.status === 'origin_mismatch') {
       return {};
     }
-    if (targetOrigin !== sourceOrigin) {
-      return {};
+    if (resolved.status === 'unavailable') {
+      throw new FeedScoutError(resolved.message, 'fetch_failed', 409);
     }
     return { authorization: `Bearer ${resolved.token}` };
   }
@@ -2730,13 +2809,14 @@ export class NotesFeedScoutService {
     }
 
     const authHeaders = this.buildSourceAuthHeader(vaultId, source, targetUrl);
+    const scopedTrustedOrigins = this.trustedOriginsForSource(source);
 
     const response = await this.safeFetchImpl(targetUrl, {
       method: 'GET',
       timeoutMs: this.fetchTimeoutMs,
       maxBytes: DEFAULT_SAFE_FETCH_MAX_BYTES,
       headers: { accept: acceptHeader, ...authHeaders },
-      ...(this.trustedOrigins.size > 0 ? { trustedOrigins: this.trustedOrigins } : {}),
+      ...(scopedTrustedOrigins ? { trustedOrigins: scopedTrustedOrigins } : {}),
       ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
     });
 
@@ -2873,6 +2953,7 @@ export class NotesFeedScoutService {
       };
     }
 
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
     let targetUrl = source.urlOrQuery;
     if (opts.pageUrl !== undefined) {
       const validatedPageUrl = tryValidateHttpFeedUrl(opts.pageUrl, source.urlOrQuery);
@@ -2893,6 +2974,24 @@ export class NotesFeedScoutService {
           error: 'Invalid pagination pageUrl; must be a valid http:// or https:// URL without embedded credentials.',
         };
       }
+      const pageOrigin = extractValidFeedOrigin(validatedPageUrl);
+      if (!sourceOrigin || !pageOrigin || pageOrigin !== sourceOrigin) {
+        return {
+          ok: false,
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceKind: source.kind,
+          finalUrl: null,
+          feedTitle: null,
+          homePageUrl: null,
+          nextUrl: null,
+          items: [],
+          authRequired: false,
+          authReason: null,
+          adminUrl,
+          error: 'Refusing cross-origin pagination URL; pageUrl must match the source origin.',
+        };
+      }
       targetUrl = validatedPageUrl;
     }
 
@@ -2901,14 +3000,20 @@ export class NotesFeedScoutService {
         ? 'application/feed+json, application/json;q=0.9, */*;q=0.1'
         : 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1';
 
+    const effectiveMaxBytes =
+      opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.min(this.fullContentMaxBytes, Math.floor(opts.maxBytes))
+        : this.fullContentMaxBytes;
+
     try {
       const authHeaders = this.buildSourceAuthHeader(vaultId, source, targetUrl);
+      const scopedTrustedOrigins = this.trustedOriginsForSource(source);
       const response = await this.safeFetchImpl(targetUrl, {
         method: 'GET',
         timeoutMs: this.fetchTimeoutMs,
-        maxBytes: DEFAULT_SAFE_FETCH_MAX_BYTES,
+        maxBytes: effectiveMaxBytes,
         headers: { accept: acceptHeader, ...authHeaders },
-        ...(this.trustedOrigins.size > 0 ? { trustedOrigins: this.trustedOrigins } : {}),
+        ...(scopedTrustedOrigins ? { trustedOrigins: scopedTrustedOrigins } : {}),
         ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
       });
 
