@@ -4,6 +4,8 @@ import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BatchUpdateNoteAnnotationsRequest,
+  BatchUpdateVaultImportsRequest,
+  ClassifyVaultImportsRequest,
   ClipUrlRequest,
   ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
@@ -17,7 +19,9 @@ import {
   DiscardVaultWorktreeRequest,
   FetchVaultFeedsRequest,
   LIMITS,
+  ListVaultImportsQuery,
   MAX_ATTACHMENT_NAME_CHARS,
+  MAX_IMPORT_PUSH_BODY_BYTES,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   ManagePaperNotebookPagesRequest,
   ManagePdfNotebookPagesRequest,
@@ -32,6 +36,7 @@ import {
   NotesSearchRequest,
   OpenPeriodicNoteRequest,
   PatchVaultConfigRequest,
+  PushVaultImportsRequest,
   ResolveVaultSyncConflictsRequest,
   SaveInkNotebookPageRequest,
   SaveNoteRequest,
@@ -40,6 +45,7 @@ import {
   SetNotePinRequest,
   SetNoteStarRequest,
   SetVaultFeedSourceSecretRequest,
+  SyncVaultImportsRequest,
   TestVaultFeedRequest,
   ToggleNoteTaskRequest,
   ToggleNotebookFlagRequest,
@@ -85,6 +91,8 @@ import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { ClipperError } from '../notes/clipper.js';
 import { FeedSecretError } from '../notes/feed-secrets.js';
 import { FeedScoutError } from '../notes/feed-scout.js';
+import { ImportTriageError } from '../notes/import-triage.js';
+import { ImportClassifierError } from '../notes/import-classifier.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -186,6 +194,22 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof FeedSecretError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportTriageError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportClassifierError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -799,6 +823,157 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-341 (Knowledge Import, Phase 2): Durable triage queue, sync, push & pre-classifier ----
+
+  /**
+   * PA-341: Incremental or resumable backfill sync from a configured full-content
+   * feed source into SQLite `note_import_items` + `note_import_cursors`.
+   * Restricted strictly to browser cookie session (+ CSRF) or bound Hub `pah_`
+   * (refused on `/mcp` and `isAllowedProvisionRoute`). Never logs item text.
+   */
+  app.post('/api/notes/vaults/:id/imports/sync', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import sync')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = SyncVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid import sync payload.',
+        },
+      });
+    }
+    try {
+      const result = await app.pocket.notesImportTriage.syncSource(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Generic normalized JSON Feed 1.1 batch ingest feeding the same
+   * SQLite triage queue and dedup ledger as live sync (bounded payload & count).
+   */
+  app.post(
+    '/api/notes/vaults/:id/imports/push',
+    { bodyLimit: MAX_IMPORT_PUSH_BODY_BYTES },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Vault import push')) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = PushVaultImportsRequest.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        // Never echo pushed item titles, URLs, excerpts, or HTML in validation errors.
+        return noStore(reply).code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid JSON Feed push payload.',
+          },
+        });
+      }
+      try {
+        const result = app.pocket.notesImportTriage.pushJsonFeed(id, parsed.data);
+        return noStore(reply).send(result);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  /**
+   * PA-341: Paginated triage queue list with filters (`status`, `sourceId`,
+   * `collection`, `category`, `itemType`, `q`) and vault-wide facets
+   * (`byStatus`, `byCollection`, `byCategory`, `cursors`).
+   */
+  app.get('/api/notes/vaults/:id/imports', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import queue')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ListVaultImportsQuery.safeParse(request.query ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid import query parameters.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportTriage.listImports(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Bulk update `status` (`pending` / `approved` / `skipped`) and/or
+   * `chosenCategory` by explicit item IDs or filtered selection. Automatically
+   * clears `raw_html` when items transition to `'skipped'`.
+   */
+  app.patch('/api/notes/vaults/:id/imports/batch', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import triage')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = BatchUpdateVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid batch triage payload.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportTriage.batchUpdateImports(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Optional batched LLM pre-classifier over `pending` triage items
+   * (`chosen_category IS NULL`). Uses nonce-fenced untrusted item metadata
+   * (<= 400-char excerpt, hostnames only), never touches non-pending items or
+   * vault files, and logs zero item text.
+   */
+  app.post('/api/notes/vaults/:id/imports/classify', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import classification')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ClassifyVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid classification request.',
+        },
+      });
+    }
+
+    const abortController = new AbortController();
+    const onAborted = (): void => abortController.abort();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    };
+    request.raw.on('aborted', onAborted);
+    reply.raw.on('close', onClose);
+
+    try {
+      const result = await app.pocket.notesImportClassifier.classifyPendingImports(
+        id,
+        parsed.data,
+        { signal: abortController.signal },
+      );
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    } finally {
+      request.raw.off('aborted', onAborted);
+      reply.raw.off('close', onClose);
     }
   });
 

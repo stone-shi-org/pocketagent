@@ -1775,3 +1775,317 @@ export const MarkVaultFeedsSeenResponse = z.object({
   markedCount: z.number().int().nonnegative(),
 });
 export type MarkVaultFeedsSeenResponse = z.infer<typeof MarkVaultFeedsSeenResponse>;
+
+/**
+ * PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue, resumable
+ * backfill / incremental sync, generic JSON Feed 1.1 push ingest, bulk triage
+ * updates, and optional batched LLM pre-classifier DTOs.
+ */
+export const DEFAULT_IMPORT_SYNC_MAX_PAGES = 5;
+export const MAX_IMPORT_SYNC_PAGES = 20;
+export const MAX_IMPORT_PUSH_ITEMS = 200;
+export const MAX_IMPORT_PUSH_BODY_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_IMPORT_LIST_LIMIT = 50;
+export const MAX_IMPORT_LIST_LIMIT = 200;
+export const MAX_IMPORT_BATCH_IDS = 500;
+export const DEFAULT_IMPORT_CLASSIFY_BATCH_SIZE = 25;
+export const MAX_IMPORT_CLASSIFY_BATCH_SIZE = 25;
+export const DEFAULT_IMPORT_CLASSIFY_MAX_ITEMS = 100;
+export const MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST = 250;
+export const MAX_IMPORT_CLASSIFY_EXCERPT_CHARS = 400;
+export const MAX_IMPORT_CLASSIFY_REASON_CHARS = 240;
+
+export const VaultImportItemStatus = z.enum([
+  'pending',
+  'approved',
+  'imported',
+  'skipped',
+  'deleted_upstream',
+]);
+export type VaultImportItemStatus = z.infer<typeof VaultImportItemStatus>;
+
+export const VaultImportSyncMode = z.enum(['incremental', 'backfill']);
+export type VaultImportSyncMode = z.infer<typeof VaultImportSyncMode>;
+
+export const VaultImportItem = z.object({
+  id: z.string(),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  externalId: z.string(),
+  canonicalUrl: z.string(),
+  collectionName: z.string(),
+  itemType: z.string(),
+  title: z.string(),
+  author: z.string(),
+  voteupCount: z.number().int().nullable(),
+  publishedAt: z.string().nullable(),
+  excerpt: z.string(),
+  outboundUrls: z.array(z.string()),
+  outboundHosts: z.array(z.string()),
+  status: VaultImportItemStatus,
+  proposedCategory: z.string().nullable(),
+  chosenCategory: z.string().nullable(),
+  confidence: z.number().min(0).max(1).nullable(),
+  reason: z.string().nullable(),
+  landedPath: z.string().nullable(),
+  hasRawHtml: z.boolean(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type VaultImportItem = z.infer<typeof VaultImportItem>;
+
+export const VaultImportCursor = z.object({
+  vaultId: z.string(),
+  sourceId: z.string(),
+  backfillNextUrl: z.string().nullable(),
+  backfillCompleted: z.boolean(),
+  lastSyncAt: z.number().int().nullable(),
+  lastSyncMode: VaultImportSyncMode.nullable(),
+  authRequired: z.boolean(),
+  lastError: z.string().nullable(),
+  adminUrl: z.string().nullable(),
+});
+export type VaultImportCursor = z.infer<typeof VaultImportCursor>;
+
+export const SyncVaultImportsRequest = z.object({
+  sourceId: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_SOURCE_ID_RE,
+      'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    ),
+  mode: VaultImportSyncMode.default('incremental'),
+  maxPages: z.number().int().min(1).max(MAX_IMPORT_SYNC_PAGES).optional(),
+  resetCursor: z.boolean().optional(),
+});
+export type SyncVaultImportsRequest = z.infer<typeof SyncVaultImportsRequest>;
+
+export const SyncVaultImportsResponse = z.object({
+  ok: z.boolean(),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  mode: VaultImportSyncMode,
+  pagesFetched: z.number().int().nonnegative(),
+  itemsSeen: z.number().int().nonnegative(),
+  insertedCount: z.number().int().nonnegative(),
+  autoSkippedCount: z.number().int().nonnegative(),
+  dedupedCount: z.number().int().nonnegative(),
+  stoppedEarly: z.boolean(),
+  backfillCompleted: z.boolean(),
+  nextUrl: z.string().nullable(),
+  authRequired: z.boolean(),
+  adminUrl: z.string().nullable(),
+  error: z.string().nullable(),
+  cursor: VaultImportCursor,
+});
+export type SyncVaultImportsResponse = z.infer<typeof SyncVaultImportsResponse>;
+
+export const PushVaultImportsFeedPayload = z
+  .object({
+    version: z.string().optional(),
+    title: z.string().optional(),
+    home_page_url: z.string().optional(),
+    next_url: z.string().optional(),
+    items: z
+      .array(z.record(z.string(), z.unknown()))
+      .max(
+        MAX_IMPORT_PUSH_ITEMS,
+        `Push batch exceeds maximum of ${MAX_IMPORT_PUSH_ITEMS} items per request.`,
+      ),
+  })
+  .passthrough();
+export type PushVaultImportsFeedPayload = z.infer<typeof PushVaultImportsFeedPayload>;
+
+export const PushVaultImportsRequest = z
+  .object({
+    sourceId: z
+      .string()
+      .trim()
+      .regex(
+        VAULT_KNOWLEDGE_SOURCE_ID_RE,
+        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+      )
+      .optional(),
+    sourceName: z.string().trim().min(1).max(160).optional(),
+    feed: PushVaultImportsFeedPayload.optional(),
+    version: z.string().optional(),
+    title: z.string().optional(),
+    home_page_url: z.string().optional(),
+    next_url: z.string().optional(),
+    items: z
+      .array(z.record(z.string(), z.unknown()))
+      .max(
+        MAX_IMPORT_PUSH_ITEMS,
+        `Push batch exceeds maximum of ${MAX_IMPORT_PUSH_ITEMS} items per request.`,
+      )
+      .optional(),
+  })
+  .passthrough()
+  .superRefine((data, ctx) => {
+    if (!data.feed && !Array.isArray(data.items)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Request must provide a JSON Feed 1.1 object in "feed" or a top-level "items" array.',
+        path: ['items'],
+      });
+    }
+  });
+export type PushVaultImportsRequest = z.infer<typeof PushVaultImportsRequest>;
+
+export const PushVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  receivedCount: z.number().int().nonnegative(),
+  insertedCount: z.number().int().nonnegative(),
+  autoSkippedCount: z.number().int().nonnegative(),
+  dedupedCount: z.number().int().nonnegative(),
+  invalidCount: z.number().int().nonnegative(),
+});
+export type PushVaultImportsResponse = z.infer<typeof PushVaultImportsResponse>;
+
+export const ListVaultImportsStatusFilter = z.enum([
+  'all',
+  'pending',
+  'approved',
+  'imported',
+  'skipped',
+  'deleted_upstream',
+]);
+export type ListVaultImportsStatusFilter = z.infer<typeof ListVaultImportsStatusFilter>;
+
+export const ListVaultImportsQuery = z.object({
+  status: ListVaultImportsStatusFilter.optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  itemType: z.string().trim().min(1).max(64).optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(MAX_IMPORT_LIST_LIMIT).optional(),
+  offset: z.coerce.number().int().min(0).max(100_000).optional(),
+});
+export type ListVaultImportsQuery = z.infer<typeof ListVaultImportsQuery>;
+
+export const VaultImportStatusCounts = z.object({
+  pending: z.number().int().nonnegative(),
+  approved: z.number().int().nonnegative(),
+  imported: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  deleted_upstream: z.number().int().nonnegative(),
+});
+export type VaultImportStatusCounts = z.infer<typeof VaultImportStatusCounts>;
+
+export const ListVaultImportsResponse = z.object({
+  vaultId: z.string(),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  items: z.array(VaultImportItem),
+  byStatus: VaultImportStatusCounts,
+  byCollection: z.record(z.string(), z.number().int().nonnegative()),
+  byCategory: z.record(z.string(), z.number().int().nonnegative()),
+  cursors: z.array(VaultImportCursor),
+});
+export type ListVaultImportsResponse = z.infer<typeof ListVaultImportsResponse>;
+
+export const BatchUpdateImportStatus = z.enum(['pending', 'approved', 'skipped']);
+export type BatchUpdateImportStatus = z.infer<typeof BatchUpdateImportStatus>;
+
+export const VaultImportSelectionFilter = z.object({
+  status: VaultImportItemStatus.optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  itemType: z.string().trim().min(1).max(64).optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+});
+export type VaultImportSelectionFilter = z.infer<typeof VaultImportSelectionFilter>;
+
+export const BatchUpdateVaultImportsRequest = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(64)).min(1).max(MAX_IMPORT_BATCH_IDS).optional(),
+    filter: VaultImportSelectionFilter.optional(),
+    status: BatchUpdateImportStatus.optional(),
+    chosenCategory: z.string().trim().min(1).max(80).nullable().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasIds = Array.isArray(data.ids) && data.ids.length > 0;
+    const hasFilter = data.filter !== undefined;
+    if (!hasIds && !hasFilter) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must specify either "ids" or "filter" to select items.',
+        path: ['ids'],
+      });
+    }
+    if (hasIds && hasFilter) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Specify either "ids" or "filter", not both.',
+        path: ['filter'],
+      });
+    }
+    if (data.status === undefined && data.chosenCategory === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must specify at least one of "status" or "chosenCategory".',
+        path: ['status'],
+      });
+    }
+    if (data.chosenCategory === 'skip' && data.status === 'approved') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set status to "approved" when chosenCategory is "skip".',
+        path: ['status'],
+      });
+    }
+  });
+export type BatchUpdateVaultImportsRequest = z.infer<typeof BatchUpdateVaultImportsRequest>;
+
+export const BatchUpdateVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  updatedCount: z.number().int().nonnegative(),
+});
+export type BatchUpdateVaultImportsResponse = z.infer<typeof BatchUpdateVaultImportsResponse>;
+
+export const ClassifyVaultImportsRequest = z.object({
+  ids: z
+    .array(z.string().trim().min(1).max(64))
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST)
+    .optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  onlyUnclassified: z.boolean().default(true),
+  maxItems: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST)
+    .default(DEFAULT_IMPORT_CLASSIFY_MAX_ITEMS),
+  batchSize: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_BATCH_SIZE)
+    .default(DEFAULT_IMPORT_CLASSIFY_BATCH_SIZE),
+  modelId: z.string().trim().min(1).max(160).optional(),
+});
+export type ClassifyVaultImportsRequest = z.infer<typeof ClassifyVaultImportsRequest>;
+
+export const ClassifyVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  model: z.string().nullable(),
+  batchesRun: z.number().int().nonnegative(),
+  attemptedCount: z.number().int().nonnegative(),
+  classifiedCount: z.number().int().nonnegative(),
+  fallbackCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  errors: z.array(z.string()),
+});
+export type ClassifyVaultImportsResponse = z.infer<typeof ClassifyVaultImportsResponse>;

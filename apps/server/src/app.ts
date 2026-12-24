@@ -198,6 +198,14 @@ import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
 import { NotesFeedSecretStore } from './notes/feed-secrets.js';
 import { NotesFeedScoutService, type NotesFeedScoutServiceOptions } from './notes/feed-scout.js';
+import {
+  NotesImportTriageService,
+  type NotesImportTriageServiceOptions,
+} from './notes/import-triage.js';
+import {
+  NotesImportClassifierService,
+  type NotesImportClassifierServiceOptions,
+} from './notes/import-classifier.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -401,6 +409,14 @@ export interface BuildAppOptions {
       NotesFeedScoutServiceOptions,
       'safeFetchImpl' | 'dnsLookup' | 'fetchTimeoutMs' | 'maxConcurrency' | 'now'
     >
+  >;
+  /** PA-341: optional test seams for import triage queue (clock, watermark). */
+  notesImportTriageOptions?: Partial<
+    Pick<NotesImportTriageServiceOptions, 'now' | 'incrementalWatermark'>
+  >;
+  /** PA-341: optional test seams for batched import pre-classifier (clock, batch timeout). */
+  notesImportClassifierOptions?: Partial<
+    Pick<NotesImportClassifierServiceOptions, 'now' | 'batchTimeoutMs'>
   >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
   clipartRemoteOptions?: Partial<Omit<ClipartRemoteServiceOptions, 'clipart'>>;
@@ -1117,6 +1133,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...(options.notesFeedScoutOptions ?? {}),
   });
+  // PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue & resumable sync.
+  const notesImportTriage = new NotesImportTriageService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    notesFeedScout,
+    logger: app.log,
+    ...(options.notesImportTriageOptions ?? {}),
+  });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
     docWorkspaces,
@@ -1253,6 +1278,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   // Enable Vector (SVG) sticker generation fallback via any configured chat model.
   clipartGenerate.attachPlannerChats(plannerChats);
+
+  // PA-341 (Knowledge Import, Phase 2): Optional batched LLM pre-classifier.
+  const notesImportClassifier = new NotesImportClassifierService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    plannerChats,
+    logger: app.log,
+    ...(options.notesImportClassifierOptions ?? {}),
+  });
 
   // PA-53: the Telegram bridge and its background long-poll loop. Constructed
   // after `plannerChats` (which it drives, the same way `RunExecutor` does
@@ -1715,6 +1750,8 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesClipper,
     notesFeedScout,
     notesFeedSecrets,
+    notesImportTriage,
+    notesImportClassifier,
     notesIcons,
     notesTasks,
     notesCalendar,

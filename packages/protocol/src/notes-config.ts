@@ -202,6 +202,21 @@ export const DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH = 10;
 export const MAX_VAULT_KNOWLEDGE_FOLDER_LENGTH = 240;
 export const MAX_VAULT_KNOWLEDGE_FOLDER_DEPTH = 8;
 
+/** PA-341 (Knowledge Import, Phase 2): Custom import category & collection routing limits. */
+export const MAX_VAULT_KNOWLEDGE_CATEGORIES = 50;
+export const MAX_VAULT_KNOWLEDGE_CATEGORY_LABEL_CHARS = 80;
+export const MAX_VAULT_KNOWLEDGE_CATEGORY_DESCRIPTION_CHARS = 300;
+export const MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTING_SOURCES = 100;
+export const MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTES_PER_SOURCE = 200;
+export const MAX_VAULT_KNOWLEDGE_COLLECTION_NAME_CHARS = 200;
+export const VAULT_KNOWLEDGE_CATEGORY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const IMPORT_CATEGORY_SKIP = 'skip' as const;
+export const IMPORT_COLLECTION_ROUTING_AUTO = 'auto' as const;
+export const RESERVED_VAULT_KNOWLEDGE_CATEGORY_IDS: ReadonlySet<string> = new Set([
+  IMPORT_CATEGORY_SKIP,
+  IMPORT_COLLECTION_ROUTING_AUTO,
+]);
+
 export const VAULT_KNOWLEDGE_FOLDER_KEYS = ['raw', 'wiki', 'curriculum', 'inbox', 'labs'] as const;
 export type VaultKnowledgeFolderKey = (typeof VAULT_KNOWLEDGE_FOLDER_KEYS)[number];
 
@@ -510,6 +525,183 @@ export const VaultKnowledgeSourceList = z
   });
 export type VaultKnowledgeSourceList = z.infer<typeof VaultKnowledgeSourceList>;
 
+/**
+ * PA-341 (Knowledge Import, Phase 2): User-extensible import categories stored
+ * under `knowledge.categories` in `.pocketagent-notes/vault.json`. Each folder
+ * is validated strictly by `validateVaultKnowledgeFolderPath`.
+ */
+export const VaultKnowledgeCategoryNoteType = z.enum(['raw', 'resource', 'reading']);
+export type VaultKnowledgeCategoryNoteType = z.infer<typeof VaultKnowledgeCategoryNoteType>;
+
+export const VaultKnowledgeCategory = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_CATEGORY_ID_RE,
+      'Category id must be 1-64 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    )
+    .refine(
+      (id) => !RESERVED_VAULT_KNOWLEDGE_CATEGORY_IDS.has(id.toLowerCase()) && !isUnsafeConfigKey(id),
+      'Category id cannot use reserved names "skip", "auto", or unsafe object keys.',
+    ),
+  label: z
+    .string()
+    .trim()
+    .min(1, 'Category label must not be empty.')
+    .max(MAX_VAULT_KNOWLEDGE_CATEGORY_LABEL_CHARS)
+    .refine(
+      (v) => !CONTROL_CHARS_RE.test(v),
+      'Category label must be a single line without control characters.',
+    ),
+  description: z
+    .string()
+    .trim()
+    .min(1, 'Category description (1-line classification rubric) must not be empty.')
+    .max(MAX_VAULT_KNOWLEDGE_CATEGORY_DESCRIPTION_CHARS)
+    .refine(
+      (v) => !CONTROL_CHARS_RE.test(v),
+      'Category description must be a single line without control characters.',
+    ),
+  folder: VaultKnowledgeFolderPath,
+  noteType: VaultKnowledgeCategoryNoteType,
+  sourceTier: VaultKnowledgeSourceAuthority.default('commentary'),
+  downloadImages: z.boolean().default(false),
+  extractGithubRepos: z.boolean().default(false),
+});
+export type VaultKnowledgeCategory = z.infer<typeof VaultKnowledgeCategory>;
+
+export const DEFAULT_VAULT_KNOWLEDGE_CATEGORIES: readonly VaultKnowledgeCategory[] = [
+  {
+    id: 'knowledge',
+    label: 'Knowledge',
+    description:
+      'Deep technical explanations, concepts, tutorials, papers, and reusable insights worth compiling into the wiki.',
+    folder: 'raw',
+    noteType: 'raw',
+    sourceTier: 'commentary',
+    downloadImages: true,
+    extractGithubRepos: false,
+  },
+  {
+    id: 'github-repos',
+    label: 'GitHub Repos',
+    description:
+      'Open-source tools, libraries, frameworks, and GitHub repository recommendations.',
+    folder: 'resources/github-repos',
+    noteType: 'resource',
+    sourceTier: 'commentary',
+    downloadImages: false,
+    extractGithubRepos: true,
+  },
+  {
+    id: 'reading',
+    label: 'Reading Archive',
+    description:
+      'Long-form essays, reflections, commentary, and articles worth archiving without wiki compilation.',
+    folder: 'archive/reading',
+    noteType: 'reading',
+    sourceTier: 'commentary',
+    downloadImages: true,
+    extractGithubRepos: false,
+  },
+];
+
+export const VaultKnowledgeCategoryList = z
+  .array(VaultKnowledgeCategory)
+  .max(
+    MAX_VAULT_KNOWLEDGE_CATEGORIES,
+    `At most ${MAX_VAULT_KNOWLEDGE_CATEGORIES} knowledge categories are allowed.`,
+  )
+  .superRefine((categories, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < categories.length; i++) {
+      const id = categories[i]!.id;
+      const lower = id.toLowerCase();
+      if (seen.has(lower)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate knowledge category id "${id}".`,
+          path: [i, 'id'],
+        });
+      }
+      seen.add(lower);
+    }
+  });
+export type VaultKnowledgeCategoryList = z.infer<typeof VaultKnowledgeCategoryList>;
+
+/**
+ * PA-341: Per-source map of collection/tag name -> default `categoryId`, `'skip'`,
+ * or `'auto'`. Source key may be a valid `sourceId` or `'*'` (default across sources).
+ */
+export const VaultKnowledgeCollectionRouteTarget = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (v) =>
+      v === IMPORT_CATEGORY_SKIP ||
+      v === IMPORT_COLLECTION_ROUTING_AUTO ||
+      (VAULT_KNOWLEDGE_CATEGORY_ID_RE.test(v) && !isUnsafeConfigKey(v)),
+    'Collection route target must be "skip", "auto", or a valid category id.',
+  );
+export type VaultKnowledgeCollectionRouteTarget = z.infer<typeof VaultKnowledgeCollectionRouteTarget>;
+
+export const VaultKnowledgeSourceCollectionRoutes = z
+  .record(z.string(), VaultKnowledgeCollectionRouteTarget)
+  .superRefine((map, ctx) => {
+    const entries = Object.entries(map);
+    if (entries.length > MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTES_PER_SOURCE) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `At most ${MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTES_PER_SOURCE} collection routes per source are allowed.`,
+      });
+    }
+    for (const [collectionName] of entries) {
+      if (
+        !collectionName.trim() ||
+        collectionName.length > MAX_VAULT_KNOWLEDGE_COLLECTION_NAME_CHARS ||
+        CONTROL_CHARS_RE.test(collectionName) ||
+        isUnsafeConfigKey(collectionName)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid collection or tag name "${collectionName.slice(0, 40)}".`,
+          path: [collectionName],
+        });
+      }
+    }
+  });
+export type VaultKnowledgeSourceCollectionRoutes = z.infer<
+  typeof VaultKnowledgeSourceCollectionRoutes
+>;
+
+export const VaultKnowledgeCollectionRouting = z
+  .record(z.string(), VaultKnowledgeSourceCollectionRoutes)
+  .superRefine((routing, ctx) => {
+    const entries = Object.entries(routing);
+    if (entries.length > MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTING_SOURCES) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `At most ${MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTING_SOURCES} source routing maps are allowed.`,
+      });
+    }
+    for (const [sourceId] of entries) {
+      if (
+        isUnsafeConfigKey(sourceId) ||
+        (sourceId !== '*' && !VAULT_KNOWLEDGE_SOURCE_ID_RE.test(sourceId))
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid collectionRouting source id "${sourceId.slice(0, 40)}".`,
+          path: [sourceId],
+        });
+      }
+    }
+  });
+export type VaultKnowledgeCollectionRouting = z.infer<typeof VaultKnowledgeCollectionRouting>;
+
 export const VaultKnowledgeConfig = z
   .object({
     formatVersion: FormatVersion.optional(),
@@ -523,6 +715,8 @@ export const VaultKnowledgeConfig = z
       .max(VAULT_KNOWLEDGE_MAX_STALE_DAYS)
       .optional(),
     sources: VaultKnowledgeSourceList.optional(),
+    categories: VaultKnowledgeCategoryList.optional(),
+    collectionRouting: VaultKnowledgeCollectionRouting.optional(),
   })
   .passthrough();
 export type VaultKnowledgeConfig = z.infer<typeof VaultKnowledgeConfig>;
@@ -534,6 +728,8 @@ export interface NormalizedVaultKnowledgeConfig {
   folders: VaultKnowledgeFolders;
   staleDays: number;
   sources: VaultKnowledgeSource[];
+  categories: VaultKnowledgeCategory[];
+  collectionRouting: VaultKnowledgeCollectionRouting;
 }
 
 /**
@@ -597,6 +793,65 @@ export function normalizeVaultKnowledgeConfig(raw: unknown): NormalizedVaultKnow
     }
   }
 
+  let categories: VaultKnowledgeCategory[];
+  if (Array.isArray(obj?.categories)) {
+    categories = [];
+    const seenCatIds = new Set<string>();
+    for (const item of obj.categories) {
+      if (categories.length >= MAX_VAULT_KNOWLEDGE_CATEGORIES) break;
+      const parsed = VaultKnowledgeCategory.safeParse(item);
+      if (!parsed.success) continue;
+      const lower = parsed.data.id.toLowerCase();
+      if (seenCatIds.has(lower)) continue;
+      seenCatIds.add(lower);
+      categories.push(parsed.data);
+    }
+  } else {
+    categories = DEFAULT_VAULT_KNOWLEDGE_CATEGORIES.map((c) => ({ ...c }));
+  }
+
+  const collectionRouting: VaultKnowledgeCollectionRouting = {};
+  if (
+    obj?.collectionRouting &&
+    typeof obj.collectionRouting === 'object' &&
+    !Array.isArray(obj.collectionRouting)
+  ) {
+    let sourceCount = 0;
+    for (const [sourceId, rawRoutes] of Object.entries(
+      obj.collectionRouting as Record<string, unknown>,
+    )) {
+      if (sourceCount >= MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTING_SOURCES) break;
+      if (
+        isUnsafeConfigKey(sourceId) ||
+        (sourceId !== '*' && !VAULT_KNOWLEDGE_SOURCE_ID_RE.test(sourceId))
+      ) {
+        continue;
+      }
+      if (!rawRoutes || typeof rawRoutes !== 'object' || Array.isArray(rawRoutes)) continue;
+      const cleanRoutes: Record<string, VaultKnowledgeCollectionRouteTarget> = {};
+      let routeCount = 0;
+      for (const [colName, rawTarget] of Object.entries(rawRoutes as Record<string, unknown>)) {
+        if (routeCount >= MAX_VAULT_KNOWLEDGE_COLLECTION_ROUTES_PER_SOURCE) break;
+        if (
+          !colName.trim() ||
+          colName.length > MAX_VAULT_KNOWLEDGE_COLLECTION_NAME_CHARS ||
+          CONTROL_CHARS_RE.test(colName) ||
+          isUnsafeConfigKey(colName)
+        ) {
+          continue;
+        }
+        const parsedTarget = VaultKnowledgeCollectionRouteTarget.safeParse(rawTarget);
+        if (!parsedTarget.success) continue;
+        cleanRoutes[colName] = parsedTarget.data;
+        routeCount++;
+      }
+      if (routeCount > 0) {
+        collectionRouting[sourceId] = cleanRoutes;
+        sourceCount++;
+      }
+    }
+  }
+
   return {
     formatVersion: rawFormatVersion,
     minReaderVersion: rawMinReaderVersion,
@@ -604,6 +859,8 @@ export function normalizeVaultKnowledgeConfig(raw: unknown): NormalizedVaultKnow
     folders,
     staleDays,
     sources,
+    categories,
+    collectionRouting,
   };
 }
 

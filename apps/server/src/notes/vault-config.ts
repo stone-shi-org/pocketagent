@@ -23,6 +23,8 @@ import {
   VAULT_KNOWLEDGE_MAX_STALE_DAYS,
   VAULT_KNOWLEDGE_MIN_STALE_DAYS,
   VAULT_KNOWLEDGE_SUPPORTED_VERSION,
+  VaultKnowledgeCategoryList,
+  VaultKnowledgeCollectionRouting,
   VaultKnowledgeFoldersPatch,
   VaultKnowledgeSourceList,
   type PatchVaultConfigRequest,
@@ -192,6 +194,8 @@ function sanitizeKnowledge(
       ? { ...clean, hasAuthToken: secretSourceIds.has(clean.id) }
       : clean;
   });
+  out.categories = normalized.categories;
+  out.collectionRouting = normalized.collectionRouting;
   return out as VaultKnowledgeConfig;
 }
 
@@ -491,6 +495,26 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
               throw new VaultConfigError(
                 sourcesParsed.error.issues[0]?.message ??
                   'knowledge.sources must be a valid array of up to 100 knowledge sources.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'categories') {
+            const categoriesParsed = VaultKnowledgeCategoryList.safeParse(entryVal);
+            if (!categoriesParsed.success) {
+              throw new VaultConfigError(
+                categoriesParsed.error.issues[0]?.message ??
+                  'knowledge.categories must be a valid array of up to 50 unique import categories.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'collectionRouting') {
+            const routingParsed = VaultKnowledgeCollectionRouting.safeParse(entryVal);
+            if (!routingParsed.success) {
+              throw new VaultConfigError(
+                routingParsed.error.issues[0]?.message ??
+                  'knowledge.collectionRouting must map source IDs to collection/tag -> categoryId|"skip"|"auto".',
                 'bad_request',
                 400,
               );
@@ -1109,6 +1133,10 @@ export class NotesVaultConfigService {
             );
           } else if (k === 'folders' && v !== null) {
             nextKnowledgeEntries[k] = VaultKnowledgeFoldersPatch.parse(v);
+          } else if (k === 'categories' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeCategoryList.parse(v);
+          } else if (k === 'collectionRouting' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeCollectionRouting.parse(v);
           } else {
             nextKnowledgeEntries[k] = v;
           }
