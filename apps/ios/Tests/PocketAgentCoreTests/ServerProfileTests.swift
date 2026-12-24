@@ -125,10 +125,36 @@ final class ServerProfileTests: XCTestCase {
         XCTAssertTrue(LocalNetworkClassifier.isLoopback(host: "::1"))
         XCTAssertFalse(LocalNetworkClassifier.isLoopback(host: "192.168.1.1"))
 
-        for local in ["10.0.0.5", "172.16.0.1", "172.31.255.254", "192.168.0.10", "100.64.0.1", "100.127.255.254", "169.254.1.2", "homesrv", "homesrv.local", "box.tailnet.ts.net", "fd7a:115c:a1e0::1", "fe80::1"] {
+        // Hosts covered by Apple's NSAllowsLocalNetworking: loopback, local/Tailscale
+        // IP literals, unqualified hostnames, and `.local` (mDNS).
+        for local in [
+            "localhost", "127.0.0.1", "::1",
+            "10.0.0.5", "172.16.0.1", "172.31.255.254", "192.168.0.10",
+            "100.64.0.1", "100.127.255.254", "169.254.1.2",
+            "homesrv", "homesrv.local",
+            "fd7a:115c:a1e0::1", "fe80::1",
+        ] {
             XCTAssertTrue(LocalNetworkClassifier.isLocalNetwork(host: local), "Expected local for \(local)")
+            XCTAssertFalse(LocalNetworkClassifier.isATSBlockedPrivateDomain(host: local), "Did not expect ATS-blocked private domain for \(local)")
         }
-        for remote in ["hub.example.com", "8.8.8.8", "172.32.0.1", "100.128.0.1", "1.1.1.1", "2606:4700:4700::1111"] {
+
+        // Qualified private/VPN suffixes are NOT exempted by NSAllowsLocalNetworking.
+        for privateQualified in [
+            "box.tailnet.ts.net",
+            "homesrv.lan",
+            "router.home",
+            "nas.home.arpa",
+            "hub.internal",
+        ] {
+            XCTAssertFalse(LocalNetworkClassifier.isLocalNetwork(host: privateQualified), "Expected ATS-restricted for \(privateQualified)")
+            XCTAssertTrue(LocalNetworkClassifier.isATSBlockedPrivateDomain(host: privateQualified), "Expected private ATS-blocked domain for \(privateQualified)")
+        }
+        XCTAssertTrue(LocalNetworkClassifier.isTailscaleDomain(host: "box.tailnet.ts.net"))
+        XCTAssertFalse(LocalNetworkClassifier.isTailscaleDomain(host: "homesrv.lan"))
+        XCTAssertFalse(LocalNetworkClassifier.isLocalNetwork(host: ".local"))
+        XCTAssertFalse(LocalNetworkClassifier.isLocalNetwork(host: ""))
+
+        for remote in ["hub.example.com", "app.localhost", "8.8.8.8", "172.32.0.1", "100.128.0.1", "1.1.1.1", "2606:4700:4700::1111"] {
             XCTAssertFalse(LocalNetworkClassifier.isLocalNetwork(host: remote), "Expected remote for \(remote)")
         }
     }

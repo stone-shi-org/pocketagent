@@ -131,10 +131,14 @@ public final class PocketWebViewController: UIViewController {
 
     private let audioSessionInstanceID = UUID()
     private let hardwareKeyRouter = HardwareKeyRouter()
-    private let downloadHandler = DownloadHandler()
+    private lazy var downloadHandler = DownloadHandler(
+        isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false }
+    )
     private let lastRouteStore = LastRouteStore()
     private var bridgeHandler: NativeBridgeHandler?
     private var uiDelegateProxy: PocketWebUIDelegate?
+    private var isLockedProvider: () -> Bool
+    private var isLocked = false
 
     private var activeProfile: ServerProfile?
     private var activeProfileID: UUID?
@@ -161,9 +165,14 @@ public final class PocketWebViewController: UIViewController {
         originGuard
     }
 
+    public var isCurrentlyLocked: Bool {
+        isLocked || isLockedProvider()
+    }
+
     public init(
         shellState: WebShellState,
         isPresentedAsSheet: Bool = false,
+        isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
@@ -171,6 +180,7 @@ public final class PocketWebViewController: UIViewController {
     ) {
         self.shellState = shellState
         self.isPresentedAsSheet = isPresentedAsSheet
+        self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenWindow = onOpenWindow
@@ -188,6 +198,7 @@ public final class PocketWebViewController: UIViewController {
 
         let bridge = NativeBridgeHandler(
             originGuardProvider: { [weak self] in self?.originGuard },
+            isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false },
             onMessage: { [weak self] message in self?.handleBridgeMessage(message) }
         )
         self.bridgeHandler = bridge
@@ -212,12 +223,41 @@ public final class PocketWebViewController: UIViewController {
     }
 
     public override var canBecomeFirstResponder: Bool {
-        true
+        !isCurrentlyLocked
     }
 
     public override var keyCommands: [UIKeyCommand]? {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad && !isPresentedAsSheet
-        return hardwareKeyRouter.keyCommands(action: #selector(handleHardwareKeyCommand(_:)), isPad: isPad)
+        return hardwareKeyRouter.keyCommands(
+            action: #selector(handleHardwareKeyCommand(_:)),
+            isPad: isPad,
+            isLocked: isCurrentlyLocked
+        )
+    }
+
+    /// Updates App Lock state and dismisses any presented UIKit modals (breakout
+    /// sheets, Safari, PencilKit, share sheets, JS dialogs) and keyboard focus
+    /// whenever the shell locks.
+    public func setLocked(_ locked: Bool) {
+        isLocked = locked
+        if locked {
+            dismissPresentedModalsForLock()
+            webView.endEditing(true)
+            resignFirstResponder()
+        } else {
+            flushPendingNavigationIfNeeded()
+        }
+    }
+
+    public func dismissPresentedModalsForLock() {
+        dismissActiveInkSheet(notifyWeb: true)
+        uiDelegateProxy?.cancelPendingJSDialog()
+        if let presented = presentedViewController {
+            if let modal = presented as? LockDismissibleModal {
+                modal.prepareForLockDismissal()
+            }
+            dismiss(animated: false)
+        }
     }
 
     public override func viewDidLoad() {
@@ -255,11 +295,15 @@ public final class PocketWebViewController: UIViewController {
     }
 
     public func configure(
+        isLockedProvider: (() -> Bool)? = nil,
         onDidFinishLoad: ((UUID, Date) -> Void)?,
         onOpenServerSwitcher: (() -> Void)?,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?
     ) {
+        if let isLockedProvider {
+            self.isLockedProvider = isLockedProvider
+        }
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenWindow = onOpenWindow
@@ -271,6 +315,7 @@ public final class PocketWebViewController: UIViewController {
         guard !isTornDown else { return }
         isTornDown = true
         dismissActiveInkSheet(notifyWeb: false)
+        uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
         downloadHandler.cancelAll()
@@ -378,6 +423,7 @@ public final class PocketWebViewController: UIViewController {
 
     /// Routes a `window.open` / `target="_blank"` or `nativeBridge.openWindow` URL.
     public func routeNewWindowURL(_ url: URL) {
+        guard AppLockPolicy.allows(.windowCreation, isLocked: isCurrentlyLocked) else { return }
         let supportsMultipleScenes = !isPresentedAsSheet
             && UIDevice.current.userInterfaceIdiom == .pad
             && UIApplication.shared.supportsMultipleScenes
@@ -407,9 +453,11 @@ public final class PocketWebViewController: UIViewController {
                 PocketWebUIDelegate.presentInAppSheet(
                     url: target,
                     profile: profile,
-                    from: self
+                    from: self,
+                    isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false }
                 ) { [weak self] promotedURL in
-                    self?.webView.load(URLRequest(url: promotedURL))
+                    guard let self, !self.isCurrentlyLocked else { return }
+                    self.webView.load(URLRequest(url: promotedURL))
                 }
             } else {
                 webView.load(URLRequest(url: target))
@@ -430,7 +478,7 @@ public final class PocketWebViewController: UIViewController {
     }
 
     @objc private func handleHardwareKeyCommand(_ command: UIKeyCommand) {
-        guard let action = hardwareKeyRouter.resolve(command) else { return }
+        guard let action = hardwareKeyRouter.resolve(command, isLocked: isCurrentlyLocked) else { return }
         switch action {
         case .forwardToWeb(let payload):
             NativeBridgeHandler.dispatchNativeKey(payload, to: webView, originGuard: originGuard)
@@ -444,6 +492,7 @@ public final class PocketWebViewController: UIViewController {
     }
 
     private func handleBridgeMessage(_ message: BridgeMessage) {
+        guard AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked) else { return }
         switch message {
         case .setAudioActive(let active):
             AudioSessionManager.shared.setActive(active, for: audioSessionInstanceID)
@@ -489,6 +538,14 @@ public final class PocketWebViewController: UIViewController {
     }
 
     private func presentNativeInkSheet(_ request: NativeInkRequest) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
         guard NativeInkSheetPresenter.isSupportedOnCurrentDevice else {
             NativeBridgeHandler.dispatchNativeInkResult(
                 .cancelled(requestId: request.requestId, reason: .unavailable),
@@ -607,7 +664,8 @@ public final class PocketWebViewController: UIViewController {
     }
 
     private func flushPendingNavigationIfNeeded() {
-        guard let pending = pendingNavigation,
+        guard !isCurrentlyLocked,
+              let pending = pendingNavigation,
               originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true else {
             return
         }
@@ -704,7 +762,9 @@ extension PocketWebViewController: WKNavigationDelegate {
 
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "mailto" || scheme == "tel" {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            if AppLockPolicy.allows(.externalNavigation, isLocked: isCurrentlyLocked) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
             decisionHandler(.cancel)
             return
         }
@@ -725,7 +785,9 @@ extension PocketWebViewController: WKNavigationDelegate {
             if navigationAction.targetFrame?.isMainFrame == true,
                navigationAction.navigationType == .linkActivated,
                !isSameOrigin {
-                PocketWebUIDelegate.presentSafari(url: url, from: self)
+                if AppLockPolicy.allows(.externalNavigation, isLocked: isCurrentlyLocked) {
+                    PocketWebUIDelegate.presentSafari(url: url, from: self)
+                }
                 decisionHandler(.cancel)
                 return
             }

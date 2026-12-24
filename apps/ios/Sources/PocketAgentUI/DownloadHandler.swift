@@ -17,8 +17,10 @@ public final class DownloadHandler: NSObject, WKDownloadDelegate {
     }
 
     private var active: [ObjectIdentifier: ActiveDownload] = [:]
+    private let isLockedProvider: @MainActor () -> Bool
 
-    public override init() {
+    public init(isLockedProvider: @escaping @MainActor () -> Bool = { false }) {
+        self.isLockedProvider = isLockedProvider
         super.init()
     }
 
@@ -66,7 +68,8 @@ public final class DownloadHandler: NSObject, WKDownloadDelegate {
               let fileURL = entry.fileURL else {
             return
         }
-        guard let presenter = entry.presenter?.topmostPresentedViewController else {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isLockedProvider()),
+              let presenter = entry.presenter?.topmostPresentedViewController else {
             cleanup(entry.directoryURL)
             return
         }
@@ -109,7 +112,8 @@ public final class DownloadHandler: NSObject, WKDownloadDelegate {
             return
         }
 
-        guard let presenter = entry?.presenter?.topmostPresentedViewController else { return }
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isLockedProvider()),
+              let presenter = entry?.presenter?.topmostPresentedViewController else { return }
         let alert = UIAlertController(
             title: "Download failed",
             message: error.localizedDescription,

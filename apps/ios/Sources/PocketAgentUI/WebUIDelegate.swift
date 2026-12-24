@@ -17,15 +17,33 @@ extension UIViewController {
     }
 }
 
+/// Protocol for UIKit modal view controllers (such as breakout web sheets)
+/// that must immediately tear down their embedded `WKWebView` / pending dialogs
+/// before being dismissed when App Lock activates.
+@MainActor
+protocol LockDismissibleModal: AnyObject {
+    func prepareForLockDismissal()
+}
+
 /// Handles `WKUIDelegate` (origin-scoped media permissions, `window.open` / `target="_blank"`
 /// breakout routing, and JS dialogs) plus `SFSafariViewController` and iPhone sheet presentation.
 @MainActor
 public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
     private weak var owner: PocketWebViewController?
+    private var pendingJSDialogCancel: (() -> Void)?
 
     public init(owner: PocketWebViewController) {
         self.owner = owner
         super.init()
+    }
+
+    /// Resolves any currently displayed JS alert/confirm/prompt completion handler
+    /// before programmatic dismissal (e.g. App Lock or teardown) so WebKit does
+    /// not throw `NSInternalInconsistencyException` for an uncalled handler.
+    public func cancelPendingJSDialog() {
+        let cancel = pendingJSDialogCancel
+        pendingJSDialogCancel = nil
+        cancel?()
     }
 
     public func webView(
@@ -35,7 +53,9 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
-        guard let originGuard = owner?.currentOriginGuard else {
+        guard let owner,
+              AppLockPolicy.allows(.mediaCapture, isLocked: owner.isCurrentlyLocked),
+              let originGuard = owner.currentOriginGuard else {
             decisionHandler(.deny)
             return
         }
@@ -55,7 +75,9 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard let owner, let url = navigationAction.request.url else { return nil }
+        guard let owner,
+              AppLockPolicy.allows(.windowCreation, isLocked: owner.isCurrentlyLocked),
+              let url = navigationAction.request.url else { return nil }
         owner.routeNewWindowURL(url)
         return nil
     }
@@ -66,12 +88,24 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor () -> Void
     ) {
-        guard let presenter = owner?.topmostPresentedViewController else {
+        guard let owner,
+              AppLockPolicy.allows(.modalPresentation, isLocked: owner.isCurrentlyLocked) else {
             completionHandler()
             return
         }
+        let presenter = owner.topmostPresentedViewController
+        var resolved = false
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard !resolved else { return }
+            resolved = true
+            self?.pendingJSDialogCancel = nil
+            completionHandler()
+        }
+        cancelPendingJSDialog()
+        pendingJSDialogCancel = finish
+
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish() })
         presenter.present(alert, animated: true)
     }
 
@@ -81,13 +115,25 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor (Bool) -> Void
     ) {
-        guard let presenter = owner?.topmostPresentedViewController else {
+        guard let owner,
+              AppLockPolicy.allows(.modalPresentation, isLocked: owner.isCurrentlyLocked) else {
             completionHandler(false)
             return
         }
+        let presenter = owner.topmostPresentedViewController
+        var resolved = false
+        let finish: @MainActor (Bool) -> Void = { [weak self] confirmed in
+            guard !resolved else { return }
+            resolved = true
+            self?.pendingJSDialogCancel = nil
+            completionHandler(confirmed)
+        }
+        cancelPendingJSDialog()
+        pendingJSDialogCancel = { finish(false) }
+
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in finish(false) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in finish(true) })
         presenter.present(alert, animated: true)
     }
 
@@ -98,15 +144,27 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor (String?) -> Void
     ) {
-        guard let presenter = owner?.topmostPresentedViewController else {
+        guard let owner,
+              AppLockPolicy.allows(.modalPresentation, isLocked: owner.isCurrentlyLocked) else {
             completionHandler(nil)
             return
         }
+        let presenter = owner.topmostPresentedViewController
+        var resolved = false
+        let finish: @MainActor (String?) -> Void = { [weak self] value in
+            guard !resolved else { return }
+            resolved = true
+            self?.pendingJSDialogCancel = nil
+            completionHandler(value)
+        }
+        cancelPendingJSDialog()
+        pendingJSDialogCancel = { finish(nil) }
+
         let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
         alert.addTextField { $0.text = defaultText }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in finish(nil) })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            completionHandler(alert.textFields?.first?.text)
+            finish(alert.textFields?.first?.text)
         })
         presenter.present(alert, animated: true)
     }
@@ -145,10 +203,16 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
         url: URL,
         profile: ServerProfile,
         from presenter: UIViewController,
+        isLockedProvider: @escaping @MainActor () -> Bool = { false },
         onOpenInMain: @escaping @MainActor (URL) -> Void
     ) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isLockedProvider()) else { return }
         let sheetState = WebShellState()
-        let sheetVC = PocketWebViewController(shellState: sheetState, isPresentedAsSheet: true)
+        let sheetVC = PocketWebViewController(
+            shellState: sheetState,
+            isPresentedAsSheet: true,
+            isLockedProvider: isLockedProvider
+        )
         let nav = InAppBreakoutNavigationController(
             rootViewController: sheetVC,
             targetURL: url,
@@ -179,10 +243,15 @@ public final class PocketWebUIDelegate: NSObject, WKUIDelegate {
 }
 
 @MainActor
-private final class InAppBreakoutNavigationController: UINavigationController {
+private final class InAppBreakoutNavigationController: UINavigationController, LockDismissibleModal {
     private let webController: PocketWebViewController
     private let targetURL: URL
     private let onOpenInMain: @MainActor (URL) -> Void
+
+    func prepareForLockDismissal() {
+        webController.setLocked(true)
+        webController.teardown()
+    }
 
     init(
         rootViewController: PocketWebViewController,

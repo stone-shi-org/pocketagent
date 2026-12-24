@@ -144,8 +144,11 @@ public final class HardwareKeyRouter {
         ]
     }
 
-    public func keyCommands(action: Selector, isPad: Bool) -> [UIKeyCommand] {
-        bindings.compactMap { binding in
+    public func keyCommands(action: Selector, isPad: Bool, isLocked: Bool = false) -> [UIKeyCommand] {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: isLocked) else {
+            return []
+        }
+        return bindings.compactMap { binding in
             if binding.iPadOnly && !isPad {
                 return nil
             }
@@ -165,7 +168,10 @@ public final class HardwareKeyRouter {
         }
     }
 
-    public func resolve(_ command: UIKeyCommand) -> HardwareKeyAction? {
+    public func resolve(_ command: UIKeyCommand, isLocked: Bool = false) -> HardwareKeyAction? {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: isLocked) else {
+            return nil
+        }
         if let id = command.propertyList as? String,
            let match = bindings.first(where: { $0.id == id }) {
             return match.action

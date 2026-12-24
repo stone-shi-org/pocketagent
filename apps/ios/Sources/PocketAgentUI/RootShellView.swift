@@ -27,6 +27,7 @@ public struct RootShellView: View {
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingOnboardingMode: ServerOnboardingMode?
     @State private var didAttemptAutoUnlock = false
+    @State private var hasLockWindow = false
     @State private var shellBounds: CGSize = .zero
 
     public init(
@@ -52,6 +53,20 @@ public struct RootShellView: View {
         UIDevice.current.userInterfaceIdiom == .pad && UIApplication.shared.supportsMultipleScenes
     }
 
+    private var switcherPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { showingSwitcher && !appLock.isLocked },
+            set: { showingSwitcher = appLock.isLocked ? false : $0 }
+        )
+    }
+
+    private var onboardingSheetBinding: Binding<ServerOnboardingMode?> {
+        Binding(
+            get: { appLock.isLocked ? nil : onboardingSheetMode },
+            set: { onboardingSheetMode = appLock.isLocked ? nil : $0 }
+        )
+    }
+
     public var body: some View {
         ZStack {
             PocketTheme.background.ignoresSafeArea()
@@ -65,6 +80,8 @@ public struct RootShellView: View {
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
                         navigationCommand: navigationCommand,
+                        isLocked: appLock.isLocked,
+                        isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
                             store.updateProbeMetadata(id: profileID, connectedAt: date)
                             if let loaded = store.profile(id: profileID), loaded.id == activeProfile.id {
@@ -78,12 +95,14 @@ public struct RootShellView: View {
                             }
                         },
                         onOpenServerSwitcher: {
-                            showingSwitcher = true
+                            openServerSwitcherIfUnlocked()
                         },
                         onOpenWindow: { request in
+                            guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
                             openWindow(id: WindowLaunchRequest.sceneID, value: request)
                         },
                         onRequestNewWindow: {
+                            guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
                             openNewWindow(for: activeProfile)
                         }
                     )
@@ -101,16 +120,17 @@ public struct RootShellView: View {
                                 ? (shellState.currentURL?.absoluteString ?? activeProfile.urlString)
                                 : activeProfile.urlString,
                             onRetry: {
+                                guard !appLock.isLocked else { return }
                                 reloadToken &+= 1
                             },
                             onSwitchServer: {
-                                showingSwitcher = true
+                                openServerSwitcherIfUnlocked()
                             }
                         )
                         .transition(.opacity)
-                    } else {
+                    } else if !appLock.isLocked {
                         FloatingShellMenuButton(containerSize: shellBounds) {
-                            showingSwitcher = true
+                            openServerSwitcherIfUnlocked()
                         }
                     }
                 }
@@ -134,16 +154,31 @@ public struct RootShellView: View {
                 )
             }
 
-            if appLock.isLocked {
+            // Synchronous fallback while `SceneLockWindowHost` waits for its
+            // `UIWindowScene` on the very first frame; once attached, the
+            // dedicated `.alert + 1` UIWindow covers all sheets and modals.
+            if appLock.isLocked && !hasLockWindow {
                 LockScreenView(appLock: appLock)
                     .transition(.opacity)
             }
         }
+        .background(
+            SceneLockWindowHost(
+                appLock: appLock,
+                isLocked: appLock.isLocked,
+                onWindowOverlayChanged: { hasLockWindow = $0 }
+            )
+        )
         .preferredColorScheme(.light)
-        .sheet(isPresented: $showingSwitcher, onDismiss: {
-            if let pending = pendingOnboardingMode {
+        .sheet(isPresented: switcherPresentedBinding, onDismiss: {
+            if AppLockPolicy.shouldPromotePendingSheet(
+                isLocked: appLock.isLocked,
+                hasPendingSheet: pendingOnboardingMode != nil
+            ), let pending = pendingOnboardingMode {
                 pendingOnboardingMode = nil
                 onboardingSheetMode = pending
+            } else if appLock.isLocked {
+                pendingOnboardingMode = nil
             }
         }) {
             ServerSwitcherView(
@@ -178,7 +213,7 @@ public struct RootShellView: View {
                 appLock.refreshAvailability()
             }
         }
-        .sheet(item: $onboardingSheetMode) { mode in
+        .sheet(item: onboardingSheetBinding) { mode in
             ServerOnboardingView(
                 mode: mode,
                 store: store,
@@ -197,8 +232,19 @@ public struct RootShellView: View {
             handleDeepLink(url)
         }
         .onContinueUserActivity(WindowLaunchRequest.activityType) { activity in
+            guard AppLockPolicy.allows(.userActivity, isLocked: appLock.isLocked) else { return }
             guard let request = WindowLaunchRequest.from(userActivity: activity) else { return }
             applyLaunchRequest(request)
+        }
+        .onChange(of: appLock.isLocked) { _, newLocked in
+            if newLocked {
+                dismissPresentedSwiftUISheets()
+            } else {
+                didAttemptAutoUnlock = false
+                if scenePhase == .active {
+                    consumePendingIntentIfReady()
+                }
+            }
         }
         .onChange(of: intentRouter.pending) { _, newRequest in
             guard newRequest != nil, scenePhase == .active else { return }
@@ -229,6 +275,9 @@ public struct RootShellView: View {
             case .background:
                 flushCookiesToken &+= 1
                 appLock.lockIfEnabled()
+                if appLock.isLocked {
+                    dismissPresentedSwiftUISheets()
+                }
                 didAttemptAutoUnlock = false
                 if let profile = activeProfile {
                     Task { @MainActor in
@@ -299,8 +348,25 @@ public struct RootShellView: View {
         }
     }
 
+    private func openServerSwitcherIfUnlocked() {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        showingSwitcher = true
+    }
+
+    private func dismissPresentedSwiftUISheets() {
+        showingSwitcher = false
+        onboardingSheetMode = nil
+        pendingOnboardingMode = nil
+    }
+
     private func consumePendingIntentIfReady() {
+        guard AppLockPolicy.allows(.pendingIntent, isLocked: appLock.isLocked) else { return }
         guard let request = intentRouter.consume() else { return }
+        guard AppLockPolicy.shouldConsumePendingIntent(
+            deepLink: request.deepLink,
+            isLocked: appLock.isLocked
+        ) else { return }
         if let expectedOrigin = request.expectedOrigin {
             if let matching = store.profiles.first(where: { $0.origin == expectedOrigin }) {
                 if matching.id != activeProfile?.id {
@@ -320,6 +386,7 @@ public struct RootShellView: View {
     }
 
     private func handleDeepLink(_ url: URL) {
+        guard AppLockPolicy.allows(.deepLink, isLocked: appLock.isLocked) else { return }
         guard let link = PocketAgentDeepLink.parse(url) else { return }
         handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
     }

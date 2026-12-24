@@ -17,6 +17,8 @@ public struct WebShellView: View {
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
+    public let isLocked: Bool
+    public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
@@ -29,6 +31,8 @@ public struct WebShellView: View {
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
+        isLocked: Bool = false,
+        isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
@@ -40,6 +44,8 @@ public struct WebShellView: View {
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
+        self.isLocked = isLocked
+        self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenWindow = onOpenWindow
@@ -54,6 +60,8 @@ public struct WebShellView: View {
             reloadToken: reloadToken,
             flushCookiesToken: flushCookiesToken,
             navigationCommand: navigationCommand,
+            isLocked: isLocked,
+            isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenWindow: onOpenWindow,
@@ -70,6 +78,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
+    let isLocked: Bool
+    let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
@@ -81,25 +91,29 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastReloadToken: Int
         var lastFlushCookiesToken: Int
         var lastNavigationCommandID: UUID?
+        var lastIsLocked: Bool
 
-        init(reloadToken: Int, flushCookiesToken: Int) {
+        init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
             self.lastReloadToken = reloadToken
             self.lastFlushCookiesToken = flushCookiesToken
+            self.lastIsLocked = isLocked
         }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(reloadToken: reloadToken, flushCookiesToken: flushCookiesToken)
+        Coordinator(reloadToken: reloadToken, flushCookiesToken: flushCookiesToken, isLocked: isLocked)
     }
 
     func makeUIViewController(context: Context) -> PocketWebViewController {
         let controller = PocketWebViewController(
             shellState: shellState,
+            isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
+        controller.setLocked(isLocked)
         context.coordinator.lastProfileID = profile.id
         context.coordinator.lastURLString = profile.urlString
         let initialProfile = profile
@@ -123,11 +137,17 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: PocketWebViewController, context: Context) {
         uiViewController.configure(
+            isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
+
+        if context.coordinator.lastIsLocked != isLocked {
+            context.coordinator.lastIsLocked = isLocked
+            uiViewController.setLocked(isLocked)
+        }
 
         if context.coordinator.lastProfileID != profile.id
             || context.coordinator.lastURLString != profile.urlString {

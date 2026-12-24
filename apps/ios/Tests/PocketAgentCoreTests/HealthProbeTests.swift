@@ -90,6 +90,53 @@ final class HealthProbeTests: XCTestCase {
         XCTAssertEqual(failure.kind, .atsBlocked)
     }
 
+    func testWarnsOnPlainHTTPForATSBlockedPrivateDomains() async {
+        let tsNotice = TransportNotice.forURLString("http://box.tailnet.ts.net:8787")
+        XCTAssertEqual(tsNotice?.severity, .warning)
+        XCTAssertTrue(tsNotice?.message.contains("tailscale serve") == true)
+        XCTAssertTrue(tsNotice?.message.contains("100.x") == true)
+
+        for url in [
+            "http://homesrv.lan:8787",
+            "http://router.home:8787",
+            "http://nas.home.arpa:8787",
+            "http://hub.internal:8787",
+        ] {
+            let notice = TransportNotice.forURLString(url)
+            XCTAssertEqual(notice?.severity, .warning, "Expected warning for \(url)")
+            XCTAssertTrue(notice?.message.contains("NSAllowsLocalNetworking") == true)
+        }
+
+        // Tailscale IP, unqualified MagicDNS short name, and .local remain info notices.
+        for url in [
+            "http://100.64.1.2:8787",
+            "http://[fd7a:115c:a1e0::1]:8787",
+            "http://homesrv:8787",
+            "http://homesrv.local:8787",
+        ] {
+            let notice = TransportNotice.forURLString(url)
+            XCTAssertEqual(notice?.severity, .info, "Expected info notice for \(url)")
+        }
+
+        // Tailored ATS error guidance on .ts.net and .lan failures.
+        let atsTransport = MockTransport { _ in
+            throw URLError(.appTransportSecurityRequiresSecureConnection)
+        }
+        let client = HealthProbeClient(transport: atsTransport)
+        if case .failure(let tsFailure) = await client.probe(rawURLString: "http://box.tailnet.ts.net") {
+            XCTAssertEqual(tsFailure.kind, .atsBlocked)
+            XCTAssertTrue(tsFailure.guidance?.contains(".ts.net") == true)
+        } else {
+            XCTFail("Expected ATS failure for .ts.net")
+        }
+        if case .failure(let lanFailure) = await client.probe(rawURLString: "http://homesrv.lan") {
+            XCTAssertEqual(lanFailure.kind, .atsBlocked)
+            XCTAssertTrue(lanFailure.guidance?.contains(".lan") == true)
+        } else {
+            XCTFail("Expected ATS failure for .lan")
+        }
+    }
+
     func testDeepLinkParsing() {
         XCTAssertEqual(
             PocketAgentDeepLink.parse(URL(string: "pocketagent://switch")!),

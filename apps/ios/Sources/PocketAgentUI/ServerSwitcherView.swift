@@ -172,7 +172,7 @@ public struct ServerSwitcherView: View {
                             .foregroundStyle(PocketTheme.text)
                     }
                     .tint(PocketTheme.accent)
-                    .disabled(appLock.isAuthenticating || (!appLock.isEnabled && !appLock.isDeviceAuthenticationAvailable))
+                    .disabled(appLock.isAuthenticating || appLock.isLocked || !appLock.isDeviceAuthenticationAvailable)
                     .accessibilityIdentifier("switcher.appLockToggle")
 
                     if let error = appLock.lastErrorMessage {
@@ -180,7 +180,7 @@ public struct ServerSwitcherView: View {
                             .font(.caption)
                             .foregroundStyle(PocketTheme.danger)
                     } else if !appLock.isDeviceAuthenticationAvailable {
-                        Text("Set up a passcode, Face ID, or Touch ID in iOS Settings to enable App Lock.")
+                        Text("Set up a passcode, Face ID, or Touch ID in iOS Settings to enable or disable App Lock.")
                             .font(.caption)
                             .foregroundStyle(PocketTheme.textDim)
                     }

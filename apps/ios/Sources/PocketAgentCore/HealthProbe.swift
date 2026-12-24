@@ -77,14 +77,28 @@ public struct TransportNotice: Equatable, Sendable {
             }
             return TransportNotice(
                 severity: .info,
-                title: "Plain HTTP over LAN / Tailscale",
-                message: "Session cookies work over plain HTTP only when the server sets POCKETAGENT_COOKIE_SECURE=false (production and Docker default to true). Passkeys and remote internet access require HTTPS.\(extra)"
+                title: "Plain HTTP on local network",
+                message: "Allowed by iOS for local IP addresses (including Tailscale 100.x/fd7a:), unqualified hostnames, and .local names. Session cookies work over plain HTTP only when the server sets POCKETAGENT_COOKIE_SECURE=false (production and Docker default to true). Passkeys and remote internet access require HTTPS.\(extra)"
+            )
+        }
+        if LocalNetworkClassifier.isTailscaleDomain(host: origin.host) {
+            return TransportNotice(
+                severity: .warning,
+                title: "HTTPS required for .ts.net domains",
+                message: "iOS App Transport Security blocks plain HTTP to .ts.net names because NSAllowsLocalNetworking only covers local IPs, unqualified hostnames, and .local. Use https:// (for example via tailscale serve or tailscale cert), or connect with the host's Tailscale IP (100.x) or short MagicDNS name."
+            )
+        }
+        if LocalNetworkClassifier.isATSBlockedPrivateDomain(host: origin.host) {
+            return TransportNotice(
+                severity: .warning,
+                title: "HTTPS required for this domain",
+                message: "iOS App Transport Security blocks plain HTTP to .lan, .home, .home.arpa, and .internal domains because NSAllowsLocalNetworking only covers local IPs, unqualified hostnames, and .local. Switch to https://, or use the host's LAN IP or .local name."
             )
         }
         return TransportNotice(
             severity: .warning,
             title: "HTTPS required for remote servers",
-            message: "iOS App Transport Security blocks plain HTTP to non-local hosts. Use https://, or connect over your local network or Tailscale."
+            message: "iOS App Transport Security blocks plain HTTP to non-local hosts. Use https://, or connect using a local/Tailscale IP address, unqualified hostname, or .local name."
         )
     }
 }
@@ -152,11 +166,20 @@ public struct HealthProbeFailure: Error, Equatable, Sendable {
                     guidance: "Check Wi-Fi, cellular, or Tailscale and try again."
                 )
             case .appTransportSecurityRequiresSecureConnection:
+                let host = targetURL?.host ?? ""
+                let guidance: String
+                if LocalNetworkClassifier.isTailscaleDomain(host: host) {
+                    guidance = "iOS does not exempt .ts.net from ATS. Use https:// (e.g. tailscale serve / tailscale cert), or connect with the Tailscale IP (100.x) or short MagicDNS name."
+                } else if LocalNetworkClassifier.isATSBlockedPrivateDomain(host: host) {
+                    guidance = "iOS does not exempt .lan, .home, .home.arpa, or .internal from ATS. Use https://, or connect with the host's LAN IP, unqualified hostname, or .local name."
+                } else {
+                    guidance = "Change the URL to https://, or use a local/Tailscale IP address, unqualified hostname, or .local name."
+                }
                 return HealthProbeFailure(
                     kind: .atsBlocked,
                     title: "Blocked by App Transport Security",
-                    message: "iOS requires HTTPS for connections outside your local network.",
-                    guidance: "Change the URL to https://, or use a LAN IP or Tailscale address."
+                    message: "iOS requires HTTPS for this host.",
+                    guidance: guidance
                 )
             case .serverCertificateUntrusted,
                  .serverCertificateHasUnknownRoot,

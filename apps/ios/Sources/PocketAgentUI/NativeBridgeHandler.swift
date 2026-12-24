@@ -17,13 +17,16 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
 
     private let originGuardProvider: () -> OriginGuard?
+    private let isLockedProvider: () -> Bool
     private let onMessage: (BridgeMessage) -> Void
 
     public init(
         originGuardProvider: @escaping () -> OriginGuard?,
+        isLockedProvider: @escaping () -> Bool = { false },
         onMessage: @escaping (BridgeMessage) -> Void
     ) {
         self.originGuardProvider = originGuardProvider
+        self.isLockedProvider = isLockedProvider
         self.onMessage = onMessage
         super.init()
     }
@@ -33,6 +36,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         didReceive message: WKScriptMessage
     ) {
         guard message.name == BridgeMessageDecoder.handlerName else { return }
+        guard AppLockPolicy.allows(.bridgeAction, isLocked: isLockedProvider()) else { return }
 
         let frame = BridgeFrameContext(
             securityOriginScheme: message.frameInfo.securityOrigin.protocol,

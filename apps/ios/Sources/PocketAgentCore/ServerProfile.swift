@@ -197,8 +197,24 @@ public enum ServerURLNormalizer {
     }
 }
 
-/// Classifies hostnames for plain-HTTP / ATS / `POCKETAGENT_COOKIE_SECURE` guidance.
+/// Classifies hostnames for plain-HTTP / ATS (`NSAllowsLocalNetworking`) /
+/// `POCKETAGENT_COOKIE_SECURE` guidance.
+///
+/// Per Apple's `NSAllowsLocalNetworking` rules, iOS exempts local IP literals
+/// (including Tailscale `100.64.0.0/10` and `fd7a:` ULA), unqualified single-label
+/// hostnames (including Tailscale MagicDNS short names), and `.local` (mDNS)
+/// domains. Qualified DNS suffixes such as `.ts.net`, `.lan`, `.home`,
+/// `.home.arpa`, and `.internal` are NOT covered and require HTTPS unless an
+/// explicit `NSExceptionDomains` entry is added.
 public enum LocalNetworkClassifier {
+    private static let atsBlockedPrivateSuffixes = [
+        ".ts.net",
+        ".lan",
+        ".home",
+        ".home.arpa",
+        ".internal",
+    ]
+
     public static func isLoopback(host: String) -> Bool {
         let lower = stripBrackets(host).lowercased()
         if lower == "localhost" || lower == "::1" || lower == "0:0:0:0:0:0:0:1" {
@@ -210,8 +226,12 @@ public enum LocalNetworkClassifier {
         return false
     }
 
+    /// Returns `true` only for hosts covered by iOS `NSAllowsLocalNetworking`
+    /// for plain HTTP: loopback, local/Tailscale IP literals, unqualified
+    /// single-label hostnames, and `.local` (Bonjour/mDNS) names.
     public static func isLocalNetwork(host: String) -> Bool {
         let lower = stripBrackets(host).lowercased()
+        guard !lower.isEmpty else { return false }
         if isLoopback(host: lower) {
             return true
         }
@@ -241,8 +261,20 @@ public enum LocalNetworkClassifier {
         if !lower.contains(".") {
             return true
         }
-        let localSuffixes = [".local", ".localhost", ".lan", ".home", ".home.arpa", ".internal", ".ts.net"]
-        return localSuffixes.contains { lower.hasSuffix($0) }
+        return lower.hasSuffix(".local") && lower.count > ".local".count
+    }
+
+    public static func isTailscaleDomain(host: String) -> Bool {
+        let lower = stripBrackets(host).lowercased()
+        return lower.hasSuffix(".ts.net") && lower.count > ".ts.net".count
+    }
+
+    /// Returns `true` for common private/VPN qualified DNS suffixes (`.ts.net`,
+    /// `.lan`, `.home`, `.home.arpa`, `.internal`) that look local to users but
+    /// are NOT exempted from HTTPS by iOS `NSAllowsLocalNetworking`.
+    public static func isATSBlockedPrivateDomain(host: String) -> Bool {
+        let lower = stripBrackets(host).lowercased()
+        return atsBlockedPrivateSuffixes.contains { lower.hasSuffix($0) && lower.count > $0.count }
     }
 
     private static func stripBrackets(_ host: String) -> String {

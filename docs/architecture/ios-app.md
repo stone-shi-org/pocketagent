@@ -105,8 +105,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
 - `localhost` on the simulator is homesrv, where production listens on 8787. Point the app at a scratch server on
   the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
-- iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist` sets `NSAllowsLocalNetworking = true`
-  so LAN IP and Tailscale HTTP servers (including scratch servers) work while remote internet hosts stay HTTPS-only.
+- iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
+  and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
+  local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and
+  `.local` (mDNS) names — not qualified domains like `.ts.net`, `.lan`, `.home`, `.home.arpa`, or `.internal`, which
+  require `https://` (or an IP / unqualified name / `.local`).
 
 ## What this setup cannot do
 
