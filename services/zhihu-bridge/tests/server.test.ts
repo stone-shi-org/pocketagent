@@ -1,0 +1,482 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import * as cheerio from 'cheerio';
+import sharp from 'sharp';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { BridgeBrowserManager, type ManagedBrowserInstance } from '../src/browser.js';
+import type { BridgeConfig } from '../src/config.js';
+import { BridgeDatabase } from '../src/db.js';
+import { MediaOptimizer } from '../src/media.js';
+import { computeMediaKey } from '../src/normalizer.js';
+import { BridgeServer } from '../src/server.js';
+import { SyncEngine, type ZhihuDataSource } from '../src/sync.js';
+
+const FEED_TOKEN = 'feed-secret-token-1234567890';
+const ADMIN_TOKEN = 'admin-secret-token-0987654321';
+
+function createTestConfig(dataDir: string): BridgeConfig {
+  return {
+    host: '127.0.0.1',
+    port: 0,
+    dataDir,
+    feedToken: FEED_TOKEN,
+    adminToken: ADMIN_TOKEN,
+    publicUrl: null,
+    trustProxy: false,
+    cookieSecure: false,
+    allowedOrigins: new Set(),
+    syncIntervalMinutes: 0,
+    backfillMaxItems: 1000,
+    pageDelayMinMs: 0,
+    pageDelayMaxMs: 0,
+    browserIdleMs: 60_000,
+    mediaCacheMaxBytes: 10 * 1024 * 1024,
+    mediaMaxWidth: 1600,
+    mediaWebpQuality: 80,
+    mediaMaxGifBytes: 5 * 1024 * 1024,
+    mediaMaxFetchBytes: 20 * 1024 * 1024,
+    mediaFetchTimeoutMs: 5000,
+    adminSessionTtlMs: 3600_000,
+  };
+}
+
+describe('BridgeServer auth boundaries, JSON Feed 1.1, RSS 2.0, and /media/:key', () => {
+  let tmpDir: string;
+  let db: BridgeDatabase;
+  let server: BridgeServer;
+  let baseUrl: string;
+  let wsBaseUrl: string;
+  let navigatedUrls: string[];
+  let typedTexts: string[];
+  let mediaImgKey: string;
+  let mediaGifKey: string;
+
+  beforeEach(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zhihu-bridge-srv-'));
+    db = BridgeDatabase.openInDataDir(tmpDir);
+    navigatedUrls = [];
+    typedTexts = [];
+
+    // Seed two collections and 5 items (including CDATA ]]> edge case).
+    db.upsertCollections([
+      { id: '101', title: 'Systems', isPublic: false, itemCount: 5 },
+      { id: '202', title: 'Math', isPublic: true, itemCount: 1 },
+    ]);
+
+    const imgUrl = 'https://pic1.zhimg.com/v2-wire-test.png';
+    const gifUrl = 'https://pic1.zhimg.com/v2-wire-huge.gif';
+    mediaImgKey = computeMediaKey(imgUrl);
+    mediaGifKey = computeMediaKey(gifUrl);
+
+    const pngBytes = await sharp({
+      create: { width: 100, height: 80, channels: 3, background: { r: 20, g: 120, b: 220 } },
+    })
+      .png()
+      .toBuffer();
+
+    // Multi-frame animated GIF with distinct frames so encoder preserves multiple pages.
+    const frameBytes = 60 * 60 * 3;
+    const gifRaw = Buffer.alloc(frameBytes * 4);
+    for (let f = 0; f < 4; f += 1) {
+      for (let i = 0; i < frameBytes; i += 3) {
+        const idx = f * frameBytes + i;
+        gifRaw[idx] = ((i + f * 53) * 17) & 0xff;
+        gifRaw[idx + 1] = ((i + f * 83) * 31) & 0xff;
+        gifRaw[idx + 2] = ((i + f * 29) * 47) & 0xff;
+      }
+    }
+    const gifBytes = await sharp(gifRaw, {
+      raw: { width: 60, height: 240, channels: 3, pageHeight: 60 },
+    })
+      .gif({ loop: 0 })
+      .toBuffer();
+
+    const items = [1, 2, 3, 4, 5].map((n) => ({
+      externalId: `zhihu:answer:${n}`,
+      canonicalUrl: `https://www.zhihu.com/question/${100 + n}/answer/${n}`,
+      collectionId: '101',
+      collectionName: 'Systems',
+      itemType: 'answer' as const,
+      title: `Secret Private Title ${n}`,
+      author: `Author ${n}`,
+      authorUrl: `https://www.zhihu.com/people/author-${n}`,
+      voteupCount: n * 100,
+      publishedAt: `2026-01-0${n}T00:00:00.000Z`,
+      savedAt: `2026-01-0${n}T12:00:00.000Z`,
+      contentHtml: `<p>Item ${n} with ]]> and <img src="/media/${mediaImgKey}" /></p>`,
+      excerpt: `Summary ${n}`,
+      deletedUpstream: false,
+    }));
+
+    db.checkpointBackfillPage({
+      collectionId: '101',
+      items,
+      mediaRefs: [
+        { key: mediaImgKey, upstreamUrl: imgUrl },
+        { key: mediaGifKey, upstreamUrl: gifUrl },
+      ],
+      nextOffset: 5,
+      isEnd: true,
+      fetchedInPage: 5,
+      syncedAt: '2026-01-06T00:00:00.000Z',
+    });
+
+    const config = createTestConfig(tmpDir);
+    config.mediaMaxGifBytes = 100; // tiny cap so synthetic multi-frame GIF triggers oversized skip
+
+    const media = new MediaOptimizer({
+      db,
+      cacheDir: path.join(tmpDir, 'media-cache'),
+      maxCacheBytes: config.mediaCacheMaxBytes,
+      maxWidth: config.mediaMaxWidth,
+      webpQuality: config.mediaWebpQuality,
+      maxGifBytes: config.mediaMaxGifBytes,
+      maxFetchBytes: config.mediaMaxFetchBytes,
+      fetchTimeoutMs: config.mediaFetchTimeoutMs,
+      fetchFn: async (u) => {
+        if (u === imgUrl) return new Response(new Uint8Array(pngBytes), { status: 200 });
+        return new Response(new Uint8Array(gifBytes), { status: 200 });
+      },
+    });
+
+    const fakeBrowser: ManagedBrowserInstance = {
+      viewportWidth: 412,
+      viewportHeight: 820,
+      getPage: () => {
+        throw new Error('unused');
+      },
+      getCurrentUrl: () => navigatedUrls.at(-1) ?? 'about:blank',
+      navigate: async (u) => {
+        navigatedUrls.push(u);
+        return u;
+      },
+      reload: async () => undefined,
+      goBack: async () => undefined,
+      tap: async () => undefined,
+      scroll: async () => undefined,
+      typeText: async (t) => {
+        typedTexts.push(t);
+      },
+      pressKey: async () => undefined,
+      startScreencast: async () => async () => undefined,
+      captureScreenshot: async () => ({
+        data: Buffer.from('jpeg-bytes').toString('base64'),
+        width: 412,
+        height: 820,
+        timestamp: Date.now(),
+      }),
+      closeGracefully: async () => undefined,
+      isClosed: () => false,
+    };
+
+    const browserManager = new BridgeBrowserManager({
+      dataDir: tmpDir,
+      idleMs: 60_000,
+      launcher: async () => fakeBrowser,
+    });
+
+    const source: ZhihuDataSource = {
+      fetchCollections: async () => [{ id: '101', title: 'Systems' }],
+      fetchCollectionPage: async () => ({ items: [], isEnd: true, nextOffset: 0 }),
+    };
+
+    const sync = new SyncEngine({
+      db,
+      source,
+      backfillMaxItems: 1000,
+      pageDelayMinMs: 0,
+      pageDelayMaxMs: 0,
+    });
+
+    server = new BridgeServer({ config, db, media, sync, browserManager });
+    const port = await server.start('127.0.0.1', 0);
+    baseUrl = `http://127.0.0.1:${port}`;
+    wsBaseUrl = `ws://127.0.0.1:${port}`;
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('enforces strict auth boundaries on /health, /status, /feeds/*, /media/*, and /auth*', async () => {
+    // /health returns { ok: true } with zero private data.
+    const healthRes = await fetch(`${baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = await healthRes.json();
+    expect(healthJson).toEqual({ ok: true });
+    expect(JSON.stringify(healthJson)).not.toContain('Secret Private Title');
+    expect(JSON.stringify(healthJson)).not.toContain('Systems');
+
+    // Protected feed/media/status routes reject missing, wrong, and admin tokens.
+    const protectedPaths = [
+      '/status',
+      '/feeds/all.json',
+      '/feeds/all.xml',
+      '/feeds/collection/101.json',
+      '/feeds/collection/101.xml',
+      `/media/${mediaImgKey}`,
+    ];
+    for (const p of protectedPaths) {
+      expect((await fetch(`${baseUrl}${p}`)).status).toBe(401);
+      expect(
+        (await fetch(`${baseUrl}${p}`, { headers: { Authorization: 'Bearer wrong-token' } }))
+          .status,
+      ).toBe(401);
+      // Admin token MUST NOT work on feed surface.
+      expect(
+        (await fetch(`${baseUrl}${p}`, { headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } }))
+          .status,
+      ).toBe(401);
+    }
+
+    // /auth rejects missing/wrong admin token and feed token.
+    expect(
+      (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: 'wrong' }),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: FEED_TOKEN }),
+        })
+      ).status,
+    ).toBe(401);
+    expect((await fetch(`${baseUrl}/auth/api/status`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${baseUrl}/auth`, {
+          headers: { Authorization: 'Bearer wrong-admin' },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${baseUrl}/auth`, {
+          headers: { Accept: 'application/json' },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Unauthenticated HTML /auth leaks zero private collection names or titles.
+    const loginPage = await fetch(`${baseUrl}/auth`, { headers: { Accept: 'text/html' } });
+    expect(loginPage.status).toBe(200);
+    const loginHtml = await loginPage.text();
+    expect(loginHtml).not.toContain('Secret Private Title');
+    expect(loginHtml).not.toContain('Systems');
+
+    // Valid admin login sets HttpOnly SameSite=Lax cookie and unlocks /auth/api/* & /auth/ws.
+    const loginRes = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain('zhihu_bridge_admin_sid=');
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Lax');
+
+    const cookiePair = setCookie.split(';')[0]!;
+    const adminStatus = await fetch(`${baseUrl}/auth/api/status`, {
+      headers: { Cookie: cookiePair },
+    });
+    expect(adminStatus.status).toBe(200);
+
+    // Cross-origin CSRF on cookie mutation is refused with 403.
+    const csrfBlocked = await fetch(`${baseUrl}/auth/api/collections/selection`, {
+      method: 'PUT',
+      headers: {
+        Cookie: cookiePair,
+        Origin: 'https://evil.example.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ collectionIds: ['101'] }),
+    });
+    expect(csrfBlocked.status).toBe(403);
+
+    // Same-origin selection update succeeds.
+    const selectionOk = await fetch(`${baseUrl}/auth/api/collections/selection`, {
+      method: 'PUT',
+      headers: {
+        Cookie: cookiePair,
+        Origin: baseUrl,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ collectionIds: ['101'] }),
+    });
+    expect(selectionOk.status).toBe(200);
+    expect(db.getCollection('101')?.selected).toBe(true);
+    expect(db.getCollection('202')?.selected).toBe(false);
+
+    // WebSocket /auth/ws refuses unauthenticated connections.
+    await new Promise<void>((resolve) => {
+      const badWs = new WebSocket(`${wsBaseUrl}/auth/ws`);
+      badWs.once('unexpected-response', (_req, res) => {
+        expect(res.statusCode).toBe(401);
+        resolve();
+      });
+    });
+
+    // Authenticated WebSocket drives live view and restricts navigate to https://*.zhihu.com.
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/auth/ws`, {
+        headers: { Cookie: cookiePair, Origin: baseUrl },
+      });
+      const received: Array<Record<string, unknown>> = [];
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        received.push(msg);
+        if (msg.type === 'frame') {
+          ws.send(JSON.stringify({ type: 'navigate', url: 'https://evil.example.com' }));
+          ws.send(JSON.stringify({ type: 'navigate', url: 'https://www.zhihu.com/signin' }));
+          ws.send(JSON.stringify({ type: 'type', text: '123456' }));
+        }
+        if (
+          received.some((m) => m.type === 'error') &&
+          received.some((m) => m.type === 'url' && m.url === 'https://www.zhihu.com/signin')
+        ) {
+          ws.close();
+        }
+      });
+      ws.once('close', () => {
+        try {
+          expect(navigatedUrls).toEqual(['https://www.zhihu.com/signin']);
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      });
+      ws.once('error', reject);
+    });
+  });
+
+  it('serves paginated JSON Feed 1.1 with next_url, tags, _bridge metadata, and auth_required header', async () => {
+    const authHeaders = { Authorization: `Bearer ${FEED_TOKEN}` };
+
+    // Page 1 (limit=2): newest items 5, 4
+    const p1Res = await fetch(`${baseUrl}/feeds/all.json?limit=2`, { headers: authHeaders });
+    expect(p1Res.status).toBe(200);
+    expect(p1Res.headers.get('content-type')).toContain('application/feed+json');
+    expect(p1Res.headers.get('x-bridge-auth-required')).toBeNull();
+    const p1 = (await p1Res.json()) as {
+      version: string;
+      next_url?: string;
+      _bridge: { state: string; authRequired: boolean };
+      items: Array<{
+        id: string;
+        content_html: string;
+        authors: Array<{ name: string }>;
+        tags: string[];
+        _bridge: { collectionId: string; collectionName: string; itemType: string; voteupCount: number };
+      }>;
+    };
+    expect(p1.version).toBe('https://jsonfeed.org/version/1.1');
+    expect(p1._bridge.state).toBe('idle');
+    expect(p1._bridge.authRequired).toBe(false);
+    expect(p1.items.map((i) => i.id)).toEqual(['zhihu:answer:5', 'zhihu:answer:4']);
+    expect(p1.items[0]!.tags).toEqual(['collection:Systems', 'type:answer']);
+    expect(p1.items[0]!.authors[0]?.name).toBe('Author 5');
+    expect(p1.items[0]!._bridge).toMatchObject({
+      collectionId: '101',
+      collectionName: 'Systems',
+      itemType: 'answer',
+      voteupCount: 500,
+    });
+    expect(p1.next_url).toBeTruthy();
+
+    // Follow next_url through pages 2 and 3.
+    const p2Res = await fetch(p1.next_url!, { headers: authHeaders });
+    const p2 = (await p2Res.json()) as { next_url?: string; items: Array<{ id: string }> };
+    expect(p2.items.map((i) => i.id)).toEqual(['zhihu:answer:3', 'zhihu:answer:2']);
+    expect(p2.next_url).toBeTruthy();
+
+    const p3Res = await fetch(p2.next_url!, { headers: authHeaders });
+    const p3 = (await p3Res.json()) as { next_url?: string; items: Array<{ id: string }> };
+    expect(p3.items.map((i) => i.id)).toEqual(['zhihu:answer:1']);
+    expect(p3.next_url).toBeUndefined();
+
+    // Unknown collection returns 404.
+    expect((await fetch(`${baseUrl}/feeds/collection/does-not-exist.json`, { headers: authHeaders })).status).toBe(
+      404,
+    );
+
+    // Transition to auth_required and verify X-Bridge-Auth-Required: 1 + _bridge.authRequired.
+    db.setSyncState('auth_required', { mode: 'incremental', authReason: 'verification_challenge' });
+    const authReqFeed = await fetch(`${baseUrl}/feeds/collection/101.json?limit=5`, {
+      headers: authHeaders,
+    });
+    expect(authReqFeed.status).toBe(200);
+    expect(authReqFeed.headers.get('x-bridge-auth-required')).toBe('1');
+    const authReqBody = (await authReqFeed.json()) as {
+      _bridge: { state: string; authRequired: boolean; authReason: string };
+    };
+    expect(authReqBody._bridge.state).toBe('auth_required');
+    expect(authReqBody._bridge.authRequired).toBe(true);
+    expect(authReqBody._bridge.authReason).toBe('verification_challenge');
+
+    const statusRes = await fetch(`${baseUrl}/status`, { headers: authHeaders });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers.get('x-bridge-auth-required')).toBe('1');
+  });
+
+  it('serves valid RSS 2.0 XML with <content:encoded>, <category>, and X-Bridge-Auth-Required', async () => {
+    db.setSyncState('auth_required', { authReason: 'login_redirect' });
+    const res = await fetch(`${baseUrl}/feeds/all.xml?limit=2`, {
+      headers: { Authorization: `Bearer ${FEED_TOKEN}` },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('application/rss+xml');
+    expect(res.headers.get('x-bridge-auth-required')).toBe('1');
+
+    const xml = await res.text();
+    expect(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>')).toBe(true);
+    // Embedded `]]>` inside CDATA must be safely split.
+    expect(xml).toContain(']]]]><![CDATA[>');
+
+    const $ = cheerio.load(xml, { xmlMode: true });
+    expect($('rss').attr('version')).toBe('2.0');
+    expect($('channel > item')).toHaveLength(2);
+    expect($('channel > atom\\:link[rel="next"]').attr('href')).toContain('cursor=');
+
+    const firstItem = $('channel > item').first();
+    expect(firstItem.find('guid').text()).toBe('zhihu:answer:5');
+    expect(firstItem.find('title').text()).toBe('Secret Private Title 5');
+    expect(firstItem.find('dc\\:creator').text()).toBe('Author 5');
+    const categories = firstItem
+      .find('category')
+      .toArray()
+      .map((el) => $(el).text());
+    expect(categories).toEqual(['collection:Systems', 'type:answer']);
+    const encoded = firstItem.find('content\\:encoded').text();
+    expect(encoded).toContain(`/media/${mediaImgKey}`);
+    expect(encoded).toContain('Item 5 with ]]>');
+  });
+
+  it('serves WebP media and skips oversized animated GIFs cleanly over HTTP', async () => {
+    const authHeaders = { Authorization: `Bearer ${FEED_TOKEN}` };
+    const imgRes = await fetch(`${baseUrl}/media/${mediaImgKey}`, { headers: authHeaders });
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get('content-type')).toBe('image/webp');
+    const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+    const meta = await sharp(imgBuf).metadata();
+    expect(meta.format).toBe('webp');
+
+    const gifRes = await fetch(`${baseUrl}/media/${mediaGifKey}`, { headers: authHeaders });
+    expect(gifRes.status).toBe(413);
+    expect(gifRes.headers.get('x-media-skipped')).toBe('oversized-gif');
+    const gifBody = (await gifRes.json()) as { skipped: boolean; error: string };
+    expect(gifBody.skipped).toBe(true);
+    expect(gifBody.error).toBe('gif_too_large');
+  });
+});

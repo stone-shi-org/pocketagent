@@ -1,0 +1,31 @@
+{
+  "name": "pocketagent-zhihu-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone Zhihu collections bridge sidecar exposing JSON Feed 1.1, RSS 2.0, lazy WebP media proxy, and authenticated mobile login UI.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0",
+    "cheerio": "^1.0.0",
+    "playwright-core": "^1.52.0",
+    "sharp": "^0.34.1",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.15.3",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

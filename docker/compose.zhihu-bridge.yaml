@@ -1,0 +1,117 @@
+# Standalone Zhihu Bridge Sidecar alongside PocketAgent (PA-343).
+#
+# Build locally or pull from your registry:
+#   docker build services/zhihu-bridge -t registry.shifamily.com/homestack/pocketagent-zhihu-bridge:latest
+#   docker compose -f docker/compose.zhihu-bridge.yaml up -d
+#
+# ## Networking & Reverse-Proxy Posture
+#
+# 1. Machine traffic (PocketAgent -> Zhihu Bridge):
+#    Runs strictly over the private `pocketagent` Docker network at
+#    `http://zhihu-bridge:8090`. Configure PocketAgent with:
+#      POCKETAGENT_TRUSTED_FEED_ORIGINS=http://zhihu-bridge:8090
+#    and set the feed source URL in your Notes vault to:
+#      http://zhihu-bridge:8090/feeds/all.json
+#    with bearer token = ZHIHU_BRIDGE_FEED_TOKEN (stored encrypted in PocketAgent).
+#
+# 2. Human Zhihu sign-in / verification UI (`/auth`):
+#    Port 8090 is published ONLY on host loopback (`127.0.0.1:8090`). Terminate TLS
+#    in front with Tailscale Serve, Caddy, Traefik, or Nginx and forward `/auth`
+#    (including WebSocket upgrade headers for `/auth/ws`):
+#
+#      # Tailscale Serve example:
+#      tailscale serve --bg --https=8443 http://127.0.0.1:8090
+#
+#      # Caddy example:
+#      # zhihu-bridge.example.com {
+#      #   reverse_proxy 127.0.0.1:8090
+#      # }
+#
+#    When behind TLS, set ZHIHU_BRIDGE_TRUST_PROXY=true, set
+#    ZHIHU_BRIDGE_PUBLIC_URL=https://zhihu-bridge.example.com, and keep
+#    ZHIHU_BRIDGE_COOKIE_SECURE=true (the default in production).
+
+services:
+  zhihu-bridge:
+    image: registry.shifamily.com/homestack/pocketagent-zhihu-bridge:latest
+    build:
+      context: ../services/zhihu-bridge
+      dockerfile: Dockerfile
+    hostname: zhihu-bridge
+
+    # Published to loopback only so `/auth` is reachable through your reverse
+    # proxy / Tailscale Serve without exposing the container directly on 0.0.0.0.
+    ports:
+      - '127.0.0.1:8090:8090'
+
+    environment:
+      # Generate two DISTINCT secrets (min 16 chars; 32-byte base64url recommended):
+      #   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+      ZHIHU_BRIDGE_FEED_TOKEN: ${ZHIHU_BRIDGE_FEED_TOKEN:?set ZHIHU_BRIDGE_FEED_TOKEN}
+      ZHIHU_BRIDGE_ADMIN_TOKEN: ${ZHIHU_BRIDGE_ADMIN_TOKEN:?set ZHIHU_BRIDGE_ADMIN_TOKEN}
+
+      # Uncomment when terminating TLS behind a reverse proxy for `/auth`:
+      # ZHIHU_BRIDGE_TRUST_PROXY: 'true'
+      # ZHIHU_BRIDGE_PUBLIC_URL: https://zhihu-bridge.example.com
+      # ZHIHU_BRIDGE_ALLOWED_ORIGINS: https://zhihu-bridge.example.com
+
+      # Only set to 'false' for plain HTTP testing on a private LAN/tailnet;
+      # remove once TLS terminates in front of `/auth`.
+      # ZHIHU_BRIDGE_COOKIE_SECURE: 'false'
+
+      # Sync & media tuning (defaults shown):
+      ZHIHU_BRIDGE_SYNC_INTERVAL_MINUTES: ${ZHIHU_BRIDGE_SYNC_INTERVAL_MINUTES:-60}
+      ZHIHU_BRIDGE_BACKFILL_MAX_ITEMS: ${ZHIHU_BRIDGE_BACKFILL_MAX_ITEMS:-1000}
+      ZHIHU_BRIDGE_PAGE_DELAY_MIN_MS: ${ZHIHU_BRIDGE_PAGE_DELAY_MIN_MS:-2000}
+      ZHIHU_BRIDGE_PAGE_DELAY_MAX_MS: ${ZHIHU_BRIDGE_PAGE_DELAY_MAX_MS:-4000}
+      ZHIHU_BRIDGE_BROWSER_IDLE_MS: ${ZHIHU_BRIDGE_BROWSER_IDLE_MS:-300000}
+      ZHIHU_BRIDGE_MEDIA_CACHE_MB: ${ZHIHU_BRIDGE_MEDIA_CACHE_MB:-256}
+      ZHIHU_BRIDGE_MEDIA_MAX_WIDTH: ${ZHIHU_BRIDGE_MEDIA_MAX_WIDTH:-1600}
+      ZHIHU_BRIDGE_MEDIA_WEBP_QUALITY: ${ZHIHU_BRIDGE_MEDIA_WEBP_QUALITY:-80}
+      ZHIHU_BRIDGE_MEDIA_MAX_GIF_BYTES: ${ZHIHU_BRIDGE_MEDIA_MAX_GIF_BYTES:-5242880}
+
+    volumes:
+      # Holds zhihu-bridge.db, persistent 0700 chromium-profile/, and bounded
+      # LRU media-cache/. Owned by non-root uid/gid 1000 (never chowned at boot).
+      - zhihu-bridge-data:/data
+
+    shm_size: '512mb'
+
+    # Allow Chromium enough time to flush session cookies via CDP Browser.close.
+    stop_grace_period: 30s
+
+    networks:
+      - pocketagent
+    restart: unless-stopped
+
+  # Example PocketAgent service sharing the same Docker network so it reaches
+  # the bridge at `http://zhihu-bridge:8090` with explicit origin allowlisting.
+  pocketagent:
+    image: registry.shifamily.com/homestack/pocketagent-server:latest
+    ports:
+      - '127.0.0.1:8787:8787'
+    environment:
+      POCKETAGENT_AUTH_TOKEN: ${POCKETAGENT_AUTH_TOKEN:?set POCKETAGENT_AUTH_TOKEN}
+      POCKETAGENT_WORKSPACE_ROOTS: ${PA_WORKSPACE_ROOT:?set PA_WORKSPACE_ROOT}
+      POCKETAGENT_SETTINGS_ENC_KEY: ${POCKETAGENT_SETTINGS_ENC_KEY:?set POCKETAGENT_SETTINGS_ENC_KEY}
+      POCKETAGENT_TRUSTED_FEED_ORIGINS: http://zhihu-bridge:8090
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      POCKETAGENT_BACKEND: direct
+      POCKETAGENT_COOKIE_SECURE: 'false'
+    volumes:
+      - pocketagent-data:/data
+      - pocketagent-home:/home/pocketagent
+      - ${PA_WORKSPACE_ROOT}:${PA_WORKSPACE_ROOT}
+    stop_grace_period: 30s
+    networks:
+      - pocketagent
+    restart: unless-stopped
+
+networks:
+  pocketagent:
+
+volumes:
+  zhihu-bridge-data:
+  pocketagent-data:
+  pocketagent-home:
