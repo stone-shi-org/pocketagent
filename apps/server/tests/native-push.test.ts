@@ -14,6 +14,7 @@ import {
 } from '@pocketagent/protocol';
 import {
   APNS_APPROVAL_CATEGORY,
+  APNS_APPROVAL_OPEN_CATEGORY,
   APNS_PRODUCTION_ORIGIN,
   APNS_SANDBOX_ORIGIN,
   APNS_TOKEN_REFRESH_MS,
@@ -112,11 +113,20 @@ describe('PA-337: native APNs push protocol schemas', () => {
       'https://user:pass@relay.example.com/apns',
       'https://127.0.0.1/apns',
       'https://localhost/apns',
+      'https://localhost./apns',
+      'https://localhost../apns',
+      'https://sub.localhost./apns',
+      'https://127.0.0.1./apns',
       'https://169.254.169.254/latest/meta-data/',
       'https://10.0.0.5/apns',
       'https://192.168.1.10/apns',
+      'https://100.64.0.1/apns',
       'https://[::1]/apns',
+      'https://[0:0:0:0:0:ffff:127.0.0.1]/apns',
+      'https://[fc00::1]/apns',
+      'https://[fe80::1]/apns',
       'https://relay.local/apns',
+      'https://relay.local./apns',
       'javascript:alert(1)',
     ]) {
       expect(isValidNativePushRelayUrl(badRelay), badRelay).toBe(false);
@@ -207,21 +217,39 @@ describe('PA-337: APNs config validation and privacy-preserving payloads', () =>
       'secret-diary.md',
     ];
 
-    const approval = buildApnsNotification({
-      title: `PocketAgent — approval needed: ${secrets[0]}`,
-      body: `Run ${secrets[0]} with ${secrets[1]} (${secrets[2]}) ${secrets[3]}`,
-      url: '/#/s/sess-42',
-      tag: `approval-sess-42-${secrets[5]}`,
-      approvalId: 'perm-99',
-    });
+    const approval = buildApnsNotification(
+      {
+        title: `PocketAgent — approval needed: ${secrets[0]}`,
+        body: `Run ${secrets[0]} with ${secrets[1]} (${secrets[2]}) ${secrets[3]}`,
+        url: '/#/s/sess-42',
+        tag: `approval-sess-42-${secrets[5]}`,
+        approvalId: 'perm-99',
+      },
+      { serverId: 'srv_0123456789abcdef' },
+    );
     expect(approval.kind).toBe('approval');
     expect(approval.priority).toBe(10);
     expect(approval.payload.aps.category).toBe(APNS_APPROVAL_CATEGORY);
     expect(approval.payload.aps['interruption-level']).toBe('time-sensitive');
     expect(approval.payload.aps.alert.title).toBe('Approval needed');
     expect(approval.payload.url).toBe('/#/s/sess-42');
+    expect(approval.payload.serverId).toBe('srv_0123456789abcdef');
     expect(approval.payload.sessionId).toBe('sess-42');
     expect(approval.payload.approvalId).toBe('perm-99');
+
+    // Approval without `approvalId` (e.g. AskUserQuestion) uses the open-only foreground category,
+    // and non-opaque `serverId` values are stripped so no path/command leaks.
+    const approvalNoId = buildApnsNotification(
+      {
+        title: 'PocketAgent — approval needed',
+        body: secrets[0]!,
+        url: '/#/s/sess-42',
+        tag: 'approval-sess-42',
+      },
+      { serverId: '../etc/passwd' },
+    );
+    expect(approvalNoId.payload.aps.category).toBe(APNS_APPROVAL_OPEN_CATEGORY);
+    expect(approvalNoId.payload.serverId).toBeUndefined();
 
     const serializedApproval = JSON.stringify(approval);
     for (const secret of secrets) {
@@ -417,7 +445,17 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
       headers: { cookie: testApp.cookie },
     });
     expect(statusRes.statusCode).toBe(200);
-    expect(statusRes.json().native).toEqual({ enabled: true, mode: 'relay', devices: 1, liveActivities: 0 });
+    const expectedServerId = testApp.context.nativePush.getServerId();
+    expect(expectedServerId).toMatch(/^[0-9a-f]{32}$/);
+    expect(statusRes.json().native).toEqual({
+      enabled: true,
+      mode: 'relay',
+      devices: 1,
+      liveActivities: 0,
+      serverId: expectedServerId,
+    });
+    // Server ID persists across a fresh NativePushService on the same DB.
+    expect(new NativePushService(testApp.db, null).getServerId()).toBe(expectedServerId);
     expect(statusRes.body).not.toContain(VALID_TOKEN_A_LOWER);
 
     // Bound Hub `pah_` credential is also allowed on direct server registration
@@ -539,6 +577,7 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
     expect(parsedBody).toMatchObject({
       kind: 'approval',
       url: '/#/s/sess-1',
+      serverId: testApp.context.nativePush.getServerId(),
       sessionId: 'sess-1',
       approvalId: 'req-77',
       aps: {
@@ -612,7 +651,9 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
     expect(relayCalls).toHaveLength(2);
     for (const call of relayCalls) {
       expect(call.url).toBe('https://relay.pocketagent.example/v1/apns');
-      expect(() => NativePushRelayEnvelope.parse(call.body)).not.toThrow();
+      const parsed = NativePushRelayEnvelope.parse(call.body);
+      expect(parsed.serverId).toBe(testApp.context.nativePush.getServerId());
+      expect(parsed.payload.serverId).toBe(testApp.context.nativePush.getServerId());
       expect(JSON.stringify(call.body)).not.toContain('secret-repo');
       expect(JSON.stringify(call.body)).not.toContain('private prompt');
     }
@@ -703,6 +744,167 @@ describe('PA-337: server native push routes, auth boundaries, and delivery', () 
       payload: { decision: 'deny' },
     });
     expect(againRes.statusCode).toBe(404);
+  });
+
+  it('hardens client-supplied relayUrl at send time (DNS resolution, private IPs, redirects) while preserving operator env relay behavior', async () => {
+    const blockedAddresses = [
+      '127.0.0.1',
+      '10.0.0.5',
+      '169.254.169.254',
+      '100.64.0.1',
+      '172.16.0.1',
+      '192.168.1.2',
+      'fc00::1',
+      'fe80::1',
+      '::1',
+      '::ffff:127.0.0.1',
+    ];
+    for (const addr of blockedAddresses) {
+      const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+      const dnsSpy = vi.fn(async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: addr, family: addr.includes(':') ? 6 : 4 },
+      ]);
+      const app = await createTestApp(
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { nativePushOptions: { fetchImpl: fetchSpy, dnsLookup: dnsSpy } },
+      );
+      try {
+        app.context.nativePush.register({
+          platform: 'ios',
+          deviceToken: VALID_TOKEN_A,
+          environment: 'production',
+          bundleId: DEFAULT_IOS_BUNDLE_ID,
+          relayUrl: 'https://relay.example.com/apns',
+        });
+        const res = await app.context.push.send({
+          title: 'PocketAgent — turn complete',
+          body: 'done',
+          url: '/#/s/1',
+          tag: 'turn-complete-1',
+        });
+        expect(res, addr).toEqual({ sent: 0, pruned: 0 });
+        expect(fetchSpy, addr).not.toHaveBeenCalled();
+        expect(dnsSpy, addr).toHaveBeenCalledWith('relay.example.com', { all: true, verbatim: true });
+        expect(app.context.nativePush.count(), addr).toBe(1);
+      } finally {
+        await app.cleanup();
+      }
+    }
+
+    // Trailing-dot hostname persisted in DB is also refused at send time.
+    const trailingFetch = vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    const trailingDns = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    testApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: trailingFetch, dnsLookup: trailingDns } },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+      relayUrl: 'https://localhost./apns',
+    });
+    expect(
+      await testApp.context.push.send({ title: 'T', body: 'B', url: '/' }),
+    ).toEqual({ sent: 0, pruned: 0 });
+    expect(trailingFetch).not.toHaveBeenCalled();
+    expect(trailingDns).not.toHaveBeenCalled();
+
+    // Public IP resolution succeeds and passes `redirect: 'error'`; 302 redirects are refused.
+    const seenInits: (RequestInit | undefined)[] = [];
+    const okThenRedirectFetch = vi
+      .fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        seenInits.push(init);
+        if (seenInits.length === 1) return new Response('{}', { status: 200 });
+        return new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/evil' } });
+      }) as unknown as typeof fetch;
+    await testApp.cleanup();
+    testApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        nativePushOptions: {
+          fetchImpl: okThenRedirectFetch,
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        },
+      },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+      relayUrl: 'https://relay.example.com/apns',
+    });
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 1, pruned: 0 });
+    expect(seenInits[0]?.redirect).toBe('error');
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 0, pruned: 0 });
+    expect(seenInits[1]?.redirect).toBe('error');
+    expect(testApp.context.nativePush.count()).toBe(1);
+
+    // Operator-configured POCKETAGENT_APNS_RELAY_URL keeps private-network reachability (no DNS block),
+    // while still refusing redirects.
+    const opInits: (RequestInit | undefined)[] = [];
+    const opDns = vi.fn(async () => [{ address: '10.0.0.99', family: 4 }]);
+    const opFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      opInits.push(init);
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    await testApp.cleanup();
+    testApp = await createTestApp(
+      { POCKETAGENT_APNS_RELAY_URL: 'https://internal-relay.local/apns' },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { nativePushOptions: { fetchImpl: opFetch, dnsLookup: opDns } },
+    );
+    testApp.context.nativePush.register({
+      platform: 'ios',
+      deviceToken: VALID_TOKEN_A,
+      environment: 'production',
+      bundleId: DEFAULT_IOS_BUNDLE_ID,
+    });
+    expect(await testApp.context.push.send({ title: 'T', body: 'B', url: '/' })).toEqual({ sent: 1, pruned: 0 });
+    expect(opDns).not.toHaveBeenCalled();
+    expect(opInits[0]?.redirect).toBe('error');
   });
 
   it('throws ApnsConfigError when POCKETAGENT_APNS_KEY_PATH points to a missing file', () => {

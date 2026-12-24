@@ -11,6 +11,8 @@ import { z } from 'zod';
 
 export const DEFAULT_IOS_BUNDLE_ID = 'com.shifamily.pocketagent';
 export const NATIVE_PUSH_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
+/** PA-337: Open-only foreground category used for approval alerts lacking an `approvalId` (local or AskUserQuestion). */
+export const NATIVE_PUSH_APPROVAL_OPEN_CATEGORY = 'APPROVAL_OPEN_CATEGORY';
 
 /** APNs device tokens are hex-encoded bytes (historically 32 bytes / 64 hex chars; Apple allows longer). */
 export const NATIVE_PUSH_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{32,512}$/;
@@ -38,7 +40,8 @@ export const NativePushMode = z.enum(['disabled', 'direct', 'relay']);
 export type NativePushMode = z.infer<typeof NativePushMode>;
 
 function isPrivateOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  // Strip IPv6 brackets and trailing FQDN root dot(s) (e.g. `localhost.`) before checking.
+  const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -46,12 +49,12 @@ function isPrivateOrLocalHostname(rawHost: string): boolean {
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
     host.endsWith('.home.arpa') ||
-    !host.includes('.') && !host.includes(':')
+    (!host.includes('.') && !host.includes(':'))
   ) {
     return true;
   }
 
-  // IPv4 literals: reject loopback, RFC1918, CGNAT, link-local, 0.0.0.0/8, and broadcast.
+  // IPv4 literals: reject loopback, RFC1918, CGNAT, link-local, 0.0.0.0/8, and non-global ranges.
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4) {
     const a = Number(ipv4[1]);
@@ -63,20 +66,39 @@ function isPrivateOrLocalHostname(rawHost: string): boolean {
     if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 88 && c === 99) return true;
     if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
     if (a >= 224) return true;
     return false;
   }
 
-  // IPv6 literals: reject unspecified, loopback, IPv4-mapped, ULA (fc00::/7), link-local (fe80::/10), multicast.
+  // IPv6 literals: reject unspecified, loopback, IPv4-mapped/translated, NAT64, ULA, link-local, site-local, multicast, non-global.
   if (host.includes(':')) {
-    if (host === '::' || host === '::1' || host.startsWith('::ffff:')) return true;
+    if (host.includes('%')) return true;
+    if (
+      host === '::' ||
+      host === '::1' ||
+      host.startsWith('::ffff:') ||
+      host.startsWith('0:0:0:0:0:ffff:') ||
+      host.startsWith('0:0:0:0:ffff:') ||
+      host.startsWith('64:ff9b:')
+    ) {
+      return true;
+    }
     const first = host.split(':')[0] ?? '';
-    if (first.length > 0 && /^[0-9a-f]+$/i.test(first)) {
+    if (first === '') return true;
+    if (/^[0-9a-f]{1,4}$/i.test(first)) {
       const value = Number.parseInt(first, 16);
       if ((value & 0xfe00) === 0xfc00) return true;
       if ((value & 0xffc0) === 0xfe80) return true;
+      if ((value & 0xffc0) === 0xfec0) return true;
       if ((value & 0xff00) === 0xff00) return true;
+      // Only 2000::/3 is globally routable unicast IPv6.
+      if ((value & 0xe000) !== 0x2000) return true;
     }
   }
 
@@ -142,6 +164,8 @@ export const NativePushStatus = z.object({
   devices: z.number().int().nonnegative(),
   /** PA-338: Registered iOS/iPadOS Live Activity push-to-update tokens. */
   liveActivities: z.number().int().nonnegative().optional(),
+  /** PA-337: Random, opaque, DB-persisted identifier for this server/Hub so iOS matches lock-screen actions to the originating server. */
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
 });
 export type NativePushStatus = z.infer<typeof NativePushStatus>;
 
@@ -197,6 +221,7 @@ export const NativePushApnsPayload = z.object({
   }),
   url: z.string().max(512),
   kind: NativePushKind,
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
   hostId: z.string().max(128).optional(),
   sessionId: z.string().max(128).optional(),
   approvalId: z.string().max(128).optional(),
@@ -213,6 +238,7 @@ export const NativePushRelayEnvelope = z.object({
   environment: NativePushEnvironment,
   bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),
   collapseId: z.string().max(64).optional(),
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
   priority: z.union([z.literal(5), z.literal(10)]),
   pushType: z.literal('alert'),
   payload: NativePushApnsPayload,
@@ -303,6 +329,7 @@ export const NativeLiveActivityRelayEnvelope = z.object({
   environment: NativePushEnvironment,
   bundleId: z.string().regex(NATIVE_PUSH_BUNDLE_ID_RE),
   topic: z.string().min(1).max(300),
+  serverId: z.string().regex(NATIVE_PUSH_OPAQUE_ID_RE).optional(),
   priority: z.union([z.literal(5), z.literal(10)]),
   pushType: z.literal('liveactivity'),
   payload: NativeLiveActivityApnsPayload,

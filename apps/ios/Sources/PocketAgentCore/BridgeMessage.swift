@@ -55,6 +55,9 @@ public struct BridgeBootstrapConfig: Codable, Equatable, Sendable {
 /// Shared identifiers for local notifications and `UNNotificationCategory` actions.
 public enum NotificationIdentifiers {
     public static let approvalCategory = "APPROVAL_CATEGORY"
+    /// Open-only foreground category used for approval alerts without an `approvalId`
+    /// (web-originated local notifications and remote `AskUserQuestion` prompts).
+    public static let approvalOpenCategory = "APPROVAL_OPEN_CATEGORY"
     public static let openAction = "OPEN_ACTION"
     public static let allowAction = "ALLOW_ACTION"
     public static let denyAction = "DENY_ACTION"

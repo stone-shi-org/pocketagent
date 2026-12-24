@@ -60,15 +60,20 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - `Resources/PocketAgent-PaidRelease.entitlements` enables `aps-environment` and
     `com.apple.developer.usernotifications.time-sensitive` on the `PaidRelease` Xcode configuration only;
     `FreeDev` and `xtool.yml` remain free of paid entitlements.
-  - `PocketAgentAppDelegate` forwards APNs tokens to `RemotePushManager`, which caches the hex token in Keychain
-    (never `UserDefaults` or logs) and registers/unregisters via `POST /api/push/native/{register,unregister}` using
-    the active server's `HttpOnly` session cookie from `WKWebsiteDataStore.default().httpCookieStore`. Logging out,
-    revoking a session, switching servers, or deleting a server unregisters the token.
+  - `PocketAgentAppDelegate` forwards APNs tokens to `RemotePushManager`, which persists the hex token, opaque
+    per-server `serverId` mappings (fetched from `GET /api/push/status` `native.serverId`), and any failed
+    unregister retries in Keychain (never `UserDefaults` or logs), syncing via `POST /api/push/native/{register,unregister}`
+    using the active server's `HttpOnly` session cookie from `WKWebsiteDataStore.default().httpCookieStore`. Logging out,
+    revoking a session, switching servers, or deleting a server unregisters the token (retrying transient failures).
   - `APPROVAL_CATEGORY` defines `Allow` (`.authenticationRequired`), `Deny` (`[.authenticationRequired, .destructive]`),
-    and `Open` (`.foreground`). After Face ID / Touch ID / passcode authentication, `Allow` / `Deny` submits directly
-    over `URLSession` (`POST /api/sessions/:id/permissions/:requestId` or `/api/planner/chats/:id/approvals/:approvalId`,
-    prefixed with `/h/<hostId>` on Hub) and falls back to deep-linking `#/h/<hostId>/s/<sessionId>` when re-auth is
-    needed, the prompt is an `AskUserQuestion` (`409`), or no `approvalId` is present.
+    and `Open` (`.foreground`) for remote approvals carrying an `approvalId`. Approval alerts without an `approvalId`
+    (web-originated local notifications and remote `AskUserQuestion` prompts) use `APPROVAL_OPEN_CATEGORY` (foreground
+    `Open` only) so tapping always brings the app forward instead of silently stalling. After Face ID / Touch ID /
+    passcode authentication, `Allow` / `Deny` submits directly over `URLSession` ONLY when the payload's opaque
+    `serverId` (or local `origin`) matches a saved, non-detaching server; HTTP `404` is treated as `.alreadyResolved`
+    only when server identity matched. Mismatches, unverified payloads, re-auth (`401`/`403`), `AskUserQuestion` (`409`),
+    and missing `approvalId` fall back to deep-linking (gated by `AppLockPolicy`) plus a background notice without
+    dismissing the approval as resolved.
   - Backend and Hub (`packages/node-kit/src/apns.ts`) support direct HTTP/2 APNs (ES256 JWT cached 50 min from a
     boot-time `.p8` key) and stateless HTTPS relay forwarding, auto-prune `410 Unregistered` / `BadDeviceToken`, and
     strip all dynamic alert text (only fixed generic strings + opaque `url`, `hostId`, `sessionId`, `approvalId`, `kind`).

@@ -6,6 +6,7 @@ import {
   CLIENT_ERRORS_DDL,
   NATIVE_LIVE_ACTIVITY_TOKENS_DDL,
   NATIVE_PUSH_DEVICES_DDL,
+  NATIVE_PUSH_META_DDL,
 } from '@pocketagent/node-kit';
 import { canonicalizePath, canonicalPathKey } from '../path-identity.js';
 import { normalizeCapabilities } from '../planner/model-capabilities.js';
@@ -3064,6 +3065,10 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${NATIVE_LIVE_ACTIVITY_TOKENS_DDL}
   `,
+  // PA-337: Persistent opaque server identifier for native APNs push routing.
+  `
+  ${NATIVE_PUSH_META_DDL}
+  `,
 ];
 
 /**
@@ -4256,9 +4261,10 @@ export function openDatabase(databasePath: string): Db {
   );
   // Frontend crash & unhandled error logs: ensure table exists on existing DBs.
   db.exec(CLIENT_ERRORS_DDL);
-  // PA-337 / PA-338: ensure native APNs device and Live Activity token tables exist on existing DBs.
+  // PA-337 / PA-338: ensure native APNs device, Live Activity token, and server metadata tables exist on existing DBs.
   db.exec(NATIVE_PUSH_DEVICES_DDL);
   db.exec(NATIVE_LIVE_ACTIVITY_TOKENS_DDL);
+  db.exec(NATIVE_PUSH_META_DDL);
   // PA-321, same positional-migration hazard: ensure derived transcript search
   // tables, FTS5 virtual table, and triggers exist on existing DBs.
   db.exec(TRANSCRIPT_SEARCH_DDL);

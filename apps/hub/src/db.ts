@@ -5,6 +5,7 @@ import {
   CLIENT_ERRORS_DDL,
   NATIVE_LIVE_ACTIVITY_TOKENS_DDL,
   NATIVE_PUSH_DEVICES_DDL,
+  NATIVE_PUSH_META_DDL,
 } from '@pocketagent/node-kit';
 
 export type HubDb = Database.Database;
@@ -366,6 +367,10 @@ export const HUB_MIGRATIONS: readonly string[] = [
   // 10 — PA-338. Registered native iOS/iPadOS Live Activity APNs push-to-update tokens.
   `
   ${NATIVE_LIVE_ACTIVITY_TOKENS_DDL}
+  `,
+  // 11 — PA-337. Persistent opaque server identifier for Hub native APNs routing.
+  `
+  ${NATIVE_PUSH_META_DDL}
   `,
 ];
 

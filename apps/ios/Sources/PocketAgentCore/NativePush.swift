@@ -16,6 +16,7 @@ public enum NativePushConfig {
     public static let relayURLInfoPlistKey = "PocketAgentAPNsRelayURL"
     public static let registerPath = "/api/push/native/register"
     public static let unregisterPath = "/api/push/native/unregister"
+    public static let statusPath = "/api/push/status"
     public static let sessionCookieNames: Set<String> = ["pocketagent_sid", "pocketagent_hub_sid"]
 
     #if PAID_RELEASE
@@ -95,10 +96,41 @@ public struct NativePushUnregisterRequest: Codable, Equatable, Sendable {
     }
 }
 
-/// Pure, platform-neutral specification of a single `UNNotificationAction` inside `APPROVAL_CATEGORY`.
+/// Subset of `GET /api/push/status` decoded by the iOS client to learn the server's opaque `serverId`.
+public struct NativePushStatusResponse: Codable, Equatable, Sendable {
+    public struct NativeBlock: Codable, Equatable, Sendable {
+        public let enabled: Bool?
+        public let mode: String?
+        public let devices: Int?
+        public let liveActivities: Int?
+        public let serverId: String?
+
+        public init(
+            enabled: Bool? = nil,
+            mode: String? = nil,
+            devices: Int? = nil,
+            liveActivities: Int? = nil,
+            serverId: String? = nil
+        ) {
+            self.enabled = enabled
+            self.mode = mode
+            self.devices = devices
+            self.liveActivities = liveActivities
+            self.serverId = serverId
+        }
+    }
+
+    public let native: NativeBlock?
+
+    public init(native: NativeBlock? = nil) {
+        self.native = native
+    }
+}
+
+/// Pure, platform-neutral specification of a single `UNNotificationAction`.
 ///
-/// Kept in `PocketAgentCore` so unit tests verify `.authenticationRequired` is strictly
-/// enforced on both Allow and Deny actions without requiring UIKit or `UserNotifications`.
+/// Kept in `PocketAgentCore` so unit tests verify `.authenticationRequired` and `.foreground`
+/// flags without requiring UIKit or `UserNotifications`.
 public struct ApprovalCategoryActionSpec: Equatable, Hashable, Sendable {
     public let identifier: String
     public let title: String
@@ -121,14 +153,38 @@ public struct ApprovalCategoryActionSpec: Equatable, Hashable, Sendable {
     }
 }
 
-/// Canonical `APPROVAL_CATEGORY` action definitions for lock-screen and Apple Watch alerts.
+/// Pure, platform-neutral specification of a `UNNotificationCategory`.
+public struct NotificationCategorySpec: Equatable, Hashable, Sendable {
+    public let identifier: String
+    public let actions: [ApprovalCategoryActionSpec]
+
+    public init(identifier: String, actions: [ApprovalCategoryActionSpec]) {
+        self.identifier = identifier
+        self.actions = actions
+    }
+}
+
+/// Canonical approval notification category definitions.
 ///
-/// Both `Allow` and `Deny` MUST require authentication (Face ID / Touch ID / passcode) so
-/// an unlocked-free notification can never approve or deny a tool call. Neither forces
-/// `.foreground`, allowing direct execution via `URLSession` when a valid session cookie
-/// exists (falling back to opening the session route if re-authentication is required).
+/// - `APPROVAL_CATEGORY` is used ONLY when a notification carries an actionable `approvalId`.
+///   Both `Allow` and `Deny` require authentication (Face ID / Touch ID / passcode) and run
+///   without `.foreground` so a decision can be submitted directly via `URLSession` from the
+///   lock screen or Apple Watch (falling back to opening the session if re-auth is required).
+/// - `APPROVAL_OPEN_CATEGORY` is used for approval notifications without an `approvalId`
+///   (web-originated local notifications via `nativeBridge.notify` and remote `AskUserQuestion`
+///   prompts). It exposes only a foreground `Open` action so tapping never stalls silently in
+///   the background while leaving the agent waiting.
 public enum ApprovalCategorySpec {
     public static let categoryIdentifier = NotificationIdentifiers.approvalCategory
+    public static let openOnlyCategoryIdentifier = NotificationIdentifiers.approvalOpenCategory
+
+    public static let openActionSpec = ApprovalCategoryActionSpec(
+        identifier: NotificationIdentifiers.openAction,
+        title: "Open",
+        authenticationRequired: false,
+        destructive: false,
+        foreground: true
+    )
 
     public static let actions: [ApprovalCategoryActionSpec] = [
         ApprovalCategoryActionSpec(
@@ -145,14 +201,24 @@ public enum ApprovalCategorySpec {
             destructive: true,
             foreground: false
         ),
-        ApprovalCategoryActionSpec(
-            identifier: NotificationIdentifiers.openAction,
-            title: "Open",
-            authenticationRequired: false,
-            destructive: false,
-            foreground: true
-        ),
+        openActionSpec,
     ]
+
+    public static let openOnlyActions: [ApprovalCategoryActionSpec] = [openActionSpec]
+
+    public static let allCategories: [NotificationCategorySpec] = [
+        NotificationCategorySpec(identifier: categoryIdentifier, actions: actions),
+        NotificationCategorySpec(identifier: openOnlyCategoryIdentifier, actions: openOnlyActions),
+    ]
+
+    /// Selects the appropriate category identifier for a notification kind.
+    public static func categoryIdentifier(
+        for kind: NativeNotificationKind,
+        hasApprovalID: Bool
+    ) -> String? {
+        guard kind == .approval else { return nil }
+        return hasApprovalID ? categoryIdentifier : openOnlyCategoryIdentifier
+    }
 }
 
 /// Concrete backend/Hub endpoint target for resolving a pending approval directly from a notification action.
@@ -213,7 +279,302 @@ public enum ApprovalActionOutcome: Equatable, Sendable {
     case alreadyResolved
     case needsReauth
     case requiresInApp
+    case serverMismatch
+    case unverifiedServer
+    case notFoundUnverified
     case failed
+
+    /// Maps an HTTP status code from the target server/Hub, ensuring 404 is treated as
+    /// `.alreadyResolved` ONLY when the target server's opaque identity matched the push payload.
+    public static func fromHTTPStatus(
+        _ statusCode: Int,
+        verifiedServerIdentity: Bool
+    ) -> ApprovalActionOutcome {
+        switch statusCode {
+        case 200...299:
+            return .resolved
+        case 401, 403:
+            return .needsReauth
+        case 404:
+            return verifiedServerIdentity ? .alreadyResolved : .notFoundUnverified
+        case 409:
+            return .requiresInApp
+        default:
+            return .failed
+        }
+    }
+
+    /// Only remove the delivered notification when the originating server confirmed resolution.
+    public var shouldDismissDeliveredNotification: Bool {
+        self == .resolved || self == .alreadyResolved
+    }
+}
+
+/// Outcome paired with the originating server's origin (when known) for fallback deep-linking.
+public struct ApprovalActionResult: Equatable, Sendable {
+    public let outcome: ApprovalActionOutcome
+    public let targetOrigin: Origin?
+
+    public init(outcome: ApprovalActionOutcome, targetOrigin: Origin? = nil) {
+        self.outcome = outcome
+        self.targetOrigin = targetOrigin
+    }
+}
+
+/// Queued APNs unregister request persisted until the server acknowledges it (or it expires).
+public struct PendingNativePushUnregister: Codable, Equatable, Hashable, Sendable {
+    public let serverURLString: String
+    public let deviceToken: String
+    public let enqueuedAt: Date
+
+    public init(serverURLString: String, deviceToken: String, enqueuedAt: Date = Date()) {
+        self.serverURLString = (try? ServerURLNormalizer.normalize(serverURLString)) ?? serverURLString
+        self.deviceToken = deviceToken.lowercased()
+        self.enqueuedAt = enqueuedAt
+    }
+
+    public var dedupeKey: String {
+        "\(serverURLString)|\(deviceToken)"
+    }
+}
+
+/// Persisted registration bookkeeping (stored in Keychain, never `UserDefaults`).
+public struct NativePushRegistrationState: Codable, Equatable, Sendable {
+    public static let maxPendingUnregisters = 32
+    public static let maxPendingAgeSeconds: TimeInterval = 7 * 24 * 60 * 60
+
+    public var registeredServerURL: String?
+    public var registeredDeviceToken: String?
+    /// Maps normalized server URL -> opaque `serverId` from `GET /api/push/status`.
+    public var serverIDsByURL: [String: String]
+    /// Unregister requests awaiting retry after transient failure (offline / 5xx / 429).
+    public var pendingUnregisters: [PendingNativePushUnregister]
+
+    public init(
+        registeredServerURL: String? = nil,
+        registeredDeviceToken: String? = nil,
+        serverIDsByURL: [String: String] = [:],
+        pendingUnregisters: [PendingNativePushUnregister] = []
+    ) {
+        self.registeredServerURL = registeredServerURL
+        self.registeredDeviceToken = registeredDeviceToken
+        self.serverIDsByURL = serverIDsByURL
+        self.pendingUnregisters = pendingUnregisters
+    }
+
+    public func serverID(for serverURL: String) -> String? {
+        serverIDsByURL[Self.normalizeURL(serverURL)]
+    }
+
+    public func pendingUnregisterURLs() -> Set<String> {
+        Set(pendingUnregisters.map(\.serverURLString))
+    }
+
+    public mutating func recordRegistration(
+        serverURL: String,
+        deviceToken: String,
+        serverID: String? = nil
+    ) {
+        let normalized = Self.normalizeURL(serverURL)
+        let lowerToken = deviceToken.lowercased()
+        registeredServerURL = normalized
+        registeredDeviceToken = lowerToken
+        if let serverID, let valid = NotificationRoutingPayload.sanitizeOpaqueID(serverID) {
+            serverIDsByURL[normalized] = valid
+        }
+        pendingUnregisters.removeAll {
+            $0.serverURLString == normalized && $0.deviceToken == lowerToken
+        }
+    }
+
+    public mutating func recordServerID(_ serverID: String, for serverURL: String) {
+        guard let valid = NotificationRoutingPayload.sanitizeOpaqueID(serverID) else { return }
+        serverIDsByURL[Self.normalizeURL(serverURL)] = valid
+    }
+
+    /// Moves a server registration into `pendingUnregisters` so failed unregisters are persisted
+    /// and retried instead of being silently dropped.
+    public mutating func enqueueUnregister(
+        serverURL: String,
+        deviceToken: String,
+        now: Date = Date()
+    ) {
+        let normalized = Self.normalizeURL(serverURL)
+        let lowerToken = deviceToken.lowercased()
+        if registeredServerURL == normalized,
+           registeredDeviceToken == nil || registeredDeviceToken == lowerToken {
+            registeredServerURL = nil
+            registeredDeviceToken = nil
+        }
+        guard NativePushTokenEncoder.isValidHexToken(lowerToken) else { return }
+        let entry = PendingNativePushUnregister(
+            serverURLString: normalized,
+            deviceToken: lowerToken,
+            enqueuedAt: now
+        )
+        if !pendingUnregisters.contains(where: { $0.dedupeKey == entry.dedupeKey }) {
+            pendingUnregisters.append(entry)
+        }
+        if pendingUnregisters.count > Self.maxPendingUnregisters {
+            pendingUnregisters.removeFirst(pendingUnregisters.count - Self.maxPendingUnregisters)
+        }
+    }
+
+    public mutating func markUnregisterCompleted(
+        serverURL: String,
+        deviceToken: String,
+        pruneServerIDIfUnused: Bool = false
+    ) {
+        let normalized = Self.normalizeURL(serverURL)
+        let lowerToken = deviceToken.lowercased()
+        pendingUnregisters.removeAll {
+            $0.serverURLString == normalized && $0.deviceToken == lowerToken
+        }
+        if pruneServerIDIfUnused,
+           registeredServerURL != normalized,
+           !pendingUnregisters.contains(where: { $0.serverURLString == normalized }) {
+            serverIDsByURL.removeValue(forKey: normalized)
+        }
+    }
+
+    public mutating func pruneExpiredPendingUnregisters(now: Date = Date()) {
+        pendingUnregisters.removeAll {
+            now.timeIntervalSince($0.enqueuedAt) > Self.maxPendingAgeSeconds
+        }
+    }
+
+    /// Drops a pending unregister on 2xx (removed) or 401/403/404 (session already revoked and
+    /// cleaned up server-side, or route unavailable). Retries on 429, 5xx, and network errors.
+    public static func shouldDropPendingUnregister(httpStatus: Int) -> Bool {
+        switch httpStatus {
+        case 200...299, 401, 403, 404:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func normalizeURL(_ raw: String) -> String {
+        (try? ServerURLNormalizer.normalize(raw)) ?? raw
+    }
+}
+
+/// Persistence seam for `NativePushRegistrationState` (Keychain in production, in-memory in tests).
+public protocol NativePushStatePersistence: Sendable {
+    func load() -> Data?
+    func save(_ data: Data)
+}
+
+public final class InMemoryNativePushStatePersistence: NativePushStatePersistence, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Data?
+
+    public init(initialData: Data? = nil) {
+        self.storage = initialData
+    }
+
+    public func load() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    public func save(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage = data
+    }
+}
+
+/// Result of matching a notification payload against saved servers using opaque server identity.
+public enum ApprovalServerMatchResult: Equatable, Sendable {
+    case matched(profile: ServerProfile, verifiedIdentity: Bool)
+    case mismatched(suggestedProfile: ServerProfile?)
+    case unverified(suggestedProfile: ServerProfile?)
+}
+
+/// Strictly binds a lock-screen approval decision to the server that issued the notification.
+///
+/// Prevents a stale push from server A (e.g. after switching A -> B while A's unregister is still
+/// pending retry) from being POSTed to server B and dismissed as `.alreadyResolved` on B's 404.
+public enum NativePushServerMatcher {
+    public static func resolve(
+        profiles: [ServerProfile],
+        activeProfile: ServerProfile?,
+        serverIDsByURL: [String: String],
+        pendingUnregisterURLs: Set<String> = [],
+        payloadServerID: String?,
+        expectedOrigin: Origin?
+    ) -> ApprovalServerMatchResult {
+        let normalizedMap = Dictionary(
+            serverIDsByURL.map { key, value in
+                (((try? ServerURLNormalizer.normalize(key)) ?? key), value)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let normalizedPending = Set(
+            pendingUnregisterURLs.map { (try? ServerURLNormalizer.normalize($0)) ?? $0 }
+        )
+
+        if let expectedOrigin {
+            guard let profile = profiles.first(where: { $0.origin == expectedOrigin }) else {
+                return .mismatched(suggestedProfile: nil)
+            }
+            if let payloadServerID {
+                guard let stored = normalizedMap[profile.urlString] else {
+                    return .unverified(suggestedProfile: profile)
+                }
+                guard stored == payloadServerID else {
+                    return .mismatched(suggestedProfile: nil)
+                }
+            }
+            if normalizedPending.contains(profile.urlString) {
+                return .mismatched(suggestedProfile: profile)
+            }
+            return .matched(profile: profile, verifiedIdentity: true)
+        }
+
+        guard let payloadServerID else {
+            return .unverified(suggestedProfile: activeProfile)
+        }
+
+        let matches = profiles.filter { normalizedMap[$0.urlString] == payloadServerID }
+        guard !matches.isEmpty else {
+            return .mismatched(suggestedProfile: nil)
+        }
+
+        let chosen: ServerProfile
+        if let activeProfile, matches.contains(where: { $0.id == activeProfile.id }) {
+            chosen = activeProfile
+        } else {
+            chosen = matches[0]
+        }
+
+        if normalizedPending.contains(chosen.urlString) {
+            return .mismatched(suggestedProfile: chosen)
+        }
+        return .matched(profile: chosen, verifiedIdentity: true)
+    }
+
+    public static func profile(
+        forServerID serverID: String?,
+        profiles: [ServerProfile],
+        activeProfile: ServerProfile?,
+        serverIDsByURL: [String: String]
+    ) -> ServerProfile? {
+        guard let serverID else { return nil }
+        let normalizedMap = Dictionary(
+            serverIDsByURL.map { key, value in
+                (((try? ServerURLNormalizer.normalize(key)) ?? key), value)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let matches = profiles.filter { normalizedMap[$0.urlString] == serverID }
+        if let activeProfile, matches.contains(where: { $0.id == activeProfile.id }) {
+            return activeProfile
+        }
+        return matches.first
+    }
 }
 
 /// Parsed opaque routing metadata extracted from a local or remote APNs notification `userInfo`.
@@ -222,6 +583,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
     public let origin: Origin?
     public let tag: String?
     public let kind: String?
+    public let serverID: String?
     public let hostID: String?
     public let sessionID: String?
     public let approvalID: String?
@@ -231,6 +593,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
         origin: Origin? = nil,
         tag: String? = nil,
         kind: String? = nil,
+        serverID: String? = nil,
         hostID: String? = nil,
         sessionID: String? = nil,
         approvalID: String? = nil
@@ -239,6 +602,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
         self.origin = origin
         self.tag = Self.nonEmpty(tag)
         self.kind = Self.nonEmpty(kind)
+        self.serverID = Self.sanitizeOpaqueID(serverID)
         self.hostID = Self.sanitizeOpaqueID(hostID)
         self.sessionID = Self.sanitizeOpaqueID(sessionID)
         self.approvalID = Self.sanitizeOpaqueID(approvalID)
@@ -250,6 +614,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
         let rawOrigin = userInfo["origin"] as? String
         let rawTag = userInfo["tag"] as? String
         let rawKind = userInfo["kind"] as? String
+        let rawServerID = userInfo["serverId"] as? String
         let rawHostID = userInfo["hostId"] as? String
         let rawSessionID = userInfo["sessionId"] as? String
         let rawApprovalID = userInfo["approvalId"] as? String
@@ -259,6 +624,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
             origin: rawOrigin.flatMap(Origin.init(urlString:)),
             tag: rawTag,
             kind: rawKind,
+            serverID: rawServerID,
             hostID: rawHostID,
             sessionID: rawSessionID,
             approvalID: rawApprovalID
@@ -332,13 +698,7 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
         return nil
     }
 
-    private static func nonEmpty(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private static func sanitizeOpaqueID(_ raw: String?) -> String? {
+    public static func sanitizeOpaqueID(_ raw: String?) -> String? {
         guard let trimmed = nonEmpty(raw),
               trimmed.count <= 128,
               trimmed != ".",
@@ -352,6 +712,12 @@ public struct NotificationRoutingPayload: Equatable, Sendable {
                 || s.value == 0x2e || s.value == 0x5f || s.value == 0x3a || s.value == 0x2d
         }
         return valid ? trimmed : nil
+    }
+
+    private static func nonEmpty(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func decodeOpaqueID(_ raw: String) -> String? {
@@ -435,13 +801,31 @@ public enum NativePushCookieFilter {
     }
 }
 
-/// Builds authenticated `URLRequest`s for native push registration and lock-screen approval decisions.
+/// Builds authenticated `URLRequest`s for native push registration, status lookup, and lock-screen approval decisions.
 ///
 /// Omits the `Origin` header (standard for native non-browser `URLSession` calls; matched by
 /// `isOriginAllowed` in `packages/node-kit/src/origin.ts`) and explicitly passes `cookieHeader`
 /// from `WKWebsiteDataStore.default().httpCookieStore` with `httpShouldHandleCookies = false`
 /// so cookies from `URLSession.shared`'s default jar can never bleed across origins.
 public enum NativePushRequestBuilder {
+    public static func statusRequest(
+        baseURLString: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard let normalizedBase = try? ServerURLNormalizer.normalize(baseURLString),
+              let url = URL(string: "\(normalizedBase)\(NativePushConfig.statusPath)") else {
+            return nil
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        return request
+    }
+
     public static func registerRequest(
         baseURLString: String,
         body: NativePushRegisterRequest,

@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http2 from 'node:http2';
+import net from 'node:net';
 import path from 'node:path';
 
 /**
@@ -20,6 +22,8 @@ import path from 'node:path';
 
 export const DEFAULT_APNS_BUNDLE_ID = 'com.shifamily.pocketagent';
 export const APNS_APPROVAL_CATEGORY = 'APPROVAL_CATEGORY';
+/** Open-only foreground category for approval alerts without an `approvalId` (e.g. local or AskUserQuestion). */
+export const APNS_APPROVAL_OPEN_CATEGORY = 'APPROVAL_OPEN_CATEGORY';
 export const APNS_LIVE_ACTIVITY_TOPIC_SUFFIX = '.push-type.liveactivity';
 export const APNS_PRODUCTION_ORIGIN = 'https://api.push.apple.com:443';
 export const APNS_SANDBOX_ORIGIN = 'https://api.sandbox.push.apple.com:443';
@@ -77,6 +81,15 @@ export const NATIVE_LIVE_ACTIVITY_TOKENS_DDL = `
     ON native_live_activity_tokens (activity_kind, target_id, host_id);
   CREATE INDEX IF NOT EXISTS idx_native_live_activity_session
     ON native_live_activity_tokens (session_public_id);
+`;
+
+/** PA-337: Singleton metadata table storing this server/Hub's opaque random APNs `server_id`. */
+export const NATIVE_PUSH_META_DDL = `
+  CREATE TABLE IF NOT EXISTS native_push_meta (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    server_id  TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
 `;
 
 export type ApnsPlatform = 'ios';
@@ -227,6 +240,7 @@ export interface BuiltApnsLiveActivityNotification {
 
 export interface NativePushSendContext {
   readonly hostId?: string | undefined;
+  readonly serverId?: string | undefined;
 }
 
 export interface ApnsWirePayload {
@@ -242,6 +256,7 @@ export interface ApnsWirePayload {
   };
   readonly url: string;
   readonly kind: ApnsPushKind;
+  readonly serverId?: string;
   readonly hostId?: string;
   readonly sessionId?: string;
   readonly approvalId?: string;
@@ -275,14 +290,28 @@ export interface NativePushLogger {
   info: (obj: object, msg?: string) => void;
 }
 
+export interface ApnsDnsLookupRecord {
+  readonly address: string;
+  readonly family: number;
+}
+
+export type ApnsDnsLookup = (
+  hostname: string,
+  options: { all: true; verbatim?: boolean },
+) => Promise<readonly ApnsDnsLookupRecord[]>;
+
 export interface NativePushServiceOptions {
   readonly logger?: NativePushLogger;
   /** Injectable HTTP/2 sender for tests (replaces real `node:http2` calls to Apple). */
   readonly apnsHttp2Send?: ApnsHttp2SendFn;
   /** Injectable `fetch` for stateless relay delivery tests. */
   readonly fetchImpl?: typeof fetch;
+  /** Injectable DNS resolver for send-time SSRF validation of client-supplied relay URLs. */
+  readonly dnsLookup?: ApnsDnsLookup;
   /** Injectable PEM private key string (test seam avoiding on-disk `.p8` fixtures). */
   readonly privateKeyPem?: string;
+  /** Optional override for the opaque `serverId` (primarily for deterministic tests). */
+  readonly serverId?: string;
   /** Injectable clock for deterministic JWT caching and pruning tests. */
   readonly now?: () => number;
 }
@@ -292,6 +321,7 @@ export interface NativePushStatusSnapshot {
   readonly mode: ApnsDeliveryMode;
   readonly devices: number;
   readonly liveActivities: number;
+  readonly serverId: string;
 }
 
 export function normalizeDeviceToken(raw: string): string {
@@ -595,6 +625,7 @@ export function buildApnsNotification(
   const alert = GENERIC_ALERTS[kind];
   const url = sanitizeApnsUrl(input.url);
   const routeIds = extractRouteIds(url);
+  const serverId = sanitizeOpaqueId(context.serverId);
   const hostId = sanitizeOpaqueId(context.hostId) ?? sanitizeOpaqueId(input.hostId) ?? routeIds.hostId;
   const sessionId = sanitizeOpaqueId(input.sessionId) ?? routeIds.sessionId;
   const approvalId = sanitizeOpaqueId(input.approvalId);
@@ -607,12 +638,15 @@ export function buildApnsNotification(
     aps: {
       alert: { title: alert.title, body: alert.body },
       sound: 'default',
-      ...(isApproval ? { category: APNS_APPROVAL_CATEGORY } : {}),
+      ...(isApproval
+        ? { category: approvalId ? APNS_APPROVAL_CATEGORY : APNS_APPROVAL_OPEN_CATEGORY }
+        : {}),
       ...(threadId && threadId.length <= 128 ? { 'thread-id': threadId } : {}),
       'interruption-level': isApproval ? 'time-sensitive' : 'active',
     },
     url,
     kind,
+    ...(serverId ? { serverId } : {}),
     ...(hostId ? { hostId } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(approvalId ? { approvalId } : {}),
@@ -804,6 +838,168 @@ export function shouldPruneApnsDevice(status: number, reason?: string): boolean 
   return false;
 }
 
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function parseIpv6Groups(ip: string): number[] | null {
+  if (ip.includes('%')) return null;
+  let working = ip.toLowerCase();
+  const lastColon = working.lastIndexOf(':');
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(working.slice(lastColon + 1));
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const parseHalf = (half: string): number[] | null => {
+    if (!half) return [];
+    const out: number[] = [];
+    for (const seg of half.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+  if (halves.length === 1) {
+    const groups = parseHalf(halves[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseHalf(halves[0]!);
+  const right = parseHalf(halves[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Returns true only for globally routable public IPv4 or IPv6 addresses.
+ * Rejects loopback, RFC1918, CGNAT, link-local, ULA, IPv4-mapped/translated IPv6,
+ * NAT64, unspecified, multicast, documentation, and tunneling blocks.
+ */
+export function isGloballyRoutableApnsIp(rawIp: string): boolean {
+  const ip = rawIp.replace(/^\[|\]$/g, '').trim();
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const octets = parseIpv4Octets(ip);
+    if (!octets) return false;
+    const [a, b, c] = octets;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+    if (a === 192 && b === 88 && c === 99) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    if (a === 198 && b === 51 && c === 100) return false;
+    if (a === 203 && b === 0 && c === 113) return false;
+    if (a >= 224) return false;
+    return true;
+  }
+  if (family === 6) {
+    const groups = parseIpv6Groups(ip);
+    if (!groups) return false;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+    const prefixZero6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (prefixZero6 && g6 === 0 && (g7 === 0 || g7 === 1)) return false;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return false;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return false;
+    if (prefixZero6) return false;
+    if (g0 === 0x0064 && g1 === 0xff9b) return false;
+    if ((g0 & 0xfe00) === 0xfc00) return false;
+    if ((g0 & 0xffc0) === 0xfe80) return false;
+    if ((g0 & 0xffc0) === 0xfec0) return false;
+    if ((g0 & 0xff00) === 0xff00) return false;
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return false;
+    if (g0 === 0x2001 && g1 === 0x0db8) return false;
+    if (g0 === 0x2001 && g1 === 0x0000) return false;
+    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false;
+    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return false;
+    if (g0 === 0x2002) return false;
+    return (g0 & 0xe000) === 0x2000;
+  }
+  return false;
+}
+
+const defaultDnsLookup: ApnsDnsLookup = (hostname, options) => dns.lookup(hostname, options);
+
+/**
+ * Send-time SSRF validation for client-supplied relay URLs (not applied to
+ * operator-configured `POCKETAGENT_[HUB_]APNS_RELAY_URL` env vars).
+ *
+ * Strips trailing FQDN dot(s), rejects local/private hostnames and embedded
+ * credentials, resolves DNS via `dnsLookup`, and requires every resolved IP to
+ * be globally routable.
+ */
+async function validateClientRelayUrlAtSendTime(
+  rawUrl: string,
+  dnsLookup: ApnsDnsLookup,
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid client-supplied APNs relay URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Client-supplied APNs relay URL must use https://.');
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('Client-supplied APNs relay URL must not embed credentials.');
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa') ||
+    (!host.includes('.') && !host.includes(':'))
+  ) {
+    throw new Error('Client-supplied APNs relay host is private or local.');
+  }
+  if (net.isIP(host) !== 0) {
+    if (!isGloballyRoutableApnsIp(host)) {
+      throw new Error('Client-supplied APNs relay IP is not globally routable.');
+    }
+    return;
+  }
+  const records = await dnsLookup(host, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error('Client-supplied APNs relay host resolved to no addresses.');
+  }
+  for (const record of records) {
+    if (!isGloballyRoutableApnsIp(record.address)) {
+      throw new Error('Client-supplied APNs relay host resolved to a non-public IP address.');
+    }
+  }
+}
+
 class PooledApnsHttp2Client {
   private readonly sessions = new Map<ApnsEnvironment, http2.ClientHttp2Session>();
   private closed = false;
@@ -962,9 +1158,11 @@ export class NativePushService {
   private readonly logger: NativePushLogger | undefined;
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
+  private readonly dnsLookup: ApnsDnsLookup;
   private readonly customHttp2Send: ApnsHttp2SendFn | undefined;
   private readonly http2Client: PooledApnsHttp2Client | null;
   private readonly tokenProvider: ApnsTokenProvider | null;
+  private cachedServerId: string | null;
 
   constructor(
     private readonly db: NativePushDbLike,
@@ -974,8 +1172,10 @@ export class NativePushService {
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
     this.customHttp2Send = options.apnsHttp2Send;
     this.http2Client = config?.direct && !options.apnsHttp2Send ? new PooledApnsHttp2Client() : null;
+    this.cachedServerId = options.serverId !== undefined ? (sanitizeOpaqueId(options.serverId) ?? null) : null;
 
     if (config?.direct) {
       const privateKey =
@@ -991,6 +1191,34 @@ export class NativePushService {
     } else {
       this.tokenProvider = null;
     }
+  }
+
+  /**
+   * Returns this server/Hub's random, opaque, DB-persisted APNs identifier.
+   *
+   * Used in APNs routing metadata and `GET /api/push/status` so the iOS app
+   * only submits lock-screen Allow/Deny actions to the originating server.
+   */
+  getServerId(): string {
+    if (this.cachedServerId !== null) return this.cachedServerId;
+    const existing = this.db
+      .prepare('SELECT server_id FROM native_push_meta WHERE id = 1')
+      .get() as { server_id: string } | undefined;
+    if (existing && sanitizeOpaqueId(existing.server_id)) {
+      this.cachedServerId = existing.server_id;
+      return existing.server_id;
+    }
+    const generated = crypto.randomBytes(16).toString('hex');
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO native_push_meta (id, server_id, created_at) VALUES (1, ?, ?)',
+      )
+      .run(generated, this.now());
+    const stored = this.db
+      .prepare('SELECT server_id FROM native_push_meta WHERE id = 1')
+      .get() as { server_id: string } | undefined;
+    this.cachedServerId = stored?.server_id ?? generated;
+    return this.cachedServerId;
   }
 
   mode(): ApnsDeliveryMode {
@@ -1011,6 +1239,7 @@ export class NativePushService {
       mode,
       devices: this.count(),
       liveActivities: this.countLiveActivities(),
+      serverId: this.getServerId(),
     };
   }
 
@@ -1274,9 +1503,15 @@ export class NativePushService {
               notification,
             );
           } else {
+            const isOperatorRelay = Boolean(this.config?.relayUrl);
             const targetRelay = this.config?.relayUrl ?? record.relayUrl;
             if (!targetRelay) return;
-            result = await this.deliverLiveActivityViaRelay(record, targetRelay, notification);
+            result = await this.deliverLiveActivityViaRelay(
+              record,
+              targetRelay,
+              notification,
+              isOperatorRelay,
+            );
           }
 
           if (result.status >= 200 && result.status < 300) {
@@ -1343,7 +1578,10 @@ export class NativePushService {
     const devices = this.list();
     if (devices.length === 0) return { sent: 0, pruned: 0 };
 
-    const notification = buildApnsNotification(input, context);
+    const notification = buildApnsNotification(input, {
+      ...context,
+      serverId: this.getServerId(),
+    });
     const directConfig = this.config?.direct ?? null;
     const tokenProvider = this.tokenProvider;
 
@@ -1357,9 +1595,10 @@ export class NativePushService {
           if (directConfig && tokenProvider) {
             result = await this.deliverDirect(device, directConfig, tokenProvider, notification);
           } else {
+            const isOperatorRelay = Boolean(this.config?.relayUrl);
             const targetRelay = this.config?.relayUrl ?? device.relayUrl;
             if (!targetRelay) return;
-            result = await this.deliverViaRelay(device, targetRelay, notification);
+            result = await this.deliverViaRelay(device, targetRelay, notification, isOperatorRelay);
           }
 
           if (result.status >= 200 && result.status < 300) {
@@ -1450,22 +1689,14 @@ export class NativePushService {
     return this.http2Client.send(request);
   }
 
-  private async deliverViaRelay(
-    device: NativePushDeviceRecord,
+  private async postRelayEnvelope(
     relayUrl: string,
-    notification: BuiltApnsNotification,
+    envelope: object,
+    isOperatorRelay: boolean,
   ): Promise<ApnsDeliveryResult> {
-    const envelope = {
-      platform: device.platform,
-      deviceToken: device.deviceToken,
-      environment: device.environment,
-      bundleId: device.bundleId,
-      ...(notification.collapseId ? { collapseId: notification.collapseId } : {}),
-      priority: notification.priority,
-      pushType: notification.pushType,
-      payload: notification.payload,
-    };
-
+    if (!isOperatorRelay) {
+      await validateClientRelayUrlAtSendTime(relayUrl, this.dnsLookup);
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), APNS_REQUEST_TIMEOUT_MS);
     timer.unref?.();
@@ -1474,8 +1705,12 @@ export class NativePushService {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(envelope),
+        redirect: 'error',
         signal: controller.signal,
       });
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`APNs relay redirect refused (HTTP ${response.status}).`);
+      }
       let reason: string | undefined;
       try {
         const text = await response.text();
@@ -1490,6 +1725,26 @@ export class NativePushService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private async deliverViaRelay(
+    device: NativePushDeviceRecord,
+    relayUrl: string,
+    notification: BuiltApnsNotification,
+    isOperatorRelay: boolean,
+  ): Promise<ApnsDeliveryResult> {
+    const envelope = {
+      platform: device.platform,
+      deviceToken: device.deviceToken,
+      environment: device.environment,
+      bundleId: device.bundleId,
+      ...(notification.collapseId ? { collapseId: notification.collapseId } : {}),
+      serverId: this.getServerId(),
+      priority: notification.priority,
+      pushType: notification.pushType,
+      payload: notification.payload,
+    };
+    return this.postRelayEnvelope(relayUrl, envelope, isOperatorRelay);
   }
 
   private async deliverLiveActivityDirect(
@@ -1531,6 +1786,7 @@ export class NativePushService {
     record: NativeLiveActivityRecord,
     relayUrl: string,
     notification: BuiltApnsLiveActivityNotification,
+    isOperatorRelay: boolean,
   ): Promise<ApnsDeliveryResult> {
     const topic = `${record.bundleId}${APNS_LIVE_ACTIVITY_TOPIC_SUFFIX}`;
     const envelope = {
@@ -1539,34 +1795,11 @@ export class NativePushService {
       environment: record.environment,
       bundleId: record.bundleId,
       topic,
+      serverId: this.getServerId(),
       priority: notification.priority,
       pushType: notification.pushType,
       payload: notification.payload,
     };
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), APNS_REQUEST_TIMEOUT_MS);
-    timer.unref?.();
-    try {
-      const response = await this.fetchImpl(relayUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(envelope),
-        signal: controller.signal,
-      });
-      let reason: string | undefined;
-      try {
-        const text = await response.text();
-        if (text) {
-          const parsed = JSON.parse(text) as { reason?: unknown };
-          if (typeof parsed.reason === 'string') reason = parsed.reason;
-        }
-      } catch {
-        /* ignore non-JSON body */
-      }
-      return { status: response.status, ...(reason ? { reason } : {}) };
-    } finally {
-      clearTimeout(timer);
-    }
+    return this.postRelayEnvelope(relayUrl, envelope, isOperatorRelay);
   }
 }

@@ -98,6 +98,17 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
         relayUrl: 'https://127.0.0.1/relay',
       }).success,
     ).toBe(false);
+    expect(
+      NativeLiveActivityRegisterBody.safeParse({
+        platform: 'ios',
+        pushToken: LA_TOKEN_A,
+        activityKind: 'ci',
+        targetId: 'watch-1',
+        environment: 'sandbox',
+        bundleId: DEFAULT_IOS_BUNDLE_ID,
+        relayUrl: 'https://localhost./relay',
+      }).success,
+    ).toBe(false);
 
     expect(
       NativeLiveActivityContentState.safeParse({
@@ -358,7 +369,9 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
 
   it('forwards liveactivity updates via stateless HTTPS relay envelope when relayUrl is configured', async () => {
     const relayBodies: unknown[] = [];
+    const relayInits: (RequestInit | undefined)[] = [];
     const fakeFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      relayInits.push(init);
       relayBodies.push(JSON.parse(String(init?.body ?? '{}')));
       return new Response('{}', { status: 200 });
     }) as unknown as typeof fetch;
@@ -400,7 +413,9 @@ describe('PA-338: Live Activity APNs push-to-update (server)', () => {
     expect(laEnvelope).toBeDefined();
     const parsed = NativeLiveActivityRelayEnvelope.parse(laEnvelope);
     expect(parsed.topic).toBe(`${DEFAULT_IOS_BUNDLE_ID}${APNS_LIVE_ACTIVITY_TOPIC_SUFFIX}`);
+    expect(parsed.serverId).toBe(testApp.context.nativePush.getServerId());
     expect(parsed.payload.aps['content-state'].phase).toBe('passed');
+    expect(relayInits.every((i) => i?.redirect === 'error')).toBe(true);
     expect(JSON.stringify(parsed)).not.toContain('secret-branch');
     expect(testApp.context.nativePush.countLiveActivities()).toBe(0);
   });

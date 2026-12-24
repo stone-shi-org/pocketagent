@@ -7,6 +7,7 @@ import {
 } from '@pocketagent/protocol';
 import {
   APNS_APPROVAL_CATEGORY,
+  NativePushService,
   type ApnsHttp2Request,
 } from '@pocketagent/node-kit';
 import { HubConfigError, loadHubConfig } from '../src/config.js';
@@ -147,9 +148,18 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     });
     expect(statusRes.status).toBe(200);
     const statusBody = (await statusRes.json()) as {
-      native: { enabled: boolean; mode: string; devices: number };
+      native: { enabled: boolean; mode: string; devices: number; liveActivities: number; serverId: string };
     };
-    expect(statusBody.native).toEqual({ enabled: false, mode: 'disabled', devices: 1, liveActivities: 0 });
+    const hubServerId = hub.context.nativePush.getServerId();
+    expect(hubServerId).toMatch(/^[0-9a-f]{32}$/);
+    expect(statusBody.native).toEqual({
+      enabled: false,
+      mode: 'disabled',
+      devices: 1,
+      liveActivities: 0,
+      serverId: hubServerId,
+    });
+    expect(new NativePushService(hub.context.db, null).getServerId()).toBe(hubServerId);
 
     // Hub logout removes the session's registered APNs device
     const logoutRes = await fetch(`${hub.baseUrl}/api/auth/logout`, {
@@ -239,6 +249,7 @@ describe('PA-337: Hub native APNs push registration, auth boundaries, and relay 
     expect(body).toMatchObject({
       kind: 'approval',
       url: '/#/h/mac02/s/sess-remote-1',
+      serverId: hub.context.nativePush.getServerId(),
       hostId: 'mac02',
       sessionId: 'sess-remote-1',
       approvalId: 'perm-remote-55',

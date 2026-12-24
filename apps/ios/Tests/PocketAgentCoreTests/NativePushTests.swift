@@ -68,6 +68,231 @@ final class NativePushTests: XCTestCase {
         let open = try XCTUnwrap(byID[NotificationIdentifiers.openAction])
         XCTAssertEqual(open.title, "Open")
         XCTAssertTrue(open.foreground)
+
+        // Open-only category for local / approvalId-less notifications has ONLY foreground Open.
+        XCTAssertEqual(ApprovalCategorySpec.openOnlyCategoryIdentifier, "APPROVAL_OPEN_CATEGORY")
+        XCTAssertEqual(ApprovalCategorySpec.openOnlyActions.count, 1)
+        let openOnly = try XCTUnwrap(ApprovalCategorySpec.openOnlyActions.first)
+        XCTAssertEqual(openOnly.identifier, NotificationIdentifiers.openAction)
+        XCTAssertTrue(openOnly.foreground, "Local approval Open action MUST bring app to foreground")
+        XCTAssertFalse(openOnly.destructive)
+        XCTAssertEqual(ApprovalCategorySpec.allCategories.count, 2)
+        XCTAssertEqual(
+            Set(ApprovalCategorySpec.allCategories.map(\.identifier)),
+            Set(["APPROVAL_CATEGORY", "APPROVAL_OPEN_CATEGORY"])
+        )
+
+        // Category selection based on kind + approvalId presence.
+        XCTAssertEqual(
+            ApprovalCategorySpec.categoryIdentifier(for: .approval, hasApprovalID: true),
+            "APPROVAL_CATEGORY"
+        )
+        XCTAssertEqual(
+            ApprovalCategorySpec.categoryIdentifier(for: .approval, hasApprovalID: false),
+            "APPROVAL_OPEN_CATEGORY"
+        )
+        XCTAssertNil(ApprovalCategorySpec.categoryIdentifier(for: .turnComplete, hasApprovalID: false))
+        XCTAssertNil(ApprovalCategorySpec.categoryIdentifier(for: .idle, hasApprovalID: false))
+        XCTAssertNil(ApprovalCategorySpec.categoryIdentifier(for: .info, hasApprovalID: true))
+    }
+
+    func testServerIdentityMatchingAndStrict404Handling() throws {
+        let serverA = try ServerProfile(name: "Server A", urlString: "https://a.example.com")
+        let serverB = try ServerProfile(name: "Server B", urlString: "https://b.example.com")
+        let serverIDs = [
+            serverA.urlString: "aaaa1111aaaa1111aaaa1111aaaa1111",
+            serverB.urlString: "bbbb2222bbbb2222bbbb2222bbbb2222",
+        ]
+
+        // Matching remote serverId resolves to the originating server with verifiedIdentity = true.
+        let matchB = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: serverIDs[serverB.urlString],
+            expectedOrigin: nil
+        )
+        XCTAssertEqual(matchB, .matched(profile: serverB, verifiedIdentity: true))
+
+        // Switch A -> B while A's unregister is pending retry: push from A must NEVER match B.
+        let staleAWhilePending = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [serverA.urlString],
+            payloadServerID: serverIDs[serverA.urlString],
+            expectedOrigin: nil
+        )
+        XCTAssertEqual(staleAWhilePending, .mismatched(suggestedProfile: serverA))
+
+        // Push from deleted server A must NEVER fall back to active server B.
+        let deletedA = NativePushServerMatcher.resolve(
+            profiles: [serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: serverIDs[serverA.urlString],
+            expectedOrigin: nil
+        )
+        XCTAssertEqual(deletedA, .mismatched(suggestedProfile: nil))
+
+        // Remote push with unknown serverId never matches B.
+        let unknown = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: "cccc3333cccc3333cccc3333cccc3333",
+            expectedOrigin: nil
+        )
+        XCTAssertEqual(unknown, .mismatched(suggestedProfile: nil))
+
+        // Remote push with NO serverId and NO expectedOrigin is unverified (never blindly posts to active).
+        let legacyUnverified = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: nil,
+            expectedOrigin: nil
+        )
+        XCTAssertEqual(legacyUnverified, .unverified(suggestedProfile: serverB))
+
+        // Local notification with expectedOrigin matches when serverId agrees (or is omitted), rejects conflict.
+        let localOK = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: nil,
+            expectedOrigin: serverA.origin
+        )
+        XCTAssertEqual(localOK, .matched(profile: serverA, verifiedIdentity: true))
+
+        let localConflict = NativePushServerMatcher.resolve(
+            profiles: [serverA, serverB],
+            activeProfile: serverA,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: serverIDs[serverB.urlString],
+            expectedOrigin: serverA.origin
+        )
+        XCTAssertEqual(localConflict, .mismatched(suggestedProfile: nil))
+
+        let localDeleted = NativePushServerMatcher.resolve(
+            profiles: [serverB],
+            activeProfile: serverB,
+            serverIDsByURL: serverIDs,
+            pendingUnregisterURLs: [],
+            payloadServerID: nil,
+            expectedOrigin: serverA.origin
+        )
+        XCTAssertEqual(localDeleted, .mismatched(suggestedProfile: nil))
+
+        // 404 is treated as `.alreadyResolved` ONLY when server identity matched.
+        let verified404 = ApprovalActionOutcome.fromHTTPStatus(404, verifiedServerIdentity: true)
+        XCTAssertEqual(verified404, .alreadyResolved)
+        XCTAssertTrue(verified404.shouldDismissDeliveredNotification)
+
+        let unverified404 = ApprovalActionOutcome.fromHTTPStatus(404, verifiedServerIdentity: false)
+        XCTAssertEqual(unverified404, .notFoundUnverified)
+        XCTAssertFalse(unverified404.shouldDismissDeliveredNotification)
+
+        XCTAssertEqual(ApprovalActionOutcome.fromHTTPStatus(200, verifiedServerIdentity: true), .resolved)
+        XCTAssertEqual(ApprovalActionOutcome.fromHTTPStatus(401, verifiedServerIdentity: true), .needsReauth)
+        XCTAssertEqual(ApprovalActionOutcome.fromHTTPStatus(409, verifiedServerIdentity: true), .requiresInApp)
+        XCTAssertEqual(ApprovalActionOutcome.fromHTTPStatus(503, verifiedServerIdentity: true), .failed)
+        XCTAssertFalse(ApprovalActionOutcome.serverMismatch.shouldDismissDeliveredNotification)
+        XCTAssertFalse(ApprovalActionOutcome.unverifiedServer.shouldDismissDeliveredNotification)
+        XCTAssertFalse(ApprovalActionOutcome.needsReauth.shouldDismissDeliveredNotification)
+        XCTAssertFalse(ApprovalActionOutcome.requiresInApp.shouldDismissDeliveredNotification)
+        XCTAssertFalse(ApprovalActionOutcome.failed.shouldDismissDeliveredNotification)
+    }
+
+    func testRegistrationStatePersistsAndRetriesPendingUnregisters() throws {
+        let persistence = InMemoryNativePushStatePersistence()
+        var state = NativePushRegistrationState()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        state.recordRegistration(
+            serverURL: "https://a.example.com/",
+            deviceToken: sampleTokenHex.uppercased(),
+            serverID: "srv_aaaa"
+        )
+        XCTAssertEqual(state.registeredServerURL, "https://a.example.com")
+        XCTAssertEqual(state.registeredDeviceToken, sampleTokenHex)
+        XCTAssertEqual(state.serverID(for: "https://a.example.com"), "srv_aaaa")
+
+        // Enqueue unregister when switching away from A (deduplicated).
+        state.enqueueUnregister(serverURL: "https://a.example.com", deviceToken: sampleTokenHex, now: t0)
+        state.enqueueUnregister(serverURL: "https://a.example.com/", deviceToken: sampleTokenHex.uppercased(), now: t0)
+        XCTAssertNil(state.registeredServerURL)
+        XCTAssertEqual(state.pendingUnregisters.count, 1)
+        // Server ID stays stored while unregister is pending so stale pushes from A are still recognized.
+        XCTAssertEqual(state.serverID(for: "https://a.example.com"), "srv_aaaa")
+
+        // Round-trip through persistence seam (simulates app restart before retry succeeds).
+        let encoded = try JSONEncoder().encode(state)
+        persistence.save(encoded)
+        let loadedData = try XCTUnwrap(persistence.load())
+        var restored = try JSONDecoder().decode(NativePushRegistrationState.self, from: loadedData)
+        XCTAssertEqual(restored.pendingUnregisters.count, 1)
+        XCTAssertEqual(restored.pendingUnregisters[0].serverURLString, "https://a.example.com")
+
+        // Retry policy: retain on 429/5xx, drop on 2xx/401/403/404.
+        XCTAssertFalse(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 500))
+        XCTAssertFalse(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 503))
+        XCTAssertFalse(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 429))
+        XCTAssertTrue(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 200))
+        XCTAssertTrue(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 401))
+        XCTAssertTrue(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 403))
+        XCTAssertTrue(NativePushRegistrationState.shouldDropPendingUnregister(httpStatus: 404))
+
+        // Re-registering (A, token) cancels its pending unregister.
+        restored.recordRegistration(serverURL: "https://a.example.com", deviceToken: sampleTokenHex)
+        XCTAssertTrue(restored.pendingUnregisters.isEmpty)
+
+        // Marking unregister completed after delete prunes serverId when requested.
+        restored.enqueueUnregister(serverURL: "https://a.example.com", deviceToken: sampleTokenHex, now: t0)
+        restored.markUnregisterCompleted(
+            serverURL: "https://a.example.com",
+            deviceToken: sampleTokenHex,
+            pruneServerIDIfUnused: true
+        )
+        XCTAssertTrue(restored.pendingUnregisters.isEmpty)
+        XCTAssertNil(restored.serverID(for: "https://a.example.com"))
+
+        // Expiry removes entries older than 7 days while keeping fresh ones.
+        restored.enqueueUnregister(serverURL: "https://old.example.com", deviceToken: sampleTokenHex, now: t0)
+        restored.enqueueUnregister(
+            serverURL: "https://fresh.example.com",
+            deviceToken: sampleTokenHex,
+            now: t0.addingTimeInterval(6 * 86_400)
+        )
+        restored.pruneExpiredPendingUnregisters(now: t0.addingTimeInterval(8 * 86_400))
+        XCTAssertEqual(restored.pendingUnregisters.map(\.serverURLString), ["https://fresh.example.com"])
+    }
+
+    func testStatusResponseDecodingAndPayloadServerIDSanitization() throws {
+        let raw = Data(#"{"enabled":true,"subscriptions":1,"native":{"enabled":true,"mode":"direct","devices":1,"liveActivities":0,"serverId":"0123456789abcdef"}}"#.utf8)
+        let decoded = try JSONDecoder().decode(NativePushStatusResponse.self, from: raw)
+        XCTAssertEqual(decoded.native?.serverId, "0123456789abcdef")
+
+        let statusReq = try XCTUnwrap(NativePushRequestBuilder.statusRequest(
+            baseURLString: "https://hub.example.com/",
+            cookieHeader: "pocketagent_hub_sid=xyz"
+        ))
+        XCTAssertEqual(statusReq.url?.absoluteString, "https://hub.example.com/api/push/status")
+        XCTAssertEqual(statusReq.httpMethod, "GET")
+        XCTAssertFalse(statusReq.httpShouldHandleCookies)
+        XCTAssertNil(statusReq.value(forHTTPHeaderField: "Origin"))
+        XCTAssertEqual(statusReq.value(forHTTPHeaderField: "Cookie"), "pocketagent_hub_sid=xyz")
+
+        let valid = NotificationRoutingPayload(userInfo: ["url": "/#/s/1", "serverId": "srv_123"])
+        XCTAssertEqual(valid.serverID, "srv_123")
+        let invalid = NotificationRoutingPayload(userInfo: ["url": "/#/s/1", "serverId": "../evil"])
+        XCTAssertNil(invalid.serverID)
     }
 
     func testNotificationDeepLinkRoutingAndApprovalTargets() {
