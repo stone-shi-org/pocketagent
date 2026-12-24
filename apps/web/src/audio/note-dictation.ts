@@ -18,6 +18,7 @@ import {
 import { getVoiceMicDeviceIdPref } from '../agent/voice-prefs.js';
 import { hostUrl, type HostEndpoint } from '../api/host.js';
 import {
+  acquireNativeAudioSession,
   ensureAudioWorkletModule,
   getSharedAudioContext,
   unlockAudioContext,
@@ -360,6 +361,8 @@ export class NoteDictationController {
     return this.started && !this.ended;
   }
 
+  private releaseNativeAudio: (() => void) | null = null;
+
   async start(): Promise<void> {
     if (this.started) {
       throw new NoteDictationError('Dictation session has already been started.');
@@ -368,11 +371,19 @@ export class NoteDictationController {
     this.ended = false;
     this.stopping = false;
     this.lastWarning = null;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = acquireNativeAudioSession();
 
-    if (this.activeMode === 'batch') {
-      await this.startBatch();
-    } else {
-      await this.startStreaming();
+    try {
+      if (this.activeMode === 'batch') {
+        await this.startBatch();
+      } else {
+        await this.startStreaming();
+      }
+    } catch (err) {
+      this.releaseNativeAudio?.();
+      this.releaseNativeAudio = null;
+      throw err;
     }
   }
 
@@ -1002,6 +1013,8 @@ export class NoteDictationController {
     if (this.ended) return;
     this.ended = true;
     this.stopping = false;
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     this.setStatus('stopped');
     if (errorMessage) {
       this.opts.onError?.(errorMessage);

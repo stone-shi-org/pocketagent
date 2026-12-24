@@ -92,6 +92,9 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
 - Dual build sharing `Sources/`: `Package.swift` + `xtool.yml` for `x86sim`, and `project.yml` + `scripts/generate.sh`
   (XcodeGen, `FreeDev` / `PaidRelease`) for Xcode on macOS. Keep `Sources/PocketAgent` (`@main`) minimal; tests link
   against `PocketAgentCore` only.
+- `apps/web/src/native-bridge.ts` wraps the origin-scoped `window.__pocketAgentNative` bridge injected at document start
+  (strict no-op in regular browsers). Any new native bridge message or notification action must keep the main-frame
+  `OriginGuard` check and the never-auto-approve invariant (`.authenticationRequired` + in-app confirmation).
 - Never call `dev_ship` or pass `accept_risk`. Releases and real-device installs are built on Apple hardware via Xcode.
 
 ## Architecture

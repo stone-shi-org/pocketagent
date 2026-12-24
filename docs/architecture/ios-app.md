@@ -40,6 +40,10 @@ installed.
 - Swift Testing (`import Testing`, `@Test`) works (*verified*). The "Executed 0 tests" line in the output is
   XCTest's own count; read the `Test session results` summary instead.
 - Give controls an `accessibilityIdentifier`. `snapshot` and `tap` use it, and VoiceOver support comes with it.
+- Bundled resources used by both toolchains (such as `Sources/PocketAgentUI/Resources/BridgeScript.js`) are declared via
+  `resources: [.copy(...)]` in `Package.swift` (loaded via `Bundle.module` under `#if SWIFT_PACKAGE`) and explicitly
+  excluded from the static library / added with `buildPhase: resources` on the app target in `project.yml` (loaded
+  via `Bundle.main` in Xcode builds).
 - Do not commit `.build/` or `xtool/`; both are build output.
 
 A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not visible from the container).

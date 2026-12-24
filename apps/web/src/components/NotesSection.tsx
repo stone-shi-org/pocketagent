@@ -53,6 +53,10 @@ import {
   type CreateNotebookRequestPayload,
 } from './NewNotebookDialog.js';
 import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
+import {
+  consumePendingNotesQuickCapture,
+  subscribeNotesQuickCapture,
+} from '../native-bridge.js';
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
 import {
   MenuSubmenu,
@@ -157,6 +161,19 @@ export function NotesSection({
     setCollapsed(loadNotesCollapsed(hostId));
     setCollapsedVaults(loadCollapsedVaults(hostId));
   }, [hostId]);
+
+  // PA-335: Open Quick Capture when triggered via the native iOS/iPadOS AppIntent
+  // or `pocketagent://open?route=quick-capture` deep link.
+  useEffect(() => {
+    if (vaults.length === 0) return;
+    const openIfPending = (): void => {
+      if (consumePendingNotesQuickCapture()) {
+        setCaptureModal({ open: true, vaultId: null });
+      }
+    };
+    openIfPending();
+    return subscribeNotesQuickCapture(openIfPending);
+  }, [vaults.length]);
 
   // PA-201 / PA-248: Clicking a `#tag` inside an open note or choosing
   // "Reveal in file tree" on a note tab auto-expands the vault in the main

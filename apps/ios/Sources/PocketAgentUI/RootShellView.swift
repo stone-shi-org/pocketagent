@@ -1,16 +1,26 @@
 #if canImport(UIKit)
 import PocketAgentCore
 import SwiftUI
+import UIKit
 
 /// Top-level universal iOS/iPadOS shell coordinating onboarding, the persistent
-/// `WKWebView`, connection error recovery, the Server Switcher, and App Lock.
+/// `WKWebView`, connection error recovery, the Server Switcher, App Lock,
+/// deep links, `AppIntents`, and iPadOS multi-window scenes.
 public struct RootShellView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
 
-    @StateObject private var store: ServerStore
+    @ObservedObject private var store: ServerStore
+    @ObservedObject private var appLock: AppLockManager
+    @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @StateObject private var shellState = WebShellState()
-    @StateObject private var appLock: AppLockManager
 
+    private let launchRequest: WindowLaunchRequest?
+    private let lastRouteStore = LastRouteStore()
+
+    @State private var pinnedProfileID: UUID?
+    @State private var initialURL: URL?
+    @State private var navigationCommand: WebNavigationCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
@@ -20,26 +30,52 @@ public struct RootShellView: View {
     @State private var shellBounds: CGSize = .zero
 
     public init(
-        store: ServerStore? = nil,
-        appLock: AppLockManager? = nil
+        store: ServerStore,
+        appLock: AppLockManager,
+        launchRequest: WindowLaunchRequest? = nil
     ) {
-        _store = StateObject(wrappedValue: store ?? ServerStore())
-        _appLock = StateObject(wrappedValue: appLock ?? AppLockManager())
+        self.store = store
+        self.appLock = appLock
+        self.launchRequest = launchRequest
+        _pinnedProfileID = State(initialValue: launchRequest?.profileID)
+        _initialURL = State(initialValue: launchRequest?.url)
+    }
+
+    private var activeProfile: ServerProfile? {
+        if let pinnedProfileID, let pinned = store.profile(id: pinnedProfileID) {
+            return pinned
+        }
+        return store.activeProfile
+    }
+
+    private var isMultiWindowSupported: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && UIApplication.shared.supportsMultipleScenes
     }
 
     public var body: some View {
         ZStack {
             PocketTheme.background.ignoresSafeArea()
 
-            if let activeProfile = store.activeProfile {
+            if let activeProfile {
                 ZStack(alignment: .top) {
                     WebShellView(
                         profile: activeProfile,
+                        initialURL: initialURL,
                         shellState: shellState,
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
+                        navigationCommand: navigationCommand,
                         onDidFinishLoad: { profileID, date in
                             store.updateProbeMetadata(id: profileID, connectedAt: date)
+                        },
+                        onOpenServerSwitcher: {
+                            showingSwitcher = true
+                        },
+                        onOpenWindow: { request in
+                            openWindow(id: WindowLaunchRequest.sceneID, value: request)
+                        },
+                        onRequestNewWindow: {
+                            openNewWindow(for: activeProfile)
                         }
                     )
 
@@ -77,12 +113,13 @@ public struct RootShellView: View {
                     }
                     .ignoresSafeArea(.keyboard)
                 )
-                .background(keyboardShortcuts)
             } else {
                 ServerOnboardingView(
                     mode: .initial,
                     store: store,
                     onComplete: { _ in
+                        pinnedProfileID = nil
+                        initialURL = nil
                         shellState.loadError = nil
                     }
                 )
@@ -116,6 +153,12 @@ public struct RootShellView: View {
                     showingSwitcher = false
                 },
                 onDismiss: {
+                    // When switching servers inside a pinned breakout window,
+                    // follow the newly selected active server.
+                    if pinnedProfileID != nil && store.activeProfileID != pinnedProfileID {
+                        pinnedProfileID = nil
+                        initialURL = nil
+                    }
                     showingSwitcher = false
                 }
             )
@@ -131,6 +174,8 @@ public struct RootShellView: View {
                 mode: mode,
                 store: store,
                 onComplete: { _ in
+                    pinnedProfileID = nil
+                    initialURL = nil
                     onboardingSheetMode = nil
                     shellState.loadError = nil
                 },
@@ -141,6 +186,20 @@ public struct RootShellView: View {
         }
         .onOpenURL { url in
             handleDeepLink(url)
+        }
+        .onContinueUserActivity(WindowLaunchRequest.activityType) { activity in
+            guard let request = WindowLaunchRequest.from(userActivity: activity) else { return }
+            applyLaunchRequest(request)
+        }
+        .onChange(of: intentRouter.pending) { _, newRequest in
+            guard newRequest != nil, scenePhase == .active else { return }
+            consumePendingIntentIfReady()
+        }
+        .onChange(of: store.activeProfileID) { _, _ in
+            if launchRequest == nil {
+                pinnedProfileID = nil
+                initialURL = nil
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -156,6 +215,7 @@ public struct RootShellView: View {
                     didAttemptAutoUnlock = true
                     Task { await appLock.unlock() }
                 }
+                consumePendingIntentIfReady()
             @unknown default:
                 break
             }
@@ -165,31 +225,78 @@ public struct RootShellView: View {
                 didAttemptAutoUnlock = true
                 await appLock.unlock()
             }
+            if scenePhase == .active {
+                consumePendingIntentIfReady()
+            }
         }
     }
 
-    private var keyboardShortcuts: some View {
-        Group {
-            Button("") { showingSwitcher = true }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
-            Button("") { reloadToken &+= 1 }
-                .keyboardShortcut("r", modifiers: [.command])
+    private func openNewWindow(for profile: ServerProfile) {
+        guard isMultiWindowSupported else { return }
+        let request = WindowLaunchRequest(
+            profileID: profile.id,
+            urlString: profile.urlString,
+            isBreakout: false
+        )
+        openWindow(id: WindowLaunchRequest.sceneID, value: request)
+    }
+
+    private func applyLaunchRequest(_ request: WindowLaunchRequest) {
+        if let profileID = request.profileID, store.profile(id: profileID) != nil {
+            pinnedProfileID = profileID
         }
-        .frame(width: 0, height: 0)
-        .opacity(0.001)
-        .accessibilityHidden(true)
+        if let url = request.url {
+            initialURL = url
+            if let profile = activeProfile,
+               let guardObj = OriginGuard(allowedURLString: profile.urlString),
+               guardObj.isSameOriginNavigation(url: url),
+               let fragment = url.fragment, !fragment.isEmpty,
+               let hash = DeepLinkRouter.normalizeHashRoute("#\(fragment)") {
+                navigationCommand = WebNavigationCommand(resolved: ResolvedRoute(hashRoute: hash))
+            }
+        }
+    }
+
+    private func consumePendingIntentIfReady() {
+        guard let request = intentRouter.consume() else { return }
+        if let expectedOrigin = request.expectedOrigin {
+            if let matching = store.profiles.first(where: { $0.origin == expectedOrigin }) {
+                if matching.id != activeProfile?.id {
+                    store.select(id: matching.id)
+                    pinnedProfileID = nil
+                }
+            } else {
+                // Drop notifications whose originating server was deleted.
+                return
+            }
+        }
+        handleParsedDeepLink(
+            request.deepLink,
+            actionOverride: request.actionOverride,
+            notificationTag: request.notificationTag
+        )
     }
 
     private func handleDeepLink(_ url: URL) {
         guard let link = PocketAgentDeepLink.parse(url) else { return }
+        handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
+    }
+
+    private func handleParsedDeepLink(
+        _ link: PocketAgentDeepLink,
+        actionOverride: DeepLinkAction?,
+        notificationTag: String?
+    ) {
         switch link {
         case .openSwitcher:
-            if store.activeProfile != nil {
+            if activeProfile != nil {
                 showingSwitcher = true
             }
+
         case .prefillServer(let urlString, let name):
             if let existing = store.profile(matchingURL: urlString) {
                 store.select(id: existing.id)
+                pinnedProfileID = nil
                 showingSwitcher = false
                 pendingOnboardingMode = nil
                 onboardingSheetMode = nil
@@ -199,7 +306,69 @@ public struct RootShellView: View {
             } else {
                 onboardingSheetMode = .add(prefillURL: urlString, prefillName: name)
             }
+
+        case .openRoute(let rawRoute, let hostID):
+            guard let profile = activeProfile else { return }
+            let context = deepLinkContext(for: profile)
+            guard let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context, hostID: hostID) else {
+                return
+            }
+            dispatchResolvedRoute(
+                resolved,
+                profile: profile,
+                actionOverride: actionOverride,
+                notificationTag: notificationTag
+            )
+
+        case .quickAction(let action, let hostID):
+            guard let profile = activeProfile else { return }
+            let context = deepLinkContext(for: profile)
+            let resolved = DeepLinkRouter.resolve(action: action, context: context, hostID: hostID)
+            dispatchResolvedRoute(
+                resolved,
+                profile: profile,
+                actionOverride: actionOverride,
+                notificationTag: notificationTag
+            )
         }
+    }
+
+    private func deepLinkContext(for profile: ServerProfile) -> DeepLinkContext {
+        DeepLinkContext(
+            serverKind: profile.kind,
+            defaultHostID: lastRouteStore.lastHostID(for: profile.id),
+            lastInkBreakoutHash: lastRouteStore.lastInkBreakoutHash(for: profile.id)
+        )
+    }
+
+    private func dispatchResolvedRoute(
+        _ resolved: ResolvedRoute,
+        profile: ServerProfile,
+        actionOverride: DeepLinkAction?,
+        notificationTag: String?
+    ) {
+        showingSwitcher = false
+        onboardingSheetMode = nil
+        pendingOnboardingMode = nil
+
+        if resolved.prefersNewWindowOnIPad,
+           isMultiWindowSupported,
+           launchRequest?.isBreakout != true,
+           let targetURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: resolved.hashRoute) {
+            let request = WindowLaunchRequest(
+                profileID: profile.id,
+                urlString: targetURL.absoluteString,
+                isBreakout: true
+            )
+            openWindow(id: WindowLaunchRequest.sceneID, value: request)
+            return
+        }
+
+        navigationCommand = WebNavigationCommand(
+            resolved: resolved,
+            actionOverride: actionOverride,
+            notificationTag: notificationTag
+        )
     }
 }
 

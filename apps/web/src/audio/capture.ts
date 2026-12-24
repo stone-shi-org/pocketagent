@@ -1,7 +1,12 @@
 import { floatTo16BitPcm, int16ArrayToBase64, resampleLinear } from './pcm.js';
 import { rms } from './vad.js';
 import { getVoiceMicDeviceIdPref } from '../agent/voice-prefs.js';
-import { ensureAudioWorkletModule, getSharedAudioContext, unlockAudioContext } from './audio-context.js';
+import {
+  acquireNativeAudioSession,
+  ensureAudioWorkletModule,
+  getSharedAudioContext,
+  unlockAudioContext,
+} from './audio-context.js';
 
 /** `live-stt` requires exactly this — see the PA-20 implementation plan's §5.1. */
 const TARGET_SAMPLE_RATE = 16000;
@@ -73,10 +78,24 @@ export class PushToTalkRecorder {
     );
   }
 
+  private releaseNativeAudio: (() => void) | null = null;
+
   async start(): Promise<void> {
     if (!PushToTalkRecorder.isSupported()) {
       throw new VoiceCaptureError('Voice capture is not supported in this browser.');
     }
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = acquireNativeAudioSession();
+    try {
+      await this.startCapture();
+    } catch (err) {
+      this.releaseNativeAudio?.();
+      this.releaseNativeAudio = null;
+      throw err;
+    }
+  }
+
+  private async startCapture(): Promise<void> {
     this.chunks = [];
     this.startedAt = performance.now();
 
@@ -146,6 +165,8 @@ export class PushToTalkRecorder {
    * Cleans up all audio nodes, tracks, and the AudioContext.
    */
   async cancel(): Promise<void> {
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     this.node?.port.close();
     this.node?.disconnect();
     this.silentGain?.disconnect();
@@ -170,6 +191,8 @@ export class PushToTalkRecorder {
    * `stream`/`context`/`node` exist together.
    */
   async stop(): Promise<RecordedUtterance> {
+    this.releaseNativeAudio?.();
+    this.releaseNativeAudio = null;
     const durationMs = performance.now() - this.startedAt;
     const nativeSampleRate = this.context?.sampleRate ?? TARGET_SAMPLE_RATE;
 

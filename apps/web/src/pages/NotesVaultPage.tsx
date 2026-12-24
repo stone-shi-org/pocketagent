@@ -112,6 +112,7 @@ import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
 import { useNoteDictation } from '../notes/useNoteDictation.js';
+import { nativeBridge } from '../native-bridge.js';
 import {
   breakoutDocumentTitle,
   breakoutHostSegment,
@@ -3072,7 +3073,12 @@ export function NotesVaultPage({
           cancelDebounce();
           void runSave();
         }
-        if (!isDesktopRef.current && !opts?.newTab && onOpenInkBreakoutInPlace) {
+        if (
+          !isDesktopRef.current &&
+          !nativeBridge.capabilities.multiWindow &&
+          !opts?.newTab &&
+          onOpenInkBreakoutInPlace
+        ) {
           void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
             onOpenInkBreakoutInPlace(notePath);
           });
@@ -3096,7 +3102,11 @@ export function NotesVaultPage({
         return;
       }
 
-      if (!isDesktopRef.current && onOpenBreakoutInPlace) {
+      if (
+        !isDesktopRef.current &&
+        !nativeBridge.capabilities.multiWindow &&
+        onOpenBreakoutInPlace
+      ) {
         void guardBeforeLeavingNote('Discard unsaved conflict edits?', () => {
           onOpenBreakoutInPlace(notePath);
         });

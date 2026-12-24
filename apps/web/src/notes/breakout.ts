@@ -167,6 +167,7 @@ export interface BreakoutWindowLike {
 export interface InkBreakoutEnvLike {
   matchMedia?: (query: string) => { matches: boolean };
   navigator?: { standalone?: boolean };
+  __pocketAgentNative?: { capabilities?: { multiWindow?: boolean } };
 }
 
 export interface InkBreakoutWindowLike extends BreakoutWindowLike, InkBreakoutEnvLike {}
@@ -177,6 +178,9 @@ export interface InkBreakoutWindowLike extends BreakoutWindowLike, InkBreakoutEn
  * rather than spawning an awkward popup sheet, keeping the URL bookmarkable
  * and Add-to-Home-Screen ready. Fine-pointer desktop browsers open a dedicated
  * named Ink popup window (`pa-ink-breakout-<vaultId>`).
+ *
+ * PA-335: Inside the native iPadOS app (`capabilities.multiWindow === true`),
+ * prefer opening a real `UIWindowScene` via `window.open` instead of in-place.
  */
 export function shouldOpenInkBreakoutInPlace(env?: InkBreakoutEnvLike): boolean {
   const target =
@@ -185,6 +189,7 @@ export function shouldOpenInkBreakoutInPlace(env?: InkBreakoutEnvLike): boolean 
       ? (window as unknown as InkBreakoutEnvLike)
       : undefined);
   if (!target) return false;
+  if (target.__pocketAgentNative?.capabilities?.multiWindow === true) return false;
   if (target.navigator?.standalone === true) return true;
   if (typeof target.matchMedia === 'function') {
     try {

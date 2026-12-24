@@ -55,6 +55,8 @@ targets:
     platform: iOS
     sources:
       - path: Sources/PocketAgentUI
+        excludes:
+          - Resources/BridgeScript.js
     dependencies:
       - target: PocketAgentCore
     settings:
@@ -69,6 +71,8 @@ targets:
     sources:
       - path: Sources/PocketAgent
       - path: Resources/Assets.xcassets
+      - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
     dependencies:
       - target: PocketAgentUI
       - target: PocketAgentCore

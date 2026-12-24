@@ -1,5 +1,6 @@
 import { api } from '../api/client.js';
 import { DEFAULT_HOST_ID } from '../api/host.js';
+import { nativeBridge, type NativeNotifyKind } from '../native-bridge.js';
 
 /**
  * Two notification paths, because they solve different problems:
@@ -61,13 +62,54 @@ function sessionUrl(sessionId: string, hostId?: string): string {
   return `/#/h/${encodeURIComponent(hostId)}${session}`;
 }
 
+function shouldDeliverNativeLocalNotification(): boolean {
+  if (typeof document === 'undefined') return true;
+  if (document.visibilityState !== 'visible') return true;
+  // On iPadOS Split View an unfocused window stays `visible`; still alert it
+  // when the user is working in a sibling window.
+  if (typeof document.hasFocus === 'function') {
+    return !document.hasFocus();
+  }
+  return true;
+}
+
+function tryNativeLocalNotify(
+  heading: string,
+  body: string,
+  sessionId: string,
+  tagPrefix: string,
+  kind: NativeNotifyKind,
+  hostId?: string,
+): boolean {
+  if (!nativeBridge.capabilities.localNotify) return false;
+  if (!shouldDeliverNativeLocalNotification()) return true;
+  nativeBridge.notify({
+    title: heading,
+    body,
+    url: sessionUrl(sessionId, hostId),
+    tag: `${tagPrefix}-${sessionId}`,
+    kind,
+  });
+  return true;
+}
+
 /** Fire a local notification for a pending approval, if the tab is hidden. */
 export async function notifyApproval(
   title: string,
   sessionId: string,
   hostId?: string,
 ): Promise<void> {
-  if (!notificationsSupported()) return;
+  if (!notificationsSupported()) {
+    tryNativeLocalNotify(
+      'PocketAgent — approval needed',
+      title,
+      sessionId,
+      'approval',
+      'approval',
+      hostId,
+    );
+    return;
+  }
   if (Notification.permission !== 'granted') return;
   if (document.visibilityState === 'visible') return;
 
@@ -100,7 +142,17 @@ export async function notifyTurnComplete(
   sessionId: string,
   hostId?: string,
 ): Promise<void> {
-  if (!notificationsSupported()) return;
+  if (!notificationsSupported()) {
+    tryNativeLocalNotify(
+      'PocketAgent — turn complete',
+      `${title} finished and is waiting for your next prompt.`,
+      sessionId,
+      'turn-complete',
+      'turn-complete',
+      hostId,
+    );
+    return;
+  }
   if (Notification.permission !== 'granted') return;
   if (document.visibilityState === 'visible') return;
 
@@ -132,7 +184,17 @@ export async function notifyIdle(
   sessionId: string,
   hostId?: string,
 ): Promise<void> {
-  if (!notificationsSupported()) return;
+  if (!notificationsSupported()) {
+    tryNativeLocalNotify(
+      'PocketAgent — session idle',
+      `${title} looks like it's waiting for you.`,
+      sessionId,
+      'idle',
+      'idle',
+      hostId,
+    );
+    return;
+  }
   if (Notification.permission !== 'granted') return;
   if (document.visibilityState === 'visible') return;
 

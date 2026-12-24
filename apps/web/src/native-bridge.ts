@@ -1,0 +1,297 @@
+/**
+ * Thin, zero-overhead wrapper around `window.__pocketAgentNative`, injected by
+ * the native iOS/iPadOS shell (`apps/ios`) at document start for the active
+ * server origin (main frame only, outside page CSP `script-src`).
+ *
+ * Every method is a strict no-op in regular browsers when
+ * `window.__pocketAgentNative` is undefined.
+ */
+
+export type NativePlatform = 'ios' | 'ipados';
+
+export interface NativeCapabilities {
+  readonly localNotify: boolean;
+  readonly apns: boolean;
+  readonly multiWindow: boolean;
+  readonly audioSession: boolean;
+  readonly pencilKit: boolean;
+}
+
+export type NativeNotifyKind = 'approval' | 'turn-complete' | 'idle' | 'info';
+
+export interface NativeNotifyPayload {
+  title: string;
+  body: string;
+  url: string;
+  tag?: string;
+  kind?: NativeNotifyKind;
+}
+
+export interface NativeKeyEventDetail {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  sequence?: string;
+}
+
+export interface NativeNavigateEventDetail {
+  route?: string;
+  action?: string;
+  notificationTag?: string;
+}
+
+export interface PocketAgentNativeBridge {
+  readonly platform: NativePlatform;
+  readonly appVersion: string;
+  readonly capabilities: NativeCapabilities;
+  setAudioActive(active: boolean): void;
+  notify(payload: NativeNotifyPayload): void;
+  openWindow(hashOrUrl: string): void;
+  setTerminalFocused(focused: boolean): void;
+  openServerSwitcher(): void;
+}
+
+declare global {
+  interface Window {
+    __pocketAgentNative?: PocketAgentNativeBridge;
+  }
+}
+
+export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
+export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
+export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
+
+const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
+  localNotify: false,
+  apns: false,
+  multiWindow: false,
+  audioSession: false,
+  pencilKit: false,
+});
+
+export function getNativeBridge(): PocketAgentNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = window.__pocketAgentNative;
+  return candidate && typeof candidate === 'object' ? candidate : null;
+}
+
+export function isNativeApp(): boolean {
+  return getNativeBridge() !== null;
+}
+
+function safeCall(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Native bridge is optional; never let a teardown or WebKit error break web UI.
+  }
+}
+
+export const nativeBridge = {
+  get isAvailable(): boolean {
+    return isNativeApp();
+  },
+
+  get platform(): NativePlatform | null {
+    return getNativeBridge()?.platform ?? null;
+  },
+
+  get appVersion(): string | null {
+    return getNativeBridge()?.appVersion ?? null;
+  },
+
+  get capabilities(): NativeCapabilities {
+    return getNativeBridge()?.capabilities ?? EMPTY_CAPABILITIES;
+  },
+
+  setAudioActive(active: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge || !bridge.capabilities?.audioSession) return;
+    safeCall(() => bridge.setAudioActive(Boolean(active)));
+  },
+
+  notify(payload: NativeNotifyPayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || !bridge.capabilities?.localNotify) return;
+    safeCall(() => bridge.notify(payload));
+  },
+
+  openWindow(hashOrUrl: string): boolean {
+    const bridge = getNativeBridge();
+    if (!bridge || !bridge.capabilities?.multiWindow || !hashOrUrl) return false;
+    let invoked = false;
+    safeCall(() => {
+      bridge.openWindow(hashOrUrl);
+      invoked = true;
+    });
+    return invoked;
+  },
+
+  setTerminalFocused(focused: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge) return;
+    safeCall(() => bridge.setTerminalFocused(Boolean(focused)));
+  },
+
+  openServerSwitcher(): void {
+    const bridge = getNativeBridge();
+    if (!bridge) return;
+    safeCall(() => bridge.openServerSwitcher());
+  },
+
+  onNativeKey(
+    listener: (detail: NativeKeyEventDetail, event: CustomEvent<NativeKeyEventDetail>) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeKeyEventDetail>;
+      if (!event.detail || typeof event.detail.key !== 'string') return;
+      listener(event.detail, event);
+    };
+    window.addEventListener(NATIVE_KEY_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_KEY_EVENT, handler);
+  },
+
+  onNavigate(
+    listener: (
+      detail: NativeNavigateEventDetail,
+      event: CustomEvent<NativeNavigateEventDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeNavigateEventDetail>;
+      if (!event.detail || typeof event.detail !== 'object') return;
+      listener(event.detail, event);
+    };
+    window.addEventListener(NATIVE_NAVIGATE_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_NAVIGATE_EVENT, handler);
+  },
+};
+
+/**
+ * Translates a `pocketagent:native-key` payload into raw terminal bytes for
+ * `xterm.js` / PTY input, or `null` for non-byte commands like `Cmd+K`.
+ */
+export function resolveNativeTerminalSequence(detail: NativeKeyEventDetail): string | null {
+  if (typeof detail.sequence === 'string' && detail.sequence.length > 0) {
+    return detail.sequence;
+  }
+  if (detail.key === 'Escape' && !detail.ctrlKey && !detail.metaKey && !detail.altKey) {
+    return '\x1b';
+  }
+  if (detail.ctrlKey && !detail.metaKey && !detail.altKey && detail.key.length === 1) {
+    const lower = detail.key.toLowerCase();
+    const code = lower.charCodeAt(0);
+    if (code >= 97 && code <= 122) {
+      return String.fromCharCode(code - 96);
+    }
+    if (detail.key === '[') return '\x1b';
+    if (detail.key === '\\') return '\x1c';
+    if (detail.key === ']') return '\x1d';
+  }
+  return null;
+}
+
+let pendingQuickCapture = false;
+const quickCaptureListeners = new Set<() => void>();
+
+export function requestNotesQuickCapture(): void {
+  pendingQuickCapture = true;
+  for (const listener of [...quickCaptureListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(QUICK_CAPTURE_EVENT)));
+  }
+}
+
+export function consumePendingNotesQuickCapture(): boolean {
+  if (!pendingQuickCapture) return false;
+  pendingQuickCapture = false;
+  return true;
+}
+
+export function subscribeNotesQuickCapture(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  quickCaptureListeners.add(listener);
+  return () => {
+    quickCaptureListeners.delete(listener);
+  };
+}
+
+export function resetNativeBridgePendingState(): void {
+  pendingQuickCapture = false;
+  quickCaptureListeners.clear();
+}
+
+function normalizeSafeHashRoute(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith('/#/')) return trimmed.slice(1);
+  if (trimmed.startsWith('#/')) return trimmed;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return `#${trimmed}`;
+  return null;
+}
+
+/**
+ * Installs top-level listeners for `pocketagent:navigate` and fallback
+ * `pocketagent:native-key` forwarding (into CodeMirror 6 / dialogs / focused
+ * controls whenever no mounted `TerminalPage` handled the event first).
+ *
+ * Strict no-op in regular browsers.
+ */
+export function installNativeBridgeHandlers(): () => void {
+  if (!isNativeApp()) return () => {};
+
+  const unsubNavigate = nativeBridge.onNavigate((detail) => {
+    if (typeof detail.route === 'string') {
+      const hash = normalizeSafeHashRoute(detail.route);
+      if (hash && typeof window !== 'undefined' && window.location && window.location.hash !== hash) {
+        window.location.hash = hash;
+      }
+    }
+    if (detail.action === 'quick-capture') {
+      requestNotesQuickCapture();
+    }
+  });
+
+  const unsubKey = nativeBridge.onNativeKey((detail, event) => {
+    // Defer via microtask so synchronous listeners mounted after `App` (notably
+    // `TerminalPage`) can consume the key with `event.preventDefault()` first.
+    queueMicrotask(() => {
+      if (event.defaultPrevented) return;
+      if (typeof KeyboardEvent === 'undefined') return;
+      const target: EventTarget | null =
+        (typeof document !== 'undefined' && document.activeElement) ||
+        (typeof window !== 'undefined' ? window : null);
+      if (!target || typeof target.dispatchEvent !== 'function') return;
+      safeCall(() => {
+        target.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: detail.key,
+            code: detail.code ?? '',
+            ctrlKey: Boolean(detail.ctrlKey),
+            metaKey: Boolean(detail.metaKey),
+            altKey: Boolean(detail.altKey),
+            shiftKey: Boolean(detail.shiftKey),
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+    });
+  });
+
+  return () => {
+    unsubNavigate();
+    unsubKey();
+  };
+}

@@ -1,6 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
+import { installNativeBridgeHandlers } from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -93,6 +94,13 @@ export function App(): JSX.Element {
   // chat panel and its voice/TTS features).
   useEffect(() => {
     return registerAudioUnlockListeners();
+  }, []);
+
+  // PA-335: Wire native iOS/iPadOS shell navigation and fallback keyboard
+  // forwarding above the auth gate so deep links land on the intended route
+  // after sign-in. Strict no-op in regular browsers.
+  useEffect(() => {
+    return installNativeBridgeHandlers();
   }, []);
 
   useEffect(() => {

@@ -108,12 +108,13 @@ public struct OriginGuard: Equatable, Sendable {
         return candidate == allowedOrigin
     }
 
-    /// Evaluates whether a WebKit media-capture request should be auto-granted.
+    /// Evaluates whether a WebKit request from a `WKFrameInfo` / `WKSecurityOrigin`
+    /// matches the configured allowed origin on the main frame.
     ///
     /// WebKit reports `WKSecurityOrigin.port == 0` when the default port for the
     /// scheme is used. Negative ports are rejected. When `frameURL` is provided,
     /// its origin must also match to defend against opaque or `about:blank` frames.
-    public func shouldGrantMediaPermission(
+    public func isAllowed(
         securityOriginScheme: String,
         host: String,
         port: Int,
@@ -132,6 +133,23 @@ public struct OriginGuard: Equatable, Sendable {
             }
         }
         return true
+    }
+
+    /// Evaluates whether a WebKit media-capture request should be auto-granted.
+    public func shouldGrantMediaPermission(
+        securityOriginScheme: String,
+        host: String,
+        port: Int,
+        isMainFrame: Bool,
+        frameURL: URL?
+    ) -> Bool {
+        isAllowed(
+            securityOriginScheme: securityOriginScheme,
+            host: host,
+            port: port,
+            isMainFrame: isMainFrame,
+            frameURL: frameURL
+        )
     }
 
     /// Checks whether a navigation URL shares the allowed origin regardless of frame.

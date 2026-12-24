@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import PocketAgentCore
 import PocketAgentUI
 import SwiftUI
 
@@ -6,10 +7,23 @@ import SwiftUI
 /// without colliding on `@main`.
 @main
 struct PocketAgentApp: App {
+    @StateObject private var store = ServerStore()
+    @StateObject private var appLock = AppLockManager()
+
+    init() {
+        LocalNotificationService.shared.configure()
+    }
+
     var body: some Scene {
-        WindowGroup {
-            RootShellView()
+        WindowGroup(id: WindowLaunchRequest.sceneID, for: WindowLaunchRequest.self) { $request in
+            RootShellView(
+                store: store,
+                appLock: appLock,
+                launchRequest: request
+            )
+            .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
+        .handlesExternalEvents(matching: ["*"])
     }
 }
 #endif

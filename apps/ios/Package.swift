@@ -25,7 +25,10 @@ let package = Package(
         ),
         .target(
             name: "PocketAgentUI",
-            dependencies: ["PocketAgentCore"]
+            dependencies: ["PocketAgentCore"],
+            resources: [
+                .copy("Resources/BridgeScript.js"),
+            ]
         ),
         .target(
             name: "PocketAgent",

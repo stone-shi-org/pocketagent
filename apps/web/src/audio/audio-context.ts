@@ -8,8 +8,56 @@
  * unlocked and kept active.
  */
 
+import { nativeBridge } from '../native-bridge.js';
+
 let sharedPlaybackContext: AudioContext | null = null;
 let isUnlocked = false;
+let nativeAudioLeaseCount = 0;
+let removeNativeAudioUnloadListener: (() => void) | null = null;
+
+/**
+ * Acquires a ref-counted lease for the native iOS/iPadOS `AVAudioSession`
+ * (PA-335). Strict no-op in regular browsers. Keeps `.playAndRecord` active
+ * only while at least one voice capture, live-listen, Gemini Live, dictation,
+ * or TTS playback session is running.
+ */
+export function acquireNativeAudioSession(): () => void {
+  if (!nativeBridge.capabilities.audioSession) return () => {};
+  nativeAudioLeaseCount += 1;
+  if (nativeAudioLeaseCount === 1) {
+    nativeBridge.setAudioActive(true);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onPageHide = (): void => {
+        resetNativeAudioSessionLeases();
+      };
+      window.addEventListener('pagehide', onPageHide);
+      removeNativeAudioUnloadListener = () => {
+        window.removeEventListener('pagehide', onPageHide);
+      };
+    }
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    nativeAudioLeaseCount = Math.max(0, nativeAudioLeaseCount - 1);
+    if (nativeAudioLeaseCount === 0) {
+      removeNativeAudioUnloadListener?.();
+      removeNativeAudioUnloadListener = null;
+      nativeBridge.setAudioActive(false);
+    }
+  };
+}
+
+/** Releases all active native `AVAudioSession` leases (on pagehide or in tests). */
+export function resetNativeAudioSessionLeases(): void {
+  removeNativeAudioUnloadListener?.();
+  removeNativeAudioUnloadListener = null;
+  if (nativeAudioLeaseCount > 0 && nativeBridge.capabilities.audioSession) {
+    nativeBridge.setAudioActive(false);
+  }
+  nativeAudioLeaseCount = 0;
+}
 
 /**
  * Returns the shared AudioContext for audio playback (TTS, Gemini Live, etc.).
@@ -112,6 +160,7 @@ export function registerAudioUnlockListeners(): () => void {
  * Resets the shared playback AudioContext. Primarily for testing.
  */
 export function resetSharedAudioContext(): void {
+  resetNativeAudioSessionLeases();
   if (sharedPlaybackContext && sharedPlaybackContext.state !== 'closed') {
     void sharedPlaybackContext.close().catch(() => {});
   }
