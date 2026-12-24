@@ -1,0 +1,67 @@
+# Native iOS app: toolchain and workflow
+
+The native iPhone/iPad client is planned for `apps/ios`. It is built and tested on Linux through the `x86sim` MCP
+server; no Mac is involved until release. Everything marked *verified* was run on homesrv on 2026-12-23.
+
+## Where things run
+
+The toolchain (Swift 6.4.4, the iOS 27.3 SDK, xtool, the simulators) is installed on **homesrv**, not in the
+agent container. `swift`, `xcodebuild`, `xcrun` and `x86sim` do not exist in the container, so do not look for or
+install them: use the MCP tools. They run on homesrv, so every path must exist there too. Anything under
+`/data/homes/stoneshi/src` has the same path on both sides; `/tmp` and `/home/pocketagent` do not.
+
+## The loop
+
+| Step | MCP tool |
+| --- | --- |
+| Is the toolchain ready? | `dev_status` (`ready_sim`) |
+| Boot a device that is off | `sim_start` |
+| Compile only | `dev_build` with `project` |
+| Build, install, launch | `dev_run` with `project` (absolute path) and `phone` |
+| Unit tests | `xctest_run` with `spm` (the package path) and `phone` |
+| Read and drive the screen | `snapshot`, `tap`, `type`, `scroll_to`, `wait_for`, `screenshot` |
+| Crash or unexpected exit | `app_logs` with `bundle_id` |
+
+Devices are `iphone` and `ipad`; pass `phone` on every call. They are shared with other agents, see the x86sim
+section of `CLAUDE.md`. Before calling a UI change done: run it, exercise it, and look at it on `iphone`, then on
+`ipad` in portrait and landscape. Report anything that was not checked.
+
+## Project layout
+
+Use a SwiftPM package with an `xtool.yml`, not an `.xcodeproj`. Swift Build, which `.xcodeproj` needs, is not
+installed.
+
+- **Keep the `@main` target nearly empty and put everything else in library targets** (*verified*). A test target
+  that depends on the target containing `@main` fails to link with `duplicate symbol: main`. Tests depend on the
+  library targets only.
+- The package has exactly one library *product*, the app; other targets are plain targets, not products.
+- Swift Testing (`import Testing`, `@Test`) works (*verified*). The "Executed 0 tests" line in the output is
+  XCTest's own count; read the `Test session results` summary instead.
+- Give controls an `accessibilityIdentifier`. `snapshot` and `tap` use it, and VoiceOver support comes with it.
+- Do not commit `.build/` or `xtool/`; both are build output.
+
+A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not visible from the container).
+
+## Talking to the server
+
+- `packages/protocol` stays the single source of truth. Swift cannot import the Zod schemas, so Swift models are a
+  second copy: when a frame or body changes, change both in the same piece of work, and test the Swift decoding
+  against JSON produced from the protocol package. Unknown event types must be ignored, not crash the app.
+- Follow the protocol version rules in [sessions.md](sessions.md). A mismatch is a per-host state.
+- The approval invariants in [approvals.md](approvals.md) apply unchanged: no default answer, no timeout, and
+  skipped approvals are always disclosed. That includes notification actions and widgets.
+- **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
+  surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
+  [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
+- `localhost` on the simulator is homesrv, where production listens on 8787. Point the app at a scratch server on
+  the container's IP (`hostname -i`), bound to `0.0.0.0`, with a throwaway `POCKETAGENT_DATA_DIR`.
+- iOS blocks plain HTTP by default (App Transport Security). An exception for a scratch server belongs in debug
+  builds only.
+
+## What this setup cannot do
+
+- **Release.** Never call `dev_ship` or pass `accept_risk`. Signing, TestFlight and App Store builds are made on
+  Apple hardware: Apple licenses Xcode and its SDKs only for Apple computers.
+- **Real devices.** xtool's Apple ID sign-in is currently broken (HTTP 503), so device installs do not work. Do not
+  retry it in a loop; that can lock the account.
+- **Real push delivery, camera and performance.** `sim_push` simulates a notification. Confirm these on a phone.

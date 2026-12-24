@@ -81,6 +81,15 @@ iOS Safari through the `x86sim` MCP tools (when that server is available) before
 - Read the screen with `snapshot`; use `screenshot` for layout and colour. Say so if you skipped
   this check.
 
+### Native iOS app
+
+Read [ios-app.md](docs/architecture/ios-app.md) before any Swift work. The short version:
+
+- Build, run and test with the `x86sim` MCP tools (`dev_run`, `xctest_run`, `snapshot`). The toolchain is on homesrv;
+  do not look for or install `swift` or `xcodebuild` in this container.
+- Use a SwiftPM package with `xtool.yml`. Keep the `@main` target nearly empty: tests cannot link against it.
+- Never call `dev_ship` or pass `accept_risk`. Releases are built on Apple hardware by a human.
+
 ## Architecture
 
 PocketAgent runs normally-installed agent CLIs on this machine and drives them from a browser, usually a phone.
@@ -117,6 +126,7 @@ Each doc ends with the full invariants for its area.
 | The `/mcp` endpoint, tokens, and the outbound MCP client | [mcp-server.md](docs/architecture/mcp-server.md) |
 | `/health`, passkeys, device approval, sliding sessions, code-server proxy | [auth.md](docs/architecture/auth.md) |
 | Shared Chromium, browser tools, Windows/macOS desktop helpers | [browser-desktop.md](docs/architecture/browser-desktop.md) |
+| Native iOS app: toolchain, project layout, limits | [ios-app.md](docs/architecture/ios-app.md) |
 | Chrome extension, `/embed/`, page and speech pipeline | [page-watch.md](docs/architecture/page-watch.md) |
 | Prompt history, ghost text, model completion, metrics | [autocomplete.md](docs/architecture/autocomplete.md) |
 | CI connections, push detection, build tracking | [build-watch.md](docs/architecture/build-watch.md) |
