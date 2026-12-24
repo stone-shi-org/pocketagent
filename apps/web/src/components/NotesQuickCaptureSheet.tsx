@@ -58,6 +58,8 @@ import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { MicPicker } from './MicPicker.js';
 import { formatElapsed } from './PromptBox.js';
 import { isVoiceInputAvailable } from '../agent/feature-availability.js';
+import { nativeBridge } from '../native-bridge.js';
+import { formatNativeInkFilename, nativeInkResultToPngFile } from '../notes/native-ink.js';
 
 const CAPTURE_WAVE_BARS = [0.3, 0.55, 0.8, 1.0, 0.85, 0.6, 0.4, 0.75, 0.95, 0.65, 0.45, 0.3];
 
@@ -127,6 +129,7 @@ export function NotesQuickCaptureSheet({
   );
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
+  const [nativeInkOpen, setNativeInkOpen] = useState(false);
 
   // PA-330: Clip URL -> raw/ state
   const [clipUrl, setClipUrl] = useState('');
@@ -1386,8 +1389,41 @@ export function NotesQuickCaptureSheet({
                 <AttachButton
                   anyFile
                   onFiles={uploadFiles}
-                  disabled={submitting || isRecording || isTranscribing}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
                 />
+              )}
+              {target !== 'clip' && nativeBridge.capabilities.pencilKit && (
+                <button
+                  type="button"
+                  className="attach-btn"
+                  data-testid="notes-capture-native-ink"
+                  aria-label="Sketch with native PencilKit"
+                  title="Sketch with native PencilKit (experimental)"
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
+                  onClick={() => {
+                    if (nativeInkOpen) return;
+                    setNativeInkOpen(true);
+                    void nativeBridge
+                      .openNativeInkSheet({
+                        title: 'Quick Sketch',
+                        includeVectorStrokes: false,
+                        background: 'white',
+                      })
+                      .then((result) => {
+                        if (result.status !== 'done') return;
+                        const file = nativeInkResultToPngFile(
+                          result,
+                          formatNativeInkFilename('sketch', result.createdAt),
+                        );
+                        if (file) {
+                          uploadFiles([file]);
+                        }
+                      })
+                      .finally(() => setNativeInkOpen(false));
+                  }}
+                >
+                  <Icon name="pen-tool" size={16} />
+                </button>
               )}
               {target !== 'clip' && voiceEnabled && (
                 <div className="notes-capture-mic-wrap">

@@ -72,6 +72,15 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - Backend and Hub (`packages/node-kit/src/apns.ts`) support direct HTTP/2 APNs (ES256 JWT cached 50 min from a
     boot-time `.p8` key) and stateless HTTPS relay forwarding, auto-prune `410 Unregistered` / `BadDeviceToken`, and
     strip all dynamic alert text (only fixed generic strings + opaque `url`, `hostId`, `sessionId`, `approvalId`, `kind`).
+- **Native PencilKit ink latency spike (PA-336):**
+  - `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is
+    guarded with `#if canImport(PencilKit)` (no paid entitlements; `FreeDev` compatible) and `Sources/PocketAgentCore/NativeInk.swift`
+    holds the Foundation-only request validation, export geometry, and W3C `tiltX`/`tiltY` normalization logic.
+  - `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable. `openNativeInkSheet` returns a
+    high-DPI 8-bit sRGB PNG (`data:image/png;base64,...` to match `APP_CSP` `img-src 'self' data:`) plus optional
+    normalized vector stroke JSON over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings stay
+    strictly in memory and are never written to disk; **Cancel** leaves note state untouched. Real-iPad benchmark
+    protocol and unfilled findings/go-no-go template live in `apps/ios/README.md`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

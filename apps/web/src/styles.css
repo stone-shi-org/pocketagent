@@ -33994,6 +33994,55 @@ input.ink-nb-page-input {
   cursor: pointer;
 }
 
+/* PA-336: Native PencilKit capture preview dialog */
+.ink-nb-native-ink-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 32px));
+}
+
+.ink-nb-native-ink-meta {
+  margin: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ink-nb-native-ink-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-height: min(360px, 46vh);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.ink-nb-native-ink-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: min(340px, 43vh);
+  object-fit: contain;
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+.ink-nb-native-ink-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.ink-nb-native-ink-status.ok {
+  color: var(--ok);
+}
+
+.ink-nb-native-ink-actions {
+  flex-wrap: wrap;
+}
+
 /* PA-299: StickerTray Download (Iconify / Openclipart) & AI Generate panels */
 .sticker-tray-remote-panel,
 .sticker-tray-generate-panel {

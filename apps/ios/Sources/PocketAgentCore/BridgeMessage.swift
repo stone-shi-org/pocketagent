@@ -94,6 +94,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case setTerminalFocused(Bool)
     case openServerSwitcher
     case setAuthenticated(Bool)
+    case openNativeInkSheet(NativeInkRequest)
 }
 
 public enum BridgeMessageError: Error, Equatable, Sendable {
@@ -298,6 +299,54 @@ public enum BridgeMessageDecoder {
         case "openServerSwitcher":
             return .openServerSwitcher
 
+        case "openNativeInkSheet":
+            let payload: OpenNativeInkSheetEnvelope = try decodeTyped(
+                OpenNativeInkSheetEnvelope.self,
+                from: data,
+                fallbackField: "requestId"
+            )
+            guard NativeInkRequestValidator.isValidRequestID(payload.requestId) else {
+                throw BridgeMessageError.invalidField("requestId")
+            }
+            let title = try NativeInkRequestValidator.normalizeTitle(payload.title)
+            let scale = try NativeInkRequestValidator.normalizeScale(payload.scale)
+            let canvasWidthPt = try NativeInkRequestValidator.normalizeDimension(
+                payload.canvasWidthPt,
+                field: "canvasWidthPt"
+            )
+            let canvasHeightPt = try NativeInkRequestValidator.normalizeDimension(
+                payload.canvasHeightPt,
+                field: "canvasHeightPt"
+            )
+            let background: NativeInkBackground
+            if let rawBg = payload.background {
+                guard let parsed = NativeInkBackground(rawValue: rawBg) else {
+                    throw BridgeMessageError.invalidField("background")
+                }
+                background = parsed
+            } else {
+                background = .white
+            }
+            let drawingPolicy: NativeInkDrawingPolicy
+            if let rawPolicy = payload.drawingPolicy {
+                guard let parsed = NativeInkDrawingPolicy(rawValue: rawPolicy) else {
+                    throw BridgeMessageError.invalidField("drawingPolicy")
+                }
+                drawingPolicy = parsed
+            } else {
+                drawingPolicy = .anyInput
+            }
+            return .openNativeInkSheet(NativeInkRequest(
+                requestId: payload.requestId,
+                title: title,
+                includeVectorStrokes: payload.includeVectorStrokes ?? true,
+                scale: scale,
+                background: background,
+                canvasWidthPt: canvasWidthPt,
+                canvasHeightPt: canvasHeightPt,
+                drawingPolicy: drawingPolicy
+            ))
+
         case "openWindow":
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -425,4 +474,15 @@ private struct NotifyEnvelope: Decodable {
     let url: String
     let tag: String?
     let kind: String?
+}
+
+private struct OpenNativeInkSheetEnvelope: Decodable {
+    let requestId: String
+    let title: String?
+    let includeVectorStrokes: Bool?
+    let scale: Double?
+    let background: String?
+    let canvasWidthPt: Double?
+    let canvasHeightPt: Double?
+    let drawingPolicy: String?
 }

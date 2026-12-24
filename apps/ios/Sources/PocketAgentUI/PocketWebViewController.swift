@@ -154,6 +154,8 @@ public final class PocketWebViewController: UIViewController {
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
+    private var activeInkRequestID: String?
+    private weak var presentedInkController: UIViewController?
 
     public var currentOriginGuard: OriginGuard? {
         originGuard
@@ -268,6 +270,7 @@ public final class PocketWebViewController: UIViewController {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        dismissActiveInkSheet(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
         downloadHandler.cancelAll()
@@ -289,6 +292,7 @@ public final class PocketWebViewController: UIViewController {
     }
 
     public func load(profile: ServerProfile, initialURL: URL? = nil) {
+        dismissActiveInkSheet(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
 
@@ -470,6 +474,61 @@ public final class PocketWebViewController: UIViewController {
 
         case .setAuthenticated(let authenticated):
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
+
+        case .openNativeInkSheet(let request):
+            presentNativeInkSheet(request)
+        }
+    }
+
+    private func presentNativeInkSheet(_ request: NativeInkRequest) {
+        guard NativeInkSheetPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard activeInkRequestID == nil, presentedViewController == nil, !isTornDown else {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeInkRequestID = requestID
+        presentedInkController = NativeInkSheetPresenter.present(
+            request: request,
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeInkRequestID == requestID, !self.isTornDown else { return }
+            self.activeInkRequestID = nil
+            self.presentedInkController = nil
+            NativeBridgeHandler.dispatchNativeInkResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveInkSheet(notifyWeb: Bool) {
+        let requestID = activeInkRequestID
+        activeInkRequestID = nil
+        if let controller = presentedInkController {
+            presentedInkController = nil
+            controller.dismiss(animated: false)
+        }
+        if notifyWeb, let requestID {
+            NativeBridgeHandler.dispatchNativeInkResult(
+                .cancelled(requestId: requestID, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
         }
     }
 

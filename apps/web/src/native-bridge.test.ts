@@ -1,5 +1,9 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
   consumePendingNotesQuickCapture,
@@ -11,6 +15,7 @@ import {
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
   type NativeCapabilities,
+  type NativeInkSheetResult,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
 import {
@@ -303,5 +308,132 @@ describe('native-bridge (PA-335)', () => {
       matchMedia: (q: string) => ({ matches: q.includes('pointer: coarse') }),
     };
     expect(shouldOpenInkBreakoutInPlace(ipadSafari)).toBe(true);
+  });
+
+  it('keeps openNativeInkSheet a strict no-op without __pocketAgentNative or pencilKit capability (PA-336)', async () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(nativeBridge.openNativeInkSheet()).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    await expect(nativeBridge.openNativeInkSheet({ title: 'Test' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    const openNativeInkSheet = vi.fn();
+    const withoutCap = makeMockBridge({ pencilKit: false });
+    withoutCap.bridge.openNativeInkSheet = openNativeInkSheet;
+    win.__pocketAgentNative = withoutCap.bridge;
+    await expect(nativeBridge.openNativeInkSheet()).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(openNativeInkSheet).not.toHaveBeenCalled();
+
+    const doneResult: NativeInkSheetResult = {
+      requestId: 'ink_1',
+      status: 'done',
+      pngBase64: 'iVBORw0KGgo=',
+      mimeType: 'image/png',
+      widthPx: 64,
+      heightPx: 64,
+      scale: 2,
+      canvasWidthPt: 820,
+      canvasHeightPt: 1080,
+      boundsPt: { x: 0, y: 0, width: 32, height: 32 },
+      strokeCount: 1,
+      pointCount: 2,
+      exportDurationMs: 3.2,
+      background: 'white',
+      createdAt: '2026-12-24T08:00:00.000Z',
+    };
+    const withCap = makeMockBridge({ pencilKit: true });
+    withCap.bridge.openNativeInkSheet = vi.fn().mockResolvedValue(doneResult);
+    win.__pocketAgentNative = withCap.bridge;
+    await expect(nativeBridge.openNativeInkSheet({ title: 'Sketch' })).resolves.toEqual(doneResult);
+    expect(withCap.bridge.openNativeInkSheet).toHaveBeenCalledWith({ title: 'Sketch' });
+
+    withCap.bridge.openNativeInkSheet = vi.fn().mockRejectedValue(new Error('boom'));
+    await expect(nativeBridge.openNativeInkSheet()).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'failed',
+    });
+  });
+
+  it('installs BridgeScript.js openNativeInkSheet with lazy listener cleanup and title sanitization (PA-336)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        pencilKit: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.pencilKit).toBe(true);
+
+    const pending = installed.openNativeInkSheet!({
+      requestId: 'ink_req_1',
+      title: 'Hello\n\tWorld',
+      background: 'transparent',
+      drawingPolicy: 'pencilOnly',
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(posted).toEqual([
+      {
+        type: 'openNativeInkSheet',
+        requestId: 'ink_req_1',
+        includeVectorStrokes: true,
+        title: 'Hello World',
+        background: 'transparent',
+        drawingPolicy: 'pencilOnly',
+      },
+    ]);
+
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_INK_RESULT_EVENT, {
+        detail: { requestId: 'ink_req_1', status: 'cancelled', reason: 'user' },
+      }),
+    );
+    await expect(pending).resolves.toEqual({
+      requestId: 'ink_req_1',
+      status: 'cancelled',
+      reason: 'user',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
   });
 });

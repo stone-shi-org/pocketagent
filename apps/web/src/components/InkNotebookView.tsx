@@ -47,10 +47,12 @@ import {
   type PlannerTemplateLink,
   type TemplateDrawOp,
 } from '@pocketagent/protocol';
+import { copyText } from '../agent/clipboard.js';
 import { type NoteRenderContext } from '../agent/markdown.js';
 import { ApiError } from '../api/client.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import { nativeBridge, type NativeInkDoneResult } from '../native-bridge.js';
 import {
   MAX_PNG_RANGE_EXPORT_PAGES,
   exportNotebookPagesToPdfBytes,
@@ -103,6 +105,13 @@ import {
   type ThicknessSlotIndex,
 } from '../notes/ink-tool-slots-pref.js';
 import { InkPageSaveQueue } from '../notes/ink-page-save-queue.js';
+import {
+  convertNativeInkStrokesToPageStrokes,
+  formatByteSize,
+  formatNativeInkFilename,
+  nativeInkPngDataUrl,
+  nativeInkResultToPngFile,
+} from '../notes/native-ink.js';
 import { createPdfLinkResolutionCache, type PdfLinkResolutionCache } from '../notes/pdf-links.js';
 import {
   PdfCanvasLruCache,
@@ -114,7 +123,7 @@ import { subscribeVaultInkEvents } from '../notes/vault-ink-bus.js';
 import type { NoteViewComponentProps } from '../notes/view-registry.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from './Icon.js';
-import { InkFloatingActionBar } from './InkFloatingActionBar.js';
+import { InkFloatingActionBar, type InkFloatingExtraAction } from './InkFloatingActionBar.js';
 import { InkNotebookCalendarDrawer } from './InkNotebookCalendarDrawer.js';
 import {
   InkNotebookPageSurface,
@@ -305,6 +314,18 @@ export default function InkNotebookView({
   );
 
   const defaultWidthPt = background?.defaultSize[0] ?? 612;
+  const defaultHeightPt = background?.defaultSize[1] ?? 792;
+  const nativeInkAvailable = nativeBridge.capabilities.pencilKit;
+  const [nativeInkBusy, setNativeInkBusy] = useState(false);
+  const [nativeInkPreview, setNativeInkPreview] = useState<{
+    result: NativeInkDoneResult;
+    dataUrl: string;
+    byteLength: number;
+    saving: boolean;
+    savedPath: string | null;
+    error: string | null;
+    copiedJson: boolean;
+  } | null>(null);
   const [toolSlots, setToolSlots] = useState<InkToolSlotsPref>(() => loadInkToolSlotsPref());
   const [activeSlotPopover, setActiveSlotPopover] = useState<
     | { kind: 'thickness'; tool: InkCustomizableTool; slotIndex: ThicknessSlotIndex }
@@ -2209,6 +2230,95 @@ export default function InkNotebookView({
   }, [handleUndo, handleRedo, handleNavBack, handleNavForward]);
 
   // -------------------------------------------------------------------------
+  // PA-336: Opt-in native PencilKit benchmark sheet (iPad only; strict no-op elsewhere)
+
+  const handleOpenNativeInk = useCallback(() => {
+    if (!nativeInkAvailable || nativeInkBusy) return;
+    setFabOpen(false);
+    setActiveSlotPopover(null);
+    setStickerTrayOpen(false);
+    setCalendarOpen(false);
+    setSearchOpen(false);
+    setNativeInkBusy(true);
+    void nativeBridge
+      .openNativeInkSheet({
+        title: notebookTitle,
+        includeVectorStrokes: true,
+        background: 'white',
+        drawingPolicy: touchDraw ? 'anyInput' : 'pencilOnly',
+        canvasWidthPt: defaultWidthPt,
+        canvasHeightPt: defaultHeightPt,
+      })
+      .then((result) => {
+        if (result.status !== 'done') return;
+        const file = nativeInkResultToPngFile(result);
+        const dataUrl = nativeInkPngDataUrl(result.pngBase64);
+        if (!file || !dataUrl) return;
+        setNativeInkPreview({
+          result,
+          dataUrl,
+          byteLength: file.size,
+          saving: false,
+          savedPath: null,
+          error: null,
+          copiedJson: false,
+        });
+      })
+      .finally(() => setNativeInkBusy(false));
+  }, [nativeInkAvailable, nativeInkBusy, notebookTitle, touchDraw, defaultWidthPt, defaultHeightPt]);
+
+  const handleInsertNativeInkStrokes = useCallback(
+    async (result: NativeInkDoneResult) => {
+      if (!background || !result.vector || result.vector.strokes.length === 0) return;
+      const targetPage = currentPage;
+      const storageKey = resolveStorageKey(targetPage);
+      const nonNumericKey = isPlanner || isPaper ? storageKey : undefined;
+      const hasFile = nonNumericKey ? writtenPageKeys.has(storageKey) : writtenPages.has(targetPage);
+      if (hasFile && !pagesStateRef.current.get(storageKey)?.loaded) {
+        await loadPageFromServer(targetPage, true, storageKey);
+      }
+      const [widthPt, heightPt] = pageSizeForNotebookPage(background, nonNumericKey ?? targetPage);
+      const imported = convertNativeInkStrokesToPageStrokes(result.vector, widthPt, heightPt, {
+        idFactory: generateUlid,
+      });
+      if (imported.length === 0) return;
+      const curEntry = pagesStateRef.current.get(storageKey);
+      handleCommitPageMutation(
+        targetPage,
+        [...(curEntry?.strokes ?? []), ...imported],
+        curEntry?.tombstones ?? [],
+        storageKey,
+      );
+      setNativeInkPreview(null);
+    },
+    [
+      background,
+      currentPage,
+      handleCommitPageMutation,
+      isPaper,
+      isPlanner,
+      loadPageFromServer,
+      resolveStorageKey,
+      writtenPageKeys,
+      writtenPages,
+    ],
+  );
+
+  const nativeInkExtraActions = useMemo<readonly InkFloatingExtraAction[] | undefined>(() => {
+    if (!nativeInkAvailable) return undefined;
+    return [
+      {
+        id: 'pencilkit',
+        label: 'Native Ink',
+        title: 'Experimental: open native Apple PencilKit sheet (compare latency & export PNG/strokes)',
+        icon: 'pen-tool',
+        disabled: nativeInkBusy,
+        onClick: handleOpenNativeInk,
+      },
+    ];
+  }, [handleOpenNativeInk, nativeInkAvailable, nativeInkBusy]);
+
+  // -------------------------------------------------------------------------
   // Export (Flattened PDF & PNG)
 
   const openExportDialog = () => {
@@ -3388,6 +3498,7 @@ export default function InkNotebookView({
           onToggleTouchDraw={() => setTouchDraw((v) => !v)}
           shapeSnapEnabled={shapeSnapEnabled}
           onToggleShapeSnap={() => setShapeSnapEnabled((v) => !v)}
+          extraActions={nativeInkExtraActions}
         />
       </div>
 
@@ -3606,6 +3717,161 @@ export default function InkNotebookView({
                 >
                   Insert as text box
                 </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* PA-336: Native PencilKit spike preview & optional export/insert dialog */}
+      {nativeInkPreview &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="dialog-backdrop"
+            role="presentation"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !nativeInkPreview.saving) {
+                setNativeInkPreview(null);
+              }
+            }}
+          >
+            <div
+              className="dialog notes-small-dialog ink-nb-native-ink-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Native PencilKit capture"
+              data-testid="ink-nb-native-ink-dialog"
+            >
+              <h2>Native PencilKit capture</h2>
+              <p className="muted ink-nb-native-ink-meta" data-testid="ink-nb-native-ink-meta">
+                {nativeInkPreview.result.widthPx}×{nativeInkPreview.result.heightPx} px @{' '}
+                {nativeInkPreview.result.scale}× · {formatByteSize(nativeInkPreview.byteLength)} ·{' '}
+                {nativeInkPreview.result.strokeCount}{' '}
+                {nativeInkPreview.result.strokeCount === 1 ? 'stroke' : 'strokes'} (
+                {nativeInkPreview.result.pointCount} pts) ·{' '}
+                {nativeInkPreview.result.exportDurationMs} ms export
+              </p>
+              <div className="ink-nb-native-ink-preview">
+                <img
+                  src={nativeInkPreview.dataUrl}
+                  alt="Captured PencilKit sketch"
+                  data-testid="ink-nb-native-ink-image"
+                />
+              </div>
+              {nativeInkPreview.savedPath && (
+                <p className="ink-nb-native-ink-status ok" role="status">
+                  Saved PNG to {nativeInkPreview.savedPath}
+                </p>
+              )}
+              {nativeInkPreview.error && (
+                <div className="error-box" role="alert">
+                  {nativeInkPreview.error}
+                </div>
+              )}
+              <div className="dialog-actions ink-nb-native-ink-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={nativeInkPreview.saving}
+                  data-testid="ink-nb-native-ink-discard"
+                  onClick={() => setNativeInkPreview(null)}
+                >
+                  Discard
+                </button>
+                {nativeInkPreview.result.vector && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={nativeInkPreview.saving}
+                    data-testid="ink-nb-native-ink-copy-json"
+                    onClick={() => {
+                      const json = JSON.stringify(nativeInkPreview.result.vector, null, 2);
+                      void copyText(json).then((ok) => {
+                        setNativeInkPreview((prev) =>
+                          prev ? { ...prev, copiedJson: ok, error: ok ? null : 'Could not copy stroke JSON.' } : null,
+                        );
+                      });
+                    }}
+                  >
+                    {nativeInkPreview.copiedJson ? 'JSON copied' : 'Copy JSON'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={nativeInkPreview.saving}
+                  data-testid="ink-nb-native-ink-download"
+                  onClick={() => {
+                    const file = nativeInkResultToPngFile(
+                      nativeInkPreview.result,
+                      formatNativeInkFilename('native-ink', nativeInkPreview.result.createdAt),
+                    );
+                    if (file) triggerBrowserDownload(file, file.name);
+                  }}
+                >
+                  Download PNG
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={nativeInkPreview.saving}
+                  data-testid="ink-nb-native-ink-save"
+                  onClick={() => {
+                    const file = nativeInkResultToPngFile(
+                      nativeInkPreview.result,
+                      formatNativeInkFilename('native-ink', nativeInkPreview.result.createdAt),
+                    );
+                    if (!file) return;
+                    setNativeInkPreview((prev) => (prev ? { ...prev, saving: true, error: null } : null));
+                    void api
+                      .uploadNoteAttachment(vaultId, file, { notePath: path, name: file.name })
+                      .then((uploaded) => {
+                        setNativeInkPreview((prev) =>
+                          prev ? { ...prev, saving: false, savedPath: uploaded.path } : null,
+                        );
+                      })
+                      .catch((err: unknown) => {
+                        const msg = err instanceof Error ? err.message : 'Failed to save PNG.';
+                        setNativeInkPreview((prev) =>
+                          prev ? { ...prev, saving: false, error: msg } : null,
+                        );
+                      });
+                  }}
+                >
+                  {nativeInkPreview.saving ? 'Saving…' : 'Save to vault'}
+                </button>
+                {onAskAiWithImage && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={nativeInkPreview.saving}
+                    data-testid="ink-nb-native-ink-ask-ai"
+                    onClick={() => {
+                      const file = nativeInkResultToPngFile(
+                        nativeInkPreview.result,
+                        formatNativeInkFilename('native-ink', nativeInkPreview.result.createdAt),
+                      );
+                      if (!file) return;
+                      setNativeInkPreview(null);
+                      onAskAiWithImage(file, 'Here is a native PencilKit sketch.');
+                    }}
+                  >
+                    Ask AI
+                  </button>
+                )}
+                {nativeInkPreview.result.vector &&
+                  nativeInkPreview.result.vector.strokes.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={nativeInkPreview.saving}
+                      data-testid="ink-nb-native-ink-insert"
+                      onClick={() => void handleInsertNativeInkStrokes(nativeInkPreview.result)}
+                    >
+                      Insert strokes
+                    </button>
+                  )}
               </div>
             </div>
           </div>,

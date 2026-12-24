@@ -14,6 +14,7 @@ import WebKit
 public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeKeyEventName = "pocketagent:native-key"
     public static let navigateEventName = "pocketagent:navigate"
+    public static let nativeInkResultEventName = "pocketagent:native-ink-result"
 
     private let originGuardProvider: () -> OriginGuard?
     private let onMessage: (BridgeMessage) -> Void
@@ -70,7 +71,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 apns: NativePushConfig.isApnsBuildEnabled,
                 multiWindow: isPad,
                 audioSession: true,
-                pencilKit: false
+                pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -98,6 +99,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: navigateEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeInkResult(
+        _ payload: NativeInkResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeInkResultEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     private static func dispatchEvent<T: Encodable>(

@@ -85,6 +85,31 @@ final class BridgeMessageTests: XCTestCase {
                 kind: .info
             ))
         )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openNativeInkSheet","requestId":"ink_1"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openNativeInkSheet(NativeInkRequest(requestId: "ink_1"))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openNativeInkSheet","requestId":"ink_2","title":"  Planner ","includeVectorStrokes":false,"scale":5.0,"background":"transparent","canvasWidthPt":612,"canvasHeightPt":792,"drawingPolicy":"pencilOnly"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openNativeInkSheet(NativeInkRequest(
+                requestId: "ink_2",
+                title: "Planner",
+                includeVectorStrokes: false,
+                scale: 3.0,
+                background: .transparent,
+                canvasWidthPt: 612,
+                canvasHeightPt: 792,
+                drawingPolicy: .pencilOnly
+            ))
+        )
     }
 
     func testRejectsUnauthorizedOriginAndSubframes() {
@@ -146,6 +171,14 @@ final class BridgeMessageTests: XCTestCase {
             (#"{"type":"notify","title":"  ","url":"/#/s/1"}"#, .invalidField("title")),
             (#"{"type":"notify","title":"Hi","url":""}"#, .invalidField("url")),
             (#"{"type":"notify","title":"Hi","url":"/#/s/1","kind":"evil"}"#, .invalidField("kind")),
+            (#"{"type":"openNativeInkSheet"}"#, .invalidField("requestId")),
+            (#"{"type":"openNativeInkSheet","requestId":"bad id"}"#, .invalidField("requestId")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","title":"a\nb"}"#, .invalidField("title")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","scale":0}"#, .invalidField("scale")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","background":"neon"}"#, .invalidField("background")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","drawingPolicy":"magic"}"#, .invalidField("drawingPolicy")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","canvasWidthPt":0}"#, .invalidField("canvasWidthPt")),
+            (#"{"type":"openNativeInkSheet","requestId":"ink_1","canvasHeightPt":99999}"#, .invalidField("canvasHeightPt")),
         ]
         for (raw, expected) in cases {
             XCTAssertThrowsError(

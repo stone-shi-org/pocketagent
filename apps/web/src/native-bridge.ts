@@ -43,6 +43,97 @@ export interface NativeNavigateEventDetail {
   notificationTag?: string;
 }
 
+export type NativeInkBackground = 'white' | 'transparent';
+export type NativeInkDrawingPolicy = 'anyInput' | 'pencilOnly';
+export type NativeInkCancelReason =
+  | 'user'
+  | 'empty'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'failed';
+
+export interface NativeInkSheetOptions {
+  requestId?: string;
+  title?: string;
+  includeVectorStrokes?: boolean;
+  scale?: number;
+  background?: NativeInkBackground;
+  canvasWidthPt?: number;
+  canvasHeightPt?: number;
+  drawingPolicy?: NativeInkDrawingPolicy;
+}
+
+export interface NativeInkBoundsPt {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface NativeInkPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly xPt: number;
+  readonly yPt: number;
+  readonly pressure: number;
+  readonly tiltX: number;
+  readonly tiltY: number;
+  readonly altitudeRad: number;
+  readonly azimuthRad: number;
+  readonly widthPt: number;
+  readonly opacity: number;
+  readonly tOffsetMs: number;
+}
+
+export interface NativeInkStroke {
+  readonly index: number;
+  readonly inkType: string;
+  readonly mappedTool: string;
+  readonly color: string;
+  readonly opacity: number;
+  readonly baseWidthPt: number;
+  readonly createdAt: string;
+  readonly points: readonly NativeInkPoint[];
+}
+
+export interface NativeInkVectorPayload {
+  readonly version: number;
+  readonly coordinateSpace: string;
+  readonly canvasWidthPt: number;
+  readonly canvasHeightPt: number;
+  readonly boundsPt: NativeInkBoundsPt;
+  readonly truncated: boolean;
+  readonly strokes: readonly NativeInkStroke[];
+}
+
+export interface NativeInkDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly pngBase64: string;
+  readonly mimeType: 'image/png';
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly scale: number;
+  readonly canvasWidthPt: number;
+  readonly canvasHeightPt: number;
+  readonly boundsPt: NativeInkBoundsPt;
+  readonly strokeCount: number;
+  readonly pointCount: number;
+  readonly exportDurationMs: number;
+  readonly background: NativeInkBackground;
+  readonly createdAt: string;
+  readonly vector?: NativeInkVectorPayload | null;
+}
+
+export interface NativeInkCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason: NativeInkCancelReason;
+}
+
+export type NativeInkSheetResult = NativeInkDoneResult | NativeInkCancelledResult;
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -54,6 +145,8 @@ export interface PocketAgentNativeBridge {
   openServerSwitcher(): void;
   /** PA-337: Optional auth lifecycle hint so the native shell registers/unregisters APNs tokens. */
   setAuthenticated?(authenticated: boolean): void;
+  /** PA-336: Opt-in native PencilKit ink latency benchmark sheet (iPad only). */
+  openNativeInkSheet?(options?: NativeInkSheetOptions): Promise<NativeInkSheetResult>;
 }
 
 declare global {
@@ -64,6 +157,7 @@ declare global {
 
 export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
+export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -148,6 +242,26 @@ export const nativeBridge = {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.setAuthenticated !== 'function') return;
     safeCall(() => bridge.setAuthenticated?.(Boolean(authenticated)));
+  },
+
+  openNativeInkSheet(options?: NativeInkSheetOptions): Promise<NativeInkSheetResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pencilKit ||
+      typeof bridge.openNativeInkSheet !== 'function'
+    ) {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+    try {
+      return Promise.resolve(bridge.openNativeInkSheet(options)).catch(() => ({
+        requestId: '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
   },
 
   onNativeKey(
