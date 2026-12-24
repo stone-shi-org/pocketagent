@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -133,6 +134,31 @@ export function effortLabel(level: EffortLevel): string {
 
 const DRAFT_KEY_PREFIX = 'pocketagent:draft:';
 const MAX_HEIGHT = 160;
+
+function readDraftFromStorage(storageKey: string): string {
+  try {
+    return sessionStorage.getItem(storageKey) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeDraftToStorage(storageKey: string, value: string): void {
+  try {
+    if (value) sessionStorage.setItem(storageKey, value);
+    else sessionStorage.removeItem(storageKey);
+  } catch {
+    /* private browsing */
+  }
+}
+
+function removeDraftFromStorage(storageKey: string): void {
+  try {
+    sessionStorage.removeItem(storageKey);
+  } catch {
+    /* private browsing */
+  }
+}
 /** Cap `@mention` file suggestions so a large vault stays compact. */
 const MAX_MENTION_RESULTS = 8;
 
@@ -855,13 +881,38 @@ export function PromptBox({
   const hostId = hostEndpoint.id;
 
   const key = DRAFT_KEY_PREFIX + sessionId;
-  const [text, setText] = useState(() => {
-    try {
-      return sessionStorage.getItem(key) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const [draft, setDraft] = useState<{ key: string; text: string }>(() => ({
+    key,
+    text: readDraftFromStorage(key),
+  }));
+  // Derive `text` strictly for the active `sessionId` so an in-place
+  // `sessionId` change never flashes or persists the previous session's draft
+  // under the new session's key.
+  const text = draft.key === key ? draft.text : readDraftFromStorage(key);
+  const setText = useCallback(
+    (next: string | ((prev: string) => string), targetKey: string = keyRef.current): void => {
+      setDraft((prev) => {
+        if (targetKey !== keyRef.current) return prev;
+        const base = prev.key === targetKey ? prev.text : readDraftFromStorage(targetKey);
+        const resolved = typeof next === 'function' ? next(base) : next;
+        return { key: targetKey, text: resolved };
+      });
+    },
+    [],
+  );
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const sendTokenRef = useRef(0);
+  const effectiveDisabled = disabled || sending;
   const ref = useRef<HTMLTextAreaElement>(null);
   const ghostRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1065,6 +1116,8 @@ export function PromptBox({
   // than just losing the draft, since there would be no way to tell it was
   // still going to be sent.
   const [attachedImage, setAttachedImage] = useState<PromptImage | null>(null);
+  const attachedImageRef = useRef<PromptImage | null>(attachedImage);
+  attachedImageRef.current = attachedImage;
   const [attachError, setAttachError] = useState<string | null>(null);
   const lastConsumedInlineImageSeqRef = useRef<number>(0);
   const textRefForPendingImage = useRef(text);
@@ -1104,14 +1157,15 @@ export function PromptBox({
       LIMITS.maxInputChars,
       commandsForQuestionRef.current,
     );
+    const sentKey = keyRef.current;
     void Promise.resolve(onSendForQuestionRef.current(composed.outgoing)).then((sent) => {
       if (sent) {
         if (composed.contextApplied) onPromptSentForQuestionRef.current?.();
-      } else if (textRefForPendingImage.current.trim() === '') {
-        setText(rawPrompt);
+      } else if (keyRef.current === sentKey && textRefForPendingImage.current.trim() === '') {
+        setText(rawPrompt, sentKey);
       }
     });
-  }, [pendingQuestionPrompt, disabled]);
+  }, [pendingQuestionPrompt, disabled, setText]);
 
   useEffect(() => {
     if (!pendingInlineImage) return;
@@ -1119,14 +1173,19 @@ export function PromptBox({
     if (pendingInlineImage.seq === lastConsumedInlineImageSeqRef.current) return;
     lastConsumedInlineImageSeqRef.current = pendingInlineImage.seq;
 
+    const targetKey = keyRef.current;
     let cancelled = false;
     void readImageFile(pendingInlineImage.file)
       .then((img) => {
         if (cancelled) return;
         setAttachedImage(img);
         setAttachError(null);
-        if (pendingInlineImage.promptHint && textRefForPendingImage.current.trim() === '') {
-          setText(pendingInlineImage.promptHint);
+        if (
+          pendingInlineImage.promptHint &&
+          keyRef.current === targetKey &&
+          textRefForPendingImage.current.trim() === ''
+        ) {
+          setText(pendingInlineImage.promptHint, targetKey);
         }
         onConsumePendingInlineImageRef.current?.(pendingInlineImage.seq);
         requestAnimationFrame(() => ref.current?.focus());
@@ -1139,7 +1198,7 @@ export function PromptBox({
     return () => {
       cancelled = true;
     };
-  }, [pendingInlineImage, supportsImageAttachment]);
+  }, [pendingInlineImage, supportsImageAttachment, setText]);
   // PA-136: files, uploaded as soon as they are attached so Send is not a
   // long wait. Not persisted either, for the same reason as the image.
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
@@ -1322,13 +1381,30 @@ export function PromptBox({
   const modelChipRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    try {
-      if (text) sessionStorage.setItem(key, text);
-      else sessionStorage.removeItem(key);
-    } catch {
-      /* private browsing */
+    if (draft.key !== key) {
+      // `sessionId` changed while this PromptBox stayed mounted (e.g. navigating
+      // to a newly resumed session before an unmount). Load the new session's
+      // own draft and never write the previous session's text under `key`.
+      setDraft({ key, text: readDraftFromStorage(key) });
+      setCaret(null);
+      setDismissed(false);
+      setCompletionDismissedForText(null);
+      setHistoryPickerOpen(false);
+      setHistoryQuery('');
+      historyIndexRef.current = -1;
+      draftBeforeHistoryRef.current = '';
+      setAttachedImage(null);
+      setPendingFiles([]);
+      for (const controller of uploadControllers.current.values()) controller.abort();
+      uploadControllers.current.clear();
+      setAttachError(null);
+      sendingRef.current = false;
+      sendTokenRef.current += 1;
+      setSending(false);
+      return;
     }
-  }, [key, text]);
+    writeDraftToStorage(key, draft.text);
+  }, [key, draft.key, draft.text]);
 
   const fragment = slashFragment(text);
   const filtered = useMemo(
@@ -1620,16 +1696,39 @@ export function PromptBox({
     uploadControllers.current.clear();
   }
 
-  function recordSentAndClear(sentText: string, contextApplied: boolean): void {
+  function recordSentAndClear(
+    sentText: string,
+    contextApplied: boolean,
+    sentKey: string,
+  ): void {
+    // Remove persisted storage and clear input state first, scoped to the exact
+    // session key that originated the send, so a late async completion after
+    // resuming into a new session never leaves stale draft text behind.
+    removeDraftFromStorage(sentKey);
+    if (mountedRef.current) {
+      setDraft((prev) => (prev.key === sentKey ? { key: sentKey, text: '' } : prev));
+      if (keyRef.current === sentKey) {
+        setCaret({ start: 0, end: 0 });
+        setCompletionDismissedForText(null);
+        setSuggestionDismissed(true);
+        setHistoryPickerOpen(false);
+        setHistoryQuery('');
+        modelControllerRef.current?.cancel({ includeWarmup: true });
+        setModelCompletion(null);
+        clearAttachments();
+      }
+    }
     impressionTrackerRef.current?.recordSend(sentText);
     if (sentText.trim()) {
       const trimmed = sentText.trim();
       if (historyKey) {
         const nextItems = recordPromptHistoryEntry(hostApi, hostId, historyKey, trimmed, {
-          onSynced: (updated) => setHistoryItems(updated),
+          onSynced: (updated) => {
+            if (mountedRef.current) setHistoryItems(updated);
+          },
         });
-        setHistoryItems(nextItems);
-      } else {
+        if (mountedRef.current) setHistoryItems(nextItems);
+      } else if (mountedRef.current) {
         setHistoryItems((prev) => [
           { id: null, text: trimmed, lastUsedAt: Date.now(), useCount: 1 },
           ...prev.filter((item) => item.text !== trimmed),
@@ -1638,20 +1737,6 @@ export function PromptBox({
       historyIndexRef.current = -1;
       draftBeforeHistoryRef.current = '';
     }
-    setHistoryPickerOpen(false);
-    setHistoryQuery('');
-    try {
-      sessionStorage.removeItem(key);
-    } catch {
-      /* private browsing */
-    }
-    setText('');
-    setCaret({ start: 0, end: 0 });
-    setCompletionDismissedForText(null);
-    setSuggestionDismissed(true);
-    modelControllerRef.current?.cancel({ includeWarmup: true });
-    setModelCompletion(null);
-    clearAttachments();
     // Only consume one-shot note selection when note context was actually
     // attached to the outgoing prompt (e.g. sending `/compact` preserves the
     // user's selection chip for their next real prompt).
@@ -1662,7 +1747,14 @@ export function PromptBox({
 
   function send(): void {
     const value = text;
-    if ((value.length === 0 && !hasAttachment) || disabled || value.length > LIMITS.maxInputChars) return;
+    if (
+      sendingRef.current ||
+      (value.length === 0 && !hasAttachment) ||
+      disabled ||
+      value.length > LIMITS.maxInputChars
+    ) {
+      return;
+    }
     if (fileBlock !== null) {
       setAttachError(
         fileBlock === 'uploading'
@@ -1680,13 +1772,29 @@ export function PromptBox({
     }
     setAttachError(null);
     void unlockAudioContext();
+    const sentKey = key;
     const sent = onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
-      if (sent) recordSentAndClear(value, composed.contextApplied);
+      if (sent) recordSentAndClear(value, composed.contextApplied, sentKey);
     } else {
-      void sent.then((ok) => {
-        if (ok) recordSentAndClear(value, composed.contextApplied);
-      });
+      const token = ++sendTokenRef.current;
+      sendingRef.current = true;
+      setSending(true);
+      void sent
+        .then(
+          (ok) => {
+            if (ok) recordSentAndClear(value, composed.contextApplied, sentKey);
+          },
+          () => {
+            /* Caller surfaces the send failure; keep draft intact for retry. */
+          },
+        )
+        .finally(() => {
+          if (sendTokenRef.current === token) {
+            sendingRef.current = false;
+            if (mountedRef.current) setSending(false);
+          }
+        });
     }
   }
 
@@ -1820,31 +1928,66 @@ export function PromptBox({
       setVoiceError("Didn't catch that — try again.");
       return;
     }
+    const sentKey = keyRef.current;
     if (getVoiceDirectSendPref()) {
       void unlockAudioContext();
-      const fullText = text.trim() ? `${text.trim()} ${trimmed}` : trimmed;
-      if (fileBlock !== null) {
-        // Never send past a file still uploading (or failed): park the
-        // transcript in the box instead, where Send will pick it all up.
-        setText(fullText);
+      const currentText = textRefForPendingImage.current;
+      const fullText = currentText.trim() ? `${currentText.trim()} ${trimmed}` : trimmed;
+      const currentFiles = pendingFilesRef.current;
+      if (filesBlockSend(currentFiles) !== null || sendingRef.current) {
+        // Never send past a file still uploading/failed or an in-flight send:
+        // park the transcript in the box instead, where Send will pick it up.
+        setText(fullText, sentKey);
         return;
       }
-      const composed = composeOutgoingPrompt(fullText, noteContext, LIMITS.maxInputChars, commands);
+      const composed = composeOutgoingPrompt(
+        fullText,
+        noteContextForQuestionRef.current,
+        LIMITS.maxInputChars,
+        commandsForQuestionRef.current,
+      );
       if (composed.tooLong) {
         setAttachError(
           `Prompt plus attached note context exceeds the ${LIMITS.maxInputChars.toLocaleString()} character limit. Remove the selection chip or shorten the prompt.`,
         );
-        setText(fullText);
+        setText(fullText, sentKey);
         return;
       }
-      const sent = await onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
-      if (sent) {
-        recordSentAndClear(fullText, composed.contextApplied);
+      const readyIds = readyAttachmentIds(currentFiles);
+      const sendResult = onSendForQuestionRef.current(
+        composed.outgoing,
+        attachedImageRef.current ?? undefined,
+        readyIds.length > 0 ? readyIds : undefined,
+      );
+      if (typeof sendResult === 'boolean') {
+        if (sendResult) {
+          recordSentAndClear(fullText, composed.contextApplied, sentKey);
+        } else {
+          setText(fullText, sentKey);
+        }
       } else {
-        setText(fullText);
+        const token = ++sendTokenRef.current;
+        sendingRef.current = true;
+        setSending(true);
+        let ok = false;
+        try {
+          ok = await sendResult;
+        } catch {
+          ok = false;
+        } finally {
+          if (sendTokenRef.current === token) {
+            sendingRef.current = false;
+            if (mountedRef.current) setSending(false);
+          }
+        }
+        if (ok) {
+          recordSentAndClear(fullText, composed.contextApplied, sentKey);
+        } else {
+          setText(fullText, sentKey);
+        }
       }
     } else {
-      setText((prev) => (prev.trim() ? `${prev.trim()} ${trimmed}` : trimmed));
+      setText((prev) => (prev.trim() ? `${prev.trim()} ${trimmed}` : trimmed), sentKey);
       setTimeout(() => {
         ref.current?.focus();
         if (ref.current) {
@@ -2519,6 +2662,7 @@ export function PromptBox({
             <textarea
               ref={ref}
               value={text}
+              readOnly={sending}
               onFocus={() => {
                 // PA-244: warm up the autocomplete model & KV cache on focus,
                 // strictly gated on `autocompleteModelId` being configured and
@@ -2853,7 +2997,7 @@ export function PromptBox({
                 type="button"
                 className="primary queue"
                 onClick={send}
-                disabled={disabled || text.length > LIMITS.maxInputChars || fileBlock !== null}
+                disabled={effectiveDisabled || text.length > LIMITS.maxInputChars || fileBlock !== null}
                 aria-label="Send after the current step"
                 title="Send after the current step — the agent reads it before its next move"
               >
@@ -2867,7 +3011,7 @@ export function PromptBox({
               disabled={
                 busy
                   ? disabled
-                  : disabled ||
+                  : effectiveDisabled ||
                     (text.length === 0 && !hasAttachment) ||
                     text.length > LIMITS.maxInputChars ||
                     fileBlock !== null

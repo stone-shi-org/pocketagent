@@ -725,6 +725,7 @@ function PhoneRoute({
     return (
       <Suspense fallback={<PageFallback />}>
         <SessionRoute
+          key={route.sessionId}
           sessionId={route.sessionId}
           jumpTarget={jumpTarget}
           onBack={() => navigate({ name: 'list' })}
@@ -746,6 +747,7 @@ function PhoneRoute({
     return (
       <Suspense fallback={<PageFallback />}>
         <ChatPreviewPage
+          key={route.conversationId}
           conversationId={route.conversationId}
           jumpTarget={jumpTarget}
           onBack={() => navigate({ name: 'list' })}

@@ -90,13 +90,19 @@ export function SessionRoute({
       </div>
     );
   }
-  if (resolved === null) return <div className="spinner">Opening session…</div>;
+  // Never render the previous session's resolved pane for a single frame when
+  // `sessionId` changes on a still-mounted SessionRoute — doing so passes the
+  // new `sessionId` into the old `AgentPane`/`PromptBox`, leaking drafts and
+  // racing pending-prompt handoff before `setResolved(null)` runs.
+  const activeResolved = resolved && resolved.id === sessionId ? resolved : null;
+  if (activeResolved === null) return <div className="spinner">Opening session…</div>;
   const projectProps = projects !== undefined ? { projects } : {};
-  if (resolved.transport === 'structured') {
+  if (activeResolved.transport === 'structured') {
     return (
       <AgentPage
+        key={sessionId}
         sessionId={sessionId}
-        initialSession={resolved}
+        initialSession={activeResolved}
         onBack={onBack}
         onApiError={onApiError}
         onResumed={onResumed}
@@ -109,8 +115,9 @@ export function SessionRoute({
   return (
     <Suspense fallback={<div className="spinner">Opening terminal…</div>}>
       <TerminalPage
+        key={sessionId}
         sessionId={sessionId}
-        initialSession={resolved}
+        initialSession={activeResolved}
         onBack={onBack}
         onApiError={onApiError}
         onResumed={onResumed}

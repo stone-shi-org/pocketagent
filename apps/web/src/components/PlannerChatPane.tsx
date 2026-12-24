@@ -3165,6 +3165,7 @@ export function PlannerChatPane({
       )}
 
       <PromptBox
+        key={`planner_${chatId}`}
         sessionId={`planner_${chatId}`}
         historyKey={plannerPromptHistoryKey()}
         onSend={handleSend}

@@ -211,4 +211,61 @@ describe('SessionRoute (PA-199 regression — Fix 1)', () => {
     expect(mockApi.getSession).toHaveBeenCalledTimes(2);
     expect(mockApi.getSession).toHaveBeenLastCalledWith('sess-next');
   });
+
+  it('never renders a stale resolved AgentPage for one frame when sessionId changes in place', async () => {
+    mockApi.getSession.mockResolvedValueOnce({ id: 'sess-old', transport: 'structured' });
+
+    renderRoute({
+      sessionId: 'sess-old',
+      onBack: () => {},
+      onApiError: () => {},
+      onResumed: () => {},
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const oldEl = renderRoute({
+      sessionId: 'sess-old',
+      onBack: () => {},
+      onApiError: () => {},
+      onResumed: () => {},
+    });
+    expect(oldEl.type).toBe(AgentPageStub);
+    expect(oldEl.key).toBe('sess-old');
+    expect(oldEl.props.initialSession.id).toBe('sess-old');
+
+    // Switch sessionId directly (e.g. resumeAndSend -> onResumed(newId)):
+    // the very first render for `sess-new` must show the spinner rather than
+    // mounting/reusing AgentPage with `sess-old`'s SessionInfo.
+    let resolveNew!: (info: { id: string; transport: 'structured' }) => void;
+    mockApi.getSession.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveNew = resolve;
+        }),
+    );
+
+    const transitionEl = renderRoute({
+      sessionId: 'sess-new',
+      onBack: () => {},
+      onApiError: () => {},
+      onResumed: () => {},
+    });
+    expect(transitionEl.type).not.toBe(AgentPageStub);
+    expect(transitionEl.props.children).toBe('Opening session…');
+
+    resolveNew({ id: 'sess-new', transport: 'structured' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const newEl = renderRoute({
+      sessionId: 'sess-new',
+      onBack: () => {},
+      onApiError: () => {},
+      onResumed: () => {},
+    });
+    expect(newEl.type).toBe(AgentPageStub);
+    expect(newEl.key).toBe('sess-new');
+    expect(newEl.props.initialSession.id).toBe('sess-new');
+  });
 });

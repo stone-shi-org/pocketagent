@@ -422,6 +422,7 @@ export function AgentPane({
   const [artifactsError, setArtifactsError] = useState<string | null>(null);
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | null>(null);
   const [resuming, setResuming] = useState(false);
+  const resumingRef = useRef(false);
   /**
    * Agent to resume this conversation *as*, when the user picked one that is
    * not the agent it ran on before (PA-19). Null means "keep whatever it was",
@@ -669,10 +670,13 @@ export function AgentPane({
     setTranscript(emptyTranscript());
     setNotice(null);
     setQueuedPrompts([]);
+    resumingRef.current = false;
     setResuming(false);
     setResumeAgent(null);
     setResumeModel(null);
     setResumeEffort(undefined);
+    setReviewText(null);
+    setReplaceDraft(null);
     truncatedFromSeqRef.current = null;
 
     // Plain closure variable, not a ref: every handler below is recreated
@@ -1441,7 +1445,8 @@ export function AgentPane({
 
   const resumeAndSend = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): Promise<boolean> => {
-      if (!session?.agentSessionId || resuming) return Promise.resolve(false);
+      if (!session?.agentSessionId || resuming || resumingRef.current) return Promise.resolve(false);
+      resumingRef.current = true;
       setResuming(true);
       return continueFinishedSession({
         api,
@@ -1458,6 +1463,7 @@ export function AgentPane({
         .catch((err) => {
           onApiError(err);
           setNotice(err instanceof ApiError ? err.message : 'Could not continue this chat.');
+          resumingRef.current = false;
           setResuming(false);
           return false;
         });
@@ -2290,7 +2296,7 @@ export function AgentPane({
   // it is destructive — it can only be read once — so this waits until there is
   // somewhere to actually send it.
   useEffect(() => {
-    if (inputDisabled) return;
+    if (inputDisabled || connRef.current?.getState() !== 'connected') return;
     const queued = takePendingPrompt(sessionId);
     if (queued) sendPrompt(queued.text, queued.image, queued.attachments);
   }, [inputDisabled, sessionId, sendPrompt]);
@@ -2940,6 +2946,7 @@ export function AgentPane({
       )}
 
       <PromptBox
+        key={sessionId}
         sessionId={sessionId}
         historyKey={session?.cwd ? codePromptHistoryKey(session.cwd) : undefined}
         onSend={handleSend}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentBuildWatch,
   AgentInfo,
@@ -117,6 +117,7 @@ export function ChatPreviewPane({
   const [history, setHistory] = useState<TranscriptItem[]>([]);
   const [missing, setMissing] = useState(false);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   /**
    * Which agent the first prompt should start this conversation as (PA-19).
@@ -187,6 +188,8 @@ export function ChatPreviewPane({
     setConversation(null);
     setHistory([]);
     setMissing(false);
+    startingRef.current = false;
+    setStarting(false);
     const historyOpts =
       jumpEventId || jumpTurnIndex !== undefined
         ? {
@@ -249,7 +252,8 @@ export function ChatPreviewPane({
 
   const start = useCallback(
     (text: string, image?: PromptImage, attachments?: string[]): Promise<boolean> => {
-      if (!conversation || starting) return Promise.resolve(false);
+      if (!conversation || starting || startingRef.current) return Promise.resolve(false);
+      startingRef.current = true;
       setStarting(true);
       return api
         .createSession({
@@ -276,6 +280,7 @@ export function ChatPreviewPane({
         .catch((err) => {
           onApiError(err);
           setNotice(err instanceof ApiError ? err.message : 'Could not continue this chat.');
+          startingRef.current = false;
           setStarting(false);
           return false;
         });
@@ -476,6 +481,7 @@ export function ChatPreviewPane({
 
       {!missing && (
         <PromptBox
+          key={`conversation:${conversationId}`}
           sessionId={`conversation:${conversationId}`}
           historyKey={conversation ? codePromptHistoryKey(conversation.cwd) : undefined}
           onSend={start}
