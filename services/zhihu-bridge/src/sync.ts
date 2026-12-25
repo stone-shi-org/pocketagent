@@ -486,7 +486,6 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
             paging?: { is_end?: boolean; totals?: number };
           };
           const rawItems = payload.data;
-          const sliced = inPageOffset > 0 ? rawItems.slice(inPageOffset) : rawItems;
           const totals = typeof payload.paging?.totals === 'number' ? payload.paging.totals : undefined;
           const isEnd =
             payload.paging?.is_end === true ||
@@ -496,10 +495,19 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
               `Empty unconfirmed API page for collection ${collectionId} at offset ${offset}`,
             );
           }
+          // Slice from `inPageOffset` when resuming mid-page; if a legacy cursor was
+          // saved mid-page at/past a short non-final page (`inPageOffset >= rawItems.length`),
+          // advance cleanly to the next page boundary (`pageStartOffset + webPageSize`)
+          // instead of stalling or throwing.
+          const sliced = inPageOffset > 0 ? rawItems.slice(inPageOffset) : rawItems;
+          const nextPageBoundary = pageStartOffset + this.webPageSize;
+          const nextOffset = isEnd
+            ? Math.max(offset + sliced.length, pageStartOffset + rawItems.length)
+            : nextPageBoundary;
           return {
             items: sliced,
             isEnd,
-            nextOffset: offset + sliced.length,
+            nextOffset,
             ...(totals !== undefined ? { totalCount: totals } : {}),
           };
         }
@@ -516,22 +524,29 @@ export class ChromiumZhihuSource implements ZhihuDataSource {
         );
 
         const confirmedEmpty =
-          extracted.items.length === 0 &&
+          extracted.rawIdCount === 0 &&
           extracted.hasCollectionState &&
           extracted.totalCount !== undefined &&
           offset >= extracted.totalCount;
 
-        if (extracted.items.length > 0 || confirmedEmpty) {
+        if (extracted.rawIdCount > 0 || confirmedEmpty) {
           const sliced = inPageOffset > 0 ? extracted.items.slice(inPageOffset) : extracted.items;
+          // Count the raw `ids` list (not filtered/dropped references) for page
+          // position and `isEnd` so one dropped entity reference does not end a
+          // collection prematurely when `totalCount` is absent.
           const isEnd =
             confirmedEmpty ||
             (extracted.totalCount !== undefined
-              ? pageStartOffset + extracted.items.length >= extracted.totalCount
-              : extracted.items.length < this.webPageSize);
+              ? pageStartOffset + extracted.rawIdCount >= extracted.totalCount
+              : extracted.rawIdCount < this.webPageSize);
+          const nextPageBoundary = pageStartOffset + this.webPageSize;
+          const nextOffset = isEnd
+            ? Math.max(offset + sliced.length, pageStartOffset + extracted.rawIdCount)
+            : nextPageBoundary;
           return {
             items: sliced,
             isEnd,
-            nextOffset: offset + sliced.length,
+            nextOffset,
             ...(extracted.totalCount !== undefined ? { totalCount: extracted.totalCount } : {}),
           };
         }
@@ -568,10 +583,11 @@ export function extractItemsFromInitialData(
   fetchNowMs = Date.now(),
 ): {
   items: RawZhihuCollectionEntry[];
+  rawIdCount: number;
   totalCount?: number;
   hasCollectionState: boolean;
 } {
-  if (!initial) return { items: [], hasCollectionState: false };
+  if (!initial) return { items: [], rawIdCount: 0, hasCollectionState: false };
   const initialState = initial.initialState as Record<string, unknown> | undefined;
   const entities = initialState?.entities as Record<string, Record<string, unknown>> | undefined;
   const favlists = entities?.favlists as
@@ -604,6 +620,7 @@ export function extractItemsFromInitialData(
   const collectionEntry = collectionsState?.items?.[collectionId];
   const idsList = collectionEntry?.ids;
   const hasCollectionState = fav !== undefined || collectionEntry !== undefined;
+  const rawIdCount = Array.isArray(idsList) ? idsList.length : 0;
 
   const out: RawZhihuCollectionEntry[] = [];
   if (Array.isArray(idsList) && entities) {
@@ -644,8 +661,8 @@ export function extractItemsFromInitialData(
   }
 
   return totalCount !== undefined
-    ? { items: out, totalCount, hasCollectionState }
-    : { items: out, hasCollectionState };
+    ? { items: out, rawIdCount, totalCount, hasCollectionState }
+    : { items: out, rawIdCount, hasCollectionState };
 }
 
 export interface SyncRunSummary {
@@ -656,6 +673,7 @@ export interface SyncRunSummary {
   pagesFetched: number;
   itemsSaved: number;
   stoppedAtSeenCount: number;
+  failedCollectionIds?: string[];
 }
 
 export interface SyncEngineOptions {
@@ -746,6 +764,7 @@ export class SyncEngine {
     let collectionsProcessed = 0;
     let pagesFetched = 0;
     let itemsSaved = 0;
+    const failedCollectionIds: string[] = [];
 
     try {
       if (options?.reset) {
@@ -768,89 +787,106 @@ export class SyncEngine {
         let offset = collection.backfillNextOffset;
         collectionsProcessed += 1;
 
-        while (remainingBudget > 0) {
-          // Always pass fixed pageSize so upstream `?page=` calculation is never
-          // distorted by a shrinking remaining budget.
-          const page = await this.opts.source.fetchCollectionPage(
-            collection.id,
-            offset,
-            this.pageSize,
-          );
-          pagesFetched += 1;
-
-          // Never mark backfill complete on an unconfirmed empty response.
-          if (page.items.length === 0 && !page.isEnd) {
-            throw new SyncFetchError(
-              `Empty unconfirmed backfill page for collection ${collection.id} at offset ${offset}`,
+        try {
+          while (remainingBudget > 0) {
+            // Always pass fixed pageSize so upstream `?page=` calculation is never
+            // distorted by a shrinking remaining budget.
+            const page = await this.opts.source.fetchCollectionPage(
+              collection.id,
+              offset,
+              this.pageSize,
             );
+            pagesFetched += 1;
+
+            // Never mark backfill complete on an unconfirmed empty stalled response.
+            // An empty slice with `page.nextOffset > offset` is a valid cursor heal
+            // (or page whose SSR refs were all dropped) advancing to the next page boundary.
+            if (page.items.length === 0 && !page.isEnd && page.nextOffset <= offset) {
+              throw new SyncFetchError(
+                `Empty unconfirmed backfill page for collection ${collection.id} at offset ${offset}`,
+              );
+            }
+
+            const truncatedByBudget = page.items.length > remainingBudget;
+            const rawSlice = truncatedByBudget ? page.items.slice(0, remainingBudget) : page.items;
+
+            const baseMs = this.now().getTime();
+            const nowIso = new Date(baseMs).toISOString();
+            const normalizedItems: NormalizedItemRecord[] = [];
+            const mediaRefs: MediaRef[] = [];
+
+            for (let idx = 0; idx < rawSlice.length; idx += 1) {
+              const raw = rawSlice[idx]!;
+              const norm = normalizeZhihuItem(
+                raw,
+                { id: collection.id, title: collection.title },
+                new Date(baseMs - idx).toISOString(),
+              );
+              normalizedItems.push(norm.item);
+              mediaRefs.push(...norm.mediaRefs);
+            }
+
+            // Keep a mid-page offset ONLY when truncated by item budget; otherwise
+            // honor the source's next-page boundary (`page.nextOffset`).
+            const nextOffset = truncatedByBudget
+              ? offset + rawSlice.length
+              : page.nextOffset > offset
+                ? page.nextOffset
+                : offset + rawSlice.length;
+            const reachedEnd = !truncatedByBudget && page.isEnd;
+
+            // Transactional page checkpoint so restarts or auth pauses never lose progress.
+            this.opts.db.checkpointBackfillPage({
+              collectionId: collection.id,
+              items: normalizedItems,
+              mediaRefs,
+              nextOffset,
+              isEnd: reachedEnd,
+              fetchedInPage: normalizedItems.length,
+              syncedAt: nowIso,
+              ...(page.totalCount !== undefined ? { totalCount: page.totalCount } : {}),
+            });
+
+            itemsSaved += normalizedItems.length;
+            remainingBudget -= normalizedItems.length;
+            offset = nextOffset;
+
+            if (reachedEnd || remainingBudget <= 0) {
+              break;
+            }
+
+            const delay = this.nextJitterDelayMs();
+            if (delay > 0) {
+              await this.sleepFn(delay);
+            }
           }
-
-          const truncatedByBudget = page.items.length > remainingBudget;
-          const rawSlice = truncatedByBudget ? page.items.slice(0, remainingBudget) : page.items;
-
-          const baseMs = this.now().getTime();
-          const nowIso = new Date(baseMs).toISOString();
-          const normalizedItems: NormalizedItemRecord[] = [];
-          const mediaRefs: MediaRef[] = [];
-
-          for (let idx = 0; idx < rawSlice.length; idx += 1) {
-            const raw = rawSlice[idx]!;
-            const norm = normalizeZhihuItem(
-              raw,
-              { id: collection.id, title: collection.title },
-              new Date(baseMs - idx).toISOString(),
-            );
-            normalizedItems.push(norm.item);
-            mediaRefs.push(...norm.mediaRefs);
+        } catch (err) {
+          if (err instanceof AuthRequiredError) {
+            throw err;
           }
-
-          const nextOffset = truncatedByBudget
-            ? offset + rawSlice.length
-            : page.nextOffset > offset
-              ? page.nextOffset
-              : offset + rawSlice.length;
-          const reachedEnd = !truncatedByBudget && page.isEnd;
-
-          // Transactional page checkpoint so restarts or auth pauses never lose progress.
-          this.opts.db.checkpointBackfillPage({
+          failedCollectionIds.push(collection.id);
+          this.opts.logger?.error('Zhihu backfill failed for collection', {
             collectionId: collection.id,
-            items: normalizedItems,
-            mediaRefs,
-            nextOffset,
-            isEnd: reachedEnd,
-            fetchedInPage: normalizedItems.length,
-            syncedAt: nowIso,
-            ...(page.totalCount !== undefined ? { totalCount: page.totalCount } : {}),
+            error: err instanceof Error ? err.name : 'unknown',
           });
-
-          itemsSaved += normalizedItems.length;
-          remainingBudget -= normalizedItems.length;
-          offset = nextOffset;
-
-          if (reachedEnd || remainingBudget <= 0) {
-            break;
-          }
-
-          const delay = this.nextJitterDelayMs();
-          if (delay > 0) {
-            await this.sleepFn(delay);
-          }
         }
       }
 
       const doneAt = this.now().toISOString();
+      const anySucceeded = collectionsProcessed > failedCollectionIds.length;
       this.opts.db.setSyncState('idle', {
         mode: 'backfill',
         authReason: null,
-        lastSyncAt: doneAt,
+        ...(anySucceeded ? { lastSyncAt: doneAt } : {}),
       });
       return {
         mode: 'backfill',
-        status: 'completed',
+        status: failedCollectionIds.length > 0 ? 'error' : 'completed',
         collectionsProcessed,
         pagesFetched,
         itemsSaved,
         stoppedAtSeenCount: 0,
+        ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
       };
     } catch (err) {
       if (err instanceof AuthRequiredError) {
@@ -871,6 +907,7 @@ export class SyncEngine {
           pagesFetched,
           itemsSaved,
           stoppedAtSeenCount: 0,
+          ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
         };
       }
       this.opts.logger?.error('Zhihu backfill failed', {
@@ -884,6 +921,7 @@ export class SyncEngine {
         pagesFetched,
         itemsSaved,
         stoppedAtSeenCount: 0,
+        ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
       };
     } finally {
       this.running = false;
@@ -908,6 +946,7 @@ export class SyncEngine {
     let pagesFetched = 0;
     let itemsSaved = 0;
     let stoppedAtSeenCount = 0;
+    const failedCollectionIds: string[] = [];
 
     try {
       let collections = this.opts.db.listCollections();
@@ -922,104 +961,117 @@ export class SyncEngine {
       for (const collection of selected) {
         collectionsProcessed += 1;
 
-        // Resume any previously interrupted incremental sweep from its saved
-        // offset & watermark epoch so committed page-1 items never cause a
-        // subsequent run to stop early and drop page-2+ items in the gap.
-        const resumingGap =
-          collection.incrementalPending && collection.incrementalCutoffEpoch > 0;
-        const cutoffEpoch = resumingGap
-          ? collection.incrementalCutoffEpoch
-          : this.opts.db.allocateSyncEpoch();
-        let offset = resumingGap ? collection.incrementalNextOffset : 0;
-        let hitSeen = false;
+        try {
+          // Resume any previously interrupted incremental sweep from its saved
+          // offset & watermark epoch so committed page-1 items never cause a
+          // subsequent run to stop early and drop page-2+ items in the gap.
+          const resumingGap =
+            collection.incrementalPending && collection.incrementalCutoffEpoch > 0;
+          const cutoffEpoch = resumingGap
+            ? collection.incrementalCutoffEpoch
+            : this.opts.db.allocateSyncEpoch();
+          let offset = resumingGap ? collection.incrementalNextOffset : 0;
+          let hitSeen = false;
 
-        while (offset < this.opts.backfillMaxItems) {
-          const page = await this.opts.source.fetchCollectionPage(
-            collection.id,
-            offset,
-            this.pageSize,
-          );
-          pagesFetched += 1;
-
-          if (page.items.length === 0 && !page.isEnd) {
-            throw new SyncFetchError(
-              `Empty unconfirmed incremental page for collection ${collection.id} at offset ${offset}`,
+          while (offset < this.opts.backfillMaxItems) {
+            const page = await this.opts.source.fetchCollectionPage(
+              collection.id,
+              offset,
+              this.pageSize,
             );
-          }
+            pagesFetched += 1;
 
-          const baseMs = this.now().getTime();
-          const nowIso = new Date(baseMs).toISOString();
-          const newItems: NormalizedItemRecord[] = [];
-          const mediaRefs: MediaRef[] = [];
+            if (page.items.length === 0 && !page.isEnd && page.nextOffset <= offset) {
+              throw new SyncFetchError(
+                `Empty unconfirmed incremental page for collection ${collection.id} at offset ${offset}`,
+              );
+            }
 
-          for (let idx = 0; idx < page.items.length; idx += 1) {
-            const raw = page.items[idx]!;
-            const norm = normalizeZhihuItem(
-              raw,
-              { id: collection.id, title: collection.title },
-              new Date(baseMs - idx).toISOString(),
-            );
-            // Stop immediately upon hitting an item cached BEFORE this sweep's
-            // watermark epoch (items from earlier pages of THIS interrupted
-            // sweep carry `first_seen_epoch === cutoffEpoch`, so shifted items
-            // do not falsely abort gap closure).
-            if (
-              this.opts.db.hasCollectionItemBeforeEpoch(
-                collection.id,
-                norm.item.externalId,
-                cutoffEpoch,
-              )
-            ) {
-              hitSeen = true;
-              stoppedAtSeenCount += 1;
+            const baseMs = this.now().getTime();
+            const nowIso = new Date(baseMs).toISOString();
+            const newItems: NormalizedItemRecord[] = [];
+            const mediaRefs: MediaRef[] = [];
+
+            for (let idx = 0; idx < page.items.length; idx += 1) {
+              const raw = page.items[idx]!;
+              const norm = normalizeZhihuItem(
+                raw,
+                { id: collection.id, title: collection.title },
+                new Date(baseMs - idx).toISOString(),
+              );
+              // Stop immediately upon hitting an item cached BEFORE this sweep's
+              // watermark epoch (items from earlier pages of THIS interrupted
+              // sweep carry `first_seen_epoch === cutoffEpoch`, so shifted items
+              // do not falsely abort gap closure).
+              if (
+                this.opts.db.hasCollectionItemBeforeEpoch(
+                  collection.id,
+                  norm.item.externalId,
+                  cutoffEpoch,
+                )
+              ) {
+                hitSeen = true;
+                stoppedAtSeenCount += 1;
+                break;
+              }
+              newItems.push(norm.item);
+              mediaRefs.push(...norm.mediaRefs);
+            }
+
+            const nextOffset =
+              page.nextOffset > offset ? page.nextOffset : offset + page.items.length;
+            const reachedCap = nextOffset >= this.opts.backfillMaxItems;
+            const sweepDone = hitSeen || page.isEnd || reachedCap;
+
+            this.opts.db.checkpointIncrementalPage({
+              collectionId: collection.id,
+              items: newItems,
+              mediaRefs,
+              syncedAt: nowIso,
+              epoch: cutoffEpoch,
+              pending: !sweepDone,
+              nextOffset: sweepDone ? 0 : nextOffset,
+              ...(page.totalCount !== undefined ? { totalCount: page.totalCount } : {}),
+            });
+            itemsSaved += newItems.length;
+
+            if (sweepDone) {
               break;
             }
-            newItems.push(norm.item);
-            mediaRefs.push(...norm.mediaRefs);
+
+            offset = nextOffset;
+            const delay = this.nextJitterDelayMs();
+            if (delay > 0) {
+              await this.sleepFn(delay);
+            }
           }
-
-          const nextOffset =
-            page.nextOffset > offset ? page.nextOffset : offset + page.items.length;
-          const reachedCap = nextOffset >= this.opts.backfillMaxItems;
-          const sweepDone = hitSeen || page.isEnd || reachedCap;
-
-          this.opts.db.checkpointIncrementalPage({
+        } catch (err) {
+          if (err instanceof AuthRequiredError) {
+            throw err;
+          }
+          failedCollectionIds.push(collection.id);
+          this.opts.logger?.error('Zhihu incremental sync failed for collection', {
             collectionId: collection.id,
-            items: newItems,
-            mediaRefs,
-            syncedAt: nowIso,
-            epoch: cutoffEpoch,
-            pending: !sweepDone,
-            nextOffset: sweepDone ? 0 : nextOffset,
-            ...(page.totalCount !== undefined ? { totalCount: page.totalCount } : {}),
+            error: err instanceof Error ? err.name : 'unknown',
           });
-          itemsSaved += newItems.length;
-
-          if (sweepDone) {
-            break;
-          }
-
-          offset = nextOffset;
-          const delay = this.nextJitterDelayMs();
-          if (delay > 0) {
-            await this.sleepFn(delay);
-          }
         }
       }
 
       const doneAt = this.now().toISOString();
+      const anySucceeded = collectionsProcessed > failedCollectionIds.length;
       this.opts.db.setSyncState('idle', {
         mode: 'incremental',
         authReason: null,
-        lastSyncAt: doneAt,
+        ...(anySucceeded ? { lastSyncAt: doneAt } : {}),
       });
       return {
         mode: 'incremental',
-        status: 'completed',
+        status: failedCollectionIds.length > 0 ? 'error' : 'completed',
         collectionsProcessed,
         pagesFetched,
         itemsSaved,
         stoppedAtSeenCount,
+        ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
       };
     } catch (err) {
       if (err instanceof AuthRequiredError) {
@@ -1040,6 +1092,7 @@ export class SyncEngine {
           pagesFetched,
           itemsSaved,
           stoppedAtSeenCount,
+          ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
         };
       }
       this.opts.logger?.error('Zhihu incremental sync failed', {
@@ -1053,6 +1106,7 @@ export class SyncEngine {
         pagesFetched,
         itemsSaved,
         stoppedAtSeenCount,
+        ...(failedCollectionIds.length > 0 ? { failedCollectionIds } : {}),
       };
     } finally {
       this.running = false;

@@ -690,9 +690,485 @@ describe('SyncEngine SQLite checkpointing, incremental stop-at-seen, and auth ga
     );
 
     expect(extracted.hasCollectionState).toBe(true);
+    expect(extracted.rawIdCount).toBe(2);
     expect(extracted.items).toHaveLength(2);
     expect(extracted.items[0]!.saved_at).toBe('2026-12-24T20:00:00.000Z');
     expect(extracted.items[1]!.saved_at).toBe('2026-12-24T19:59:59.000Z');
+  });
+
+  describe('Round 2 regressions (real SyncEngine + ChromiumZhihuSource with fake Playwright page)', () => {
+    function buildBrowserAndSource(
+      onGoto: (url: string) => FakePageScenario,
+      opts?: { webPageSize?: number },
+    ) {
+      const visitedUrls: string[] = [];
+      const fakeInstance: ManagedBrowserInstance = {
+        viewportWidth: 412,
+        viewportHeight: 820,
+        getPage: () => {
+          throw new Error('Sync must use openSyncPage');
+        },
+        openSyncPage: async () => {
+          const fake = createFakePlaywrightPage((u) => {
+            visitedUrls.push(u);
+            return onGoto(u);
+          });
+          return fake.page;
+        },
+        getCurrentUrl: () => 'about:blank',
+        navigate: async (u) => u,
+        reload: async () => undefined,
+        goBack: async () => undefined,
+        tap: async () => undefined,
+        scroll: async () => undefined,
+        typeText: async () => undefined,
+        pressKey: async () => undefined,
+        startScreencast: async () => async () => undefined,
+        captureScreenshot: async () => ({ data: '', width: 412, height: 820, timestamp: 0 }),
+        closeGracefully: async () => undefined,
+        isClosed: () => false,
+      };
+      const manager = new BridgeBrowserManager({
+        dataDir: tmpDir,
+        idleMs: 60_000,
+        launcher: async () => fakeInstance,
+      });
+      const source = new ChromiumZhihuSource(manager, {
+        webPageSize: opts?.webPageSize ?? 20,
+        dataWaitMs: 50,
+        now: () => Date.parse('2026-12-24T20:00:00.000Z'),
+      });
+      return { manager, source, visitedUrls };
+    }
+
+    function makeSsrInitialData(params: {
+      collectionId: string;
+      ids: Array<{ contentId: string; contentType: string; includeEntity?: boolean }>;
+      totalCount?: number;
+    }): string {
+      const answers: Record<string, unknown> = {};
+      for (const entry of params.ids) {
+        if (entry.includeEntity === false) continue;
+        answers[entry.contentId] = {
+          id: Number(entry.contentId),
+          question: { id: 10000 + Number(entry.contentId), title: `SSR Question ${entry.contentId}` },
+          author: { name: `Author ${entry.contentId}` },
+          voteup_count: Number(entry.contentId),
+          created_time: 1730000000,
+          content: `<p>SSR Body ${entry.contentId}</p>`,
+        };
+      }
+      return JSON.stringify({
+        initialState: {
+          entities: {
+            ...(params.totalCount !== undefined
+              ? { favlists: { [params.collectionId]: { itemCount: params.totalCount } } }
+              : {}),
+            answers,
+          },
+          collections: {
+            items: {
+              [params.collectionId]: {
+                ids: params.ids.map(({ contentId, contentType }) => ({ contentId, contentType })),
+              },
+            },
+          },
+        },
+      });
+    }
+
+    it('completes backfill and incremental across a short 19-item non-final API page (page 1 of 3)', async () => {
+      // 3 pages: page 1 has 19 items (ids 59..41), page 2 has 20 items (40..21), page 3 has 20 items (20..1).
+      const p1 = Array.from({ length: 19 }, (_, i) => makeAnswerEntry(59 - i, 1736005900 - i * 10));
+      const p2 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(40 - i, 1736004000 - i * 10));
+      const p3 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(20 - i, 1736002000 - i * 10));
+
+      let apiPages = [p1, p2, p3];
+      let apiTotals = 59;
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageParam = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        const idx = pageParam - 1;
+        const data = apiPages[idx] ?? [];
+        const isEnd = pageParam >= apiPages.length;
+        return {
+          status: 200,
+          apiResponses: [
+            {
+              url: `https://www.zhihu.com/api/v4/collections/c1/items?offset=${idx * 20}&limit=20`,
+              status: 200,
+              body: { data, paging: { is_end: isEnd, totals: apiTotals } },
+            },
+          ],
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'Short Page API', isPublic: false, itemCount: 59 }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const backfill = await engine.runBackfill();
+        expect(backfill.status).toBe('completed');
+        expect(backfill.itemsSaved).toBe(59);
+        expect(backfill.pagesFetched).toBe(3);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(true);
+        expect(db.getTotalItemCount()).toBe(59);
+        expect(visitedUrls).toEqual([
+          'https://www.zhihu.com/collection/c1?page=1',
+          'https://www.zhihu.com/collection/c1?page=2',
+          'https://www.zhihu.com/collection/c1?page=3',
+        ]);
+
+        // Now add 24 new items (ids 83..60) with a short 19-item page 1 (83..65) and 5 new + 15 seen on page 2 (64..60, 59..45).
+        const incP1 = Array.from({ length: 19 }, (_, i) => makeAnswerEntry(83 - i, 1737008300 - i * 10));
+        const incP2 = [
+          ...Array.from({ length: 5 }, (_, i) => makeAnswerEntry(64 - i, 1737006400 - i * 10)),
+          ...p1.slice(0, 15),
+        ];
+        apiPages = [incP1, incP2, p2];
+        apiTotals = 83;
+        visitedUrls.length = 0;
+
+        const inc = await engine.runIncremental();
+        expect(inc.status).toBe('completed');
+        expect(inc.itemsSaved).toBe(24);
+        expect(inc.pagesFetched).toBe(2);
+        expect(inc.stoppedAtSeenCount).toBe(1);
+        expect(db.getCollection('c1')?.incrementalPending).toBe(false);
+        expect(db.getCollection('c1')?.incrementalNextOffset).toBe(0);
+        expect(db.getTotalItemCount()).toBe(83);
+        expect(db.hasCollectionItem('c1', 'zhihu:answer:60')).toBe(true);
+        expect(visitedUrls).toEqual([
+          'https://www.zhihu.com/collection/c1?page=1',
+          'https://www.zhihu.com/collection/c1?page=2',
+        ]);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('completes backfill and incremental across a short 19-item non-final SSR page (page 1 of 3)', async () => {
+      const makeIds = (start: number, count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          contentId: String(start - i),
+          contentType: 'answer',
+        }));
+
+      let ssrPages = [makeIds(59, 19), makeIds(40, 20), makeIds(20, 20)];
+      let ssrTotal = 59;
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageParam = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        const ids = ssrPages[pageParam - 1] ?? [];
+        return {
+          status: 200,
+          apiResponses: [],
+          initialDataJson: makeSsrInitialData({
+            collectionId: 'c1',
+            ids,
+            totalCount: ssrTotal,
+          }),
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'Short Page SSR', isPublic: false, itemCount: 59 }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const backfill = await engine.runBackfill();
+        expect(backfill.status).toBe('completed');
+        expect(backfill.itemsSaved).toBe(59);
+        expect(backfill.pagesFetched).toBe(3);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(true);
+        expect(db.getTotalItemCount()).toBe(59);
+
+        // Incremental SSR: 19 new items on page 1 (83..65), 5 new + 15 seen on page 2 (64..60, 59..45).
+        ssrPages = [
+          makeIds(83, 19),
+          [...makeIds(64, 5), ...makeIds(59, 15)],
+          makeIds(40, 20),
+        ];
+        ssrTotal = 83;
+        visitedUrls.length = 0;
+
+        const inc = await engine.runIncremental();
+        expect(inc.status).toBe('completed');
+        expect(inc.itemsSaved).toBe(24);
+        expect(inc.pagesFetched).toBe(2);
+        expect(inc.stoppedAtSeenCount).toBe(1);
+        expect(db.getCollection('c1')?.incrementalPending).toBe(false);
+        expect(db.getCollection('c1')?.incrementalNextOffset).toBe(0);
+        expect(db.getTotalItemCount()).toBe(83);
+        expect(visitedUrls).toEqual([
+          'https://www.zhihu.com/collection/c1?page=1',
+          'https://www.zhihu.com/collection/c1?page=2',
+        ]);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('heals a legacy database cursor already stuck at offset 19 on a 19-item page 1 of 3', async () => {
+      const p1 = Array.from({ length: 19 }, (_, i) => makeAnswerEntry(59 - i, 1736005900 - i * 10));
+      const p2 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(40 - i, 1736004000 - i * 10));
+      const p3 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(20 - i, 1736002000 - i * 10));
+      const apiPages = [p1, p2, p3];
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageParam = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        const idx = pageParam - 1;
+        return {
+          status: 200,
+          apiResponses: [
+            {
+              url: `https://www.zhihu.com/api/v4/collections/c1/items?offset=${idx * 20}&limit=20`,
+              status: 200,
+              body: {
+                data: apiPages[idx] ?? [],
+                paging: { is_end: pageParam >= 3, totals: 59 },
+              },
+            },
+          ],
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'Stuck Cursor', isPublic: false, itemCount: 59 }]);
+        // Simulate legacy DB state stuck at backfill_next_offset = 19 after page 1.
+        db.checkpointBackfillPage({
+          collectionId: 'c1',
+          items: p1.map((raw) => ({
+            externalId: `zhihu:answer:${raw.content.id}`,
+            canonicalUrl: `https://www.zhihu.com/question/${raw.content.question.id}/answer/${raw.content.id}`,
+            collectionId: 'c1',
+            collectionName: 'Stuck Cursor',
+            itemType: 'answer',
+            title: raw.content.question.title,
+            author: raw.content.author.name,
+            authorUrl: '',
+            voteupCount: raw.content.voteup_count,
+            publishedAt: '2026-01-01T00:00:00.000Z',
+            savedAt: '2026-01-01T00:00:00.000Z',
+            contentHtml: '<p>Seeded</p>',
+            excerpt: 'Seeded',
+            deletedUpstream: false,
+          })),
+          mediaRefs: [],
+          nextOffset: 19,
+          isEnd: false,
+          fetchedInPage: 19,
+          syncedAt: '2026-01-01T00:00:00.000Z',
+        });
+        expect(db.getCollection('c1')?.backfillNextOffset).toBe(19);
+
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const res = await engine.runBackfill();
+        expect(res.status).toBe('completed');
+        expect(res.itemsSaved).toBe(40);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(true);
+        expect(db.getTotalItemCount()).toBe(59);
+        // Healed offset 19 on page 1 -> jumped to page 2 -> page 3 cleanly!
+        expect(visitedUrls).toEqual([
+          'https://www.zhihu.com/collection/c1?page=1',
+          'https://www.zhihu.com/collection/c1?page=2',
+          'https://www.zhihu.com/collection/c1?page=3',
+        ]);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('still resumes mid-page correctly when backfill item budget truncates a page', async () => {
+      const p1 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(40 - i, 1736004000 - i * 10));
+      const p2 = Array.from({ length: 20 }, (_, i) => makeAnswerEntry(20 - i, 1736002000 - i * 10));
+      const apiPages = [p1, p2];
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageParam = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        const idx = pageParam - 1;
+        return {
+          status: 200,
+          apiResponses: [
+            {
+              url: `https://www.zhihu.com/api/v4/collections/c1/items?offset=${idx * 20}&limit=20`,
+              status: 200,
+              body: {
+                data: apiPages[idx] ?? [],
+                paging: { is_end: pageParam >= 2, totals: 40 },
+              },
+            },
+          ],
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'Budgeted', isPublic: false, itemCount: 40 }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 25,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        // Run 1 hits budget 25 mid-way through page 2 -> saves mid-page cursor 25.
+        const run1 = await engine.runBackfill();
+        expect(run1.status).toBe('completed');
+        expect(run1.itemsSaved).toBe(25);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(false);
+        expect(db.getCollection('c1')?.backfillNextOffset).toBe(25);
+
+        // Run 2 resumes at offset 25 (page 2, inPageOffset 5) and saves the remaining 15 items.
+        visitedUrls.length = 0;
+        const run2 = await engine.runBackfill();
+        expect(run2.status).toBe('completed');
+        expect(run2.itemsSaved).toBe(15);
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(true);
+        expect(db.getTotalItemCount()).toBe(40);
+        expect(visitedUrls).toEqual(['https://www.zhihu.com/collection/c1?page=2']);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('does not end collection early on an SSR page with a dropped entity reference and no totalCount', async () => {
+      // Page 1 has 20 raw ids where 1 entity is missing (so only 19 materialized items) and NO totalCount.
+      const p1Ids = Array.from({ length: 20 }, (_, i) => ({
+        contentId: String(30 - i),
+        contentType: 'answer',
+        includeEntity: i !== 7, // drop 1 entity reference!
+      }));
+      // Page 2 has 10 remaining items -> genuinely final page (< 20 raw ids).
+      const p2Ids = Array.from({ length: 10 }, (_, i) => ({
+        contentId: String(10 - i),
+        contentType: 'answer',
+      }));
+
+      const { manager, source, visitedUrls } = buildBrowserAndSource((targetUrl) => {
+        const pageParam = Number(new URL(targetUrl).searchParams.get('page') ?? '1');
+        return {
+          status: 200,
+          apiResponses: [],
+          initialDataJson: makeSsrInitialData({
+            collectionId: 'c1',
+            ids: pageParam === 1 ? p1Ids : p2Ids,
+            // Deliberately omit totalCount to verify rawIdCount drives isEnd.
+          }),
+        };
+      });
+
+      try {
+        db.upsertCollections([{ id: 'c1', title: 'SSR Dropped Ref', isPublic: false }]);
+        const engine = new SyncEngine({
+          db,
+          source,
+          backfillMaxItems: 1000,
+          pageDelayMinMs: 0,
+          pageDelayMaxMs: 0,
+          pageSize: 20,
+        });
+
+        const res = await engine.runBackfill();
+        expect(res.status).toBe('completed');
+        expect(res.pagesFetched).toBe(2);
+        expect(res.itemsSaved).toBe(29); // 19 from page 1 + 10 from page 2
+        expect(db.getCollection('c1')?.backfillCompleted).toBe(true);
+        expect(visitedUrls).toEqual([
+          'https://www.zhihu.com/collection/c1?page=1',
+          'https://www.zhihu.com/collection/c1?page=2',
+        ]);
+      } finally {
+        await manager.shutdown();
+      }
+    });
+
+    it('isolates per-collection fetch errors so later collections still sync, while auth_required pauses the whole run', async () => {
+      db.upsertCollections([
+        { id: 'c1', title: 'A Failing Collection', isPublic: false },
+        { id: 'c2', title: 'B Healthy Collection', isPublic: false },
+      ]);
+
+      let mode: 'fetch_error' | 'auth_required' = 'fetch_error';
+      const fetchedCollections: string[] = [];
+
+      const source: ZhihuDataSource = {
+        async fetchCollections() {
+          return [];
+        },
+        async fetchCollectionPage(collectionId, offset): Promise<CollectionPageResult> {
+          fetchedCollections.push(collectionId);
+          if (collectionId === 'c1') {
+            if (mode === 'auth_required') {
+              throw new AuthRequiredError('http_403');
+            }
+            throw new SyncFetchError('Temporary timeout on c1');
+          }
+          return {
+            items: [makeAnswerEntry(201, 1736000201)],
+            isEnd: true,
+            nextOffset: offset + 1,
+            totalCount: 1,
+          };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db,
+        source,
+        backfillMaxItems: 1000,
+        pageDelayMinMs: 0,
+        pageDelayMaxMs: 0,
+        pageSize: 20,
+      });
+
+      // Backfill: c1 fails retryably, c2 still completes in the same run!
+      const bf = await engine.runBackfill();
+      expect(bf.status).toBe('error');
+      expect(bf.failedCollectionIds).toEqual(['c1']);
+      expect(bf.itemsSaved).toBe(1);
+      expect(db.getCollection('c1')?.backfillCompleted).toBe(false);
+      expect(db.getCollection('c2')?.backfillCompleted).toBe(true);
+      expect(db.hasCollectionItem('c2', 'zhihu:answer:201')).toBe(true);
+
+      // Incremental: c1 fails retryably, c2 still runs!
+      fetchedCollections.length = 0;
+      const inc = await engine.runIncremental();
+      expect(inc.status).toBe('error');
+      expect(inc.failedCollectionIds).toEqual(['c1']);
+      expect(fetchedCollections).toEqual(['c1', 'c2']);
+
+      // AuthRequiredError pauses the entire run immediately without touching c2!
+      mode = 'auth_required';
+      fetchedCollections.length = 0;
+      const paused = await engine.runIncremental();
+      expect(paused.status).toBe('auth_required');
+      expect(paused.authReason).toBe('http_403');
+      expect(fetchedCollections).toEqual(['c1']);
+      expect(db.getSyncState().state).toBe('auth_required');
+    });
   });
 
   it('launches Chromium on demand and shuts down via closeGracefully (Browser.close) after idle timeout', async () => {
