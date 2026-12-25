@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 const envMaxForks = Number(process.env.VITEST_MAX_FORKS);
 const maxForks =
@@ -9,6 +9,7 @@ const maxForks =
 
 export default defineConfig({
   test: {
+    exclude: [...configDefaults.exclude, 'helpers/**', 'holder/**', 'services/**'],
     poolOptions: {
       forks: { maxForks },
       threads: { maxThreads: maxForks },

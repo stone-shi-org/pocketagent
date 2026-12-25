@@ -15,6 +15,8 @@ import {
   type VaultFeedSourceError,
   type VaultKnowledgeSource,
   type VaultKnowledgeSourceAuthority,
+  type VaultKnowledgeSourceKind,
+  type VaultKnowledgeSourceTier,
 } from '@pocketagent/protocol';
 import {
   listNoteFeedSeenForVault,
@@ -30,12 +32,17 @@ import {
   DEFAULT_SAFE_FETCH_MAX_BYTES,
   DEFAULT_SAFE_FETCH_TIMEOUT_MS,
   SafeFetchError,
+  normalizeTrustedOrigin,
   safeFetch,
   type SafeFetchDnsLookup,
   type SafeFetchOptions,
   type SafeFetchResponse,
 } from '../net/safe-fetch.js';
 import { canonicalizeClipUrl, parseArxivUrl } from './clipper.js';
+import {
+  extractValidFeedOrigin,
+  type NotesFeedSecretStore,
+} from './feed-secrets.js';
 import type { NotesVaultConfigService } from './vault-config.js';
 
 /**
@@ -68,6 +75,22 @@ export const MAX_FEED_TITLE_CHARS = 300;
 export const MAX_FEED_SUMMARY_CHARS = 600;
 export const MAX_FEED_ITEM_KEY_CHARS = 512;
 export const MAX_FEED_AUTHORS = 12;
+export const MAX_FEED_FULL_HTML_CHARS = 256 * 1024;
+/**
+ * PA-340: Wire and decompressed byte cap for full-content paginated feed reads
+ * (`fetchFullContentSource`). Digest reads (`fetchVaultFeeds`, `testVaultFeed`)
+ * keep the tighter 2 MiB `DEFAULT_SAFE_FETCH_MAX_BYTES` cap, while full-content
+ * JSON Feed 1.1 / RSS `<content:encoded>` pages (e.g. 25-50 long articles) can
+ * legitimately exceed 2 MiB. Strictly bounded to protect against OOM / zip bombs.
+ */
+export const FULL_CONTENT_FEED_MAX_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MAX_FEED_JSON_ITEMS = 500;
+export const MAX_FEED_ITEM_TAGS = 32;
+export const MAX_FEED_ITEM_ATTACHMENTS = 32;
+export const MAX_FEED_TAG_CHARS = 120;
+const MAX_FEED_CONTROL_URL_CHARS = 4_096;
+const MAX_AUTH_ERROR_JSON_BYTES = 4_096;
+const URL_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
 
 /**
  * Bounded raw character budgets scanned before HTML stripping & entity decoding.
@@ -157,6 +180,7 @@ export type FeedScoutErrorCode =
   | 'blocked_url'
   | 'timeout'
   | 'response_too_large'
+  | 'auth_required'
   | 'fetch_failed';
 
 export class FeedScoutError extends Error {
@@ -170,10 +194,100 @@ export class FeedScoutError extends Error {
   }
 }
 
+export interface FeedAttachment {
+  url: string;
+  mimeType: string | null;
+  title: string | null;
+  sizeInBytes: number | null;
+  durationInSeconds: number | null;
+}
+
+export interface FeedBridgeMetadata {
+  collectionId?: string;
+  collectionName?: string;
+  itemType?: string;
+  voteupCount?: number;
+  savedAt?: string | null;
+  deletedUpstream?: boolean;
+}
+
+export interface FullContentFeedItem {
+  sourceId: string;
+  sourceName: string;
+  sourceKind: VaultKnowledgeSourceKind;
+  tier: VaultKnowledgeSourceTier;
+  authority: VaultKnowledgeSourceAuthority;
+  /** Stable external identifier (`id` in JSON Feed 1.1, `guid`/`id` in RSS/Atom, or fallback key). */
+  id: string;
+  /** Stable deduplication key aligned with `VaultFeedItem.itemKey`. */
+  itemKey: string;
+  title: string;
+  /** Canonicalized primary URL. */
+  url: string;
+  /** Optional canonicalized `external_url` (JSON Feed 1.1). */
+  externalUrl: string | null;
+  /** Bounded full HTML content (`content_html`, `<content:encoded>`, `<content>`), or `null` if absent. */
+  rawHtml: string | null;
+  /** True when `rawHtml` exceeded the configured per-item character cap and was truncated. */
+  rawHtmlTruncated: boolean;
+  /** Bounded plain-text content (`content_text`) when provided separately by JSON Feed 1.1. */
+  contentText: string | null;
+  /** Short plain-text digest summary (strictly capped at `MAX_FEED_SUMMARY_CHARS`). */
+  summary: string;
+  publishedAt: string | null;
+  modifiedAt: string | null;
+  authors: string[];
+  tags: string[];
+  attachments: FeedAttachment[];
+  bridge?: FeedBridgeMetadata;
+  arxivId?: string | null;
+  pdfUrl?: string | null;
+}
+
+export interface ParsedFullContentFeed {
+  title: string | null;
+  homePageUrl: string | null;
+  nextUrl: string | null;
+  authRequired: boolean;
+  authReason: string | null;
+  items: FullContentFeedItem[];
+}
+
+export interface FetchFullContentFeedOptions {
+  /** Optional explicit page URL (e.g. saved `nextUrl` pagination cursor). Must match the source's origin. Defaults to `source.urlOrQuery`. */
+  pageUrl?: string;
+  /** Maximum per-item `rawHtml` / `contentText` characters (default `MAX_FEED_FULL_HTML_CHARS`). */
+  maxHtmlChars?: number;
+  /** Optional wire/decompressed response byte cap override (clamped to `[1, fullContentMaxBytes]`, default `FULL_CONTENT_FEED_MAX_BYTES` = 16 MiB). */
+  maxBytes?: number;
+  /** Optional recency cutoff in epoch ms; items with a known `publishedAt` older than this are omitted. */
+  sinceCutoffMs?: number | null;
+}
+
+export interface FetchFullContentFeedResult {
+  ok: boolean;
+  sourceId: string;
+  sourceName: string;
+  sourceKind: VaultKnowledgeSourceKind;
+  finalUrl: string | null;
+  feedTitle: string | null;
+  homePageUrl: string | null;
+  nextUrl: string | null;
+  items: FullContentFeedItem[];
+  authRequired: boolean;
+  authReason: string | null;
+  adminUrl: string | null;
+  error: string | null;
+}
+
 export interface NotesFeedScoutServiceOptions {
   db: Db;
   docWorkspaces: DocWorkspaceService;
   notesVaultConfig: NotesVaultConfigService;
+  /** PA-340: Optional encrypted per-source bearer token store (`note_feed_source_secrets`). */
+  feedSecrets?: NotesFeedSecretStore;
+  /** PA-340: Optional operator-configured exact `scheme://host[:port]` trusted feed origins. */
+  trustedOrigins?: ReadonlySet<string> | readonly string[];
   logger?: {
     debug?: (obj: object, msg?: string) => void;
     info?: (obj: object, msg?: string) => void;
@@ -183,6 +297,8 @@ export interface NotesFeedScoutServiceOptions {
   safeFetchImpl?: (url: string, opts?: SafeFetchOptions) => Promise<SafeFetchResponse>;
   dnsLookup?: SafeFetchDnsLookup;
   fetchTimeoutMs?: number;
+  /** Wire/decompressed byte cap for full-content feed pages (default `FULL_CONTENT_FEED_MAX_BYTES` = 16 MiB). */
+  fullContentMaxBytes?: number;
   maxConcurrency?: number;
 }
 
@@ -195,6 +311,10 @@ export interface XmlElement {
   directText: string;
   /** True when any direct text node came from a `<![CDATA[...]]>` section. */
   hasCdata: boolean;
+  /** Byte/char offset immediately after the opening tag `>` (in BOM-stripped XML source). */
+  innerStart?: number;
+  /** Byte/char offset of the matching closing tag `</...>` (in BOM-stripped XML source). */
+  innerEnd?: number;
 }
 
 function isAsciiLetter(code: number): boolean {
@@ -251,6 +371,30 @@ export function tryCanonicalizeFeedUrl(rawUrl: string, baseUrl?: string): string
   } catch {
     return null;
   }
+}
+
+/**
+ * PA-340: Validates an `http://` or `https://` feed control URL (`next_url`,
+ * `<link rel="next">`, `home_page_url`, `attachments[].url`), preserving query
+ * parameters (such as pagination cursors) while strictly refusing non-`http(s)`
+ * schemes, control characters, oversized values, and embedded credentials.
+ */
+export function tryValidateHttpFeedUrl(rawUrl: unknown, baseUrl?: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_FEED_CONTROL_URL_CHARS || URL_CONTROL_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.toString();
 }
 
 /**
@@ -681,6 +825,7 @@ export function parseXmlSafe(rawXml: string): XmlElement {
           422,
         );
       }
+      expected.innerEnd = lt;
       i = gt + 1;
       continue;
     }
@@ -777,6 +922,7 @@ export function parseXmlSafe(rawXml: string): XmlElement {
       children: [],
       directText: '',
       hasCdata: false,
+      ...(!selfClosing ? { innerStart: pos } : {}),
     };
 
     if (stack.length === 0) {
@@ -907,6 +1053,808 @@ function extractAtomAlternateLink(entry: XmlElement, baseUrl?: string): string |
   return null;
 }
 
+function extractXmlHtmlContent(
+  el: XmlElement,
+  maxChars: number,
+  xmlSource: string,
+): { html: string; truncated: boolean } {
+  if (el.children.length === 0) {
+    const raw = el.directText;
+    if (raw.length > maxChars) {
+      return { html: raw.slice(0, maxChars), truncated: true };
+    }
+    return { html: raw, truncated: false };
+  }
+  if (
+    el.innerStart !== undefined &&
+    el.innerEnd !== undefined &&
+    el.innerEnd >= el.innerStart
+  ) {
+    const spanLen = el.innerEnd - el.innerStart;
+    if (spanLen > maxChars) {
+      return {
+        html: xmlSource.slice(el.innerStart, el.innerStart + maxChars),
+        truncated: true,
+      };
+    }
+    return {
+      html: xmlSource.slice(el.innerStart, el.innerEnd),
+      truncated: false,
+    };
+  }
+  const fallback = elementTextRecursive(el, maxChars + 1);
+  if (fallback.length > maxChars) {
+    return { html: fallback.slice(0, maxChars), truncated: true };
+  }
+  return { html: fallback, truncated: false };
+}
+
+/**
+ * Extracts RFC 5005 `<link rel="next" href="..."/>` or `<atom:link rel="next" href="..."/>`
+ * from an RSS `<channel>` or Atom `<feed>`, strictly validating `http(s)://`.
+ */
+function extractRfc5005NextLink(container: XmlElement, baseUrl?: string): string | null {
+  for (const link of findChildren(container, 'link')) {
+    const relTokens = (link.attrs.rel ?? '')
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!relTokens.includes('next')) continue;
+    const rawHref = (link.attrs.href ?? link.directText).trim();
+    const validated = tryValidateHttpFeedUrl(rawHref, baseUrl);
+    if (validated) return validated;
+  }
+  return null;
+}
+
+/**
+ * Restricts a parsed pagination `next_url` / `<link rel="next">` strictly to
+ * the same exact `scheme://host[:port]` origin as `sourceUrlOrQuery`, so an
+ * untrusted feed cannot direct backfill pagination to a different origin (such
+ * as a private trusted sidecar origin or third-party host).
+ */
+function restrictNextUrlToSourceOrigin(
+  nextUrl: string | null,
+  sourceUrlOrQuery: string,
+): string | null {
+  if (!nextUrl) return null;
+  const sourceOrigin = extractValidFeedOrigin(sourceUrlOrQuery);
+  if (!sourceOrigin) return nextUrl;
+  const nextOrigin = extractValidFeedOrigin(nextUrl);
+  return nextOrigin === sourceOrigin ? nextUrl : null;
+}
+
+/**
+ * Finds an unprefixed `<content>` or Atom `<atom:content>` child element,
+ * strictly ignoring foreign-namespace elements such as Media RSS
+ * `<media:content url="..." medium="image" />` so media metadata is never
+ * mistaken for the RSS/Atom article body.
+ */
+function findBodyContentElement(el: XmlElement): XmlElement | undefined {
+  return el.children.find((c) => {
+    const lower = c.name.toLowerCase();
+    return lower === 'content' || lower === 'atom:content';
+  });
+}
+
+/**
+ * Finds an unprefixed RSS `<description>` element (ignoring `<media:description>`
+ * so Media RSS captions do not shadow the item's primary description).
+ */
+function findRssDescriptionElement(el: XmlElement): XmlElement | undefined {
+  return el.children.find((c) => c.name.toLowerCase() === 'description');
+}
+
+function normalizeTagList(rawTags: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTags) {
+    if (out.length >= MAX_FEED_ITEM_TAGS) break;
+    const cleaned = truncateText(collapseWhitespace(raw), MAX_FEED_TAG_CHARS);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function parseFiniteNonNegInt(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  if (typeof raw === 'string' && /^\d{1,15}$/.test(raw.trim())) {
+    const n = Number.parseInt(raw.trim(), 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function parseFiniteNonNegNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return raw;
+  }
+  return null;
+}
+
+/**
+ * PA-340: Full-content RSS 2.0, RSS 1.0 (RDF), and Atom 1.0 parser supporting
+ * `<content:encoded>` / `<content>`, RFC 5005 `<link rel="next">`, `<category>`
+ * tags, and `<enclosure>` attachments with strictly bounded per-item HTML while
+ * keeping `summary` capped at `MAX_FEED_SUMMARY_CHARS`.
+ */
+export function parseRssOrAtomFullContent(
+  xml: string,
+  source: VaultKnowledgeSource,
+  opts?: { baseUrl?: string; maxHtmlChars?: number },
+): ParsedFullContentFeed {
+  const baseUrl = opts?.baseUrl;
+  const maxHtmlChars = Math.max(1, Math.min(MAX_FEED_FULL_HTML_CHARS * 4, opts?.maxHtmlChars ?? MAX_FEED_FULL_HTML_CHARS));
+  const xmlSource = xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
+  const root = parseXmlSafe(xmlSource);
+  const items: FullContentFeedItem[] = [];
+
+  if (root.localName === 'rss' || root.localName === 'rdf') {
+    const channel = root.localName === 'rss' ? findChild(root, 'channel') : findChild(root, 'channel') ?? root;
+    const rssItems = root.localName === 'rss' ? (channel ? findChildren(channel, 'item') : []) : findChildren(root, 'item');
+    if (root.localName === 'rss' && !channel) {
+      throw new FeedScoutError('Malformed RSS feed: missing <channel> element.', 'malformed_feed', 422);
+    }
+
+    const channelTitleEl = channel ? findChild(channel, 'title') : undefined;
+    const feedTitle = channelTitleEl
+      ? cleanTitleText(elementTextRecursive(channelTitleEl, MAX_TITLE_CLEAN_INPUT_CHARS), {
+          isHtml: channelTitleEl.hasCdata === true,
+        }) || null
+      : null;
+    const channelLinkEl = channel
+      ? findChildren(channel, 'link').find((l) => !l.attrs.rel || l.attrs.rel.toLowerCase() === 'alternate')
+      : undefined;
+    const homePageUrl = channelLinkEl
+      ? tryValidateHttpFeedUrl(channelLinkEl.directText.trim() || channelLinkEl.attrs.href?.trim() || '', baseUrl)
+      : null;
+    const nextUrl = restrictNextUrlToSourceOrigin(
+      (channel ? extractRfc5005NextLink(channel, baseUrl) : null) ??
+        extractRfc5005NextLink(root, baseUrl),
+      source.urlOrQuery,
+    );
+
+    for (const itemEl of rssItems) {
+      const titleEl = findChild(itemEl, 'title');
+      const rawTitle = titleEl ? elementTextRecursive(titleEl, MAX_TITLE_CLEAN_INPUT_CHARS) : '';
+      const title = cleanTitleText(rawTitle, { isHtml: titleEl?.hasCdata === true });
+
+      const linkEl = findChild(itemEl, 'link');
+      const rawLink = linkEl ? (linkEl.directText.trim() || linkEl.attrs.href?.trim() || '') : '';
+      const guidEl = findChild(itemEl, 'guid');
+      const rawGuid = guidEl ? guidEl.directText.trim() : '';
+      const guidIsPermaLink =
+        guidEl !== undefined && (guidEl.attrs.ispermalink ?? 'true').toLowerCase() !== 'false';
+
+      const canonicalUrl =
+        tryCanonicalizeFeedUrl(rawLink, baseUrl) ??
+        extractAtomAlternateLink(itemEl, baseUrl) ??
+        (guidIsPermaLink ? tryCanonicalizeFeedUrl(rawGuid, baseUrl) : null);
+
+      if (!canonicalUrl || !title) continue;
+
+      const pubEl =
+        findChild(itemEl, 'pubdate') ??
+        findChildExactOrLocal(itemEl, 'dc:date', 'date') ??
+        findChild(itemEl, 'published') ??
+        findChild(itemEl, 'updated');
+      const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
+      const modifiedAt = normalizeIsoTimestamp(findChild(itemEl, 'updated')?.directText);
+
+      const contentEncodedEl = findChildExactOrLocal(itemEl, 'content:encoded', 'encoded');
+      const descEl = findRssDescriptionElement(itemEl);
+      const summaryEl = descEl ?? contentEncodedEl ?? findChild(itemEl, 'summary');
+      const summary = summaryEl
+        ? cleanHtmlToPlainText(
+            elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
+            MAX_FEED_SUMMARY_CHARS,
+          )
+        : '';
+
+      const fullEl =
+        contentEncodedEl ?? findBodyContentElement(itemEl) ?? descEl ?? findChild(itemEl, 'summary');
+      let rawHtml: string | null = null;
+      let rawHtmlTruncated = false;
+      if (fullEl) {
+        const extracted = extractXmlHtmlContent(fullEl, maxHtmlChars, xmlSource);
+        if (extracted.html.trim().length > 0) {
+          rawHtml = extracted.html;
+          rawHtmlTruncated = extracted.truncated;
+        }
+      }
+
+      const authors: string[] = [];
+      for (const child of itemEl.children) {
+        if (child.localName === 'author' || child.localName === 'creator') {
+          const nameEl = findChild(child, 'name');
+          const authorName = cleanTitleText(
+            nameEl
+              ? nameEl.directText
+              : elementTextRecursive(child, MAX_TITLE_CLEAN_INPUT_CHARS),
+          );
+          if (authorName && !authors.includes(authorName) && authors.length < MAX_FEED_AUTHORS) {
+            authors.push(authorName);
+          }
+        }
+      }
+
+      const rawTags: string[] = [];
+      for (const catEl of findChildren(itemEl, 'category')) {
+        const val = (catEl.attrs.term ?? catEl.attrs.label ?? catEl.directText).trim();
+        if (val) rawTags.push(val);
+      }
+      const tags = normalizeTagList(rawTags);
+
+      const attachments: FeedAttachment[] = [];
+      for (const encEl of findChildren(itemEl, 'enclosure')) {
+        if (attachments.length >= MAX_FEED_ITEM_ATTACHMENTS) break;
+        const attUrl = tryValidateHttpFeedUrl(encEl.attrs.url, baseUrl);
+        if (!attUrl) continue;
+        const mime = encEl.attrs.type?.trim().slice(0, 128) || null;
+        attachments.push({
+          url: attUrl,
+          mimeType: mime,
+          title: null,
+          sizeInBytes: parseFiniteNonNegInt(encEl.attrs.length),
+          durationInSeconds: null,
+        });
+      }
+
+      const arxiv = parseArxivUrl(canonicalUrl);
+      const baseArxivId = arxiv ? stripArxivVersion(arxiv.arxivId) : null;
+      const itemKey = normalizeItemKey(rawGuid, canonicalUrl, title, publishedAt);
+
+      items.push({
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        tier: source.tier,
+        authority: source.authority,
+        id: rawGuid || itemKey,
+        itemKey,
+        title,
+        url: baseArxivId ? `https://arxiv.org/abs/${baseArxivId}` : canonicalUrl,
+        externalUrl: null,
+        rawHtml,
+        rawHtmlTruncated,
+        contentText: null,
+        summary,
+        publishedAt,
+        modifiedAt,
+        authors,
+        tags,
+        attachments,
+        ...(baseArxivId
+          ? { arxivId: baseArxivId, pdfUrl: `https://arxiv.org/pdf/${baseArxivId}.pdf` }
+          : {}),
+      });
+    }
+
+    return {
+      title: feedTitle,
+      homePageUrl,
+      nextUrl,
+      authRequired: false,
+      authReason: null,
+      items,
+    };
+  }
+
+  if (root.localName === 'feed') {
+    const feedTitleEl = findChild(root, 'title');
+    const feedTitleType = (feedTitleEl?.attrs.type ?? 'text').toLowerCase();
+    const feedTitle = feedTitleEl
+      ? cleanTitleText(elementTextRecursive(feedTitleEl, MAX_TITLE_CLEAN_INPUT_CHARS), {
+          isHtml: feedTitleEl.hasCdata || feedTitleType === 'html' || feedTitleType === 'xhtml',
+        }) || null
+      : null;
+    const homePageUrl = extractAtomAlternateLink(root, baseUrl);
+    const nextUrl = restrictNextUrlToSourceOrigin(
+      extractRfc5005NextLink(root, baseUrl),
+      source.urlOrQuery,
+    );
+
+    const entries = findChildren(root, 'entry');
+    for (const entryEl of entries) {
+      const titleEl = findChild(entryEl, 'title');
+      const titleType = (titleEl?.attrs.type ?? 'text').toLowerCase();
+      const title = titleEl
+        ? cleanTitleText(elementTextRecursive(titleEl, MAX_TITLE_CLEAN_INPUT_CHARS), {
+            isHtml: titleEl.hasCdata || titleType === 'html' || titleType === 'xhtml',
+          })
+        : '';
+
+      const idEl = findChild(entryEl, 'id');
+      const rawId = idEl ? idEl.directText.trim() : '';
+
+      const canonicalUrl =
+        extractAtomAlternateLink(entryEl, baseUrl) ?? tryCanonicalizeFeedUrl(rawId, baseUrl);
+
+      if (!canonicalUrl || !title) continue;
+
+      const pubEl = findChild(entryEl, 'published') ?? findChild(entryEl, 'updated');
+      const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
+      const modifiedAt = normalizeIsoTimestamp(findChild(entryEl, 'updated')?.directText);
+
+      const contentEl = findBodyContentElement(entryEl);
+      const summaryEl = findChild(entryEl, 'summary') ?? contentEl;
+      const summary = summaryEl
+        ? cleanHtmlToPlainText(
+            elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
+            MAX_FEED_SUMMARY_CHARS,
+          )
+        : '';
+
+      const fullEl = contentEl ?? findChild(entryEl, 'summary');
+      let rawHtml: string | null = null;
+      let rawHtmlTruncated = false;
+      if (fullEl) {
+        const extracted = extractXmlHtmlContent(fullEl, maxHtmlChars, xmlSource);
+        if (extracted.html.trim().length > 0) {
+          rawHtml = extracted.html;
+          rawHtmlTruncated = extracted.truncated;
+        }
+      }
+
+      const authors: string[] = [];
+      for (const authorEl of findChildren(entryEl, 'author')) {
+        const nameEl = findChild(authorEl, 'name');
+        const authorName = cleanTitleText(
+          nameEl
+            ? nameEl.directText
+            : elementTextRecursive(authorEl, MAX_TITLE_CLEAN_INPUT_CHARS),
+        );
+        if (authorName && !authors.includes(authorName) && authors.length < MAX_FEED_AUTHORS) {
+          authors.push(authorName);
+        }
+      }
+
+      const rawTags: string[] = [];
+      for (const catEl of findChildren(entryEl, 'category')) {
+        const val = (catEl.attrs.term ?? catEl.attrs.label ?? catEl.directText).trim();
+        if (val) rawTags.push(val);
+      }
+      const tags = normalizeTagList(rawTags);
+
+      const attachments: FeedAttachment[] = [];
+      for (const linkEl of findChildren(entryEl, 'link')) {
+        if (attachments.length >= MAX_FEED_ITEM_ATTACHMENTS) break;
+        const rel = (linkEl.attrs.rel ?? '').trim().toLowerCase();
+        if (rel !== 'enclosure') continue;
+        const attUrl = tryValidateHttpFeedUrl(linkEl.attrs.href ?? linkEl.directText, baseUrl);
+        if (!attUrl) continue;
+        attachments.push({
+          url: attUrl,
+          mimeType: linkEl.attrs.type?.trim().slice(0, 128) || null,
+          title: linkEl.attrs.title ? cleanTitleText(linkEl.attrs.title) || null : null,
+          sizeInBytes: parseFiniteNonNegInt(linkEl.attrs.length),
+          durationInSeconds: null,
+        });
+      }
+
+      const arxiv = parseArxivUrl(canonicalUrl);
+      const baseArxivId = arxiv ? stripArxivVersion(arxiv.arxivId) : null;
+      const itemKey = normalizeItemKey(rawId, canonicalUrl, title, publishedAt);
+
+      items.push({
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        tier: source.tier,
+        authority: source.authority,
+        id: rawId || itemKey,
+        itemKey,
+        title,
+        url: baseArxivId ? `https://arxiv.org/abs/${baseArxivId}` : canonicalUrl,
+        externalUrl: null,
+        rawHtml,
+        rawHtmlTruncated,
+        contentText: null,
+        summary,
+        publishedAt,
+        modifiedAt,
+        authors,
+        tags,
+        attachments,
+        ...(baseArxivId
+          ? { arxivId: baseArxivId, pdfUrl: `https://arxiv.org/pdf/${baseArxivId}.pdf` }
+          : {}),
+      });
+    }
+
+    return {
+      title: feedTitle,
+      homePageUrl,
+      nextUrl,
+      authRequired: false,
+      authReason: null,
+      items,
+    };
+  }
+
+  throw new FeedScoutError(
+    `Unsupported XML feed root <${root.name}>; expected RSS <rss> or Atom <feed>.`,
+    'malformed_feed',
+    422,
+  );
+}
+
+/**
+ * PA-340: Deterministic JSON Feed 1.1 (`application/feed+json`) parser.
+ *
+ * Supports top-level `title`, `home_page_url`, `next_url` (validated `http(s)://`),
+ * `items[]`, and optional `_bridge` status metadata, plus per-item `id`, `url`,
+ * `external_url`, `title`, `content_html`, `content_text`, `summary`,
+ * `date_published`, `date_modified`, `authors[]` (and v1 `author`), `tags[]`,
+ * `attachments[]`, and optional `_bridge` item metadata (`collectionId`,
+ * `collectionName`, `itemType`, `voteupCount`, `savedAt`, `deletedUpstream`).
+ *
+ * Strictly linear and bounded for adversarial large inputs: item count capped
+ * at `MAX_FEED_JSON_ITEMS`, per-item HTML/text bounded to `maxHtmlChars`, and
+ * digest summaries bounded to `MAX_FEED_SUMMARY_CHARS` (600 chars).
+ */
+export function parseJsonFeed11(
+  rawJson: string,
+  source: VaultKnowledgeSource,
+  opts?: { baseUrl?: string; maxHtmlChars?: number },
+): ParsedFullContentFeed {
+  const baseUrl = opts?.baseUrl;
+  const maxHtmlChars = Math.max(
+    1,
+    Math.min(MAX_FEED_FULL_HTML_CHARS * 4, opts?.maxHtmlChars ?? MAX_FEED_FULL_HTML_CHARS),
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new FeedScoutError('Malformed JSON Feed 1.1 response: invalid JSON.', 'malformed_feed', 422);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new FeedScoutError(
+      'Malformed JSON Feed 1.1 response: expected a JSON object at top level.',
+      'malformed_feed',
+      422,
+    );
+  }
+
+  const doc = parsed as Record<string, unknown>;
+  if (doc.version !== undefined && typeof doc.version !== 'string') {
+    throw new FeedScoutError(
+      'Malformed JSON Feed 1.1 response: "version" must be a string.',
+      'malformed_feed',
+      422,
+    );
+  }
+  if (!Array.isArray(doc.items)) {
+    throw new FeedScoutError(
+      'Malformed JSON Feed 1.1 response: expected an "items" array.',
+      'malformed_feed',
+      422,
+    );
+  }
+
+  const title = typeof doc.title === 'string' ? cleanTitleText(doc.title) || null : null;
+  const homePageUrl = tryValidateHttpFeedUrl(doc.home_page_url, baseUrl);
+  const nextUrl = restrictNextUrlToSourceOrigin(
+    tryValidateHttpFeedUrl(doc.next_url, baseUrl),
+    source.urlOrQuery,
+  );
+
+  let authRequired = false;
+  let authReason: string | null = null;
+  if (doc._bridge && typeof doc._bridge === 'object' && !Array.isArray(doc._bridge)) {
+    const b = doc._bridge as Record<string, unknown>;
+    if (b.authRequired === true || b.state === 'auth_required') {
+      authRequired = true;
+    }
+    if (typeof b.authReason === 'string' && b.authReason.trim().length > 0) {
+      authReason = cleanTitleText(b.authReason) || null;
+    }
+  }
+
+  const items: FullContentFeedItem[] = [];
+  const rawItems = doc.items;
+  const limit = Math.min(rawItems.length, MAX_FEED_JSON_ITEMS);
+
+  for (let idx = 0; idx < limit; idx++) {
+    const rawItem = rawItems[idx];
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    const entry = rawItem as Record<string, unknown>;
+
+    const rawId =
+      typeof entry.id === 'string'
+        ? entry.id.trim()
+        : typeof entry.id === 'number' && Number.isFinite(entry.id)
+          ? String(entry.id)
+          : '';
+
+    const rawUrl = typeof entry.url === 'string' ? entry.url.trim() : '';
+    const rawExternalUrl = typeof entry.external_url === 'string' ? entry.external_url.trim() : '';
+    const canonicalUrl = rawUrl ? tryCanonicalizeFeedUrl(rawUrl, baseUrl) : null;
+    const canonicalExternalUrl = rawExternalUrl ? tryCanonicalizeFeedUrl(rawExternalUrl, baseUrl) : null;
+    // Only fall back to `id` when `url` was omitted (not when `url` held an
+    // explicit unsafe/malformed scheme like `javascript:`), and only when `id`
+    // is itself an absolute `http(s)://` URL rather than an opaque slug.
+    const canonicalIdUrl =
+      !rawUrl && /^https?:\/\//i.test(rawId) ? tryCanonicalizeFeedUrl(rawId) : null;
+    const primaryUrl = canonicalUrl ?? canonicalExternalUrl ?? canonicalIdUrl;
+    if (!primaryUrl) continue;
+
+    const rawContentHtml = typeof entry.content_html === 'string' ? entry.content_html : '';
+    const rawContentText = typeof entry.content_text === 'string' ? entry.content_text : '';
+    const rawSummary = typeof entry.summary === 'string' ? entry.summary : '';
+
+    let rawHtml: string | null = null;
+    let rawHtmlTruncated = false;
+    if (rawContentHtml.length > 0) {
+      rawHtmlTruncated = rawContentHtml.length > maxHtmlChars;
+      rawHtml = rawHtmlTruncated ? rawContentHtml.slice(0, maxHtmlChars) : rawContentHtml;
+    }
+
+    let contentText: string | null = null;
+    if (rawContentText.length > 0) {
+      contentText = rawContentText.length > maxHtmlChars ? rawContentText.slice(0, maxHtmlChars) : rawContentText;
+    }
+
+    const summarySource = rawSummary || rawContentText || rawContentHtml;
+    const summary = summarySource ? cleanHtmlToPlainText(summarySource, MAX_FEED_SUMMARY_CHARS) : '';
+
+    const rawTitle = typeof entry.title === 'string' ? entry.title : '';
+    let itemTitle = rawTitle ? cleanTitleText(rawTitle) : '';
+    if (!itemTitle && summary) {
+      itemTitle = truncateText(summary, 120);
+    }
+    if (!itemTitle) continue;
+
+    const publishedAt = normalizeIsoTimestamp(
+      typeof entry.date_published === 'string' ? entry.date_published : null,
+    );
+    const modifiedAt = normalizeIsoTimestamp(
+      typeof entry.date_modified === 'string' ? entry.date_modified : null,
+    );
+    const effectivePublishedAt = publishedAt ?? modifiedAt;
+
+    const authors: string[] = [];
+    const pushAuthor = (candidate: unknown): void => {
+      if (authors.length >= MAX_FEED_AUTHORS) return;
+      const name =
+        typeof candidate === 'string'
+          ? candidate
+          : candidate && typeof candidate === 'object' && typeof (candidate as { name?: unknown }).name === 'string'
+            ? (candidate as { name: string }).name
+            : '';
+      const cleaned = cleanTitleText(name);
+      if (cleaned && !authors.includes(cleaned)) {
+        authors.push(cleaned);
+      }
+    };
+    if (Array.isArray(entry.authors)) {
+      for (const a of entry.authors) pushAuthor(a);
+    } else if (entry.author !== undefined) {
+      pushAuthor(entry.author);
+    }
+
+    const rawTags: string[] = [];
+    if (Array.isArray(entry.tags)) {
+      for (const t of entry.tags) {
+        if (rawTags.length >= MAX_FEED_ITEM_TAGS * 2) break;
+        if (typeof t === 'string' && t.trim().length > 0) {
+          rawTags.push(t);
+        }
+      }
+    }
+    const tags = normalizeTagList(rawTags);
+
+    const attachments: FeedAttachment[] = [];
+    if (Array.isArray(entry.attachments)) {
+      for (const rawAtt of entry.attachments) {
+        if (attachments.length >= MAX_FEED_ITEM_ATTACHMENTS) break;
+        if (!rawAtt || typeof rawAtt !== 'object' || Array.isArray(rawAtt)) continue;
+        const att = rawAtt as Record<string, unknown>;
+        const attUrl = tryValidateHttpFeedUrl(att.url, baseUrl);
+        if (!attUrl) continue;
+        attachments.push({
+          url: attUrl,
+          mimeType: typeof att.mime_type === 'string' ? att.mime_type.trim().slice(0, 128) || null : null,
+          title: typeof att.title === 'string' ? cleanTitleText(att.title) || null : null,
+          sizeInBytes: parseFiniteNonNegInt(att.size_in_bytes),
+          durationInSeconds: parseFiniteNonNegNumber(att.duration_in_seconds),
+        });
+      }
+    }
+
+    let bridge: FeedBridgeMetadata | undefined;
+    if (entry._bridge && typeof entry._bridge === 'object' && !Array.isArray(entry._bridge)) {
+      const b = entry._bridge as Record<string, unknown>;
+      const parsedBridge: FeedBridgeMetadata = {};
+      if (typeof b.collectionId === 'string' && b.collectionId.trim().length > 0) {
+        parsedBridge.collectionId = b.collectionId.trim().slice(0, 200);
+      } else if (typeof b.collectionId === 'number' && Number.isFinite(b.collectionId)) {
+        parsedBridge.collectionId = String(b.collectionId);
+      }
+      if (typeof b.collectionName === 'string' && b.collectionName.trim().length > 0) {
+        parsedBridge.collectionName = truncateText(collapseWhitespace(b.collectionName), 200);
+      }
+      if (typeof b.itemType === 'string' && b.itemType.trim().length > 0) {
+        parsedBridge.itemType = collapseWhitespace(b.itemType).slice(0, 64);
+      }
+      const voteupCount = parseFiniteNonNegInt(b.voteupCount);
+      if (voteupCount !== null) {
+        parsedBridge.voteupCount = voteupCount;
+      }
+      if (typeof b.savedAt === 'string') {
+        parsedBridge.savedAt = normalizeIsoTimestamp(b.savedAt);
+      }
+      if (typeof b.deletedUpstream === 'boolean') {
+        parsedBridge.deletedUpstream = b.deletedUpstream;
+      }
+      if (Object.keys(parsedBridge).length > 0) {
+        bridge = parsedBridge;
+      }
+    }
+
+    const arxiv = parseArxivUrl(primaryUrl);
+    const baseArxivId = arxiv ? stripArxivVersion(arxiv.arxivId) : null;
+    const itemKey = normalizeItemKey(rawId, primaryUrl, itemTitle, effectivePublishedAt);
+
+    items.push({
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceKind: source.kind,
+      tier: source.tier,
+      authority: source.authority,
+      id: rawId || itemKey,
+      itemKey,
+      title: itemTitle,
+      url: baseArxivId ? `https://arxiv.org/abs/${baseArxivId}` : primaryUrl,
+      externalUrl: canonicalExternalUrl && canonicalExternalUrl !== primaryUrl ? canonicalExternalUrl : null,
+      rawHtml,
+      rawHtmlTruncated,
+      contentText,
+      summary,
+      publishedAt: effectivePublishedAt,
+      modifiedAt,
+      authors,
+      tags,
+      attachments,
+      ...(bridge ? { bridge } : {}),
+      ...(baseArxivId
+        ? { arxivId: baseArxivId, pdfUrl: `https://arxiv.org/pdf/${baseArxivId}.pdf` }
+        : {}),
+    });
+  }
+
+  return {
+    title,
+    homePageUrl,
+    nextUrl,
+    authRequired,
+    authReason,
+    items,
+  };
+}
+
+/** Converts parsed full-content items into digest `VaultFeedItem` entries (600-char summary cap). */
+export function fullContentItemsToDigestItems(
+  items: readonly FullContentFeedItem[],
+): VaultFeedItem[] {
+  return items.map((item) => ({
+    sourceId: item.sourceId,
+    sourceName: item.sourceName,
+    sourceKind: item.sourceKind,
+    tier: item.tier,
+    authority: item.authority,
+    itemKey: item.itemKey,
+    title: item.title,
+    url: item.url,
+    ...(item.arxivId ? { arxivId: item.arxivId } : {}),
+    ...(item.pdfUrl ? { pdfUrl: item.pdfUrl } : {}),
+    ...(item.authors.length > 0 ? { authors: item.authors } : {}),
+    publishedAt: item.publishedAt,
+    summary: item.summary,
+    ...(item.tags.length > 0 ? { tags: item.tags } : {}),
+    ...(item.bridge?.voteupCount !== undefined ? { score: item.bridge.voteupCount } : {}),
+  }));
+}
+
+/**
+ * PA-340: Detects whether an upstream feed response signals authentication /
+ * re-login required:
+ * - HTTP `401`
+ * - HTTP `503` (or `403`) with `X-Bridge-Auth-Required: 1` (or `true`)
+ * - HTTP `401` / `403` / `503` with JSON body `{ error: "auth_required" }`
+ *   (or `{ code: "auth_required" }` / `{ authRequired: true }`)
+ * - HTTP `2xx` carrying `X-Bridge-Auth-Required: 1` (e.g. a sidecar serving
+ *   cached items while its upstream cookie session expired) or a bare JSON
+ *   `{ error: "auth_required" }` payload without `items`.
+ */
+export function detectUpstreamAuthRequired(response: SafeFetchResponse): {
+  authRequired: boolean;
+  reason: string | null;
+} {
+  const headerVal = (response.headers['x-bridge-auth-required'] ?? '').trim().toLowerCase();
+  const hasAuthHeader = headerVal === '1' || headerVal === 'true';
+
+  const inspectSmallJsonError = (): { isAuthError: boolean; reason: string | null } => {
+    if (response.body.length === 0) return { isAuthError: false, reason: null };
+    const slice = response.body
+      .subarray(0, Math.min(response.body.length, MAX_AUTH_ERROR_JSON_BYTES))
+      .toString('utf8')
+      .trim();
+    if (!slice.startsWith('{')) return { isAuthError: false, reason: null };
+    try {
+      const parsed = JSON.parse(slice) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { isAuthError: false, reason: null };
+      }
+      const errField = typeof parsed.error === 'string' ? parsed.error.trim().toLowerCase() : '';
+      const codeField = typeof parsed.code === 'string' ? parsed.code.trim().toLowerCase() : '';
+      const isAuthError =
+        errField === 'auth_required' ||
+        codeField === 'auth_required' ||
+        parsed.authRequired === true;
+      const rawReason =
+        (typeof parsed.authReason === 'string' ? parsed.authReason : null) ??
+        (typeof parsed.reason === 'string' ? parsed.reason : null) ??
+        (typeof parsed.message === 'string' ? parsed.message : null);
+      const reason = rawReason ? cleanTitleText(rawReason) || null : null;
+      return { isAuthError, reason };
+    } catch {
+      return { isAuthError: false, reason: null };
+    }
+  };
+
+  if (response.status === 401) {
+    const jsonInfo = inspectSmallJsonError();
+    return {
+      authRequired: true,
+      reason: jsonInfo.reason ?? 'Upstream feed returned HTTP 401 (authentication required).',
+    };
+  }
+
+  if (response.status === 503 || response.status === 403) {
+    const jsonInfo = inspectSmallJsonError();
+    if (hasAuthHeader || jsonInfo.isAuthError) {
+      return {
+        authRequired: true,
+        reason:
+          jsonInfo.reason ??
+          `Upstream feed requires re-authentication (HTTP ${response.status}).`,
+      };
+    }
+    return { authRequired: false, reason: null };
+  }
+
+  if (response.status >= 200 && response.status < 300) {
+    if (hasAuthHeader) {
+      return {
+        authRequired: true,
+        reason: 'Upstream feed bridge requires re-authentication.',
+      };
+    }
+    if (response.contentType === 'application/json' || response.contentType === 'application/feed+json') {
+      const jsonInfo = inspectSmallJsonError();
+      if (jsonInfo.isAuthError) {
+        return {
+          authRequired: true,
+          reason: jsonInfo.reason ?? 'Upstream feed reported auth_required.',
+        };
+      }
+    }
+  }
+
+  return { authRequired: false, reason: null };
+}
+
 /**
  * Parses an RSS 2.0, RSS 1.0 (RDF), or Atom 1.0 XML feed into normalized
  * `VaultFeedItem` records using the XXE-safe XML parser.
@@ -953,7 +1901,7 @@ export function parseRssOrAtomFeed(
       const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
 
       const descEl =
-        findChild(itemEl, 'description') ??
+        findRssDescriptionElement(itemEl) ??
         findChildExactOrLocal(itemEl, 'content:encoded', 'encoded') ??
         findChild(itemEl, 'summary');
       const summary = descEl
@@ -1024,7 +1972,7 @@ export function parseRssOrAtomFeed(
       const pubEl = findChild(entryEl, 'published') ?? findChild(entryEl, 'updated');
       const publishedAt = normalizeIsoTimestamp(pubEl?.directText);
 
-      const summaryEl = findChild(entryEl, 'summary') ?? findChild(entryEl, 'content');
+      const summaryEl = findChild(entryEl, 'summary') ?? findBodyContentElement(entryEl);
       const summary = summaryEl
         ? cleanHtmlToPlainText(
             elementTextRecursive(summaryEl, MAX_SUMMARY_CLEAN_INPUT_CHARS),
@@ -1397,6 +2345,7 @@ function extractPointsFilterFromNumericFilters(nf: string): number | null {
   return null;
 }
 
+
 /**
  * Parses an HN `urlOrQuery` into an Algolia Search URL and minimum points
  * threshold in linear time (token-based, zero backtracking regexes). Supports:
@@ -1666,23 +2615,84 @@ export class NotesFeedScoutService {
   private readonly db: Db;
   private readonly docWorkspaces: DocWorkspaceService;
   private readonly notesVaultConfig: NotesVaultConfigService;
+  private readonly feedSecrets?: NotesFeedSecretStore;
+  private readonly trustedOrigins: ReadonlySet<string>;
   private readonly logger?: NotesFeedScoutServiceOptions['logger'];
   private readonly now: () => number;
   private readonly safeFetchImpl: (url: string, opts?: SafeFetchOptions) => Promise<SafeFetchResponse>;
   private readonly dnsLookup?: SafeFetchDnsLookup;
   private readonly fetchTimeoutMs: number;
+  private readonly fullContentMaxBytes: number;
   private readonly maxConcurrency: number;
 
   constructor(opts: NotesFeedScoutServiceOptions) {
     this.db = opts.db;
     this.docWorkspaces = opts.docWorkspaces;
     this.notesVaultConfig = opts.notesVaultConfig;
+    this.feedSecrets = opts.feedSecrets;
+    const normalizedOrigins = new Set<string>();
+    if (opts.trustedOrigins) {
+      for (const origin of opts.trustedOrigins) {
+        normalizedOrigins.add(normalizeTrustedOrigin(origin));
+      }
+    }
+    this.trustedOrigins = normalizedOrigins;
     this.logger = opts.logger;
     this.now = opts.now ?? (() => Date.now());
     this.safeFetchImpl = opts.safeFetchImpl ?? safeFetch;
     this.dnsLookup = opts.dnsLookup;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FEED_SCOUT_TIMEOUT_MS;
+    this.fullContentMaxBytes = Math.max(
+      1,
+      Math.floor(opts.fullContentMaxBytes ?? FULL_CONTENT_FEED_MAX_BYTES),
+    );
     this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? DEFAULT_FEED_SCOUT_CONCURRENCY);
+  }
+
+  /**
+   * Scopes `trustedOrigins` strictly to the current source's own exact origin
+   * when that origin is in `POCKETAGENT_TRUSTED_FEED_ORIGINS`. Untrusted public
+   * feeds receive `undefined` so a redirect from an untrusted feed can NEVER
+   * pivot into a private trusted sidecar origin (nor can trusted bridge A pivot
+   * into trusted bridge B).
+   */
+  private trustedOriginsForSource(source: VaultKnowledgeSource): ReadonlySet<string> | undefined {
+    if (this.trustedOrigins.size === 0) return undefined;
+    if (source.kind !== 'rss' && source.kind !== 'json_feed') return undefined;
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
+    if (!sourceOrigin || !this.trustedOrigins.has(sourceOrigin)) return undefined;
+    return new Set([sourceOrigin]);
+  }
+
+  /**
+   * Resolves optional encrypted, origin-bound bearer auth for `(vaultId, source.id)`.
+   * Only attaches `Authorization: Bearer ...` when `targetUrl`'s exact origin
+   * matches BOTH the token's stored `bound_origin` (captured at `PUT` time) AND
+   * `source.urlOrQuery`'s origin. Fails closed on `feeds/test` URL overrides,
+   * edited/synced `vault.json` URL origin changes, and cross-origin pagination.
+   */
+  private buildSourceAuthHeader(
+    vaultId: string,
+    source: VaultKnowledgeSource,
+    targetUrl: string,
+  ): Record<string, string> {
+    if (!this.feedSecrets) return {};
+    if (source.kind !== 'rss' && source.kind !== 'json_feed') return {};
+
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
+    const targetOrigin = extractValidFeedOrigin(targetUrl);
+    if (!sourceOrigin || !targetOrigin || targetOrigin !== sourceOrigin) {
+      return {};
+    }
+
+    const resolved = this.feedSecrets.resolveAuthTokenForOrigin(vaultId, source.id, targetOrigin);
+    if (resolved.status === 'none' || resolved.status === 'origin_mismatch') {
+      return {};
+    }
+    if (resolved.status === 'unavailable') {
+      throw new FeedScoutError(resolved.message, 'fetch_failed', 409);
+    }
+    return { authorization: `Bearer ${resolved.token}` };
   }
 
   private assertNotesVault(vaultId: string): void {
@@ -1757,20 +2767,24 @@ export class NotesFeedScoutService {
   }
 
   private async fetchSingleSource(
+    vaultId: string,
     source: VaultKnowledgeSource,
     opts: { maxResultsToRequest: number; sinceCutoffMs: number | null },
-  ): Promise<VaultFeedItem[]> {
+  ): Promise<{ items: VaultFeedItem[]; authRequired: boolean; authReason: string | null }> {
     const acceptHeader =
       source.kind === 'rss' || source.kind === 'arxiv'
         ? 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1'
-        : 'application/json, */*;q=0.1';
+        : source.kind === 'json_feed'
+          ? 'application/feed+json, application/json;q=0.9, */*;q=0.1'
+          : 'application/json, */*;q=0.1';
 
     let targetUrl: string;
     let hfFilterKeyword: string | null = null;
     let hnMinPoints: number | null = null;
 
     switch (source.kind) {
-      case 'rss': {
+      case 'rss':
+      case 'json_feed': {
         targetUrl = source.urlOrQuery;
         break;
       }
@@ -1794,15 +2808,29 @@ export class NotesFeedScoutService {
       }
     }
 
+    const authHeaders = this.buildSourceAuthHeader(vaultId, source, targetUrl);
+    const scopedTrustedOrigins = this.trustedOriginsForSource(source);
+
     const response = await this.safeFetchImpl(targetUrl, {
       method: 'GET',
       timeoutMs: this.fetchTimeoutMs,
       maxBytes: DEFAULT_SAFE_FETCH_MAX_BYTES,
-      headers: { accept: acceptHeader },
+      headers: { accept: acceptHeader, ...authHeaders },
+      ...(scopedTrustedOrigins ? { trustedOrigins: scopedTrustedOrigins } : {}),
       ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
     });
 
+    const authCheck = detectUpstreamAuthRequired(response);
+
     if (response.status < 200 || response.status >= 300) {
+      if (authCheck.authRequired) {
+        throw new FeedScoutError(
+          authCheck.reason ??
+            `Upstream feed requires authentication (HTTP ${response.status}).`,
+          'auth_required',
+          401,
+        );
+      }
       throw new FeedScoutError(
         `Upstream feed returned HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}.`,
         'fetch_failed',
@@ -1812,11 +2840,43 @@ export class NotesFeedScoutService {
 
     const bodyText = response.body.toString('utf8');
     let parsedItems: VaultFeedItem[];
+    let authRequired = authCheck.authRequired;
+    let authReason = authCheck.reason;
 
     switch (source.kind) {
       case 'rss':
         parsedItems = parseRssOrAtomFeed(bodyText, source, response.finalUrl || targetUrl);
         break;
+      case 'json_feed': {
+        if (authCheck.authRequired) {
+          // A bare `{ "error": "auth_required" }` 200 payload has no `items` array;
+          // surface it as auth_required rather than a malformed-feed crash.
+          try {
+            const parsed = parseJsonFeed11(bodyText, source, {
+              baseUrl: response.finalUrl || targetUrl,
+            });
+            parsedItems = fullContentItemsToDigestItems(parsed.items);
+            authRequired = true;
+            authReason = parsed.authReason ?? authReason;
+          } catch {
+            throw new FeedScoutError(
+              authReason ?? 'Upstream feed requires re-authentication.',
+              'auth_required',
+              401,
+            );
+          }
+        } else {
+          const parsed = parseJsonFeed11(bodyText, source, {
+            baseUrl: response.finalUrl || targetUrl,
+          });
+          parsedItems = fullContentItemsToDigestItems(parsed.items);
+          if (parsed.authRequired) {
+            authRequired = true;
+            authReason = parsed.authReason ?? authReason ?? 'Upstream feed bridge requires re-authentication.';
+          }
+        }
+        break;
+      }
       case 'hf_papers':
         parsedItems = parseHfDailyPapersJson(bodyText, source, hfFilterKeyword);
         break;
@@ -1837,7 +2897,248 @@ export class NotesFeedScoutService {
       });
     }
 
-    return parsedItems;
+    return { items: parsedItems, authRequired, authReason };
+  }
+
+  /**
+   * PA-340: Full-content paginated feed fetch for Phase 2's import pipeline.
+   *
+   * Supports JSON Feed 1.1 (`content_html`, `next_url`, tags, attachments,
+   * `_bridge` metadata) and RSS 2.0 / Atom (`<content:encoded>` / `<content>`,
+   * RFC 5005 `<link rel="next">`), returning bounded `rawHtml` per item and
+   * pagination cursor `nextUrl`. Never mutates `note_feed_seen` and never
+   * throws on upstream `auth_required` or per-source fetch errors.
+   */
+  async fetchFullContentSource(
+    vaultId: string,
+    sourceOrId: string | VaultKnowledgeSource,
+    opts: FetchFullContentFeedOptions = {},
+  ): Promise<FetchFullContentFeedResult> {
+    this.assertNotesVault(vaultId);
+
+    let source: VaultKnowledgeSource;
+    if (typeof sourceOrId === 'string') {
+      const vaultCfg = this.notesVaultConfig.getConfig(vaultId);
+      const knowledge = normalizeVaultKnowledgeConfig(vaultCfg.config.knowledge);
+      const found = knowledge.sources.find((s) => s.id === sourceOrId);
+      if (!found) {
+        throw new FeedScoutError(
+          `Source "${sourceOrId}" is not configured in vault.json knowledge.sources.`,
+          'invalid_source',
+          404,
+        );
+      }
+      source = found;
+    } else {
+      source = sourceOrId;
+    }
+
+    const adminUrl = source.adminUrl ?? null;
+
+    if (source.kind !== 'json_feed' && source.kind !== 'rss') {
+      return {
+        ok: false,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        finalUrl: null,
+        feedTitle: null,
+        homePageUrl: null,
+        nextUrl: null,
+        items: [],
+        authRequired: false,
+        authReason: null,
+        adminUrl,
+        error: `Full-content feed reading is only supported for "json_feed" and "rss" sources (got "${source.kind}").`,
+      };
+    }
+
+    const sourceOrigin = extractValidFeedOrigin(source.urlOrQuery);
+    let targetUrl = source.urlOrQuery;
+    if (opts.pageUrl !== undefined) {
+      const validatedPageUrl = tryValidateHttpFeedUrl(opts.pageUrl, source.urlOrQuery);
+      if (!validatedPageUrl) {
+        return {
+          ok: false,
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceKind: source.kind,
+          finalUrl: null,
+          feedTitle: null,
+          homePageUrl: null,
+          nextUrl: null,
+          items: [],
+          authRequired: false,
+          authReason: null,
+          adminUrl,
+          error: 'Invalid pagination pageUrl; must be a valid http:// or https:// URL without embedded credentials.',
+        };
+      }
+      const pageOrigin = extractValidFeedOrigin(validatedPageUrl);
+      if (!sourceOrigin || !pageOrigin || pageOrigin !== sourceOrigin) {
+        return {
+          ok: false,
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceKind: source.kind,
+          finalUrl: null,
+          feedTitle: null,
+          homePageUrl: null,
+          nextUrl: null,
+          items: [],
+          authRequired: false,
+          authReason: null,
+          adminUrl,
+          error: 'Refusing cross-origin pagination URL; pageUrl must match the source origin.',
+        };
+      }
+      targetUrl = validatedPageUrl;
+    }
+
+    const acceptHeader =
+      source.kind === 'json_feed'
+        ? 'application/feed+json, application/json;q=0.9, */*;q=0.1'
+        : 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1';
+
+    const effectiveMaxBytes =
+      opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.min(this.fullContentMaxBytes, Math.floor(opts.maxBytes))
+        : this.fullContentMaxBytes;
+
+    try {
+      const authHeaders = this.buildSourceAuthHeader(vaultId, source, targetUrl);
+      const scopedTrustedOrigins = this.trustedOriginsForSource(source);
+      const response = await this.safeFetchImpl(targetUrl, {
+        method: 'GET',
+        timeoutMs: this.fetchTimeoutMs,
+        maxBytes: effectiveMaxBytes,
+        headers: { accept: acceptHeader, ...authHeaders },
+        ...(scopedTrustedOrigins ? { trustedOrigins: scopedTrustedOrigins } : {}),
+        ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
+      });
+
+      const authCheck = detectUpstreamAuthRequired(response);
+
+      if (response.status < 200 || response.status >= 300) {
+        if (authCheck.authRequired) {
+          return {
+            ok: false,
+            sourceId: source.id,
+            sourceName: source.name,
+            sourceKind: source.kind,
+            finalUrl: response.finalUrl || targetUrl,
+            feedTitle: null,
+            homePageUrl: null,
+            nextUrl: null,
+            items: [],
+            authRequired: true,
+            authReason: authCheck.reason,
+            adminUrl,
+            error:
+              authCheck.reason ??
+              `Upstream feed requires authentication (HTTP ${response.status}).`,
+          };
+        }
+        return {
+          ok: false,
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceKind: source.kind,
+          finalUrl: response.finalUrl || targetUrl,
+          feedTitle: null,
+          homePageUrl: null,
+          nextUrl: null,
+          items: [],
+          authRequired: false,
+          authReason: null,
+          adminUrl,
+          error: `Upstream feed returned HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}.`,
+        };
+      }
+
+      const bodyText = response.body.toString('utf8');
+      const baseUrl = response.finalUrl || targetUrl;
+      let parsed: ParsedFullContentFeed;
+
+      if (source.kind === 'json_feed') {
+        try {
+          parsed = parseJsonFeed11(bodyText, source, {
+            baseUrl,
+            maxHtmlChars: opts.maxHtmlChars,
+          });
+        } catch (parseErr) {
+          if (authCheck.authRequired) {
+            return {
+              ok: false,
+              sourceId: source.id,
+              sourceName: source.name,
+              sourceKind: source.kind,
+              finalUrl: baseUrl,
+              feedTitle: null,
+              homePageUrl: null,
+              nextUrl: null,
+              items: [],
+              authRequired: true,
+              authReason: authCheck.reason,
+              adminUrl,
+              error: authCheck.reason ?? 'Upstream feed requires re-authentication.',
+            };
+          }
+          throw parseErr;
+        }
+      } else {
+        parsed = parseRssOrAtomFullContent(bodyText, source, {
+          baseUrl,
+          maxHtmlChars: opts.maxHtmlChars,
+        });
+      }
+
+      let items = parsed.items;
+      if (opts.sinceCutoffMs !== undefined && opts.sinceCutoffMs !== null) {
+        const cutoff = opts.sinceCutoffMs;
+        items = items.filter((item) => {
+          if (!item.publishedAt) return true;
+          const ts = Date.parse(item.publishedAt);
+          return !Number.isFinite(ts) || ts >= cutoff;
+        });
+      }
+
+      const authRequired = authCheck.authRequired || parsed.authRequired;
+      const authReason = parsed.authReason ?? authCheck.reason;
+
+      return {
+        ok: true,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        finalUrl: baseUrl,
+        feedTitle: parsed.title,
+        homePageUrl: parsed.homePageUrl,
+        nextUrl: parsed.nextUrl,
+        items,
+        authRequired,
+        authReason,
+        adminUrl,
+        error: null,
+      };
+    } catch (err) {
+      const isAuthErr = err instanceof FeedScoutError && err.code === 'auth_required';
+      return {
+        ok: false,
+        sourceId: source.id,
+        sourceName: source.name,
+        sourceKind: source.kind,
+        finalUrl: null,
+        feedTitle: null,
+        homePageUrl: null,
+        nextUrl: null,
+        items: [],
+        authRequired: isAuthErr,
+        authReason: isAuthErr ? formatSafeErrorMessage(err) : null,
+        adminUrl,
+        error: formatSafeErrorMessage(err),
+      };
+    }
   }
 
   /**
@@ -1931,16 +3232,30 @@ export class NotesFeedScoutService {
     const fetchedResults = await mapWithConcurrency(
       orderedSources,
       this.maxConcurrency,
-      async (source): Promise<{ source: VaultKnowledgeSource; items: VaultFeedItem[] } | { source: VaultKnowledgeSource; error: string }> => {
+      async (
+        source,
+      ): Promise<
+        | { source: VaultKnowledgeSource; items: VaultFeedItem[]; authRequired: boolean; authReason: string | null }
+        | { source: VaultKnowledgeSource; error: string; authRequired: boolean }
+      > => {
         try {
           const requestCount = Math.min(50, Math.max(source.maxItemsPerFetch * 2, source.maxItemsPerFetch));
-          const items = await this.fetchSingleSource(source, {
+          const fetched = await this.fetchSingleSource(vaultId, source, {
             maxResultsToRequest: requestCount,
             sinceCutoffMs,
           });
-          return { source, items };
+          return {
+            source,
+            items: fetched.items,
+            authRequired: fetched.authRequired,
+            authReason: fetched.authReason,
+          };
         } catch (err) {
-          return { source, error: formatSafeErrorMessage(err) };
+          return {
+            source,
+            error: formatSafeErrorMessage(err),
+            authRequired: err instanceof FeedScoutError && err.code === 'auth_required',
+          };
         }
       },
     );
@@ -1957,11 +3272,27 @@ export class NotesFeedScoutService {
           sourceName: outcome.source.name,
           sourceKind: outcome.source.kind,
           error: outcome.error,
+          ...(outcome.authRequired
+            ? {
+                authRequired: true,
+                ...(outcome.source.adminUrl ? { adminUrl: outcome.source.adminUrl } : {}),
+              }
+            : {}),
         });
         continue;
       }
 
-      const { source, items } = outcome;
+      const { source, items, authRequired, authReason } = outcome;
+      if (authRequired) {
+        errors.push({
+          sourceId: source.id,
+          sourceName: source.name,
+          sourceKind: source.kind,
+          error: authReason ?? 'Upstream feed bridge requires re-authentication.',
+          authRequired: true,
+          ...(source.adminUrl ? { adminUrl: source.adminUrl } : {}),
+        });
+      }
       const persistedKeys = seenKeysBySource.get(source.id);
       let batchKeys = batchSeenKeysBySource.get(source.id);
       if (!batchKeys) {
@@ -2107,10 +3438,11 @@ export class NotesFeedScoutService {
       authority: req.source.authority ?? defaultAuthority,
       maxItemsPerFetch: previewLimit,
       enabled: req.source.enabled,
+      ...(req.source.adminUrl ? { adminUrl: req.source.adminUrl } : {}),
     };
 
     try {
-      const items = await this.fetchSingleSource(normalizedSource, {
+      const fetched = await this.fetchSingleSource(vaultId, normalizedSource, {
         maxResultsToRequest: previewLimit,
         sinceCutoffMs,
       });
@@ -2119,10 +3451,17 @@ export class NotesFeedScoutService {
         vaultId,
         fetchedAt,
         source: normalizedSource,
-        items: items.slice(0, previewLimit),
-        error: null,
+        items: fetched.items.slice(0, previewLimit),
+        error: fetched.authRequired ? (fetched.authReason ?? 'Upstream feed requires re-authentication.') : null,
+        ...(fetched.authRequired
+          ? {
+              authRequired: true,
+              ...(normalizedSource.adminUrl ? { adminUrl: normalizedSource.adminUrl } : {}),
+            }
+          : {}),
       };
     } catch (err) {
+      const isAuthErr = err instanceof FeedScoutError && err.code === 'auth_required';
       return {
         ok: false,
         vaultId,
@@ -2130,6 +3469,12 @@ export class NotesFeedScoutService {
         source: normalizedSource,
         items: [],
         error: formatSafeErrorMessage(err),
+        ...(isAuthErr
+          ? {
+              authRequired: true,
+              ...(normalizedSource.adminUrl ? { adminUrl: normalizedSource.adminUrl } : {}),
+            }
+          : {}),
       };
     }
   }

@@ -1,0 +1,466 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { chromium, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
+import type { BridgeLogger } from './config.js';
+
+export interface ScreencastFrame {
+  data: string; // base64 JPEG
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+export interface InteractiveBrowserSession {
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  getPage(): Page;
+  getCurrentUrl(): string;
+  navigate(url: string): Promise<string>;
+  reload(): Promise<void>;
+  goBack(): Promise<void>;
+  tap(x: number, y: number): Promise<void>;
+  scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
+  typeText(text: string): Promise<void>;
+  pressKey(key: string): Promise<void>;
+  startScreencast(onFrame: (frame: ScreencastFrame) => void): Promise<() => Promise<void>>;
+  captureScreenshot(): Promise<ScreencastFrame>;
+}
+
+export interface ManagedBrowserInstance extends InteractiveBrowserSession {
+  /**
+   * Opens an isolated auxiliary tab in the same persistent BrowserContext so
+   * background sync/discovery never shares or navigates away from the `/auth`
+   * interactive screencast tab, while sharing authenticated cookies.
+   */
+  openSyncPage(): Promise<Page>;
+  /** Shuts down Chromium cleanly via CDP `Browser.close` so cookies flush to disk. */
+  closeGracefully(): Promise<void>;
+  isClosed(): boolean;
+}
+
+export type BrowserLauncher = (profileDir: string) => Promise<ManagedBrowserInstance>;
+
+const DEFAULT_VIEWPORT = { width: 412, height: 820 };
+const FRAME_MIN_INTERVAL_MS = 120;
+const CLOSE_GRACE_MS = 5000;
+const CHROME_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36';
+
+const ALLOWED_SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number }> = {
+  Enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
+  Backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  Tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+};
+
+/**
+ * Only allow interactive `/auth` navigation to Zhihu domains so the login UI
+ * cannot be abused as an open SSRF browser proxy.
+ */
+export function isAllowedZhihuInteractiveUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === 'zhihu.com' || host.endsWith('.zhihu.com');
+}
+
+function buildChromiumLaunchArgs(sandbox: boolean): string[] {
+  return [
+    '--disable-blink-features=AutomationControlled',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--password-store=basic',
+    '--disable-dev-shm-usage',
+    ...(sandbox ? [] : ['--no-sandbox']),
+  ];
+}
+
+class PlaywrightManagedBrowser implements ManagedBrowserInstance {
+  readonly viewportWidth = DEFAULT_VIEWPORT.width;
+  readonly viewportHeight = DEFAULT_VIEWPORT.height;
+  private closed = false;
+  private cdp: CDPSession | null = null;
+  private screencastListeners = new Set<(frame: ScreencastFrame) => void>();
+  private screencastActive = false;
+  private lastFrameAt = 0;
+
+  constructor(
+    private readonly context: BrowserContext,
+    private readonly page: Page,
+  ) {
+    context.once('close', () => {
+      this.closed = true;
+      this.screencastActive = false;
+      this.screencastListeners.clear();
+    });
+  }
+
+  getPage(): Page {
+    return this.page;
+  }
+
+  async openSyncPage(): Promise<Page> {
+    if (this.closed) {
+      throw new Error('Browser session is closed.');
+    }
+    return this.context.newPage();
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  private async ensureCdp(): Promise<CDPSession> {
+    if (this.closed) {
+      throw new Error('Browser session is closed.');
+    }
+    if (!this.cdp) {
+      this.cdp = await this.context.newCDPSession(this.page);
+      this.cdp.on('Page.screencastFrame', (evt) => {
+        const sessionId = evt.sessionId;
+        // Ack immediately so Chromium keeps emitting fresh frames on interaction.
+        void this.cdp?.send('Page.screencastFrameAck', { sessionId }).catch(() => undefined);
+        const now = Date.now();
+        if (now - this.lastFrameAt < FRAME_MIN_INTERVAL_MS) {
+          return;
+        }
+        this.lastFrameAt = now;
+        const frame: ScreencastFrame = {
+          data: evt.data,
+          width: evt.metadata?.deviceWidth ?? this.viewportWidth,
+          height: evt.metadata?.deviceHeight ?? this.viewportHeight,
+          timestamp: now,
+        };
+        for (const listener of this.screencastListeners) {
+          try {
+            listener(frame);
+          } catch {
+            // listener failure must not break screencast loop
+          }
+        }
+      });
+    }
+    return this.cdp;
+  }
+
+  getCurrentUrl(): string {
+    return this.page.url() || 'about:blank';
+  }
+
+  async navigate(url: string): Promise<string> {
+    if (!isAllowedZhihuInteractiveUrl(url)) {
+      throw new Error('Navigation is restricted to https://*.zhihu.com URLs.');
+    }
+    await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    return this.page.url();
+  }
+
+  async reload(): Promise<void> {
+    await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+  }
+
+  async goBack(): Promise<void> {
+    await this.page.goBack({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => undefined);
+  }
+
+  async tap(x: number, y: number): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
+    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: clampedX,
+      y: clampedY,
+      button: 'none',
+      clickCount: 0,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: clampedX,
+      y: clampedY,
+      button: 'left',
+      clickCount: 1,
+    });
+  }
+
+  async scroll(x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
+    const cdp = await this.ensureCdp();
+    const clampedX = Math.max(0, Math.min(this.viewportWidth, Math.round(x)));
+    const clampedY = Math.max(0, Math.min(this.viewportHeight, Math.round(y)));
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: clampedX,
+      y: clampedY,
+      deltaX: Math.max(-2000, Math.min(2000, Math.round(deltaX))),
+      deltaY: Math.max(-2000, Math.min(2000, Math.round(deltaY))),
+    });
+  }
+
+  async typeText(text: string): Promise<void> {
+    if (!text) return;
+    const bounded = text.slice(0, 512);
+    const cdp = await this.ensureCdp();
+    await cdp.send('Input.insertText', { text: bounded });
+  }
+
+  async pressKey(key: string): Promise<void> {
+    const spec = ALLOWED_SPECIAL_KEYS[key];
+    if (!spec) return;
+    const cdp = await this.ensureCdp();
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+      nativeVirtualKeyCode: spec.keyCode,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+      nativeVirtualKeyCode: spec.keyCode,
+    });
+  }
+
+  async startScreencast(onFrame: (frame: ScreencastFrame) => void): Promise<() => Promise<void>> {
+    const cdp = await this.ensureCdp();
+    this.screencastListeners.add(onFrame);
+    if (!this.screencastActive) {
+      this.screencastActive = true;
+      await cdp.send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: 65,
+        maxWidth: this.viewportWidth * 2,
+        maxHeight: this.viewportHeight * 2,
+        everyNthFrame: 1,
+      });
+    }
+    return async () => {
+      this.screencastListeners.delete(onFrame);
+      if (this.screencastListeners.size === 0 && this.screencastActive && !this.closed) {
+        this.screencastActive = false;
+        await this.cdp?.send('Page.stopScreencast').catch(() => undefined);
+      }
+    };
+  }
+
+  async captureScreenshot(): Promise<ScreencastFrame> {
+    const cdp = await this.ensureCdp();
+    const res = await cdp.send('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 70,
+    });
+    return {
+      data: res.data,
+      width: this.viewportWidth,
+      height: this.viewportHeight,
+      timestamp: Date.now(),
+    };
+  }
+
+  async closeGracefully(): Promise<void> {
+    if (this.closed) return;
+    const closePromise = new Promise<void>((resolve) => {
+      this.context.once('close', () => resolve());
+    });
+    try {
+      const cdp = await this.ensureCdp();
+      if (this.screencastActive) {
+        this.screencastActive = false;
+        await cdp.send('Page.stopScreencast').catch(() => undefined);
+      }
+      // Explicitly invoke CDP Browser.close so Chromium flushes cookies & SQLite
+      // session state cleanly to the persistent 0700 profile directory.
+      await cdp.send('Browser.close');
+    } catch {
+      // Fall back to Playwright context.close below.
+    }
+
+    const timedOut = await Promise.race([
+      closePromise.then(() => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), CLOSE_GRACE_MS)),
+    ]);
+
+    if (timedOut && !this.closed) {
+      await this.context.close().catch(() => undefined);
+    }
+    this.closed = true;
+  }
+}
+
+export async function launchPlaywrightBrowser(profileDir: string): Promise<ManagedBrowserInstance> {
+  // Ensure profile directory exists with strict 0700 permissions (never chown).
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(profileDir, 0o700);
+  } catch {
+    // Best-effort chmod if filesystem supports POSIX modes.
+  }
+
+  const launchOnce = async (sandbox: boolean): Promise<BrowserContext> =>
+    chromium.launchPersistentContext(profileDir, {
+      headless: true,
+      viewport: DEFAULT_VIEWPORT,
+      userAgent: CHROME_USER_AGENT,
+      deviceScaleFactor: 2,
+      locale: 'zh-CN',
+      ignoreDefaultArgs: ['--enable-automation'],
+      args: buildChromiumLaunchArgs(sandbox),
+    });
+
+  let context: BrowserContext;
+  try {
+    context = await launchOnce(true);
+  } catch {
+    // Containers without unprivileged user namespaces require --no-sandbox.
+    context = await launchOnce(false);
+  }
+
+  const existingPages = context.pages();
+  const page = existingPages[0] ?? (await context.newPage());
+  return new PlaywrightManagedBrowser(context, page);
+}
+
+export interface BrowserManagerOptions {
+  dataDir: string;
+  idleMs: number;
+  logger?: BridgeLogger;
+  launcher?: BrowserLauncher;
+}
+
+/**
+ * On-demand Chromium lifecycle manager.
+ *
+ * Chromium is only launched while a sync run or an authenticated `/auth` live
+ * viewer holds a lease, and is shut down cleanly via CDP `Browser.close` after
+ * `idleMs` once all leases are released.
+ */
+export class BridgeBrowserManager {
+  private readonly profileDir: string;
+  private readonly launcher: BrowserLauncher;
+  private instance: ManagedBrowserInstance | null = null;
+  private starting: Promise<ManagedBrowserInstance> | null = null;
+  private activeLeases = 0;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private shuttingDown = false;
+
+  constructor(private readonly opts: BrowserManagerOptions) {
+    this.profileDir = path.join(opts.dataDir, 'chromium-profile');
+    this.launcher = opts.launcher ?? launchPlaywrightBrowser;
+  }
+
+  get profilePath(): string {
+    return this.profileDir;
+  }
+
+  isRunning(): boolean {
+    return this.instance !== null && !this.instance.isClosed();
+  }
+
+  getActiveLeaseCount(): number {
+    return this.activeLeases;
+  }
+
+  async acquireLease(): Promise<{ browser: ManagedBrowserInstance; release: () => void }> {
+    if (this.shuttingDown) {
+      throw new Error('Bridge is shutting down.');
+    }
+    this.clearIdleTimer();
+    this.activeLeases += 1;
+    let browser: ManagedBrowserInstance;
+    try {
+      browser = await this.ensureInstance();
+    } catch (err) {
+      this.activeLeases = Math.max(0, this.activeLeases - 1);
+      this.scheduleIdleShutdownIfUnused();
+      throw err;
+    }
+
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      this.activeLeases = Math.max(0, this.activeLeases - 1);
+      this.scheduleIdleShutdownIfUnused();
+    };
+    return { browser, release };
+  }
+
+  private async ensureInstance(): Promise<ManagedBrowserInstance> {
+    if (this.instance && !this.instance.isClosed()) {
+      return this.instance;
+    }
+    if (this.starting) {
+      return this.starting;
+    }
+    this.opts.logger?.info('Launching on-demand Chromium');
+    this.starting = this.launcher(this.profileDir)
+      .then((inst) => {
+        this.instance = inst;
+        return inst;
+      })
+      .finally(() => {
+        this.starting = null;
+      });
+    return this.starting;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleShutdownIfUnused(): void {
+    if (this.activeLeases > 0 || !this.isRunning()) return;
+    this.clearIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.activeLeases === 0) {
+        void this.closeBrowser();
+      }
+    }, this.opts.idleMs);
+    this.idleTimer.unref();
+  }
+
+  async closeBrowser(): Promise<void> {
+    this.clearIdleTimer();
+    if (this.starting) {
+      try {
+        await this.starting;
+      } catch {
+        // ignore startup failure
+      }
+    }
+    const current = this.instance;
+    this.instance = null;
+    if (current && !current.isClosed()) {
+      this.opts.logger?.info('Closing idle Chromium via Browser.close');
+      await current.closeGracefully();
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    await this.closeBrowser();
+  }
+}

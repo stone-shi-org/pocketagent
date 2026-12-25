@@ -33,7 +33,8 @@ pnpm demo:attachments-ui  # PA-136/137: scratch server + fake LLM; files attache
 pnpm demo:fleet           # PA-134/169/171: two real backends + a real Hub + fake LLM and push service; real Chrome
 pnpm demo:browser-view    # PA-178: scratch server + fake LLM + a local login site; the viewer in real Chrome, a real shared Chromium
 pnpm demo:notes-ui        # PA-194: scratch server + fixture vault; CodeMirror 6 live preview, wikilink navigation, image paste, phone fallback
-pnpm demo:knowledge-ui    # PA-332 (Epic PA-326): in-process scratch backend + stub HTTP server + fake LLM + bound Hub; opt-in Knowledge Hub (4 tabs), Vault Settings Wiki & Learning + live feed tester + Cron shortcuts, Quick Capture blog/arXiv clip, Study dock/sheet mastery update, wiki prerequisite bridge, worktree lint diff review, Hub /h/<id>/... proxy, desktop + phone — real Chrome
+pnpm demo:knowledge-ui    # PA-332 (Epic PA-326): in-process scratch backend + stub HTTP server + fake LLM + bound Hub; opt-in Knowledge Hub (5 tabs), Vault Settings Wiki & Learning + live feed tester + Cron shortcuts, Quick Capture blog/arXiv clip, Study dock/sheet mastery update, wiki prerequisite bridge, worktree lint diff review, Hub /h/<id>/... proxy, desktop + phone — real Chrome
+pnpm demo:knowledge-import # PA-345 (Epic PA-339): in-process scratch backend (`POCKETAGENT_TRUSTED_FEED_ORIGINS`) + stub JSON Feed 1.1 / WebP `/media/` sidecar + fake LLM + bound Hub; Vault Settings `json_feed` + write-only Bearer token + `adminUrl` + collection routing, paginated backfill + `auth_required` Re-authenticate banner + resume, `Import JSON…` push, inline `+ New Category`, LLM `Auto-Classify Pending`, bulk triage, batch materialize (local WebP image + GitHub `index.md` catalog + single scoped git commit + `Ingest in AI Chat`), Hub `/h/<id>/...` routing across desktop, phone & iPad viewports — real Chrome
 pnpm demo:annotations-ui  # PA-282..PA-286: scratch server + fixture vault + fake LLM; Read-mode annotations, Live/Source CodeMirror 6 decorations + live mapping + batch write-back + byte-identical no-op, match-all, inline cards, Annotations dock/sheet, outside-edit re-anchor, rename, Ask AI → Annotate, agent create_note_annotation approval, CDP pen (`pointerType: 'pen'`) swipe-to-highlight + diagram markup + PNG Ask AI attachment + sketch card + page ink + Live "✎ ink" widgets + phone narrow-viewport chip/modal, context-aware Fast AI TranslatePopover (Read/Live/Phone + unconfigured error), unanchored re-attach, invalid sidecar banner, desktop + phone (plain textarea)
 pnpm demo:notes-capture-ui  # PA-195: scratch server + bare git remote + Obsidian clone + stub live-stt; phone & desktop quick capture — real Chrome
 pnpm demo:notes-hub       # PA-196: two real backends + a real Hub; fleet_search_notes (full + narrowed tokens), Hub Notes search UI, killed-host error — real Chrome
@@ -179,6 +180,22 @@ and `#` tag autocomplete, Obsidian shortcuts including `Ctrl+O` Quick Switcher, 
 navigation inside Live Preview, image paste landing in `.obsidian/app.json`'s `Assets/` folder and
 rendering inline, and byte-identical open/edit/undo/save); phone checks that the desktop-only gate
 keeps the Notes 1 plain `<textarea>` with no CodeMirror mounted.
+
+`pnpm demo:knowledge-import` covers PA-345 (Epic PA-339)'s acceptance criteria in real Chrome across
+desktop (`1440×900`), phone (`iPhone 13`, `390×844`), and iPad (`820×1180` portrait / `1180×820`
+landscape) viewports against an in-process scratch backend configured with
+`POCKETAGENT_TRUSTED_FEED_ORIGINS`, a local stub JSON Feed 1.1 + authenticated WebP `/media/`
+sidecar, a fake OpenAI-compatible LLM, and a bound scratch Hub (`import01`): Vault Settings
+`json_feed` source + `adminUrl` + write-only encrypted Bearer token (verified absent from
+`vault.json` and DOM, showing only `"Saved"` + Replace/Clear) and per-collection routing (`Casual
+Memes` → `skip`); Knowledge Hub **Imports** tab paginated backfill with mid-backfill `503` +
+`X-Bridge-Auth-Required: 1` warning banner + `"Re-authenticate →"` link, cursor-preserving resume
+after simulated re-auth, local JSON Feed upload (`Import JSON…`), inline `+ New Category` persisted
+straight to `vault.json`, batched LLM `Auto-Classify Pending`, `Approve High-Confidence (>= 0.8)` +
+one-tap category chips, batch materialization with live progress bar landing content-addressed WebP
+bytes under `Assets/imports/`, enriched `resources/github-repos/index.md` catalog, single scoped git
+commit, post-import `"Ingest in AI Chat"` for `raw/` items, and Hub `/h/import01/...` proxy routing
+with zero horizontal overflow.
 
 `pnpm demo:notes-capture-ui` covers PA-195's acceptance criteria in real Chrome at phone (`iPhone 13`)
 and desktop (`1440×900`) viewports against a scratch backend, a real bare git remote with a simulated

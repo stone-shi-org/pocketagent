@@ -1,0 +1,367 @@
+/**
+ * Mobile-friendly authenticated `/auth` admin & Zhihu interactive sign-in UI.
+ *
+ * Unauthenticated responses render ONLY a bare token form with zero private data.
+ * Authenticated responses render the screencast login controls, collection picker,
+ * and Backfill / Sync Now / Resume buttons.
+ */
+
+export function renderLoginHtml(errorMessage?: string): string {
+  const errHtml = errorMessage
+    ? `<p class="err" role="alert">${errorMessage.replace(/[<>&"]/g, '')}</p>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Zhihu Bridge Sign In</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #f4f6f9; color: #1a1f2c; padding: 16px; }
+  .card { width: 100%; max-width: 380px; background: #fff; border: 1px solid #d9e0ea; border-radius: 14px; padding: 24px; box-sizing: border-box; box-shadow: 0 2px 12px rgba(0,0,0,.05); }
+  h1 { margin: 0 0 8px; font-size: 1.2rem; }
+  p { margin: 0 0 16px; color: #526075; font-size: .92rem; line-height: 1.4; }
+  label { display: block; font-weight: 600; font-size: .88rem; margin-bottom: 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 12px; border: 1px solid #c5cedb; border-radius: 10px; font-size: 16px; margin-bottom: 14px; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; background: #0f62fe; color: #fff; font-weight: 600; font-size: 16px; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  .err { color: #b42318; background: #fef3f2; border: 1px solid #fecdca; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>Zhihu Bridge Admin</h1>
+    <p>Enter your admin token to manage Zhihu sign-in, collections, and sync.</p>
+    ${errHtml}
+    <form id="loginForm" method="post" action="/auth/login">
+      <label for="token">Admin Token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required autofocus placeholder="ZHIHU_BRIDGE_ADMIN_TOKEN">
+      <button type="submit">Sign In</button>
+    </form>
+  </main>
+  <script>
+    document.getElementById('loginForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = ev.target.querySelector('button');
+      const token = document.getElementById('token').value;
+      btn.disabled = true;
+      try {
+        const res = await fetch('/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (res.ok) {
+          location.replace('/auth');
+        } else {
+          alert('Invalid admin token');
+          btn.disabled = false;
+        }
+      } catch {
+        alert('Connection failed');
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+export function renderAdminAppHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Zhihu Bridge</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f4f6f9; color: #172030; padding: 12px; padding-bottom: 40px; }
+  .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .card { background: #fff; border: 1px solid #d9e0ea; border-radius: 14px; padding: 14px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 1.15rem; }
+  h2 { margin: 0 0 10px; font-size: 1rem; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: .82rem; font-weight: 600; background: #e8eef7; color: #243b53; }
+  .pill.auth_required { background: #fef3f2; color: #b42318; border: 1px solid #fecdca; }
+  .pill.syncing { background: #eff8ff; color: #175cd3; border: 1px solid #b2ddff; }
+  .pill.idle { background: #ecfdf3; color: #027a48; border: 1px solid #abefc6; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { padding: 9px 12px; border: 1px solid #c5cedb; border-radius: 9px; background: #fff; color: #172030; font-weight: 600; font-size: 14px; cursor: pointer; }
+  button.primary { background: #0f62fe; color: #fff; border-color: #0f62fe; }
+  button.danger { background: #fff; color: #b42318; border-color: #fecdca; }
+  button:disabled { opacity: .55; }
+  .meta { font-size: .85rem; color: #526075; margin-top: 6px; }
+  .stage { position: relative; width: 100%; max-width: 412px; margin: 10px auto 0; background: #101828; border-radius: 12px; overflow: hidden; border: 1px solid #cfd7e3; touch-action: none; min-height: 220px; display: flex; align-items: center; justify-content: center; }
+  .stage img { width: 100%; height: auto; display: block; user-select: none; -webkit-user-drag: none; }
+  .stage .placeholder { color: #98a2b3; font-size: .9rem; padding: 24px; text-align: center; }
+  .input-bar { display: flex; gap: 6px; margin-top: 10px; }
+  .input-bar input { flex: 1; padding: 10px; border: 1px solid #c5cedb; border-radius: 9px; font-size: 16px; }
+  .coll-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .coll-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border: 1px solid #e4e9f1; border-radius: 10px; }
+  .coll-item input { width: 18px; height: 18px; margin-top: 2px; }
+  .coll-title { font-weight: 600; font-size: .95rem; }
+  .coll-sub { font-size: .82rem; color: #526075; }
+  .url-readout { font-family: ui-monospace, monospace; font-size: .78rem; color: #475467; word-break: break-all; margin-top: 6px; }
+  #toast { font-size: .85rem; color: #175cd3; min-height: 1.2em; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="card">
+      <header>
+        <div>
+          <h1>Zhihu Bridge</h1>
+          <div class="meta" id="summaryMeta">Loading status…</div>
+        </div>
+        <div class="row">
+          <span class="pill" id="statePill">…</span>
+          <button class="danger" id="logoutBtn" type="button">Sign Out</button>
+        </div>
+      </header>
+      <div class="row" style="margin-top: 12px;">
+        <button class="primary" id="resumeBtn" type="button">Resume</button>
+        <button id="syncNowBtn" type="button">Sync Now</button>
+        <button id="backfillBtn" type="button">Start Backfill</button>
+        <button id="refreshCollsBtn" type="button">Refresh Collections</button>
+      </div>
+      <div id="toast" style="margin-top: 8px;"></div>
+    </section>
+
+    <section class="card">
+      <h2>Zhihu Sign-In &amp; Verification (Live Browser)</h2>
+      <div class="row">
+        <button class="primary" id="openSigninBtn" type="button">Open Zhihu Sign-In</button>
+        <button id="openMineBtn" type="button">Open Collections</button>
+        <button id="reloadBtn" type="button">Reload</button>
+        <button id="backBtn" type="button">Back</button>
+        <button class="danger" id="closeBrowserBtn" type="button">Close Browser</button>
+      </div>
+      <div class="url-readout" id="browserUrl">Browser idle (starts on demand)</div>
+      <div class="stage" id="stage">
+        <div class="placeholder" id="stagePlaceholder">Tap "Open Zhihu Sign-In" to start Chromium on demand.</div>
+        <img id="screenImg" alt="Live Zhihu browser" style="display:none;">
+      </div>
+      <div class="input-bar">
+        <input id="typeInput" type="text" placeholder="Type phone, SMS code, or text…" autocomplete="off">
+        <button class="primary" id="sendTextBtn" type="button">Send</button>
+      </div>
+      <div class="row" style="margin-top: 8px;">
+        <button id="keyEnterBtn" type="button">Enter</button>
+        <button id="keyBackspaceBtn" type="button">Backspace</button>
+        <button id="scrollUpBtn" type="button">Scroll Up</button>
+        <button id="scrollDownBtn" type="button">Scroll Down</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <header>
+        <h2>Collections (收藏夹)</h2>
+        <div class="row">
+          <button id="selectAllBtn" type="button">Select All</button>
+          <button class="primary" id="saveSelBtn" type="button">Save Selection</button>
+        </div>
+      </header>
+      <div class="coll-list" id="collList">
+        <div class="meta">No collections discovered yet. Sign in above, then tap Refresh Collections.</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const statePill = document.getElementById('statePill');
+    const summaryMeta = document.getElementById('summaryMeta');
+    const toast = document.getElementById('toast');
+    const collList = document.getElementById('collList');
+    const screenImg = document.getElementById('screenImg');
+    const stagePlaceholder = document.getElementById('stagePlaceholder');
+    const browserUrl = document.getElementById('browserUrl');
+    const typeInput = document.getElementById('typeInput');
+
+    let ws = null;
+    let viewportW = 412;
+    let viewportH = 820;
+
+    function setToast(msg) {
+      toast.textContent = msg || '';
+    }
+
+    async function api(path, opts) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      if (res.status === 401) {
+        location.replace('/auth');
+        throw new Error('unauthorized');
+      }
+      return res;
+    }
+
+    function renderCollections(collections) {
+      if (!collections || collections.length === 0) {
+        collList.innerHTML = '<div class="meta">No collections discovered yet.</div>';
+        return;
+      }
+      collList.innerHTML = '';
+      for (const c of collections) {
+        const label = document.createElement('label');
+        label.className = 'coll-item';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = c.id;
+        cb.checked = Boolean(c.selected);
+        const info = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'coll-title';
+        title.textContent = c.title;
+        const sub = document.createElement('div');
+        sub.className = 'coll-sub';
+        sub.textContent =
+          (c.isPublic ? 'Public' : 'Private') +
+          ' · cached ' + c.cachedCount +
+          (c.upstreamCount ? ' / ' + c.upstreamCount : '') +
+          (c.backfillCompleted ? ' · backfilled' : ' · cursor ' + c.backfillNextOffset);
+        info.appendChild(title);
+        info.appendChild(sub);
+        label.appendChild(cb);
+        label.appendChild(info);
+        collList.appendChild(label);
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await api('/auth/api/status');
+        const data = await res.json();
+        statePill.textContent = data.state + (data.authReason ? ' (' + data.authReason + ')' : '');
+        statePill.className = 'pill ' + data.state;
+        summaryMeta.textContent =
+          data.totalItems + ' items cached' +
+          (data.lastSyncAt ? ' · last sync ' + new Date(data.lastSyncAt).toLocaleString() : ' · not yet synced');
+        renderCollections(data.collections);
+      } catch {}
+    }
+
+    function connectWs(initialUrl) {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        if (initialUrl) ws.send(JSON.stringify({ type: 'navigate', url: initialUrl }));
+        return;
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(proto + '//' + location.host + '/auth/ws');
+      ws.onopen = () => {
+        setToast('Live browser connected.');
+        if (initialUrl) ws.send(JSON.stringify({ type: 'navigate', url: initialUrl }));
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'frame') {
+            viewportW = msg.width || 412;
+            viewportH = msg.height || 820;
+            screenImg.src = 'data:image/jpeg;base64,' + msg.data;
+            screenImg.style.display = 'block';
+            stagePlaceholder.style.display = 'none';
+          } else if (msg.type === 'url') {
+            browserUrl.textContent = msg.url || '';
+          } else if (msg.type === 'error') {
+            setToast(msg.message || 'Browser error');
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        ws = null;
+        browserUrl.textContent = 'Live view disconnected (browser closes automatically when idle)';
+      };
+    }
+
+    function sendWs(payload) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        setToast('Start the live browser first.');
+        return;
+      }
+      ws.send(JSON.stringify(payload));
+    }
+
+    screenImg.addEventListener('click', (ev) => {
+      const rect = screenImg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = ((ev.clientX - rect.left) / rect.width) * viewportW;
+      const y = ((ev.clientY - rect.top) / rect.height) * viewportH;
+      sendWs({ type: 'tap', x, y });
+    });
+
+    document.getElementById('openSigninBtn').addEventListener('click', () => {
+      connectWs('https://www.zhihu.com/signin');
+    });
+    document.getElementById('openMineBtn').addEventListener('click', () => {
+      connectWs('https://www.zhihu.com/collections/mine');
+    });
+    document.getElementById('reloadBtn').addEventListener('click', () => sendWs({ type: 'reload' }));
+    document.getElementById('backBtn').addEventListener('click', () => sendWs({ type: 'back' }));
+    document.getElementById('closeBrowserBtn').addEventListener('click', async () => {
+      if (ws) ws.close();
+      await api('/auth/api/browser/stop', { method: 'POST', body: '{}' });
+      screenImg.style.display = 'none';
+      stagePlaceholder.style.display = 'block';
+      browserUrl.textContent = 'Browser closed cleanly.';
+      setToast('Chromium shut down via Browser.close.');
+    });
+
+    document.getElementById('sendTextBtn').addEventListener('click', () => {
+      const text = typeInput.value;
+      if (!text) return;
+      sendWs({ type: 'type', text });
+      typeInput.value = '';
+    });
+    document.getElementById('keyEnterBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Enter' }));
+    document.getElementById('keyBackspaceBtn').addEventListener('click', () => sendWs({ type: 'key', key: 'Backspace' }));
+    document.getElementById('scrollUpBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: 200, y: 400, deltaX: 0, deltaY: -360 }));
+    document.getElementById('scrollDownBtn').addEventListener('click', () => sendWs({ type: 'scroll', x: 200, y: 400, deltaX: 0, deltaY: 360 }));
+
+    document.getElementById('resumeBtn').addEventListener('click', async () => {
+      setToast('Resuming sync…');
+      await api('/auth/api/sync/resume', { method: 'POST', body: '{}' });
+      refreshStatus();
+    });
+    document.getElementById('syncNowBtn').addEventListener('click', async () => {
+      setToast('Starting incremental sync…');
+      await api('/auth/api/sync/incremental', { method: 'POST', body: '{}' });
+      refreshStatus();
+    });
+    document.getElementById('backfillBtn').addEventListener('click', async () => {
+      setToast('Starting backfill…');
+      await api('/auth/api/sync/backfill', { method: 'POST', body: '{}' });
+      refreshStatus();
+    });
+    document.getElementById('refreshCollsBtn').addEventListener('click', async () => {
+      setToast('Refreshing collections from Zhihu…');
+      const res = await api('/auth/api/collections/refresh', { method: 'POST', body: '{}' });
+      const body = await res.json().catch(() => ({}));
+      setToast(res.ok ? 'Collections refreshed.' : (body.error || 'Refresh failed'));
+      refreshStatus();
+    });
+    document.getElementById('selectAllBtn').addEventListener('click', () => {
+      collList.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = true; });
+    });
+    document.getElementById('saveSelBtn').addEventListener('click', async () => {
+      const ids = Array.from(collList.querySelectorAll('input[type="checkbox"]:checked')).map((cb) => cb.value);
+      await api('/auth/api/collections/selection', { method: 'PUT', body: JSON.stringify({ collectionIds: ids }) });
+      setToast('Selection saved.');
+      refreshStatus();
+    });
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
+      if (ws) ws.close();
+      await fetch('/auth/logout', { method: 'POST' });
+      location.replace('/auth');
+    });
+
+    refreshStatus();
+    setInterval(refreshStatus, 5000);
+  </script>
+</body>
+</html>`;
+}

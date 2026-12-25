@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  DEFAULT_VAULT_KNOWLEDGE_CATEGORIES,
   DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH,
+  IMPORT_CATEGORY_SKIP,
+  IMPORT_COLLECTION_ROUTING_AUTO,
+  MAX_VAULT_KNOWLEDGE_CATEGORIES,
+  MAX_VAULT_KNOWLEDGE_COLLECTION_NAME_CHARS,
   MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH,
-  normalizeVaultKnowledgeConfig,
   VAULT_KNOWLEDGE_FOLDER_KEYS,
   VAULT_KNOWLEDGE_MAX_STALE_DAYS,
   VAULT_KNOWLEDGE_MIN_STALE_DAYS,
   VAULT_KNOWLEDGE_SOURCE_ID_RE,
+  isUnsafeConfigKey,
+  normalizeVaultKnowledgeConfig,
+  stripVaultKnowledgeSourceRuntimeFields,
+  validateKnowledgeSourceAdminUrl,
   validateKnowledgeSourceUrlOrQuery,
   validateVaultKnowledgeFolderPath,
   type CronJob,
@@ -14,6 +22,9 @@ import {
   type NoteVaultInfo,
   type TestVaultFeedResponse,
   type VaultConfigResponse,
+  type VaultFeedSourcesResponse,
+  type VaultKnowledgeCategoryNoteType,
+  type VaultKnowledgeCollectionRouting,
   type VaultKnowledgeFolders,
   type VaultKnowledgeSource,
   type VaultKnowledgeSourceAuthority,
@@ -23,6 +34,13 @@ import {
 import { ApiError } from '../api/client.js';
 import { hashForCurrentHost } from '../hooks/useHashRoute.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
+import {
+  EMPTY_CATEGORY_DRAFT,
+  isSafeHttpUrl,
+  slugifyCategoryId,
+  validateCategoryDraft,
+  type CategoryDraft,
+} from '../notes/import-triage-helpers.js';
 import { emitVaultConfigChanged } from '../notes/vault-sidebar-bus.js';
 import { Icon } from './Icon.js';
 
@@ -37,6 +55,8 @@ export interface VaultKnowledgeSettingsSectionProps {
   initialCronJobs?: readonly CronJob[];
   /** Optional initial feed test preview result (for deterministic SSR/unit tests). */
   initialFeedTestResult?: TestVaultFeedResponse | null;
+  /** Optional initial feed sources + encryption status snapshot (tests / SSR). */
+  initialFeedSources?: VaultFeedSourcesResponse | null;
 }
 
 interface SourceDraft {
@@ -48,6 +68,7 @@ interface SourceDraft {
   authority: VaultKnowledgeSourceAuthority;
   maxItemsPerFetch: number;
   enabled: boolean;
+  adminUrl: string;
 }
 
 const EMPTY_SOURCE_DRAFT: SourceDraft = {
@@ -59,6 +80,7 @@ const EMPTY_SOURCE_DRAFT: SourceDraft = {
   authority: 'primary',
   maxItemsPerFetch: DEFAULT_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH,
   enabled: true,
+  adminUrl: '',
 };
 
 const FOLDER_LABELS: Readonly<Record<keyof VaultKnowledgeFolders, { label: string; hint: string }>> = {
@@ -74,10 +96,19 @@ const SOURCE_KIND_META: Record<
   { label: string; placeholder: string }
 > = {
   rss: { label: 'RSS / Atom', placeholder: 'https://example.com/feed.xml' },
+  json_feed: { label: 'JSON Feed 1.1', placeholder: 'http://zhihu-bridge:8090/feeds/all.json' },
   hf_papers: { label: 'HF Daily Papers', placeholder: 'daily' },
   arxiv: { label: 'arXiv Query', placeholder: 'cat:cs.LG OR cat:cs.CL' },
   hn: { label: 'Hacker News', placeholder: 'LLM OR inference OR transformer' },
 };
+
+const CATEGORY_NOTE_TYPE_LABELS: Record<VaultKnowledgeCategoryNoteType, string> = {
+  raw: 'raw',
+  resource: 'resource',
+  reading: 'reading',
+};
+
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
 
 function slugifySourceId(name: string): string {
   const slug = name
@@ -88,11 +119,18 @@ function slugifySourceId(name: string): string {
   return slug || 'source-1';
 }
 
+function supportsBearerAuth(kind: VaultKnowledgeSourceKind): boolean {
+  return kind === 'json_feed' || kind === 'rss';
+}
+
 /**
- * PA-332 (Notes Knowledge Studio, Phase 6): `Wiki & Learning` section hosted
- * inside `VaultSettingsView`. Persists opt-in `knowledge` configuration to
- * `.pocketagent-notes/vault.json`, runs idempotent starter scaffolding, edits
- * and live-tests feed sources, and manages vault-attached Cron jobs.
+ * PA-332 / PA-345 (Notes Knowledge Studio & Knowledge Import): `Wiki & Learning`
+ * section hosted inside `VaultSettingsView`. Persists opt-in `knowledge` config
+ * to `.pocketagent-notes/vault.json`, manages write-only encrypted feed bearer
+ * tokens via SQLite secret endpoints (never writing secrets to `vault.json`),
+ * manages import categories and per-collection default category routing, runs
+ * idempotent starter scaffolding, live-tests feed sources, and manages
+ * vault-attached Cron jobs.
  */
 export function VaultKnowledgeSettingsSection({
   vault,
@@ -103,6 +141,7 @@ export function VaultKnowledgeSettingsSection({
   onApiError,
   initialCronJobs,
   initialFeedTestResult = null,
+  initialFeedSources,
 }: VaultKnowledgeSettingsSectionProps): JSX.Element {
   const api = useHostApi();
   const hostId = useHostEndpoint().id;
@@ -120,13 +159,52 @@ export function VaultKnowledgeSettingsSection({
   const [foldersDraft, setFoldersDraft] = useState<VaultKnowledgeFolders>(normalized.folders);
   const [staleDaysDraft, setStaleDaysDraft] = useState<string>(String(normalized.staleDays));
 
+  // Feed Sources CRUD + write-only bearer token state
   const [editingSourceIndex, setEditingSourceIndex] = useState<number | 'new' | null>(null);
   const [sourceDraft, setSourceDraft] = useState<SourceDraft>(EMPTY_SOURCE_DRAFT);
   const [idManuallyEdited, setIdManuallyEdited] = useState(false);
+  const [tokenInput, setTokenInput] = useState<string>('');
+  const [replacingToken, setReplacingToken] = useState<boolean>(false);
+  const [encryptionAvailable, setEncryptionAvailable] = useState<boolean>(
+    initialFeedSources?.encryptionAvailable ?? true,
+  );
+  const [secretStatusBySourceId, setSecretStatusBySourceId] = useState<Record<string, boolean>>(
+    () => {
+      const map: Record<string, boolean> = {};
+      for (const s of initialFeedSources?.sources ?? normalized.sources) {
+        map[s.id] = Boolean(s.hasAuthToken);
+      }
+      return map;
+    },
+  );
+  const [tokenOriginMismatchBySourceId, setTokenOriginMismatchBySourceId] = useState<
+    Record<string, boolean>
+  >(() => {
+    const map: Record<string, boolean> = {};
+    for (const s of initialFeedSources?.sources ?? normalized.sources) {
+      if (s.tokenOriginMismatch !== undefined) {
+        map[s.id] = Boolean(s.tokenOriginMismatch);
+      }
+    }
+    return map;
+  });
 
   const [testingSourceKey, setTestingSourceKey] = useState<string | null>(null);
   const [feedTestResult, setFeedTestResult] = useState<TestVaultFeedResponse | null>(
     initialFeedTestResult,
+  );
+
+  // Import Categories CRUD & reorder state
+  const [editingCategoryIndex, setEditingCategoryIndex] = useState<number | 'new' | null>(null);
+  const [categoryDraft, setCategoryDraft] = useState<CategoryDraft>(EMPTY_CATEGORY_DRAFT);
+  const [categoryIdEdited, setCategoryIdEdited] = useState<boolean>(false);
+  const [categoryFolderEdited, setCategoryFolderEdited] = useState<boolean>(false);
+
+  // Collection -> Category routing editor state
+  const [routeSourceId, setRouteSourceId] = useState<string>('*');
+  const [routeCollectionName, setRouteCollectionName] = useState<string>('');
+  const [routeTargetCategory, setRouteTargetCategory] = useState<string>(
+    () => normalized.categories[0]?.id ?? IMPORT_CATEGORY_SKIP,
   );
 
   const [cronJobs, setCronJobs] = useState<CronJob[]>(() =>
@@ -150,6 +228,68 @@ export function VaultKnowledgeSettingsSection({
     normalized.folders.labs,
     normalized.staleDays,
   ]);
+
+  useEffect(() => {
+    setSecretStatusBySourceId((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const src of normalized.sources) {
+        if (src.hasAuthToken !== undefined && next[src.id] !== src.hasAuthToken) {
+          next[src.id] = src.hasAuthToken;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setTokenOriginMismatchBySourceId((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const src of normalized.sources) {
+        if (
+          src.tokenOriginMismatch !== undefined &&
+          next[src.id] !== src.tokenOriginMismatch
+        ) {
+          next[src.id] = src.tokenOriginMismatch;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [normalized.sources]);
+
+  useEffect(() => {
+    if (
+      routeTargetCategory !== IMPORT_CATEGORY_SKIP &&
+      routeTargetCategory !== IMPORT_COLLECTION_ROUTING_AUTO &&
+      !normalized.categories.some((c) => c.id === routeTargetCategory) &&
+      normalized.categories.length > 0
+    ) {
+      setRouteTargetCategory(normalized.categories[0]!.id);
+    }
+  }, [routeTargetCategory, normalized.categories]);
+
+  const loadFeedSourcesMeta = useCallback(async (): Promise<void> => {
+    if (typeof api.listVaultFeedSources !== 'function') return;
+    try {
+      const res = await api.listVaultFeedSources(vaultId);
+      setEncryptionAvailable(res.encryptionAvailable);
+      const nextMap: Record<string, boolean> = {};
+      const nextMismatchMap: Record<string, boolean> = {};
+      for (const src of res.sources) {
+        nextMap[src.id] = src.hasAuthToken;
+        nextMismatchMap[src.id] = Boolean(src.tokenOriginMismatch);
+      }
+      setSecretStatusBySourceId(nextMap);
+      setTokenOriginMismatchBySourceId(nextMismatchMap);
+    } catch {
+      // Non-fatal: vaultConfig already populates basic hasAuthToken summaries.
+    }
+  }, [api, vaultId]);
+
+  useEffect(() => {
+    if (initialFeedSources !== undefined) return;
+    void loadFeedSourcesMeta();
+  }, [loadFeedSourcesMeta, refreshNonce, initialFeedSources]);
 
   const loadAttachedCronJobs = useCallback(async (): Promise<void> => {
     setLoadingCron(true);
@@ -271,6 +411,8 @@ export function VaultKnowledgeSettingsSection({
     setEditingSourceIndex('new');
     setSourceDraft(EMPTY_SOURCE_DRAFT);
     setIdManuallyEdited(false);
+    setTokenInput('');
+    setReplacingToken(false);
     setFeedTestResult(null);
     setError(null);
   };
@@ -279,8 +421,20 @@ export function VaultKnowledgeSettingsSection({
     const existing = normalized.sources[index];
     if (!existing) return;
     setEditingSourceIndex(index);
-    setSourceDraft({ ...existing });
+    setSourceDraft({
+      id: existing.id,
+      name: existing.name,
+      kind: existing.kind,
+      urlOrQuery: existing.urlOrQuery,
+      tier: existing.tier,
+      authority: existing.authority,
+      maxItemsPerFetch: existing.maxItemsPerFetch,
+      enabled: existing.enabled,
+      adminUrl: existing.adminUrl ?? '',
+    });
     setIdManuallyEdited(true);
+    setTokenInput('');
+    setReplacingToken(false);
     setFeedTestResult(null);
     setError(null);
   };
@@ -305,6 +459,14 @@ export function VaultKnowledgeSettingsSection({
     }
     const urlCheck = validateKnowledgeSourceUrlOrQuery(draft.kind, draft.urlOrQuery);
     if (!urlCheck.ok) return { ok: false, error: urlCheck.error };
+
+    let validatedAdminUrl: string | undefined;
+    if (draft.adminUrl.trim()) {
+      const adminCheck = validateKnowledgeSourceAdminUrl(draft.adminUrl);
+      if (!adminCheck.ok) return { ok: false, error: adminCheck.error };
+      validatedAdminUrl = adminCheck.value;
+    }
+
     const maxItems = Math.max(
       1,
       Math.min(
@@ -323,6 +485,7 @@ export function VaultKnowledgeSettingsSection({
         authority: draft.authority,
         maxItemsPerFetch: maxItems,
         enabled: draft.enabled,
+        ...(validatedAdminUrl ? { adminUrl: validatedAdminUrl } : {}),
       },
     };
   };
@@ -334,26 +497,102 @@ export function VaultKnowledgeSettingsSection({
       setError(validated.error);
       return;
     }
-    const nextSources = [...normalized.sources];
+    const nextSources = normalized.sources.map((s) => stripVaultKnowledgeSourceRuntimeFields(s));
     if (excludeIdx !== null) {
       nextSources[excludeIdx] = validated.source;
     } else {
       nextSources.push(validated.source);
     }
+
+    const trimmedToken = supportsBearerAuth(validated.source.kind) ? tokenInput.trim() : '';
     const updated = await patchKnowledge(
       'saveSource',
       { sources: nextSources },
-      `Saved feed source "${validated.source.name}".`,
+      trimmedToken ? undefined : `Saved feed source "${validated.source.name}".`,
     );
-    if (updated) {
-      setEditingSourceIndex(null);
-      setSourceDraft(EMPTY_SOURCE_DRAFT);
+    if (!updated) return;
+
+    if (trimmedToken) {
+      setBusyKey('saveSourceSecret');
+      setError(null);
+      try {
+        await api.setVaultFeedSourceSecret(vaultId, validated.source.id, { token: trimmedToken });
+        setSecretStatusBySourceId((prev) => ({ ...prev, [validated.source.id]: true }));
+        setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [validated.source.id]: false }));
+        setTokenInput('');
+        setReplacingToken(false);
+        setNotice(`Saved feed source "${validated.source.name}" and encrypted bearer token.`);
+        if (typeof api.getVaultConfig === 'function') {
+          const fresh = await api.getVaultConfig(vaultId).catch(() => null);
+          if (fresh) onVaultConfigUpdated?.(fresh);
+        }
+      } catch (err) {
+        onApiError(err);
+        setError(
+          err instanceof ApiError
+            ? `Source saved, but bearer token failed: ${err.message}`
+            : 'Source saved, but bearer token could not be stored.',
+        );
+        setBusyKey(null);
+        return;
+      } finally {
+        setBusyKey(null);
+      }
+    } else if (initialFeedSources === undefined) {
+      // URL/origin may have changed on a source with an existing secret; refresh mismatch flags.
+      void loadFeedSourcesMeta();
+    }
+
+    setEditingSourceIndex(null);
+    setSourceDraft(EMPTY_SOURCE_DRAFT);
+    setTokenInput('');
+    setReplacingToken(false);
+  };
+
+  const handleSaveSecretOnly = async (sourceId: string): Promise<void> => {
+    const trimmed = tokenInput.trim();
+    if (!trimmed || busyKey !== null) return;
+    setBusyKey(`secret:set:${sourceId}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.setVaultFeedSourceSecret(vaultId, sourceId, { token: trimmed });
+      setSecretStatusBySourceId((prev) => ({ ...prev, [sourceId]: true }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [sourceId]: false }));
+      setTokenInput('');
+      setReplacingToken(false);
+      setNotice(`Saved encrypted bearer token for "${sourceId}".`);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not save bearer token.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleClearSecret = async (sourceId: string): Promise<void> => {
+    if (busyKey !== null) return;
+    setBusyKey(`secret:clear:${sourceId}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.deleteVaultFeedSourceSecret(vaultId, sourceId);
+      setSecretStatusBySourceId((prev) => ({ ...prev, [sourceId]: false }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [sourceId]: false }));
+      setTokenInput('');
+      setReplacingToken(false);
+      setNotice(`Cleared bearer token for "${sourceId}".`);
+    } catch (err) {
+      onApiError(err);
+      setError(err instanceof ApiError ? err.message : 'Could not clear bearer token.');
+    } finally {
+      setBusyKey(null);
     }
   };
 
   const handleToggleSourceEnabled = async (index: number): Promise<void> => {
     const nextSources = normalized.sources.map((src, idx) =>
-      idx === index ? { ...src, enabled: !src.enabled } : src,
+      stripVaultKnowledgeSourceRuntimeFields(idx === index ? { ...src, enabled: !src.enabled } : src),
     );
     await patchKnowledge(`toggleSource:${index}`, { sources: nextSources });
   };
@@ -361,15 +600,24 @@ export function VaultKnowledgeSettingsSection({
   const handleDeleteSource = async (index: number): Promise<void> => {
     const removed = normalized.sources[index];
     if (!removed) return;
-    const nextSources = normalized.sources.filter((_, idx) => idx !== index);
+    const nextSources = normalized.sources
+      .filter((_, idx) => idx !== index)
+      .map((s) => stripVaultKnowledgeSourceRuntimeFields(s));
     if (editingSourceIndex === index) {
       setEditingSourceIndex(null);
+      setTokenInput('');
+      setReplacingToken(false);
     }
-    await patchKnowledge(
+    const updated = await patchKnowledge(
       `deleteSource:${index}`,
       { sources: nextSources },
       `Removed feed source "${removed.name}".`,
     );
+    if (updated && secretStatusBySourceId[removed.id] && typeof api.deleteVaultFeedSourceSecret === 'function') {
+      void api.deleteVaultFeedSourceSecret(vaultId, removed.id).catch(() => {});
+      setSecretStatusBySourceId((prev) => ({ ...prev, [removed.id]: false }));
+      setTokenOriginMismatchBySourceId((prev) => ({ ...prev, [removed.id]: false }));
+    }
   };
 
   const handleTestSource = async (
@@ -383,6 +631,7 @@ export function VaultKnowledgeSettingsSection({
       authority: VaultKnowledgeSourceAuthority;
       maxItemsPerFetch: number;
       enabled: boolean;
+      adminUrl?: string;
     },
   ): Promise<void> => {
     if (testingSourceKey !== null) return;
@@ -390,6 +639,15 @@ export function VaultKnowledgeSettingsSection({
     if (!urlCheck.ok) {
       setError(urlCheck.error);
       return;
+    }
+    let validatedAdminUrl: string | undefined;
+    if (candidate.adminUrl?.trim()) {
+      const adminCheck = validateKnowledgeSourceAdminUrl(candidate.adminUrl);
+      if (!adminCheck.ok) {
+        setError(adminCheck.error);
+        return;
+      }
+      validatedAdminUrl = adminCheck.value;
     }
     setTestingSourceKey(key);
     setError(null);
@@ -412,6 +670,7 @@ export function VaultKnowledgeSettingsSection({
             Math.min(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH, candidate.maxItemsPerFetch || 5),
           ),
           enabled: candidate.enabled,
+          ...(validatedAdminUrl ? { adminUrl: validatedAdminUrl } : {}),
         },
       });
       setFeedTestResult(res);
@@ -421,6 +680,147 @@ export function VaultKnowledgeSettingsSection({
     } finally {
       setTestingSourceKey(null);
     }
+  };
+
+  // ---- Import Categories CRUD & Reorder ----
+  const openNewCategoryEditor = (): void => {
+    setEditingCategoryIndex('new');
+    setCategoryDraft({ ...EMPTY_CATEGORY_DRAFT, folder: 'resources/custom' });
+    setCategoryIdEdited(false);
+    setCategoryFolderEdited(false);
+    setError(null);
+  };
+
+  const openEditCategoryEditor = (index: number): void => {
+    const existing = normalized.categories[index];
+    if (!existing) return;
+    setEditingCategoryIndex(index);
+    setCategoryDraft({ ...existing });
+    setCategoryIdEdited(true);
+    setCategoryFolderEdited(true);
+    setError(null);
+  };
+
+  const handleSaveCategoryDraft = async (): Promise<void> => {
+    const excludeIdx = typeof editingCategoryIndex === 'number' ? editingCategoryIndex : null;
+    if (excludeIdx === null && normalized.categories.length >= MAX_VAULT_KNOWLEDGE_CATEGORIES) {
+      setError(`Maximum of ${MAX_VAULT_KNOWLEDGE_CATEGORIES} import categories allowed.`);
+      return;
+    }
+    const validated = validateCategoryDraft(categoryDraft, normalized.categories, excludeIdx);
+    if (!validated.ok) {
+      setError(validated.error);
+      return;
+    }
+    const nextCategories = [...normalized.categories];
+    if (excludeIdx !== null) {
+      nextCategories[excludeIdx] = validated.category;
+    } else {
+      nextCategories.push(validated.category);
+    }
+    const updated = await patchKnowledge(
+      'saveCategory',
+      { categories: nextCategories },
+      `Saved import category "${validated.category.label}".`,
+    );
+    if (updated) {
+      setEditingCategoryIndex(null);
+      setCategoryDraft(EMPTY_CATEGORY_DRAFT);
+    }
+  };
+
+  const handleMoveCategory = async (index: number, delta: -1 | 1): Promise<void> => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= normalized.categories.length) return;
+    const nextCategories = [...normalized.categories];
+    const [moved] = nextCategories.splice(index, 1);
+    if (!moved) return;
+    nextCategories.splice(targetIdx, 0, moved);
+    await patchKnowledge(`reorderCategory:${index}`, { categories: nextCategories });
+  };
+
+  const handleDeleteCategory = async (index: number): Promise<void> => {
+    const removed = normalized.categories[index];
+    if (!removed) return;
+    const nextCategories = normalized.categories.filter((_, idx) => idx !== index);
+    if (editingCategoryIndex === index) {
+      setEditingCategoryIndex(null);
+    }
+    await patchKnowledge(
+      `deleteCategory:${index}`,
+      { categories: nextCategories },
+      `Removed import category "${removed.label}".`,
+    );
+  };
+
+  const handleRestoreDefaultCategories = async (): Promise<void> => {
+    await patchKnowledge(
+      'restoreCategories',
+      { categories: DEFAULT_VAULT_KNOWLEDGE_CATEGORIES.map((c) => ({ ...c })) },
+      'Restored default import categories.',
+    );
+  };
+
+  // ---- Per-Collection Default Category Routing ----
+  const collectionRouteEntries = useMemo(() => {
+    const rows: Array<{ sourceId: string; collectionName: string; target: string }> = [];
+    for (const [srcId, routes] of Object.entries(normalized.collectionRouting)) {
+      for (const [colName, target] of Object.entries(routes)) {
+        rows.push({ sourceId: srcId, collectionName: colName, target });
+      }
+    }
+    return rows;
+  }, [normalized.collectionRouting]);
+
+  const handleAddCollectionRoute = async (): Promise<void> => {
+    const colName = routeCollectionName.trim();
+    if (!colName) {
+      setError('Collection or tag name is required.');
+      return;
+    }
+    if (
+      colName.length > MAX_VAULT_KNOWLEDGE_COLLECTION_NAME_CHARS ||
+      CONTROL_CHARS_RE.test(colName) ||
+      isUnsafeConfigKey(colName)
+    ) {
+      setError('Invalid collection or tag name.');
+      return;
+    }
+    const nextRouting: VaultKnowledgeCollectionRouting = {};
+    for (const [srcId, map] of Object.entries(normalized.collectionRouting)) {
+      nextRouting[srcId] = { ...map };
+    }
+    nextRouting[routeSourceId] = {
+      ...(nextRouting[routeSourceId] ?? {}),
+      [colName]: routeTargetCategory,
+    };
+    const updated = await patchKnowledge(
+      'addCollectionRoute',
+      { collectionRouting: nextRouting },
+      `Added collection route "${colName}" → "${routeTargetCategory}".`,
+    );
+    if (updated) {
+      setRouteCollectionName('');
+    }
+  };
+
+  const handleDeleteCollectionRoute = async (
+    srcId: string,
+    colName: string,
+  ): Promise<void> => {
+    const nextRouting: VaultKnowledgeCollectionRouting = {};
+    for (const [s, map] of Object.entries(normalized.collectionRouting)) {
+      const copy = { ...map };
+      if (s === srcId) delete copy[colName];
+      if (Object.keys(copy).length > 0) {
+        nextRouting[s] = copy;
+      }
+    }
+    await patchKnowledge(
+      `deleteRoute:${srcId}:${colName}`,
+      { collectionRouting: nextRouting },
+      `Removed collection route "${colName}".`,
+    );
   };
 
   const handleCreateKnowledgeCron = async (kind: 'scout' | 'lint'): Promise<void> => {
@@ -508,6 +908,25 @@ export function VaultKnowledgeSettingsSection({
     VAULT_KNOWLEDGE_FOLDER_KEYS.some((k) => foldersDraft[k].trim() !== normalized.folders[k]) ||
     staleDaysDraft.trim() !== String(normalized.staleDays);
 
+  const editingExistingSource =
+    typeof editingSourceIndex === 'number' ? normalized.sources[editingSourceIndex] ?? null : null;
+  const editingHasSavedToken = Boolean(
+    editingExistingSource && secretStatusBySourceId[editingExistingSource.id],
+  );
+  const editingTokenOriginMismatch = Boolean(
+    editingExistingSource &&
+      (tokenOriginMismatchBySourceId[editingExistingSource.id] ??
+        editingExistingSource.tokenOriginMismatch),
+  );
+  const categoryLabelById = useMemo(
+    () => new Map(normalized.categories.map((c) => [c.id, c.label])),
+    [normalized.categories],
+  );
+  const sourceNameById = useMemo(
+    () => new Map(normalized.sources.map((s) => [s.id, s.name])),
+    [normalized.sources],
+  );
+
   return (
     <section className="settings-section" data-testid="vault-settings-knowledge-section">
       <div className="settings-section-head">
@@ -516,8 +935,8 @@ export function VaultKnowledgeSettingsSection({
           <h2>Wiki &amp; Learning</h2>
           <p className="settings-section-desc">
             Opt-in Knowledge Studio saved to <code>.pocketagent-notes/vault.json</code>: enables the
-            Knowledge Hub page, lesson Study panel, deterministic feed scout sources, and vault
-            automation.
+            Knowledge Hub page, lesson Study panel, feed &amp; private bridge sources, custom import
+            categories, and vault automation.
           </p>
         </div>
       </div>
@@ -558,8 +977,8 @@ export function VaultKnowledgeSettingsSection({
               Enable Knowledge Hub
             </label>
             <p className="transport-hint">
-              Shows Knowledge Hub below Calendar, lesson prerequisite bridges, Study dock tab, and
-              Knowledge quick actions in Vault AI Chat.
+              Shows Knowledge Hub below Calendar, Imports &amp; Triage queue, lesson prerequisite
+              bridges, Study dock tab, and Knowledge quick actions in Vault AI Chat.
             </p>
           </div>
           <div className="settings-row-control">
@@ -682,8 +1101,9 @@ export function VaultKnowledgeSettingsSection({
           <div>
             <span className="settings-row-label">Feed Sources</span>
             <p className="transport-hint">
-              Zero-paid-API RSS/Atom, Hugging Face Daily Papers, arXiv, and Hacker News sources
-              checked by Feed Scout.
+              RSS/Atom, JSON Feed 1.1 (private bridges), Hugging Face Daily Papers, arXiv, and
+              Hacker News sources. Bearer tokens are stored encrypted in SQLite and never written to{' '}
+              <code>vault.json</code>.
             </p>
           </div>
           <button
@@ -705,70 +1125,101 @@ export function VaultKnowledgeSettingsSection({
           </p>
         ) : (
           <ul className="knowledge-settings-source-list">
-            {normalized.sources.map((src, idx) => (
-              <li
-                key={src.id}
-                className={`knowledge-settings-source-row${src.enabled ? '' : ' is-muted'}`}
-                data-testid={`vault-feed-source-${src.id}`}
-              >
-                <div className="knowledge-settings-source-main">
-                  <label className="knowledge-source-toggle">
-                    <input
-                      type="checkbox"
-                      checked={src.enabled}
-                      disabled={busyKey !== null || knowledgeReadOnly}
-                      aria-label={`Enable ${src.name}`}
-                      onChange={() => void handleToggleSourceEnabled(idx)}
-                    />
-                    <strong>{src.name}</strong>
-                  </label>
-                  <div className="knowledge-list-meta">
-                    <span className="knowledge-pill tone-muted">
-                      {SOURCE_KIND_META[src.kind].label}
-                    </span>
-                    <span
-                      className={`knowledge-pill ${src.tier === 'vip' ? 'tone-info' : 'tone-muted'}`}
-                    >
-                      {src.tier === 'vip' ? 'VIP' : 'Triage'}
-                    </span>
-                    <span
-                      className={`knowledge-pill ${src.authority === 'primary' ? 'tone-ok' : 'tone-warn'}`}
-                    >
-                      {src.authority === 'primary' ? 'Primary' : 'Commentary'}
-                    </span>
-                    <code>{src.urlOrQuery}</code>
+            {normalized.sources.map((src, idx) => {
+              const hasToken = Boolean(secretStatusBySourceId[src.id] ?? src.hasAuthToken);
+              const tokenMismatch = Boolean(
+                tokenOriginMismatchBySourceId[src.id] ?? src.tokenOriginMismatch,
+              );
+              return (
+                <li
+                  key={src.id}
+                  className={`knowledge-settings-source-row${src.enabled ? '' : ' is-muted'}`}
+                  data-testid={`vault-feed-source-${src.id}`}
+                >
+                  <div className="knowledge-settings-source-main">
+                    <label className="knowledge-source-toggle">
+                      <input
+                        type="checkbox"
+                        checked={src.enabled}
+                        disabled={busyKey !== null || knowledgeReadOnly}
+                        aria-label={`Enable ${src.name}`}
+                        onChange={() => void handleToggleSourceEnabled(idx)}
+                      />
+                      <strong>{src.name}</strong>
+                    </label>
+                    <div className="knowledge-list-meta">
+                      <span className="knowledge-pill tone-muted">
+                        {SOURCE_KIND_META[src.kind].label}
+                      </span>
+                      <span
+                        className={`knowledge-pill ${src.tier === 'vip' ? 'tone-info' : 'tone-muted'}`}
+                      >
+                        {src.tier === 'vip' ? 'VIP' : 'Triage'}
+                      </span>
+                      <span
+                        className={`knowledge-pill ${src.authority === 'primary' ? 'tone-ok' : 'tone-warn'}`}
+                      >
+                        {src.authority === 'primary' ? 'Primary' : 'Commentary'}
+                      </span>
+                      {hasToken && (
+                        <span
+                          className="knowledge-pill tone-ok"
+                          data-testid={`vault-feed-token-saved-${src.id}`}
+                        >
+                          <Icon name="key" size={11} />
+                          <span>Saved</span>
+                        </span>
+                      )}
+                      {hasToken && tokenMismatch && (
+                        <span
+                          className="knowledge-pill tone-warn"
+                          data-testid={`vault-feed-token-mismatch-${src.id}`}
+                          role="alert"
+                        >
+                          <Icon name="alert-triangle" size={11} />
+                          <span>Bearer token was saved for a different origin — re-enter it</span>
+                        </span>
+                      )}
+                      {src.adminUrl && (
+                        <span className="knowledge-pill tone-muted" title={src.adminUrl}>
+                          Admin URL
+                        </span>
+                      )}
+                      <code>{src.urlOrQuery}</code>
+                    </div>
                   </div>
-                </div>
-                <div className="knowledge-settings-source-actions">
-                  <button
-                    type="button"
-                    className="notes-btn small"
-                    data-testid={`vault-feed-test-${src.id}`}
-                    disabled={testingSourceKey !== null}
-                    onClick={() => void handleTestSource(`row:${src.id}`, src)}
-                  >
-                    {testingSourceKey === `row:${src.id}` ? 'Testing…' : 'Test'}
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-btn small"
-                    disabled={busyKey !== null || knowledgeReadOnly}
-                    onClick={() => openEditSourceEditor(idx)}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="notes-btn small danger"
-                    disabled={busyKey !== null || knowledgeReadOnly}
-                    aria-label={`Delete ${src.name}`}
-                    onClick={() => void handleDeleteSource(idx)}
-                  >
-                    <Icon name="trash" size={12} />
-                  </button>
-                </div>
-              </li>
-            ))}
+                  <div className="knowledge-settings-source-actions">
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      data-testid={`vault-feed-test-${src.id}`}
+                      disabled={testingSourceKey !== null}
+                      onClick={() => void handleTestSource(`row:${src.id}`, src)}
+                    >
+                      {testingSourceKey === `row:${src.id}` ? 'Testing…' : 'Test'}
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      data-testid={`vault-feed-edit-${src.id}`}
+                      disabled={busyKey !== null || knowledgeReadOnly}
+                      onClick={() => openEditSourceEditor(idx)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small danger"
+                      disabled={busyKey !== null || knowledgeReadOnly}
+                      aria-label={`Delete ${src.name}`}
+                      onClick={() => void handleDeleteSource(idx)}
+                    >
+                      <Icon name="trash" size={12} />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
 
@@ -785,7 +1236,7 @@ export function VaultKnowledgeSettingsSection({
                   type="text"
                   className="settings-input"
                   data-testid="feed-src-name"
-                  placeholder="Anthropic Engineering Blog"
+                  placeholder="Zhihu Favorites Bridge"
                   value={sourceDraft.name}
                   onChange={(e) => {
                     const nextName = e.target.value;
@@ -807,7 +1258,7 @@ export function VaultKnowledgeSettingsSection({
                   type="text"
                   className="settings-input mono"
                   data-testid="feed-src-id"
-                  placeholder="anthropic-engineering"
+                  placeholder="zhihu-favorites"
                   value={sourceDraft.id}
                   onChange={(e) => {
                     setIdManuallyEdited(true);
@@ -831,7 +1282,7 @@ export function VaultKnowledgeSettingsSection({
                       ...prev,
                       kind: nextKind,
                       authority:
-                        nextKind === 'hn'
+                        nextKind === 'hn' || nextKind === 'json_feed'
                           ? 'commentary'
                           : nextKind === 'hf_papers' || nextKind === 'arxiv'
                             ? 'primary'
@@ -844,6 +1295,7 @@ export function VaultKnowledgeSettingsSection({
                   }}
                 >
                   <option value="rss">RSS / Atom Feed</option>
+                  <option value="json_feed">JSON Feed 1.1</option>
                   <option value="hf_papers">Hugging Face Daily Papers</option>
                   <option value="arxiv">arXiv Search Query</option>
                   <option value="hn">Hacker News Search</option>
@@ -866,6 +1318,28 @@ export function VaultKnowledgeSettingsSection({
                   }
                 />
               </div>
+
+              {supportsBearerAuth(sourceDraft.kind) && (
+                <div className="knowledge-folder-field">
+                  <label className="settings-row-label" htmlFor="feed-src-admin-url">
+                    Admin / Login URL (optional)
+                  </label>
+                  <input
+                    id="feed-src-admin-url"
+                    type="url"
+                    className="settings-input mono"
+                    data-testid="feed-src-admin-url"
+                    placeholder="https://zhihu-bridge.example.com/auth"
+                    value={sourceDraft.adminUrl}
+                    onChange={(e) =>
+                      setSourceDraft((prev) => ({ ...prev, adminUrl: e.target.value }))
+                    }
+                  />
+                  <span className="transport-hint">
+                    Opened by &ldquo;Re-authenticate →&rdquo; when upstream reports expired cookies.
+                  </span>
+                </div>
+              )}
 
               <div className="knowledge-folder-field">
                 <label className="settings-row-label" htmlFor="feed-src-tier">
@@ -938,10 +1412,127 @@ export function VaultKnowledgeSettingsSection({
                       setSourceDraft((prev) => ({ ...prev, enabled: e.target.checked }))
                     }
                   />
-                  <span>Enabled for Feed Scout</span>
+                  <span>Enabled for Feed Scout &amp; Imports</span>
                 </label>
               </div>
             </div>
+
+            {/* Write-only encrypted Bearer Token management */}
+            {supportsBearerAuth(sourceDraft.kind) && (
+              <div className="knowledge-secret-box" data-testid="feed-src-secret-box">
+                <div className="knowledge-secret-head">
+                  <span className="settings-row-label">
+                    Bearer Token (optional, write-only)
+                  </span>
+                  {editingHasSavedToken && !replacingToken && (
+                    <span
+                      className="knowledge-pill tone-ok"
+                      data-testid="feed-src-token-saved-badge"
+                    >
+                      <Icon name="key" size={11} />
+                      <span>Saved</span>
+                    </span>
+                  )}
+                  {editingHasSavedToken && editingTokenOriginMismatch && !replacingToken && (
+                    <span
+                      className="knowledge-pill tone-warn"
+                      data-testid="feed-src-token-mismatch-warning"
+                      role="alert"
+                    >
+                      <Icon name="alert-triangle" size={11} />
+                      <span>Bearer token was saved for a different origin — re-enter it</span>
+                    </span>
+                  )}
+                </div>
+
+                {editingHasSavedToken && editingTokenOriginMismatch && !replacingToken && (
+                  <div
+                    className="knowledge-secret-mismatch-note"
+                    data-testid="feed-src-token-mismatch-note"
+                    role="status"
+                  >
+                    The saved token is bound to a previous source origin and will not be sent until
+                    re-entered via <strong>Replace</strong>.
+                  </div>
+                )}
+
+                {!encryptionAvailable && (
+                  <p className="transport-hint" data-testid="feed-src-encryption-unavailable">
+                    Server encryption key (<code>POCKETAGENT_SETTINGS_ENC_KEY</code>) is unset;
+                    saving new tokens is disabled until configured.
+                  </p>
+                )}
+
+                {editingHasSavedToken && !replacingToken && editingExistingSource ? (
+                  <div className="knowledge-secret-actions">
+                    <span className="transport-hint">
+                      Stored encrypted in SQLite; secret bytes are never revealed.
+                    </span>
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      data-testid="feed-src-token-replace-btn"
+                      disabled={!encryptionAvailable || busyKey !== null}
+                      onClick={() => {
+                        setReplacingToken(true);
+                        setTokenInput('');
+                      }}
+                    >
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      className="notes-btn small danger"
+                      data-testid="feed-src-token-clear-btn"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleClearSecret(editingExistingSource.id)}
+                    >
+                      {busyKey === `secret:clear:${editingExistingSource.id}` ? 'Clearing…' : 'Clear'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="knowledge-secret-input-row">
+                    <input
+                      id="feed-src-token-input"
+                      type="password"
+                      autoComplete="new-password"
+                      className="settings-input mono"
+                      data-testid="feed-src-token-input"
+                      placeholder="Paste bearer token (stored encrypted, never shown again)"
+                      aria-label="Bearer Token"
+                      disabled={!encryptionAvailable || busyKey !== null}
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                    />
+                    {editingExistingSource && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        data-testid="feed-src-token-save-btn"
+                        disabled={!encryptionAvailable || !tokenInput.trim() || busyKey !== null}
+                        onClick={() => void handleSaveSecretOnly(editingExistingSource.id)}
+                      >
+                        {busyKey === `secret:set:${editingExistingSource.id}`
+                          ? 'Saving…'
+                          : 'Save Token'}
+                      </button>
+                    )}
+                    {replacingToken && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        onClick={() => {
+                          setReplacingToken(false);
+                          setTokenInput('');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="vault-settings-status-actions" style={{ marginTop: 10 }}>
               <button
@@ -951,7 +1542,9 @@ export function VaultKnowledgeSettingsSection({
                 disabled={busyKey !== null}
                 onClick={() => void handleSaveSourceDraft()}
               >
-                {busyKey === 'saveSource' ? 'Saving…' : 'Save Source'}
+                {busyKey === 'saveSource' || busyKey === 'saveSourceSecret'
+                  ? 'Saving…'
+                  : 'Save Source'}
               </button>
               <button
                 type="button"
@@ -965,7 +1558,11 @@ export function VaultKnowledgeSettingsSection({
               <button
                 type="button"
                 className="notes-btn small"
-                onClick={() => setEditingSourceIndex(null)}
+                onClick={() => {
+                  setEditingSourceIndex(null);
+                  setTokenInput('');
+                  setReplacingToken(false);
+                }}
               >
                 Cancel
               </button>
@@ -981,7 +1578,11 @@ export function VaultKnowledgeSettingsSection({
           >
             <div className="vault-settings-status-head">
               <span className={`vault-settings-pill tone-${feedTestResult.ok ? 'ok' : 'warn'}`}>
-                {feedTestResult.ok ? 'Preview OK' : 'Test failed'}
+                {feedTestResult.ok
+                  ? 'Preview OK'
+                  : feedTestResult.authRequired
+                    ? 'Auth required'
+                    : 'Test failed'}
               </span>
               <span className="vault-settings-status-counts">
                 {feedTestResult.source.name} · {feedTestResult.items.length} preview{' '}
@@ -997,7 +1598,19 @@ export function VaultKnowledgeSettingsSection({
             </div>
             {feedTestResult.error && (
               <div className="vault-settings-degraded-box" style={{ marginTop: 8 }}>
-                {feedTestResult.error}
+                <span>{feedTestResult.error}</span>
+                {feedTestResult.authRequired && isSafeHttpUrl(feedTestResult.adminUrl) && (
+                  <div style={{ marginTop: 8 }}>
+                    <a
+                      href={feedTestResult.adminUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="notes-btn small primary"
+                    >
+                      Re-authenticate →
+                    </a>
+                  </div>
+                )}
               </div>
             )}
             {feedTestResult.items.length > 0 && (
@@ -1013,6 +1626,434 @@ export function VaultKnowledgeSettingsSection({
               </ul>
             )}
           </div>
+        )}
+      </div>
+
+      {/* ======================== IMPORT CATEGORIES MANAGEMENT ======================== */}
+      <div className="settings-row" data-testid="vault-settings-import-categories">
+        <div className="knowledge-subsection-head">
+          <div>
+            <span className="settings-row-label">Import Categories</span>
+            <p className="transport-hint">
+              Custom destinations for the Knowledge Hub Imports &amp; Triage queue. Categories set
+              target folder, <code>raw</code> vs <code>resource</code>/<code>reading</code> type,
+              local image downloads, GitHub repo catalog extraction, and LLM classification rubric.
+            </p>
+          </div>
+          <div className="knowledge-cron-create-actions">
+            <button
+              type="button"
+              className="notes-btn small"
+              data-testid="vault-settings-add-category-btn"
+              disabled={busyKey !== null || knowledgeReadOnly}
+              onClick={openNewCategoryEditor}
+            >
+              <Icon name="plus" size={13} />
+              <span>Add Category</span>
+            </button>
+          </div>
+        </div>
+
+        {normalized.categories.length === 0 ? (
+          <div className="knowledge-empty-state" style={{ marginTop: 8 }}>
+            <p>No import categories configured.</p>
+            <button
+              type="button"
+              className="notes-btn small"
+              data-testid="vault-settings-restore-categories-btn"
+              disabled={busyKey !== null || knowledgeReadOnly}
+              onClick={() => void handleRestoreDefaultCategories()}
+            >
+              Restore Default Categories
+            </button>
+          </div>
+        ) : (
+          <ul className="knowledge-settings-source-list" data-testid="vault-import-categories-list">
+            {normalized.categories.map((cat, idx) => (
+              <li
+                key={cat.id}
+                className="knowledge-settings-source-row"
+                data-testid={`vault-import-category-${cat.id}`}
+              >
+                <div className="knowledge-settings-source-main">
+                  <div className="knowledge-source-title-line">
+                    <strong>{cat.label}</strong>
+                    <code>{cat.id}</code>
+                    <code>{cat.folder}/</code>
+                    <span
+                      className={`knowledge-pill ${
+                        cat.noteType === 'raw' ? 'tone-info' : 'tone-muted'
+                      }`}
+                    >
+                      {CATEGORY_NOTE_TYPE_LABELS[cat.noteType]}
+                    </span>
+                    {cat.downloadImages && (
+                      <span className="knowledge-pill tone-ok">Images</span>
+                    )}
+                    {cat.extractGithubRepos && (
+                      <span className="knowledge-pill tone-ok">GitHub Catalog</span>
+                    )}
+                  </div>
+                  <span className="transport-hint">{cat.description}</span>
+                </div>
+                <div className="knowledge-settings-source-actions">
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    aria-label={`Move ${cat.label} up`}
+                    data-testid={`vault-category-up-${cat.id}`}
+                    disabled={idx === 0 || busyKey !== null || knowledgeReadOnly}
+                    onClick={() => void handleMoveCategory(idx, -1)}
+                  >
+                    <Icon name="chevron-up" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    aria-label={`Move ${cat.label} down`}
+                    data-testid={`vault-category-down-${cat.id}`}
+                    disabled={
+                      idx === normalized.categories.length - 1 ||
+                      busyKey !== null ||
+                      knowledgeReadOnly
+                    }
+                    onClick={() => void handleMoveCategory(idx, 1)}
+                  >
+                    <Icon name="chevron-down" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small"
+                    data-testid={`vault-category-edit-${cat.id}`}
+                    disabled={busyKey !== null || knowledgeReadOnly}
+                    onClick={() => openEditCategoryEditor(idx)}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="notes-btn small danger"
+                    aria-label={`Delete ${cat.label}`}
+                    data-testid={`vault-category-delete-${cat.id}`}
+                    disabled={busyKey !== null || knowledgeReadOnly}
+                    onClick={() => void handleDeleteCategory(idx)}
+                  >
+                    <Icon name="trash" size={12} />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {editingCategoryIndex !== null && (
+          <div className="knowledge-source-editor" data-testid="vault-settings-category-editor">
+            <h4>
+              {editingCategoryIndex === 'new' ? 'Add Import Category' : 'Edit Import Category'}
+            </h4>
+            <div className="knowledge-source-form-grid">
+              <div className="knowledge-folder-field">
+                <label className="settings-row-label" htmlFor="cat-edit-label">
+                  Label
+                </label>
+                <input
+                  id="cat-edit-label"
+                  type="text"
+                  className="settings-input"
+                  data-testid="cat-edit-label"
+                  placeholder="AI Engineering Tools"
+                  value={categoryDraft.label}
+                  onChange={(e) => {
+                    const nextLabel = e.target.value;
+                    const derivedId = slugifyCategoryId(nextLabel);
+                    setCategoryDraft((prev) => ({
+                      ...prev,
+                      label: nextLabel,
+                      ...(!categoryIdEdited ? { id: derivedId } : {}),
+                      ...(!categoryFolderEdited
+                        ? {
+                            folder:
+                              prev.noteType === 'raw'
+                                ? normalized.folders.raw
+                                : prev.noteType === 'reading'
+                                  ? `archive/${derivedId}`
+                                  : `resources/${derivedId}`,
+                          }
+                        : {}),
+                    }));
+                  }}
+                />
+              </div>
+
+              <div className="knowledge-folder-field">
+                <label className="settings-row-label" htmlFor="cat-edit-id">
+                  Category ID
+                </label>
+                <input
+                  id="cat-edit-id"
+                  type="text"
+                  className="settings-input mono"
+                  data-testid="cat-edit-id"
+                  placeholder="ai-tools"
+                  value={categoryDraft.id}
+                  onChange={(e) => {
+                    setCategoryIdEdited(true);
+                    setCategoryDraft((prev) => ({ ...prev, id: e.target.value }));
+                  }}
+                />
+              </div>
+
+              <div className="knowledge-folder-field">
+                <label className="settings-row-label" htmlFor="cat-edit-folder">
+                  Target Folder
+                </label>
+                <input
+                  id="cat-edit-folder"
+                  type="text"
+                  className="settings-input mono"
+                  data-testid="cat-edit-folder"
+                  placeholder="resources/ai-tools"
+                  value={categoryDraft.folder}
+                  onChange={(e) => {
+                    setCategoryFolderEdited(true);
+                    setCategoryDraft((prev) => ({ ...prev, folder: e.target.value }));
+                  }}
+                />
+              </div>
+
+              <div className="knowledge-folder-field">
+                <label className="settings-row-label" htmlFor="cat-edit-note-type">
+                  Note Type
+                </label>
+                <select
+                  id="cat-edit-note-type"
+                  className="settings-select"
+                  data-testid="cat-edit-note-type"
+                  value={categoryDraft.noteType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as VaultKnowledgeCategoryNoteType;
+                    setCategoryDraft((prev) => ({ ...prev, noteType: nextType }));
+                  }}
+                >
+                  <option value="resource">Resource (catalog / reference)</option>
+                  <option value="raw">Raw (sets type: raw for Wiki Ingest)</option>
+                  <option value="reading">Reading Archive</option>
+                </select>
+              </div>
+
+              <div className="knowledge-folder-field">
+                <label className="settings-row-label" htmlFor="cat-edit-source-tier">
+                  Source Tier
+                </label>
+                <select
+                  id="cat-edit-source-tier"
+                  className="settings-select"
+                  data-testid="cat-edit-source-tier"
+                  value={categoryDraft.sourceTier}
+                  onChange={(e) =>
+                    setCategoryDraft((prev) => ({
+                      ...prev,
+                      sourceTier: e.target.value as VaultKnowledgeSourceAuthority,
+                    }))
+                  }
+                >
+                  <option value="commentary">Commentary / curated</option>
+                  <option value="primary">Primary source</option>
+                </select>
+              </div>
+
+              <div className="knowledge-folder-field import-new-cat-full-span">
+                <label className="settings-row-label" htmlFor="cat-edit-description">
+                  1-line Classifier Rubric
+                </label>
+                <input
+                  id="cat-edit-description"
+                  type="text"
+                  className="settings-input"
+                  data-testid="cat-edit-description"
+                  placeholder="Concise rubric guiding LLM pre-classification."
+                  value={categoryDraft.description}
+                  onChange={(e) =>
+                    setCategoryDraft((prev) => ({ ...prev, description: e.target.value }))
+                  }
+                />
+              </div>
+
+              <div className="knowledge-folder-field import-new-cat-toggles import-new-cat-full-span">
+                <label className="knowledge-source-toggle">
+                  <input
+                    type="checkbox"
+                    data-testid="cat-edit-download-images"
+                    checked={categoryDraft.downloadImages}
+                    onChange={(e) =>
+                      setCategoryDraft((prev) => ({ ...prev, downloadImages: e.target.checked }))
+                    }
+                  />
+                  <span>Download images locally</span>
+                </label>
+                <label className="knowledge-source-toggle">
+                  <input
+                    type="checkbox"
+                    data-testid="cat-edit-extract-github"
+                    checked={categoryDraft.extractGithubRepos}
+                    onChange={(e) =>
+                      setCategoryDraft((prev) => ({
+                        ...prev,
+                        extractGithubRepos: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Extract GitHub repos &amp; maintain index.md</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="vault-settings-status-actions" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="notes-btn small primary"
+                data-testid="cat-edit-save-btn"
+                disabled={busyKey !== null}
+                onClick={() => void handleSaveCategoryDraft()}
+              >
+                {busyKey === 'saveCategory' ? 'Saving…' : 'Save Category'}
+              </button>
+              <button
+                type="button"
+                className="notes-btn small"
+                onClick={() => setEditingCategoryIndex(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ======================== PER-COLLECTION CATEGORY ROUTING ======================== */}
+      <div className="settings-row" data-testid="vault-settings-collection-routing">
+        <div className="knowledge-subsection-head">
+          <div>
+            <span className="settings-row-label">Collection → Default Category Routing</span>
+            <p className="transport-hint">
+              Pre-assign a default category (or auto-skip) when items arrive from a specific
+              collection or tag during sync or JSON Feed import.
+            </p>
+          </div>
+        </div>
+
+        <div className="knowledge-routing-add-row">
+          <select
+            className="settings-select"
+            aria-label="Routing source"
+            data-testid="collection-route-source"
+            disabled={busyKey !== null || knowledgeReadOnly}
+            value={routeSourceId}
+            onChange={(e) => setRouteSourceId(e.target.value)}
+          >
+            <option value="*">All sources (*)</option>
+            {normalized.sources.map((src) => (
+              <option key={src.id} value={src.id}>
+                {src.name} ({src.id})
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            className="settings-input"
+            data-testid="collection-route-name"
+            placeholder="Collection or tag name"
+            aria-label="Collection or tag name"
+            disabled={busyKey !== null || knowledgeReadOnly}
+            value={routeCollectionName}
+            onChange={(e) => setRouteCollectionName(e.target.value)}
+          />
+
+          <select
+            className="settings-select"
+            aria-label="Target category"
+            data-testid="collection-route-target"
+            disabled={busyKey !== null || knowledgeReadOnly}
+            value={routeTargetCategory}
+            onChange={(e) => setRouteTargetCategory(e.target.value)}
+          >
+            {normalized.categories.map((cat) => (
+              <option key={cat.id} value={cat.id}>
+                {cat.label}
+              </option>
+            ))}
+            <option value={IMPORT_CATEGORY_SKIP}>Skip (auto-skip on sync)</option>
+            <option value={IMPORT_COLLECTION_ROUTING_AUTO}>Auto (LLM classify)</option>
+          </select>
+
+          <button
+            type="button"
+            className="notes-btn small primary"
+            data-testid="collection-route-add-btn"
+            disabled={busyKey !== null || knowledgeReadOnly || !routeCollectionName.trim()}
+            onClick={() => void handleAddCollectionRoute()}
+          >
+            <Icon name="plus" size={12} />
+            <span>Add Rule</span>
+          </button>
+        </div>
+
+        {collectionRouteEntries.length === 0 ? (
+          <p className="transport-hint" style={{ marginTop: 8 }}>
+            No per-collection routing rules configured yet.
+          </p>
+        ) : (
+          <ul className="knowledge-settings-source-list" data-testid="vault-collection-routes-list">
+            {collectionRouteEntries.map((entry) => {
+              const targetLabel =
+                entry.target === IMPORT_CATEGORY_SKIP
+                  ? 'Skip (auto-skip)'
+                  : entry.target === IMPORT_COLLECTION_ROUTING_AUTO
+                    ? 'Auto (LLM)'
+                    : (categoryLabelById.get(entry.target) ?? entry.target);
+              const sourceLabel =
+                entry.sourceId === '*'
+                  ? 'All sources'
+                  : (sourceNameById.get(entry.sourceId) ?? entry.sourceId);
+              return (
+                <li
+                  key={`${entry.sourceId}:${entry.collectionName}`}
+                  className="knowledge-settings-source-row"
+                  data-testid={`vault-route-${entry.sourceId}-${entry.collectionName}`}
+                >
+                  <div className="knowledge-settings-source-main">
+                    <div className="knowledge-source-title-line">
+                      <span className="knowledge-pill tone-muted">{sourceLabel}</span>
+                      <strong>{entry.collectionName}</strong>
+                      <span aria-hidden="true">→</span>
+                      <span
+                        className={`knowledge-pill ${
+                          entry.target === IMPORT_CATEGORY_SKIP ? 'tone-warn' : 'tone-info'
+                        }`}
+                      >
+                        {targetLabel}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="knowledge-settings-source-actions">
+                    <button
+                      type="button"
+                      className="notes-btn small danger"
+                      aria-label={`Delete route for ${entry.collectionName}`}
+                      data-testid={`vault-route-delete-${entry.sourceId}-${entry.collectionName}`}
+                      disabled={busyKey !== null || knowledgeReadOnly}
+                      onClick={() =>
+                        void handleDeleteCollectionRoute(entry.sourceId, entry.collectionName)
+                      }
+                    >
+                      <Icon name="trash" size={12} />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </div>
 

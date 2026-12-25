@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   SafeFetchError,
   isBlockedIp,
+  normalizeTrustedOrigin,
+  parseTrustedFeedOrigins,
   resolveAndValidateUrl,
   safeFetch,
   validatePublicIp,
@@ -468,5 +470,285 @@ describe('PA-330 safe-fetch: IP and scheme validation', () => {
         requestFactory: factory,
       }),
     ).rejects.toMatchObject({ name: 'SafeFetchError', code: 'aborted' });
+  });
+});
+
+describe('PA-340 safe-fetch: trusted feed origin allowlist and redirect header hygiene', () => {
+  const servers: TestServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()!.close();
+    }
+  });
+
+  it('validates and normalizes exact trusted origins while rejecting wildcards, paths, credentials, and non-http(s) schemes', () => {
+    expect(parseTrustedFeedOrigins(undefined)).toEqual([]);
+    expect(parseTrustedFeedOrigins('   ')).toEqual([]);
+    expect(
+      parseTrustedFeedOrigins(
+        'http://zhihu-bridge:8090, HTTPS://Feeds.LAN:443, http://zhihu-bridge:8090, http://[::1]:8090, http://127.0.0.1:80',
+      ),
+    ).toEqual([
+      'http://zhihu-bridge:8090',
+      'https://feeds.lan',
+      'http://[::1]:8090',
+      'http://127.0.0.1',
+    ]);
+
+    const invalid = [
+      '*',
+      'http://*',
+      'http://*.local:8090',
+      'http://zhihu-bridge:*',
+      'http://zhihu-bridge:8090/',
+      'http://zhihu-bridge:8090/feeds/all.json',
+      'http://zhihu-bridge:8090?token=1',
+      'http://zhihu-bridge:8090#frag',
+      'http://user:pass@zhihu-bridge:8090',
+      'http://token@zhihu-bridge:8090',
+      'ftp://zhihu-bridge:8090',
+      'file:///etc/passwd',
+      'ws://zhihu-bridge:8090',
+      'zhihu-bridge:8090',
+      'http://zhihu-bridge:',
+      'http://[fe80::1%25eth0]:8090',
+      'http://zhihu-bridge:8090\nhttp://evil:80',
+    ];
+    for (const bad of invalid) {
+      expect(() => normalizeTrustedOrigin(bad), `expected ${bad} to be rejected`).toThrow();
+      expect(() => parseTrustedFeedOrigins(bad), `expected ${bad} to be rejected`).toThrow();
+    }
+  });
+
+  it('allows private/loopback IPs ONLY for exact allowlisted origins while keeping non-allowlisted private IPs and link-local metadata blocked', async () => {
+    const srv = await startLocalHttpServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/feed+json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, host: req.headers.host, path: req.url }));
+    });
+    servers.push(srv);
+
+    const trustedOrigins = new Set([
+      'http://zhihu-bridge:8090',
+      `http://127.0.0.1:${srv.port}`,
+      'http://tailscale-bridge:8090',
+      'http://ipv6-bridge:8090',
+    ]);
+
+    const dnsLookup: SafeFetchDnsLookup = async (host) => {
+      if (host === 'zhihu-bridge') return [{ address: '172.18.0.5', family: 4 }];
+      if (host === 'tailscale-bridge') return [{ address: '100.64.12.34', family: 4 }];
+      if (host === 'ipv6-bridge') return [{ address: 'fd00::42', family: 6 }];
+      if (host === 'metadata-spoof') return [{ address: '169.254.169.254', family: 4 }];
+      if (host === 'other-lan') return [{ address: '192.168.1.20', family: 4 }];
+      return [{ address: '10.0.0.5', family: 4 }];
+    };
+
+    // 1) Exact allowlisted Docker sidecar hostname resolving to RFC1918 succeeds with IP pinning.
+    const observed: SafeFetchRequestContext[] = [];
+    const res = await safeFetch('http://zhihu-bridge:8090/feeds/all.json', {
+      dnsLookup,
+      trustedOrigins,
+      requestFactory: makeLocalTestRequestFactory(srv.port, observed),
+    });
+    expect(res.status).toBe(200);
+    expect(res.pinnedAddress).toBe('172.18.0.5');
+    expect(observed).toHaveLength(1);
+    expect(observed[0]!.pinned).toEqual({ address: '172.18.0.5', family: 4 });
+    expect(observed[0]!.headers.host).toBe('zhihu-bridge:8090');
+
+    // 2) Real loopback socket against an exact allowlisted literal origin succeeds without requestFactory seam!
+    const realLoopbackRes = await safeFetch(`http://127.0.0.1:${srv.port}/feeds/all.json`, {
+      trustedOrigins,
+    });
+    expect(realLoopbackRes.status).toBe(200);
+    expect(realLoopbackRes.pinnedAddress).toBe('127.0.0.1');
+    expect(JSON.parse(realLoopbackRes.body.toString('utf8'))).toMatchObject({
+      ok: true,
+      path: '/feeds/all.json',
+    });
+
+    // 3) Tailscale CGNAT and IPv6 ULA on exact trusted origins resolve cleanly.
+    const tsResolved = await resolveAndValidateUrl('http://tailscale-bridge:8090/feed', {
+      dnsLookup,
+      trustedOrigins,
+    });
+    expect(tsResolved.pinned).toEqual({ address: '100.64.12.34', family: 4 });
+
+    const v6Resolved = await resolveAndValidateUrl('http://ipv6-bridge:8090/feed', {
+      dnsLookup,
+      trustedOrigins,
+    });
+    expect(v6Resolved.pinned).toEqual({ address: 'fd00::42', family: 6 });
+
+    // 4) Non-allowlisted origins (different port, different scheme, different private host, or no trustedOrigins) stay BLOCKED.
+    const blockedUrls = [
+      'http://zhihu-bridge:9090/feeds/all.json', // wrong port
+      'https://zhihu-bridge:8090/feeds/all.json', // wrong scheme
+      'http://other-lan:8090/feeds/all.json', // non-allowlisted host
+      'http://127.0.0.1:9999/secret', // wrong loopback port
+      'http://10.0.0.1/admin',
+      'http://169.254.169.254/latest/meta-data/',
+    ];
+    for (const url of blockedUrls) {
+      await expect(
+        safeFetch(url, { dnsLookup, trustedOrigins }),
+        `expected ${url} to be blocked`,
+      ).rejects.toMatchObject({ name: 'SafeFetchError', code: 'blocked_ip' });
+    }
+
+    // Without `trustedOrigins`, the sidecar private IP is strictly blocked.
+    await expect(
+      safeFetch('http://zhihu-bridge:8090/feeds/all.json', { dnsLookup }),
+    ).rejects.toMatchObject({ name: 'SafeFetchError', code: 'blocked_ip' });
+
+    // Even if a trusted origin's DNS resolves to cloud metadata (169.254.169.254), it remains blocked!
+    await expect(
+      resolveAndValidateUrl('http://metadata-spoof:8090/feed', {
+        dnsLookup,
+        trustedOrigins: new Set(['http://metadata-spoof:8090']),
+      }),
+    ).rejects.toMatchObject({ name: 'SafeFetchError', code: 'blocked_ip' });
+  });
+
+  it('re-evaluates trustedOrigins on every redirect hop and blocks redirects from allowlisted origin to private/metadata IPs', async () => {
+    const srv = await startLocalHttpServer((req, res) => {
+      if (req.url === '/to-metadata') {
+        res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-lan') {
+        res.writeHead(302, { location: 'http://internal-db.lan:5432/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-wrong-port') {
+        res.writeHead(302, { location: 'http://zhihu-bridge:9000/admin' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-loopback') {
+        res.writeHead(302, { location: 'http://127.0.0.1:8787/api/settings' });
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    servers.push(srv);
+
+    const trustedOrigins = new Set(['http://zhihu-bridge:8090']);
+    const dnsLookup: SafeFetchDnsLookup = async (host) => {
+      if (host === 'zhihu-bridge') return [{ address: '172.18.0.5', family: 4 }];
+      if (host === 'internal-db.lan') return [{ address: '10.0.0.8', family: 4 }];
+      return [{ address: '93.184.216.34', family: 4 }];
+    };
+
+    for (const redirectPath of ['/to-metadata', '/to-lan', '/to-wrong-port', '/to-loopback']) {
+      const observed: SafeFetchRequestContext[] = [];
+      await expect(
+        safeFetch(`http://zhihu-bridge:8090${redirectPath}`, {
+          dnsLookup,
+          trustedOrigins,
+          requestFactory: makeLocalTestRequestFactory(srv.port, observed),
+        }),
+        `expected redirect ${redirectPath} to be blocked`,
+      ).rejects.toMatchObject({ name: 'SafeFetchError', code: 'blocked_ip' });
+      // Must fail BEFORE dialing hop 2!
+      expect(observed).toHaveLength(1);
+    }
+  });
+
+  it('preserves Authorization/Cookie on same-origin redirects and strips them on cross-origin redirects', async () => {
+    const srv = await startLocalHttpServer((req, res) => {
+      if (req.url === '/same-origin-start') {
+        res.writeHead(302, { location: '/same-origin-end' });
+        res.end();
+        return;
+      }
+      if (req.url === '/cross-to-public') {
+        res.writeHead(302, { location: 'http://public.example.com/landing' });
+        res.end();
+        return;
+      }
+      if (req.url === '/cross-to-other-trusted') {
+        res.writeHead(302, { location: 'http://other-bridge:8091/landing' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          authorization: req.headers.authorization ?? null,
+          cookie: req.headers.cookie ?? null,
+        }),
+      );
+    });
+    servers.push(srv);
+
+    const trustedOrigins = new Set(['http://zhihu-bridge:8090', 'http://other-bridge:8091']);
+    const dnsLookup: SafeFetchDnsLookup = async (host) => {
+      if (host === 'zhihu-bridge') return [{ address: '172.18.0.5', family: 4 }];
+      if (host === 'other-bridge') return [{ address: '172.18.0.6', family: 4 }];
+      return [{ address: '93.184.216.34', family: 4 }];
+    };
+
+    const sensitiveHeaders = {
+      Authorization: 'Bearer super-secret-feed-token',
+      Cookie: 'sid=secret-cookie',
+      'X-Custom': 'kept-across-redirect',
+    };
+
+    // Same-origin redirect keeps Authorization and Cookie.
+    const sameObserved: SafeFetchRequestContext[] = [];
+    const sameRes = await safeFetch('http://zhihu-bridge:8090/same-origin-start', {
+      headers: sensitiveHeaders,
+      dnsLookup,
+      trustedOrigins,
+      requestFactory: makeLocalTestRequestFactory(srv.port, sameObserved),
+    });
+    expect(sameObserved).toHaveLength(2);
+    expect(sameObserved[0]!.headers.authorization).toBe('Bearer super-secret-feed-token');
+    expect(sameObserved[1]!.headers.authorization).toBe('Bearer super-secret-feed-token');
+    expect(sameObserved[1]!.headers.cookie).toBe('sid=secret-cookie');
+    expect(JSON.parse(sameRes.body.toString('utf8'))).toEqual({
+      authorization: 'Bearer super-secret-feed-token',
+      cookie: 'sid=secret-cookie',
+    });
+
+    // Cross-origin redirect to public host MUST strip Authorization and Cookie.
+    const crossPublicObserved: SafeFetchRequestContext[] = [];
+    const crossPublicRes = await safeFetch('http://zhihu-bridge:8090/cross-to-public', {
+      headers: sensitiveHeaders,
+      dnsLookup,
+      trustedOrigins,
+      requestFactory: makeLocalTestRequestFactory(srv.port, crossPublicObserved),
+    });
+    expect(crossPublicObserved).toHaveLength(2);
+    expect(crossPublicObserved[0]!.headers.authorization).toBe('Bearer super-secret-feed-token');
+    expect(crossPublicObserved[1]!.headers.authorization).toBeUndefined();
+    expect(crossPublicObserved[1]!.headers.cookie).toBeUndefined();
+    expect(crossPublicObserved[1]!.headers['x-custom']).toBe('kept-across-redirect');
+    expect(JSON.parse(crossPublicRes.body.toString('utf8'))).toEqual({
+      authorization: null,
+      cookie: null,
+    });
+
+    // Cross-origin redirect even to ANOTHER trusted origin MUST STILL strip Authorization and Cookie!
+    const crossTrustedObserved: SafeFetchRequestContext[] = [];
+    const crossTrustedRes = await safeFetch('http://zhihu-bridge:8090/cross-to-other-trusted', {
+      headers: sensitiveHeaders,
+      dnsLookup,
+      trustedOrigins,
+      requestFactory: makeLocalTestRequestFactory(srv.port, crossTrustedObserved),
+    });
+    expect(crossTrustedObserved).toHaveLength(2);
+    expect(crossTrustedObserved[1]!.headers.authorization).toBeUndefined();
+    expect(crossTrustedObserved[1]!.headers.cookie).toBeUndefined();
+    expect(JSON.parse(crossTrustedRes.body.toString('utf8'))).toEqual({
+      authorization: null,
+      cookie: null,
+    });
   });
 });

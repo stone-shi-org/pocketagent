@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_VAULT_KNOWLEDGE_CATEGORIES,
   DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
   DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS,
   KNOWLEDGE_STUDIO_IDENTITY_PROMPT,
@@ -195,6 +196,8 @@ describe('PA-327 Protocol: Vault knowledge config schemas & folder path validati
       folders: DEFAULT_VAULT_KNOWLEDGE_FOLDERS,
       staleDays: DEFAULT_VAULT_KNOWLEDGE_STALE_DAYS,
       sources: [],
+      categories: DEFAULT_VAULT_KNOWLEDGE_CATEGORIES,
+      collectionRouting: {},
     });
 
     const sanitized = normalizeVaultKnowledgeConfig({

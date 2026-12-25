@@ -870,6 +870,146 @@ export const NOTE_FEED_SEEN_DDL = `
     ON note_feed_seen (vault_id, url)
     WHERE url != '';
 `;
+
+/**
+ * PA-340 (Knowledge Import, Phase 1): Encrypted per-source bearer tokens for
+ * private feed bridges (e.g. Zhihu Bridge sidecar). Ciphertexts are encrypted
+ * at rest via `apps/server/src/crypto/secret-box.ts` (`POCKETAGENT_SETTINGS_ENC_KEY`)
+ * and cascade-delete when the owning Notes vault is removed. Tokens are NEVER
+ * written to `.pocketagent-notes/vault.json`, revealed via API, logged, or
+ * included in Hub templates.
+ */
+export const NOTE_FEED_SOURCE_SECRETS_DDL = `
+  CREATE TABLE IF NOT EXISTS note_feed_source_secrets (
+    vault_id              TEXT NOT NULL,
+    source_id             TEXT NOT NULL,
+    auth_token_ciphertext TEXT NOT NULL,
+    bound_origin          TEXT NOT NULL DEFAULT '',
+    updated_at            INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, source_id),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+`;
+
+/**
+ * PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue, permanent
+ * dedup ledger, and resumable backfill/incremental sync cursors per Notes vault.
+ *
+ * Durability invariants:
+ * - Deliberately has NO 90-day TTL (unlike `note_feed_seen`) so skipped items
+ *   never resurface on future syncs.
+ * - Cascade-deletes cleanly when the owning Notes vault is removed.
+ * - `raw_html` is automatically nulled out whenever an item transitions to
+ *   `'imported'` or `'skipped'` (enforced both in service SQL and via triggers)
+ *   so `pocketagent.db` retains only lightweight dedup/decision metadata.
+ */
+export const NOTE_IMPORT_QUEUE_DDL = `
+  CREATE TABLE IF NOT EXISTS note_import_items (
+    id                 TEXT PRIMARY KEY,
+    vault_id           TEXT NOT NULL,
+    source_id          TEXT NOT NULL,
+    external_id        TEXT NOT NULL,
+    canonical_url      TEXT NOT NULL DEFAULT '',
+    collection_name    TEXT NOT NULL DEFAULT '',
+    item_type          TEXT NOT NULL DEFAULT '',
+    title              TEXT NOT NULL DEFAULT '',
+    author             TEXT NOT NULL DEFAULT '',
+    voteup_count       INTEGER,
+    published_at       TEXT,
+    excerpt            TEXT NOT NULL DEFAULT '',
+    raw_html           TEXT,
+    outbound_urls_json TEXT NOT NULL DEFAULT '[]',
+    status             TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'approved', 'imported', 'skipped', 'deleted_upstream')),
+    proposed_category  TEXT,
+    chosen_category    TEXT,
+    confidence         REAL,
+    reason             TEXT,
+    landed_path        TEXT,
+    needs_refetch      INTEGER NOT NULL DEFAULT 0,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    UNIQUE (vault_id, source_id, external_id),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_note_import_items_vault_status_updated
+    ON note_import_items (vault_id, status, updated_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_note_import_items_vault_canonical_url
+    ON note_import_items (vault_id, canonical_url);
+
+  CREATE TRIGGER IF NOT EXISTS trg_note_import_items_clear_html_insert
+    AFTER INSERT ON note_import_items
+    WHEN NEW.status IN ('imported', 'skipped') AND NEW.raw_html IS NOT NULL
+  BEGIN
+    UPDATE note_import_items SET raw_html = NULL WHERE id = NEW.id;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS trg_note_import_items_clear_html_update
+    AFTER UPDATE OF status ON note_import_items
+    WHEN NEW.status IN ('imported', 'skipped') AND NEW.raw_html IS NOT NULL
+  BEGIN
+    UPDATE note_import_items SET raw_html = NULL WHERE id = NEW.id;
+  END;
+
+  CREATE TABLE IF NOT EXISTS note_import_cursors (
+    vault_id             TEXT NOT NULL,
+    source_id            TEXT NOT NULL,
+    backfill_next_url    TEXT,
+    backfill_completed   INTEGER NOT NULL DEFAULT 0,
+    incremental_next_url TEXT,
+    incremental_pending  INTEGER NOT NULL DEFAULT 0,
+    source_url           TEXT,
+    last_sync_at         INTEGER,
+    last_sync_mode       TEXT
+      CHECK (last_sync_mode IS NULL OR last_sync_mode IN ('incremental', 'backfill')),
+    auth_required        INTEGER NOT NULL DEFAULT 0,
+    last_error           TEXT,
+    PRIMARY KEY (vault_id, source_id),
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+`;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3): Derived SQLite cache for public GitHub
+ * repository metadata enriched via `https://api.github.com/repos/<owner>/<repo>`
+ * during materialization of `extractGithubRepos: true` categories.
+ */
+export const NOTE_GITHUB_REPO_CACHE_DDL = `
+  CREATE TABLE IF NOT EXISTS note_github_repo_cache (
+    repo_key    TEXT PRIMARY KEY,
+    full_name   TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    stars       INTEGER,
+    language    TEXT NOT NULL DEFAULT '',
+    html_url    TEXT NOT NULL,
+    fetched_at  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_github_repo_cache_fetched_at
+    ON note_github_repo_cache (fetched_at DESC);
+`;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3 rework): Lightweight persistent status
+ * ledger for vault materialization jobs so a job interrupted by a server
+ * restart reports `status = 'failed'` (interrupted) rather than 404 when
+ * polled after restart. Stores ONLY IDs, counts, landed paths, commit SHAs,
+ * and error codes/messages (never item titles, URLs, HTML, or bodies).
+ */
+export const NOTE_IMPORT_JOBS_DDL = `
+  CREATE TABLE IF NOT EXISTS note_import_jobs (
+    job_id       TEXT PRIMARY KEY,
+    vault_id     TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    summary_json TEXT NOT NULL,
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_import_jobs_vault_started
+    ON note_import_jobs (vault_id, started_at DESC);
+`;
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -3069,6 +3209,14 @@ export const MIGRATIONS: readonly string[] = [
   `
   ${NATIVE_PUSH_META_DDL}
   `,
+  // PA-340 (Knowledge Import, Phase 1): Encrypted per-source feed bearer auth.
+  NOTE_FEED_SOURCE_SECRETS_DDL,
+  // PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue, dedup ledger, and sync cursors.
+  NOTE_IMPORT_QUEUE_DDL,
+  // PA-342 (Knowledge Import, Phase 3): Derived GitHub repository metadata cache.
+  NOTE_GITHUB_REPO_CACHE_DDL,
+  // PA-342 (Knowledge Import, Phase 3 rework): Persistent job status ledger for restart visibility.
+  NOTE_IMPORT_JOBS_DDL,
 ];
 
 /**
@@ -3825,6 +3973,55 @@ export function openDatabase(databasePath: string): Db {
   // over-cap rows on boot.
   db.exec(NOTE_FEED_SEEN_DDL);
   pruneNoteFeedSeen(db);
+  // PA-340 (Knowledge Import, Phase 1), same positional-migration hazard:
+  // ensure `note_feed_source_secrets` and its `bound_origin` column exist.
+  // Legacy rows without `bound_origin` default to `''` and fail closed
+  // (token withheld with `tokenOriginMismatch: true`) until re-saved.
+  db.exec(NOTE_FEED_SOURCE_SECRETS_DDL);
+  const feedSecretColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_feed_source_secrets)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (feedSecretColumns.size > 0 && !feedSecretColumns.has('bound_origin')) {
+    db.exec(
+      "ALTER TABLE note_feed_source_secrets ADD COLUMN bound_origin TEXT NOT NULL DEFAULT ''",
+    );
+  }
+  // PA-341 (Knowledge Import, Phase 2), same positional-migration hazard:
+  // ensure `note_import_items`, its triggers, `note_import_cursors`, and
+  // PA-341 rework columns (`needs_refetch`, `incremental_next_url`,
+  // `incremental_pending`, `source_url`) exist.
+  // Deliberately NO pruning / TTL so skipped items remain deduplicated forever.
+  db.exec(NOTE_IMPORT_QUEUE_DDL);
+  const noteImportItemColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_import_items)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (noteImportItemColumns.size > 0 && !noteImportItemColumns.has('needs_refetch')) {
+    db.exec('ALTER TABLE note_import_items ADD COLUMN needs_refetch INTEGER NOT NULL DEFAULT 0');
+  }
+  const noteImportCursorColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_import_cursors)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('incremental_next_url')) {
+    db.exec('ALTER TABLE note_import_cursors ADD COLUMN incremental_next_url TEXT');
+  }
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('incremental_pending')) {
+    db.exec(
+      'ALTER TABLE note_import_cursors ADD COLUMN incremental_pending INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('source_url')) {
+    db.exec('ALTER TABLE note_import_cursors ADD COLUMN source_url TEXT');
+  }
+  // PA-342 (Knowledge Import, Phase 3), same positional-migration hazard:
+  // ensure derived `note_github_repo_cache` and `note_import_jobs` tables exist.
+  db.exec(NOTE_GITHUB_REPO_CACHE_DDL);
+  db.exec(NOTE_IMPORT_JOBS_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
@@ -6599,6 +6796,53 @@ export function listNoteFeedSeenForVault(db: Db, vaultId: string): NoteFeedSeenR
         ORDER BY seen_at DESC, rowid DESC`,
     )
     .all(vaultId) as NoteFeedSeenRow[];
+}
+
+export type NoteImportItemStatusValue =
+  | 'pending'
+  | 'approved'
+  | 'imported'
+  | 'skipped'
+  | 'deleted_upstream';
+
+export interface NoteImportItemRow {
+  id: string;
+  vault_id: string;
+  source_id: string;
+  external_id: string;
+  canonical_url: string;
+  collection_name: string;
+  item_type: string;
+  title: string;
+  author: string;
+  voteup_count: number | null;
+  published_at: string | null;
+  excerpt: string;
+  raw_html: string | null;
+  outbound_urls_json: string;
+  status: NoteImportItemStatusValue;
+  proposed_category: string | null;
+  chosen_category: string | null;
+  confidence: number | null;
+  reason: string | null;
+  landed_path: string | null;
+  needs_refetch: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NoteImportCursorRow {
+  vault_id: string;
+  source_id: string;
+  backfill_next_url: string | null;
+  backfill_completed: number;
+  incremental_next_url: string | null;
+  incremental_pending: number;
+  source_url: string | null;
+  last_sync_at: number | null;
+  last_sync_mode: 'incremental' | 'backfill' | null;
+  auth_required: number;
+  last_error: string | null;
 }
 
 // ---- PA-199: Durable turns, mailbox, timers, watches & session continuation ----

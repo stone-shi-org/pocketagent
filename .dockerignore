@@ -49,10 +49,14 @@ codex*.png
 .DS_Store
 coverage/
 
-# CI artifacts (PA-65). Nothing in the image build reads them, and a stale
+# CI artifacts (PA-65, PA-344). Nothing in the image build reads them, and a stale
 # digest list or test report inside a layer is just misleading.
 test-reports/
 release-digests.txt
+zhihu-bridge-digest.txt
+
+# Standalone sidecars have their own Docker build contexts (PA-343 / PA-344).
+services/
 
 # Rust holder build artifacts — Docker builds its own static musl binary for
 # the target platform inside the `holder-build` stage (PA-293).

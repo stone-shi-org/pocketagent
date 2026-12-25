@@ -548,4 +548,55 @@ describe('config', () => {
       }
     });
   });
+
+  describe('POCKETAGENT_TRUSTED_FEED_ORIGINS (PA-340)', () => {
+    it('defaults to empty array when unset or blank and parses exact comma-separated origins', () => {
+      expect(loadConfig(env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN })).trustedFeedOrigins).toEqual([]);
+      expect(
+        loadConfig(
+          env({ POCKETAGENT_AUTH_TOKEN: TEST_TOKEN, POCKETAGENT_TRUSTED_FEED_ORIGINS: '   ' }),
+        ).trustedFeedOrigins,
+      ).toEqual([]);
+
+      const parsed = loadConfig(
+        env({
+          POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+          POCKETAGENT_TRUSTED_FEED_ORIGINS:
+            'http://zhihu-bridge:8090, https://feeds.lan.local:443, http://zhihu-bridge:8090, http://[::1]:8090',
+        }),
+      );
+      expect(parsed.trustedFeedOrigins).toEqual([
+        'http://zhihu-bridge:8090',
+        'https://feeds.lan.local',
+        'http://[::1]:8090',
+      ]);
+    });
+
+    it('fails boot on wildcards, paths, embedded credentials, or non-http(s) schemes', () => {
+      for (const bad of [
+        '*',
+        'http://*.lan:8090',
+        'http://zhihu-bridge:8090/',
+        'http://zhihu-bridge:8090/feeds',
+        'http://zhihu-bridge:8090?foo=bar',
+        'http://zhihu-bridge:8090#hash',
+        'http://user:pass@zhihu-bridge:8090',
+        'ftp://zhihu-bridge:8090',
+        'file:///etc/passwd',
+        'zhihu-bridge:8090',
+        'http://zhihu-bridge:',
+      ]) {
+        expect(
+          () =>
+            loadConfig(
+              env({
+                POCKETAGENT_AUTH_TOKEN: TEST_TOKEN,
+                POCKETAGENT_TRUSTED_FEED_ORIGINS: bad,
+              }),
+            ),
+          `expected ${bad} to fail boot`,
+        ).toThrow(/POCKETAGENT_TRUSTED_FEED_ORIGINS/);
+      }
+    });
+  });
 });

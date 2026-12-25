@@ -11,6 +11,7 @@ import {
   MCP_SCOPES,
   NOTES_MCP_TOOL_NAMES,
   TestVaultFeedResponse,
+  VaultKnowledgeSource as VaultKnowledgeSourceSchema,
   type NoteVaultInfo,
   type VaultKnowledgeSource,
 } from '@pocketagent/protocol';
@@ -27,19 +28,27 @@ import { MCP_TOOLS, isAllowedProvisionRoute } from '../src/mcp-server/tools.js';
 import { safeFetch, type SafeFetchOptions, type SafeFetchResponse } from '../src/net/safe-fetch.js';
 import {
   FeedScoutError,
+  FULL_CONTENT_FEED_MAX_BYTES,
+  MAX_FEED_JSON_ITEMS,
+  MAX_FEED_SUMMARY_CHARS,
   buildArxivQueryUrl,
   buildHfDailyPapersRequestUrl,
   cleanHtmlToPlainText,
   cleanTitleText,
   decodeHtmlAndXmlEntities,
+  detectUpstreamAuthRequired,
+  fullContentItemsToDigestItems,
   parseArxivAtomFeed,
   parseHfDailyPapersJson,
   parseHnAlgoliaJson,
   parseHnUrlOrQuery,
+  parseJsonFeed11,
   parseRssOrAtomFeed,
+  parseRssOrAtomFullContent,
   parseXmlSafe,
   stripArxivVersion,
   stripHtmlTagsLinear,
+  tryValidateHttpFeedUrl,
 } from '../src/notes/feed-scout.js';
 import { basePlannerSystemPrompt } from '../src/planner/chats.js';
 import {
@@ -1598,5 +1607,971 @@ describe('PA-331 feed scout service, SSRF guards, dedup, retention, routes & Poc
     expect(seenToolOutputs[0]).toContain('## VIP — Primary (1)');
     // Cron invocation used default `markSeen: true` against the attached vault without passing `vault`!
     expect(listNoteFeedSeenForVault(activeApp.db, vault.id)).toHaveLength(5);
+  });
+});
+
+describe('PA-340 JSON Feed 1.1, full-content RSS/Atom reader, auth_required, and adversarial bounds', () => {
+  let activeApp: TestApp | null = null;
+
+  afterEach(async () => {
+    if (activeApp) {
+      await activeApp.cleanup();
+      activeApp = null;
+    }
+  });
+
+  const SAMPLE_JSON_FEED_11 = JSON.stringify({
+    version: 'https://jsonfeed.org/version/1.1',
+    title: 'Zhihu Collections',
+    home_page_url: 'https://www.zhihu.com/collections/mine',
+    feed_url: 'http://zhihu-bridge:8090/feeds/all.json',
+    next_url: 'http://zhihu-bridge:8090/feeds/all.json?cursor=eyJ0cyI6MX0&limit=50',
+    _bridge: {
+      state: 'ok',
+      authRequired: false,
+      authReason: null,
+      lastSyncAt: '2026-12-24T12:00:00.000Z',
+    },
+    items: [
+      {
+        id: 'answer:1001',
+        url: 'https://www.zhihu.com/question/42/answer/1001?utm_source=share#top',
+        external_url: 'https://github.com/example/awesome-llm?utm_medium=zhihu',
+        title: 'How PagedAttention Eliminates KV Fragmentation',
+        content_html:
+          '<article><h1>PagedAttention</h1><p>Block tables decouple logical and physical KV blocks.</p>' +
+          '<p>Math: $$\\text{KV} = O(B \\cdot L)$$</p><img src="http://zhihu-bridge:8090/media/abc.webp" /></article>',
+        content_text: 'Block tables decouple logical and physical KV blocks.',
+        summary: 'A deep dive into vLLM KV block tables and copy-on-write sharing.',
+        date_published: '2026-12-23T08:00:00Z',
+        date_modified: '2026-12-24T10:00:00Z',
+        authors: [{ name: 'Lin Wei', url: 'https://www.zhihu.com/people/linwei' }],
+        tags: ['collection:AI Systems', 'type:answer', 'collection:ai systems'],
+        attachments: [
+          {
+            url: 'http://zhihu-bridge:8090/media/abc.webp',
+            mime_type: 'image/webp',
+            title: 'KV Diagram',
+            size_in_bytes: 48_120,
+          },
+          {
+            url: 'javascript:alert(1)',
+            mime_type: 'text/javascript',
+          },
+        ],
+        _bridge: {
+          collectionId: 'col-99',
+          collectionName: 'AI Systems',
+          itemType: 'answer',
+          voteupCount: 1520,
+          savedAt: '2026-12-24T10:00:00Z',
+          deletedUpstream: false,
+        },
+      },
+      {
+        id: 'article:2002',
+        url: 'https://zhuanlan.zhihu.com/p/2002',
+        title: 'Deleted Upstream Item',
+        content_html: '<p>Archived before deletion.</p>',
+        date_published: '2026-12-20T09:00:00Z',
+        author: { name: 'Legacy V1 Author' },
+        tags: ['collection:Archive'],
+        _bridge: {
+          collectionId: 'col-100',
+          collectionName: 'Archive',
+          itemType: 'article',
+          voteupCount: 12,
+          deletedUpstream: true,
+        },
+      },
+      {
+        id: 'bad-js-item',
+        url: 'javascript:alert(1)',
+        title: 'Unsafe Link Skipped',
+        content_html: '<p>ignored</p>',
+      },
+    ],
+  });
+
+  const SAMPLE_FULL_CONTENT_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Zhihu RSS Bridge</title>
+    <link>https://www.zhihu.com/collections/mine</link>
+    <atom:link href="http://zhihu-bridge:8090/feeds/all.xml" rel="self" type="application/rss+xml" />
+    <atom:link href="http://zhihu-bridge:8090/feeds/all.xml?cursor=page2&amp;limit=50" rel="next" type="application/rss+xml" />
+    <item>
+      <guid isPermaLink="false">answer:5001</guid>
+      <title>Full Content RSS Entry</title>
+      <link>https://www.zhihu.com/question/9/answer/5001?utm_source=rss</link>
+      <pubDate>Tue, 22 Dec 2026 10:00:00 GMT</pubDate>
+      <dc:creator>Chen Ming</dc:creator>
+      <category>collection:Systems</category>
+      <category>type:answer</category>
+      <enclosure url="http://zhihu-bridge:8090/media/img1.webp" type="image/webp" length="24000" />
+      <description>${'Short excerpt. '.repeat(80)}</description>
+      <content:encoded><![CDATA[<div class="body"><p>Full HTML content with <strong>code</strong> &amp; equations.</p>${'<p>Body paragraph.</p>'.repeat(120)}</div>]]></content:encoded>
+    </item>
+  </channel>
+</rss>`;
+
+  const SAMPLE_FULL_CONTENT_ATOM = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Paginated Atom Feed</title>
+  <link rel="alternate" href="https://atom.example.com/" />
+  <link rel="next" href="/atom.xml?page=2&amp;cursor=abc" />
+  <entry>
+    <id>urn:uuid:atom-full-1</id>
+    <title>Atom XHTML Entry</title>
+    <link rel="alternate" href="https://atom.example.com/posts/1" />
+    <published>2026-12-22T08:00:00Z</published>
+    <updated>2026-12-22T09:30:00Z</updated>
+    <author><name>Alice Atom</name></author>
+    <category term="ml-systems" />
+    <link rel="enclosure" href="https://atom.example.com/files/slides.pdf" type="application/pdf" length="123456" />
+    <summary>Concise Atom summary.</summary>
+    <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Rich <em>XHTML</em> body.</p></div></content>
+  </entry>
+</feed>`;
+
+  it('validates json_feed source kind and optional adminUrl in VaultKnowledgeSource schema', () => {
+    const valid = VaultKnowledgeSourceSchema.parse({
+      id: 'zhihu-all',
+      name: 'Zhihu All Collections',
+      kind: 'json_feed',
+      urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.json',
+      adminUrl: 'https://zhihu.example.com/auth',
+      tier: 'vip',
+      authority: 'primary',
+      enabled: true,
+    });
+    expect(valid.kind).toBe('json_feed');
+    expect(valid.adminUrl).toBe('https://zhihu.example.com/auth');
+
+    // Rejects non-http(s) urlOrQuery, embedded credentials, and unsafe adminUrl
+    for (const bad of [
+      { kind: 'json_feed', urlOrQuery: 'not-a-url' },
+      { kind: 'json_feed', urlOrQuery: 'file:///etc/passwd' },
+      { kind: 'json_feed', urlOrQuery: 'http://user:pass@zhihu-bridge:8090/feeds/all.json' },
+      { kind: 'json_feed', urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.json', adminUrl: 'javascript:alert(1)' },
+      { kind: 'json_feed', urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.json', adminUrl: 'https://u:p@zhihu.example.com/auth' },
+    ]) {
+      const parsed = VaultKnowledgeSourceSchema.safeParse({
+        id: 'bad-src',
+        name: 'Bad Source',
+        tier: 'triage',
+        authority: 'primary',
+        enabled: true,
+        ...bad,
+      });
+      expect(parsed.success, `expected failure for ${JSON.stringify(bad)}`).toBe(false);
+    }
+
+    expect(tryValidateHttpFeedUrl('http://zhihu-bridge:8090/feeds/all.json?cursor=abc&limit=50')).toBe(
+      'http://zhihu-bridge:8090/feeds/all.json?cursor=abc&limit=50',
+    );
+    expect(tryValidateHttpFeedUrl('javascript:alert(1)')).toBeNull();
+    expect(tryValidateHttpFeedUrl('http://u:p@zhihu-bridge:8090/next')).toBeNull();
+  });
+
+  it('parses JSON Feed 1.1 fixtures including next_url, content_html, tags, attachments, and _bridge metadata', () => {
+    const src = makeSource({
+      id: 'zhihu-bridge',
+      name: 'Zhihu Bridge',
+      kind: 'json_feed',
+      urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.json',
+      adminUrl: 'https://zhihu.example.com/auth',
+      tier: 'vip',
+      authority: 'primary',
+    });
+
+    const parsed = parseJsonFeed11(SAMPLE_JSON_FEED_11, src, {
+      baseUrl: 'http://zhihu-bridge:8090/feeds/all.json',
+    });
+    expect(parsed.title).toBe('Zhihu Collections');
+    expect(parsed.homePageUrl).toBe('https://www.zhihu.com/collections/mine');
+    expect(parsed.nextUrl).toBe('http://zhihu-bridge:8090/feeds/all.json?cursor=eyJ0cyI6MX0&limit=50');
+    expect(parsed.authRequired).toBe(false);
+    expect(parsed.items).toHaveLength(2); // unsafe javascript: item skipped
+
+    expect(parsed.items[0]).toMatchObject({
+      id: 'answer:1001',
+      itemKey: 'answer:1001',
+      sourceKind: 'json_feed',
+      title: 'How PagedAttention Eliminates KV Fragmentation',
+      url: 'https://www.zhihu.com/answer/1001',
+      externalUrl: 'https://github.com/example/awesome-llm',
+      rawHtmlTruncated: false,
+      contentText: 'Block tables decouple logical and physical KV blocks.',
+      summary: 'A deep dive into vLLM KV block tables and copy-on-write sharing.',
+      publishedAt: '2026-12-23T08:00:00.000Z',
+      modifiedAt: '2026-12-24T10:00:00.000Z',
+      authors: ['Lin Wei'],
+      tags: ['collection:AI Systems', 'type:answer'], // case-insensitive dedup
+      attachments: [
+        {
+          url: 'http://zhihu-bridge:8090/media/abc.webp',
+          mimeType: 'image/webp',
+          title: 'KV Diagram',
+          sizeInBytes: 48_120,
+          durationInSeconds: null,
+        },
+      ],
+      bridge: {
+        collectionId: 'col-99',
+        collectionName: 'AI Systems',
+        itemType: 'answer',
+        voteupCount: 1520,
+        savedAt: '2026-12-24T10:00:00.000Z',
+        deletedUpstream: false,
+      },
+    });
+    expect(parsed.items[0]!.rawHtml).toContain('<h1>PagedAttention</h1>');
+
+    expect(parsed.items[1]).toMatchObject({
+      id: 'article:2002',
+      authors: ['Legacy V1 Author'],
+      bridge: {
+        collectionId: 'col-100',
+        collectionName: 'Archive',
+        itemType: 'article',
+        voteupCount: 12,
+        deletedUpstream: true,
+      },
+    });
+
+    // Respects bounded per-item `maxHtmlChars` cap with `rawHtmlTruncated: true`.
+    const capped = parseJsonFeed11(SAMPLE_JSON_FEED_11, src, { maxHtmlChars: 40 });
+    expect(capped.items[0]!.rawHtml?.length).toBe(40);
+    expect(capped.items[0]!.rawHtmlTruncated).toBe(true);
+
+    // Malformed JSON Feed inputs fail cleanly with FeedScoutError.
+    expect(() => parseJsonFeed11('not json', src)).toThrowError(FeedScoutError);
+    expect(() => parseJsonFeed11('[]', src)).toThrowError(FeedScoutError);
+    expect(() => parseJsonFeed11('{"title":"No items"}', src)).toThrowError(FeedScoutError);
+  });
+
+  it('parses full-content RSS 2.0 <content:encoded> and Atom 1.0 <content> with RFC 5005 <link rel="next">', () => {
+    const rssSrc = makeSource({
+      id: 'zhihu-rss',
+      kind: 'rss',
+      urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.xml',
+    });
+
+    const rssParsed = parseRssOrAtomFullContent(SAMPLE_FULL_CONTENT_RSS, rssSrc, {
+      baseUrl: 'http://zhihu-bridge:8090/feeds/all.xml',
+    });
+    expect(rssParsed.title).toBe('Zhihu RSS Bridge');
+    expect(rssParsed.homePageUrl).toBe('https://www.zhihu.com/collections/mine');
+    expect(rssParsed.nextUrl).toBe('http://zhihu-bridge:8090/feeds/all.xml?cursor=page2&limit=50');
+    expect(rssParsed.items).toHaveLength(1);
+
+    const rssItem = rssParsed.items[0]!;
+    expect(rssItem.id).toBe('answer:5001');
+    expect(rssItem.url).toBe('https://www.zhihu.com/answer/5001');
+    expect(rssItem.authors).toEqual(['Chen Ming']);
+    expect(rssItem.tags).toEqual(['collection:Systems', 'type:answer']);
+    expect(rssItem.attachments).toEqual([
+      {
+        url: 'http://zhihu-bridge:8090/media/img1.webp',
+        mimeType: 'image/webp',
+        title: null,
+        sizeInBytes: 24_000,
+        durationInSeconds: null,
+      },
+    ]);
+    // Full rawHtml retained (> 600 chars) while digest summary stays capped at 600 chars!
+    expect(rssItem.rawHtml!.length).toBeGreaterThan(2_000);
+    expect(rssItem.rawHtml).toContain('<strong>code</strong>');
+    expect(rssItem.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+
+    // Atom 1.0 with relative RFC 5005 <link rel="next"> and XHTML <content>
+    const atomSrc = makeSource({
+      id: 'atom-full',
+      kind: 'rss',
+      urlOrQuery: 'https://atom.example.com/atom.xml',
+    });
+    const atomParsed = parseRssOrAtomFullContent(SAMPLE_FULL_CONTENT_ATOM, atomSrc, {
+      baseUrl: 'https://atom.example.com/atom.xml',
+    });
+    expect(atomParsed.title).toBe('Paginated Atom Feed');
+    expect(atomParsed.nextUrl).toBe('https://atom.example.com/atom.xml?page=2&cursor=abc');
+    expect(atomParsed.items).toHaveLength(1);
+    expect(atomParsed.items[0]!.rawHtml).toContain('<p>Rich <em>XHTML</em> body.</p>');
+    expect(atomParsed.items[0]!.summary).toBe('Concise Atom summary.');
+    expect(atomParsed.items[0]!.tags).toEqual(['ml-systems']);
+    expect(atomParsed.items[0]!.attachments).toHaveLength(1);
+
+    // XXE still strictly rejected in full-content XML parser.
+    const xxe = '<!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss version="2.0"><channel><item><title>&xxe;</title><link>https://a.example/1</link></item></channel></rss>';
+    expect(() => parseRssOrAtomFullContent(xxe, rssSrc)).toThrowError(FeedScoutError);
+  });
+
+  it('detects auth_required across 401, 503 + X-Bridge-Auth-Required: 1, JSON error, and 200 bridge signals without breaking healthy sources', async () => {
+    const makeRes = (
+      status: number,
+      body: string,
+      headers: Record<string, string> = {},
+    ): SafeFetchResponse => ({
+      url: 'http://zhihu-bridge:8090/feeds/all.json',
+      finalUrl: 'http://zhihu-bridge:8090/feeds/all.json',
+      status,
+      statusText: status === 200 ? 'OK' : 'Error',
+      headers: { 'content-type': 'application/json', ...headers },
+      contentType: (headers['content-type'] ?? 'application/json').split(';')[0]!,
+      body: Buffer.from(body, 'utf8'),
+      pinnedAddress: '172.18.0.5',
+    });
+
+    expect(detectUpstreamAuthRequired(makeRes(401, JSON.stringify({ error: 'unauthorized' }))).authRequired).toBe(
+      true,
+    );
+    expect(
+      detectUpstreamAuthRequired(
+        makeRes(503, 'Service Unavailable', {
+          'content-type': 'text/plain',
+          'x-bridge-auth-required': '1',
+        }),
+      ).authRequired,
+    ).toBe(true);
+    expect(
+      detectUpstreamAuthRequired(
+        makeRes(503, JSON.stringify({ error: 'auth_required', reason: 'Session expired' })),
+      ),
+    ).toEqual({ authRequired: true, reason: 'Session expired' });
+    // Ordinary 503 without header or auth_required body is NOT authRequired.
+    expect(detectUpstreamAuthRequired(makeRes(503, 'Upstream maintenance', { 'content-type': 'text/plain' }))).toEqual({
+      authRequired: false,
+      reason: null,
+    });
+    // 200 with X-Bridge-Auth-Required: 1 signals authRequired while allowing cached items through.
+    expect(
+      detectUpstreamAuthRequired(
+        makeRes(200, SAMPLE_JSON_FEED_11, {
+          'content-type': 'application/feed+json',
+          'x-bridge-auth-required': '1',
+        }),
+      ).authRequired,
+    ).toBe(true);
+
+    // Integration: one source returns 503 auth_required, another returns 401, a third returns 200 with healthy items
+    // AND existing fetch_vault_feeds keeps digest summaries strictly capped at MAX_FEED_SUMMARY_CHARS (600 chars).
+    const hugeContentJsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Big Healthy JSON Feed',
+      items: [
+        {
+          id: 'big-1',
+          url: 'https://healthy.example/article-1',
+          title: 'Very Long Article',
+          content_html: `<p>${'Long technical prose paragraph. '.repeat(200)}</p>`,
+          date_published: '2026-12-23T12:00:00Z',
+          tags: ['systems'],
+        },
+      ],
+    });
+
+    activeApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesFeedScoutOptions: {
+          safeFetchImpl: async (url) => {
+            if (url.includes('bridge-503')) {
+              return makeRes(
+                503,
+                JSON.stringify({ error: 'auth_required', reason: 'Zhihu cookie expired' }),
+                { 'x-bridge-auth-required': '1' },
+              );
+            }
+            if (url.includes('bridge-401')) {
+              return makeRes(401, JSON.stringify({ error: 'unauthorized' }));
+            }
+            if (url.includes('bridge-200-stale')) {
+              const staleDoc = JSON.parse(SAMPLE_JSON_FEED_11) as Record<string, unknown>;
+              staleDoc.next_url = 'https://bridge-200-stale.example/feeds/all.json?cursor=eyJ0cyI6MX0&limit=25';
+              staleDoc._bridge = {
+                state: 'auth_required',
+                authRequired: true,
+                authReason: 'Captcha challenge encountered',
+                lastSyncAt: '2026-12-24T12:00:00.000Z',
+              };
+              return makeRes(200, JSON.stringify(staleDoc), {
+                'content-type': 'application/feed+json',
+                'x-bridge-auth-required': '1',
+              });
+            }
+            return makeFakeSafeResponse(url, hugeContentJsonFeed, {
+              contentType: 'application/feed+json',
+            });
+          },
+        },
+      },
+    );
+
+    const vault = await createVaultWithSources(activeApp, [
+      makeSource({
+        id: 'bridge-503',
+        name: 'Zhihu 503',
+        kind: 'json_feed',
+        urlOrQuery: 'https://bridge-503.example/feeds/all.json',
+        adminUrl: 'https://zhihu-admin.example/auth',
+        tier: 'vip',
+      }),
+      makeSource({
+        id: 'bridge-401',
+        name: 'Zhihu 401',
+        kind: 'json_feed',
+        urlOrQuery: 'https://bridge-401.example/feeds/all.json',
+        adminUrl: 'https://zhihu-admin2.example/auth',
+        tier: 'vip',
+      }),
+      makeSource({
+        id: 'healthy-json',
+        name: 'Healthy JSON Feed',
+        kind: 'json_feed',
+        urlOrQuery: 'https://healthy.example/feed.json',
+        tier: 'triage',
+      }),
+    ]);
+
+    const scoutRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { markSeen: false },
+    });
+    expect(scoutRes.statusCode).toBe(200);
+    const scoutBody = FetchVaultFeedsResponse.parse(scoutRes.json());
+
+    // Healthy source succeeded and preserved 600-char digest summary cap!
+    expect(scoutBody.items).toHaveLength(1);
+    expect(scoutBody.items[0]!.sourceId).toBe('healthy-json');
+    expect(scoutBody.items[0]!.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+    expect(scoutBody.items[0]!.tags).toEqual(['systems']);
+
+    // Both auth-required sources reported cleanly with `authRequired: true` and `adminUrl`.
+    expect(scoutBody.errors).toHaveLength(2);
+    expect(scoutBody.errors.find((e) => e.sourceId === 'bridge-503')).toMatchObject({
+      authRequired: true,
+      adminUrl: 'https://zhihu-admin.example/auth',
+    });
+    expect(scoutBody.errors.find((e) => e.sourceId === 'bridge-401')).toMatchObject({
+      authRequired: true,
+      adminUrl: 'https://zhihu-admin2.example/auth',
+    });
+
+    // `fetchFullContentSource` on 200 + `X-Bridge-Auth-Required: 1` returns cached items AND `authRequired: true`.
+    const staleFull = await activeApp.context.notesFeedScout.fetchFullContentSource(
+      vault.id,
+      makeSource({
+        id: 'bridge-200-stale',
+        name: 'Stale Bridge',
+        kind: 'json_feed',
+        urlOrQuery: 'https://bridge-200-stale.example/feeds/all.json',
+        adminUrl: 'https://zhihu-admin.example/auth',
+      }),
+    );
+    expect(staleFull.ok).toBe(true);
+    expect(staleFull.authRequired).toBe(true);
+    expect(staleFull.authReason).toBe('Captcha challenge encountered');
+    expect(staleFull.adminUrl).toBe('https://zhihu-admin.example/auth');
+    expect(staleFull.items).toHaveLength(2);
+    expect(staleFull.nextUrl).toBe(
+      'https://bridge-200-stale.example/feeds/all.json?cursor=eyJ0cyI6MX0&limit=25',
+    );
+
+    // `fetchFullContentSource` on 503 auth_required returns structured `{ ok: false, authRequired: true }` without throwing.
+    const full503 = await activeApp.context.notesFeedScout.fetchFullContentSource(vault.id, 'bridge-503');
+    expect(full503).toMatchObject({
+      ok: false,
+      authRequired: true,
+      authReason: 'Zhihu cookie expired',
+      adminUrl: 'https://zhihu-admin.example/auth',
+      items: [],
+      nextUrl: null,
+    });
+  });
+
+  it('paginates full-content fetches via nextUrl and prevents bearer token leakage on cross-origin pageUrl', async () => {
+    const seenHeaders: Array<{ url: string; auth?: string }> = [];
+    activeApp = await createTestApp(
+      {
+        POCKETAGENT_SETTINGS_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesFeedScoutOptions: {
+          safeFetchImpl: async (url, opts) => {
+            seenHeaders.push({ url, auth: opts?.headers?.authorization });
+            if (url.includes('page=2')) {
+              return makeFakeSafeResponse(
+                url,
+                JSON.stringify({
+                  version: 'https://jsonfeed.org/version/1.1',
+                  title: 'Paginated Feed',
+                  items: [
+                    {
+                      id: 'p2-item',
+                      url: 'https://feed.example.com/items/2',
+                      title: 'Page 2 Item',
+                      content_html: '<p>Page two full body</p>',
+                    },
+                  ],
+                }),
+                { contentType: 'application/feed+json' },
+              );
+            }
+            return makeFakeSafeResponse(
+              url,
+              JSON.stringify({
+                version: 'https://jsonfeed.org/version/1.1',
+                title: 'Paginated Feed',
+                next_url: 'https://feed.example.com/feed.json?page=2',
+                items: [
+                  {
+                    id: 'p1-item',
+                    url: 'https://feed.example.com/items/1',
+                    title: 'Page 1 Item',
+                    content_html: '<p>Page one full body</p>',
+                  },
+                ],
+              }),
+              { contentType: 'application/feed+json' },
+            );
+          },
+        },
+      },
+    );
+
+    const vault = await createVaultWithSources(activeApp, [
+      makeSource({
+        id: 'paged-src',
+        kind: 'json_feed',
+        urlOrQuery: 'https://feed.example.com/feed.json',
+      }),
+    ]);
+    activeApp.context.notesFeedSecrets.setSecret(vault.id, 'paged-src', 'secret-token-page-test');
+
+    const p1 = await activeApp.context.notesFeedScout.fetchFullContentSource(vault.id, 'paged-src');
+    expect(p1.ok).toBe(true);
+    expect(p1.items.map((i) => i.id)).toEqual(['p1-item']);
+    expect(p1.nextUrl).toBe('https://feed.example.com/feed.json?page=2');
+    expect(seenHeaders[0]?.auth).toBe('Bearer secret-token-page-test');
+
+    // Same-origin page 2 keeps Bearer token.
+    const p2 = await activeApp.context.notesFeedScout.fetchFullContentSource(vault.id, 'paged-src', {
+      pageUrl: p1.nextUrl!,
+    });
+    expect(p2.ok).toBe(true);
+    expect(p2.items.map((i) => i.id)).toEqual(['p2-item']);
+    expect(p2.nextUrl).toBeNull();
+    expect(seenHeaders[1]?.auth).toBe('Bearer secret-token-page-test');
+
+    // Cross-origin `pageUrl` MUST be refused BEFORE dialing safeFetchImpl (zero request, zero token leak)!
+    const crossOriginPage = await activeApp.context.notesFeedScout.fetchFullContentSource(
+      vault.id,
+      'paged-src',
+      {
+        pageUrl: 'https://other-origin.example.com/feed.json?page=2',
+      },
+    );
+    expect(crossOriginPage.ok).toBe(false);
+    expect(crossOriginPage.error).toMatch(/cross-origin pagination/i);
+    expect(seenHeaders).toHaveLength(2);
+  });
+
+  it('PA-340 rework: allows >2 MiB full-content pages up to 16 MiB while keeping 2 MiB digest cap and rejecting >16 MiB pages', async () => {
+    expect(FULL_CONTENT_FEED_MAX_BYTES).toBe(16 * 1024 * 1024);
+
+    // Build a ~3.2 MiB valid JSON Feed 1.1 page (50 articles x ~64 KiB each):
+    // exceeds the 2 MiB digest cap, stays comfortably under the 16 MiB full-content cap.
+    const articleHtml = `<p>${'Long technical Zhihu article body content. '.repeat(1_500)}</p>`;
+    const mediumLargePage = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Large Full-Content Page',
+      items: Array.from({ length: 50 }, (_, idx) => ({
+        id: `big-article-${idx}`,
+        url: `https://www.zhihu.com/question/100/answer/${idx}`,
+        title: `Long Article ${idx}`,
+        content_html: articleHtml,
+        summary: `Excerpt ${idx}`,
+      })),
+    });
+    expect(Buffer.byteLength(mediumLargePage, 'utf8')).toBeGreaterThan(2.5 * 1024 * 1024);
+    expect(Buffer.byteLength(mediumLargePage, 'utf8')).toBeLessThan(FULL_CONTENT_FEED_MAX_BYTES);
+
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/feeds/3mb.json') {
+        res.writeHead(200, { 'content-type': 'application/feed+json; charset=utf-8' });
+        res.end(mediumLargePage);
+        return;
+      }
+      if (req.url === '/feeds/over-cap-declared.json') {
+        res.writeHead(200, {
+          'content-type': 'application/feed+json; charset=utf-8',
+          'content-length': String(FULL_CONTENT_FEED_MAX_BYTES + 1024),
+        });
+        res.end();
+        return;
+      }
+      if (req.url === '/feeds/over-cap-stream.json') {
+        res.writeHead(200, { 'content-type': 'application/feed+json; charset=utf-8' });
+        const chunk = Buffer.alloc(256 * 1024, 0x20);
+        // Stream 17 MiB (> 16 MiB cap) chunked without Content-Length.
+        let sent = 0;
+        const pump = (): void => {
+          while (sent < FULL_CONTENT_FEED_MAX_BYTES + 1024 * 1024 && !res.destroyed) {
+            sent += chunk.length;
+            if (!res.write(chunk)) {
+              res.once('drain', pump);
+              return;
+            }
+          }
+          if (!res.destroyed) res.end();
+        };
+        pump();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind local server');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      activeApp = await createTestApp({
+        POCKETAGENT_TRUSTED_FEED_ORIGINS: origin,
+      });
+
+      const vault = await createVaultWithSources(activeApp, [
+        makeSource({
+          id: 'big-full',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/3mb.json`,
+        }),
+        makeSource({
+          id: 'over-cap-declared',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/over-cap-declared.json`,
+        }),
+        makeSource({
+          id: 'over-cap-stream',
+          kind: 'json_feed',
+          urlOrQuery: `${origin}/feeds/over-cap-stream.json`,
+        }),
+      ]);
+
+      // 1) Full-content reader SUCCEEDS on 3+ MiB page (< 16 MiB cap).
+      const fullRes = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'big-full',
+      );
+      expect(fullRes.ok, fullRes.error ?? '').toBe(true);
+      expect(fullRes.items).toHaveLength(50);
+      expect(fullRes.items[0]!.rawHtml!.length).toBeGreaterThan(50_000);
+      expect(fullRes.items[0]!.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+
+      // 2) Digest scout (`POST /feeds/fetch`) STILL enforces the 2 MiB cap on the exact same 3+ MiB URL!
+      const digestRes = await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceIds: ['big-full'], markSeen: false },
+      });
+      expect(digestRes.statusCode).toBe(200);
+      const digestBody = FetchVaultFeedsResponse.parse(digestRes.json());
+      expect(digestBody.items).toHaveLength(0);
+      expect(digestBody.errors).toHaveLength(1);
+      expect(digestBody.errors[0]!.error).toMatch(/size cap|exceeds limit|maximum size/i);
+
+      // 3) Over-16-MiB pages (both declared Content-Length and chunked stream) are still strictly rejected!
+      const declaredOver = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'over-cap-declared',
+      );
+      expect(declaredOver.ok).toBe(false);
+      expect(declaredOver.error).toMatch(/size cap|exceeds limit|maximum size/i);
+
+      const streamOver = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'over-cap-stream',
+      );
+      expect(streamOver.ok).toBe(false);
+      expect(streamOver.error).toMatch(/size cap|exceeded maximum size/i);
+    } finally {
+      await new Promise<void>((resolve) => {
+        srv.closeAllConnections?.();
+        srv.close(() => resolve());
+      });
+    }
+  });
+
+  it('PA-340 rework: ignores <media:content>/<media:description> in RSS/Atom body extraction and blocks untrusted feeds from reaching trusted private origins via redirect or next_url', async () => {
+    // 1) Media RSS `<media:content>` and `<media:description>` MUST NOT shadow `<description>` / `<content>`.
+    const mediaRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Media RSS Blog</title>
+    <item>
+      <guid>media-rss-1</guid>
+      <title>Article With Hero Image</title>
+      <link>https://media.example.com/post-1</link>
+      <media:content url="https://cdn.example.com/hero.jpg" medium="image" width="1200" />
+      <media:description>Hero image caption</media:description>
+      <description><![CDATA[<p>Real RSS article body paragraph.</p>]]></description>
+    </item>
+  </channel>
+</rss>`;
+    const mediaRssSrc = makeSource({
+      id: 'media-rss',
+      kind: 'rss',
+      urlOrQuery: 'https://media.example.com/rss.xml',
+    });
+    const parsedMediaRss = parseRssOrAtomFullContent(mediaRss, mediaRssSrc);
+    expect(parsedMediaRss.items).toHaveLength(1);
+    expect(parsedMediaRss.items[0]!.rawHtml).toBe('<p>Real RSS article body paragraph.</p>');
+    expect(parsedMediaRss.items[0]!.summary).toBe('Real RSS article body paragraph.');
+
+    const digestMediaRss = parseRssOrAtomFeed(mediaRss, mediaRssSrc);
+    expect(digestMediaRss[0]!.summary).toBe('Real RSS article body paragraph.');
+
+    const mediaAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <title>Media Atom</title>
+  <entry>
+    <id>urn:uuid:media-atom-1</id>
+    <title>Atom With Media Content</title>
+    <link rel="alternate" href="https://media.example.com/atom-1" />
+    <media:content url="https://cdn.example.com/thumb.png" medium="image" />
+    <content type="html">&lt;p&gt;Real Atom body content.&lt;/p&gt;</content>
+  </entry>
+</feed>`;
+    const parsedMediaAtom = parseRssOrAtomFullContent(mediaAtom, mediaRssSrc);
+    expect(parsedMediaAtom.items[0]!.rawHtml).toBe('<p>Real Atom body content.</p>');
+    expect(parsedMediaAtom.items[0]!.summary).toBe('Real Atom body content.');
+
+    // 2) Cross-origin `next_url` / `<link rel="next">` pointing at a trusted private origin is dropped to `null`.
+    const untrustedSrc = makeSource({
+      id: 'untrusted-pub',
+      kind: 'json_feed',
+      urlOrQuery: 'https://public-blog.example/feed.json',
+    });
+    const crossOriginJson = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Public Feed',
+      next_url: 'http://zhihu-bridge:8090/feeds/all.json?cursor=steal',
+      items: [
+        {
+          id: 'pub-1',
+          url: 'https://public-blog.example/post-1',
+          title: 'Public Post',
+          content_html: '<p>Hello</p>',
+        },
+      ],
+    });
+    expect(parseJsonFeed11(crossOriginJson, untrustedSrc).nextUrl).toBeNull();
+
+    const crossOriginRss = `<?xml version="1.0"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Public RSS</title>
+    <atom:link rel="next" href="http://zhihu-bridge:8090/feeds/all.xml?p=2" />
+    <item><title>Post</title><link>https://public-blog.example/post-1</link></item>
+  </channel>
+</rss>`;
+    expect(
+      parseRssOrAtomFullContent(crossOriginRss, {
+        ...untrustedSrc,
+        kind: 'rss',
+        urlOrQuery: 'https://public-blog.example/rss.xml',
+      }).nextUrl,
+    ).toBeNull();
+
+    // 3) Untrusted feed redirecting to an allowlisted trusted private origin MUST be blocked!
+    let privateBridgeHits = 0;
+    const privateBridgeSrv = http.createServer((_req, res) => {
+      privateBridgeHits++;
+      res.writeHead(200, { 'content-type': 'application/feed+json' });
+      res.end(JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', items: [] }));
+    });
+    const publicRedirectSrv = http.createServer((_req, res) => {
+      res.writeHead(302, { location: `${privateOrigin}/feeds/all.json` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => privateBridgeSrv.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => publicRedirectSrv.listen(0, '127.0.0.1', () => resolve()));
+    const privAddr = privateBridgeSrv.address();
+    const pubAddr = publicRedirectSrv.address();
+    if (!privAddr || typeof privAddr === 'string' || !pubAddr || typeof pubAddr === 'string') {
+      throw new Error('Failed to bind test servers');
+    }
+    const privateOrigin = `http://127.0.0.1:${privAddr.port}`;
+
+    try {
+      activeApp = await createTestApp(
+        { POCKETAGENT_TRUSTED_FEED_ORIGINS: privateOrigin },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          notesFeedScoutOptions: {
+            // Use REAL safeFetch with a test requestFactory routing ONLY public-IP hop 1
+            // to `publicRedirectSrv` while keeping EVERY SSRF & trustedOrigins check live!
+            safeFetchImpl: (url, opts) =>
+              safeFetch(url, {
+                ...opts,
+                dnsLookup: async (host) =>
+                  host === 'untrusted-pub.example'
+                    ? [{ address: '93.184.216.34', family: 4 }]
+                    : [{ address: '127.0.0.1', family: 4 }],
+                requestFactory: (ctx, onResponse) =>
+                  http.request(
+                    {
+                      host: '127.0.0.1',
+                      port: ctx.url.hostname === 'untrusted-pub.example' ? pubAddr.port : privAddr.port,
+                      path: `${ctx.url.pathname || '/'}${ctx.url.search}`,
+                      method: ctx.method,
+                      headers: ctx.headers,
+                      agent: false,
+                      timeout: ctx.timeoutMs,
+                    },
+                    onResponse,
+                  ),
+              }),
+          },
+        },
+      );
+
+      const vault = await createVaultWithSources(activeApp, [
+        makeSource({
+          id: 'untrusted-redirect',
+          kind: 'json_feed',
+          urlOrQuery: 'http://untrusted-pub.example/feed.json',
+        }),
+      ]);
+
+      const fullAttempt = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'untrusted-redirect',
+      );
+      expect(fullAttempt.ok).toBe(false);
+      expect(fullAttempt.error).toMatch(/Blocked|private|loopback/i);
+      expect(privateBridgeHits).toBe(0);
+
+      const digestAttempt = await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/feeds/fetch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceIds: ['untrusted-redirect'], markSeen: false },
+      });
+      expect(digestAttempt.statusCode).toBe(200);
+      const digestBody = FetchVaultFeedsResponse.parse(digestAttempt.json());
+      expect(digestBody.errors).toHaveLength(1);
+      expect(digestBody.errors[0]!.error).toMatch(/Blocked|private|loopback/i);
+      expect(privateBridgeHits).toBe(0);
+
+      // Direct cross-origin pageUrl pointing at privateOrigin is also rejected without dialing!
+      const pageAttempt = await activeApp.context.notesFeedScout.fetchFullContentSource(
+        vault.id,
+        'untrusted-redirect',
+        { pageUrl: `${privateOrigin}/feeds/all.json` },
+      );
+      expect(pageAttempt.ok).toBe(false);
+      expect(pageAttempt.error).toMatch(/cross-origin pagination/i);
+      expect(privateBridgeHits).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => {
+        privateBridgeSrv.closeAllConnections?.();
+        privateBridgeSrv.close(() => resolve());
+      });
+      await new Promise<void>((resolve) => {
+        publicRedirectSrv.closeAllConnections?.();
+        publicRedirectSrv.close(() => resolve());
+      });
+    }
+  });
+
+  it('passes adversarial large-input timing checks for JSON Feed 1.1 and full-content RSS 2.0', () => {
+    const jsonSrc = makeSource({
+      id: 'adv-json',
+      kind: 'json_feed',
+      urlOrQuery: 'https://hostile.example/feed.json',
+    });
+    const rssSrc = makeSource({
+      id: 'adv-rss',
+      kind: 'rss',
+      urlOrQuery: 'https://hostile.example/feed.xml',
+    });
+
+    const unclosedScripts = '<script>'.repeat(120_000);
+    const hugeHtml = `<p>Start.</p>${'<a '.repeat(80_000)}${' word'.repeat(250_000)}`;
+    const manyItems = Array.from({ length: MAX_FEED_JSON_ITEMS + 200 }, (_, idx) => ({
+      id: `item-${idx}`,
+      url: `https://hostile.example/item/${idx}`,
+      title: `Item ${idx}`,
+      content_html: idx === 0 ? hugeHtml : idx === 1 ? unclosedScripts : `<p>Item ${idx} body</p>`,
+      date_published: idx === 0 ? 'x'.repeat(50_000) : '2026-12-23T00:00:00Z',
+      tags: idx === 0 ? Array.from({ length: 200 }, (__, t) => `tag-${t}`) : ['ok'],
+    }));
+    const bigJsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Adversarial Feed',
+      next_url: `https://hostile.example/next?pad=${'a'.repeat(20_000)}`,
+      items: manyItems,
+    });
+
+    const bigFullRss =
+      '<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom">' +
+      `<channel><title>Hostile Full RSS</title><atom:link rel="next" href="https://hostile.example/rss?p=2" />` +
+      `<item><title>Huge Encoded</title><link>https://hostile.example/rss-1</link>` +
+      `<description><![CDATA[${unclosedScripts}]]></description>` +
+      `<content:encoded><![CDATA[${hugeHtml}]]></content:encoded></item></channel></rss>`;
+
+    const t0 = performance.now();
+    const parsedJson = parseJsonFeed11(bigJsonFeed, jsonSrc);
+    const digestItems = fullContentItemsToDigestItems(parsedJson.items);
+    const parsedRss = parseRssOrAtomFullContent(bigFullRss, rssSrc);
+    const elapsedMs = performance.now() - t0;
+
+    expect(parsedJson.items).toHaveLength(MAX_FEED_JSON_ITEMS);
+    expect(parsedJson.nextUrl).toBeNull(); // > 4096-char next_url dropped safely
+    expect(parsedJson.items[0]!.rawHtmlTruncated).toBe(true);
+    expect(parsedJson.items[0]!.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+    expect(parsedJson.items[0]!.tags.length).toBeLessThanOrEqual(32);
+    expect(parsedJson.items[0]!.publishedAt).toBeNull();
+    expect(digestItems[0]!.summary.length).toBeLessThanOrEqual(MAX_FEED_SUMMARY_CHARS);
+    expect(parsedRss.items).toHaveLength(1);
+    expect(parsedRss.items[0]!.rawHtmlTruncated).toBe(true);
+    expect(parsedRss.items[0]!.summary).toBe('');
+    expect(elapsedMs).toBeLessThan(1500);
   });
 });

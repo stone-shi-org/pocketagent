@@ -196,7 +196,20 @@ import { NotesLinkIndexService } from './notes/link-index.js';
 import { NotesVaultConfigService } from './notes/vault-config.js';
 import { NotesKnowledgeScaffoldService } from './notes/knowledge-scaffold.js';
 import { NotesClipperService, type NotesClipperServiceOptions } from './notes/clipper.js';
+import { NotesFeedSecretStore } from './notes/feed-secrets.js';
 import { NotesFeedScoutService, type NotesFeedScoutServiceOptions } from './notes/feed-scout.js';
+import {
+  NotesImportTriageService,
+  type NotesImportTriageServiceOptions,
+} from './notes/import-triage.js';
+import {
+  NotesImportClassifierService,
+  type NotesImportClassifierServiceOptions,
+} from './notes/import-classifier.js';
+import {
+  NotesImportMaterializerService,
+  type NotesImportMaterializerServiceOptions,
+} from './notes/import-materializer.js';
 import { NotesIconService } from './notes/icons.js';
 import { NotesTaskIndexService } from './notes/task-index.js';
 import { NotesCalendarService } from './notes/calendar.js';
@@ -399,6 +412,31 @@ export interface BuildAppOptions {
     Pick<
       NotesFeedScoutServiceOptions,
       'safeFetchImpl' | 'dnsLookup' | 'fetchTimeoutMs' | 'maxConcurrency' | 'now'
+    >
+  >;
+  /** PA-341: optional test seams for import triage queue (clock, watermark). */
+  notesImportTriageOptions?: Partial<
+    Pick<NotesImportTriageServiceOptions, 'now' | 'incrementalWatermark'>
+  >;
+  /** PA-341: optional test seams for batched import pre-classifier (clock, batch timeout). */
+  notesImportClassifierOptions?: Partial<
+    Pick<NotesImportClassifierServiceOptions, 'now' | 'batchTimeoutMs'>
+  >;
+  /** PA-342: optional test seams for batch import materializer (safeFetch, GitHub fetch, DNS, limits, clock). */
+  notesImportMaterializerOptions?: Partial<
+    Pick<
+      NotesImportMaterializerServiceOptions,
+      | 'safeFetchImpl'
+      | 'githubSafeFetchImpl'
+      | 'dnsLookup'
+      | 'mediaConcurrency'
+      | 'mediaMaxBytes'
+      | 'mediaMaxImagesPerNote'
+      | 'mediaTimeoutMs'
+      | 'githubApiTimeoutMs'
+      | 'githubEnrichEnabled'
+      | 'syncWaitMs'
+      | 'now'
     >
   >;
   /** PA-299: optional loopback test/demo overrides for Iconify/Openclipart & image generation fetch. */
@@ -1087,6 +1125,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     docWorkspaces,
     logger: app.log,
   });
+  // PA-340 (Knowledge Import, Phase 1): Encrypted per-source feed bearer auth store.
+  const notesFeedSecrets = new NotesFeedSecretStore({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    encKey: config.settingsEncKey,
+    logger: app.log,
+  });
+  notesVaultConfig.attachFeedSecretStore(notesFeedSecrets);
   const notesKnowledgeScaffold = new NotesKnowledgeScaffoldService({
     docWorkspaces,
     notesVaultConfig,
@@ -1103,8 +1150,34 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     db,
     docWorkspaces,
     notesVaultConfig,
+    feedSecrets: notesFeedSecrets,
+    trustedOrigins: config.trustedFeedOrigins,
     logger: app.log,
     ...(options.notesFeedScoutOptions ?? {}),
+  });
+  // PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue & resumable sync.
+  const notesImportTriage = new NotesImportTriageService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    notesFeedScout,
+    logger: app.log,
+    ...(options.notesImportTriageOptions ?? {}),
+  });
+  notesVaultConfig.onKnowledgeSourcesChanged((vaultId, prevSources, nextSources) => {
+    notesImportTriage.resetCursorsForChangedSources(vaultId, prevSources, nextSources);
+  });
+  // PA-342 (Knowledge Import, Phase 3): Background batch vault materializer.
+  const notesImportMaterializer = new NotesImportMaterializerService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    notesImportTriage,
+    notesLinks,
+    feedSecrets: notesFeedSecrets,
+    trustedOrigins: config.trustedFeedOrigins,
+    logger: app.log,
+    ...(options.notesImportMaterializerOptions ?? {}),
   });
   notesLinks.attachVaultConfigService(notesVaultConfig);
   const notesIcons = new NotesIconService({
@@ -1242,6 +1315,16 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
 
   // Enable Vector (SVG) sticker generation fallback via any configured chat model.
   clipartGenerate.attachPlannerChats(plannerChats);
+
+  // PA-341 (Knowledge Import, Phase 2): Optional batched LLM pre-classifier.
+  const notesImportClassifier = new NotesImportClassifierService({
+    db,
+    docWorkspaces,
+    notesVaultConfig,
+    plannerChats,
+    logger: app.log,
+    ...(options.notesImportClassifierOptions ?? {}),
+  });
 
   // PA-53: the Telegram bridge and its background long-poll loop. Constructed
   // after `plannerChats` (which it drives, the same way `RunExecutor` does
@@ -1476,6 +1559,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   notesVaultConfig.attachSyncService(notesSync);
   notesKnowledgeScaffold.attachSyncService(notesSync);
   notesClipper.attachSyncService(notesSync);
+  notesImportMaterializer.attachSyncService(notesSync);
   notesIcons.attachSyncService(notesSync);
   notesTasks.attachSyncService(notesSync);
   notesCalendar.attachSyncService(notesSync);
@@ -1703,6 +1787,10 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesKnowledgeScaffold,
     notesClipper,
     notesFeedScout,
+    notesFeedSecrets,
+    notesImportTriage,
+    notesImportClassifier,
+    notesImportMaterializer,
     notesIcons,
     notesTasks,
     notesCalendar,
@@ -2631,6 +2719,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     notesInkRecognition.close();
     notesIcons.close();
     noteAnnotations.close();
+    await notesImportMaterializer.stop();
     await notesSync.stop();
     docWorkspaces.close();
     usage.stop();

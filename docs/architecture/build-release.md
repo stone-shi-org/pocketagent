@@ -14,8 +14,10 @@ pnpm typecheck          # tsc --noEmit across all packages
 pnpm test               # vitest run
 pnpm generate-token     # writes POCKETAGENT_AUTH_TOKEN into .env (mode 600)
 pnpm helper:windows:check  # Windows desktop helper (C#): dotnet build + unit tests, on Linux too; skips without a .NET SDK
+pnpm zhihu-bridge:check    # standalone Zhihu Bridge sidecar (services/zhihu-bridge): cached npm ci, vitest (JUnit XML), typecheck
 
-docker/build.sh         # images: thin | claude | all (PA-64) | hub (PA-66)
+docker/build.sh            # images: thin | claude | all (PA-64) | hub (PA-66)
+scripts/build-zhihu-bridge.sh  # content-hashed sidecar build & independent publish (PA-344); skips when :src-<hash12> exists
 pnpm demo:docker        # the backend image's whole contract, against a real container
 pnpm demo:docker-holder # PA-293: two-container split (runner + server), mid-turn Claude + PTY terminal surviving server recreate + volume holder upgrade
 pnpm demo:hub           # PA-66's acceptance criteria: two real backends, a real Hub
@@ -172,3 +174,67 @@ compiled output, not source, so `lint`, `typecheck`, and `test` each run `pnpm p
 first — which since PA-66 also builds `packages/node-kit`, the Node-only sibling holding the
 security primitives `apps/server` and `apps/hub` share. When editing protocol types, run `pnpm protocol` (or a full `pnpm build`) before you
 trust a typecheck in `apps/server` or `apps/web`.
+
+## Zhihu Bridge sidecar CI & independent publish (PA-344)
+
+`services/zhihu-bridge` is a self-contained Docker sidecar (PA-343) kept strictly isolated from
+PocketAgent's pnpm workspace, `scripts/set-version.mjs` (`VERSIONED_PACKAGES`), root ESLint
+(`eslint.config.js`), root Vitest (`vitest.config.ts`), and the root Docker build context
+(`.dockerignore`).
+
+- **Test hook (`scripts/zhihu-bridge-check.sh`, wired into `./test.sh`):** computes the sidecar
+  content hash via `scripts/zhihu-bridge-hash.mjs`, runs `npm ci --include=dev --no-audit --no-fund`
+  cached by `package-lock.json` SHA-256 + `node -v` (`services/zhihu-bridge/node_modules/.pa-lockfile-hash`,
+  skipped with `--no-install`), runs `vitest` first emitting `test-reports/zhihu-bridge-junit.xml`
+  (picked up by Bamboo's `test-reports/*.xml` JUnit parser), and then runs `npm run typecheck`.
+- **Content-hashed change detection (`scripts/zhihu-bridge-hash.mjs`, `scripts/build-zhihu-bridge.sh`):**
+  computes a deterministic SHA-256 over sorted POSIX relative paths and file bytes under
+  `services/zhihu-bridge/**` (excluding `node_modules/`, `dist/`, `data/`, and `.env*`), forming
+  the immutable tag `src-<hash12>` on
+  `${PA_REGISTRY:-registry.shifamily.com/homestack}/pocketagent-zhihu-bridge`.
+  - **Registry fast-path skip & rollback-safe `:latest` retag:** unless `--force` is passed,
+    `build-zhihu-bridge.sh` runs `docker manifest inspect <image>:src-<hash12>` before building.
+    - On non-push runs, if `:src-<hash12>` exists in the registry, it logs
+      `zhihu-bridge unchanged (src-<hash12>); skipping build & push.` and exits 0 immediately
+      with **zero Docker builds and zero pushes**.
+    - On `--push` runs, when `:src-<hash12>` already exists, it compares the manifest digests of
+      `:src-<hash12>` and `:latest` via `docker buildx imagetools inspect` (with
+      `docker manifest inspect -v` fallback). If both digests match, it takes the same pure fast
+      skip (exit 0, zero build, zero retag, zero push). If `:latest` points to a different digest
+      (for example after publishing A, then B, then reverting to A) or is missing, it retags
+      `:latest` to the existing `:src-<hash12>` manifest via `docker buildx imagetools create`
+      **without rebuilding**, writes the digest to `zhihu-bridge-digest.txt`, and appends to
+      `release-digests.txt` when present. With `--dry-run`, it reports the planned retag and exits
+      without executing it.
+  - **Local hash marker cache:** for local non-push runs with no registry configured (`-r ""` or
+    `PA_REGISTRY=""`), it checks and writes `${HOME}/.cache/pocketagent-zhihu-bridge/.built` so
+    repeated local builds skip unchanged sources too.
+- **Independent publish in Bamboo (`bamboo-specs.yaml`):** unlike `./build.sh -p` (which requires
+  a PocketAgent semver git tag on `HEAD`), `./scripts/build-zhihu-bridge.sh --push` publishes
+  `:src-<hash12>` and `:latest` (or retags `:latest` on rollback) whenever `services/zhihu-bridge/**`
+  changes on `master` (or a tagged commit) without cutting a PocketAgent release. Non-default plan
+  branches invoke `./scripts/build-zhihu-bridge.sh` without `--push` so Dockerfile edits are
+  verified locally without publishing. Pushing uses the `pocketagent-builder` `docker-container`
+  buildx builder (matching `docker/build.sh`'s split-horizon DNS handling), writes the pushed or
+  retagged digest from `--metadata-file` to `zhihu-bridge-digest.txt` (declared as an optional
+  job-level Bamboo artifact with `required: false`), and appends the digest lines to
+  `release-digests.txt` when present.
+  - **Note on untagged `master` builds (`build.sh -p` pre-existing limitation):** `./build.sh -p`
+    exits 1 when `HEAD` carries no release tag (PA-65). Because `./scripts/build-zhihu-bridge.sh --push`
+    runs *before* `./build.sh -p` in `bamboo-specs.yaml`, any sidecar publish or `:latest` rollback
+    retag and its `zhihu-bridge-digest.txt` file already complete before `./build.sh -p` runs, and
+    Bamboo collects job-level `artifacts:` even when a later step fails; however, the script task
+    itself still exits non-zero on untagged commits (and non-final tasks listed after it, such as
+    `test-parser`, do not execute on that exit) unless the Bamboo plan invokes `./build.sh` without
+    `-p` for untagged builds.
+
+### Manual commands
+
+```bash
+pnpm zhihu-bridge:check                                   # cached npm ci + vitest (JUnit XML) + typecheck
+./scripts/build-zhihu-bridge.sh --dry-run                 # check registry skip status and print planned tags
+./scripts/build-zhihu-bridge.sh --dry-run --push          # same, planning a push of :src-<hash12> + :latest
+./scripts/build-zhihu-bridge.sh -r ""                     # local-only build using ~/.cache/pocketagent-zhihu-bridge/.built
+./scripts/build-zhihu-bridge.sh --force --push            # bypass skip check and force rebuild + publish
+PA_PLATFORM=linux/amd64 ./scripts/build-zhihu-bridge.sh -r registry.example.com/ns --push
+```

@@ -12,8 +12,10 @@ import {
   VAULT_KNOWLEDGE_SOURCE_ID_RE,
   VaultKnowledgeSource,
   VaultKnowledgeSourceAuthority,
+  VaultKnowledgeSourceBase,
   VaultKnowledgeSourceKind,
   VaultKnowledgeSourceTier,
+  validateKnowledgeSourceAdminUrl,
   validateKnowledgeSourceUrlOrQuery,
   validateVaultKnowledgeFolderPath,
 } from './notes-config.js';
@@ -1557,6 +1559,8 @@ export const VaultFeedItem = z.object({
   commentCount: z.number().int().nonnegative().nullable().optional(),
   /** Optional discussion URL (e.g. HN `https://news.ycombinator.com/item?id=...` or HF paper page). */
   discussionUrl: z.string().nullable().optional(),
+  /** PA-340: Optional normalized tags/categories (JSON Feed 1.1 `tags[]`, RSS/Atom `<category>`). */
+  tags: z.array(z.string()).optional(),
 });
 export type VaultFeedItem = z.infer<typeof VaultFeedItem>;
 
@@ -1565,6 +1569,10 @@ export const VaultFeedSourceError = z.object({
   sourceName: z.string().optional(),
   sourceKind: VaultKnowledgeSourceKind.optional(),
   error: z.string(),
+  /** PA-340: True when upstream returned `401`, `503` + `X-Bridge-Auth-Required: 1`, or `{ error: "auth_required" }`. */
+  authRequired: z.boolean().optional(),
+  /** PA-340: Optional operator-configured `adminUrl` for re-authentication when `authRequired` is true. */
+  adminUrl: z.string().nullable().optional(),
 });
 export type VaultFeedSourceError = z.infer<typeof VaultFeedSourceError>;
 
@@ -1614,6 +1622,7 @@ export const TestVaultFeedSource = z
       .max(MAX_VAULT_KNOWLEDGE_SOURCE_ITEMS_PER_FETCH)
       .default(MAX_FEED_TEST_ITEMS),
     enabled: z.boolean().default(true),
+    adminUrl: z.string().trim().min(1).max(2048).optional(),
   })
   .superRefine((src, ctx) => {
     const check = validateKnowledgeSourceUrlOrQuery(src.kind, src.urlOrQuery);
@@ -1623,6 +1632,16 @@ export const TestVaultFeedSource = z
         message: check.error,
         path: ['urlOrQuery'],
       });
+    }
+    if (src.adminUrl !== undefined) {
+      const adminCheck = validateKnowledgeSourceAdminUrl(src.adminUrl);
+      if (!adminCheck.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: adminCheck.error,
+          path: ['adminUrl'],
+        });
+      }
     }
   });
 export type TestVaultFeedSource = z.infer<typeof TestVaultFeedSource>;
@@ -1640,8 +1659,78 @@ export const TestVaultFeedResponse = z.object({
   source: VaultKnowledgeSource,
   items: z.array(VaultFeedItem),
   error: z.string().nullable(),
+  /** PA-340: True when upstream requires authentication or sidecar re-login. */
+  authRequired: z.boolean().optional(),
+  /** PA-340: Optional operator-configured `adminUrl` for re-authentication. */
+  adminUrl: z.string().nullable().optional(),
 });
 export type TestVaultFeedResponse = z.infer<typeof TestVaultFeedResponse>;
+
+/**
+ * PA-340: Encrypted per-source bearer token management DTOs (`PUT` / `DELETE`
+ * `/api/notes/vaults/:id/feeds/sources/:sourceId/secret`) and source metadata
+ * summary (`GET /api/notes/vaults/:id/feeds/sources`). Write-only: no reveal
+ * route exists, and plaintext tokens are never returned or persisted in
+ * `vault.json`.
+ */
+export const MAX_FEED_AUTH_TOKEN_CHARS = 4096;
+
+const FEED_TOKEN_CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+
+export const SetVaultFeedSourceSecretRequest = z
+  .object({
+    token: z
+      .string()
+      .trim()
+      .min(1, 'Bearer token is required.')
+      .max(
+        MAX_FEED_AUTH_TOKEN_CHARS,
+        `Bearer token exceeds maximum length of ${MAX_FEED_AUTH_TOKEN_CHARS} characters.`,
+      ),
+  })
+  .superRefine((data, ctx) => {
+    if (FEED_TOKEN_CONTROL_CHARS_RE.test(data.token)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Bearer token must not contain control characters or newlines.',
+        path: ['token'],
+      });
+    }
+  });
+export type SetVaultFeedSourceSecretRequest = z.infer<typeof SetVaultFeedSourceSecretRequest>;
+
+export const SetVaultFeedSourceSecretResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  hasAuthToken: z.literal(true),
+  updatedAt: z.number().int(),
+});
+export type SetVaultFeedSourceSecretResponse = z.infer<typeof SetVaultFeedSourceSecretResponse>;
+
+export const DeleteVaultFeedSourceSecretResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  hasAuthToken: z.literal(false),
+  deleted: z.boolean(),
+});
+export type DeleteVaultFeedSourceSecretResponse = z.infer<
+  typeof DeleteVaultFeedSourceSecretResponse
+>;
+
+export const VaultFeedSourceSummary = VaultKnowledgeSourceBase.extend({
+  hasAuthToken: z.boolean(),
+  tokenOriginMismatch: z.boolean().optional(),
+});
+export type VaultFeedSourceSummary = z.infer<typeof VaultFeedSourceSummary>;
+
+export const VaultFeedSourcesResponse = z.object({
+  vaultId: z.string(),
+  encryptionAvailable: z.boolean(),
+  sources: z.array(VaultFeedSourceSummary),
+});
+export type VaultFeedSourcesResponse = z.infer<typeof VaultFeedSourcesResponse>;
 
 /**
  * PA-332: Explicitly marks previously scouted feed items as seen in
@@ -1687,3 +1776,432 @@ export const MarkVaultFeedsSeenResponse = z.object({
   markedCount: z.number().int().nonnegative(),
 });
 export type MarkVaultFeedsSeenResponse = z.infer<typeof MarkVaultFeedsSeenResponse>;
+
+/**
+ * PA-341 (Knowledge Import, Phase 2): Durable SQLite triage queue, resumable
+ * backfill / incremental sync, generic JSON Feed 1.1 push ingest, bulk triage
+ * updates, and optional batched LLM pre-classifier DTOs.
+ */
+export const DEFAULT_IMPORT_SYNC_MAX_PAGES = 5;
+export const MAX_IMPORT_SYNC_PAGES = 20;
+export const MAX_IMPORT_PUSH_ITEMS = 200;
+export const MAX_IMPORT_PUSH_BODY_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_IMPORT_LIST_LIMIT = 50;
+export const MAX_IMPORT_LIST_LIMIT = 200;
+export const MAX_IMPORT_BATCH_IDS = 500;
+export const DEFAULT_IMPORT_CLASSIFY_BATCH_SIZE = 25;
+export const MAX_IMPORT_CLASSIFY_BATCH_SIZE = 25;
+export const DEFAULT_IMPORT_CLASSIFY_MAX_ITEMS = 100;
+export const MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST = 250;
+export const MAX_IMPORT_CLASSIFY_EXCERPT_CHARS = 400;
+export const MAX_IMPORT_CLASSIFY_REASON_CHARS = 240;
+
+export const VaultImportItemStatus = z.enum([
+  'pending',
+  'approved',
+  'imported',
+  'skipped',
+  'deleted_upstream',
+]);
+export type VaultImportItemStatus = z.infer<typeof VaultImportItemStatus>;
+
+export const VaultImportSyncMode = z.enum(['incremental', 'backfill']);
+export type VaultImportSyncMode = z.infer<typeof VaultImportSyncMode>;
+
+export const VaultImportItem = z.object({
+  id: z.string(),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  externalId: z.string(),
+  canonicalUrl: z.string(),
+  collectionName: z.string(),
+  itemType: z.string(),
+  title: z.string(),
+  author: z.string(),
+  voteupCount: z.number().int().nullable(),
+  publishedAt: z.string().nullable(),
+  excerpt: z.string(),
+  outboundUrls: z.array(z.string()),
+  outboundHosts: z.array(z.string()),
+  status: VaultImportItemStatus,
+  proposedCategory: z.string().nullable(),
+  chosenCategory: z.string().nullable(),
+  confidence: z.number().min(0).max(1).nullable(),
+  reason: z.string().nullable(),
+  landedPath: z.string().nullable(),
+  hasRawHtml: z.boolean(),
+  /** PA-341 rework: True when a restored/purged item is awaiting `raw_html` refill on next sync/push. */
+  needsRefetch: z.boolean().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type VaultImportItem = z.infer<typeof VaultImportItem>;
+
+export const VaultImportCursor = z.object({
+  vaultId: z.string(),
+  sourceId: z.string(),
+  backfillNextUrl: z.string().nullable(),
+  backfillCompleted: z.boolean(),
+  /** PA-341 rework: Resume URL persisted when incremental sync stops before hitting known items. */
+  incrementalNextUrl: z.string().nullable().optional(),
+  /** PA-341 rework: True while an incremental sync run is mid-catchup and will resume from `incrementalNextUrl`. */
+  incrementalPending: z.boolean().optional(),
+  lastSyncAt: z.number().int().nullable(),
+  lastSyncMode: VaultImportSyncMode.nullable(),
+  authRequired: z.boolean(),
+  lastError: z.string().nullable(),
+  adminUrl: z.string().nullable(),
+});
+export type VaultImportCursor = z.infer<typeof VaultImportCursor>;
+
+export const SyncVaultImportsRequest = z.object({
+  sourceId: z
+    .string()
+    .trim()
+    .regex(
+      VAULT_KNOWLEDGE_SOURCE_ID_RE,
+      'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+    ),
+  mode: VaultImportSyncMode.default('incremental'),
+  maxPages: z.number().int().min(1).max(MAX_IMPORT_SYNC_PAGES).optional(),
+  resetCursor: z.boolean().optional(),
+});
+export type SyncVaultImportsRequest = z.infer<typeof SyncVaultImportsRequest>;
+
+export const SyncVaultImportsResponse = z.object({
+  ok: z.boolean(),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  mode: VaultImportSyncMode,
+  pagesFetched: z.number().int().nonnegative(),
+  itemsSeen: z.number().int().nonnegative(),
+  insertedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Count of existing pending/approved rows whose missing `raw_html` was refilled. */
+  refilledCount: z.number().int().nonnegative().optional(),
+  autoSkippedCount: z.number().int().nonnegative(),
+  dedupedCount: z.number().int().nonnegative(),
+  stoppedEarly: z.boolean(),
+  backfillCompleted: z.boolean(),
+  nextUrl: z.string().nullable(),
+  authRequired: z.boolean(),
+  adminUrl: z.string().nullable(),
+  error: z.string().nullable(),
+  cursor: VaultImportCursor,
+});
+export type SyncVaultImportsResponse = z.infer<typeof SyncVaultImportsResponse>;
+
+export const PushVaultImportsFeedPayload = z
+  .object({
+    version: z.string().optional(),
+    title: z.string().optional(),
+    home_page_url: z.string().optional(),
+    next_url: z.string().optional(),
+    items: z
+      .array(z.record(z.string(), z.unknown()))
+      .max(
+        MAX_IMPORT_PUSH_ITEMS,
+        `Push batch exceeds maximum of ${MAX_IMPORT_PUSH_ITEMS} items per request.`,
+      ),
+  })
+  .passthrough();
+export type PushVaultImportsFeedPayload = z.infer<typeof PushVaultImportsFeedPayload>;
+
+export const PushVaultImportsRequest = z
+  .object({
+    sourceId: z
+      .string()
+      .trim()
+      .regex(
+        VAULT_KNOWLEDGE_SOURCE_ID_RE,
+        'Source id must be 1-120 characters of letters, digits, ".", "_", or "-" starting with a letter or digit.',
+      )
+      .optional(),
+    sourceName: z.string().trim().min(1).max(160).optional(),
+    feed: PushVaultImportsFeedPayload.optional(),
+    version: z.string().optional(),
+    title: z.string().optional(),
+    home_page_url: z.string().optional(),
+    next_url: z.string().optional(),
+    items: z
+      .array(z.record(z.string(), z.unknown()))
+      .max(
+        MAX_IMPORT_PUSH_ITEMS,
+        `Push batch exceeds maximum of ${MAX_IMPORT_PUSH_ITEMS} items per request.`,
+      )
+      .optional(),
+  })
+  .passthrough()
+  .superRefine((data, ctx) => {
+    if (!data.feed && !Array.isArray(data.items)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Request must provide a JSON Feed 1.1 object in "feed" or a top-level "items" array.',
+        path: ['items'],
+      });
+    }
+  });
+export type PushVaultImportsRequest = z.infer<typeof PushVaultImportsRequest>;
+
+export const PushVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  sourceId: z.string(),
+  receivedCount: z.number().int().nonnegative(),
+  insertedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Count of existing pending/approved rows whose missing `raw_html` was refilled. */
+  refilledCount: z.number().int().nonnegative().optional(),
+  autoSkippedCount: z.number().int().nonnegative(),
+  dedupedCount: z.number().int().nonnegative(),
+  invalidCount: z.number().int().nonnegative(),
+});
+export type PushVaultImportsResponse = z.infer<typeof PushVaultImportsResponse>;
+
+export const ListVaultImportsStatusFilter = z.enum([
+  'all',
+  'pending',
+  'approved',
+  'imported',
+  'skipped',
+  'deleted_upstream',
+]);
+export type ListVaultImportsStatusFilter = z.infer<typeof ListVaultImportsStatusFilter>;
+
+export const ListVaultImportsQuery = z.object({
+  status: ListVaultImportsStatusFilter.optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  itemType: z.string().trim().min(1).max(64).optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(MAX_IMPORT_LIST_LIMIT).optional(),
+  offset: z.coerce.number().int().min(0).max(100_000).optional(),
+});
+export type ListVaultImportsQuery = z.infer<typeof ListVaultImportsQuery>;
+
+export const VaultImportStatusCounts = z.object({
+  pending: z.number().int().nonnegative(),
+  approved: z.number().int().nonnegative(),
+  imported: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  deleted_upstream: z.number().int().nonnegative(),
+});
+export type VaultImportStatusCounts = z.infer<typeof VaultImportStatusCounts>;
+
+export const ListVaultImportsResponse = z.object({
+  vaultId: z.string(),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  items: z.array(VaultImportItem),
+  byStatus: VaultImportStatusCounts,
+  byCollection: z.record(z.string(), z.number().int().nonnegative()),
+  byCategory: z.record(z.string(), z.number().int().nonnegative()),
+  cursors: z.array(VaultImportCursor),
+});
+export type ListVaultImportsResponse = z.infer<typeof ListVaultImportsResponse>;
+
+export const BatchUpdateImportStatus = z.enum(['pending', 'approved', 'skipped']);
+export type BatchUpdateImportStatus = z.infer<typeof BatchUpdateImportStatus>;
+
+export const BatchImportRefusalReason = z.enum([
+  'not_found',
+  'already_imported',
+  'deleted_upstream',
+  'content_purged',
+]);
+export type BatchImportRefusalReason = z.infer<typeof BatchImportRefusalReason>;
+
+export const BatchUpdateVaultImportRefusal = z.object({
+  id: z.string(),
+  reason: BatchImportRefusalReason,
+  message: z.string(),
+});
+export type BatchUpdateVaultImportRefusal = z.infer<typeof BatchUpdateVaultImportRefusal>;
+
+export const VaultImportSelectionFilter = z.object({
+  status: VaultImportItemStatus.optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  category: z.string().trim().min(1).max(80).optional(),
+  itemType: z.string().trim().min(1).max(64).optional(),
+  q: z.string().trim().min(1).max(200).optional(),
+});
+export type VaultImportSelectionFilter = z.infer<typeof VaultImportSelectionFilter>;
+
+export const BatchUpdateVaultImportsRequest = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(64)).min(1).max(MAX_IMPORT_BATCH_IDS).optional(),
+    filter: VaultImportSelectionFilter.optional(),
+    status: BatchUpdateImportStatus.optional(),
+    chosenCategory: z.string().trim().min(1).max(80).nullable().optional(),
+    /**
+     * PA-341 rework: Explicit restore flag moving purged `skipped` rows back to
+     * `pending` with `needs_refetch = true` so the next sync/push refills `raw_html`.
+     */
+    restore: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasIds = Array.isArray(data.ids) && data.ids.length > 0;
+    const hasFilter = data.filter !== undefined;
+    if (!hasIds && !hasFilter) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must specify either "ids" or "filter" to select items.',
+        path: ['ids'],
+      });
+    }
+    if (hasIds && hasFilter) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Specify either "ids" or "filter", not both.',
+        path: ['filter'],
+      });
+    }
+    if (
+      data.status === undefined &&
+      data.chosenCategory === undefined &&
+      data.restore !== true
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must specify at least one of "status", "chosenCategory", or "restore".',
+        path: ['status'],
+      });
+    }
+    if (data.restore === true && data.status !== undefined && data.status !== 'pending') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '"restore: true" can only transition items to "pending".',
+        path: ['status'],
+      });
+    }
+    if (data.chosenCategory === 'skip' && data.status === 'approved') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set status to "approved" when chosenCategory is "skip".',
+        path: ['status'],
+      });
+    }
+  });
+export type BatchUpdateVaultImportsRequest = z.infer<typeof BatchUpdateVaultImportsRequest>;
+
+export const BatchUpdateVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  updatedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Per-item IDs successfully updated in this batch call. */
+  updated: z.array(z.string()).optional(),
+  /** PA-341 rework: Per-item refusals (e.g. `deleted_upstream`, `content_purged`, `already_imported`). */
+  refused: z.array(BatchUpdateVaultImportRefusal).optional(),
+});
+export type BatchUpdateVaultImportsResponse = z.infer<typeof BatchUpdateVaultImportsResponse>;
+
+export const ClassifyVaultImportsRequest = z.object({
+  ids: z
+    .array(z.string().trim().min(1).max(64))
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST)
+    .optional(),
+  sourceId: z.string().trim().min(1).max(120).optional(),
+  collection: z.string().trim().min(1).max(200).optional(),
+  onlyUnclassified: z.boolean().default(true),
+  maxItems: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_ITEMS_PER_REQUEST)
+    .default(DEFAULT_IMPORT_CLASSIFY_MAX_ITEMS),
+  batchSize: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_CLASSIFY_BATCH_SIZE)
+    .default(DEFAULT_IMPORT_CLASSIFY_BATCH_SIZE),
+  modelId: z.string().trim().min(1).max(160).optional(),
+});
+export type ClassifyVaultImportsRequest = z.infer<typeof ClassifyVaultImportsRequest>;
+
+export const ClassifyVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  model: z.string().nullable(),
+  batchesRun: z.number().int().nonnegative(),
+  attemptedCount: z.number().int().nonnegative(),
+  classifiedCount: z.number().int().nonnegative(),
+  fallbackCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  errors: z.array(z.string()),
+});
+export type ClassifyVaultImportsResponse = z.infer<typeof ClassifyVaultImportsResponse>;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3): Background batch vault materializer DTOs
+ * for `POST /api/notes/vaults/:id/imports/materialize` and
+ * `GET /api/notes/vaults/:id/imports/jobs/:jobId`.
+ */
+export const DEFAULT_IMPORT_MATERIALIZE_BATCH_SIZE = 50;
+export const MAX_IMPORT_MATERIALIZE_BATCH_SIZE = 200;
+export const MAX_IMPORT_MATERIALIZE_ITEM_IDS = 500;
+
+export const VaultImportJobStatus = z.enum(['running', 'completed', 'failed']);
+export type VaultImportJobStatus = z.infer<typeof VaultImportJobStatus>;
+
+export const VaultImportJobError = z.object({
+  itemId: z.string(),
+  message: z.string(),
+});
+export type VaultImportJobError = z.infer<typeof VaultImportJobError>;
+
+export const MaterializeVaultImportsRequest = z.object({
+  itemIds: z
+    .array(z.string().trim().min(1).max(64))
+    .min(1)
+    .max(MAX_IMPORT_MATERIALIZE_ITEM_IDS)
+    .optional(),
+  batchSize: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_IMPORT_MATERIALIZE_BATCH_SIZE)
+    .default(DEFAULT_IMPORT_MATERIALIZE_BATCH_SIZE),
+});
+export type MaterializeVaultImportsRequest = z.infer<typeof MaterializeVaultImportsRequest>;
+
+export const MaterializeVaultImportsResponse = z.object({
+  ok: z.literal(true),
+  vaultId: z.string(),
+  jobId: z.string(),
+  total: z.number().int().nonnegative(),
+  status: VaultImportJobStatus,
+});
+export type MaterializeVaultImportsResponse = z.infer<typeof MaterializeVaultImportsResponse>;
+
+export const VaultImportJobSkippedItem = z.object({
+  itemId: z.string(),
+  reason: z.string(),
+});
+export type VaultImportJobSkippedItem = z.infer<typeof VaultImportJobSkippedItem>;
+
+export const VaultImportJobProgressResponse = z.object({
+  jobId: z.string(),
+  vaultId: z.string(),
+  status: VaultImportJobStatus,
+  total: z.number().int().nonnegative(),
+  processed: z.number().int().nonnegative(),
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  /** PA-342 rework: Items skipped mid-job because their triage status or category changed. */
+  skipped: z.number().int().nonnegative().optional(),
+  skippedItems: z.array(VaultImportJobSkippedItem).optional(),
+  downloadedImages: z.number().int().nonnegative(),
+  reusedImages: z.number().int().nonnegative(),
+  missingImages: z.number().int().nonnegative(),
+  landedPaths: z.array(z.string()),
+  errors: z.array(VaultImportJobError),
+  commitShas: z.array(z.string()),
+  startedAt: z.number().int(),
+  finishedAt: z.number().int().nullable(),
+});
+export type VaultImportJobProgressResponse = z.infer<typeof VaultImportJobProgressResponse>;

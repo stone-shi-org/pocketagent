@@ -4,6 +4,8 @@ import type { Readable } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BatchUpdateNoteAnnotationsRequest,
+  BatchUpdateVaultImportsRequest,
+  ClassifyVaultImportsRequest,
   ClipUrlRequest,
   ConvertInkToTextRequest,
   CreateDayPlannerBlockRequest,
@@ -17,11 +19,14 @@ import {
   DiscardVaultWorktreeRequest,
   FetchVaultFeedsRequest,
   LIMITS,
+  ListVaultImportsQuery,
   MAX_ATTACHMENT_NAME_CHARS,
+  MAX_IMPORT_PUSH_BODY_BYTES,
   MAX_INK_NOTEBOOK_PDF_BYTES,
   ManagePaperNotebookPagesRequest,
   ManagePdfNotebookPagesRequest,
   MarkVaultFeedsSeenRequest,
+  MaterializeVaultImportsRequest,
   MergeVaultWorktreeRequest,
   NoteCaptureRequest,
   NoteCompletionRequest,
@@ -32,6 +37,7 @@ import {
   NotesSearchRequest,
   OpenPeriodicNoteRequest,
   PatchVaultConfigRequest,
+  PushVaultImportsRequest,
   ResolveVaultSyncConflictsRequest,
   SaveInkNotebookPageRequest,
   SaveNoteRequest,
@@ -39,6 +45,8 @@ import {
   SetNoteFileIconRequest,
   SetNotePinRequest,
   SetNoteStarRequest,
+  SetVaultFeedSourceSecretRequest,
+  SyncVaultImportsRequest,
   TestVaultFeedRequest,
   ToggleNoteTaskRequest,
   ToggleNotebookFlagRequest,
@@ -54,8 +62,10 @@ import {
   VaultIconSvgBatchRequest,
   VaultLearningStatusQuery,
   buildTranslateMessages,
+  normalizeVaultKnowledgeConfig,
   resolveEffectiveNoteAutocompleteMode,
   resolveEffectiveNoteDictationCleanupMode,
+  stripVaultKnowledgeSourceRuntimeFields,
   type NoteCompletionResponse,
   type NoteDictationCleanupResponse,
   type NoteVaultListResponse,
@@ -63,6 +73,7 @@ import {
   type SetNotePinResponse,
   type SetNoteStarResponse,
   type TriggerVaultSyncResponse,
+  type VaultFeedSourcesResponse,
 } from '@pocketagent/protocol';
 import { AttachmentError, tooLargeMessage } from '../attachments/index.js';
 import {
@@ -79,7 +90,12 @@ import { InkRecognitionError } from '../notes/ink-recognition.js';
 import { VaultConfigError } from '../notes/vault-config.js';
 import { KnowledgeScaffoldError } from '../notes/knowledge-scaffold.js';
 import { ClipperError } from '../notes/clipper.js';
+import { FeedSecretError, summarizeSourceSecretStatus } from '../notes/feed-secrets.js';
 import { FeedScoutError } from '../notes/feed-scout.js';
+import { ImportTriageError } from '../notes/import-triage.js';
+import { ImportClassifierError } from '../notes/import-classifier.js';
+import { ImportMaterializerError } from '../notes/import-materializer.js';
+import { ImportMediaError } from '../notes/import-media.js';
 import { NotesSyncError } from '../notes/sync.js';
 import {
   hasPinnedNotesInVault,
@@ -173,6 +189,47 @@ function mapNotesError(reply: FastifyReply, err: unknown): FastifyReply | never 
     });
   }
   if (err instanceof FeedScoutError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof FeedSecretError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportTriageError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportClassifierError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+      },
+    });
+  }
+  if (err instanceof ImportMaterializerError) {
+    return reply.code(err.statusCode).send({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      },
+    });
+  }
+  if (err instanceof ImportMediaError) {
     return reply.code(err.statusCode).send({
       error: {
         code: err.code,
@@ -704,6 +761,287 @@ export const notesRoutes: FastifyPluginAsync = async (app) => {
     }
     try {
       const result = app.pocket.notesFeedScout.markVaultFeedsSeen(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Returns configured feed source metadata
+   * with boolean `hasAuthToken` summary and encryption availability — never
+   * revealing secret bytes. Strictly browser cookie session (+ CSRF) or bound
+   * Hub `pah_` only (refused on `/mcp` and `isAllowedProvisionRoute`).
+   */
+  app.get('/api/notes/vaults/:id/feeds/sources', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed sources')) return reply;
+    const { id } = request.params as { id: string };
+    try {
+      const cfg = app.pocket.notesVaultConfig.getConfig(id);
+      const knowledge = normalizeVaultKnowledgeConfig(cfg.config.knowledge);
+      const secretMeta = app.pocket.notesFeedSecrets.listSecretMetadata(id);
+      const body: VaultFeedSourcesResponse = {
+        vaultId: id,
+        encryptionAvailable: app.pocket.notesFeedSecrets.encryptionAvailable,
+        sources: knowledge.sources.map((src) => {
+          const clean = stripVaultKnowledgeSourceRuntimeFields(src);
+          const status = summarizeSourceSecretStatus(secretMeta.get(clean.id), clean.urlOrQuery);
+          return {
+            ...clean,
+            hasAuthToken: status.hasAuthToken,
+            tokenOriginMismatch: status.tokenOriginMismatch,
+          };
+        }),
+      };
+      return noStore(reply).send(body);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Write-only per-source encrypted bearer
+   * token set/rotate route. Never writes to `.pocketagent-notes/vault.json`,
+   * never reveals or logs token values, and is restricted strictly to browser
+   * cookie session (+ CSRF) or bound Hub `pah_` (refused on `/mcp` and
+   * `isAllowedProvisionRoute`).
+   */
+  app.put('/api/notes/vaults/:id/feeds/sources/:sourceId/secret', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed source secrets')) return reply;
+    const { id, sourceId } = request.params as { id: string; sourceId: string };
+    const parsed = SetVaultFeedSourceSecretRequest.safeParse(request.body);
+    if (!parsed.success) {
+      // Never echo request body or bearer token in validation errors.
+      return reply.code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid feed secret payload.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesFeedSecrets.setSecret(id, sourceId, parsed.data.token);
+      auditConfigChange(request, 'notes feed source secret updated', {
+        vaultId: id,
+        sourceId: result.sourceId,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-340 (Knowledge Import, Phase 1): Clears any stored encrypted bearer
+   * token for `(vaultId, sourceId)`. Same auth boundary as PUT secret.
+   */
+  app.delete('/api/notes/vaults/:id/feeds/sources/:sourceId/secret', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault feed source secrets')) return reply;
+    const { id, sourceId } = request.params as { id: string; sourceId: string };
+    try {
+      const result = app.pocket.notesFeedSecrets.deleteSecret(id, sourceId);
+      auditConfigChange(request, 'notes feed source secret deleted', {
+        vaultId: id,
+        sourceId: result.sourceId,
+        deleted: result.deleted,
+      });
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  // ---- PA-341 (Knowledge Import, Phase 2): Durable triage queue, sync, push & pre-classifier ----
+
+  /**
+   * PA-341: Incremental or resumable backfill sync from a configured full-content
+   * feed source into SQLite `note_import_items` + `note_import_cursors`.
+   * Restricted strictly to browser cookie session (+ CSRF) or bound Hub `pah_`
+   * (refused on `/mcp` and `isAllowedProvisionRoute`). Never logs item text.
+   */
+  app.post('/api/notes/vaults/:id/imports/sync', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import sync')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = SyncVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid import sync payload.',
+        },
+      });
+    }
+    try {
+      const result = await app.pocket.notesImportTriage.syncSource(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Generic normalized JSON Feed 1.1 batch ingest feeding the same
+   * SQLite triage queue and dedup ledger as live sync (bounded payload & count).
+   */
+  app.post(
+    '/api/notes/vaults/:id/imports/push',
+    { bodyLimit: MAX_IMPORT_PUSH_BODY_BYTES },
+    async (request, reply) => {
+      if (refuseDisallowedPrincipal(request, reply, 'Vault import push')) return reply;
+      const { id } = request.params as { id: string };
+      const parsed = PushVaultImportsRequest.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        // Never echo pushed item titles, URLs, excerpts, or HTML in validation errors.
+        return noStore(reply).code(400).send({
+          error: {
+            code: 'bad_request',
+            message: parsed.error.issues[0]?.message ?? 'Invalid JSON Feed push payload.',
+          },
+        });
+      }
+      try {
+        const result = app.pocket.notesImportTriage.pushJsonFeed(id, parsed.data);
+        return noStore(reply).send(result);
+      } catch (err) {
+        return mapNotesError(reply, err);
+      }
+    },
+  );
+
+  /**
+   * PA-341: Paginated triage queue list with filters (`status`, `sourceId`,
+   * `collection`, `category`, `itemType`, `q`) and vault-wide facets
+   * (`byStatus`, `byCollection`, `byCategory`, `cursors`).
+   */
+  app.get('/api/notes/vaults/:id/imports', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import queue')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ListVaultImportsQuery.safeParse(request.query ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid import query parameters.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportTriage.listImports(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Bulk update `status` (`pending` / `approved` / `skipped`) and/or
+   * `chosenCategory` by explicit item IDs or filtered selection. Automatically
+   * clears `raw_html` when items transition to `'skipped'`.
+   */
+  app.patch('/api/notes/vaults/:id/imports/batch', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import triage')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = BatchUpdateVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid batch triage payload.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportTriage.batchUpdateImports(id, parsed.data);
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-341: Optional batched LLM pre-classifier over `pending` triage items
+   * (`chosen_category IS NULL`). Uses nonce-fenced untrusted item metadata
+   * (<= 400-char excerpt, hostnames only), never touches non-pending items or
+   * vault files, and logs zero item text.
+   */
+  app.post('/api/notes/vaults/:id/imports/classify', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import classification')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = ClassifyVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid classification request.',
+        },
+      });
+    }
+
+    const abortController = new AbortController();
+    const onAborted = (): void => abortController.abort();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    };
+    request.raw.on('aborted', onAborted);
+    reply.raw.on('close', onClose);
+
+    try {
+      const result = await app.pocket.notesImportClassifier.classifyPendingImports(
+        id,
+        parsed.data,
+        { signal: abortController.signal },
+      );
+      return noStore(reply).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    } finally {
+      request.raw.off('aborted', onAborted);
+      reply.raw.off('close', onClose);
+    }
+  });
+
+  // ---- PA-342 (Knowledge Import, Phase 3): Background batch vault materializer ----
+
+  /**
+   * PA-342: Starts an asynchronous background materialization job converting
+   * `approved` triage items into Obsidian-compatible Markdown notes with
+   * optional local image downloads and GitHub repo catalog updates.
+   * Enforces strictly one active job per vault. Restricted strictly to browser
+   * cookie session (+ CSRF) or bound Hub `pah_` (refused on `/mcp` and
+   * `isAllowedProvisionRoute`).
+   */
+  app.post('/api/notes/vaults/:id/imports/materialize', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import materialization')) return reply;
+    const { id } = request.params as { id: string };
+    const parsed = MaterializeVaultImportsRequest.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return noStore(reply).code(400).send({
+        error: {
+          code: 'bad_request',
+          message: parsed.error.issues[0]?.message ?? 'Invalid materialization request.',
+        },
+      });
+    }
+    try {
+      const result = app.pocket.notesImportMaterializer.startMaterialize(id, parsed.data);
+      return noStore(reply).code(result.status === 'running' ? 202 : 200).send(result);
+    } catch (err) {
+      return mapNotesError(reply, err);
+    }
+  });
+
+  /**
+   * PA-342: Returns live progress for a vault materialization job (`status`,
+   * `processed`, `succeeded`, `failed`, `downloadedImages`, `reusedImages`,
+   * `missingImages`, `landedPaths`, `errors`, `commitShas`).
+   */
+  app.get('/api/notes/vaults/:id/imports/jobs/:jobId', async (request, reply) => {
+    if (refuseDisallowedPrincipal(request, reply, 'Vault import materialization job')) return reply;
+    const { id, jobId } = request.params as { id: string; jobId: string };
+    try {
+      const result = app.pocket.notesImportMaterializer.getJobProgress(id, jobId);
       return noStore(reply).send(result);
     } catch (err) {
       return mapNotesError(reply, err);

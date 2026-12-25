@@ -5,6 +5,7 @@ import {
   DEFAULT_VAULT_CONFIG_DATA,
   describeRequiredFormatRelease,
   extractSectionFormatStamp,
+  FORBIDDEN_VAULT_KNOWLEDGE_SOURCE_SECRET_KEYS,
   isUnsafeConfigKey,
   isValidIconColor,
   MAX_VAULT_CONFIG_BYTES,
@@ -13,6 +14,7 @@ import {
   readerTier,
   spliceVaultConfigJson,
   stampOnWrite,
+  stripVaultKnowledgeSourceRuntimeFields,
   VAULT_CONFIG_DIR,
   VAULT_CONFIG_FILE,
   VAULT_CONFIG_FORMAT_ID,
@@ -21,6 +23,8 @@ import {
   VAULT_KNOWLEDGE_MAX_STALE_DAYS,
   VAULT_KNOWLEDGE_MIN_STALE_DAYS,
   VAULT_KNOWLEDGE_SUPPORTED_VERSION,
+  VaultKnowledgeCategoryList,
+  VaultKnowledgeCollectionRouting,
   VaultKnowledgeFoldersPatch,
   VaultKnowledgeSourceList,
   type PatchVaultConfigRequest,
@@ -31,6 +35,7 @@ import {
   type VaultFolderIconValue,
   type VaultHolidaysConfig,
   type VaultKnowledgeConfig,
+  type VaultKnowledgeSource,
   type VaultPinnedDashboard,
 } from '@pocketagent/protocol';
 import {
@@ -39,6 +44,11 @@ import {
 } from '../doc-workspaces/index.js';
 import { openNoFollow } from '../fs-safe.js';
 import { isContained } from '../workspaces/index.js';
+import {
+  summarizeSourceSecretStatus,
+  type FeedSecretMetadata,
+  type NotesFeedSecretStore,
+} from './feed-secrets.js';
 import type { NotesSyncService } from './sync.js';
 
 /**
@@ -167,7 +177,10 @@ function sanitizeHolidays(raw: unknown): VaultHolidaysConfig | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeKnowledge(raw: unknown): VaultKnowledgeConfig | undefined {
+function sanitizeKnowledge(
+  raw: unknown,
+  secretMetadata?: ReadonlyMap<string, FeedSecretMetadata>,
+): VaultKnowledgeConfig | undefined {
   if (!isPlainObject(raw)) return undefined;
   const normalized = normalizeVaultKnowledgeConfig(raw);
   const out: Record<string, unknown> = {};
@@ -180,7 +193,18 @@ function sanitizeKnowledge(raw: unknown): VaultKnowledgeConfig | undefined {
   out.enabled = normalized.enabled;
   out.folders = normalized.folders;
   out.staleDays = normalized.staleDays;
-  out.sources = normalized.sources;
+  out.sources = normalized.sources.map((src) => {
+    const clean = stripVaultKnowledgeSourceRuntimeFields(src);
+    if (secretMetadata === undefined) return clean;
+    const status = summarizeSourceSecretStatus(secretMetadata.get(clean.id), clean.urlOrQuery);
+    return {
+      ...clean,
+      hasAuthToken: status.hasAuthToken,
+      ...(status.tokenOriginMismatch ? { tokenOriginMismatch: true } : {}),
+    };
+  });
+  out.categories = normalized.categories;
+  out.collectionRouting = normalized.collectionRouting;
   return out as VaultKnowledgeConfig;
 }
 
@@ -460,11 +484,46 @@ function validatePatchPayload(patch: PatchVaultConfigRequest['patch']): void {
               );
             }
           } else if (entryKey === 'sources') {
+            if (Array.isArray(entryVal)) {
+              for (const item of entryVal) {
+                if (isPlainObject(item)) {
+                  for (const key of Object.keys(item)) {
+                    if (FORBIDDEN_VAULT_KNOWLEDGE_SOURCE_SECRET_KEYS.has(key)) {
+                      throw new VaultConfigError(
+                        `knowledge.sources must not contain secret field "${key}"; store feed bearer tokens via PUT /api/notes/vaults/:id/feeds/sources/:sourceId/secret.`,
+                        'bad_request',
+                        400,
+                      );
+                    }
+                  }
+                }
+              }
+            }
             const sourcesParsed = VaultKnowledgeSourceList.safeParse(entryVal);
             if (!sourcesParsed.success) {
               throw new VaultConfigError(
                 sourcesParsed.error.issues[0]?.message ??
                   'knowledge.sources must be a valid array of up to 100 knowledge sources.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'categories') {
+            const categoriesParsed = VaultKnowledgeCategoryList.safeParse(entryVal);
+            if (!categoriesParsed.success) {
+              throw new VaultConfigError(
+                categoriesParsed.error.issues[0]?.message ??
+                  'knowledge.categories must be a valid array of up to 50 unique import categories.',
+                'bad_request',
+                400,
+              );
+            }
+          } else if (entryKey === 'collectionRouting') {
+            const routingParsed = VaultKnowledgeCollectionRouting.safeParse(entryVal);
+            if (!routingParsed.success) {
+              throw new VaultConfigError(
+                routingParsed.error.issues[0]?.message ??
+                  'knowledge.collectionRouting must map source IDs to collection/tag -> categoryId|"skip"|"auto".',
                 'bad_request',
                 400,
               );
@@ -480,8 +539,12 @@ export class NotesVaultConfigService {
   private readonly docWorkspaces: DocWorkspaceService;
   private readonly logger?: { info?: (obj: object, msg?: string) => void; warn: (obj: object, msg?: string) => void };
   private notesSync: NotesSyncService | null = null;
+  private feedSecrets: NotesFeedSecretStore | null = null;
   private readonly lastFingerprintByVault = new Map<string, string>();
   private readonly writeLocks = new Map<string, Promise<unknown>>();
+  private readonly knowledgeSourcesListeners = new Set<
+    (vaultId: string, prevSources: VaultKnowledgeSource[], nextSources: VaultKnowledgeSource[]) => void
+  >();
   private readonly unsubscribeCheck: () => void;
   private readonly unsubscribeCreated: () => void;
   private readonly unsubscribeDeleted: () => void;
@@ -516,12 +579,35 @@ export class NotesVaultConfigService {
     this.notesSync = notesSync;
   }
 
+  attachFeedSecretStore(feedSecrets: NotesFeedSecretStore): void {
+    this.feedSecrets = feedSecrets;
+  }
+
+  /**
+   * PA-341 rework: Subscribes to `knowledge.sources` edits applied via
+   * `patchConfig` so downstream services (such as `NotesImportTriageService`)
+   * can reset pagination cursors immediately when a source URL changes.
+   */
+  onKnowledgeSourcesChanged(
+    listener: (
+      vaultId: string,
+      prevSources: VaultKnowledgeSource[],
+      nextSources: VaultKnowledgeSource[],
+    ) => void,
+  ): () => void {
+    this.knowledgeSourcesListeners.add(listener);
+    return () => {
+      this.knowledgeSourcesListeners.delete(listener);
+    };
+  }
+
   close(): void {
     this.unsubscribeCheck();
     this.unsubscribeCreated();
     this.unsubscribeDeleted();
     this.lastFingerprintByVault.clear();
     this.writeLocks.clear();
+    this.knowledgeSourcesListeners.clear();
   }
 
   private requireNotesVaultRealPath(vaultId: string): { vaultId: string; realRoot: string } {
@@ -872,7 +958,8 @@ export class NotesVaultConfigService {
 
     // Preserve all unknown top-level keys alongside normalized initial sections.
     const cleanHolidays = sanitizeHolidays(parsed.holidays);
-    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge);
+    const secretMetadata = this.feedSecrets?.listSecretMetadata(vaultId);
+    const cleanKnowledge = sanitizeKnowledge(parsed.knowledge, secretMetadata);
     const config: VaultConfigData = {
       ...parsed,
       formatVersion: vStr ?? VAULT_CONFIG_SUPPORTED_VERSION,
@@ -1072,9 +1159,15 @@ export class NotesVaultConfigService {
         };
         for (const [k, v] of Object.entries(request.patch.knowledge)) {
           if (k === 'sources' && v !== null) {
-            nextKnowledgeEntries[k] = VaultKnowledgeSourceList.parse(v);
+            nextKnowledgeEntries[k] = VaultKnowledgeSourceList.parse(v).map(
+              stripVaultKnowledgeSourceRuntimeFields,
+            );
           } else if (k === 'folders' && v !== null) {
             nextKnowledgeEntries[k] = VaultKnowledgeFoldersPatch.parse(v);
+          } else if (k === 'categories' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeCategoryList.parse(v);
+          } else if (k === 'collectionRouting' && v !== null) {
+            nextKnowledgeEntries[k] = VaultKnowledgeCollectionRouting.parse(v);
           } else {
             nextKnowledgeEntries[k] = v;
           }
@@ -1189,7 +1282,28 @@ export class NotesVaultConfigService {
         changedAt: Date.now(),
       });
 
-      return this.buildResponseFromRaw(vaultId, afterRaw).response;
+      const afterResponse = this.buildResponseFromRaw(vaultId, afterRaw).response;
+
+      if (
+        request.patch.knowledge &&
+        Object.prototype.hasOwnProperty.call(request.patch.knowledge, 'sources') &&
+        this.knowledgeSourcesListeners.size > 0
+      ) {
+        const prevSources = normalizeVaultKnowledgeConfig(current.config.knowledge).sources;
+        const nextSources = normalizeVaultKnowledgeConfig(afterResponse.config.knowledge).sources;
+        for (const listener of this.knowledgeSourcesListeners) {
+          try {
+            listener(vaultId, prevSources, nextSources);
+          } catch (err) {
+            this.logger?.warn(
+              { vaultId, err: err instanceof Error ? err.message : String(err) },
+              'knowledge sources change listener failed',
+            );
+          }
+        }
+      }
+
+      return afterResponse;
     }, { skipSyncLock: internalOpts?.skipSyncLock });
   }
 

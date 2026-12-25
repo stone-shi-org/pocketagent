@@ -95,9 +95,14 @@ const TRACKING_QUERY_PARAMS = new Set([
   's_cid',
   'spm',
   'scm',
+  'share_code',
 ]);
 
 const ARXIV_HOSTS = new Set(['arxiv.org', 'www.arxiv.org', 'export.arxiv.org']);
+const ZHIHU_HOSTS = new Set(['zhihu.com', 'www.zhihu.com', 'm.zhihu.com']);
+const ZHIHU_QUESTION_ANSWER_RE = /^\/question\/(\d+)\/answer\/(\d+)$/i;
+const ZHIHU_ANSWER_ONLY_RE = /^\/answer\/(\d+)$/i;
+const MAX_SLUG_UTF8_BYTES = 120;
 const ARXIV_MODERN_ID_RE = /^(\d{4}\.\d{4,5}(?:v\d+)?)$/;
 const ARXIV_LEGACY_ID_RE = /^([a-z-]+(?:\.[a-zA-Z-]+)?\/\d{7}(?:v\d+)?)$/;
 
@@ -275,21 +280,60 @@ export function canonicalizeClipUrl(rawUrl: string): string {
     parsed.pathname = trimTrailingChar(parsed.pathname, 47 /* '/' */) || '/';
   }
 
+  // PA-342: Normalize Zhihu answer URL variants (`/question/<qid>/answer/<aid>` and
+  // `/answer/<aid>`, including `m.zhihu.com` and `zhihu.com`) consistently so both
+  // deduplicate to the same canonical URL.
+  if (ZHIHU_HOSTS.has(parsed.hostname.toLowerCase())) {
+    const qaMatch = ZHIHU_QUESTION_ANSWER_RE.exec(parsed.pathname);
+    const ansMatch = qaMatch ? null : ZHIHU_ANSWER_ONLY_RE.exec(parsed.pathname);
+    const answerId = qaMatch?.[2] ?? ansMatch?.[1] ?? null;
+    if (answerId) {
+      parsed.protocol = 'https:';
+      parsed.hostname = 'www.zhihu.com';
+      parsed.port = '';
+      parsed.pathname = `/answer/${answerId}`;
+    }
+  }
+
   return parsed.toString();
 }
 
+function truncateSlugSafely(input: string, maxCodePoints: number, maxUtf8Bytes: number): string {
+  let out = '';
+  let codePoints = 0;
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (codePoints + 1 > maxCodePoints || bytes + chBytes > maxUtf8Bytes) {
+      break;
+    }
+    out += ch;
+    codePoints++;
+    bytes += chBytes;
+  }
+  return out;
+}
+
 /**
- * Produces a safe lowercase ASCII filename slug from a title or URL fallback.
+ * Produces a safe, CJK-friendly Unicode filename slug from a title or URL fallback.
+ * Preserves Unicode letters and digits (including Han/Hiragana/Katakana/Hangul),
+ * folds Latin diacritics to ASCII lowercase, strips control/path/Windows-unsafe
+ * characters, bounds length in both code points and UTF-8 bytes, and falls back
+ * cleanly to URL segments or `'clip'`.
  */
 export function slugifyClipTitle(title: string, fallbackUrl?: string): string {
   const clean = (input: string): string => {
-    const dashed = input
+    const normalized = input
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-');
-    const trimmed = trimBoundaryChar(dashed, 45 /* '-' */).slice(0, MAX_SLUG_LENGTH);
-    return trimTrailingChar(trimmed, 45 /* '-' */);
+      .normalize('NFC')
+      .toLowerCase();
+    // Linear-time character scan: keep Unicode letters/digits (`\p{L}`, `\p{N}`),
+    // collapse any other run (spaces, punctuation, path separators, control/Windows-unsafe chars) to `-`.
+    const dashed = normalized.replace(/[^\p{L}\p{N}]+/gu, '-');
+    const trimmed = trimBoundaryChar(dashed, 45 /* '-' */);
+    const bounded = truncateSlugSafely(trimmed, MAX_SLUG_LENGTH, MAX_SLUG_UTF8_BYTES);
+    return trimTrailingChar(bounded, 45 /* '-' */);
   };
 
   let slug = clean(title);
@@ -297,7 +341,13 @@ export function slugifyClipTitle(title: string, fallbackUrl?: string): string {
     try {
       const u = new URL(fallbackUrl);
       const lastSeg = u.pathname.split('/').filter(Boolean).pop() ?? u.hostname;
-      slug = clean(lastSeg.replace(/\.[^.]+$/, ''));
+      let decodedSeg = lastSeg;
+      try {
+        decodedSeg = decodeURIComponent(lastSeg);
+      } catch {
+        // keep raw segment
+      }
+      slug = clean(decodedSeg.replace(/\.[^.]+$/, ''));
       if (!slug) slug = clean(u.hostname);
     } catch {
       // fall through
@@ -528,10 +578,24 @@ export function normalizeExtractedText(raw: string): string {
   return normalized;
 }
 
-function countWords(markdown: string): number {
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const CJK_AND_PUNCT_SEPARATOR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303F\uFF00-\uFFEF]+/gu;
+
+/**
+ * Counts words in Markdown text, counting CJK characters (Han, Hiragana,
+ * Katakana) individually alongside whitespace-delimited words in remaining text.
+ */
+export function countWords(markdown: string): number {
   const trimmed = markdown.trim();
   if (!trimmed) return 0;
-  return trimmed.split(/\s+/).filter(Boolean).length;
+  let cjkCount = 0;
+  CJK_CHAR_RE.lastIndex = 0;
+  while (CJK_CHAR_RE.exec(trimmed) !== null) {
+    cjkCount++;
+  }
+  const nonCjk = trimmed.replace(CJK_AND_PUNCT_SEPARATOR_RE, ' ').trim();
+  const nonCjkWords = nonCjk ? nonCjk.split(/\s+/).filter(Boolean).length : 0;
+  return cjkCount + nonCjkWords;
 }
 
 function deriveTitleFallbackFromUrl(urlStr: string): string {
@@ -578,10 +642,15 @@ export function extractFirstHeading(markdown: string): string | null {
   return null;
 }
 
-interface DomElementLike {
+export interface DomElementLike {
+  nodeName?: string;
+  nodeType?: number;
+  parentNode?: DomElementLike | null;
+  childNodes?: Iterable<DomElementLike> & { length?: number };
   getAttribute?(name: string): string | null;
   setAttribute?(name: string, value: string): void;
   removeAttribute?(name: string): void;
+  querySelector?(selector: string): DomElementLike | null;
   querySelectorAll?(selector: string): Iterable<DomElementLike>;
   textContent?: string | null;
   remove?(): void;
@@ -589,7 +658,315 @@ interface DomElementLike {
 
 type LinkedomDocument = ReturnType<typeof parseHTML>['document'];
 
-function createTurndown(): TurndownService {
+function hasHtmlClass(el: DomElementLike, className: string): boolean {
+  const raw = el.getAttribute?.('class') ?? '';
+  if (!raw) return false;
+  for (const token of raw.split(/\s+/)) {
+    if (token === className) return true;
+  }
+  return false;
+}
+
+function extractZhihuEquationTexFromSrc(src: string | null | undefined): string {
+  if (!src) return '';
+  try {
+    const trimmed = src.trim();
+    const withScheme = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+    const u = new URL(withScheme);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'zhihu.com' && !host.endsWith('.zhihu.com')) return '';
+    if (!u.pathname.includes('/equation')) return '';
+    return u.searchParams.get('tex') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * True when an `<img>` represents a Zhihu LaTeX equation (`eeimg`, `data-eeimg`,
+ * `class="ee_img"`, or `zhihu.com/equation?tex=...`) rather than a content image.
+ * Shared with `import-media.ts` so equations are NEVER downloaded as image files.
+ */
+export function isMathImageElement(el: DomElementLike): boolean {
+  if ((el.nodeName ?? '').toUpperCase() !== 'IMG') return false;
+  const eeimg = el.getAttribute?.('eeimg');
+  if (eeimg !== null && eeimg !== undefined && eeimg.trim() !== '') return true;
+  const dataEeimg = el.getAttribute?.('data-eeimg');
+  if (dataEeimg !== null && dataEeimg !== undefined && dataEeimg.trim() !== '') return true;
+  if (hasHtmlClass(el, 'ee_img')) return true;
+  const src = el.getAttribute?.('src') ?? '';
+  if (src && /zhihu\.com\/equation\b/i.test(src)) return true;
+  return false;
+}
+
+function isSoleMeaningfulChildInBlock(node: DomElementLike): boolean {
+  const parent = node.parentNode;
+  if (!parent) return false;
+  const parentName = (parent.nodeName ?? '').toUpperCase();
+  if (parentName !== 'P' && parentName !== 'DIV' && parentName !== 'FIGURE') return false;
+  const children = parent.childNodes ? Array.from(parent.childNodes) : [];
+  for (const child of children) {
+    if (child === node) continue;
+    const nt = child.nodeType;
+    if (nt === 3 /* TEXT_NODE */) {
+      if ((child.textContent ?? '').trim().length > 0) return false;
+    } else if (nt === 1 /* ELEMENT_NODE */) {
+      if ((child.nodeName ?? '').toUpperCase() === 'BR') continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+function formatLatexMath(rawTex: string, forceBlock: boolean): string {
+  let tex = rawTex.trim();
+  if (!tex) return '';
+
+  let isBlock = forceBlock;
+  if (tex.startsWith('$$') && tex.endsWith('$$') && tex.length > 4) {
+    tex = tex.slice(2, -2).trim();
+    isBlock = true;
+  } else if (tex.startsWith('$') && tex.endsWith('$') && tex.length > 2 && !tex.startsWith('$$')) {
+    tex = tex.slice(1, -1).trim();
+  } else if (tex.startsWith('\\[') && tex.endsWith('\\]') && tex.length > 4) {
+    tex = tex.slice(2, -2).trim();
+    isBlock = true;
+  } else if (tex.startsWith('\\(') && tex.endsWith('\\)') && tex.length > 4) {
+    tex = tex.slice(2, -2).trim();
+  }
+
+  // Zhihu denotes display equations with a trailing `\\` in `data-tex` or `eeimg` `alt`.
+  if (tex.endsWith('\\\\') && !tex.includes('\\begin{')) {
+    tex = tex.slice(0, -2).trim();
+    isBlock = true;
+  } else if (/\\begin\{[a-zA-Z*]+\}/.test(tex)) {
+    isBlock = true;
+  }
+
+  if (!tex) return '';
+  if (isBlock) {
+    return tex.includes('\n') ? `\n\n$$\n${tex}\n$$\n\n` : `\n\n$$${tex}$$\n\n`;
+  }
+  return `$${tex}$`;
+}
+
+function extractLatexFromMathElement(node: DomElementLike): { tex: string; isBlock: boolean } | null {
+  const tag = (node.nodeName ?? '').toUpperCase();
+
+  if (hasHtmlClass(node, 'ztext-math')) {
+    const tex = (node.getAttribute?.('data-tex') ?? node.textContent ?? '').trim();
+    if (!tex) return null;
+    const forceBlock =
+      node.getAttribute?.('display') === 'block' ||
+      hasHtmlClass(node, 'ztext-math-block') ||
+      isSoleMeaningfulChildInBlock(node);
+    return { tex, isBlock: forceBlock };
+  }
+
+  if (isMathImageElement(node)) {
+    const eeimg = (node.getAttribute?.('eeimg') ?? node.getAttribute?.('data-eeimg') ?? '').trim();
+    const tex = (
+      node.getAttribute?.('data-tex') ||
+      node.getAttribute?.('alt') ||
+      extractZhihuEquationTexFromSrc(node.getAttribute?.('src'))
+    ).trim();
+    if (!tex) return null;
+    const forceBlock = eeimg === '2' || isSoleMeaningfulChildInBlock(node);
+    return { tex, isBlock: forceBlock };
+  }
+
+  if (tag === 'MATH') {
+    let tex = '';
+    const annotations = Array.from(node.querySelectorAll?.('annotation') ?? []);
+    for (const ann of annotations) {
+      const enc = (ann.getAttribute?.('encoding') ?? '').toLowerCase();
+      if (enc === 'application/x-tex' || enc.includes('tex')) {
+        const candidate = (ann.textContent ?? '').trim();
+        if (candidate) {
+          tex = candidate;
+          break;
+        }
+      }
+    }
+    if (!tex) {
+      tex = (node.getAttribute?.('alttext') ?? '').trim();
+    }
+    if (!tex) return null;
+    const forceBlock =
+      (node.getAttribute?.('display') ?? '').toLowerCase() === 'block' ||
+      isSoleMeaningfulChildInBlock(node);
+    return { tex, isBlock: forceBlock };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the real HTTP(S) image URL for an `<img>` element, checking lazy-load
+ * attributes (`data-original`, `data-actualsrc`) ahead of placeholder `src`.
+ * Returns `null` for math images, `data:` placeholders, or non-HTTP(S) URLs.
+ */
+export function resolveLazyImageUrl(el: DomElementLike, baseUrl?: string): string | null {
+  if (isMathImageElement(el)) return null;
+  const candidates = [
+    el.getAttribute?.('data-original'),
+    el.getAttribute?.('data-actualsrc'),
+    el.getAttribute?.('src'),
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('data:') || trimmed.startsWith('javascript:') || trimmed.startsWith('#')) {
+      continue;
+    }
+    const withScheme = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+    try {
+      const abs = baseUrl ? new URL(withScheme, baseUrl) : new URL(withScheme);
+      if (abs.protocol === 'http:' || abs.protocol === 'https:') {
+        return abs.toString();
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Preserves already-delimited LaTeX math spans (`$$...$$` and inline `$...$`)
+ * when Turndown escapes plain text nodes (e.g. HTML pre-normalized by
+ * `zhihu-bridge`), while still running Turndown's default Markdown escaping
+ * outside math spans and leaving plain currency like `$5 and $10` untouched.
+ */
+function escapePreservingLatexMath(
+  text: string,
+  defaultEscape: (input: string) => string,
+): string {
+  if (!text.includes('$')) {
+    return defaultEscape(text);
+  }
+  let out = '';
+  let plainStart = 0;
+  let i = 0;
+  const len = text.length;
+
+  while (i < len) {
+    if (text.charCodeAt(i) !== 36 /* '$' */ || (i > 0 && text.charCodeAt(i - 1) === 92 /* '\\' */)) {
+      i++;
+      continue;
+    }
+
+    // Block math: `$$...$$`
+    if (i + 1 < len && text.charCodeAt(i + 1) === 36 /* '$' */) {
+      let end = text.indexOf('$$', i + 2);
+      while (end !== -1 && text.charCodeAt(end - 1) === 92 /* '\\' */) {
+        end = text.indexOf('$$', end + 2);
+      }
+      if (end !== -1 && end > i + 2) {
+        if (i > plainStart) out += defaultEscape(text.slice(plainStart, i));
+        out += text.slice(i, end + 2);
+        i = end + 2;
+        plainStart = i;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    // Inline math: `$...$` (Pandoc/Obsidian rules: non-whitespace after opening `$`,
+    // non-whitespace before closing `$`, single line, closing `$` not followed by ASCII digit).
+    const nextCh = i + 1 < len ? text.charCodeAt(i + 1) : 0;
+    if (
+      nextCh === 0 ||
+      nextCh === 32 ||
+      nextCh === 9 ||
+      nextCh === 10 ||
+      nextCh === 13 ||
+      nextCh === 36
+    ) {
+      i++;
+      continue;
+    }
+
+    let j = i + 1;
+    let foundClose = -1;
+    while (j < len) {
+      const ch = text.charCodeAt(j);
+      if (ch === 10 || ch === 13) break;
+      if (ch === 92 /* '\\' */) {
+        j += 2;
+        continue;
+      }
+      if (ch === 36 /* '$' */) {
+        const prev = text.charCodeAt(j - 1);
+        const after = j + 1 < len ? text.charCodeAt(j + 1) : 0;
+        const prevIsWs = prev === 32 || prev === 9;
+        const afterIsDigit = after >= 48 && after <= 57;
+        if (!prevIsWs && !afterIsDigit) {
+          foundClose = j;
+          break;
+        }
+      }
+      j++;
+    }
+
+    if (foundClose !== -1 && foundClose > i + 1) {
+      if (i > plainStart) out += defaultEscape(text.slice(plainStart, i));
+      out += text.slice(i, foundClose + 1);
+      i = foundClose + 1;
+      plainStart = i;
+      continue;
+    }
+
+    i++;
+  }
+
+  if (plainStart < len) {
+    out += defaultEscape(text.slice(plainStart));
+  }
+  return out;
+}
+
+export interface CreateTurndownOptions {
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (defaults to `baseUrl`). */
+  imageBaseUrl?: string;
+  /** Backwards-compatible fallback base URL when `imageBaseUrl` is omitted. */
+  baseUrl?: string;
+  /** Optional map of resolved image URL -> replacement Markdown/Obsidian embed (e.g. `![[hash.webp]]`). */
+  imageReplacements?: ReadonlyMap<string, string>;
+  /** Optional set of resolved image URLs whose download failed (rendered with a clear fallback, never a broken URL). */
+  failedImageUrls?: ReadonlySet<string>;
+}
+
+/**
+ * Formats a clear, non-broken Markdown fallback for an image that could not be
+ * downloaded or resolved (never fabricating a bogus `zhihu.com/media/...` link).
+ */
+export function formatUnavailableImageFallback(altText?: string | null): string {
+  const cleanAlt = collapseWhitespace(altText ?? '').replace(/[*[\]()]/g, '').trim();
+  return cleanAlt ? `*[Image unavailable: ${cleanAlt}]*` : '*[Image unavailable]*';
+}
+
+function hasNonEmptyImageCandidate(el: DomElementLike): boolean {
+  const candidates = [
+    el.getAttribute?.('data-original'),
+    el.getAttribute?.('data-actualsrc'),
+    el.getAttribute?.('src'),
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('data:') || trimmed.startsWith('javascript:') || trimmed.startsWith('#')) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function createTurndown(opts: CreateTurndownOptions = {}): TurndownService {
+  const effectiveImageBaseUrl =
+    opts.imageBaseUrl !== undefined ? opts.imageBaseUrl : opts.baseUrl;
   const td = new TurndownService({
     headingStyle: 'atx',
     codeBlockStyle: 'fenced',
@@ -597,9 +974,61 @@ function createTurndown(): TurndownService {
     emDelimiter: '*',
     strongDelimiter: '**',
     hr: '---',
+    blankReplacement: (_content, node) => {
+      const math = extractLatexFromMathElement(node as unknown as DomElementLike);
+      if (math) {
+        return formatLatexMath(math.tex, math.isBlock);
+      }
+      const n = node as unknown as { isBlock?: boolean };
+      return n.isBlock ? '\n\n' : '';
+    },
   });
 
+  const baseEscape = td.escape.bind(td);
+  td.escape = (str: string) => escapePreservingLatexMath(str, baseEscape);
+
   td.remove(['script', 'style', 'noscript', 'template', 'iframe', 'svg']);
+
+  // PA-342: LaTeX math rules run BEFORE image rules so Zhihu `ztext-math`,
+  // `eeimg`/`ee_img`/`zhihu.com/equation`, and `<math>`/`annotation[encoding="application/x-tex"]`
+  // convert to `$...$` / `$$...$$` rather than image links.
+  td.addRule('latexMath', {
+    filter: (node) => extractLatexFromMathElement(node as unknown as DomElementLike) !== null,
+    replacement: (_content, node) => {
+      const math = extractLatexFromMathElement(node as unknown as DomElementLike);
+      if (!math) return '';
+      return formatLatexMath(math.tex, math.isBlock);
+    },
+  });
+
+  // PA-342: Resolve lazy-loaded image attributes (`data-original`, `data-actualsrc`)
+  // ahead of placeholder `src` using the exact same `resolveLazyImageUrl` helper
+  // as download extraction, apply local-image embed replacements, and emit a clear
+  // fallback for failed or unresolved relative images.
+  td.addRule('lazyAndLocalImage', {
+    filter: (node) =>
+      node.nodeName === 'IMG' && !isMathImageElement(node as unknown as DomElementLike),
+    replacement: (_content, node) => {
+      const el = node as unknown as DomElementLike;
+      if (el.getAttribute?.('data-pa-unresolved-img') === '1') {
+        return formatUnavailableImageFallback(el.getAttribute?.('alt'));
+      }
+      const resolvedUrl = resolveLazyImageUrl(el, effectiveImageBaseUrl);
+      if (!resolvedUrl) {
+        return hasNonEmptyImageCandidate(el)
+          ? formatUnavailableImageFallback(el.getAttribute?.('alt'))
+          : '';
+      }
+      const replacement = opts.imageReplacements?.get(resolvedUrl);
+      if (replacement) return replacement;
+      if (opts.failedImageUrls?.has(resolvedUrl)) {
+        return formatUnavailableImageFallback(el.getAttribute?.('alt'));
+      }
+      const rawAlt = collapseWhitespace(el.getAttribute?.('alt') ?? '').replace(/[[\]]/g, '');
+      const rawTitle = collapseWhitespace(el.getAttribute?.('title') ?? '').replace(/"/g, '\\"');
+      return rawTitle ? `![${rawAlt}](${resolvedUrl} "${rawTitle}")` : `![${rawAlt}](${resolvedUrl})`;
+    },
+  });
 
   // Preserve language hints on `<pre><code class="language-ts">` blocks.
   td.addRule('fencedCodeWithLang', {
@@ -654,28 +1083,183 @@ function createTurndown(): TurndownService {
   return td;
 }
 
-function resolveRelativeUrlsInDom(doc: LinkedomDocument, baseUrl: string): void {
-  const resolveAttr = (selector: string, attr: string): void => {
-    const els = doc.querySelectorAll(selector);
-    for (const el of els) {
-      const val = el.getAttribute(attr)?.trim();
+interface ResolveDomUrlsOptions {
+  /** Base URL for resolving relative `<a href>` links (e.g. canonical article URL). */
+  linkBaseUrl?: string;
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (e.g. feed source URL). */
+  imageBaseUrl?: string;
+}
+
+function resolveRelativeUrlsInDom(
+  doc: LinkedomDocument,
+  baseOrOpts?: string | ResolveDomUrlsOptions,
+): void {
+  const linkBaseUrl = typeof baseOrOpts === 'string' ? baseOrOpts : baseOrOpts?.linkBaseUrl;
+  const imageBaseUrl = typeof baseOrOpts === 'string' ? baseOrOpts : baseOrOpts?.imageBaseUrl;
+
+  if (linkBaseUrl) {
+    for (const el of doc.querySelectorAll('a[href]')) {
+      const val = el.getAttribute('href')?.trim();
       if (!val || val.startsWith('#') || val.startsWith('data:') || val.startsWith('mailto:')) {
         continue;
       }
       try {
-        const abs = new URL(val, baseUrl);
+        const abs = new URL(val, linkBaseUrl);
         if (abs.protocol === 'http:' || abs.protocol === 'https:') {
-          el.setAttribute(attr, abs.toString());
+          el.setAttribute('href', abs.toString());
         } else {
-          el.removeAttribute(attr);
+          el.removeAttribute('href');
         }
       } catch {
         // leave unparseable links untouched
       }
     }
-  };
-  resolveAttr('a[href]', 'href');
-  resolveAttr('img[src]', 'src');
+  }
+
+  // Protect empty `<span class="ztext-math" data-tex="..."></span>` elements from
+  // being pruned as empty nodes by Readability before Turndown runs.
+  for (const el of doc.querySelectorAll('.ztext-math[data-tex]')) {
+    const tex = el.getAttribute('data-tex')?.trim();
+    if (tex && !(el.textContent ?? '').trim()) {
+      el.textContent = tex;
+    }
+  }
+
+  // Resolve lazy-loaded image attributes (`data-original`, `data-actualsrc`)
+  // ahead of placeholder `src` strictly against `imageBaseUrl` (never against
+  // `linkBaseUrl`), skipping math `<img>` elements.
+  for (const el of doc.querySelectorAll('img')) {
+    const domEl = el as unknown as DomElementLike;
+    if (isMathImageElement(domEl)) continue;
+    const resolved = resolveLazyImageUrl(domEl, imageBaseUrl);
+    if (resolved) {
+      el.setAttribute('src', resolved);
+      el.removeAttribute('data-original');
+      el.removeAttribute('data-actualsrc');
+    } else {
+      if (hasNonEmptyImageCandidate(domEl)) {
+        // Unresolvable relative image (e.g. `/media/<key>` with no feed origin):
+        // mark explicitly so Turndown renders a clear fallback instead of a broken link.
+        el.setAttribute('data-pa-unresolved-img', '1');
+      }
+      el.removeAttribute('src');
+      el.removeAttribute('data-original');
+      el.removeAttribute('data-actualsrc');
+    }
+  }
+}
+
+export interface ExtractedNonMathImages {
+  /** Deduplicated resolved `http(s)://` image URLs ready for download. */
+  urls: string[];
+  /** Count of non-math `<img>` elements with non-placeholder sources that could not be resolved against `imageBaseUrl`. */
+  unresolvedCount: number;
+}
+
+/**
+ * PA-342: Single source of truth for scanning non-math `<img>` elements from
+ * HTML against `imageBaseUrl` (e.g. the feed source URL). Strips executable/
+ * noscript chrome, skips math `<img>` elements (`eeimg`, `ee_img`,
+ * `zhihu.com/equation`), and reports both resolved `http(s)://` URLs and any
+ * unresolvable relative image count.
+ */
+export function extractNonMathImagesFromHtml(
+  html: string,
+  imageBaseUrl?: string,
+): ExtractedNonMathImages {
+  if (!html.trim()) return { urls: [], unresolvedCount: 0 };
+  const { document } = parseHTML(`<div>${html}</div>`);
+  for (const el of document.querySelectorAll('script, style, noscript, template, iframe, svg')) {
+    el.remove();
+  }
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  let unresolvedCount = 0;
+  for (const el of document.querySelectorAll('img')) {
+    const domEl = el as unknown as DomElementLike;
+    if (isMathImageElement(domEl)) continue;
+    const resolved = resolveLazyImageUrl(domEl, imageBaseUrl);
+    if (!resolved) {
+      if (hasNonEmptyImageCandidate(domEl)) {
+        unresolvedCount++;
+      }
+      continue;
+    }
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    urls.push(resolved);
+  }
+  return { urls, unresolvedCount };
+}
+
+/**
+ * PA-342: Convenience helper returning deduplicated resolved `http(s)://`
+ * non-math image URLs from an HTML snippet.
+ */
+export function extractNonMathImageUrlsFromHtml(html: string, imageBaseUrl?: string): string[] {
+  return extractNonMathImagesFromHtml(html, imageBaseUrl).urls;
+}
+
+export interface ConvertHtmlFragmentOptions {
+  /** Base URL for resolving relative `<a href>` links (e.g. item's canonical URL). */
+  linkBaseUrl?: string;
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (e.g. source feed URL). */
+  imageBaseUrl?: string;
+  /** Map of resolved image URL -> replacement Markdown/Obsidian embed. */
+  imageReplacements?: ReadonlyMap<string, string>;
+  /** Set of resolved image URLs whose download failed (rendered with clear fallback text). */
+  failedImageUrls?: ReadonlySet<string>;
+}
+
+/**
+ * PA-342: Converts an already-extracted HTML fragment (e.g. a Zhihu answer or
+ * JSON Feed `content_html` item) directly to clean Obsidian Markdown without
+ * running Readability's page-level boilerplate pruner (preserving short answers,
+ * bullet lists, LaTeX math, lazy-loaded images, and local image embeds).
+ *
+ * Accepts separate `linkBaseUrl` (for `<a href>`) and `imageBaseUrl` (for
+ * `<img>` sources) so relative bridge `/media/<key>` URLs always resolve
+ * identically to `extractNonMathImagesFromHtml` instead of turning into bogus
+ * canonical-host URLs.
+ */
+export function convertHtmlFragmentToMarkdown(
+  html: string,
+  baseUrlOrOpts?: string | ConvertHtmlFragmentOptions,
+  legacyOpts?: Omit<ConvertHtmlFragmentOptions, 'linkBaseUrl'> & { linkBaseUrl?: string },
+): string {
+  if (!html.trim()) return '';
+
+  let linkBaseUrl: string | undefined;
+  let imageBaseUrl: string | undefined;
+  let imageReplacements: ReadonlyMap<string, string> | undefined;
+  let failedImageUrls: ReadonlySet<string> | undefined;
+
+  if (typeof baseUrlOrOpts === 'string') {
+    linkBaseUrl = legacyOpts?.linkBaseUrl ?? baseUrlOrOpts;
+    imageBaseUrl = legacyOpts?.imageBaseUrl ?? baseUrlOrOpts;
+    imageReplacements = legacyOpts?.imageReplacements;
+    failedImageUrls = legacyOpts?.failedImageUrls;
+  } else {
+    const merged = { ...(baseUrlOrOpts ?? {}), ...(legacyOpts ?? {}) };
+    linkBaseUrl = merged.linkBaseUrl;
+    imageBaseUrl = merged.imageBaseUrl;
+    imageReplacements = merged.imageReplacements;
+    failedImageUrls = merged.failedImageUrls;
+  }
+
+  const { document } = parseHTML(`<div id="__pa_frag">${html}</div>`);
+  resolveRelativeUrlsInDom(document, { linkBaseUrl, imageBaseUrl });
+  for (const el of document.querySelectorAll('script, style, noscript, template, iframe, svg')) {
+    el.remove();
+  }
+  const root = document.querySelector('#__pa_frag') ?? document.body ?? document.documentElement;
+  const contentHtml = root?.innerHTML ?? '';
+  const td = createTurndown({
+    imageBaseUrl,
+    ...(imageReplacements ? { imageReplacements } : {}),
+    ...(failedImageUrls ? { failedImageUrls } : {}),
+  });
+  return normalizeExtractedText(td.turndown(contentHtml));
 }
 
 /**
@@ -686,6 +1270,7 @@ function resolveRelativeUrlsInDom(doc: LinkedomDocument, baseUrl: string): void 
 export function extractHtmlToMarkdown(
   html: string,
   pageUrl: string,
+  opts: { imageReplacements?: ReadonlyMap<string, string> } = {},
 ): { title: string; markdown: string } {
   const { document } = parseHTML(html);
 
@@ -711,7 +1296,7 @@ export function extractHtmlToMarkdown(
 
   try {
     // Pass a cloned document to Readability so fallback still has the full body if needed.
-    // `keepClasses: true` preserves `language-*` classes on `<code>` for fenced code blocks.
+    // `keepClasses: true` preserves `language-*` classes on `<code>` and math classes.
     const cloned = document.cloneNode(true) as unknown as ConstructorParameters<typeof Readability>[0];
     const reader = new Readability(cloned, { keepClasses: true });
     const parsed = reader.parse();
@@ -735,7 +1320,10 @@ export function extractHtmlToMarkdown(
     contentHtml = primary?.innerHTML ?? '';
   }
 
-  const td = createTurndown();
+  const td = createTurndown({
+    baseUrl: pageUrl,
+    ...(opts.imageReplacements ? { imageReplacements: opts.imageReplacements } : {}),
+  });
   const markdown = normalizeExtractedText(td.turndown(contentHtml));
   const title = collapseWhitespace(
     articleTitle || ogTitle || firstH1 || docTitle || extractFirstHeading(markdown) || deriveTitleFallbackFromUrl(pageUrl),
@@ -879,36 +1467,113 @@ function parseClipFrontmatter(content: string): ParsedClipFrontmatter {
   };
 }
 
-export function buildClippedMarkdown(params: {
+function sanitizeYamlSingleLine(raw: string): string {
+  return raw.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export interface BuildClippedMarkdownParams {
   title: string;
   sourceUrl: string;
   clippedAt: string;
   sourceTier: ClipUrlSourceTier;
   contentSha256: string;
-  extractor: ClipUrlExtractor;
+  extractor: ClipUrlExtractor | 'import';
   bodyMarkdown: string;
   userNote?: string;
   arxivId?: string;
-}): string {
-  const fmLines = [
+  /** PA-342: Note type from category config (`'raw'` emits `type: raw` + `ingested: false`). Defaults to `'raw'`. */
+  noteType?: 'raw' | 'resource' | 'reading';
+  /** PA-342: Optional explicit `ingested` flag override (omitted for non-`raw` notes by default). */
+  ingested?: boolean;
+  /** PA-342: Optional structured import metadata fields, safely YAML-escaped. */
+  category?: string;
+  collection?: string;
+  itemType?: string;
+  author?: string;
+  voteupCount?: number | null;
+  savedAt?: string | null;
+  repos?: readonly string[];
+  missingImages?: number;
+  tags?: readonly string[];
+}
+
+export function buildClippedMarkdown(params: BuildClippedMarkdownParams): string {
+  const noteType = params.noteType ?? 'raw';
+  const emitIngested =
+    params.ingested !== undefined ? params.ingested : noteType === 'raw' ? false : undefined;
+
+  const cleanTitle = sanitizeYamlSingleLine(params.title) || 'Clipped Note';
+  const fmLines: string[] = [
     '---',
-    'type: raw',
-    `title: ${JSON.stringify(params.title)}`,
-    `source_url: ${JSON.stringify(params.sourceUrl)}`,
-    `clipped_at: ${JSON.stringify(params.clippedAt)}`,
+    `type: ${noteType}`,
+    `title: ${JSON.stringify(cleanTitle)}`,
+    `source_url: ${JSON.stringify(sanitizeYamlSingleLine(params.sourceUrl))}`,
+    `clipped_at: ${JSON.stringify(sanitizeYamlSingleLine(params.clippedAt))}`,
     `source_tier: ${params.sourceTier}`,
     `content_sha256: ${JSON.stringify(params.contentSha256)}`,
-    'ingested: false',
-    `extractor: ${params.extractor}`,
-    ...(params.arxivId ? [`arxiv_id: ${JSON.stringify(params.arxivId)}`] : []),
-    '---',
   ];
+
+  if (emitIngested !== undefined) {
+    fmLines.push(`ingested: ${emitIngested ? 'true' : 'false'}`);
+  }
+  fmLines.push(`extractor: ${params.extractor}`);
+  if (params.arxivId) {
+    fmLines.push(`arxiv_id: ${JSON.stringify(sanitizeYamlSingleLine(params.arxivId))}`);
+  }
+  if (params.category && sanitizeYamlSingleLine(params.category)) {
+    fmLines.push(`category: ${JSON.stringify(sanitizeYamlSingleLine(params.category))}`);
+  }
+  if (params.collection && sanitizeYamlSingleLine(params.collection)) {
+    fmLines.push(`collection: ${JSON.stringify(sanitizeYamlSingleLine(params.collection))}`);
+  }
+  if (params.itemType && sanitizeYamlSingleLine(params.itemType)) {
+    fmLines.push(`item_type: ${JSON.stringify(sanitizeYamlSingleLine(params.itemType))}`);
+  }
+  if (params.author && sanitizeYamlSingleLine(params.author)) {
+    fmLines.push(`author: ${JSON.stringify(sanitizeYamlSingleLine(params.author))}`);
+  }
+  if (typeof params.voteupCount === 'number' && Number.isFinite(params.voteupCount)) {
+    fmLines.push(`voteup_count: ${Math.trunc(params.voteupCount)}`);
+  }
+  if (params.savedAt && sanitizeYamlSingleLine(params.savedAt)) {
+    fmLines.push(`saved_at: ${JSON.stringify(sanitizeYamlSingleLine(params.savedAt))}`);
+  }
+  if (params.tags && params.tags.length > 0) {
+    const cleanTags = Array.from(
+      new Set(params.tags.map((t) => sanitizeYamlSingleLine(t)).filter(Boolean)),
+    );
+    if (cleanTags.length > 0) {
+      fmLines.push('tags:');
+      for (const t of cleanTags) {
+        fmLines.push(`  - ${JSON.stringify(t)}`);
+      }
+    }
+  }
+  if (params.repos && params.repos.length > 0) {
+    const cleanRepos = Array.from(
+      new Set(params.repos.map((r) => sanitizeYamlSingleLine(r)).filter(Boolean)),
+    );
+    if (cleanRepos.length > 0) {
+      fmLines.push('repos:');
+      for (const r of cleanRepos) {
+        fmLines.push(`  - ${JSON.stringify(r)}`);
+      }
+    }
+  }
+  if (
+    typeof params.missingImages === 'number' &&
+    Number.isInteger(params.missingImages) &&
+    params.missingImages > 0
+  ) {
+    fmLines.push(`missing_images: ${params.missingImages}`);
+  }
+  fmLines.push('---');
 
   const sections: string[] = [fmLines.join('\n')];
   const bodyTrimmed = params.bodyMarkdown.trim();
   const bodyStartsWithH1 = /^#[ \t]+\S/.test(bodyTrimmed);
   if (!bodyStartsWithH1) {
-    sections.push(`# ${params.title}`);
+    sections.push(`# ${cleanTitle}`);
   }
   const cleanNote = params.userNote?.trim();
   if (cleanNote) {

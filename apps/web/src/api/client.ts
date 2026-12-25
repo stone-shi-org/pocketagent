@@ -337,6 +337,24 @@ import type {
   MarkVaultFeedsSeenResponse,
   TestVaultFeedRequest,
   TestVaultFeedResponse,
+  VaultFeedSourcesResponse,
+  SetVaultFeedSourceSecretRequest,
+  SetVaultFeedSourceSecretResponse,
+  DeleteVaultFeedSourceSecretResponse,
+  SyncVaultImportsRequest,
+  SyncVaultImportsResponse,
+  VaultImportSyncMode,
+  PushVaultImportsRequest,
+  PushVaultImportsResponse,
+  ListVaultImportsQuery,
+  ListVaultImportsResponse,
+  BatchUpdateVaultImportsRequest,
+  BatchUpdateVaultImportsResponse,
+  ClassifyVaultImportsRequest,
+  ClassifyVaultImportsResponse,
+  MaterializeVaultImportsRequest,
+  MaterializeVaultImportsResponse,
+  VaultImportJobProgressResponse,
   NoteCaptureRequest,
   NoteCaptureResponse,
   VaultKanbanBoardsResponse,
@@ -3314,6 +3332,145 @@ export function createApiClient(endpoint: HostEndpoint) {
           method: 'POST',
           body: JSON.stringify(body),
         },
+      ),
+
+    /**
+     * PA-340 (Knowledge Import, Phase 1): Lists configured feed sources with
+     * boolean `hasAuthToken` summary and encryption availability (never reveals
+     * secret bytes).
+     */
+    listVaultFeedSources: (id: string, signal?: AbortSignal) =>
+      request<VaultFeedSourcesResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/sources`,
+        signal ? { signal } : undefined,
+      ),
+
+    /**
+     * PA-340 (Knowledge Import, Phase 1): Write-only encrypted bearer token
+     * save/rotate for a configured feed source.
+     */
+    setVaultFeedSourceSecret: (
+      id: string,
+      sourceId: string,
+      body: SetVaultFeedSourceSecretRequest,
+    ) =>
+      request<SetVaultFeedSourceSecretResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/sources/${encodeURIComponent(sourceId)}/secret`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-340 (Knowledge Import, Phase 1): Clears any stored encrypted bearer
+     * token for a configured feed source.
+     */
+    deleteVaultFeedSourceSecret: (id: string, sourceId: string) =>
+      request<DeleteVaultFeedSourceSecretResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/feeds/sources/${encodeURIComponent(sourceId)}/secret`,
+        {
+          method: 'DELETE',
+        },
+      ),
+
+    /**
+     * PA-341 (Knowledge Import, Phase 2): Incremental or resumable backfill
+     * sync from a configured `json_feed` or `rss` source into the SQLite triage queue.
+     */
+    syncVaultImports: (
+      id: string,
+      body: Omit<SyncVaultImportsRequest, 'mode'> & { mode?: VaultImportSyncMode },
+    ) =>
+      request<SyncVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/sync`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-341 (Knowledge Import, Phase 2): Generic normalized JSON Feed 1.1
+     * push ingest into the SQLite triage queue.
+     */
+    pushVaultImports: (id: string, body: PushVaultImportsRequest) =>
+      request<PushVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/push`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-341 (Knowledge Import, Phase 2): Paginated triage queue query with
+     * filters and vault-wide facets + source sync cursors.
+     */
+    listVaultImports: (id: string, query?: ListVaultImportsQuery, signal?: AbortSignal) => {
+      const qs = new URLSearchParams();
+      if (query?.status) qs.set('status', query.status);
+      if (query?.sourceId) qs.set('sourceId', query.sourceId);
+      if (query?.collection) qs.set('collection', query.collection);
+      if (query?.category) qs.set('category', query.category);
+      if (query?.itemType) qs.set('itemType', query.itemType);
+      if (query?.q) qs.set('q', query.q);
+      if (query?.limit !== undefined) qs.set('limit', String(query.limit));
+      if (query?.offset !== undefined) qs.set('offset', String(query.offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<ListVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports${suffix}`,
+        signal ? { signal } : undefined,
+      );
+    },
+
+    /**
+     * PA-341 (Knowledge Import, Phase 2): Bulk status / category update by
+     * explicit item IDs or filtered selection.
+     */
+    batchUpdateVaultImports: (id: string, body: BatchUpdateVaultImportsRequest) =>
+      request<BatchUpdateVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/batch`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        },
+      ),
+
+    /**
+     * PA-341 (Knowledge Import, Phase 2): Optional batched LLM pre-classifier
+     * over pending triage items.
+     */
+    classifyVaultImports: (id: string, body?: Partial<ClassifyVaultImportsRequest>) =>
+      request<ClassifyVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/classify`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
+
+    /**
+     * PA-342 (Knowledge Import, Phase 3): Starts an asynchronous background
+     * materialization job for approved triage items.
+     */
+    materializeVaultImports: (id: string, body?: Partial<MaterializeVaultImportsRequest>) =>
+      request<MaterializeVaultImportsResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/materialize`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body ?? {}),
+        },
+      ),
+
+    /**
+     * PA-342 (Knowledge Import, Phase 3): Polls live progress for a vault
+     * materialization job.
+     */
+    getVaultImportJob: (id: string, jobId: string, signal?: AbortSignal) =>
+      request<VaultImportJobProgressResponse>(
+        `/api/notes/vaults/${encodeURIComponent(id)}/imports/jobs/${encodeURIComponent(jobId)}`,
+        signal ? { signal } : undefined,
       ),
 
     /** PA-206 (Notes v2 4): Lists Kanban boards and their lanes in a vault. */

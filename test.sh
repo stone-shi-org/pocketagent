@@ -118,6 +118,14 @@ run 'holder:check (cargo)' bash scripts/holder-check.sh
 # against protocol v1 when a pa-holder binary is available.
 run 'holder:compat (oldest supported protocol)' bash scripts/holder-compat-test.sh
 
+# Standalone Zhihu Bridge sidecar (PA-343 / PA-344): frozen-lockfile install (cached by
+# lockfile hash), unit tests (emitting test-reports/zhihu-bridge-junit.xml), and typecheck.
+if [[ "$install" == '1' ]]; then
+    run 'zhihu-bridge:check (vitest + typecheck)' bash scripts/zhihu-bridge-check.sh
+else
+    run 'zhihu-bridge:check (vitest + typecheck)' bash scripts/zhihu-bridge-check.sh --no-install
+fi
+
 # `pnpm protocol` already succeeded above, so run eslint and workspace
 # typechecks directly in parallel without rebuilding protocol twice more.
 echo '==> eslint + typecheck (parallel)'
