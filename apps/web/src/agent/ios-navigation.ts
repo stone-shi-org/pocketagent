@@ -187,12 +187,39 @@ export function resolveSwipeBackRoute(
 }
 
 interface ViewTransitionLike {
-  finished: Promise<unknown>;
+  finished?: Promise<unknown>;
+  skipTransition?: () => void;
+}
+
+export interface RunIosViewTransitionOptions {
+  /** Called once the transition finishes, skips, or fails. */
+  onSettle?: () => void;
 }
 
 type DocumentWithViewTransition = Document & {
   startViewTransition?: (updateCallback: () => void) => ViewTransitionLike;
 };
+
+let activeViewTransitionSeq = 0;
+let activeViewTransition: ViewTransitionLike | null = null;
+
+/**
+ * Cancels any currently active iOS View Transition and clears the navigation
+ * direction attribute on `document.documentElement`.
+ */
+export function cancelActiveIosViewTransition(): void {
+  activeViewTransitionSeq += 1;
+  const current = activeViewTransition;
+  activeViewTransition = null;
+  if (typeof document !== 'undefined' && document.documentElement) {
+    delete document.documentElement.dataset.iosNavDirection;
+  }
+  try {
+    current?.skipTransition?.();
+  } catch {
+    // Ignore errors from already-settled or non-standard transitions.
+  }
+}
 
 /**
  * Checks whether the current runtime environment should animate a route change
@@ -229,6 +256,7 @@ export function canRunIosViewTransition(): boolean {
 export function runIosViewTransition(
   direction: NavTransitionDirection,
   commit: () => void,
+  options?: RunIosViewTransitionOptions,
 ): boolean {
   if (!direction || !canRunIosViewTransition()) {
     commit();
@@ -242,23 +270,56 @@ export function runIosViewTransition(
     return false;
   }
 
-  root.dataset.iosNavDirection = direction;
-  let transition: ViewTransitionLike;
-  try {
-    transition = startViewTransition.call(doc, commit);
-  } catch {
-    delete root.dataset.iosNavDirection;
-    commit();
-    return false;
-  }
-
-  void Promise.resolve(transition?.finished)
-    .catch(() => undefined)
-    .finally(() => {
+  const seq = ++activeViewTransitionSeq;
+  let settled = false;
+  const settle = (): void => {
+    if (settled) return;
+    settled = true;
+    if (activeViewTransitionSeq === seq) {
+      activeViewTransition = null;
       if (root.dataset.iosNavDirection === direction) {
         delete root.dataset.iosNavDirection;
       }
-    });
+    }
+    options?.onSettle?.();
+  };
+
+  let hasFinishedPromise = false;
+  let callbackCompleted = false;
+  const wrappedCommit = (): void => {
+    try {
+      commit();
+    } finally {
+      callbackCompleted = true;
+      if (!hasFinishedPromise) {
+        queueMicrotask(settle);
+      }
+    }
+  };
+
+  root.dataset.iosNavDirection = direction;
+  let transition: ViewTransitionLike | undefined;
+  try {
+    transition = startViewTransition.call(doc, wrappedCommit);
+  } catch {
+    if (activeViewTransitionSeq === seq) {
+      activeViewTransition = null;
+      delete root.dataset.iosNavDirection;
+    }
+    if (!callbackCompleted) {
+      commit();
+    }
+    settle();
+    return false;
+  }
+
+  activeViewTransition = transition ?? null;
+  if (transition && typeof transition.finished?.then === 'function') {
+    hasFinishedPromise = true;
+    void transition.finished.then(settle, settle);
+  } else if (callbackCompleted) {
+    queueMicrotask(settle);
+  }
   return true;
 }
 

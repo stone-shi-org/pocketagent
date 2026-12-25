@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { resolveHostEndpoint, type HostEndpoint } from '../api/host.js';
 import {
+  cancelActiveIosViewTransition,
+  canRunIosViewTransition,
   getViewTransitionDirection,
   runIosViewTransition,
 } from '../agent/ios-navigation.js';
@@ -487,20 +489,64 @@ export function useHashRoute(): [
   const [location, setLocation] = useState<HashLocation>(() => parseLocation(window.location.hash));
   const locationRef = useRef<HashLocation>(location);
   locationRef.current = location;
+  // Tracks a View Transition target scheduled via `document.startViewTransition`
+  // whose DOM commit is still deferred pending old-frame capture. Kept in its
+  // own ref (separate from `locationRef`, which is overwritten on every render)
+  // so the `hashchange` triggered by `navigate` updating `window.location.hash`
+  // ignores the in-flight target instead of rendering the new route early.
+  const inFlightTransitionRef = useRef<{
+    hash: string;
+    location: HashLocation;
+    token: number;
+  } | null>(null);
+  const transitionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const commitLocation = useCallback((next: HashLocation) => {
-    const prev = locationRef.current;
+    const inFlight = inFlightTransitionRef.current;
+    const prev = inFlight?.location ?? locationRef.current;
     const prevHash = locationToHash(prev.route, prev.hostId);
     const nextHash = locationToHash(next.route, next.hostId);
     if (prevHash === nextHash) {
-      setLocation(next);
+      return;
+    }
+
+    const renderedHash = locationToHash(locationRef.current.route, locationRef.current.hostId);
+    if (inFlight !== null && nextHash === renderedHash) {
+      // Navigating back to the already-rendered route before the in-flight
+      // transition ever committed: abort the stale transition cleanly.
+      transitionTokenRef.current += 1;
+      inFlightTransitionRef.current = null;
+      cancelActiveIosViewTransition();
       return;
     }
 
     const direction = getViewTransitionDirection(prev.route, next.route);
-    locationRef.current = next;
-    runIosViewTransition(direction, () => {
-      if (direction) {
+    const token = ++transitionTokenRef.current;
+
+    if (!direction || !canRunIosViewTransition()) {
+      if (inFlight !== null) {
+        inFlightTransitionRef.current = null;
+        cancelActiveIosViewTransition();
+      }
+      locationRef.current = next;
+      setLocation(next);
+      return;
+    }
+
+    let committed = false;
+    inFlightTransitionRef.current = { hash: nextHash, location: next, token };
+
+    const applyNext = (syncFlush: boolean): void => {
+      if (committed || !mountedRef.current || transitionTokenRef.current !== token) {
+        return;
+      }
+      committed = true;
+      locationRef.current = next;
+      if (inFlightTransitionRef.current?.token === token) {
+        inFlightTransitionRef.current = null;
+      }
+      if (syncFlush) {
         try {
           flushSync(() => setLocation(next));
           return;
@@ -509,13 +555,43 @@ export function useHashRoute(): [
         }
       }
       setLocation(next);
+    };
+
+    const started = runIosViewTransition(direction, () => applyNext(true), {
+      onSettle: () => {
+        if (inFlightTransitionRef.current?.token === token) {
+          inFlightTransitionRef.current = null;
+        }
+        // If the transition was skipped or aborted before the browser invoked
+        // the update callback (and no newer navigation superseded us), commit
+        // the target route so navigation can never get stuck on the old view.
+        if (!committed && mountedRef.current && transitionTokenRef.current === token) {
+          applyNext(false);
+        }
+      },
     });
+
+    if (!started && inFlightTransitionRef.current?.token === token) {
+      inFlightTransitionRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
-    const onChange = (): void => commitLocation(parseLocation(window.location.hash));
+    mountedRef.current = true;
+    const onChange = (): void => {
+      const next = parseLocation(window.location.hash);
+      const nextHash = locationToHash(next.route, next.hostId);
+      if (inFlightTransitionRef.current?.hash === nextHash) {
+        return;
+      }
+      commitLocation(next);
+    };
     window.addEventListener('hashchange', onChange);
-    return () => window.removeEventListener('hashchange', onChange);
+    return () => {
+      mountedRef.current = false;
+      inFlightTransitionRef.current = null;
+      window.removeEventListener('hashchange', onChange);
+    };
   }, [commitLocation]);
 
   const navigate = useCallback(
