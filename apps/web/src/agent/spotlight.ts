@@ -48,6 +48,34 @@ export interface SpotlightHostData {
 }
 
 let lastSyncedSignature: string | null = null;
+const resyncCallbacks = new Set<() => void>();
+let activeResyncUnsub: (() => void) | null = null;
+let resyncRefCount = 0;
+
+function handleSpotlightResyncEvent(): void {
+  resetSpotlightSyncState();
+  for (const cb of [...resyncCallbacks]) {
+    cb();
+  }
+}
+
+function retainSpotlightResyncListener(): () => void {
+  if (!nativeBridge.capabilities.spotlight) return () => {};
+  if (resyncRefCount === 0) {
+    activeResyncUnsub = nativeBridge.onSpotlightResync(handleSpotlightResyncEvent);
+  }
+  resyncRefCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    resyncRefCount = Math.max(0, resyncRefCount - 1);
+    if (resyncRefCount === 0 && activeResyncUnsub) {
+      activeResyncUnsub();
+      activeResyncUnsub = null;
+    }
+  };
+}
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -288,6 +316,16 @@ export function syncNativeSpotlightItems(
 }
 
 /**
+ * Installs an app-level `pocketagent:native-spotlight-resync` listener so
+ * `lastSyncedSignature` is cleared even when `useHostFleet` is unmounted (for
+ * example on phone detail routes) and the next sync is guaranteed to resend.
+ * Strict no-op with zero listeners in regular browsers.
+ */
+export function installSpotlightResyncReset(): () => void {
+  return retainSpotlightResyncListener();
+}
+
+/**
  * Subscribes to native `pocketagent:native-spotlight-resync` events (fired when
  * the user enables Spotlight in ServerSwitcherView or unlocks App Lock),
  * clearing `lastSyncedSignature` before invoking `onResync` so the current
@@ -295,10 +333,12 @@ export function syncNativeSpotlightItems(
  */
 export function subscribeSpotlightResync(onResync: () => void): () => void {
   if (!nativeBridge.capabilities.spotlight) return () => {};
-  return nativeBridge.onSpotlightResync(() => {
-    resetSpotlightSyncState();
-    onResync();
-  });
+  resyncCallbacks.add(onResync);
+  const release = retainSpotlightResyncListener();
+  return () => {
+    resyncCallbacks.delete(onResync);
+    release();
+  };
 }
 
 export function resetSpotlightSyncState(): void {

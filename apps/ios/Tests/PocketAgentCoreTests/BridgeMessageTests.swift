@@ -576,6 +576,78 @@ final class BridgeMessageTests: XCTestCase {
         )
     }
 
+    func testSyncSpotlightItemsHandlesSurrogatePairsAndSkipsOverlongEmojiTitles() throws {
+        let prefix119 = String(repeating: "a", count: 119)
+        let prefix120 = String(repeating: "a", count: 120)
+
+        // Valid JSON surrogate pairs at the 120-character boundary (emoji U+1F600 and CJK Ext B U+20000)
+        // decode cleanly, while an over-long emoji title (>120 chars) is skipped without failing siblings.
+        let validAndOverlongJSON = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-unicode",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"\(prefix119)\\ud83d\\ude00","route":"#/notes/v1/Emoji.md"},
+            {"id":"note:22222222222222222222222222222222","kind":"note","title":"\(prefix119)\\ud840\\udc00","route":"#/notes/v1/CjkExtB.md"},
+            {"id":"note:33333333333333333333333333333333","kind":"note","title":"\(prefix120)\\ud83d\\ude00","route":"#/notes/v1/TooLongEmoji.md"},
+            {"id":"note:44444444444444444444444444444444","kind":"note","title":"\(prefix119)\\ud83d\\ude00 notes","route":"#/notes/v1/TooLongNotes.md"},
+            {"id":"project:55555555555555555555555555555555","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"}
+          ]
+        }
+        """
+        let decoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: validAndOverlongJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decoded,
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-unicode",
+                items: [
+                    SpotlightItem(
+                        id: "note:11111111111111111111111111111111",
+                        kind: .note,
+                        title: prefix119 + "😀",
+                        route: "#/notes/v1/Emoji.md"
+                    ),
+                    SpotlightItem(
+                        id: "note:22222222222222222222222222222222",
+                        kind: .note,
+                        title: prefix119 + "\u{20000}",
+                        route: "#/notes/v1/CjkExtB.md"
+                    ),
+                    SpotlightItem(
+                        id: "project:55555555555555555555555555555555",
+                        kind: .project,
+                        title: "PocketAgent",
+                        route: "#/new/%2Fsrc%2Fpa"
+                    ),
+                ]
+            ))
+        )
+
+        // Confirm unpaired lone surrogate JSON is rejected at JSON decode time (proving JS must never split surrogate pairs).
+        let loneSurrogateJSON = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-unicode",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"\(prefix119)\\ud83d","route":"#/notes/v1/Broken.md"}
+          ]
+        }
+        """
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: loneSurrogateJSON,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidJSON)
+        }
+    }
+
     func testHapticClosedEnumValidationAndAppLockDenial() throws {
         // Every allowed closed-enum haptic style decodes cleanly on an authorized main frame.
         for style in NativeHapticStyle.allCases {

@@ -11,6 +11,7 @@ import {
   MAX_SPOTLIGHT_ITEMS,
   buildSpotlightItemId,
   buildSpotlightItems,
+  installSpotlightResyncReset,
   resetSpotlightSyncState,
   subscribeSpotlightResync,
   syncNativeSpotlightItems,
@@ -315,5 +316,65 @@ describe('spotlight sync (PA-349)', () => {
     resetSpotlightSyncState();
     syncNativeSpotlightItems(items);
     expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(4);
+  });
+
+  it('resets lastSyncedSignature at app level even when useHostFleet is unmounted on phone detail routes (Round 2)', () => {
+    // Strict no-op with zero listeners in regular browsers (no __pocketAgentNative).
+    const regularTarget = new EventTarget();
+    const regularAddSpy = vi.spyOn(regularTarget, 'addEventListener');
+    (globalThis as unknown as { window: unknown }).window = {
+      addEventListener: regularTarget.addEventListener.bind(regularTarget),
+      removeEventListener: regularTarget.removeEventListener.bind(regularTarget),
+      dispatchEvent: regularTarget.dispatchEvent.bind(regularTarget),
+    };
+    const unsubRegular = installSpotlightResyncReset();
+    expect(regularAddSpy).not.toHaveBeenCalled();
+    unsubRegular();
+
+    // Strict no-op when spotlight capability is false.
+    const disabled = installBridge(false);
+    const unsubDisabled = installSpotlightResyncReset();
+    expect(disabled.addSpy).not.toHaveBeenCalled();
+    unsubDisabled();
+
+    // App-level listener active while useHostFleet is unmounted: toggling Spotlight off/on
+    // on a phone detail route resets lastSyncedSignature so the unchanged snapshot resends
+    // as soon as the user navigates back and syncNativeSpotlightItems runs again.
+    const enabled = installBridge(true, 'srv-detail');
+    const items = [{ id: 'proj-1', kind: 'project' as const, title: 'PocketAgent', route: '#/new/%2Fsrc%2Fpa' }];
+    const unsubApp = installSpotlightResyncReset();
+    expect(enabled.addSpy).toHaveBeenCalledTimes(1);
+
+    syncNativeSpotlightItems(items);
+    syncNativeSpotlightItems(items);
+    expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(1);
+
+    // No useHostFleet subscriber mounted — native fires resync while on a detail route.
+    enabled.win.dispatchEvent(
+      new CustomEvent(NATIVE_SPOTLIGHT_RESYNC_EVENT, { detail: { reason: 'enabled' } }),
+    );
+    expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(1);
+
+    // Returning to home syncs the exact same unchanged snapshot -> resent because signature was cleared!
+    syncNativeSpotlightItems(items);
+    expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(2);
+
+    // When useHostFleet IS also mounted alongside App, both share a single window listener and
+    // a resync event sends exactly once without leaving lastSyncedSignature cleared afterward.
+    const unsubFleet = subscribeSpotlightResync(() => {
+      syncNativeSpotlightItems(items);
+    });
+    expect(enabled.addSpy).toHaveBeenCalledTimes(1);
+    enabled.win.dispatchEvent(
+      new CustomEvent(NATIVE_SPOTLIGHT_RESYNC_EVENT, { detail: { reason: 'unlocked' } }),
+    );
+    expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(3);
+    syncNativeSpotlightItems(items);
+    expect(enabled.syncSpotlightItems).toHaveBeenCalledTimes(3);
+
+    unsubFleet();
+    expect(enabled.removeSpy).not.toHaveBeenCalled();
+    unsubApp();
+    expect(enabled.removeSpy).toHaveBeenCalledTimes(1);
   });
 });

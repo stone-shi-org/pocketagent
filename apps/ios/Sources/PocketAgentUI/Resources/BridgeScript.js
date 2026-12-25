@@ -173,9 +173,47 @@
     return false;
   }
 
+  function hasUnpairedSurrogate(str) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+        } else {
+          return true;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function truncateSafeUnicode(str, maxCodePoints) {
+    if (maxCodePoints <= 0) return '';
+    let out = '';
+    let count = 0;
+    for (let i = 0; i < str.length && count < maxCodePoints; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += str[i] + str[i + 1];
+          i += 1;
+          count += 1;
+        }
+      } else if (code < 0xdc00 || code > 0xdfff) {
+        out += str[i];
+        count += 1;
+      }
+    }
+    return out;
+  }
+
   function normalizeSafeSpotlightRoute(raw) {
     const trimmed = raw.trim();
-    if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return null;
+    if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed) || hasUnpairedSurrogate(trimmed)) return null;
     const route = trimmed.startsWith('/#') ? trimmed.slice(1) : trimmed;
     if (!route.startsWith('#/') || route.startsWith('#//')) return null;
     const qIdx = route.indexOf('?');
@@ -316,9 +354,12 @@
         includeVectorStrokes: opts.includeVectorStrokes !== false,
       };
       if (typeof opts.title === 'string') {
-        const cleanTitle = opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        const cleanTitle = truncateSafeUnicode(
+          opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+          160
+        ).trim();
         if (cleanTitle.length > 0) {
-          payload.title = cleanTitle.slice(0, 160);
+          payload.title = cleanTitle;
         }
       }
       if (typeof opts.scale === 'number' && Number.isFinite(opts.scale) && opts.scale > 0) {
@@ -436,7 +477,9 @@
         const rawRoute = typeof entry.route === 'string' ? entry.route : '';
         if (!id || !SPOTLIGHT_ITEM_ID_RE.test(id) || id.includes('..')) continue;
         if (kind !== 'server' && kind !== 'note' && kind !== 'project' && kind !== 'workspace') continue;
-        const title = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120);
+        const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        if (!collapsedTitle || looksLikeSpotlightSecret(collapsedTitle)) continue;
+        const title = truncateSafeUnicode(collapsedTitle, 120).trim();
         if (!title || looksLikeSpotlightSecret(title)) continue;
         const route = normalizeSafeSpotlightRoute(rawRoute);
         if (!route) continue;

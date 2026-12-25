@@ -521,9 +521,52 @@ function containsSensitiveSpotlightQueryParam(route: string): boolean {
   return false;
 }
 
+export function hasUnpairedSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Truncates `value` to at most `maxCodePoints` Unicode scalar values while
+ * dropping any unpaired UTF-16 surrogates, so `JSON.stringify` never emits
+ * lone `\ud800`–`\udfff` escapes and Swift's `String.count` stays <= `maxCodePoints`.
+ */
+export function truncateSafeUnicode(value: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  let out = '';
+  let count = 0;
+  for (let i = 0; i < value.length && count < maxCodePoints; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i]! + value[i + 1]!;
+        i += 1;
+        count += 1;
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      out += value[i]!;
+      count += 1;
+    }
+  }
+  return out;
+}
+
 export function normalizeSafeSpotlightRoute(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return null;
+  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed) || hasUnpairedSurrogate(trimmed)) return null;
   const route = trimmed.startsWith('/#') ? trimmed.slice(1) : trimmed;
   if (!route.startsWith('#/') || route.startsWith('#//')) return null;
   const qIndex = route.indexOf('?');
@@ -552,10 +595,9 @@ export function sanitizeSpotlightItem(item: NativeSpotlightItem): NativeSpotligh
   const id = typeof item.id === 'string' ? item.id.trim() : '';
   if (!id || !isValidSpotlightItemId(id)) return null;
   const rawTitle = typeof item.title === 'string' ? item.title : '';
-  const title = rawTitle
-    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
-    .trim()
-    .slice(0, MAX_SPOTLIGHT_TITLE_LENGTH);
+  const collapsed = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+  if (!collapsed || isSecretLikeSpotlightTitle(collapsed)) return null;
+  const title = truncateSafeUnicode(collapsed, MAX_SPOTLIGHT_TITLE_LENGTH).trim();
   if (!title || isSecretLikeSpotlightTitle(title)) return null;
   const route = typeof item.route === 'string' ? normalizeSafeSpotlightRoute(item.route) : null;
   if (!route) return null;

@@ -21,7 +21,7 @@ import {
   resolveNativeChromeApprovalAction,
   subscribeMountedPendingApprovals,
 } from './agent/native-chrome.js';
-import { resetSpotlightSyncState } from './agent/spotlight.js';
+import { installSpotlightResyncReset, resetSpotlightSyncState } from './agent/spotlight.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import {
   NATIVE_SURFACE_LIGHT,
@@ -124,11 +124,18 @@ export function App(): JSX.Element {
     return registerAudioUnlockListeners();
   }, []);
 
-  // PA-335: Wire native iOS/iPadOS shell navigation and fallback keyboard
-  // forwarding above the auth gate so deep links land on the intended route
-  // after sign-in. Strict no-op in regular browsers.
+  // PA-335 / PA-349: Wire native iOS/iPadOS shell navigation, fallback keyboard
+  // forwarding, and app-level Spotlight resync reset above the auth gate so
+  // deep links land after sign-in and resync resets `lastSyncedSignature` even
+  // on phone detail routes where `useHostFleet` is unmounted. Strict no-op in
+  // regular browsers.
   useEffect(() => {
-    return installNativeBridgeHandlers();
+    const unsubBridge = installNativeBridgeHandlers();
+    const unsubSpotlight = installSpotlightResyncReset();
+    return () => {
+      unsubSpotlight();
+      unsubBridge();
+    };
   }, []);
 
   useEffect(() => {

@@ -12,12 +12,14 @@ import {
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
   consumePendingNotesQuickCapture,
   getNativeBridge,
+  hasUnpairedSurrogate,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
   resetNativeBridgePendingState,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
+  truncateSafeUnicode,
   utf8ByteLength,
   type NativeCapabilities,
   type NativeChromeActionDetail,
@@ -777,6 +779,110 @@ describe('native-bridge (PA-335)', () => {
     expect(utf8ByteLength(JSON.stringify(postedLarge))).toBeLessThanOrEqual(
       MAX_SPOTLIGHT_PAYLOAD_BYTES,
     );
+  });
+
+  it('truncates Spotlight titles by code point without splitting emoji or CJK Extension B surrogate pairs (PA-349 Round 2)', () => {
+    const LONE_SURROGATE_JSON_RE =
+      /\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}/;
+
+    const emojiBoundaryTitle = `${'a'.repeat(119)}😀 notes`;
+    const cjkExtBBoundaryTitle = `${'a'.repeat(119)}𠀀 notes`;
+    const unpairedInputTitle = 'Safe\uD83DTitle\uDE00';
+
+    expect(truncateSafeUnicode(emojiBoundaryTitle, 120)).toBe(`${'a'.repeat(119)}😀`);
+    expect(truncateSafeUnicode(cjkExtBBoundaryTitle, 120)).toBe(`${'a'.repeat(119)}𠀀`);
+    expect(truncateSafeUnicode(unpairedInputTitle, 120)).toBe('SafeTitle');
+
+    // 1) Web wrapper (`nativeBridge.syncSpotlightItems`)
+    const syncSpy = vi.fn();
+    const { bridge } = makeMockBridge({ spotlight: true });
+    bridge.syncSpotlightItems = syncSpy;
+    const { win } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: emojiBoundaryTitle, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: cjkExtBBoundaryTitle, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: unpairedInputTitle, route: '#/notes/v1/Lone.md' },
+        { id: 'note-bad-route', kind: 'note', title: 'Bad Route', route: '#/notes/v1/bad\uD83D.md' },
+      ],
+    });
+
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    const forwarded = syncSpy.mock.calls[0]![0] as {
+      serverId: string;
+      items: Array<{ id: string; kind: string; title: string; route: string }>;
+    };
+    expect(forwarded.items).toEqual([
+      { id: 'note-emoji', kind: 'note', title: `${'a'.repeat(119)}😀`, route: '#/notes/v1/Emoji.md' },
+      { id: 'note-cjk', kind: 'note', title: `${'a'.repeat(119)}𠀀`, route: '#/notes/v1/Cjk.md' },
+      { id: 'note-lone', kind: 'note', title: 'SafeTitle', route: '#/notes/v1/Lone.md' },
+    ]);
+    const webSerialized = JSON.stringify(forwarded);
+    expect(hasUnpairedSurrogate(webSerialized)).toBe(false);
+    expect(webSerialized).not.toMatch(LONE_SURROGATE_JSON_RE);
+
+    // 2) Injected `BridgeScript.js` (`window.__pocketAgentNative.syncSpotlightItems` & `openNativeInkSheet`)
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const rawPosted: string[] = [];
+    const { win: rawWin } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(rawWin, {
+      top: rawWin,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => rawPosted.push(raw),
+          },
+        },
+      },
+    });
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-unicode',
+      capabilities: { spotlight: true, pencilKit: true },
+    });
+
+    sandboxWin.__pocketAgentNative!.syncSpotlightItems!({
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: emojiBoundaryTitle, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: cjkExtBBoundaryTitle, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: unpairedInputTitle, route: '#/notes/v1/Lone.md' },
+        { id: 'note-bad-route', kind: 'note', title: 'Bad Route', route: '#/notes/v1/bad\uD83D.md' },
+      ],
+    });
+    expect(rawPosted).toHaveLength(1);
+    const rawSpotlightJSON = rawPosted[0]!;
+    expect(hasUnpairedSurrogate(rawSpotlightJSON)).toBe(false);
+    expect(rawSpotlightJSON).not.toMatch(LONE_SURROGATE_JSON_RE);
+    expect(JSON.parse(rawSpotlightJSON)).toEqual({
+      type: 'syncSpotlightItems',
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: `${'a'.repeat(119)}😀`, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: `${'a'.repeat(119)}𠀀`, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: 'SafeTitle', route: '#/notes/v1/Lone.md' },
+      ],
+    });
+
+    // Ink sheet title truncation at 160 code points also avoids splitting surrogate pairs.
+    void sandboxWin.__pocketAgentNative!.openNativeInkSheet!({
+      requestId: 'ink_emoji_1',
+      title: `${'b'.repeat(159)}😀 tail`,
+    });
+    const rawInkJSON = rawPosted[1]!;
+    expect(hasUnpairedSurrogate(rawInkJSON)).toBe(false);
+    expect(rawInkJSON).not.toMatch(LONE_SURROGATE_JSON_RE);
+    expect(JSON.parse(rawInkJSON).title).toBe(`${'b'.repeat(159)}😀`);
   });
 
   it('forwards haptic styles and setSwipeBackEnabled only when native bridge supports them (PA-347)', () => {
