@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import type {
   AgentBuildWatch,
   AgentEvent,
@@ -1684,7 +1685,10 @@ export function PlannerChatPane({
       setTranscript((prev) => applyPlannerStreamEvent(prev ?? emptyTranscript(), event));
       if (event.kind === 'user_prompt') {
         setChat((prev) => (prev ? { ...prev, busy: true } : null));
+      } else if (event.kind === 'permission_request') {
+        nativeBridge.haptic('warning');
       } else if (event.kind === 'turn_complete') {
+        nativeBridge.haptic('success');
         setSending(false);
         setTurnsFinished((n) => n + 1);
         setChat((prev) => (prev ? { ...prev, busy: false } : null));
@@ -2336,6 +2340,7 @@ export function PlannerChatPane({
   const decide = (decision: PlannerToolApprovalChoice): void => {
     const pending = transcript?.pending[0];
     if (!pending || sending) return;
+    nativeBridge.haptic('medium');
     setSending(true);
     setError(null);
     void (async () => {

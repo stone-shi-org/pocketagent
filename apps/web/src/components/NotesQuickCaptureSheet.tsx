@@ -506,6 +506,7 @@ export function NotesQuickCaptureSheet({
   };
 
   const handleTargetChange = (nextTarget: QuickCaptureMode): void => {
+    if (nextTarget !== target) nativeBridge.haptic('selection');
     setTarget(nextTarget);
     saveCapturePref(hostId, { vaultId, target: nextTarget });
     if (nextTarget !== 'clip') {
@@ -710,6 +711,7 @@ export function NotesQuickCaptureSheet({
       saveCapturePref(hostId, { vaultId: selectedVault.id, target: 'clip' });
       emitVaultTreeChanged({ hostId, vaultId: selectedVault.id });
       const payload = { vaultId: selectedVault.id, clip: result };
+      nativeBridge.haptic('success');
       setClipResult(payload);
       onClipped?.(payload);
     } catch (err) {
@@ -841,6 +843,7 @@ export function NotesQuickCaptureSheet({
             .catch(() => undefined);
         }
       }
+      nativeBridge.haptic('success');
       onCaptured(result);
       onClose();
     } catch (err) {
@@ -971,6 +974,7 @@ export function NotesQuickCaptureSheet({
                     aria-checked={taskDestination === 'board'}
                     className={taskDestination === 'board' ? 'active' : ''}
                     onClick={() => {
+                      if (taskDestination !== 'board') nativeBridge.haptic('selection');
                       setTaskDestination('board');
                       if (!boardPath && boards[0]) {
                         handleBoardChange(boards[0].path);
@@ -987,6 +991,7 @@ export function NotesQuickCaptureSheet({
                     aria-checked={taskDestination === 'daily'}
                     className={taskDestination === 'daily' ? 'active' : ''}
                     onClick={() => {
+                      if (taskDestination !== 'daily') nativeBridge.haptic('selection');
                       setTaskDestination('daily');
                       setError(null);
                     }}
@@ -1240,7 +1245,10 @@ export function NotesQuickCaptureSheet({
                     role="radio"
                     aria-checked={clipSourceTier === 'primary'}
                     className={clipSourceTier === 'primary' ? 'active' : ''}
-                    onClick={() => setClipSourceTier('primary')}
+                    onClick={() => {
+                      if (clipSourceTier !== 'primary') nativeBridge.haptic('selection');
+                      setClipSourceTier('primary');
+                    }}
                     disabled={submitting}
                   >
                     Primary
@@ -1250,7 +1258,10 @@ export function NotesQuickCaptureSheet({
                     role="radio"
                     aria-checked={clipSourceTier === 'commentary'}
                     className={clipSourceTier === 'commentary' ? 'active' : ''}
-                    onClick={() => setClipSourceTier('commentary')}
+                    onClick={() => {
+                      if (clipSourceTier !== 'commentary') nativeBridge.haptic('selection');
+                      setClipSourceTier('commentary');
+                    }}
                     disabled={submitting}
                   >
                     Commentary

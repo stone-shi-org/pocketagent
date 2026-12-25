@@ -141,6 +141,9 @@ final class AppLockPolicyTests: XCTestCase {
             (.openNativeInkSheet, .openNativeInkSheet(inkReq), .deny),
             (.openDocumentScanner, .openDocumentScanner(scanReq), .deny),
             (.syncSpotlightItems, .syncSpotlightItems(spotlightReq), .deny),
+            (.haptic, .haptic(.medium), .deny),
+            (.setSwipeBackEnabled, .setSwipeBackEnabled(true), .deny),
+            (.setSwipeBackEnabled, .setSwipeBackEnabled(false), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -172,9 +175,11 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
             case .setTerminalFocused(let focused):
                 XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
+            case .setSwipeBackEnabled(let enabled):
+                XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .syncSpotlightItems:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .syncSpotlightItems, .haptic:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }

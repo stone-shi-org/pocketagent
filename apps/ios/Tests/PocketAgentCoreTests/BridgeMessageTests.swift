@@ -485,4 +485,120 @@ final class BridgeMessageTests: XCTestCase {
             "com.shifamily.pocketagent.server.srv-123"
         )
     }
+
+    func testHapticClosedEnumValidationAndAppLockDenial() throws {
+        // Every allowed closed-enum haptic style decodes cleanly on an authorized main frame.
+        for style in NativeHapticStyle.allCases {
+            let json = #"{"type":"haptic","style":""# + style.rawValue + #""}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(
+                    jsonString: json,
+                    frame: mainFrame,
+                    originGuard: originGuard
+                ),
+                .haptic(style),
+                "Expected valid decode for style \(style.rawValue)"
+            )
+            // Allowed while unlocked, strictly denied while App Lock is active.
+            XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .haptic(style), isLocked: false), .allow)
+            XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .haptic(style), isLocked: true), .deny)
+            XCTAssertFalse(AppLockPolicy.allows(bridgeMessage: .haptic(style), isLocked: true))
+        }
+
+        // Rejects unknown enum values, wrong types, missing field, and extra fields.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"haptic"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":""}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"strong"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"LIGHT"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":1}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":null}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"light","intensity":1.0}"#, .disallowedField("intensity")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Subframe & cross-origin haptic calls are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"haptic","style":"light"}"#,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+    }
+
+    func testSetSwipeBackEnabledValidationAndAppLockDenial() throws {
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setSwipeBackEnabled(true)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setSwipeBackEnabled(false)
+        )
+
+        // Enabling swipe-back is denied while App Lock is active; disabling passes through.
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(true), isLocked: false), .allow)
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(true), isLocked: true), .deny)
+        XCTAssertFalse(AppLockPolicy.allows(bridgeMessage: .setSwipeBackEnabled(true), isLocked: true))
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(false), isLocked: true), .allow)
+
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"setSwipeBackEnabled"}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":"true"}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":1}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":null}"#, .invalidField("enabled")),
+            (##"{"type":"setSwipeBackEnabled","enabled":true,"route":"#/s/1"}"##, .disallowedField("route")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Cross-origin swipe-back toggles are rejected.
+        let crossOrigin = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "evil.example.com",
+            securityOriginPort: 443,
+            isMainFrame: true,
+            frameURL: URL(string: "https://evil.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":true}"#,
+                frame: crossOrigin,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .unauthorizedOrigin)
+        }
+    }
 }

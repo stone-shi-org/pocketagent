@@ -4,6 +4,10 @@ import { AgentPage } from './AgentPage.js';
 import type { TranscriptJumpTarget } from '../components/Transcript.js';
 import { TerminalPage } from '../lazy-pages.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import {
+  clearActiveSessionTransport,
+  reportActiveSessionTransport,
+} from '../agent/ios-navigation.js';
 
 /**
  * Pick the renderer for a session.
@@ -76,6 +80,22 @@ export function SessionRoute({
   useEffect(() => {
     if (missing) onBack();
   }, [missing, onBack]);
+
+  // PA-347: Report the active session's resolved transport so App.tsx keeps
+  // native left-edge swipe-back enabled for structured Agent chats and strictly
+  // disabled while loading or viewing an xterm.js terminal.
+  const activeResolvedTransport =
+    resolved && resolved.id === sessionId ? resolved.transport : null;
+  useEffect(() => {
+    if (!active) {
+      clearActiveSessionTransport(sessionId);
+      return;
+    }
+    reportActiveSessionTransport(sessionId, activeResolvedTransport);
+    return () => {
+      clearActiveSessionTransport(sessionId);
+    };
+  }, [active, sessionId, activeResolvedTransport]);
 
   if (missing) {
     return (

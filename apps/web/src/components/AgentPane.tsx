@@ -112,6 +112,7 @@ import {
   SessionHeaderSubtitle,
 } from './SessionHeaderSubtitle.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
+import { nativeBridge } from '../native-bridge.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
 import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
@@ -1036,10 +1037,12 @@ export function AgentPane({
             });
           }
           if (event.kind === 'permission_request') {
+            nativeBridge.haptic('warning');
             // Only fires when the tab is hidden; the sheet is enough otherwise.
             void notifyApproval(event.title, sessionId, endpoint.id);
           }
           if (event.kind === 'turn_complete') {
+            nativeBridge.haptic('success');
             setTurnsFinished((n) => n + 1);
             onTurnCompleteRef.current?.();
             // Same tab-hidden gate as the approval alert above; a fully

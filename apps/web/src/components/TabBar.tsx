@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { Icon } from './Icon.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export interface Tab {
   id: string;
@@ -336,6 +337,7 @@ export function TabBar({
           suppressClickRef.current = false;
           return;
         }
+        if (tab.id !== activeId) nativeBridge.haptic('selection');
         onSelect(tab.id);
       }}
       onDoubleClick={() => onDoubleClickTab?.(tab.id)}

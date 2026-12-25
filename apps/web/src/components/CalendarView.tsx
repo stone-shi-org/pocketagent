@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   addDaysIso,
   buildMonthCalendarGrid,
@@ -1127,7 +1128,10 @@ export default function CalendarView({
                 role="tab"
                 aria-selected={effectiveMode === m}
                 className={`cal-mode-tab${effectiveMode === m ? ' active' : ''}`}
-                onClick={() => setMode(m)}
+                onClick={() => {
+                  if (effectiveMode !== m) nativeBridge.haptic('selection');
+                  setMode(m);
+                }}
               >
                 {m.charAt(0).toUpperCase() + m.slice(1)}
               </button>

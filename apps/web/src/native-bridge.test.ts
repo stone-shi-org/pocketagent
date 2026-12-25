@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -17,6 +17,7 @@ import {
   subscribeNotesQuickCapture,
   type NativeCapabilities,
   type NativeDocumentScanResult,
+  type NativeHapticStyle,
   type NativeInkSheetResult,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
@@ -65,6 +66,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       liveActivities: false,
       documentScanner: false,
       spotlight: false,
+      haptics: false,
       ...caps,
     },
     setAudioActive,
@@ -110,12 +112,15 @@ describe('native-bridge (PA-335)', () => {
       liveActivities: false,
       documentScanner: false,
       spotlight: false,
+      haptics: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
     expect(nativeBridge.openWindow('#/breakout/ink/v1')).toBe(false);
     expect(() => nativeBridge.setTerminalFocused(true)).not.toThrow();
     expect(() => nativeBridge.openServerSwitcher()).not.toThrow();
+    expect(() => nativeBridge.haptic('light')).not.toThrow();
+    expect(() => nativeBridge.setSwipeBackEnabled(true)).not.toThrow();
     expect(() => installNativeBridgeHandlers()()).not.toThrow();
   });
 
@@ -129,6 +134,8 @@ describe('native-bridge (PA-335)', () => {
     expect(nativeBridge.openWindow('#/breakout/notes/v1')).toBe(false);
     nativeBridge.setTerminalFocused(true);
     nativeBridge.openServerSwitcher();
+    nativeBridge.haptic('medium');
+    nativeBridge.setSwipeBackEnabled(true);
 
     const unsubKey = nativeBridge.onNativeKey(() => {});
     const unsubNav = nativeBridge.onNavigate(() => {});
@@ -701,5 +708,200 @@ describe('native-bridge (PA-335)', () => {
         },
       ],
     });
+  });
+
+  it('forwards haptic styles and setSwipeBackEnabled only when native bridge supports them (PA-347)', () => {
+    const hapticSpy = vi.fn();
+    const swipeSpy = vi.fn();
+    const { bridge: disabled } = makeMockBridge({ haptics: false });
+    disabled.haptic = hapticSpy;
+    disabled.setSwipeBackEnabled = swipeSpy;
+    const { win } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    // haptics capability false -> suppressed
+    nativeBridge.haptic('light');
+    expect(hapticSpy).not.toHaveBeenCalled();
+
+    // setSwipeBackEnabled still forwards booleans cleanly when bridge is present
+    nativeBridge.setSwipeBackEnabled(true);
+    nativeBridge.setSwipeBackEnabled(false);
+    expect(swipeSpy).toHaveBeenNthCalledWith(1, true);
+    expect(swipeSpy).toHaveBeenNthCalledWith(2, false);
+
+    // haptics capability true -> all 7 closed-enum styles pass through; invalid values ignored
+    const { bridge: enabled } = makeMockBridge({ haptics: true });
+    enabled.haptic = hapticSpy;
+    enabled.setSwipeBackEnabled = swipeSpy;
+    win.__pocketAgentNative = enabled;
+
+    const allStyles: NativeHapticStyle[] = [
+      'light',
+      'medium',
+      'heavy',
+      'selection',
+      'success',
+      'warning',
+      'error',
+    ];
+    for (const style of allStyles) {
+      nativeBridge.haptic(style);
+    }
+    expect(hapticSpy.mock.calls.map((c) => c[0])).toEqual(allStyles);
+
+    hapticSpy.mockClear();
+    nativeBridge.haptic('invalid-style' as NativeHapticStyle);
+    nativeBridge.haptic('LIGHT' as NativeHapticStyle);
+    expect(hapticSpy).not.toHaveBeenCalled();
+  });
+
+  it('installs BridgeScript.js html.ios-native tagging strictly on allowed main-frame origin and wires haptics/swipe-back (PA-347)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+
+    function runBridgeScript(opts: {
+      platform: 'ios' | 'ipados';
+      origin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      haptics?: boolean;
+    }) {
+      const posted: unknown[] = [];
+      const classes = new Set<string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...names: string[]) => {
+              for (const n of names) classes.add(n);
+            },
+            contains: (n: string) => classes.has(n),
+          },
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      win.location.origin = opts.origin;
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        webkit: {
+          messageHandlers: {
+            pocketAgentNative: {
+              postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+            },
+          },
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        capabilities: {
+          localNotify: true,
+          apns: false,
+          multiWindow: opts.platform === 'ipados',
+          audioSession: true,
+          pencilKit: false,
+          liveActivities: false,
+          documentScanner: false,
+          spotlight: false,
+          haptics: opts.haptics ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, posted };
+    }
+
+    // 1) iPhone on allowed origin -> `ios-native` only (not `ios-native-ipad`), haptics & swipe-back work.
+    const iphone = runBridgeScript({
+      platform: 'ios',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(iphone.classes.has('ios-native')).toBe(true);
+    expect(iphone.classes.has('ios-native-ipad')).toBe(false);
+    expect(iphone.sandboxWin.__pocketAgentNative?.capabilities.haptics).toBe(true);
+    iphone.sandboxWin.__pocketAgentNative?.haptic?.('medium');
+    iphone.sandboxWin.__pocketAgentNative?.haptic?.('unknown' as NativeHapticStyle);
+    iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(true);
+    iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(false);
+    expect(iphone.posted).toEqual([
+      { type: 'haptic', style: 'medium' },
+      { type: 'setSwipeBackEnabled', enabled: true },
+      { type: 'setSwipeBackEnabled', enabled: false },
+    ]);
+
+    // 2) iPad on allowed origin -> both `ios-native` and `ios-native-ipad`.
+    const ipad = runBridgeScript({
+      platform: 'ipados',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(ipad.classes.has('ios-native')).toBe(true);
+    expect(ipad.classes.has('ios-native-ipad')).toBe(true);
+
+    // 3) Off-origin document (e.g. SSO redirect) -> NEVER tags `ios-native` or installs bridge.
+    const offOrigin = runBridgeScript({
+      platform: 'ipados',
+      origin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.classes.size).toBe(0);
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    // 4) Subframe even on allowed origin -> NEVER tags `ios-native` or installs bridge.
+    const subframe = runBridgeScript({
+      platform: 'ios',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.classes.size).toBe(0);
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+  });
+
+  it('never adds html.ios-native anywhere in apps/web source files and preserves non-nested pinned glass rules (PA-347)', () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        const st = statSync(full);
+        if (st.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(ts|tsx|js|jsx|html)$/.test(entry) && !/\.test\./.test(entry)) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const webSources = [
+      ...walk(srcRoot),
+      resolve(srcRoot, '../index.html'),
+    ];
+    for (const filePath of webSources) {
+      const content = readFileSync(filePath, 'utf8');
+      // Only reading `classList.contains('ios-native')` is allowed; web code must
+      // never add or toggle `ios-native` / `ios-native-ipad` onto the document.
+      expect(content, filePath).not.toMatch(/classList\.(?:add|toggle|replace)\([^)]*['"]ios-native/);
+      expect(content, filePath).not.toMatch(/class=["'][^"']*ios-native/);
+    }
+
+    // Verify `styles.css` respects single-panel non-nested backdrop-filter and accessibility media queries.
+    const css = readFileSync(resolve(srcRoot, 'styles.css'), 'utf8');
+    expect(css).toContain('html.ios-native .promptbar');
+    expect(css).toContain('html.ios-native .transcript-glass-panel');
+    expect(css).toContain('html.ios-native .turn-header.pinned.docked');
+    expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+    const dockedRule = /html\.ios-native\s+\.turn-header\.pinned\.docked\s*\{([^}]*)\}/.exec(css);
+    expect(dockedRule?.[1]).toBeTruthy();
+    expect(dockedRule![1]).toContain('backdrop-filter: none');
+    expect(dockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--ios-glass-blur\))/);
   });
 });

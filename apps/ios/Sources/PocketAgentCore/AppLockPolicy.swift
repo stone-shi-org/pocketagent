@@ -165,6 +165,8 @@ public enum AppLockPolicy {
             return active ? .deny : .allow
         case .setTerminalFocused(let focused):
             return focused ? .deny : .allow
+        case .setSwipeBackEnabled(let enabled):
+            return enabled ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
@@ -174,7 +176,8 @@ public enum AppLockPolicy {
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
-             .syncSpotlightItems:
+             .syncSpotlightItems,
+             .haptic:
             return .deny
         }
     }

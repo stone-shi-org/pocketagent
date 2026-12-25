@@ -1,4 +1,5 @@
 import { useState, type MouseEvent } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 
 /**
  * Sequences the on-screen keys emit. These are exactly the bytes a physical
@@ -66,6 +67,7 @@ export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Pro
       // makes repeated arrow taps feel immediate.
       onPointerDown={(e) => {
         e.preventDefault();
+        if (!disabled) nativeBridge.haptic('light');
         onSend(sequence, { fromTouch: e.pointerType === 'touch' });
       }}
     >
@@ -85,6 +87,7 @@ export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Pro
         onMouseDown={preventFocusSteal}
         onPointerDown={(e) => {
           e.preventDefault();
+          if (!disabled) nativeBridge.haptic('light');
           onToggleCtrl();
         }}
       >
@@ -103,6 +106,7 @@ export function MobileKeyBar({ onSend, ctrlActive, onToggleCtrl, disabled }: Pro
         onMouseDown={preventFocusSteal}
         onPointerDown={(e) => {
           e.preventDefault();
+          nativeBridge.haptic('light');
           setShowMore((v) => !v);
         }}
         aria-expanded={showMore}

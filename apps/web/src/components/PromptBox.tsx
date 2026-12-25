@@ -1250,6 +1250,15 @@ export function PromptBox({
   }, []);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isVoiceRecording, setIsVoiceRecording] = useState(initialVoiceRecording);
+  const isVoiceRecordingRef = useRef(initialVoiceRecording);
+  isVoiceRecordingRef.current = isVoiceRecording;
+  const handleVoiceRecordingChange = useCallback((next: boolean) => {
+    if (isVoiceRecordingRef.current !== next) {
+      isVoiceRecordingRef.current = next;
+      nativeBridge.haptic('light');
+    }
+    setIsVoiceRecording(next);
+  }, []);
   const [voiceLevel, setVoiceLevel] = useState(initialVoiceLevel);
   const [isOverDiscard, setIsOverDiscard] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(initialTranscribing);
@@ -1782,8 +1791,12 @@ export function PromptBox({
     const sentKey = key;
     const sent = onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
-      if (sent) recordSentAndClear(value, composed.contextApplied, sentKey);
+      if (sent) {
+        nativeBridge.haptic('medium');
+        recordSentAndClear(value, composed.contextApplied, sentKey);
+      }
     } else {
+      nativeBridge.haptic('medium');
       const token = ++sendTokenRef.current;
       sendingRef.current = true;
       setSending(true);
@@ -1994,11 +2007,13 @@ export function PromptBox({
       );
       if (typeof sendResult === 'boolean') {
         if (sendResult) {
+          nativeBridge.haptic('medium');
           recordSentAndClear(fullText, composed.contextApplied, sentKey);
         } else {
           setText(fullText, sentKey);
         }
       } else {
+        nativeBridge.haptic('medium');
         const token = ++sendTokenRef.current;
         sendingRef.current = true;
         setSending(true);
@@ -2896,7 +2911,7 @@ export function PromptBox({
                 ref={micButtonRef}
                 onRecorded={(utterance) => void handleVoiceRecorded(utterance)}
                 onError={setVoiceError}
-                onRecordingChange={setIsVoiceRecording}
+                onRecordingChange={handleVoiceRecordingChange}
                 onLevel={setVoiceLevel}
                 onOverDiscardChange={setIsOverDiscard}
                 disabled={disabled || isTranscribing}

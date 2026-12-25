@@ -173,6 +173,10 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
     private weak var presentedScannerController: UIViewController?
+    private var swipeBackEnabled = false
+    private var swipeBackDidTriggerThresholdHaptic = false
+    private var swipeBackGestureRecognizer: UIScreenEdgePanGestureRecognizer?
+    private lazy var swipeBackIndicator = SwipeBackEdgeIndicatorView()
 
     public var currentOriginGuard: OriginGuard? {
         originGuard
@@ -254,12 +258,14 @@ public final class PocketWebViewController: UIViewController {
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         if locked {
+            cancelActiveSwipeBackGesture()
             dismissPresentedModalsForLock()
             webView.endEditing(true)
             resignFirstResponder()
         } else {
             flushPendingNavigationIfNeeded()
         }
+        updateSwipeBackRecognizerState()
     }
 
     public func dismissPresentedModalsForLock() {
@@ -305,6 +311,7 @@ public final class PocketWebViewController: UIViewController {
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
+        installSwipeBackGesture()
         installObservations()
     }
 
@@ -328,6 +335,9 @@ public final class PocketWebViewController: UIViewController {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        swipeBackEnabled = false
+        cancelActiveSwipeBackGesture()
+        updateSwipeBackRecognizerState()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         uiDelegateProxy?.cancelPendingJSDialog()
@@ -352,6 +362,9 @@ public final class PocketWebViewController: UIViewController {
     }
 
     public func load(profile: ServerProfile, initialURL: URL? = nil) {
+        swipeBackEnabled = false
+        cancelActiveSwipeBackGesture()
+        updateSwipeBackRecognizerState()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
@@ -586,6 +599,150 @@ public final class PocketWebViewController: UIViewController {
 
         case .syncSpotlightItems(let request):
             SpotlightIndexManager.shared.syncWebItems(request, for: activeProfile)
+
+        case .haptic(let style):
+            HapticsManager.shared.trigger(style, isLocked: isCurrentlyLocked)
+
+        case .setSwipeBackEnabled(let enabled):
+            setSwipeBackEnabled(enabled)
+        }
+    }
+
+    private var isSwipeBackURLAllowed: Bool {
+        guard let url = webView.url,
+              originGuard?.isAllowed(url: url, isMainFrame: true) == true,
+              !url.path.hasPrefix("/code") else {
+            return false
+        }
+        return true
+    }
+
+    private var shouldSwipeBackRecognizerBeEnabled: Bool {
+        swipeBackEnabled
+            && !isCurrentlyLocked
+            && !isTornDown
+            && isSwipeBackURLAllowed
+    }
+
+    private var canSwipeBackNow: Bool {
+        shouldSwipeBackRecognizerBeEnabled
+            && AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked)
+            && presentedViewController == nil
+    }
+
+    private func setSwipeBackEnabled(_ enabled: Bool) {
+        if enabled {
+            guard !isCurrentlyLocked,
+                  AppLockPolicy.allows(bridgeMessage: .setSwipeBackEnabled(true), isLocked: isCurrentlyLocked),
+                  isSwipeBackURLAllowed else {
+                swipeBackEnabled = false
+                cancelActiveSwipeBackGesture()
+                updateSwipeBackRecognizerState()
+                return
+            }
+            swipeBackEnabled = true
+        } else {
+            swipeBackEnabled = false
+            cancelActiveSwipeBackGesture()
+        }
+        updateSwipeBackRecognizerState()
+    }
+
+    private func updateSwipeBackRecognizerState() {
+        swipeBackGestureRecognizer?.isEnabled = shouldSwipeBackRecognizerBeEnabled
+    }
+
+    private func installSwipeBackGesture() {
+        // Keep WKWebView's built-in back/forward gesture disabled globally so WebKit
+        // never steals Notes sidebar swipes, Ink strokes, or xterm.js touches.
+        webView.allowsBackForwardNavigationGestures = false
+
+        let recognizer = UIScreenEdgePanGestureRecognizer(
+            target: self,
+            action: #selector(handleEdgeSwipeBack(_:))
+        )
+        recognizer.edges = .left
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = self
+        recognizer.isEnabled = false
+        view.addGestureRecognizer(recognizer)
+        webView.scrollView.panGestureRecognizer.require(toFail: recognizer)
+        swipeBackGestureRecognizer = recognizer
+
+        swipeBackIndicator.isHidden = true
+        view.addSubview(swipeBackIndicator)
+    }
+
+    private func cancelActiveSwipeBackGesture() {
+        swipeBackDidTriggerThresholdHaptic = false
+        if let recognizer = swipeBackGestureRecognizer, recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = shouldSwipeBackRecognizerBeEnabled
+        }
+        swipeBackIndicator.hide(animated: false)
+    }
+
+    @objc private func handleEdgeSwipeBack(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        guard canSwipeBackNow else {
+            cancelActiveSwipeBackGesture()
+            return
+        }
+
+        let commitThreshold: CGFloat = 68
+        let hysteresisThreshold: CGFloat = 50
+        let flickVelocityThreshold: CGFloat = 500
+        let flickMinTranslation: CGFloat = 24
+
+        let translation = recognizer.translation(in: view)
+        let velocity = recognizer.velocity(in: view)
+        let location = recognizer.location(in: view)
+        let clampedX = max(0, translation.x)
+        let progress = min(1, clampedX / commitThreshold)
+
+        let minY = view.safeAreaInsets.top + 48
+        let maxY = max(minY + 1, view.bounds.height - view.safeAreaInsets.bottom - 48)
+        let clampedY = min(max(location.y, minY), maxY)
+
+        switch recognizer.state {
+        case .began:
+            swipeBackDidTriggerThresholdHaptic = false
+            swipeBackIndicator.update(progress: progress, centerY: clampedY, committed: false)
+
+        case .changed:
+            if !swipeBackDidTriggerThresholdHaptic && clampedX >= commitThreshold {
+                swipeBackDidTriggerThresholdHaptic = true
+                HapticsManager.shared.trigger(.light, isLocked: isCurrentlyLocked)
+            } else if swipeBackDidTriggerThresholdHaptic && clampedX < hysteresisThreshold {
+                swipeBackDidTriggerThresholdHaptic = false
+            }
+            swipeBackIndicator.update(
+                progress: progress,
+                centerY: clampedY,
+                committed: swipeBackDidTriggerThresholdHaptic
+            )
+
+        case .ended:
+            let shouldCommit = clampedX >= commitThreshold
+                || (velocity.x >= flickVelocityThreshold && clampedX >= flickMinTranslation)
+            if shouldCommit && canSwipeBackNow {
+                if !swipeBackDidTriggerThresholdHaptic {
+                    HapticsManager.shared.trigger(.light, isLocked: isCurrentlyLocked)
+                }
+                NativeBridgeHandler.dispatchNavigate(
+                    NativeNavigateEventPayload(route: "", action: "back"),
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
+            swipeBackDidTriggerThresholdHaptic = false
+            swipeBackIndicator.hide(animated: !UIAccessibility.isReduceMotionEnabled)
+
+        case .cancelled, .failed:
+            swipeBackDidTriggerThresholdHaptic = false
+            swipeBackIndicator.hide(animated: !UIAccessibility.isReduceMotionEnabled)
+
+        default:
+            break
         }
     }
 
@@ -746,6 +903,11 @@ public final class PocketWebViewController: UIViewController {
             Task { @MainActor [weak self] in
                 guard let self, self.shellState.hasLoadedOnce, let url = self.webView.url else { return }
                 self.shellState.currentURL = url
+                if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
+                    self.setSwipeBackEnabled(false)
+                } else {
+                    self.updateSwipeBackRecognizerState()
+                }
                 if let profileID = self.activeProfileID,
                    self.originGuard?.isSameOriginNavigation(url: url) == true {
                     self.lastRouteStore.record(url: url, for: profileID)
@@ -807,6 +969,9 @@ extension PocketWebViewController: WKNavigationDelegate {
         shellState.hasLoadedOnce = true
         if let url = webView.url {
             shellState.currentURL = url
+            if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
+                setSwipeBackEnabled(false)
+            }
         }
         consecutiveTerminations = 0
     }
@@ -846,6 +1011,7 @@ extension PocketWebViewController: WKNavigationDelegate {
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         self.webView.suppressInputAssistant = false
+        setSwipeBackEnabled(false)
 
         let now = Date()
         if let last = lastProcessTermination, now.timeIntervalSince(last) < 15 {
@@ -944,6 +1110,124 @@ extension PocketWebViewController: WKNavigationDelegate {
         didBecome download: WKDownload
     ) {
         downloadHandler.attach(download, presenter: self)
+    }
+}
+
+extension PocketWebViewController: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === swipeBackGestureRecognizer else { return true }
+        guard canSwipeBackNow else { return false }
+        if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            let velocity = pan.velocity(in: view)
+            // Require rightward intent so vertical scrolling near the left edge is not hijacked.
+            if velocity.x < 0 { return false }
+            if abs(velocity.y) > 0 && velocity.x < abs(velocity.y) * 0.75 {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
+        // Require WKScrollView and inner overflow scroll views (WKChildScrollView)
+        // to yield to the left-edge recognizer on enabled detail routes.
+        return canSwipeBackNow && (otherGestureRecognizer is UIPanGestureRecognizer)
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
+        // Allow simultaneous touch tracking with WebKit's non-pan touch recognizer
+        // (UIWebTouchEventsGestureRecognizer) so it does not prevent the left-edge
+        // pan from beginning on scrollable or interactive detail pages.
+        return canSwipeBackNow && !(otherGestureRecognizer is UIPanGestureRecognizer)
+    }
+}
+
+/// Subtle translucent left-edge chevron indicator rendered during an active
+/// native swipe-back gesture.
+@MainActor
+private final class SwipeBackEdgeIndicatorView: UIView {
+    private let pillSize: CGFloat = 36
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialLight))
+    private let chevronView = UIImageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(x: -44, y: 0, width: 36, height: 36))
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+
+        blurView.frame = bounds
+        blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blurView.layer.cornerRadius = pillSize / 2
+        blurView.clipsToBounds = true
+        blurView.layer.borderWidth = 0.5
+        blurView.layer.borderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+        addSubview(blurView)
+
+        let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        chevronView.image = UIImage(systemName: "chevron.left", withConfiguration: config)
+        chevronView.tintColor = UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 0.85)
+        chevronView.contentMode = .center
+        chevronView.frame = bounds
+        chevronView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        blurView.contentView.addSubview(chevronView)
+
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.14
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 2)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func update(progress: CGFloat, centerY: CGFloat, committed: Bool) {
+        isHidden = false
+        let clamped = max(0, min(1, progress))
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let targetX = reduceMotion
+            ? 14 + pillSize / 2
+            : (-pillSize / 2) + clamped * (14 + pillSize)
+        center = CGPoint(x: targetX, y: centerY)
+        alpha = max(0.18, clamped)
+        let scale: CGFloat = committed ? 1.08 : (0.86 + 0.14 * clamped)
+        transform = reduceMotion ? .identity : CGAffineTransform(scaleX: scale, y: scale)
+        chevronView.tintColor = committed
+            ? UIColor(red: 10.0 / 255.0, green: 102.0 / 255.0, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 0.85)
+    }
+
+    func hide(animated: Bool) {
+        guard !isHidden else { return }
+        if !animated {
+            isHidden = true
+            alpha = 0
+            transform = .identity
+            return
+        }
+        UIView.animate(
+            withDuration: 0.18,
+            delay: 0,
+            options: [.curveEaseOut, .beginFromCurrentState]
+        ) {
+            self.alpha = 0
+            self.center.x = -self.pillSize
+            self.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
+        } completion: { finished in
+            if finished && self.alpha == 0 {
+                self.isHidden = true
+                self.transform = .identity
+            }
+        }
     }
 }
 #endif

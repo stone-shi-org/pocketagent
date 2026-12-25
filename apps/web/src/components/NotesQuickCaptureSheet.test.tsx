@@ -620,6 +620,7 @@ describe('PA-330 NotesQuickCaptureSheet: URL detection, authority toggle, POST /
         liveActivities: false,
         documentScanner: false,
         spotlight: false,
+        haptics: false,
       },
       setAudioActive: vi.fn(),
       notify: vi.fn(),

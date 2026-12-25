@@ -13,6 +13,33 @@
     return;
   }
 
+  const resolvedPlatform = config.platform === 'ipados' ? 'ipados' : 'ios';
+
+  // PA-347: Tag the root element on the allowed main-frame origin at document start
+  // so `html.ios-native` frosted-glass and View Transition styles never touch regular browsers.
+  function applyNativeRootClasses() {
+    try {
+      if (typeof document === 'undefined' || !document) return false;
+      const root = document.documentElement;
+      if (!root || !root.classList || typeof root.classList.add !== 'function') return false;
+      root.classList.add('ios-native');
+      if (resolvedPlatform === 'ipados') {
+        root.classList.add('ios-native-ipad');
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!applyNativeRootClasses() && typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    const onReady = function () {
+      applyNativeRootClasses();
+      document.removeEventListener('DOMContentLoaded', onReady);
+    };
+    document.addEventListener('DOMContentLoaded', onReady);
+  }
+
   function post(payload) {
     try {
       const webkit = window.webkit;
@@ -69,6 +96,16 @@
     return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
   }
 
+  const HAPTIC_STYLES = new Set([
+    'light',
+    'medium',
+    'heavy',
+    'selection',
+    'success',
+    'warning',
+    'error',
+  ]);
+
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   const capabilities = Object.freeze({
     localNotify: Boolean(rawCaps.localNotify),
@@ -79,6 +116,7 @@
     liveActivities: Boolean(rawCaps.liveActivities),
     documentScanner: Boolean(rawCaps.documentScanner),
     spotlight: Boolean(rawCaps.spotlight),
+    haptics: Boolean(rawCaps.haptics),
   });
 
   const configuredServerId =
@@ -87,7 +125,7 @@
       : null;
 
   const bridge = Object.freeze({
-    platform: config.platform === 'ipados' ? 'ipados' : 'ios',
+    platform: resolvedPlatform,
     appVersion: typeof config.appVersion === 'string' ? config.appVersion : '0.1.0',
     serverId: configuredServerId,
     capabilities,
@@ -308,6 +346,24 @@
         serverId: rawServerId,
         items: safeItems,
       });
+    },
+    haptic: function haptic(style) {
+      if (!capabilities.haptics) return;
+      if (typeof style !== 'string' || !HAPTIC_STYLES.has(style)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({ type: 'haptic', style });
+    },
+    setSwipeBackEnabled: function setSwipeBackEnabled(enabled) {
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({ type: 'setSwipeBackEnabled', enabled: Boolean(enabled) });
     },
   });
 

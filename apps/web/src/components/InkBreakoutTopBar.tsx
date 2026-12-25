@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChatDotState } from '@pocketagent/protocol';
 import { ChatStatusDot } from './ChatStatusDot.js';
 import { Icon } from './Icon.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export interface InkBreakoutTabItem {
   id: string;
@@ -173,7 +174,10 @@ export function InkBreakoutTopBar({
                 .filter(Boolean)
                 .join(' ')}
               title={tab.title ?? tab.path}
-              onClick={() => onSelectTab(tab.id)}
+              onClick={() => {
+                if (!isActive) nativeBridge.haptic('selection');
+                onSelectTab(tab.id);
+              }}
               onDoubleClick={() => onDoubleClickTab?.(tab.id)}
               onMouseDown={(e) => {
                 if (e.button === 1) {

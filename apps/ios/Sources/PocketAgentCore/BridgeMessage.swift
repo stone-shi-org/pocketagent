@@ -16,6 +16,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let liveActivities: Bool
     public let documentScanner: Bool
     public let spotlight: Bool
+    public let haptics: Bool
 
     public init(
         localNotify: Bool = true,
@@ -25,7 +26,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         pencilKit: Bool = false,
         liveActivities: Bool = false,
         documentScanner: Bool = false,
-        spotlight: Bool = false
+        spotlight: Bool = false,
+        haptics: Bool = true
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -35,6 +37,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.liveActivities = liveActivities
         self.documentScanner = documentScanner
         self.spotlight = spotlight
+        self.haptics = haptics
     }
 }
 
@@ -101,6 +104,17 @@ public struct NativeNotificationPayload: Codable, Equatable, Hashable, Sendable 
     }
 }
 
+/// Closed enum of native tactile feedback styles accepted by `haptic(style)`.
+public enum NativeHapticStyle: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case light
+    case medium
+    case heavy
+    case selection
+    case success
+    case warning
+    case error
+}
+
 /// Exhaustive wire message identifiers matching `BridgeMessage` and `BridgeMessageDecoder`.
 ///
 /// Kept paired with `BridgeMessage.kind` and `BridgeMessageDecoder.decode` so
@@ -117,6 +131,8 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case endLiveActivity
     case openDocumentScanner
     case syncSpotlightItems
+    case haptic
+    case setSwipeBackEnabled
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -132,6 +148,8 @@ public enum BridgeMessage: Equatable, Sendable {
     case endLiveActivity(LiveActivityEndRequest)
     case openDocumentScanner(DocumentScanRequest)
     case syncSpotlightItems(SpotlightSyncRequest)
+    case haptic(NativeHapticStyle)
+    case setSwipeBackEnabled(Bool)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -146,6 +164,8 @@ public enum BridgeMessage: Equatable, Sendable {
         case .endLiveActivity: return .endLiveActivity
         case .openDocumentScanner: return .openDocumentScanner
         case .syncSpotlightItems: return .syncSpotlightItems
+        case .haptic: return .haptic
+        case .setSwipeBackEnabled: return .setSwipeBackEnabled
         }
     }
 }
@@ -562,6 +582,27 @@ public enum BridgeMessageDecoder {
             let request = try SpotlightRequestValidator.decodeRequest(from: rawDict)
             return .syncSpotlightItems(request)
 
+        case .haptic:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "style"])
+            let payload: HapticEnvelope = try decodeTyped(
+                HapticEnvelope.self,
+                from: data,
+                fallbackField: "style"
+            )
+            guard let style = NativeHapticStyle(rawValue: payload.style) else {
+                throw BridgeMessageError.invalidField("style")
+            }
+            return .haptic(style)
+
+        case .setSwipeBackEnabled:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "enabled"])
+            let payload: SetSwipeBackEnabledEnvelope = try decodeTyped(
+                SetSwipeBackEnabledEnvelope.self,
+                from: data,
+                fallbackField: "enabled"
+            )
+            return .setSwipeBackEnabled(payload.enabled)
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -635,6 +676,19 @@ public enum BridgeMessageDecoder {
         }
 
         throw BridgeMessageError.unsafeURL(raw)
+    }
+
+    private static func validateAllowedTopLevelKeys(
+        data: Data,
+        allowed: Set<String>
+    ) throws {
+        guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+              let rawDict = rawObj as? [String: Any] else {
+            throw BridgeMessageError.invalidJSON
+        }
+        for key in rawDict.keys.sorted() where !allowed.contains(key) {
+            throw BridgeMessageError.disallowedField(key)
+        }
     }
 
     private static func decodeTyped<T: Decodable>(
@@ -724,4 +778,12 @@ private struct EndLiveActivityEnvelope: Decodable {
 private struct OpenDocumentScannerEnvelope: Decodable {
     let requestId: String
     let outputFormat: String?
+}
+
+private struct HapticEnvelope: Decodable {
+    let style: String
+}
+
+private struct SetSwipeBackEnabledEnvelope: Decodable {
+    let enabled: Bool
 }

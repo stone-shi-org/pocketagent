@@ -23,6 +23,7 @@ function installBridge(spotlight: boolean, serverId = 'srv-uuid-1') {
       liveActivities: false,
       documentScanner: false,
       spotlight,
+      haptics: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

@@ -204,6 +204,7 @@ function installNativeBridge(
       liveActivities: false,
       documentScanner,
       spotlight: false,
+      haptics: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

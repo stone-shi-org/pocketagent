@@ -82,7 +82,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 pencilKit: NativeInkSheetPresenter.isSupportedOnCurrentDevice,
                 liveActivities: LiveActivityManager.isSupportedOnCurrentBuild,
                 documentScanner: DocumentScannerPresenter.isSupportedOnCurrentDevice,
-                spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice
+                spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice,
+                haptics: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {

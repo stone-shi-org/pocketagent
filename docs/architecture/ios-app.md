@@ -148,6 +148,25 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `PocketAgentApp.swift`) annotate every shortcut with a non-empty `discoverabilityTitle` and group them into native
     *PocketAgent*, *Navigation* (`⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), *Session* (`Esc`, `Ctrl+C/D/Z/L/R`), and *Window* (`⌘N`,
     iPad) menus for iPadOS's hold-`⌘` shortcut HUD and menu bar, all blocked while App Lock is active.
+- **Native haptics, `html.ios-native` frosted glass, View Transitions & smart swipe-back (PA-347, `FreeDev` + `PaidRelease`):**
+  - `HapticsManager.swift` (pre-prepared `UIImpactFeedbackGenerator` / `UISelectionFeedbackGenerator` /
+    `UINotificationFeedbackGenerator`) handles `haptic(style)` over a strict 7-value closed enum (`light`, `medium`,
+    `heavy`, `selection`, `success`, `warning`, `error`), advertised via `capabilities.haptics = true`, denied while
+    App Lock is active, and zero-overhead no-op in regular browsers.
+  - `BridgeScript.js` tags `document.documentElement` with `ios-native` (and `ios-native-ipad` on iPad) at
+    `.atDocumentStart` on the allowed main-frame origin only (never added inside `apps/web`). All frosted-glass rules
+    (`-webkit-backdrop-filter: blur(24px) saturate(200%)`, `0.5px` inner specular highlight, capsule geometry,
+    `prefers-reduced-transparency` and `prefers-reduced-motion`) live strictly under `html.ios-native` in
+    `apps/web/src/styles.css`, preserving the single-panel non-nested `backdrop-filter` invariant on
+    `.transcript-glass-panel` / `.turn-header.pinned.docked`.
+  - `apps/web/src/agent/ios-navigation.ts` + `useHashRoute.ts` wrap single-column top-level ↔ detail hash transitions
+    with direction-aware `document.startViewTransition` (`cubic-bezier(0.32, 0.72, 0, 1)`, 260 ms) under
+    `html.ios-native`, keeping internal tab switches, Notes tree selection, Ink drawing, and Terminal interactions
+    instantaneous. `PocketWebViewController` keeps `WKWebView.allowsBackForwardNavigationGestures = false` globally and
+    drives a left-edge `UIScreenEdgePanGestureRecognizer` (with native edge-chevron indicator and `light` threshold
+    haptic dispatching `pocketagent:navigate` `action: 'back'`) via `setSwipeBackEnabled(enabled)` — enabled on safe
+    detail routes (Chat, Agent detail, Settings, Providers, Cron/Webhook editor, Search), strictly disabled on Notes
+    vaults, Ink notebooks/breakouts, `xterm.js` terminals, `/code/`, home screens, and while App Lock is active.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -161,10 +180,10 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture/index messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `syncSpotlightItems`, `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off"
-  messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`,
-  `setTerminalFocused(false)`) pass through (notification tap routing remains deferred until unlock via
-  `PendingIntentRouter`).
+  `syncSpotlightItems`, `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are
+  denied, while non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap
+  routing remains deferred until unlock via `PendingIntentRouter`).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

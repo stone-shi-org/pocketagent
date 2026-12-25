@@ -9,6 +9,25 @@
 
 export type NativePlatform = 'ios' | 'ipados';
 
+export type NativeHapticStyle =
+  | 'light'
+  | 'medium'
+  | 'heavy'
+  | 'selection'
+  | 'success'
+  | 'warning'
+  | 'error';
+
+const VALID_HAPTIC_STYLES: ReadonlySet<string> = new Set<NativeHapticStyle>([
+  'light',
+  'medium',
+  'heavy',
+  'selection',
+  'success',
+  'warning',
+  'error',
+]);
+
 export interface NativeCapabilities {
   readonly localNotify: boolean;
   readonly apns: boolean;
@@ -18,6 +37,7 @@ export interface NativeCapabilities {
   readonly liveActivities: boolean;
   readonly documentScanner: boolean;
   readonly spotlight: boolean;
+  readonly haptics: boolean;
 }
 
 export type NativeNotifyKind = 'approval' | 'turn-complete' | 'idle' | 'info';
@@ -269,6 +289,10 @@ export interface PocketAgentNativeBridge {
   openDocumentScanner?(options?: NativeDocumentScannerOptions): Promise<NativeDocumentScanResult>;
   /** PA-349: Opt-in on-device CoreSpotlight indexing (titles & opaque routes only). */
   syncSpotlightItems?(payload: NativeSpotlightSyncPayload): void;
+  /** PA-347: Trigger a native UIKit haptic pulse (closed enum, denied while locked). */
+  haptic?(style: NativeHapticStyle): void;
+  /** PA-347: Enable/disable the native left-edge swipe-back recognizer per route. */
+  setSwipeBackEnabled?(enabled: boolean): void;
 }
 
 declare global {
@@ -292,6 +316,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   liveActivities: false,
   documentScanner: false,
   spotlight: false,
+  haptics: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -475,6 +500,19 @@ export const nativeBridge = {
       safeItems.push({ id, kind: item.kind, title, route });
     }
     safeCall(() => bridge.syncSpotlightItems?.({ serverId, items: safeItems }));
+  },
+
+  haptic(style: NativeHapticStyle): void {
+    const bridge = getNativeBridge();
+    if (!bridge || !bridge.capabilities?.haptics || typeof bridge.haptic !== 'function') return;
+    if (typeof style !== 'string' || !VALID_HAPTIC_STYLES.has(style)) return;
+    safeCall(() => bridge.haptic?.(style));
+  },
+
+  setSwipeBackEnabled(enabled: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setSwipeBackEnabled !== 'function') return;
+    safeCall(() => bridge.setSwipeBackEnabled?.(Boolean(enabled)));
   },
 
   onNativeKey(

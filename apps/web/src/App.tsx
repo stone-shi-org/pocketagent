@@ -1,9 +1,15 @@
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
+import {
+  getActiveSessionTransport,
+  resolveEffectiveSwipeBackEnabled,
+  resolveSwipeBackRoute,
+  subscribeActiveSessionTransport,
+} from './agent/ios-navigation.js';
 import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
 import { resetSpotlightSyncState } from './agent/spotlight.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
-import { installNativeBridgeHandlers, nativeBridge } from './native-bridge.js';
+import { installNativeBridgeHandlers, isNativeApp, nativeBridge } from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -112,6 +118,7 @@ export function App(): JSX.Element {
     } else if (auth === 'anonymous') {
       resetLiveActivitySyncState();
       resetSpotlightSyncState();
+      nativeBridge.setSwipeBackEnabled(false);
       nativeBridge.setAuthenticated(false);
     }
   }, [auth]);
@@ -142,6 +149,63 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const isBreakout = route.name === 'notes-breakout' || route.name === 'ink-breakout';
   const desktop = useIsDesktop();
   const directory = useHostDirectory();
+
+  // PA-347: Keep native left-edge swipe-back enabled only on safe detail routes
+  // (strictly disabled on Notes vaults, Ink notebooks/breakouts, xterm.js
+  // terminals, /code/, and top-level home routes) and route `action: 'back'`
+  // events from the native gesture back through `useHashRoute`.
+  const activeSessionId = route.name === 'terminal' ? route.sessionId : null;
+  const activeSessionTransport = useSyncExternalStore(
+    subscribeActiveSessionTransport,
+    () => getActiveSessionTransport(activeSessionId),
+    () => null,
+  );
+  const currentPathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  const swipeBackEnabled = resolveEffectiveSwipeBackEnabled(
+    route,
+    activeSessionTransport,
+    currentPathname,
+  );
+
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    nativeBridge.setSwipeBackEnabled(swipeBackEnabled);
+
+    const resyncOnForeground = (): void => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        nativeBridge.setSwipeBackEnabled(swipeBackEnabled);
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', resyncOnForeground);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', resyncOnForeground);
+    }
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', resyncOnForeground);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', resyncOnForeground);
+      }
+    };
+  }, [swipeBackEnabled]);
+
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    return nativeBridge.onNavigate((detail) => {
+      if (detail.action !== 'back') return;
+      if (!swipeBackEnabled) return;
+      const target = resolveSwipeBackRoute(route);
+      if (!target) return;
+      if ('hostId' in target) {
+        navigate(target.route, { hostId: target.hostId ?? null });
+      } else {
+        navigate(target.route);
+      }
+    });
+  }, [route, navigate, swipeBackEnabled]);
 
   /** Any 401 from anywhere in the app drops us back to the login screen. */
   const handleApiError = useCallback(

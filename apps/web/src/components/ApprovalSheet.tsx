@@ -16,6 +16,7 @@ import { renderMarkdown } from '../agent/markdown.js';
 import { planFromToolInput } from '../agent/plan.js';
 import { DocRedlineView } from './DocRedlineView.js';
 import { Icon } from './Icon.js';
+import { nativeBridge } from '../native-bridge.js';
 import {
   annotationPreviewFromToolInput,
   NoteAnnotationApprovalPreview,
@@ -72,6 +73,15 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
   const [minimized, setMinimized] = useState(false);
   const [offset, setOffset] = useState<{ x: number; y: number } | null>(null);
   const dragOrigin = useRef<{ pointerX: number; pointerY: number; startX: number; startY: number } | null>(null);
+
+  function handleDecide(
+    decision: PermissionDecision,
+    message?: string,
+    answer?: AskUserQuestionAnswer,
+  ): void {
+    nativeBridge.haptic('medium');
+    onDecide(decision, message, answer);
+  }
 
   function startDrag(e: React.PointerEvent<HTMLDivElement>): void {
     // A click on the minimize button lands here first (it's inside the head);
@@ -209,7 +219,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
           <QuestionForm
             questions={request.questions ?? []}
             disabled={disabled}
-            onSubmit={(answer) => onDecide('allow', undefined, answer)}
+            onSubmit={(answer) => handleDecide('allow', undefined, answer)}
           />
         )}
 
@@ -238,7 +248,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
               <button
                 type="button"
                 className="danger primary-danger"
-                onClick={() => onDecide('deny', reason)}
+                onClick={() => handleDecide('deny', reason)}
                 disabled={disabled}
               >
                 {plan ? 'Keep planning' : isQuestion ? 'Decline' : 'Deny'}
@@ -261,7 +271,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
             <button
               type="button"
               className="primary"
-              onClick={() => onDecide('allow')}
+              onClick={() => handleDecide('allow')}
               disabled={disabled}
             >
               {plan ? 'Start coding' : 'Allow once'}
@@ -269,7 +279,7 @@ export function ApprovalSheet({ request, queued, onDecide, disabled }: Props): J
             {request.canAllowForSession && (
               <button
                 type="button"
-                onClick={() => onDecide('allow_session')}
+                onClick={() => handleDecide('allow_session')}
                 disabled={disabled}
                 title="Adopt the agent's suggested rule so it stops asking for this"
               >

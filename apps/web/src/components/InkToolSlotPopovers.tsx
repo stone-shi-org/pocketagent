@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   HIGHLIGHTER_COLOR_PRESETS,
   PEN_COLOR_PRESETS,
@@ -391,7 +392,10 @@ export function InkColorPopover({
             aria-selected={tab === t}
             className={`ink-nb-color-tab${tab === t ? ' active' : ''}`}
             data-testid={`ink-nb-color-tab-${t}`}
-            onClick={() => setTab(t)}
+            onClick={() => {
+              if (tab !== t) nativeBridge.haptic('selection');
+              setTab(t);
+            }}
           >
             {t[0]!.toUpperCase() + t.slice(1)}
           </button>

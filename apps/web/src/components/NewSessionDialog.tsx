@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import type {
   AdoptableTarget,
   AgentInfo,
@@ -208,7 +209,10 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
                 role="tab"
                 aria-selected={mode === 'new'}
                 className={mode === 'new' ? 'active' : ''}
-                onClick={() => setMode('new')}
+                onClick={() => {
+                  if (mode !== 'new') nativeBridge.haptic('selection');
+                  setMode('new');
+                }}
               >
                 New
               </button>
@@ -217,7 +221,10 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
                 role="tab"
                 aria-selected={mode === 'resume'}
                 className={mode === 'resume' ? 'active' : ''}
-                onClick={() => setMode('resume')}
+                onClick={() => {
+                  if (mode !== 'resume') nativeBridge.haptic('selection');
+                  setMode('resume');
+                }}
               >
                 Resume{conversations.length > 0 ? ` (${conversations.length})` : ''}
               </button>
@@ -227,7 +234,10 @@ export function NewSessionDialog({ onCreated, onCancel, onApiError }: Props): JS
                   role="tab"
                   aria-selected={mode === 'adopt'}
                   className={mode === 'adopt' ? 'active' : ''}
-                  onClick={() => setMode('adopt')}
+                  onClick={() => {
+                    if (mode !== 'adopt') nativeBridge.haptic('selection');
+                    setMode('adopt');
+                  }}
                 >
                   Attach{adoptable.length > 0 ? ` (${adoptable.length})` : ''}
                 </button>

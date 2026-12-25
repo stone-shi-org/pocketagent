@@ -56,6 +56,7 @@ import {
   SHAPE_SNAP_HOLD_MS,
   type SnappedShapeKind,
 } from '../notes/ink-shape-snap.js';
+import { nativeBridge } from '../native-bridge.js';
 import {
   extractPdfPageLinks,
   hitTestPdfLink,
@@ -704,6 +705,7 @@ export const InkNotebookPageSurface = memo(function InkNotebookPageSurface({
       mode.predicted = [];
       mode.snappedKind = snapped.kind;
       mode.snappedAnchorStart = [firstPt[0], firstPt[1]];
+      nativeBridge.haptic('selection');
       setSnappedBadge(snapped.kind);
       setLastSnappedKind(snapped.kind);
       if (snapBadgeTimerRef.current !== null) clearTimeout(snapBadgeTimerRef.current);

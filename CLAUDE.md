@@ -122,6 +122,16 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `AppLockPolicy`). `HardwareKeyCatalog` / `HardwareKeyRouter` + `PocketAgentMenuCommands` expose every shortcut
   with a non-empty `discoverabilityTitle` across native *PocketAgent*, *Navigation*, *Session*, and *Window* menus
   (all blocked while locked).
+- Native haptics, `html.ios-native` frosted glass, View Transitions & smart swipe-back (PA-347, `FreeDev` + `PaidRelease`):
+  `HapticsManager` exposes `capabilities.haptics = true` and `haptic(style)` over a closed 7-style enum
+  (`light`..`error`, denied while locked via `AppLockPolicy`, no-op in regular browsers). `BridgeScript.js` tags
+  `document.documentElement` with `ios-native` (and `ios-native-ipad` on iPad) at `.atDocumentStart` on the allowed
+  origin only (never added by `apps/web`); all frosted-glass rules live under `html.ios-native` preserving the
+  single-panel non-nested `backdrop-filter` invariant on `.transcript-glass-panel`/`.turn-header.pinned.docked` and
+  honoring `prefers-reduced-transparency`/`prefers-reduced-motion`. `useHashRoute` wraps single-column top-level↔detail
+  hops with `document.startViewTransition` (`ios-native` only), while `PocketWebViewController` keeps
+  `allowsBackForwardNavigationGestures = false` and runs a left-edge `UIScreenEdgePanGestureRecognizer` controlled by
+  `setSwipeBackEnabled(enabled)` (denied while locked, strictly disabled on Notes/Ink/xterm terminals/`/code/`).
 
 ## Architecture
 

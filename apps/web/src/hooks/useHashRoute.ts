@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { resolveHostEndpoint, type HostEndpoint } from '../api/host.js';
+import {
+  getViewTransitionDirection,
+  runIosViewTransition,
+} from '../agent/ios-navigation.js';
 
 export type Route =
   | { name: 'list' }
@@ -480,38 +485,67 @@ export function useHashRoute(): [
   string | null,
 ] {
   const [location, setLocation] = useState<HashLocation>(() => parseLocation(window.location.hash));
+  const locationRef = useRef<HashLocation>(location);
+  locationRef.current = location;
+
+  const commitLocation = useCallback((next: HashLocation) => {
+    const prev = locationRef.current;
+    const prevHash = locationToHash(prev.route, prev.hostId);
+    const nextHash = locationToHash(next.route, next.hostId);
+    if (prevHash === nextHash) {
+      setLocation(next);
+      return;
+    }
+
+    const direction = getViewTransitionDirection(prev.route, next.route);
+    locationRef.current = next;
+    runIosViewTransition(direction, () => {
+      if (direction) {
+        try {
+          flushSync(() => setLocation(next));
+          return;
+        } catch {
+          // Fallback cleanly if invoked during an active React render/effect flush.
+        }
+      }
+      setLocation(next);
+    });
+  }, []);
 
   useEffect(() => {
-    const onChange = (): void => setLocation(parseLocation(window.location.hash));
+    const onChange = (): void => commitLocation(parseLocation(window.location.hash));
     window.addEventListener('hashchange', onChange);
     return () => window.removeEventListener('hashchange', onChange);
-  }, []);
+  }, [commitLocation]);
 
-  const navigate = useCallback((next: Route, opts?: { hostId?: string | null }) => {
-    // Update state right away rather than waiting on `hashchange`, which the
-    // browser fires as a separate, later task — not synchronously within this
-    // call. A caller that reads its own props again in the same tick right
-    // after calling `navigate` (e.g. `DesktopShell` closing a tab and falling
-    // back to a neighbor) would otherwise still see the *old* route for one
-    // more render, with nothing to say a new one is already on its way. The
-    // `hashchange` listener still fires when the hash actually changes; it
-    // just re-parses to the same route this already set, which is a harmless
-    // no-op re-render.
-    //
-    // The host is preserved unless the caller explicitly names one. Carrying
-    // it here rather than on every `Route` variant is deliberate: the
-    // alternative makes all 42 `navigate({ ... })` call sites responsible for
-    // threading a field they do not care about, and any one that forgot would
-    // silently teleport the user back to the default host while still
-    // typechecking. It is re-read from the URL rather than from state so that
-    // this stays a pure `useCallback` with no dependency on the current
-    // location — the hash is the authoritative copy either way.
-    const hostId =
-      opts && 'hostId' in opts ? (opts.hostId ?? null) : parseLocation(window.location.hash).hostId;
-    setLocation({ hostId, route: next });
-    const hash = locationToHash(next, hostId);
-    if (window.location.hash !== hash) window.location.hash = hash;
-  }, []);
+  const navigate = useCallback(
+    (next: Route, opts?: { hostId?: string | null }) => {
+      // Update state right away rather than waiting on `hashchange`, which the
+      // browser fires as a separate, later task — not synchronously within this
+      // call. A caller that reads its own props again in the same tick right
+      // after calling `navigate` (e.g. `DesktopShell` closing a tab and falling
+      // back to a neighbor) would otherwise still see the *old* route for one
+      // more render, with nothing to say a new one is already on its way. The
+      // `hashchange` listener still fires when the hash actually changes; it
+      // just re-parses to the same route this already set, which is a harmless
+      // no-op re-render.
+      //
+      // The host is preserved unless the caller explicitly names one. Carrying
+      // it here rather than on every `Route` variant is deliberate: the
+      // alternative makes all 42 `navigate({ ... })` call sites responsible for
+      // threading a field they do not care about, and any one that forgot would
+      // silently teleport the user back to the default host while still
+      // typechecking. It is re-read from the URL rather than from state so that
+      // this stays a pure `useCallback` with no dependency on the current
+      // location — the hash is the authoritative copy either way.
+      const hostId =
+        opts && 'hostId' in opts ? (opts.hostId ?? null) : parseLocation(window.location.hash).hostId;
+      commitLocation({ hostId, route: next });
+      const hash = locationToHash(next, hostId);
+      if (window.location.hash !== hash) window.location.hash = hash;
+    },
+    [commitLocation],
+  );
 
   return [location.route, navigate, resolveHostEndpoint(location.hostId), location.hostId];
 }

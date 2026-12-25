@@ -23,6 +23,7 @@ function installMockBridge(liveActivities: boolean) {
       liveActivities,
       documentScanner: false,
       spotlight: false,
+      haptics: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),
