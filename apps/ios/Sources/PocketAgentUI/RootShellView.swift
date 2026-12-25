@@ -396,6 +396,10 @@ public struct RootShellView: View {
             KeepAwakeManager.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             commandPaletteStore.setLocked(newLocked)
+            WatchConnectivityBridge.shared.handleAppLockChanged(
+                isLocked: newLocked,
+                activeProfile: activeProfile
+            )
             if newLocked {
                 toastPresenter.dismiss()
                 dismissPresentedSwiftUISheets()
@@ -454,6 +458,10 @@ public struct RootShellView: View {
                 activeProfileID: store.activeProfileID
             )
             RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
+            WatchConnectivityBridge.shared.handleServerSwitched(
+                to: activeProfile,
+                isLocked: appLock.isLocked
+            )
         }
         .onChange(of: store.profiles) { _, newProfiles in
             SharedContainerCoordinator.shared.syncServers(
@@ -461,6 +469,12 @@ public struct RootShellView: View {
                 activeProfileID: store.activeProfileID
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
+            if newProfiles.isEmpty {
+                WatchConnectivityBridge.shared.handleServerSwitched(
+                    to: nil,
+                    isLocked: appLock.isLocked
+                )
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -527,6 +541,10 @@ public struct RootShellView: View {
             )
             SpotlightIndexManager.shared.setLocked(appLock.isLocked, profiles: store.profiles)
             SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
+            WatchConnectivityBridge.shared.syncInitialState(
+                activeProfile: activeProfile,
+                isLocked: appLock.isLocked
+            )
             if appLock.isLocked && !didAttemptAutoUnlock {
                 didAttemptAutoUnlock = true
                 await appLock.unlock()

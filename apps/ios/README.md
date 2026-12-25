@@ -25,6 +25,16 @@ apps/ios/
 │   ├── ShareExtension/           # com.shifamily.pocketagent.share (capture, offline queue, PrivacyInfo.xcprivacy)
 │   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (interactive widgets, iOS 18 controls,
 │                                 #   Live Activities, PrivacyInfo.xcprivacy)
+├── WatchApp/                     # PA-354 (PaidRelease only; excluded from Package.swift & FreeDev)
+│   ├── PocketAgentWatchApp.swift # com.shifamily.pocketagent.watchkitapp (watchOS 10+, pure SwiftUI, zero WebView)
+│   ├── WatchSessionManager.swift # Watch-side WCSession client & counts-only complication store updater
+│   ├── WatchStatusView.swift     # Glanceable reachability, counts & minimal pending approval cards
+│   ├── WatchApprovalDetailView.swift # Explicit Allow/Deny confirmation (watchOS 11+ double-tap on Allow only)
+│   ├── WatchVoiceCaptureView.swift   # Native watchOS dictation -> Daily Note / Inbox via iPhone queue
+│   ├── Info.plist / WatchApp.entitlements / PrivacyInfo.xcprivacy / Assets.xcassets/
+│   └── Widgets/                  # com.shifamily.pocketagent.watchkitapp.widgets (accessoryCircular/Rectangular/Inline)
+│       ├── WatchComplication.swift
+│       └── Info.plist / WatchWidgets.entitlements / PrivacyInfo.xcprivacy
 ├── Sources/
 │   ├── PocketAgentCore/          # Foundation-only: ServerProfile, ServerStore, HealthProbe, OriginGuard,
 │   │                             #   DeepLink, DeepLinkRouter, BridgeMessage, WindowLaunchRequest, NativeInk,
@@ -33,7 +43,8 @@ apps/ios/
 │   │                             #   BonjourDiscovery, ToastPayload, WindowTitleSync, KeepAwakePolicy,
 │   │                             #   TerminalPinchZoom, AppGroupContainer, SharePayload, OfflineCaptureQueue,
 │   │                             #   WidgetSummary, WidgetInteractivity, LiveActivity, VoiceMemoStaging,
-│   │                             #   HeadlessClient, QuickLook, CommandPalette, DropPayload, OfflineNotesCache
+│   │                             #   HeadlessClient, QuickLook, CommandPalette, DropPayload, OfflineNotesCache,
+│   │                             #   WatchCompanion, WatchPhoneCoordinator
 │   ├── PocketAgentUI/            # SwiftUI/UIKit/WebKit shell: WKWebView, NativeBridgeHandler, WebUIDelegate,
 │   │   │                         #   AssetPrefetchRunner (WebCacheManager), LaunchSkeletonView,
 │   │   │                         #   NativeChromeStore, NativeBottomDockView, ApprovalBannerView, VoiceHUDView,
@@ -43,7 +54,7 @@ apps/ios/
 │   │   │                         #   NativeQuickCaptureView, VoiceMemoRecorder, HeadlessPocketAgentIntents,
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
-│   │   │                         #   AudioSessionManager, DownloadHandler, ...
+│   │   │                         #   WatchConnectivityBridge (#if PAID_RELEASE), AudioSessionManager, ...
 │   │   ├── PencilSpike/          # PA-336 (guarded `#if canImport(PencilKit)`): NativeInkSheetView,
 │   │   │                         #   NativeInkCanvasRepresentable (PKCanvasView + PKToolPicker), NativeInkExporter
 │   │   └── Resources/
@@ -56,7 +67,8 @@ apps/ios/
                                   #   NativeInkTests, NativePushTests, HeadlessClientTests,
                                   #   VoiceMemoStagingTests, QuickLookTests, CommandPaletteTests,
                                   #   DropPayloadValidatorTests, OfflineNotesCacheTests,
-                                  #   WidgetAndLiveActivityTests, WidgetInteractivityTests, ...)
+                                  #   WidgetAndLiveActivityTests, WidgetInteractivityTests,
+                                  #   WatchCompanionTests, ...)
 ```
 
 ### Key shell behaviors
@@ -126,6 +138,12 @@ apps/ios/
   - **Quick Capture & optional Pinned Shortcut:** opens `pocketagent://native-capture` (`WidgetDeepLinks.nativeCaptureURL()`) and lets the user pin ONE safe read/open action from a closed allowlist (`None` default, `Open Approvals` → `pocketagent://agents`, `Open Daily Note` → `pocketagent://daily-note`, or `Open Ink Notebook` → `pocketagent://ink`).
   - **iOS 18+ Control Center & Lock Screen corner controls (`Extensions/WidgetExtension/PocketAgentControls.swift`):** guarded `#if canImport(WidgetKit) && canImport(AppIntents)` and `@available(iOS 18.0, *)` inside `PocketAgentWidgetBundle` (keeping the iOS 17.0 deployment target and `FreeDev`/`Package.swift` unaffected): `QuickCaptureControl` (`pocketagent://native-capture`), `VoiceAssistControl` (`pocketagent://voice`), and `AgentsStatusControl` (`pocketagent://agents`). Each control only opens the app via `OpenURLIntent` — never running actions or opening the microphone while locked (App Lock enforcement stays in `RootShellView` via `DeferredUnlockBuffer`).
 - **Live Activities & Dynamic Island (PA-338, `PaidRelease`):** `PocketAgentLiveActivityWidget` renders elapsed time and approval highlights for active coding/Pocket Agent turns and progress/outcomes (`queued → running → passed/failed/cancelled`) for CI Build Watch runs. `apps/web/src/agent/live-activity.ts` starts/updates/ends activities from `AgentPane`, `PlannerChatPane`, `App`, and `DesktopShell` (strict no-op outside the native bridge; fixed generic titles `Coding Agent`, `Pocket Agent`, `CI Build`; active CI activities capped at 4). `LiveActivityManager` stays Swift 6 `Sendable`-safe (confining `Activity` handles inside `nonisolated static` helpers and passing only `activityID: String` across tasks), observes `Activity.pushTokenUpdates`, and registers tokens with `POST /api/push/native/live-activity/{register,unregister}` (cookie/Hub only, refused for external tokens and `/mcp`, cleared on logout/revocation/12 h TTL; Hub normalizes omitted or `'local'` `hostId` to its default host registry ID). Remote APNs updates reuse the Phase 2A ES256 HTTP/2 / stateless relay channel (`apns-push-type: liveactivity`, topic `<bundleId>.push-type.liveactivity`, deduplicating identical consecutive updates) and are driven directly by lifecycle transitions (`PushService.emitLiveActivity` and named `event: live-activity` SSE frames on `/api/push/events` to connected Hubs) independently of Web Push notification rules — including approval resolved → `running`, turn complete/exit even when clients are attached, and CI state changes including expiry to `no-build` and `>= 10%` running progress deltas. Payloads send **only** fixed generic `statusLabel` strings, closed-enum phases, and numeric counts/timestamps — never commands, diffs, prompts, titles, branch names, or file paths.
+- **Apple Watch companion app, complications, wrist Approve/Deny & voice capture (PA-354, `PaidRelease` only):**
+  - Pure-SwiftUI watchOS 10+ companion (`apps/ios/WatchApp/`, zero WebView, zero credentials) wired strictly into `PocketAgentPaid` (`PaidRelease`) in `project.yml` as `PocketAgentWatchCore` (compiling only `WatchCompanion.swift`), `PocketAgentWatchApp` (`com.shifamily.pocketagent.watchkitapp`), and `PocketAgentWatchWidgets` (`com.shifamily.pocketagent.watchkitapp.widgets`), leaving `FreeDev` and `Package.swift`/`xtool` completely unaffected.
+  - **Privacy-minimal `WatchConnectivity` pairing (`WatchCompanion.swift`, `WatchPhoneCoordinator.swift`, `WatchConnectivityBridge.swift`):** Versioned envelope (`v == 1`, closed `WatchMessageType`, strict key allowlists, 16 KiB cap, 12-card cap, per-item bad-card skipping, secret/command rejection) relays only counts-only summaries, reachability, opaque server labels, and minimal pending approval cards (`approvalId`, generic `"Coding Agent"` / `"Pocket Agent"`, sanitized `hostLabel`) — never terminal logs, transcripts, commands, file bodies, cookies, tokens, or Keychain secrets. The Watch never talks to a server directly; iPhone retains the latest summary in memory to resync upon session activation/reachability and pushes an immediate empty/neutral/locked context on App Lock engage, logout, server switch, or server delete.
+  - **Complications (`WatchComplication.swift`):** Supports `accessoryCircular`, `accessoryRectangular`, and `accessoryInline` with counts-only pending approvals & running agents, showing a locked/neutral state whenever iPhone App Lock is active or no data has synced.
+  - **Wrist Approve/Deny (`WatchApprovalDetailView.swift`):** Tapping a card in `WatchStatusView` opens an explicit confirmation screen with **Allow** (watchOS 11+ `handGestureShortcut(.primaryAction)` double-tap on Allow only) and **Deny** — never auto-approving, never timing out into Allow, and never placing Allow/Deny on the list or complications. iPhone refuses fail-closed when App Lock is locked or signed out, enforces 120 s expiry & nonce replay protection, checks `approvalId` membership in the active pending set, verifies `serverId`/origin binding via `NativePushServerMatcher`, and submits through existing `/api/sessions/:id/permissions/:requestId` or `/api/planner/chats/:id/approvals/:approvalId` with `SameOriginRedirectDelegate`.
+  - **Wrist Voice Capture (`WatchVoiceCaptureView.swift`):** Uses watchOS 10+ native `TextField` dictation to send a surrogate-safe, code-point-capped (2,000 scalars) note over `WCSession` to iPhone's `OfflineCaptureQueueStore` (**Daily Note** or **Inbox**), refusing while App Lock is locked or signed out.
 - **Native PencilKit ink latency spike (PA-336, iPad opt-in):** `Sources/PocketAgentUI/PencilSpike/` (`NativeInkSheetView`, `NativeInkCanvasRepresentable`, `NativeInkExporter`) is guarded with `#if canImport(PencilKit)` (and requires zero paid entitlements, so `FreeDev` stays free Apple ID compatible). `capabilities.pencilKit` is `true` only on iPad when `PencilKit` is importable, exposing an experimental **Native Ink** entry in `InkNotebookView`'s floating action bar and a sketch button in `NotesQuickCaptureSheet` (hidden / strict no-op in regular browsers and on iPhone). On **Done**, the drawing is rasterized purely in memory to a high-DPI 8-bit sRGB PNG (base64, `data:image/png;base64,...` compatible with `APP_CSP`) plus optional normalized vector stroke JSON (coordinates, pressure, W3C `tiltX`/`tiltY` derived from `altitude`/`azimuth`, tool metadata, compatible with `InkNotebookStroke`) and returned over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings are **never** written to disk; **Cancel** (or dismissing/switching servers) discards the `PKDrawing` immediately without mutating the open note.
 - **App icon:** `Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is an opaque 1024×1024 icon generated from `apps/web/public/apple-touch-icon.png`'s `#0b0b0d` palette and matching `>_` prompt geometry (no alpha channel or pre-rounded corners, since iOS applies its own mask).
 
@@ -255,8 +273,8 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
 
 5. **Paid releases (`PaidRelease`):**
    - `project.yml` defines a separate `PocketAgentPaid` target & scheme (built with `PaidRelease`) that embeds
-     `PocketAgentShareExtension` and `PocketAgentWidgetsExtension` and applies
-     `Resources/PocketAgent-PaidRelease.entitlements` (`aps-environment`,
+     `PocketAgentShareExtension`, `PocketAgentWidgetsExtension`, and `PocketAgentWatchApp` (with embedded
+     `PocketAgentWatchWidgets`) and applies `Resources/PocketAgent-PaidRelease.entitlements` (`aps-environment`,
      `com.apple.developer.usernotifications.time-sensitive`, `group.com.shifamily.pocketagent`, and
      `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`) with `PAID_RELEASE` defined. The `PocketAgent`
      (`FreeDev`) target remains a single-target app with zero paid entitlements (1 App ID for 7-day Personal Team).
@@ -277,11 +295,13 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
 ### Prerequisites (one-time in Apple Developer Portal)
 
 1. Paid Apple Developer Program membership ($99/yr).
-2. Register the App Group `group.com.shifamily.pocketagent` and three App IDs sharing it (Xcode Automatic Signing
+2. Register the App Group `group.com.shifamily.pocketagent` and five App IDs sharing it (Xcode Automatic Signing
    can create them automatically when signed into your paid team):
    - `com.shifamily.pocketagent` (capabilities: Push Notifications, Time Sensitive Notifications, App Groups, Keychain Sharing)
    - `com.shifamily.pocketagent.share` (capabilities: App Groups, Keychain Sharing)
    - `com.shifamily.pocketagent.widgets` (capabilities: App Groups, Keychain Sharing)
+   - `com.shifamily.pocketagent.watchkitapp` (capabilities: App Groups — watch-local counts-only complication store only; zero Keychain/APNs)
+   - `com.shifamily.pocketagent.watchkitapp.widgets` (capabilities: App Groups)
 3. Create the app record (`com.shifamily.pocketagent`) in App Store Connect.
 
 ### Repeatable TestFlight archive & export (`mbp`)
@@ -330,8 +350,8 @@ If distributing publicly on the App Store as a bring-your-own-server client:
       Split View/Stage Manager scenes, hardware keyboard (`Esc`/`Ctrl+*`/`Cmd+*`) routing, `AVAudioSession` voice
       backgrounding, `AppIntents` / Action Button shortcuts, and opt-in iPad PencilKit ink capture.
 - [ ] **Privacy Manifests & Nutrition Labels (App Store Connect):**
-      - Confirm the three `PrivacyInfo.xcprivacy` manifests (`Resources/`, `Extensions/ShareExtension/`,
-        `Extensions/WidgetExtension/`) stay bundled via `project.yml` (`buildPhase: resources`, not `Package.swift`),
+      - Confirm the five `PrivacyInfo.xcprivacy` manifests (`Resources/`, `Extensions/ShareExtension/`,
+        `Extensions/WidgetExtension/`, `WatchApp/`, `WatchApp/Widgets/`) stay bundled via `project.yml` (`buildPhase: resources`, not `Package.swift`),
         declaring `NSPrivacyTracking = false` and Apple required-reason APIs `CA92.1` (`UserDefaults`) and `C617.1`
         (file timestamps). If you add new required-reason APIs (e.g. disk space or system boot time), update all three.
       - Declare **Data Not Collected** if shipping with zero telemetry/analytics and self-hosted direct APNs (all traffic
@@ -354,6 +374,11 @@ If distributing publicly on the App Store as a bring-your-own-server client:
             `queued → running → passed/failed` while backgrounded/suspended via APNs push-to-update.
       - [ ] TestFlight wireless install succeeds on both physical iPhone and iPad, with zero secrets or terminal logs
             present in `group.com.shifamily.pocketagent`.
+      - [ ] Paired Apple Watch (`PocketAgentWatchApp` + `PocketAgentWatchWidgets`, `PaidRelease` on `mbp`):
+            archive embeds the watch app cleanly; watch face complications (`accessoryCircular`,
+            `accessoryRectangular`, `accessoryInline`) update counts and switch to locked/neutral when iPhone App Lock
+            engages; wrist **Allow** / **Deny** resolves a live pending approval (and refuses when iPhone App Lock is
+            locked); wrist voice dictation lands in PocketAgent Daily Note / Inbox.
 
 ---
 

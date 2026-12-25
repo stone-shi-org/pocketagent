@@ -134,6 +134,11 @@ public final class SharedContainerCoordinator: ObservableObject {
         }
         refreshPendingCounts()
         reloadWidgets()
+        let remaining = serverSnapshotStore.load()?.profiles.first { $0.id != profile.id }
+        WatchConnectivityBridge.shared.handleServerDeleted(
+            profile,
+            remainingActiveProfile: remaining
+        )
     }
 
     public func refreshPendingCounts() {
@@ -196,6 +201,10 @@ public final class SharedContainerCoordinator: ObservableObject {
     public func markWidgetLocked(for profile: ServerProfile?) {
         widgetSnapshotStore.saveSafely(WidgetSummaryMapper.locked(profile: profile))
         reloadWidgets()
+        WatchConnectivityBridge.shared.handleAppLockChanged(
+            isLocked: true,
+            activeProfile: profile
+        )
     }
 
     public func refreshWidgetSummary(for profile: ServerProfile?, isLocked: Bool = false) async {
@@ -204,8 +213,14 @@ public final class SharedContainerCoordinator: ObservableObject {
             return
         }
         guard let profile else {
-            widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
+            let unconfigured = WidgetSummaryMapper.unconfigured()
+            widgetSnapshotStore.saveSafely(unconfigured)
             reloadWidgets()
+            WatchConnectivityBridge.shared.handleSummarySnapshotUpdated(
+                unconfigured,
+                profile: nil,
+                isLocked: false
+            )
             return
         }
         let client = WidgetSummaryClient(session: session, cookieProvider: webKitCookies)
@@ -213,6 +228,11 @@ public final class SharedContainerCoordinator: ObservableObject {
         let snapshot = await client.fetchSummary(for: profile, previous: previous)
         widgetSnapshotStore.saveSafely(snapshot)
         reloadWidgets()
+        WatchConnectivityBridge.shared.handleSummarySnapshotUpdated(
+            snapshot,
+            profile: profile,
+            isLocked: false
+        )
     }
 
     /// Caches only non-secret Hub host `{id, label, isDefault}` and Notes vault `{id, name}`

@@ -202,6 +202,16 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   Approve/Deny). `PocketAgentControls.swift` (`#if canImport(WidgetKit)`, `@available(iOS 18.0, *)`) registers
   `QuickCaptureControl` (`pocketagent://native-capture`), `VoiceAssistControl` (`pocketagent://voice`, deferred while
   locked so the mic never starts under lock), and `AgentsStatusControl` (`pocketagent://agents`), opening the app only.
+- Apple Watch companion app, complications, wrist Approve/Deny & voice capture (PA-354, `PaidRelease` only;
+  `FreeDev`/`Package.swift` unaffected): `PocketAgentWatchApp` (`com.shifamily.pocketagent.watchkitapp`, watchOS 10+,
+  zero WebView, zero credentials) and `PocketAgentWatchWidgets` (`com.shifamily.pocketagent.watchkitapp.widgets`,
+  `accessoryCircular`/`accessoryRectangular`/`accessoryInline`) embed strictly into `PocketAgentPaid` in `project.yml`.
+  `WatchCompanion.swift` + `WatchPhoneCoordinator.swift` + `#if PAID_RELEASE` `WatchConnectivityBridge` relay only
+  counts-only summaries, reachability, opaque server labels, and minimal pending approval cards over a strict
+  versioned `WCSession` envelope; wrist Allow/Deny (explicit detail confirmation screen, watchOS 11+ double-tap on
+  Allow only, never auto-approving) and wrist dictation (surrogate-safe 2,000-code-point cap → `OfflineCaptureQueueStore`
+  Daily Note / Inbox) are proxied by iPhone with fail-closed App Lock refusal, nonce replay/expiry checks, pending-set
+  & `serverId`-bound resolution (`SameOriginRedirectDelegate`), and immediate watch wipes on lock/logout/server switch/delete.
 
 ## Architecture
 

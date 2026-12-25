@@ -343,6 +343,43 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     (never executing actions or starting audio inside the extension; `pocketagent://voice` and `pocketagent://daily-note`
     route through `DeepLinkRouter` → `AppLockPolicy`/`DeferredUnlockBuffer` → `native-bridge.ts`/`App.tsx`/
     `PlannerChatPane.tsx`, deferred until unlock so the microphone never starts while locked).
+- **Apple Watch companion app, complications, wrist Approve/Deny & voice capture (PA-354, `PaidRelease` only):**
+  - Strictly wired into `PocketAgentPaid` (`PaidRelease`) in `project.yml` as `PocketAgentWatchCore` (compiling only
+    Foundation-only `Sources/PocketAgentCore/WatchCompanion.swift`, so zero networking or Keychain code enters the
+    watch binary), `PocketAgentWatchApp` (`com.shifamily.pocketagent.watchkitapp`, watchOS 10+, pure SwiftUI, zero
+    WebView), and `PocketAgentWatchWidgets` (`com.shifamily.pocketagent.watchkitapp.widgets`, `accessoryCircular` /
+    `accessoryRectangular` / `accessoryInline`). `FreeDev` (`PocketAgent` target/scheme) and `Package.swift`/`xtool`
+    remain completely unaffected and free of paid entitlements (`WatchApp.entitlements` and `WatchWidgets.entitlements`
+    enable only watch-local App Group `group.com.shifamily.pocketagent` in `PaidRelease` for counts-only complication
+    snapshots — zero Keychain access group, zero APNs, zero credentials on the watch).
+  - `Sources/PocketAgentCore/WatchCompanion.swift` implements the strict versioned `WatchConnectivity` wire envelope
+    (`v == 1`, closed `WatchMessageType`, per-type key allowlists, 16 KiB envelope cap, 12-card cap, per-item bad-card
+    skipping, secret/command pattern rejection, surrogate-safe Unicode scalar truncation to 2,000 code points,
+    `WatchComplicationSnapshot` / `WatchComplicationMapper` / `WatchComplicationSnapshotStore`, and `WatchCompanionState`).
+    `Sources/PocketAgentCore/WatchPhoneCoordinator.swift` + `Sources/PocketAgentUI/WatchConnectivityBridge.swift`
+    (guarded `#if PAID_RELEASE && canImport(WatchConnectivity)`, with a zero-overhead no-op stub on `FreeDev`) relay
+    ONLY counts-only summaries, server reachability, opaque server labels, and minimal pending approval cards
+    (`approvalId`, closed `agentKind`, sanitized `hostLabel`, `createdAtEpochSec` — never `sessionId`, `url`, commands,
+    logs, transcripts, file bodies, cookies, or secrets).
+  - **Wrist Approve/Deny:** `WatchStatusView` navigates to `WatchApprovalDetailView` for explicit **Allow** and **Deny**
+    confirmation (watchOS 11+ `handGestureShortcut(.primaryAction)` on **Allow** strictly on the detail confirmation
+    screen; never auto-approves, never times out into Allow, never exposes Allow/Deny on list cards or complications).
+    On iPhone, `WatchPhoneCoordinator.handleApprovalDecision` fails closed when App Lock is locked (via both
+    `AppLockRuntimeTracker` and `SharedAppLockStateChecker`) or signed out, enforces 120 s expiry and bounded nonce
+    replay protection, validates `approvalId` against the authoritative in-memory pending set (rejecting stale/unknown
+    IDs), verifies `serverId` + origin via `NativePushServerMatcher` (matching PA-337 lock-screen actions), and posts to
+    existing `POST [/h/<hostId>]/api/sessions/:id/permissions/:requestId` or
+    `POST [/h/<hostId>]/api/planner/chats/:id/approvals/:approvalId` via `HeadlessHTTPTransport` +
+    `SameOriginRedirectDelegate`.
+  - **Wrist Voice Capture:** `WatchVoiceCaptureView` uses watchOS 10+ native SwiftUI `TextField` dictation to send a
+    bounded, surrogate-safe text note (max 2,000 code points) over `WCSession` to iPhone, where
+    `WatchPhoneCoordinator.handleVoiceCapture` refuses while App Lock is locked or signed out and enqueues into
+    `OfflineCaptureQueueStore` (Daily Note or Inbox, reusing existing cached/live vault hints).
+  - **Wipe & defer-or-resync:** iPhone retains the latest outbound summary in memory and pushes via
+    `WCSession.updateApplicationContext` (plus `sendMessage` when reachable) once activated/reachable, re-checking App
+    Lock before resync. Engaging App Lock, logging out, switching servers, or deleting a server immediately clears
+    iPhone's tracked pending approvals and pushes a neutral/locked/unauthenticated/unconfigured summary (zero counts,
+    empty cards) that clears Watch cards and overwrites the watch complication snapshot.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

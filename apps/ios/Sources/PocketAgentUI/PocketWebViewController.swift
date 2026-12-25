@@ -813,6 +813,11 @@ public final class PocketWebViewController: UIViewController {
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            WatchConnectivityBridge.shared.handleAuthenticatedChanged(
+                authenticated,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
             if authenticated {
                 SpotlightIndexManager.shared.handleLogin(for: activeProfile, isLocked: isCurrentlyLocked)
                 CommandPaletteStore.shared.handleLogin(for: activeProfile)
@@ -873,9 +878,18 @@ public final class PocketWebViewController: UIViewController {
 
         case .showApprovalBanner(let payload):
             chromeStore?.applyShowApprovalBanner(payload)
+            WatchConnectivityBridge.shared.handleApprovalBannerShown(
+                payload,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
 
         case .dismissApprovalBanner(let payload):
             chromeStore?.applyDismissApprovalBanner(payload)
+            WatchConnectivityBridge.shared.handleApprovalBannerDismissed(
+                approvalID: payload.approvalId,
+                isLocked: isCurrentlyLocked
+            )
 
         case .syncVoiceState(let payload):
             chromeStore?.applyVoiceState(payload)
