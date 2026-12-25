@@ -16,6 +16,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let navigateEventName = "pocketagent:navigate"
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
     public static let nativeScanResultEventName = "pocketagent:native-scan-result"
+    public static let nativeSpotlightResyncEventName = "pocketagent:native-spotlight-resync"
     public static let nativeChromeActionEventName = "pocketagent:native-chrome-action"
 
     private let originGuardProvider: () -> OriginGuard?
@@ -136,6 +137,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeScanResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchSpotlightResync(
+        _ payload: SpotlightResyncEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeSpotlightResyncEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     public static func dispatchNativeChromeAction(

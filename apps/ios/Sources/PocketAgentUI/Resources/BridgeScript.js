@@ -122,6 +122,79 @@
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+  const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
+  const SPOTLIGHT_CREDENTIAL_PREFIXES = ['pah_', 'pam_', 'pan_', 'phm_', 'pax_', 'pab_', 'pad_'];
+  const SPOTLIGHT_SENSITIVE_QUERY_PARAMS = new Set([
+    'token',
+    'secret',
+    'password',
+    'passwd',
+    'apikey',
+    'api_key',
+    'auth',
+    'authorization',
+    'cookie',
+    'session',
+    'sid',
+  ]);
+  const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  function utf8ByteLength(str) {
+    if (utf8Encoder) return utf8Encoder.encode(str).byteLength;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        bytes += 4;
+        i += 1;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
+  function looksLikeSpotlightSecret(text) {
+    const lower = text.toLowerCase();
+    if (lower.includes('-----begin ') || lower.includes('bearer ')) return true;
+    const tokens = text.split(/[\s=:"'()]+/);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const tLower = tok.toLowerCase();
+      for (let j = 0; j < SPOTLIGHT_CREDENTIAL_PREFIXES.length; j += 1) {
+        if (tLower.startsWith(SPOTLIGHT_CREDENTIAL_PREFIXES[j]) && tok.length >= 12) return true;
+      }
+      if ((tLower.startsWith('sk-') || tLower.startsWith('ghp_') || tLower.startsWith('xoxb-')) && tok.length >= 20) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function normalizeSafeSpotlightRoute(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return null;
+    const route = trimmed.startsWith('/#') ? trimmed.slice(1) : trimmed;
+    if (!route.startsWith('#/') || route.startsWith('#//')) return null;
+    const qIdx = route.indexOf('?');
+    const pathPart = qIdx === -1 ? route.slice(1) : route.slice(1, qIdx);
+    const segs = pathPart.split('/');
+    for (let i = 0; i < segs.length; i += 1) {
+      if (segs[i] === '..') return null;
+    }
+    if (route.length > 512 || utf8ByteLength(route) > 512) return null;
+    if (qIdx !== -1) {
+      const pairs = route.slice(qIdx + 1).split('&');
+      for (let i = 0; i < pairs.length; i += 1) {
+        const eq = pairs[i].indexOf('=');
+        const name = (eq === -1 ? pairs[i] : pairs[i].slice(0, eq)).toLowerCase();
+        if (SPOTLIGHT_SENSITIVE_QUERY_PARAMS.has(name)) return null;
+      }
+    }
+    return route;
+  }
 
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   const capabilities = Object.freeze({
@@ -342,22 +415,38 @@
         typeof input.serverId === 'string' && input.serverId.trim().length > 0
           ? input.serverId.trim()
           : configuredServerId;
-      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId)) return;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
       if (!Array.isArray(input.items)) return;
 
+      const baseBytes = utf8ByteLength(
+        JSON.stringify({ type: 'syncSpotlightItems', serverId: rawServerId, items: [] })
+      );
+      if (baseBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) return;
+
       const safeItems = [];
+      const seenIds = new Set();
+      let usedBytes = baseBytes;
+
       for (let i = 0; i < input.items.length && safeItems.length < 100; i += 1) {
         const entry = input.items[i];
         if (!entry || typeof entry !== 'object') continue;
         const id = typeof entry.id === 'string' ? entry.id.trim() : '';
         const kind = entry.kind;
         const rawTitle = typeof entry.title === 'string' ? entry.title : '';
-        const route = typeof entry.route === 'string' ? entry.route.trim() : '';
-        if (!id || !route) continue;
+        const rawRoute = typeof entry.route === 'string' ? entry.route : '';
+        if (!id || !SPOTLIGHT_ITEM_ID_RE.test(id) || id.includes('..')) continue;
         if (kind !== 'server' && kind !== 'note' && kind !== 'project' && kind !== 'workspace') continue;
         const title = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120);
-        if (!title) continue;
-        safeItems.push({ id, kind, title, route });
+        if (!title || looksLikeSpotlightSecret(title)) continue;
+        const route = normalizeSafeSpotlightRoute(rawRoute);
+        if (!route) continue;
+        if (seenIds.has(id)) continue;
+        const item = { id, kind, title, route };
+        const entryBytes = utf8ByteLength(JSON.stringify(item)) + (safeItems.length > 0 ? 1 : 0);
+        if (usedBytes + entryBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) break;
+        seenIds.add(id);
+        safeItems.push(item);
+        usedBytes += entryBytes;
       }
       post({
         type: 'syncSpotlightItems',

@@ -197,7 +197,11 @@ public struct ServerSwitcherView: View {
                     Toggle(isOn: Binding(
                         get: { spotlightManager.isEnabled },
                         set: { newValue in
-                            spotlightManager.setEnabled(newValue, profiles: store.profiles)
+                            spotlightManager.setEnabled(
+                                newValue,
+                                profiles: store.profiles,
+                                isLocked: appLock.isLocked
+                            )
                         }
                     )) {
                         Label("Index Titles in Spotlight", systemImage: "magnifyingglass")

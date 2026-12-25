@@ -152,9 +152,12 @@ public enum AppLockPolicy {
     ///
     /// Exhaustive over `BridgeMessage` (no `default:`) so adding a new message
     /// requires an explicit classification. Messages that open UI or start
-    /// capture are denied while locked; non-UI state/lifecycle updates and "off"
-    /// messages pass through because the app locks on background and the web
-    /// client does not resend one-shot transitions.
+    /// capture are denied while locked; `.showApprovalBanner` and
+    /// `.syncSpotlightItems` are deferred in memory until unlock (never shown
+    /// or indexed while locked, and cleared on logout/disable/server switch);
+    /// non-UI state/lifecycle updates and "off" messages pass through because
+    /// the app locks on background and the web client does not resend one-shot
+    /// transitions.
     public static func evaluate(
         bridgeMessage: BridgeMessage,
         isLocked: Bool
@@ -176,13 +179,13 @@ public enum AppLockPolicy {
              .dismissApprovalBanner,
              .syncVoiceState:
             return .allow
-        case .showApprovalBanner:
+        case .showApprovalBanner,
+             .syncSpotlightItems:
             return .deferUntilUnlocked
         case .openWindow,
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
-             .syncSpotlightItems,
              .haptic:
             return .deny
         }

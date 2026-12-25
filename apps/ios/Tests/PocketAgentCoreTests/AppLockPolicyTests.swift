@@ -140,7 +140,7 @@ final class AppLockPolicyTests: XCTestCase {
             (.openServerSwitcher, .openServerSwitcher, .deny),
             (.openNativeInkSheet, .openNativeInkSheet(inkReq), .deny),
             (.openDocumentScanner, .openDocumentScanner(scanReq), .deny),
-            (.syncSpotlightItems, .syncSpotlightItems(spotlightReq), .deny),
+            (.syncSpotlightItems, .syncSpotlightItems(spotlightReq), .deferUntilUnlocked),
             (.haptic, .haptic(.medium), .deny),
             (.setSwipeBackEnabled, .setSwipeBackEnabled(true), .deny),
             (.setSwipeBackEnabled, .setSwipeBackEnabled(false), .allow),
@@ -186,9 +186,9 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
-            case .showApprovalBanner:
+            case .showApprovalBanner, .syncSpotlightItems:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .syncSpotlightItems, .haptic:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .haptic:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -306,6 +306,125 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .spotlightActivity(spotlightTarget))
         XCTAssertNil(buffer.pending)
         XCTAssertNil(buffer.takeIfUnlocked(isLocked: false))
+    }
+
+    func testSpotlightSyncStateBuffersWhenDisabledOrLockedAndFlushesWhenReady() {
+        let req1 = SpotlightSyncRequest(
+            serverId: "srv-a",
+            items: [SpotlightItem(id: "note:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", kind: .note, title: "First", route: "#/notes/v1/First.md")]
+        )
+        let req2 = SpotlightSyncRequest(
+            serverId: "srv-a",
+            items: [SpotlightItem(id: "note:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", kind: .note, title: "Second", route: "#/notes/v1/Second.md")]
+        )
+
+        // Sequence 1: Toggle OFF -> web sends syncSpotlightItems -> toggle enabled -> pending batch applied immediately.
+        var state = SpotlightSyncState(isEnabled: false, isLocked: false)
+        XCTAssertFalse(state.canIndexServerProfile(serverID: "srv-a"))
+        XCTAssertNil(state.receiveWebSync(req1, forServerID: "srv-a"))
+        XCTAssertNil(state.receiveWebSync(req2, forServerID: "srv-a")) // latest wins per server
+        XCTAssertEqual(state.pendingRequest(forServerID: "srv-a"), req2)
+
+        let enabledTransition = state.setEnabled(true)
+        XCTAssertFalse(enabledTransition.shouldWipeAll)
+        XCTAssertTrue(enabledTransition.shouldRequestWebResync)
+        XCTAssertEqual(enabledTransition.flushed, [SpotlightPendingFlush(serverID: "srv-a", request: req2)])
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-a"))
+        XCTAssertTrue(state.canIndexServerProfile(serverID: "srv-a"))
+
+        // Sequence 2: Toggle ON + App Lock active -> sync deferred -> nothing indexed while locked -> unlock flushes.
+        let lockTransition = state.setLocked(true)
+        XCTAssertFalse(lockTransition.shouldSyncServerProfiles)
+        XCTAssertFalse(lockTransition.shouldRequestWebResync)
+        XCTAssertTrue(lockTransition.flushed.isEmpty)
+        XCTAssertFalse(state.canIndexServerProfile(serverID: "srv-a"))
+
+        // Both receiveWebSync and deferWebSync hold the payload without indexing while locked.
+        XCTAssertNil(state.receiveWebSync(req1, forServerID: "srv-a"))
+        state.deferWebSync(req2, forServerID: "srv-a")
+        XCTAssertEqual(state.pendingRequest(forServerID: "srv-a"), req2)
+
+        let unlockTransition = state.setLocked(false)
+        XCTAssertTrue(unlockTransition.shouldSyncServerProfiles)
+        XCTAssertTrue(unlockTransition.shouldRequestWebResync)
+        XCTAssertEqual(unlockTransition.flushed, [SpotlightPendingFlush(serverID: "srv-a", request: req2)])
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-a"))
+
+        // Sequence 3: Toggle OFF + App Lock active -> unlock stays idle, then enabling toggle flushes.
+        var lockedDisabled = SpotlightSyncState(isEnabled: false, isLocked: true)
+        lockedDisabled.deferWebSync(req1, forServerID: "srv-a")
+        let unlockWhileDisabled = lockedDisabled.setLocked(false)
+        XCTAssertFalse(unlockWhileDisabled.shouldSyncServerProfiles)
+        XCTAssertFalse(unlockWhileDisabled.shouldRequestWebResync)
+        XCTAssertTrue(unlockWhileDisabled.flushed.isEmpty)
+        XCTAssertEqual(lockedDisabled.pendingRequest(forServerID: "srv-a"), req1)
+
+        let enableAfterUnlock = lockedDisabled.setEnabled(true)
+        XCTAssertTrue(enableAfterUnlock.shouldRequestWebResync)
+        XCTAssertEqual(enableAfterUnlock.flushed, [SpotlightPendingFlush(serverID: "srv-a", request: req1)])
+    }
+
+    func testSpotlightSyncStateClearsPendingOnDisableLogoutServerSwitchDeleteAndRespectsLoggedOutProfiles() {
+        let reqA = SpotlightSyncRequest(
+            serverId: "srv-a",
+            items: [SpotlightItem(id: "note:11111111111111111111111111111111", kind: .note, title: "Alpha", route: "#/notes/v1/Alpha.md")]
+        )
+        let reqB = SpotlightSyncRequest(
+            serverId: "srv-b",
+            items: [SpotlightItem(id: "note:22222222222222222222222222222222", kind: .note, title: "Beta", route: "#/notes/v1/Beta.md")]
+        )
+
+        // Disabling toggle wipes all domains and clears every pending buffered request.
+        var state = SpotlightSyncState(isEnabled: true, isLocked: true)
+        state.deferWebSync(reqA, forServerID: "srv-a")
+        state.deferWebSync(reqB, forServerID: "srv-b")
+        XCTAssertEqual(state.pendingServerCount, 2)
+        let disabled = state.setEnabled(false)
+        XCTAssertTrue(disabled.shouldWipeAll)
+        XCTAssertTrue(disabled.flushed.isEmpty)
+        XCTAssertFalse(disabled.shouldRequestWebResync)
+        XCTAssertEqual(state.pendingServerCount, 0)
+
+        // Re-enabling while locked still indexes nothing until unlock.
+        let enabledWhileLocked = state.setEnabled(true, isLocked: true)
+        XCTAssertFalse(enabledWhileLocked.shouldRequestWebResync)
+        XCTAssertTrue(enabledWhileLocked.flushed.isEmpty)
+
+        // Logout clears pending request AND blocks server-name indexing until login again.
+        state.deferWebSync(reqA, forServerID: "srv-a")
+        state.deferWebSync(reqB, forServerID: "srv-b")
+        state.handleLogout(serverID: "srv-a")
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-a"))
+        XCTAssertNotNil(state.pendingRequest(forServerID: "srv-b"))
+
+        let unlocked = state.setLocked(false)
+        XCTAssertEqual(unlocked.flushed, [SpotlightPendingFlush(serverID: "srv-b", request: reqB)])
+        XCTAssertFalse(state.canIndexServerProfile(serverID: "srv-a"), "Logged-out server must not be re-indexed on server-list edits")
+        XCTAssertTrue(state.canIndexServerProfile(serverID: "srv-b"))
+        XCTAssertNil(state.receiveWebSync(reqA, forServerID: "srv-a"))
+
+        // Signing back in re-enables indexing for srv-a.
+        XCTAssertTrue(state.handleLogin(serverID: "srv-a"))
+        XCTAssertTrue(state.canIndexServerProfile(serverID: "srv-a"))
+
+        // Server switch clears only the switched-away server's pending buffer; delete clears pending + logout flag.
+        _ = state.setLocked(true)
+        state.deferWebSync(reqA, forServerID: "srv-a")
+        state.deferWebSync(reqB, forServerID: "srv-b")
+        state.handleServerSwitched(fromServerID: "srv-a")
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-a"))
+        XCTAssertNotNil(state.pendingRequest(forServerID: "srv-b"))
+        state.handleServerDeleted(serverID: "srv-b")
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-b"))
+
+        // Bounded capacity: evicts oldest buffered server beyond maxBufferedServers.
+        for idx in 0..<(SpotlightSyncState.maxBufferedServers + 3) {
+            let sid = "srv-\(idx)"
+            state.deferWebSync(SpotlightSyncRequest(serverId: sid, items: []), forServerID: sid)
+        }
+        XCTAssertEqual(state.pendingServerCount, SpotlightSyncState.maxBufferedServers)
+        XCTAssertNil(state.pendingRequest(forServerID: "srv-0"))
+        XCTAssertNotNil(state.pendingRequest(forServerID: "srv-\(SpotlightSyncState.maxBufferedServers + 2)"))
     }
 
     func testDeniesAllInteractiveNativeChromeActionsWhileLocked() {

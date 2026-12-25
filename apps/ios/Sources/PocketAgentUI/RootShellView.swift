@@ -283,6 +283,7 @@ public struct RootShellView: View {
         )
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
+            SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             if newLocked {
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
@@ -313,6 +314,7 @@ public struct RootShellView: View {
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
+                SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
                 chromeStore.resetStateOnLogoutOrServerSwitch()
             }
             SharedContainerCoordinator.shared.syncServers(
@@ -373,6 +375,7 @@ public struct RootShellView: View {
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
             )
+            SpotlightIndexManager.shared.setLocked(appLock.isLocked, profiles: store.profiles)
             SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
             if appLock.isLocked && !didAttemptAutoUnlock {
                 didAttemptAutoUnlock = true

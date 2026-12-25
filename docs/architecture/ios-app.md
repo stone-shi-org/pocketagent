@@ -136,14 +136,19 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `pocketagent:native-scan-result` after re-checking `OriginGuard`. Never writes raw scans to disk; Cancel leaves UI
     untouched; denied (or dismissed cleanly) while App Lock is active. Wired into `NotesQuickCaptureSheet` and
     `PromptBox`'s `AttachButton` picker (hidden / strict no-op in regular browsers).
-  - `SpotlightIndex.swift` (Core validation, domain codec, activity parser) + `SpotlightIndexManager.swift`
-    (`#if canImport(CoreSpotlight)`, strictly on-device, zero iCloud sync) are gated behind the opt-in **Index Titles
-    in Spotlight** toggle in `ServerSwitcherView` (off by default). `syncSpotlightItems({ serverId, items })` (max 100
-    items) accepts **only** `{ id, kind, title, route }` for saved servers, recent note titles, and project/workspace
-    names under `com.shifamily.pocketagent.server.<serverId>`, rejecting any body/secret/transcript/prompt/terminal
-    field or secret-like title. Wipes the server's domain immediately on logout, server deletion, or disabling the
-    toggle. `CSSearchableItemActionType` activities route via `DeepLinkRouter` and defer in `DeferredUnlockBuffer`
-    while locked.
+  - `SpotlightIndex.swift` (Core validation, domain codec, activity parser, in-memory `SpotlightSyncState`) +
+    `SpotlightIndexManager.swift` (`#if canImport(CoreSpotlight)`, strictly on-device, zero iCloud sync) are gated
+    behind the opt-in **Index Titles in Spotlight** toggle in `ServerSwitcherView` (off by default).
+    `syncSpotlightItems({ serverId, items })` (max 100 items, 64 KB UTF-8 JSON budget with web-side opaque SHA-256
+    item IDs and lowest-priority tail trimming) accepts **only** `{ id, kind, title, route }` for saved servers, recent
+    note titles, and project/workspace names under `com.shifamily.pocketagent.server.<serverId>`, rejecting payloads
+    with disallowed body/secret/transcript/prompt/terminal fields and skipping invalid/oversized/secret-like items
+    per-entry so one bad entry never discards valid siblings. When disabled or locked, native buffers only the latest
+    validated request per server strictly in memory (never persisted, never indexed while locked) and flushes it plus
+    dispatches `OriginGuard`-checked `pocketagent:native-spotlight-resync` once enabled and unlocked. Wipes the
+    server's domain, clears buffered syncs, and skips logged-out servers immediately on logout, server deletion, or
+    disabling the toggle. `CSSearchableItemActionType` activities route via `DeepLinkRouter` and defer in
+    `DeferredUnlockBuffer` while locked.
   - `HardwareKeyCatalog.swift` (Core) + `HardwareKeyRouter.swift` + `PocketAgentMenuCommands.swift` (wired in
     `PocketAgentApp.swift`) annotate every shortcut with a non-empty `discoverabilityTitle` and group them into native
     *PocketAgent*, *Navigation* (`⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), *Session* (`Esc`, `Ctrl+C/D/Z/L/R`), and *Window* (`⌘N`,
@@ -227,10 +232,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer` until unlock (with
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
-  type: UI/capture/index messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `syncSpotlightItems`, `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are
-  denied; `showApprovalBanner` is deferred in `NativeApprovalBannerQueue` until unlock (hidden and silent while locked,
-  cleared by `dismissApprovalBanner`, logout, or server switch; interactive Open/Allow/Deny actions are strictly denied
+  type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
+  `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
+  `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
+  `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
+  `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied
   while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
   `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap routing remains deferred

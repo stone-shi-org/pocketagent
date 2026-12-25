@@ -3,11 +3,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_SPOTLIGHT_PAYLOAD_BYTES,
   NATIVE_CHROME_ACTION_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
   NATIVE_SCAN_RESULT_EVENT,
+  NATIVE_SPOTLIGHT_RESYNC_EVENT,
   consumePendingNotesQuickCapture,
   getNativeBridge,
   installNativeBridgeHandlers,
@@ -16,6 +18,7 @@ import {
   resetNativeBridgePendingState,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
+  utf8ByteLength,
   type NativeCapabilities,
   type NativeChromeActionDetail,
   type NativeDocumentScanResult,
@@ -143,11 +146,13 @@ describe('native-bridge (PA-335)', () => {
 
     const unsubKey = nativeBridge.onNativeKey(() => {});
     const unsubNav = nativeBridge.onNavigate(() => {});
+    const unsubSpotlightResync = nativeBridge.onSpotlightResync(() => {});
     const unsubAll = installNativeBridgeHandlers();
     expect(addSpy).not.toHaveBeenCalled();
 
     unsubKey();
     unsubNav();
+    unsubSpotlightResync();
     unsubAll();
   });
 
@@ -593,9 +598,29 @@ describe('native-bridge (PA-335)', () => {
       body: 'NEVER INDEX THIS',
       secret: 'pah_secret',
     };
+    const badItems = [
+      {
+        id: 'n-bearer',
+        kind: 'note' as const,
+        title: 'Bearer auth design',
+        route: '#/notes/v1/Bearer.md',
+      },
+      {
+        id: 'n-long',
+        kind: 'note' as const,
+        title: 'Long Route',
+        route: `#/notes/v1/${'%E4%B8%AD'.repeat(58)}.md`,
+      },
+      {
+        id: 'n-query',
+        kind: 'note' as const,
+        title: 'Secret Query',
+        route: '#/notes/v1/a.md?token=abc',
+      },
+    ];
     nativeBridge.syncSpotlightItems({
       serverId: 'srv-1',
-      items: [itemWithForbiddenBody],
+      items: [itemWithForbiddenBody, ...badItems],
     });
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(syncSpy).toHaveBeenCalledWith({
@@ -609,6 +634,16 @@ describe('native-bridge (PA-335)', () => {
         },
       ],
     });
+
+    // onSpotlightResync forwards native resync events only when spotlight capability is true.
+    const onResync = vi.fn();
+    const unsubResync = nativeBridge.onSpotlightResync(onResync);
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_SPOTLIGHT_RESYNC_EVENT, { detail: { reason: 'enabled' } }),
+    );
+    expect(onResync).toHaveBeenCalledTimes(1);
+    expect(onResync.mock.calls[0]![0]).toEqual({ reason: 'enabled' });
+    unsubResync();
   });
 
   it('installs BridgeScript.js openDocumentScanner and syncSpotlightItems with lazy cleanup and field stripping (PA-349)', async () => {
@@ -698,6 +733,18 @@ describe('native-bridge (PA-335)', () => {
           route: '#/notes/v1/Daily.md',
           body: 'should be stripped',
         } as unknown as { id: string; kind: 'note'; title: string; route: string },
+        {
+          id: 'note-bearer',
+          kind: 'note',
+          title: 'Bearer auth design',
+          route: '#/notes/v1/Bearer.md',
+        },
+        {
+          id: 'note-oversized',
+          kind: 'note',
+          title: 'Too Long',
+          route: `#/notes/v1/${'%E4%B8%AD'.repeat(58)}.md`,
+        },
       ],
     });
     expect(posted[1]).toEqual({
@@ -712,6 +759,24 @@ describe('native-bridge (PA-335)', () => {
         },
       ],
     });
+
+    // BridgeScript.js also trims oversized batches under the 64 KB bridge byte cap.
+    const largeItems = Array.from({ length: 100 }, (_, idx) => ({
+      id: `note:${String(idx).padStart(32, '0')}`,
+      kind: 'note' as const,
+      title: `Long Entry ${idx} ${'x'.repeat(90)}`,
+      route: `#/notes/v1/${'b'.repeat(480)}-${idx}.md`,
+    }));
+    installed.syncSpotlightItems!({
+      serverId: 'srv-alpha',
+      items: largeItems,
+    });
+    const postedLarge = posted[2] as { type: string; serverId: string; items: unknown[] };
+    expect(postedLarge.items.length).toBeLessThan(100);
+    expect(postedLarge.items.length).toBeGreaterThan(50);
+    expect(utf8ByteLength(JSON.stringify(postedLarge))).toBeLessThanOrEqual(
+      MAX_SPOTLIGHT_PAYLOAD_BYTES,
+    );
   });
 
   it('forwards haptic styles and setSwipeBackEnabled only when native bridge supports them (PA-347)', () => {

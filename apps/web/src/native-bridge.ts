@@ -410,6 +410,195 @@ export interface NativeSpotlightSyncPayload {
   readonly items: readonly NativeSpotlightItem[];
 }
 
+export type NativeSpotlightResyncReason = 'enabled' | 'unlocked';
+
+export interface NativeSpotlightResyncDetail {
+  readonly reason?: NativeSpotlightResyncReason;
+}
+
+export const MAX_SPOTLIGHT_ITEMS = 100;
+export const MAX_SPOTLIGHT_SERVER_ID_LENGTH = 128;
+export const MAX_SPOTLIGHT_ITEM_ID_LENGTH = 128;
+export const MAX_SPOTLIGHT_TITLE_LENGTH = 120;
+export const MAX_SPOTLIGHT_ROUTE_LENGTH = 512;
+export const MAX_SPOTLIGHT_PAYLOAD_BYTES = 64 * 1024;
+
+const SPOTLIGHT_SERVER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+const SPOTLIGHT_CREDENTIAL_PREFIXES = [
+  'pah_',
+  'pam_',
+  'pan_',
+  'phm_',
+  'pax_',
+  'pab_',
+  'pad_',
+] as const;
+const SPOTLIGHT_SENSITIVE_QUERY_PARAMS: ReadonlySet<string> = new Set([
+  'token',
+  'secret',
+  'password',
+  'passwd',
+  'apikey',
+  'api_key',
+  'auth',
+  'authorization',
+  'cookie',
+  'session',
+  'sid',
+]);
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+export function utf8ByteLength(value: string): number {
+  if (utf8Encoder) return utf8Encoder.encode(value).byteLength;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+export function isValidSpotlightServerId(value: string): boolean {
+  return (
+    SPOTLIGHT_SERVER_ID_RE.test(value) &&
+    value.length <= MAX_SPOTLIGHT_SERVER_ID_LENGTH &&
+    !value.includes('..')
+  );
+}
+
+export function isValidSpotlightItemId(value: string): boolean {
+  return (
+    SPOTLIGHT_ITEM_ID_RE.test(value) &&
+    value.length <= MAX_SPOTLIGHT_ITEM_ID_LENGTH &&
+    !value.includes('..')
+  );
+}
+
+/**
+ * Mirrors Swift's `SpotlightRequestValidator.looksLikeSecret` so secret-like
+ * titles are skipped before crossing the bridge rather than failing validation.
+ */
+export function isSecretLikeSpotlightTitle(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (lower.includes('-----begin ') || lower.includes('bearer ')) {
+    return true;
+  }
+  const tokens = text.split(/[\s=:"'()]+/);
+  for (const token of tokens) {
+    if (!token) continue;
+    const tLower = token.toLowerCase();
+    for (const prefix of SPOTLIGHT_CREDENTIAL_PREFIXES) {
+      if (tLower.startsWith(prefix) && token.length >= 12) {
+        return true;
+      }
+    }
+    if (
+      (tLower.startsWith('sk-') || tLower.startsWith('ghp_') || tLower.startsWith('xoxb-')) &&
+      token.length >= 20
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function containsSensitiveSpotlightQueryParam(route: string): boolean {
+  const qIndex = route.indexOf('?');
+  if (qIndex === -1) return false;
+  const query = route.slice(qIndex + 1);
+  for (const pair of query.split('&')) {
+    const eq = pair.indexOf('=');
+    const name = (eq === -1 ? pair : pair.slice(0, eq)).toLowerCase();
+    if (SPOTLIGHT_SENSITIVE_QUERY_PARAMS.has(name)) return true;
+  }
+  return false;
+}
+
+export function normalizeSafeSpotlightRoute(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed)) return null;
+  const route = trimmed.startsWith('/#') ? trimmed.slice(1) : trimmed;
+  if (!route.startsWith('#/') || route.startsWith('#//')) return null;
+  const qIndex = route.indexOf('?');
+  const pathPart = qIndex === -1 ? route.slice(1) : route.slice(1, qIndex);
+  if (pathPart.split('/').some((seg) => seg === '..')) return null;
+  if (
+    route.length > MAX_SPOTLIGHT_ROUTE_LENGTH ||
+    utf8ByteLength(route) > MAX_SPOTLIGHT_ROUTE_LENGTH
+  ) {
+    return null;
+  }
+  if (containsSensitiveSpotlightQueryParam(route)) return null;
+  return route;
+}
+
+export function sanitizeSpotlightItem(item: NativeSpotlightItem): NativeSpotlightItem | null {
+  if (!item || typeof item !== 'object') return null;
+  if (
+    item.kind !== 'server' &&
+    item.kind !== 'note' &&
+    item.kind !== 'project' &&
+    item.kind !== 'workspace'
+  ) {
+    return null;
+  }
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  if (!id || !isValidSpotlightItemId(id)) return null;
+  const rawTitle = typeof item.title === 'string' ? item.title : '';
+  const title = rawTitle
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .trim()
+    .slice(0, MAX_SPOTLIGHT_TITLE_LENGTH);
+  if (!title || isSecretLikeSpotlightTitle(title)) return null;
+  const route = typeof item.route === 'string' ? normalizeSafeSpotlightRoute(item.route) : null;
+  if (!route) return null;
+  return { id, kind: item.kind, title, route };
+}
+
+/**
+ * Strips disallowed fields, skips invalid/oversized/secret-like entries,
+ * deduplicates by `id`, and trims lowest-priority trailing items so the
+ * serialized bridge message stays strictly within `maxPayloadBytes` (64 KB).
+ */
+export function sanitizeSpotlightItemsForPayload(
+  serverId: string,
+  items: readonly NativeSpotlightItem[],
+  maxPayloadBytes = MAX_SPOTLIGHT_PAYLOAD_BYTES,
+): NativeSpotlightItem[] {
+  const baseBytes = utf8ByteLength(
+    JSON.stringify({ type: 'syncSpotlightItems', serverId, items: [] }),
+  );
+  if (baseBytes > maxPayloadBytes) return [];
+
+  const safeItems: NativeSpotlightItem[] = [];
+  const seenIds = new Set<string>();
+  let usedBytes = baseBytes;
+
+  for (const rawItem of items) {
+    if (safeItems.length >= MAX_SPOTLIGHT_ITEMS) break;
+    const sanitized = sanitizeSpotlightItem(rawItem);
+    if (!sanitized) continue;
+    if (seenIds.has(sanitized.id)) continue;
+    const entryBytes =
+      utf8ByteLength(JSON.stringify(sanitized)) + (safeItems.length > 0 ? 1 : 0);
+    if (usedBytes + entryBytes > maxPayloadBytes) {
+      break;
+    }
+    seenIds.add(sanitized.id);
+    safeItems.push(sanitized);
+    usedBytes += entryBytes;
+  }
+
+  return safeItems;
+}
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -458,6 +647,7 @@ export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
@@ -630,30 +820,11 @@ export const nativeBridge = {
     }
     if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return;
     const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
-    if (!serverId) return;
-    // Defensively forward strictly `{ id, kind, title, route }` so no body or
-    // secret field can ever cross the native bridge.
-    const safeItems: NativeSpotlightItem[] = [];
-    for (const item of payload.items) {
-      if (safeItems.length >= 100) break;
-      if (!item || typeof item !== 'object') continue;
-      if (
-        item.kind !== 'server' &&
-        item.kind !== 'note' &&
-        item.kind !== 'project' &&
-        item.kind !== 'workspace'
-      ) {
-        continue;
-      }
-      const id = typeof item.id === 'string' ? item.id.trim() : '';
-      const title =
-        typeof item.title === 'string'
-          ? item.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120)
-          : '';
-      const route = typeof item.route === 'string' ? item.route.trim() : '';
-      if (!id || !title || !route) continue;
-      safeItems.push({ id, kind: item.kind, title, route });
-    }
+    if (!serverId || !isValidSpotlightServerId(serverId)) return;
+    // Defensively forward strictly validated `{ id, kind, title, route }` entries
+    // trimmed to fit the 64 KB native bridge byte cap so no bad item or oversized
+    // batch can cause native rejection.
+    const safeItems = sanitizeSpotlightItemsForPayload(serverId, payload.items);
     safeCall(() => bridge.syncSpotlightItems?.({ serverId, items: safeItems }));
   },
 
@@ -857,6 +1028,35 @@ export const nativeBridge = {
     };
     window.addEventListener(NATIVE_NAVIGATE_EVENT, handler);
     return () => window.removeEventListener(NATIVE_NAVIGATE_EVENT, handler);
+  },
+
+  onSpotlightResync(
+    listener: (
+      detail: NativeSpotlightResyncDetail,
+      event: CustomEvent<NativeSpotlightResyncDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.spotlight ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeSpotlightResyncDetail>;
+      const rawDetail = event.detail;
+      const reason =
+        rawDetail &&
+        typeof rawDetail === 'object' &&
+        (rawDetail.reason === 'enabled' || rawDetail.reason === 'unlocked')
+          ? rawDetail.reason
+          : undefined;
+      listener(reason ? { reason } : {}, event);
+    };
+    window.addEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
   },
 };
 

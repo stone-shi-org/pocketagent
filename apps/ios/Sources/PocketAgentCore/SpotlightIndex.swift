@@ -146,7 +146,10 @@ public enum SpotlightDomain {
               SpotlightRequestValidator.isValidServerID(serverID),
               let rawRoute = value(for: "route"),
               rawRoute.count <= SpotlightLimits.maxRouteLength,
+              rawRoute.utf8.count <= SpotlightLimits.maxRouteLength,
               let normalizedRoute = DeepLinkRouter.normalizeHashRoute(rawRoute),
+              normalizedRoute.count <= SpotlightLimits.maxRouteLength,
+              normalizedRoute.utf8.count <= SpotlightLimits.maxRouteLength,
               !SpotlightRequestValidator.containsSensitiveQueryParameter(normalizedRoute) else {
             return nil
         }
@@ -283,8 +286,16 @@ public enum SpotlightRequestValidator {
         return false
     }
 
-    /// Strictly parses and validates a `syncSpotlightItems` JSON dictionary,
-    /// rejecting any disallowed field on either the envelope or any item.
+    /// Parses and validates a `syncSpotlightItems` JSON dictionary.
+    ///
+    /// - Rejects envelope/structural violations: disallowed extra keys at either
+    ///   envelope or item level (such as `body`, `content`, `transcript`, `prompt`,
+    ///   `secret`, `token`, `terminalOutput`), invalid `serverId`, non-array `items`,
+    ///   `items.count > maxItemsPerSync`, or non-dictionary item entries.
+    /// - Skips individual items whose values fail validation (oversized `> 512`-char
+    ///   routes, secret-like or multi-line titles, unknown kinds, invalid IDs, or
+    ///   unsafe/sensitive-query routes) so one bad entry never discards valid sibling
+    ///   items in the same batch.
     public static func decodeRequest(from rawJSON: [String: Any]) throws -> SpotlightSyncRequest {
         for key in rawJSON.keys.sorted() where !allowedTopLevelKeys.contains(key) {
             throw BridgeMessageError.disallowedField(key)
@@ -318,36 +329,35 @@ public enum SpotlightRequestValidator {
             }
 
             guard let rawID = itemDict["id"] as? String else {
-                throw BridgeMessageError.invalidField("id")
+                continue
             }
             let itemID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isValidItemID(itemID) else {
-                throw BridgeMessageError.invalidField("id")
+                continue
             }
 
             guard let rawKind = itemDict["kind"] as? String,
                   let kind = SpotlightItemKind(rawValue: rawKind) else {
-                throw BridgeMessageError.invalidField("kind")
+                continue
             }
 
-            guard let rawTitle = itemDict["title"] as? String else {
-                throw BridgeMessageError.invalidField("title")
+            guard let rawTitle = itemDict["title"] as? String,
+                  let title = try? normalizeTitle(rawTitle) else {
+                continue
             }
-            let title = try normalizeTitle(rawTitle)
 
             guard let rawRoute = itemDict["route"] as? String else {
-                throw BridgeMessageError.invalidField("route")
+                continue
             }
             let trimmedRoute = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedRoute.isEmpty,
-                  trimmedRoute.count <= SpotlightLimits.maxRouteLength else {
-                throw BridgeMessageError.invalidField("route")
-            }
-            guard let normalizedRoute = DeepLinkRouter.normalizeHashRoute(trimmedRoute) else {
-                throw BridgeMessageError.unsafeURL(trimmedRoute)
-            }
-            guard !containsSensitiveQueryParameter(normalizedRoute) else {
-                throw BridgeMessageError.unsafeURL(trimmedRoute)
+                  trimmedRoute.count <= SpotlightLimits.maxRouteLength,
+                  trimmedRoute.utf8.count <= SpotlightLimits.maxRouteLength,
+                  let normalizedRoute = DeepLinkRouter.normalizeHashRoute(trimmedRoute),
+                  normalizedRoute.count <= SpotlightLimits.maxRouteLength,
+                  normalizedRoute.utf8.count <= SpotlightLimits.maxRouteLength,
+                  !containsSensitiveQueryParameter(normalizedRoute) else {
+                continue
             }
 
             if seenIDs.insert(itemID).inserted {
@@ -361,5 +371,259 @@ public enum SpotlightRequestValidator {
         }
 
         return SpotlightSyncRequest(serverId: serverID, items: validated)
+    }
+}
+
+/// Reason attached to `pocketagent:native-spotlight-resync` events dispatched to the
+/// web app once Spotlight is enabled and App Lock is unlocked.
+public enum SpotlightResyncReason: String, Codable, Equatable, Hashable, Sendable {
+    case enabled
+    case unlocked
+}
+
+/// Payload dispatched on `window` as `CustomEvent('pocketagent:native-spotlight-resync')`.
+public struct SpotlightResyncEventPayload: Codable, Equatable, Sendable {
+    public let reason: SpotlightResyncReason
+
+    public init(reason: SpotlightResyncReason) {
+        self.reason = reason
+    }
+}
+
+/// Single buffered per-server `SpotlightSyncRequest` drained when Spotlight becomes ready.
+public struct SpotlightPendingFlush: Equatable, Sendable {
+    public let serverID: String
+    public let request: SpotlightSyncRequest
+
+    public init(serverID: String, request: SpotlightSyncRequest) {
+        self.serverID = serverID
+        self.request = request
+    }
+}
+
+/// Result of toggling opt-in Spotlight indexing in `SpotlightSyncState`.
+public struct SpotlightToggleTransition: Equatable, Sendable {
+    public let shouldWipeAll: Bool
+    public let flushed: [SpotlightPendingFlush]
+    public let shouldRequestWebResync: Bool
+
+    public init(
+        shouldWipeAll: Bool,
+        flushed: [SpotlightPendingFlush],
+        shouldRequestWebResync: Bool
+    ) {
+        self.shouldWipeAll = shouldWipeAll
+        self.flushed = flushed
+        self.shouldRequestWebResync = shouldRequestWebResync
+    }
+}
+
+/// Result of an App Lock state transition in `SpotlightSyncState`.
+public struct SpotlightLockTransition: Equatable, Sendable {
+    public let shouldSyncServerProfiles: Bool
+    public let flushed: [SpotlightPendingFlush]
+    public let shouldRequestWebResync: Bool
+
+    public init(
+        shouldSyncServerProfiles: Bool,
+        flushed: [SpotlightPendingFlush],
+        shouldRequestWebResync: Bool
+    ) {
+        self.shouldSyncServerProfiles = shouldSyncServerProfiles
+        self.flushed = flushed
+        self.shouldRequestWebResync = shouldRequestWebResync
+    }
+}
+
+/// Pure, Foundation-only, strictly in-memory state machine governing opt-in
+/// Spotlight indexing, App Lock deferral, per-server latest-wins pending sync
+/// buffering (never persisted), and logout / toggle-off / server-switch / deletion
+/// invalidation.
+public struct SpotlightSyncState: Equatable, Sendable {
+    public static let maxBufferedServers = 16
+
+    public private(set) var isEnabled: Bool
+    public private(set) var isLocked: Bool
+    public private(set) var loggedOutServerIDs: Set<String>
+
+    private var pendingRequestsByServer: [String: SpotlightSyncRequest]
+    private var pendingServerOrder: [String]
+
+    public init(isEnabled: Bool = false, isLocked: Bool = false) {
+        self.isEnabled = isEnabled
+        self.isLocked = isLocked
+        self.loggedOutServerIDs = []
+        self.pendingRequestsByServer = [:]
+        self.pendingServerOrder = []
+    }
+
+    public var pendingServerCount: Int {
+        pendingRequestsByServer.count
+    }
+
+    public func pendingRequest(forServerID serverID: String) -> SpotlightSyncRequest? {
+        pendingRequestsByServer[serverID.lowercased()]
+    }
+
+    /// True iff saved server display names may be indexed for `serverID` right now.
+    /// Respects the opt-in toggle, App Lock, and per-server logout state so later
+    /// edits to the server list never re-index a logged-out server or index while locked.
+    public func canIndexServerProfile(serverID: String) -> Bool {
+        isEnabled && !isLocked && !loggedOutServerIDs.contains(serverID.lowercased())
+    }
+
+    /// Handles an incoming validated `syncSpotlightItems` message from the web app.
+    ///
+    /// - Returns the request to index immediately when enabled, unlocked, and not logged out.
+    /// - Returns `nil` and buffers the latest request in memory when disabled or locked
+    ///   (so enabling the toggle or unlocking applies it immediately without dropping it).
+    /// - Drops the request without buffering when the server is logged out.
+    public mutating func receiveWebSync(
+        _ request: SpotlightSyncRequest,
+        forServerID serverID: String
+    ) -> SpotlightSyncRequest? {
+        let key = serverID.lowercased()
+        guard !loggedOutServerIDs.contains(key) else {
+            return nil
+        }
+        if isEnabled && !isLocked {
+            removePending(forNormalizedServerID: key)
+            return request
+        }
+        storePending(request, forNormalizedServerID: key)
+        return nil
+    }
+
+    /// Buffers a `syncSpotlightItems` request deferred by `AppLockPolicy` while locked.
+    /// Never indexes immediately, and drops the request if the server is logged out.
+    public mutating func deferWebSync(
+        _ request: SpotlightSyncRequest,
+        forServerID serverID: String
+    ) {
+        let key = serverID.lowercased()
+        guard !loggedOutServerIDs.contains(key) else {
+            return
+        }
+        storePending(request, forNormalizedServerID: key)
+    }
+
+    /// Applies an opt-in toggle change.
+    ///
+    /// - Disabling clears every buffered pending request and signals an immediate full wipe.
+    /// - Enabling while locked keeps pending requests buffered until unlock (zero indexing).
+    /// - Enabling while unlocked drains buffered requests and signals a web resync event.
+    public mutating func setEnabled(
+        _ enabled: Bool,
+        isLocked lockedOverride: Bool? = nil
+    ) -> SpotlightToggleTransition {
+        if let lockedOverride {
+            isLocked = lockedOverride
+        }
+        isEnabled = enabled
+        if !enabled {
+            pendingRequestsByServer.removeAll()
+            pendingServerOrder.removeAll()
+            return SpotlightToggleTransition(
+                shouldWipeAll: true,
+                flushed: [],
+                shouldRequestWebResync: false
+            )
+        }
+        guard !isLocked else {
+            return SpotlightToggleTransition(
+                shouldWipeAll: false,
+                flushed: [],
+                shouldRequestWebResync: false
+            )
+        }
+        let flushed = drainPending()
+        return SpotlightToggleTransition(
+            shouldWipeAll: false,
+            flushed: flushed,
+            shouldRequestWebResync: true
+        )
+    }
+
+    /// Applies an App Lock state transition.
+    ///
+    /// Never indexes while locked; on unlock when enabled, drains buffered requests
+    /// and signals server-profile sync + web resync.
+    public mutating func setLocked(_ locked: Bool) -> SpotlightLockTransition {
+        let wasLocked = isLocked
+        isLocked = locked
+        guard !locked, isEnabled else {
+            return SpotlightLockTransition(
+                shouldSyncServerProfiles: false,
+                flushed: [],
+                shouldRequestWebResync: false
+            )
+        }
+        let flushed = drainPending()
+        let shouldResync = wasLocked || !flushed.isEmpty
+        return SpotlightLockTransition(
+            shouldSyncServerProfiles: true,
+            flushed: flushed,
+            shouldRequestWebResync: shouldResync
+        )
+    }
+
+    /// Marks a server authenticated again and returns whether its server display name
+    /// can be indexed right now.
+    public mutating func handleLogin(serverID: String) -> Bool {
+        let key = serverID.lowercased()
+        loggedOutServerIDs.remove(key)
+        return canIndexServerProfile(serverID: key)
+    }
+
+    /// Marks a server logged out and clears any buffered pending sync for it.
+    public mutating func handleLogout(serverID: String) {
+        let key = serverID.lowercased()
+        loggedOutServerIDs.insert(key)
+        removePending(forNormalizedServerID: key)
+    }
+
+    /// Clears any buffered pending sync belonging to a server being switched away from.
+    public mutating func handleServerSwitched(fromServerID serverID: String) {
+        removePending(forNormalizedServerID: serverID.lowercased())
+    }
+
+    /// Clears buffered pending sync and logout bookkeeping for a deleted server.
+    public mutating func handleServerDeleted(serverID: String) {
+        let key = serverID.lowercased()
+        loggedOutServerIDs.remove(key)
+        removePending(forNormalizedServerID: key)
+    }
+
+    private mutating func storePending(
+        _ request: SpotlightSyncRequest,
+        forNormalizedServerID key: String
+    ) {
+        pendingRequestsByServer[key] = request
+        pendingServerOrder.removeAll { $0 == key }
+        pendingServerOrder.append(key)
+        while pendingServerOrder.count > Self.maxBufferedServers {
+            let evicted = pendingServerOrder.removeFirst()
+            pendingRequestsByServer.removeValue(forKey: evicted)
+        }
+    }
+
+    private mutating func removePending(forNormalizedServerID key: String) {
+        pendingRequestsByServer.removeValue(forKey: key)
+        pendingServerOrder.removeAll { $0 == key }
+    }
+
+    private mutating func drainPending() -> [SpotlightPendingFlush] {
+        var result: [SpotlightPendingFlush] = []
+        result.reserveCapacity(pendingServerOrder.count)
+        for key in pendingServerOrder {
+            guard !loggedOutServerIDs.contains(key),
+                  let request = pendingRequestsByServer[key] else {
+                continue
+            }
+            result.append(SpotlightPendingFlush(serverID: key, request: request))
+        }
+        pendingRequestsByServer.removeAll()
+        pendingServerOrder.removeAll()
+        return result
     }
 }

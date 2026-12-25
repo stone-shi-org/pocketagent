@@ -428,20 +428,13 @@ final class BridgeMessageTests: XCTestCase {
             }
         }
 
-        // Rejects invalid serverId, kind, multi-line/secret titles, and unsafe routes.
-        let invalidCases: [(String, BridgeMessageError)] = [
+        // Rejects invalid envelope serverId and non-dictionary items.
+        let envelopeInvalidCases: [(String, BridgeMessageError)] = [
             (#"{"type":"syncSpotlightItems","serverId":"","items":[]}"#, .invalidField("serverId")),
             (#"{"type":"syncSpotlightItems","serverId":"../evil","items":[]}"#, .invalidField("serverId")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"transcript","title":"Chat","route":"#/c/1"}]}"##, .invalidField("kind")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Line 1\nLine 2","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"pah_0123456789abcdef","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Bearer my-secret-token","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"-----BEGIN PRIVATE KEY-----","route":"#/notes/v1/a.md"}]}"##, .invalidField("title")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"https://evil.example.com/#/notes/v1"}]}"##, .unsafeURL("https://evil.example.com/#/notes/v1")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"javascript:alert(1)"}]}"##, .unsafeURL("javascript:alert(1)")),
-            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1?token=abc"}]}"##, .unsafeURL("#/notes/v1?token=abc")),
+            (#"{"type":"syncSpotlightItems","serverId":"s1","items":["not-an-object"]}"#, .invalidField("items")),
         ]
-        for (raw, expected) in invalidCases {
+        for (raw, expected) in envelopeInvalidCases {
             XCTAssertThrowsError(
                 try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
                 "Expected \(expected) for \(raw)"
@@ -450,7 +443,104 @@ final class BridgeMessageTests: XCTestCase {
             }
         }
 
-        // Enforces max item cap (100 allowed, 101 rejected).
+        // Direct title normalization still rejects multi-line and secret-like titles.
+        for badTitle in [
+            "Line 1\nLine 2",
+            "pah_0123456789abcdef",
+            "Bearer my-secret-token",
+            "Bearer auth design",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            XCTAssertThrowsError(try SpotlightRequestValidator.normalizeTitle(badTitle)) { error in
+                XCTAssertEqual(error as? BridgeMessageError, .invalidField("title"))
+            }
+        }
+
+        // Finding 1: Invalid / oversized / secret-like individual items are skipped without
+        // throwing away valid sibling items in the same batch (e.g. a ~55-char CJK note path
+        // percent-encoded past 512 chars, or a note titled "Bearer auth design").
+        let longCjkEncodedPath = String(repeating: "%E4%B8%AD", count: 58) // 522 chars
+        let longCjkRoute = "#/notes/v1/\(longCjkEncodedPath).md"
+        XCTAssertGreaterThan(longCjkRoute.count, SpotlightLimits.maxRouteLength)
+
+        let mixedPayload = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-mixed",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"Valid First","route":"#/notes/v1/First.md"},
+            {"id":"note:22222222222222222222222222222222","kind":"note","title":"Long CJK Note","route":"\(longCjkRoute)"},
+            {"id":"note:33333333333333333333333333333333","kind":"note","title":"Bearer auth design","route":"#/notes/v1/Bearer.md"},
+            {"id":"note:44444444444444444444444444444444","kind":"note","title":"Bearer my-secret-token","route":"#/notes/v1/Token.md"},
+            {"id":"note:55555555555555555555555555555555","kind":"note","title":"pah_0123456789abcdef","route":"#/notes/v1/Cred.md"},
+            {"id":"note:66666666666666666666666666666666","kind":"note","title":"-----BEGIN PRIVATE KEY-----","route":"#/notes/v1/Pem.md"},
+            {"id":"note:77777777777777777777777777777777","kind":"note","title":"Line 1\\nLine 2","route":"#/notes/v1/Multi.md"},
+            {"id":"note:88888888888888888888888888888888","kind":"transcript","title":"Chat","route":"#/c/1"},
+            {"id":"../bad","kind":"note","title":"Bad ID","route":"#/notes/v1/Bad.md"},
+            {"id":"note:99999999999999999999999999999999","kind":"note","title":"External","route":"https://evil.example.com/#/notes/v1"},
+            {"id":"note:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"note","title":"JS","route":"javascript:alert(1)"},
+            {"id":"note:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"note","title":"Query Secret","route":"#/notes/v1?token=abc"},
+            {"id":"project:cccccccccccccccccccccccccccccccc","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"}
+          ]
+        }
+        """
+        let mixedDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: mixedPayload,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            mixedDecoded,
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-mixed",
+                items: [
+                    SpotlightItem(
+                        id: "note:11111111111111111111111111111111",
+                        kind: .note,
+                        title: "Valid First",
+                        route: "#/notes/v1/First.md"
+                    ),
+                    SpotlightItem(
+                        id: "project:cccccccccccccccccccccccccccccccc",
+                        kind: .project,
+                        title: "PocketAgent",
+                        route: "#/new/%2Fsrc%2Fpa"
+                    ),
+                ]
+            ))
+        )
+
+        // Resync event script checks window.location.origin and main-frame guard.
+        let resyncOrigin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let resyncScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-spotlight-resync",
+            payload: SpotlightResyncEventPayload(reason: .enabled),
+            allowedOrigin: resyncOrigin
+        ))
+        XCTAssertTrue(resyncScript.contains(#"new CustomEvent("pocketagent:native-spotlight-resync""#))
+        XCTAssertTrue(resyncScript.contains("window.location.origin"))
+        XCTAssertTrue(resyncScript.contains("window !== window.top"))
+
+        // Enforces max item cap (100 allowed, 101 rejected) and 64 KB payload byte cap.
+        let longValidRoute = "#/notes/v1/" + String(repeating: "a", count: 492) + ".md"
+        XCTAssertLessThanOrEqual(longValidRoute.utf8.count, SpotlightLimits.maxRouteLength)
+        let longValidTitlePrefix = String(repeating: "T", count: 95)
+        let oversizedBatchItems = (0..<SpotlightLimits.maxItemsPerSync).map { idx in
+            let idHex = String(format: "%032x", idx)
+            return ##"{"id":"note:\##(idHex)","kind":"note","title":"\##(longValidTitlePrefix) \##(idx)","route":"\##(longValidRoute)?i=\##(idx)"}"##
+        }.joined(separator: ",")
+        let oversizedBatchJSON = #"{"type":"syncSpotlightItems","serverId":"srv-bytes","items":["# + oversizedBatchItems + "]}"
+        // Over 64 KB fails BridgeMessageDecoder.maxPayloadBytes, so web trims to fit <= 64 KB.
+        XCTAssertGreaterThan(oversizedBatchJSON.utf8.count, BridgeMessageDecoder.maxPayloadBytes)
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: oversizedBatchJSON,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .payloadTooLarge)
+        }
         func makeSyncJSON(count: Int) -> String {
             let items = (0..<count).map { idx in
                 ##"{"id":"n\##(idx)","kind":"note","title":"Note \##(idx)","route":"#/notes/v1/n\##(idx).md"}"##

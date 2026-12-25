@@ -181,6 +181,8 @@ public final class PocketWebViewController: UIViewController {
     private var loadingObservation: NSKeyValueObservation?
     private var urlObservation: NSKeyValueObservation?
     private var keyboardObserver: NSObjectProtocol?
+    private var spotlightResyncObserver: NSObjectProtocol?
+    private var pendingSpotlightResyncReason: SpotlightResyncReason?
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
@@ -302,6 +304,7 @@ public final class PocketWebViewController: UIViewController {
             resignFirstResponder()
         } else {
             flushPendingNavigationIfNeeded()
+            flushPendingSpotlightResyncIfNeeded()
         }
         updateSwipeBackRecognizerState()
     }
@@ -401,6 +404,11 @@ public final class PocketWebViewController: UIViewController {
             NotificationCenter.default.removeObserver(keyboardObserver)
             self.keyboardObserver = nil
         }
+        if let spotlightResyncObserver {
+            NotificationCenter.default.removeObserver(spotlightResyncObserver)
+            self.spotlightResyncObserver = nil
+        }
+        pendingSpotlightResyncReason = nil
     }
 
     public func loadIfNeeded(profile: ServerProfile, initialURL: URL? = nil) {
@@ -414,6 +422,10 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask?.cancel()
         initialPaintRevealTask = nil
         lastPrefetchedSignature = nil
+        pendingSpotlightResyncReason = nil
+        if let previousProfileID = activeProfileID, previousProfileID != profile.id {
+            SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
+        }
         swipeBackEnabled = false
         cancelActiveSwipeBackGesture()
         updateSwipeBackRecognizerState()
@@ -651,6 +663,10 @@ public final class PocketWebViewController: UIViewController {
             // Store strictly in the deferred queue (no visible banner, no haptic)
             // until App Lock unlocks or `dismissApprovalBanner` / logout clears it.
             chromeStore?.applyShowApprovalBanner(payload)
+        case .syncSpotlightItems(let request):
+            // Buffer latest validated payload strictly in memory (never indexed
+            // while locked; cleared on logout/disable/server switch) until unlock.
+            SpotlightIndexManager.shared.deferWebItems(request, for: activeProfile)
         default:
             break
         }
@@ -697,10 +713,9 @@ public final class PocketWebViewController: UIViewController {
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
             if authenticated {
-                if let activeProfile {
-                    SpotlightIndexManager.shared.syncServerProfile(activeProfile)
-                }
+                SpotlightIndexManager.shared.handleLogin(for: activeProfile, isLocked: isCurrentlyLocked)
             } else {
+                pendingSpotlightResyncReason = nil
                 SpotlightIndexManager.shared.handleLogout(for: activeProfile)
             }
 
@@ -717,7 +732,11 @@ public final class PocketWebViewController: UIViewController {
             presentDocumentScanner(request)
 
         case .syncSpotlightItems(let request):
-            SpotlightIndexManager.shared.syncWebItems(request, for: activeProfile)
+            SpotlightIndexManager.shared.syncWebItems(
+                request,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
 
         case .haptic(let style):
             HapticsManager.shared.trigger(style, isLocked: isCurrentlyLocked)
@@ -1148,6 +1167,16 @@ public final class PocketWebViewController: UIViewController {
                 self.webView.applyInputAssistantSuppression()
             }
         }
+        spotlightResyncObserver = NotificationCenter.default.addObserver(
+            forName: SpotlightIndexManager.resyncRequestedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[SpotlightIndexManager.resyncReasonUserInfoKey] as? String
+            Task { @MainActor [weak self] in
+                self?.handleSpotlightResyncRequested(rawReason: rawReason)
+            }
+        }
     }
 
     private func handleNavigationError(_ error: Error) {
@@ -1183,6 +1212,37 @@ public final class PocketWebViewController: UIViewController {
         }
         pendingNavigation = nil
         NativeBridgeHandler.dispatchNavigate(pending, to: webView, originGuard: originGuard)
+    }
+
+    private func handleSpotlightResyncRequested(rawReason: String?) {
+        guard !isTornDown, SpotlightIndexManager.shared.isEnabled else {
+            pendingSpotlightResyncReason = nil
+            return
+        }
+        let reason = rawReason.flatMap(SpotlightResyncReason.init(rawValue:)) ?? .enabled
+        pendingSpotlightResyncReason = reason
+        flushPendingSpotlightResyncIfNeeded()
+    }
+
+    private func flushPendingSpotlightResyncIfNeeded() {
+        guard !isTornDown else { return }
+        guard SpotlightIndexManager.shared.isEnabled else {
+            pendingSpotlightResyncReason = nil
+            return
+        }
+        guard !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let reason = pendingSpotlightResyncReason,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingSpotlightResyncReason = nil
+        NativeBridgeHandler.dispatchSpotlightResync(
+            SpotlightResyncEventPayload(reason: reason),
+            to: webView,
+            originGuard: originGuard
+        )
     }
 }
 
@@ -1226,6 +1286,7 @@ extension PocketWebViewController: WKNavigationDelegate {
         revealAfterFirstPaint()
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
+        flushPendingSpotlightResyncIfNeeded()
     }
 
     public func webView(

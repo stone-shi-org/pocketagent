@@ -336,8 +336,10 @@ final class DeepLinkRouterTests: XCTestCase {
         #endif
 
         let serverID = UUID().uuidString.lowercased()
+        let opaqueNoteID = "note:9f86d081884c7d659a2feaa0c55ad015"
+        XCTAssertTrue(SpotlightRequestValidator.isValidItemID(opaqueNoteID))
         let noteItem = SpotlightItem(
-            id: "note:v1:Plan.md",
+            id: opaqueNoteID,
             kind: .note,
             title: "Plan",
             route: "#/h/dev01/notes/v1/Plan.md"
@@ -351,7 +353,7 @@ final class DeepLinkRouterTests: XCTestCase {
         let resolved = try XCTUnwrap(DeepLinkRouter.resolveSpotlightActivity(activity, context: hubCtx))
         XCTAssertEqual(resolved.serverID, serverID)
         XCTAssertEqual(resolved.kind, .note)
-        XCTAssertEqual(resolved.itemID, "note:v1:Plan.md")
+        XCTAssertEqual(resolved.itemID, opaqueNoteID)
         XCTAssertEqual(
             resolved.resolvedRoute,
             ResolvedRoute(hashRoute: "#/h/dev01/notes/v1/Plan.md", prefersNewWindowOnIPad: false)

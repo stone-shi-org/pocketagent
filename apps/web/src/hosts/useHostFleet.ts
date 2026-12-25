@@ -19,7 +19,11 @@ import {
   type ProjectsState,
 } from '../components/ProjectList.js';
 import { fetchPlannerChats, type PlannerChatsState } from '../agent/planner-chats.js';
-import { buildSpotlightItems, syncNativeSpotlightItems } from '../agent/spotlight.js';
+import {
+  buildSpotlightItems,
+  subscribeSpotlightResync,
+  syncNativeSpotlightItems,
+} from '../agent/spotlight.js';
 import { nativeBridge } from '../native-bridge.js';
 import { listLastOpenedNotes } from '../notes/vault-last-note-pref.js';
 import { clientFor } from './HostContext.js';
@@ -230,9 +234,11 @@ export function useHostFleet({
   }, [scheduleKey, refreshHost]);
 
   // PA-349: Feed non-sensitive titles & opaque routes into opt-in on-device
-  // CoreSpotlight when running inside the native iOS/iPadOS shell. Strict no-op
-  // in regular browsers.
-  useEffect(() => {
+  // CoreSpotlight when running inside the native iOS/iPadOS shell, and resend
+  // when native emits `pocketagent:native-spotlight-resync` (toggle enabled or
+  // App Lock unlocked). Strict no-op with zero listeners in regular browsers.
+  const syncSpotlightRef = useRef<() => void>(() => {});
+  syncSpotlightRef.current = () => {
     if (!nativeBridge.capabilities.spotlight || hosts.length === 0) return;
     const hostEntries = hosts.map((record) => {
       const hostId = record.endpoint.id;
@@ -251,7 +257,13 @@ export function useHostFleet({
     if (items.length > 0) {
       syncNativeSpotlightItems(items);
     }
+  };
+
+  useEffect(() => {
+    syncSpotlightRef.current();
   }, [hosts, slices]);
+
+  useEffect(() => subscribeSpotlightResync(() => syncSpotlightRef.current()), []);
 
   // Forget slices for hosts that are no longer registered, so removing a host
   // does not leave its chats in memory to reappear if the id is reused.
