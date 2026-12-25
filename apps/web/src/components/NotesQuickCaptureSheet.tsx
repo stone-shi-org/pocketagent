@@ -82,6 +82,12 @@ interface Props {
   initialBoardLane?: string | null;
   /** PA-211: Optional pre-selected daily-note heading for task captures. */
   initialDailyHeading?: string | null;
+  /** PA-352: Optional pre-filled clip URL from iPad Split-View native drag-and-drop. */
+  initialClipUrl?: string | null;
+  /** PA-352: Optional pre-filled text/note from iPad Split-View native drag-and-drop. */
+  initialText?: string | null;
+  /** PA-352: Optional files staged immediately on mount from iPad Split-View native drag-and-drop. */
+  initialFiles?: readonly File[] | null;
   onClose: () => void;
   onCaptured: (result: NoteCaptureResponse) => void;
   /** PA-330: Notified after `POST /api/notes/vaults/:id/clip` completes. */
@@ -114,6 +120,9 @@ export function NotesQuickCaptureSheet({
   initialBoardPath = null,
   initialBoardLane = null,
   initialDailyHeading = null,
+  initialClipUrl = null,
+  initialText = null,
+  initialFiles = null,
   onClose,
   onCaptured,
   onClipped,
@@ -133,14 +142,14 @@ export function NotesQuickCaptureSheet({
     () => initialTarget ?? initialPref.target ?? 'daily',
   );
   const [title, setTitle] = useState('');
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => (initialTarget === 'clip' ? '' : (initialText ?? '')));
   const [nativeInkOpen, setNativeInkOpen] = useState(false);
   const [scanningDocument, setScanningDocument] = useState(false);
 
   // PA-330: Clip URL -> raw/ state
-  const [clipUrl, setClipUrl] = useState('');
+  const [clipUrl, setClipUrl] = useState(() => initialClipUrl ?? '');
   const [clipSourceTier, setClipSourceTier] = useState<ClipUrlSourceTier>('primary');
-  const [clipNote, setClipNote] = useState('');
+  const [clipNote, setClipNote] = useState(() => (initialTarget === 'clip' ? (initialText ?? '') : ''));
   const [autoDetectedUrl, setAutoDetectedUrl] = useState<string | null>(null);
   const [clipResult, setClipResult] = useState<{ vaultId: string; clip: ClipUrlResponse } | null>(null);
   const [ingesting, setIngesting] = useState(false);
@@ -604,6 +613,15 @@ export function NotesQuickCaptureSheet({
       );
     }
   };
+
+  const uploadFilesRef = useRef<(files: readonly File[]) => void>(() => {});
+  uploadFilesRef.current = uploadFiles;
+  const initialFilesStagedRef = useRef(false);
+  useEffect(() => {
+    if (initialFilesStagedRef.current || !initialFiles || initialFiles.length === 0) return;
+    initialFilesStagedRef.current = true;
+    uploadFilesRef.current(initialFiles);
+  }, [initialFiles]);
 
   const removeFile = (localId: string): void => {
     uploadControllersRef.current.get(localId)?.abort();

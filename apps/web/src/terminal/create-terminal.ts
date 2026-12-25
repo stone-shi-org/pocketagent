@@ -1,8 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { copyText } from '../agent/clipboard.js';
-import { decodeOsc52Payload } from './osc52.js';
+import { resolveInitialTerminalFontSize } from '../agent/terminal-font-pref.js';
+import { handleOsc52ClipboardWrite } from './osc52.js';
 import { resolveFontFamily } from './font-family.js';
 
 export interface TerminalBundle {
@@ -22,7 +22,7 @@ export function createTerminal(element: HTMLElement): TerminalBundle {
     allowProposedApi: true,
     convertEol: false,
     scrollback: 5000,
-    fontSize: window.innerWidth < 480 ? 12 : 13,
+    fontSize: resolveInitialTerminalFontSize(),
     fontFamily: resolveFontFamily(),
     lineHeight: 1.15,
     macOptionIsMeta: true,
@@ -92,8 +92,7 @@ export function createTerminal(element: HTMLElement): TerminalBundle {
   // copy buttons use, so this also works over the plain-HTTP, non-secure-
   // context deployment this app is written for.
   const oscClipboardHandler = term.parser.registerOscHandler(52, (data) => {
-    const text = decodeOsc52Payload(data);
-    if (text) void copyText(text);
+    void handleOsc52ClipboardWrite(data);
     return true;
   });
 

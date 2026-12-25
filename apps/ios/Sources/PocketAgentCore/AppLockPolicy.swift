@@ -170,25 +170,52 @@ public enum AppLockPolicy {
             return focused ? .deny : .allow
         case .setSwipeBackEnabled(let enabled):
             return enabled ? .deny : .allow
+        case .setKeepAwake(let active):
+            return active ? .deferUntilUnlocked : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
              .endLiveActivity,
              .setThemeSurface,
+             .setWindowTitle,
              .syncNavState,
              .dismissApprovalBanner,
              .syncVoiceState:
             return .allow
         case .showApprovalBanner,
-             .syncSpotlightItems:
+             .syncSpotlightItems,
+             .syncCommandPaletteIndex:
             return .deferUntilUnlocked
         case .openWindow,
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
-             .haptic:
+             .openQuickLook,
+             .syncOfflineNote,
+             .haptic,
+             .showToast:
             return .deny
         }
+    }
+
+    /// Headless Siri / Shortcuts `AppIntents` may never execute while App Lock is
+    /// enabled and locked.
+    public static func allowsHeadlessExecution(state: AppLockState) -> Bool {
+        !(state.isEnabled && state.isLocked)
+    }
+
+    public static func allowsHeadlessExecution(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Returns the effective `UIWindowScene` title metadata for the given lock
+    /// state — always redacting to `"PocketAgent"` (empty subtitle) while App
+    /// Lock is active so locked App Switcher previews never leak session or note titles.
+    public static func effectiveWindowTitle(
+        _ requested: WindowTitlePayload,
+        isLocked: Bool
+    ) -> WindowTitlePayload {
+        isLocked ? .defaultTitle : requested
     }
 
     public static func allows(

@@ -41,6 +41,7 @@ import { DRAG_CLICK_THRESHOLD, moveFromDrag } from '../notes/floating-panel.js';
 import { AgentBucketDot } from './AgentSummaryParts.js';
 import { AgentLiveDot } from './AgentLiveDock.js';
 import { Icon } from './Icon.js';
+import { acquireNativeKeepAwake, isNativeApp, nativeBridge } from '../native-bridge.js';
 
 const ROW_MAX_DOTS = 10;
 const KEYBOARD_STEP = 20;
@@ -124,10 +125,20 @@ function CiBuildsPanelSection({
   now?: number;
 }): JSX.Element | null {
   const [showAll, setShowAll] = useState(false);
+  const [keepAwakeBuilds, setKeepAwakeBuilds] = useState(false);
   const [sendingRowKey, setSendingRowKey] = useState<string | null>(null);
   const [feedbackByRowKey, setFeedbackByRowKey] = useState<
     Record<string, { ok: boolean; text: string }>
   >({});
+
+  const summary = summarizeCiBuilds(builds);
+  const hasActiveBuilds = summary.running > 0 || summary.queued > 0;
+
+  // PA-350: Opt-in keep-awake while monitoring live CI builds inside native iOS/iPadOS.
+  useEffect(() => {
+    if (!keepAwakeBuilds || !hasActiveBuilds) return;
+    return acquireNativeKeepAwake();
+  }, [keepAwakeBuilds, hasActiveBuilds]);
 
   if (builds.length === 0 && degradedHosts.length === 0) return null;
 
@@ -160,7 +171,6 @@ function CiBuildsPanelSection({
     }
   };
 
-  const summary = summarizeCiBuilds(builds);
   const effectiveNow = now ?? Date.now();
   const visibleBuilds = showAll ? builds : builds.slice(0, DEFAULT_VISIBLE_BUILDS);
   const hiddenCount = Math.max(0, builds.length - visibleBuilds.length);
@@ -174,6 +184,19 @@ function CiBuildsPanelSection({
     <section className="agent-status-builds" aria-label="CI builds">
       <div className="agent-status-builds-head">
         <span className="agent-status-builds-title">Builds</span>
+        {isNativeApp() && hasActiveBuilds && (
+          <button
+            type="button"
+            className={`agent-status-builds-keep-awake${keepAwakeBuilds ? ' active' : ''}`}
+            aria-pressed={keepAwakeBuilds}
+            onClick={() => {
+              nativeBridge.haptic('selection');
+              setKeepAwakeBuilds((v) => !v);
+            }}
+          >
+            {keepAwakeBuilds ? 'Awake' : 'Keep Awake'}
+          </button>
+        )}
         {(summary.failed > 0 || summary.running > 0 || summary.queued > 0) && (
           <span
             className="agent-status-builds-summary"

@@ -55,10 +55,13 @@
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
   const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+  const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
   const pendingInkRequests = new Map();
   const pendingScanRequests = new Map();
+  const pendingQuickLookRequests = new Map();
   let inkRequestSeq = 0;
   let scanRequestSeq = 0;
+  let quickLookRequestSeq = 0;
 
   function handleNativeInkResult(event) {
     const detail = event && event.detail;
@@ -84,6 +87,18 @@
     resolver(detail);
   }
 
+  function handleNativeQuickLookResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingQuickLookRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingQuickLookRequests.delete(detail.requestId);
+    if (pendingQuickLookRequests.size === 0) {
+      window.removeEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+    }
+    resolver(detail);
+  }
+
   function nextInkRequestId() {
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
@@ -94,6 +109,12 @@
     scanRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
+  }
+
+  function nextQuickLookRequestId() {
+    quickLookRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'ql_' + Date.now().toString(36) + '_' + quickLookRequestSeq + '_' + rand;
   }
 
   const HAPTIC_STYLES = new Set([
@@ -121,6 +142,30 @@
   const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
+  const COMMAND_PALETTE_KINDS = new Set(['server', 'host', 'session', 'note', 'agent', 'action']);
+  const COMMAND_PALETTE_MAX_ITEMS = 150;
+  const OFFLINE_NOTE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const OFFLINE_NOTE_VERSION_RE = /^[A-Za-z0-9_-]{8,128}$/;
+  const OFFLINE_NOTE_MAX_MARKDOWN_BYTES = 56 * 1024;
+  const QUICKLOOK_MIME_ALLOWLIST = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+    'image/tiff',
+    'image/bmp',
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'application/json',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ]);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
   const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
   const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -246,6 +291,10 @@
     spotlight: Boolean(rawCaps.spotlight),
     haptics: Boolean(rawCaps.haptics),
     nativeChrome: Boolean(rawCaps.nativeChrome),
+    quickLook: Boolean(rawCaps.quickLook),
+    commandPalette: Boolean(rawCaps.commandPalette),
+    nativeDrop: Boolean(rawCaps.nativeDrop),
+    offlineNotes: Boolean(rawCaps.offlineNotes),
   });
 
   const configuredServerId =
@@ -624,6 +673,357 @@
         muted: Boolean(input.muted),
         level,
       });
+    },
+    showToast: function showToast(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.kind !== 'string' || !TOAST_KINDS.has(input.kind)) return;
+      if (typeof input.message !== 'string') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const collapsed = input.message.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const message = truncateSafeUnicode(collapsed, 120).trim();
+      if (!message) return;
+      post({
+        type: 'showToast',
+        kind: input.kind,
+        message,
+      });
+    },
+    setWindowTitle: function setWindowTitle(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.title !== 'string') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const collapsedTitle = input.title.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const title = truncateSafeUnicode(collapsedTitle, 80).trim();
+      if (!title) return;
+      const payload = {
+        type: 'setWindowTitle',
+        title,
+      };
+      if (typeof input.subtitle === 'string') {
+        const collapsedSub = input.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        const subtitle = truncateSafeUnicode(collapsedSub, 80).trim();
+        if (subtitle) {
+          payload.subtitle = subtitle;
+        }
+      }
+      post(payload);
+    },
+    setKeepAwake: function setKeepAwake(active) {
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({
+        type: 'setKeepAwake',
+        active: Boolean(active),
+      });
+    },
+    openQuickLook: function openQuickLook(options) {
+      if (!capabilities.quickLook) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unavailable',
+        });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({
+            requestId: '',
+            status: 'cancelled',
+            annotated: false,
+            reason: 'unauthorized_origin',
+          });
+        }
+      } catch {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unavailable',
+        });
+      }
+      const opts = options && typeof options === 'object' ? options : null;
+      if (!opts) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const requestId =
+        typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+          ? opts.requestId
+          : nextQuickLookRequestId();
+      const rawUrl = typeof opts.url === 'string' ? opts.url.trim() : '';
+      const rawFilename = typeof opts.filename === 'string' ? opts.filename : '';
+      const rawMime =
+        typeof opts.mimeType === 'string'
+          ? opts.mimeType.split(';')[0].trim().toLowerCase()
+          : '';
+      if (!rawUrl || rawUrl.length > 4096 || !QUICKLOOK_MIME_ALLOWLIST.has(rawMime)) {
+        return Promise.resolve({
+          requestId,
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const lastSeg = (rawFilename.replace(/\\/g, '/').split('/').pop() || '')
+        .replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069:]/g, '')
+        .trim()
+        .replace(/^\.+|\.+$/g, '');
+      const dotIdx = lastSeg.lastIndexOf('.');
+      let cleanName = '';
+      if (dotIdx > 0 && dotIdx < lastSeg.length - 1 && /^[a-z0-9]{1,16}$/i.test(lastSeg.slice(dotIdx + 1))) {
+        const extPart = lastSeg.slice(dotIdx);
+        const stemPart = truncateSafeUnicode(lastSeg.slice(0, dotIdx), Math.max(1, 200 - extPart.length)).trim();
+        cleanName = (stemPart || 'preview') + extPart;
+      } else {
+        cleanName = truncateSafeUnicode(lastSeg, 200).trim();
+      }
+      if (!cleanName || cleanName === '.' || cleanName === '..') {
+        return Promise.resolve({
+          requestId,
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const payload = {
+        type: 'openQuickLook',
+        requestId,
+        url: rawUrl,
+        filename: cleanName,
+        mimeType: rawMime,
+        allowMarkup: Boolean(opts.allowMarkup),
+      };
+      return new Promise(function (resolve) {
+        if (pendingQuickLookRequests.size === 0) {
+          window.addEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+        }
+        pendingQuickLookRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingQuickLookRequests.delete(requestId);
+          if (pendingQuickLookRequests.size === 0) {
+            window.removeEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+          }
+          resolve({
+            requestId,
+            status: 'cancelled',
+            annotated: false,
+            reason: 'unavailable',
+          });
+        }
+      });
+    },
+    syncCommandPaletteIndex: function syncCommandPaletteIndex(input) {
+      if (!capabilities.commandPalette || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
+      if (!Array.isArray(input.items)) return;
+
+      const baseBytes = utf8ByteLength(
+        JSON.stringify({ type: 'syncCommandPaletteIndex', serverId: rawServerId, items: [] })
+      );
+      if (baseBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) return;
+
+      const safeItems = [];
+      const seenIds = new Set();
+      let usedBytes = baseBytes;
+
+      for (let i = 0; i < input.items.length && safeItems.length < COMMAND_PALETTE_MAX_ITEMS; i += 1) {
+        const entry = input.items[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const kind = entry.kind;
+        const rawTitle = typeof entry.title === 'string' ? entry.title : '';
+        const rawRoute = typeof entry.route === 'string' ? entry.route : '';
+        if (!id || !SPOTLIGHT_ITEM_ID_RE.test(id) || id.includes('..')) continue;
+        if (typeof kind !== 'string' || !COMMAND_PALETTE_KINDS.has(kind)) continue;
+        const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        if (!collapsedTitle || looksLikeSpotlightSecret(collapsedTitle)) continue;
+        const title = truncateSafeUnicode(collapsedTitle, 120).trim();
+        if (!title || looksLikeSpotlightSecret(title)) continue;
+        const route = normalizeSafeSpotlightRoute(rawRoute);
+        if (!route) continue;
+        let subtitle;
+        if (typeof entry.subtitle === 'string') {
+          const collapsedSub = entry.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+          if (collapsedSub) {
+            if (looksLikeSpotlightSecret(collapsedSub)) continue;
+            const trimmedSub = truncateSafeUnicode(collapsedSub, 80).trim();
+            if (trimmedSub && !looksLikeSpotlightSecret(trimmedSub)) {
+              subtitle = trimmedSub;
+            }
+          }
+        }
+        if (seenIds.has(id)) continue;
+        const item = subtitle ? { id, kind, title, subtitle, route } : { id, kind, title, route };
+        const entryBytes = utf8ByteLength(JSON.stringify(item)) + (safeItems.length > 0 ? 1 : 0);
+        if (usedBytes + entryBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) break;
+        seenIds.add(id);
+        safeItems.push(item);
+        usedBytes += entryBytes;
+      }
+
+      post({
+        type: 'syncCommandPaletteIndex',
+        serverId: rawServerId,
+        items: safeItems,
+      });
+    },
+    syncOfflineNote: function syncOfflineNote(input) {
+      if (!capabilities.offlineNotes || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
+
+      const vaultId = typeof input.vaultId === 'string' ? input.vaultId.trim() : '';
+      if (!vaultId || !OPAQUE_ID_RE.test(vaultId) || vaultId.includes('..')) return;
+
+      const rawPath = typeof input.path === 'string' ? input.path.trim().replace(/\\/g, '/') : '';
+      if (!rawPath || rawPath.startsWith('/') || rawPath.endsWith('/') || /[\x00-\x1f\x7f]/.test(rawPath)) return;
+      if (utf8ByteLength(rawPath) > 512) return;
+      const segs = rawPath.split('/');
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        const lowerSeg = seg.toLowerCase();
+        if (!seg || seg === '.' || seg === '..' || lowerSeg === '.obsidian' || lowerSeg === '.git') return;
+      }
+      const lowerPath = rawPath.toLowerCase();
+      if (!lowerPath.endsWith('.md') && !lowerPath.endsWith('.markdown')) return;
+
+      const rawTitle = typeof input.title === 'string' ? input.title : '';
+      const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const title = truncateSafeUnicode(collapsedTitle, 120).trim();
+      if (!title) return;
+
+      if (typeof input.markdown !== 'string') return;
+      const updatedAt =
+        typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) && input.updatedAt >= 0
+          ? Math.trunc(input.updatedAt)
+          : Date.now();
+
+      const payload = {
+        type: 'syncOfflineNote',
+        serverId: rawServerId,
+        vaultId,
+        path: rawPath,
+        title,
+        markdown: '',
+        updatedAt,
+      };
+
+      if (typeof input.hostId === 'string') {
+        const hostId = input.hostId.trim();
+        if (hostId) {
+          if (!OPAQUE_ID_RE.test(hostId) || hostId.includes('..')) return;
+          payload.hostId = hostId;
+        }
+      }
+      if (typeof input.vaultName === 'string') {
+        const cleanVault = truncateSafeUnicode(
+          input.vaultName.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (cleanVault) payload.vaultName = cleanVault;
+      }
+      if (typeof input.version === 'string') {
+        const ver = input.version.trim();
+        if (ver && OFFLINE_NOTE_VERSION_RE.test(ver)) {
+          payload.version = ver;
+        }
+      }
+      if (
+        typeof input.mastery === 'number' &&
+        Number.isInteger(input.mastery) &&
+        input.mastery >= 0 &&
+        input.mastery <= 4
+      ) {
+        payload.mastery = input.mastery;
+      }
+      if (typeof input.lastReviewed === 'string') {
+        const lr = input.lastReviewed.trim();
+        if (OFFLINE_NOTE_ISO_DATE_RE.test(lr)) payload.lastReviewed = lr;
+      }
+      if (typeof input.nextReview === 'string') {
+        const nr = input.nextReview.trim();
+        if (OFFLINE_NOTE_ISO_DATE_RE.test(nr)) payload.nextReview = nr;
+      }
+      if (typeof input.track === 'string') {
+        const tr = truncateSafeUnicode(
+          input.track.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (tr) payload.track = tr;
+      }
+      if (typeof input.trackTitle === 'string') {
+        const tt = truncateSafeUnicode(
+          input.trackTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (tt) payload.trackTitle = tt;
+      }
+
+      const rawMarkdown = input.markdown.replace(/\0/g, '');
+      const cleanMarkdown = truncateSafeUnicode(rawMarkdown, rawMarkdown.length);
+      let truncated = Boolean(input.truncated);
+      let candidate = cleanMarkdown;
+
+      // Trim markdown strictly by Unicode code points (binary search) so both
+      // raw UTF-8 markdown bytes <= 56 KB and serialized JSON <= 64 KB without
+      // ever producing unpaired UTF-16 surrogates.
+      const fitsBudget = function (mdText, isTrunc) {
+        if (utf8ByteLength(mdText) > OFFLINE_NOTE_MAX_MARKDOWN_BYTES) return false;
+        payload.markdown = mdText;
+        if (isTrunc) payload.truncated = true;
+        else delete payload.truncated;
+        return utf8ByteLength(JSON.stringify(payload)) <= SPOTLIGHT_MAX_PAYLOAD_BYTES;
+      };
+
+      if (!fitsBudget(candidate, truncated)) {
+        truncated = true;
+        const cps = Array.from(candidate);
+        let lo = 0;
+        let hi = cps.length;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          const slice = cps.slice(0, mid).join('');
+          if (fitsBudget(slice, true)) lo = mid;
+          else hi = mid - 1;
+        }
+        candidate = cps.slice(0, lo).join('');
+        if (!fitsBudget(candidate, true)) return;
+      }
+
+      post(payload);
     },
   });
 

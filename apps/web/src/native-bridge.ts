@@ -35,6 +35,75 @@ export interface NativeThemeSurfacePayload {
   readonly backgroundHex: string;
 }
 
+export type NativeNetworkInterfaceType =
+  | 'wifi'
+  | 'cellular'
+  | 'wired'
+  | 'vpn'
+  | 'other'
+  | 'none';
+
+export interface NativeNetworkChangeDetail {
+  readonly online: boolean;
+  readonly interfaceType: NativeNetworkInterfaceType;
+  readonly generation: number;
+}
+
+export interface NativeTerminalZoomDetail {
+  readonly delta: number;
+}
+
+export type NativeToastKind = 'clipboard' | 'info' | 'success';
+
+export interface NativeToastPayload {
+  readonly kind: NativeToastKind;
+  readonly message: string;
+}
+
+export interface NativeWindowTitlePayload {
+  readonly title: string;
+  readonly subtitle?: string;
+}
+
+export const MAX_TOAST_MESSAGE_LENGTH = 120;
+export const MAX_WINDOW_TITLE_LENGTH = 80;
+export const MAX_WINDOW_SUBTITLE_LENGTH = 80;
+export const MAX_QUICKLOOK_FILENAME_LENGTH = 200;
+export const MAX_QUICKLOOK_URL_LENGTH = 4096;
+
+const QUICKLOOK_MIME_ALLOWLIST: ReadonlySet<string> = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/tiff',
+  'image/bmp',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
+const VALID_NETWORK_INTERFACES: ReadonlySet<string> = new Set<NativeNetworkInterfaceType>([
+  'wifi',
+  'cellular',
+  'wired',
+  'vpn',
+  'other',
+  'none',
+]);
+const VALID_TOAST_KINDS: ReadonlySet<string> = new Set<NativeToastKind>([
+  'clipboard',
+  'info',
+  'success',
+]);
+
 const VALID_THEME_SURFACES: ReadonlySet<string> = new Set<NativeThemeSurfaceKind>([
   'light',
   'dark',
@@ -65,6 +134,10 @@ export interface NativeCapabilities {
   readonly spotlight: boolean;
   readonly haptics: boolean;
   readonly nativeChrome: boolean;
+  readonly quickLook: boolean;
+  readonly commandPalette: boolean;
+  readonly nativeDrop: boolean;
+  readonly offlineNotes: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -396,6 +469,48 @@ export type NativeDocumentScanResult =
   | NativeDocumentScanDoneJPEGResult
   | NativeDocumentScanCancelledResult;
 
+export type NativeQuickLookCancelReason =
+  | 'user'
+  | 'unmodified'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'locked'
+  | 'too_large'
+  | 'fetch_failed'
+  | 'unauthorized_origin'
+  | 'failed';
+
+export interface NativeQuickLookOptions {
+  requestId?: string;
+  url: string;
+  filename: string;
+  mimeType: string;
+  allowMarkup?: boolean;
+}
+
+export interface NativeQuickLookDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly annotated: true;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly byteLength: number;
+  readonly createdAt: string;
+}
+
+export interface NativeQuickLookCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly annotated: false;
+  readonly reason: NativeQuickLookCancelReason;
+}
+
+export type NativeQuickLookResult =
+  | NativeQuickLookDoneResult
+  | NativeQuickLookCancelledResult;
+
 export type NativeSpotlightItemKind = 'server' | 'note' | 'project' | 'workspace';
 
 export interface NativeSpotlightItem {
@@ -422,6 +537,107 @@ export const MAX_SPOTLIGHT_ITEM_ID_LENGTH = 128;
 export const MAX_SPOTLIGHT_TITLE_LENGTH = 120;
 export const MAX_SPOTLIGHT_ROUTE_LENGTH = 512;
 export const MAX_SPOTLIGHT_PAYLOAD_BYTES = 64 * 1024;
+
+export type NativeCommandPaletteItemKind =
+  | 'server'
+  | 'host'
+  | 'session'
+  | 'note'
+  | 'agent'
+  | 'action';
+
+export interface NativeCommandPaletteItem {
+  readonly id: string;
+  readonly kind: NativeCommandPaletteItemKind;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly route: string;
+}
+
+export interface NativeCommandPaletteSyncPayload {
+  readonly serverId: string;
+  readonly items: readonly NativeCommandPaletteItem[];
+}
+
+export type NativeCommandPaletteResyncReason = 'unlocked' | 'opened';
+
+export interface NativeCommandPaletteResyncDetail {
+  readonly reason?: NativeCommandPaletteResyncReason;
+}
+
+export const MAX_COMMAND_PALETTE_ITEMS = 150;
+export const MAX_COMMAND_PALETTE_TITLE_LENGTH = 120;
+export const MAX_COMMAND_PALETTE_SUBTITLE_LENGTH = 80;
+export const MAX_COMMAND_PALETTE_PAYLOAD_BYTES = 64 * 1024;
+
+const VALID_COMMAND_PALETTE_KINDS: ReadonlySet<string> = new Set<NativeCommandPaletteItemKind>([
+  'server',
+  'host',
+  'session',
+  'note',
+  'agent',
+  'action',
+]);
+
+export type NativeDropItemKind = 'image' | 'pdf' | 'text' | 'url';
+
+export interface NativeDropItem {
+  readonly kind: NativeDropItemKind;
+  readonly filename?: string | null;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly dataBase64?: string | null;
+  readonly text?: string | null;
+  readonly url?: string | null;
+}
+
+export interface NativeDropEventDetail {
+  readonly items: readonly NativeDropItem[];
+  readonly skippedCount: number;
+}
+
+export const MAX_NATIVE_DROP_ITEMS = 5;
+export const MAX_NATIVE_DROP_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_NATIVE_DROP_TOTAL_BYTES = 20 * 1024 * 1024;
+
+const VALID_NATIVE_DROP_KINDS: ReadonlySet<string> = new Set<NativeDropItemKind>([
+  'image',
+  'pdf',
+  'text',
+  'url',
+]);
+
+export interface NativeOfflineNoteSyncPayload {
+  readonly serverId: string;
+  readonly hostId?: string;
+  readonly vaultId: string;
+  readonly vaultName?: string;
+  readonly path: string;
+  readonly title: string;
+  readonly markdown: string;
+  readonly version?: string;
+  readonly mastery?: number;
+  readonly lastReviewed?: string;
+  readonly nextReview?: string;
+  readonly track?: string;
+  readonly trackTitle?: string;
+  readonly updatedAt: number;
+  readonly truncated?: boolean;
+}
+
+export type NativeOfflineNotesResyncReason = 'enabled' | 'unlocked';
+
+export interface NativeOfflineNotesResyncDetail {
+  readonly reason?: NativeOfflineNotesResyncReason;
+}
+
+export const MAX_OFFLINE_NOTE_MARKDOWN_BYTES = 56 * 1024;
+export const MAX_OFFLINE_NOTE_PAYLOAD_BYTES = 64 * 1024;
+export const MAX_OFFLINE_NOTE_TITLE_LENGTH = 120;
+export const MAX_OFFLINE_NOTE_PATH_LENGTH = 512;
+
+const OFFLINE_NOTE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const OFFLINE_NOTE_VERSION_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 const SPOTLIGHT_SERVER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
@@ -641,6 +857,281 @@ export function sanitizeSpotlightItemsForPayload(
   return safeItems;
 }
 
+export function sanitizeCommandPaletteItem(
+  item: NativeCommandPaletteItem,
+): NativeCommandPaletteItem | null {
+  if (!item || typeof item !== 'object') return null;
+  if (typeof item.kind !== 'string' || !VALID_COMMAND_PALETTE_KINDS.has(item.kind)) {
+    return null;
+  }
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  if (!id || !isValidSpotlightItemId(id)) return null;
+  const rawTitle = typeof item.title === 'string' ? item.title : '';
+  const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  if (!collapsedTitle || isSecretLikeSpotlightTitle(collapsedTitle)) return null;
+  const title = truncateSafeUnicode(collapsedTitle, MAX_COMMAND_PALETTE_TITLE_LENGTH).trim();
+  if (!title || isSecretLikeSpotlightTitle(title)) return null;
+
+  let subtitle: string | undefined;
+  if (typeof item.subtitle === 'string') {
+    const collapsedSub = item.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    if (collapsedSub) {
+      if (isSecretLikeSpotlightTitle(collapsedSub)) return null;
+      const cleanSub = truncateSafeUnicode(
+        collapsedSub,
+        MAX_COMMAND_PALETTE_SUBTITLE_LENGTH,
+      ).trim();
+      if (cleanSub && !isSecretLikeSpotlightTitle(cleanSub)) {
+        subtitle = cleanSub;
+      }
+    }
+  }
+
+  const route = typeof item.route === 'string' ? normalizeSafeSpotlightRoute(item.route) : null;
+  if (!route) return null;
+  return subtitle
+    ? { id, kind: item.kind, title, subtitle, route }
+    : { id, kind: item.kind, title, route };
+}
+
+/**
+ * Strips disallowed fields, skips invalid/oversized/secret-like entries per item,
+ * deduplicates by `id`, and trims trailing lower-priority items to stay strictly
+ * inside the 64 KB native bridge JSON budget (`PA-352`).
+ */
+export function sanitizeCommandPaletteItemsForPayload(
+  serverId: string,
+  items: readonly NativeCommandPaletteItem[],
+  maxPayloadBytes = MAX_COMMAND_PALETTE_PAYLOAD_BYTES,
+): NativeCommandPaletteItem[] {
+  const baseBytes = utf8ByteLength(
+    JSON.stringify({ type: 'syncCommandPaletteIndex', serverId, items: [] }),
+  );
+  if (baseBytes > maxPayloadBytes) return [];
+
+  const safeItems: NativeCommandPaletteItem[] = [];
+  const seenIds = new Set<string>();
+  let usedBytes = baseBytes;
+
+  for (const rawItem of items) {
+    if (safeItems.length >= MAX_COMMAND_PALETTE_ITEMS) break;
+    const sanitized = sanitizeCommandPaletteItem(rawItem);
+    if (!sanitized) continue;
+    if (seenIds.has(sanitized.id)) continue;
+    const entryBytes =
+      utf8ByteLength(JSON.stringify(sanitized)) + (safeItems.length > 0 ? 1 : 0);
+    if (usedBytes + entryBytes > maxPayloadBytes) break;
+    seenIds.add(sanitized.id);
+    safeItems.push(sanitized);
+    usedBytes += entryBytes;
+  }
+
+  return safeItems;
+}
+
+export function normalizeSafeOfflineNotePath(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/\\/g, '/');
+  if (
+    !cleaned ||
+    cleaned.startsWith('/') ||
+    cleaned.endsWith('/') ||
+    /[\x00-\x1f\x7f]/.test(cleaned) ||
+    hasUnpairedSurrogate(cleaned) ||
+    utf8ByteLength(cleaned) > MAX_OFFLINE_NOTE_PATH_LENGTH
+  ) {
+    return null;
+  }
+  const segments = cleaned.split('/');
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (!seg || seg === '.' || seg === '..' || lower === '.obsidian' || lower === '.git') {
+      return null;
+    }
+  }
+  const lowerPath = cleaned.toLowerCase();
+  if (!lowerPath.endsWith('.md') && !lowerPath.endsWith('.markdown')) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Validates and trims a `syncOfflineNote` payload strictly to the allowlisted
+ * Markdown + Knowledge Studio metadata schema and the 64 KB bridge JSON cap
+ * using surrogate-safe code-point truncation (`PA-352`).
+ */
+export function sanitizeOfflineNotePayload(
+  input: NativeOfflineNoteSyncPayload,
+  maxPayloadBytes = MAX_OFFLINE_NOTE_PAYLOAD_BYTES,
+): NativeOfflineNoteSyncPayload | null {
+  if (!input || typeof input !== 'object') return null;
+  const serverId = typeof input.serverId === 'string' ? input.serverId.trim() : '';
+  if (!serverId || !isValidSpotlightServerId(serverId)) return null;
+
+  const vaultId = typeof input.vaultId === 'string' ? input.vaultId.trim() : '';
+  if (!vaultId || !OPAQUE_ID_RE.test(vaultId) || vaultId.includes('..')) return null;
+
+  const path = normalizeSafeOfflineNotePath(input.path);
+  if (!path) return null;
+
+  const rawTitle = typeof input.title === 'string' ? input.title : '';
+  const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  const title = truncateSafeUnicode(collapsedTitle, MAX_OFFLINE_NOTE_TITLE_LENGTH).trim();
+  if (!title) return null;
+
+  if (typeof input.markdown !== 'string') return null;
+  const updatedAt =
+    typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) && input.updatedAt >= 0
+      ? Math.trunc(input.updatedAt)
+      : Date.now();
+
+  let hostId: string | undefined;
+  if (typeof input.hostId === 'string') {
+    const h = input.hostId.trim();
+    if (h) {
+      if (!OPAQUE_ID_RE.test(h) || h.includes('..')) return null;
+      hostId = h;
+    }
+  }
+
+  let vaultName: string | undefined;
+  if (typeof input.vaultName === 'string') {
+    const clean = truncateSafeUnicode(
+      input.vaultName.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (clean) vaultName = clean;
+  }
+
+  let version: string | undefined;
+  if (typeof input.version === 'string') {
+    const v = input.version.trim();
+    if (v && OFFLINE_NOTE_VERSION_RE.test(v)) version = v;
+  }
+
+  let mastery: number | undefined;
+  if (
+    typeof input.mastery === 'number' &&
+    Number.isInteger(input.mastery) &&
+    input.mastery >= 0 &&
+    input.mastery <= 4
+  ) {
+    mastery = input.mastery;
+  }
+
+  let lastReviewed: string | undefined;
+  if (typeof input.lastReviewed === 'string') {
+    const lr = input.lastReviewed.trim();
+    if (OFFLINE_NOTE_ISO_DATE_RE.test(lr)) lastReviewed = lr;
+  }
+
+  let nextReview: string | undefined;
+  if (typeof input.nextReview === 'string') {
+    const nr = input.nextReview.trim();
+    if (OFFLINE_NOTE_ISO_DATE_RE.test(nr)) nextReview = nr;
+  }
+
+  let track: string | undefined;
+  if (typeof input.track === 'string') {
+    const tr = truncateSafeUnicode(
+      input.track.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (tr) track = tr;
+  }
+
+  let trackTitle: string | undefined;
+  if (typeof input.trackTitle === 'string') {
+    const tt = truncateSafeUnicode(
+      input.trackTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (tt) trackTitle = tt;
+  }
+
+  const rawMarkdown = input.markdown.replace(/\0/g, '');
+  const cleanMarkdown = truncateSafeUnicode(rawMarkdown, rawMarkdown.length);
+
+  const buildEnvelope = (
+    markdown: string,
+    truncated: boolean,
+  ): NativeOfflineNoteSyncPayload => ({
+    serverId,
+    ...(hostId ? { hostId } : {}),
+    vaultId,
+    ...(vaultName ? { vaultName } : {}),
+    path,
+    title,
+    markdown,
+    ...(version ? { version } : {}),
+    ...(mastery !== undefined ? { mastery } : {}),
+    ...(lastReviewed ? { lastReviewed } : {}),
+    ...(nextReview ? { nextReview } : {}),
+    ...(track ? { track } : {}),
+    ...(trackTitle ? { trackTitle } : {}),
+    updatedAt,
+    ...(truncated ? { truncated: true } : {}),
+  });
+
+  const fitsBudget = (markdown: string, truncated: boolean): boolean => {
+    if (utf8ByteLength(markdown) > MAX_OFFLINE_NOTE_MARKDOWN_BYTES) return false;
+    const envelope = { type: 'syncOfflineNote', ...buildEnvelope(markdown, truncated) };
+    return utf8ByteLength(JSON.stringify(envelope)) <= maxPayloadBytes;
+  };
+
+  let truncated = Boolean(input.truncated);
+  if (fitsBudget(cleanMarkdown, truncated)) {
+    return buildEnvelope(cleanMarkdown, truncated);
+  }
+
+  truncated = true;
+  const codePoints = Array.from(cleanMarkdown);
+  let lo = 0;
+  let hi = codePoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const slice = codePoints.slice(0, mid).join('');
+    if (fitsBudget(slice, true)) lo = mid;
+    else hi = mid - 1;
+  }
+  const trimmedMarkdown = codePoints.slice(0, lo).join('');
+  if (!fitsBudget(trimmedMarkdown, true)) return null;
+  return buildEnvelope(trimmedMarkdown, true);
+}
+
+export function isAllowedQuickLookMimeType(mimeType: string): boolean {
+  const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return QUICKLOOK_MIME_ALLOWLIST.has(base);
+}
+
+export function sanitizeQuickLookFilename(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const lastSeg = (raw.replace(/\\/g, '/').split('/').pop() ?? '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069:]/g, '')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  if (!lastSeg || lastSeg === '.' || lastSeg === '..') return null;
+  const dotIdx = lastSeg.lastIndexOf('.');
+  let cleaned: string;
+  if (
+    dotIdx > 0 &&
+    dotIdx < lastSeg.length - 1 &&
+    /^[a-z0-9]{1,16}$/i.test(lastSeg.slice(dotIdx + 1))
+  ) {
+    const ext = lastSeg.slice(dotIdx);
+    const stem = truncateSafeUnicode(
+      lastSeg.slice(0, dotIdx),
+      Math.max(1, MAX_QUICKLOOK_FILENAME_LENGTH - ext.length),
+    ).trim();
+    cleaned = `${stem || 'preview'}${ext}`;
+  } else {
+    cleaned = truncateSafeUnicode(lastSeg, MAX_QUICKLOOK_FILENAME_LENGTH).trim();
+  }
+  if (!cleaned || cleaned === '.' || cleaned === '..') return null;
+  return cleaned;
+}
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -677,6 +1168,18 @@ export interface PocketAgentNativeBridge {
   dismissApprovalBanner?(payload: NativeDismissApprovalBannerPayload): void;
   /** PA-348: Sync active voice session mode, mute state, and normalized audio level. */
   syncVoiceState?(payload: NativeVoiceStatePayload): void;
+  /** PA-350: Display a short transient native frosted-glass pill toast (denied while locked). */
+  showToast?(payload: NativeToastPayload): void;
+  /** PA-350: Update per-scene iPad Stage Manager / App Switcher window title metadata. */
+  setWindowTitle?(payload: NativeWindowTitlePayload): void;
+  /** PA-350: Acquire or release this web scene's idle-timer keep-awake lease. */
+  setKeepAwake?(active: boolean): void;
+  /** PA-351: Present native QLPreviewController (+ optional Apple Pencil Markup). */
+  openQuickLook?(options: NativeQuickLookOptions): Promise<NativeQuickLookResult>;
+  /** PA-352: Sync strictly in-memory non-sensitive titles & routes for native ⌘K Command Palette. */
+  syncCommandPaletteIndex?(payload: NativeCommandPaletteSyncPayload): void;
+  /** PA-352: Push a recently opened Markdown note + Knowledge Studio metadata to opt-in offline cache. */
+  syncOfflineNote?(payload: NativeOfflineNoteSyncPayload): void;
 }
 
 declare global {
@@ -691,7 +1194,15 @@ export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
+export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
+export const NATIVE_TERMINAL_ZOOM_EVENT = 'pocketagent:terminal-zoom';
+export const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
+export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-palette-resync';
+export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
+export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
+export const VOICE_ASSIST_EVENT = 'pocketagent:open-voice-assist';
+export const OPEN_DAILY_NOTE_EVENT = 'pocketagent:open-daily-note';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   localNotify: false,
@@ -704,6 +1215,10 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   spotlight: false,
   haptics: false,
   nativeChrome: false,
+  quickLook: false,
+  commandPalette: false,
+  nativeDrop: false,
+  offlineNotes: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -870,6 +1385,39 @@ export const nativeBridge = {
     safeCall(() => bridge.syncSpotlightItems?.({ serverId, items: safeItems }));
   },
 
+  syncCommandPaletteIndex(payload: NativeCommandPaletteSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.commandPalette ||
+      typeof bridge.syncCommandPaletteIndex !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return;
+    const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
+    if (!serverId || !isValidSpotlightServerId(serverId)) return;
+    const safeItems = sanitizeCommandPaletteItemsForPayload(serverId, payload.items);
+    safeCall(() => bridge.syncCommandPaletteIndex?.({ serverId, items: safeItems }));
+  },
+
+  syncOfflineNote(payload: NativeOfflineNoteSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.offlineNotes ||
+      typeof bridge.syncOfflineNote !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
+    if (!serverId || !isValidSpotlightServerId(serverId)) return;
+    const sanitized = sanitizeOfflineNotePayload({ ...payload, serverId });
+    if (!sanitized) return;
+    safeCall(() => bridge.syncOfflineNote?.(sanitized));
+  },
+
   haptic(style: NativeHapticStyle): void {
     const bridge = getNativeBridge();
     if (!bridge || !bridge.capabilities?.haptics || typeof bridge.haptic !== 'function') return;
@@ -1019,6 +1567,139 @@ export const nativeBridge = {
     );
   },
 
+  showToast(payload: NativeToastPayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.showToast !== 'function') return;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.kind !== 'string' || !VALID_TOAST_KINDS.has(payload.kind)) return;
+    if (typeof payload.message !== 'string') return;
+    const collapsed = payload.message.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    const message = truncateSafeUnicode(collapsed, MAX_TOAST_MESSAGE_LENGTH).trim();
+    if (!message) return;
+    safeCall(() =>
+      bridge.showToast?.({
+        kind: payload.kind,
+        message,
+      }),
+    );
+  },
+
+  setWindowTitle(payload: NativeWindowTitlePayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setWindowTitle !== 'function') return;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.title !== 'string') return;
+    const collapsedTitle = payload.title.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    const title = truncateSafeUnicode(collapsedTitle, MAX_WINDOW_TITLE_LENGTH).trim();
+    if (!title) return;
+    let subtitle: string | undefined;
+    if (typeof payload.subtitle === 'string') {
+      const collapsedSub = payload.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const truncatedSub = truncateSafeUnicode(collapsedSub, MAX_WINDOW_SUBTITLE_LENGTH).trim();
+      if (truncatedSub) subtitle = truncatedSub;
+    }
+    safeCall(() =>
+      bridge.setWindowTitle?.(subtitle ? { title, subtitle } : { title }),
+    );
+  },
+
+  setKeepAwake(active: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setKeepAwake !== 'function') return;
+    safeCall(() => bridge.setKeepAwake?.(Boolean(active)));
+  },
+
+  openQuickLook(options: NativeQuickLookOptions): Promise<NativeQuickLookResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.quickLook ||
+      typeof bridge.openQuickLook !== 'function'
+    ) {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'unavailable',
+      });
+    }
+    if (!options || typeof options !== 'object') {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'failed',
+      });
+    }
+    const url = typeof options.url === 'string' ? options.url.trim() : '';
+    const mimeType =
+      typeof options.mimeType === 'string'
+        ? (options.mimeType.split(';')[0]?.trim().toLowerCase() ?? '')
+        : '';
+    const filename = sanitizeQuickLookFilename(options.filename);
+    if (
+      !url ||
+      url.length > MAX_QUICKLOOK_URL_LENGTH ||
+      !filename ||
+      !QUICKLOOK_MIME_ALLOWLIST.has(mimeType)
+    ) {
+      return Promise.resolve({
+        requestId: typeof options.requestId === 'string' ? options.requestId : '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'failed',
+      });
+    }
+    const sanitizedOptions: NativeQuickLookOptions = {
+      ...(typeof options.requestId === 'string' && OPAQUE_ID_RE.test(options.requestId)
+        ? { requestId: options.requestId }
+        : {}),
+      url,
+      filename,
+      mimeType,
+      allowMarkup: Boolean(options.allowMarkup),
+    };
+    try {
+      return Promise.resolve(bridge.openQuickLook(sanitizedOptions)).catch(() => ({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled' as const,
+        annotated: false as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'unavailable',
+      });
+    }
+  },
+
+  onNetworkChange(
+    listener: (
+      detail: NativeNetworkChangeDetail,
+      event: CustomEvent<NativeNetworkChangeDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    return subscribeNetworkChange(listener);
+  },
+
+  onTerminalZoom(
+    listener: (
+      detail: NativeTerminalZoomDetail,
+      event: CustomEvent<NativeTerminalZoomDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    return subscribeTerminalZoom(listener);
+  },
+
   onNativeChromeAction(
     listener: (
       detail: NativeChromeActionDetail,
@@ -1100,6 +1781,81 @@ export const nativeBridge = {
     window.addEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
     return () => window.removeEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
   },
+
+  onCommandPaletteResync(
+    listener: (
+      detail: NativeCommandPaletteResyncDetail,
+      event: CustomEvent<NativeCommandPaletteResyncDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.commandPalette ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeCommandPaletteResyncDetail>;
+      const rawDetail = event.detail;
+      const reason =
+        rawDetail &&
+        typeof rawDetail === 'object' &&
+        (rawDetail.reason === 'unlocked' || rawDetail.reason === 'opened')
+          ? rawDetail.reason
+          : undefined;
+      listener(reason ? { reason } : {}, event);
+    };
+    window.addEventListener(NATIVE_COMMAND_PALETTE_RESYNC_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_COMMAND_PALETTE_RESYNC_EVENT, handler);
+  },
+
+  onNativeDrop(
+    listener: (
+      detail: NativeDropEventDetail,
+      event: CustomEvent<NativeDropEventDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeDrop ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    return subscribeNativeDrop(listener);
+  },
+
+  onOfflineNotesResync(
+    listener: (
+      detail: NativeOfflineNotesResyncDetail,
+      event: CustomEvent<NativeOfflineNotesResyncDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.offlineNotes ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeOfflineNotesResyncDetail>;
+      const rawDetail = event.detail;
+      const reason =
+        rawDetail &&
+        typeof rawDetail === 'object' &&
+        (rawDetail.reason === 'enabled' || rawDetail.reason === 'unlocked')
+          ? rawDetail.reason
+          : undefined;
+      listener(reason ? { reason } : {}, event);
+    };
+    window.addEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
+  },
 };
 
 /**
@@ -1128,6 +1884,248 @@ export function resolveNativeTerminalSequence(detail: NativeKeyEventDetail): str
 
 let pendingQuickCapture = false;
 const quickCaptureListeners = new Set<() => void>();
+let pendingVoiceAssist = false;
+const voiceAssistListeners = new Set<() => void>();
+let pendingPlannerChatVoiceId: string | null = null;
+const plannerChatVoiceListeners = new Set<(chatId: string) => void>();
+let pendingOpenDailyNote = false;
+const openDailyNoteListeners = new Set<() => void>();
+
+type NetworkChangeListener = (
+  detail: NativeNetworkChangeDetail,
+  event: CustomEvent<NativeNetworkChangeDetail>,
+) => void;
+type TerminalZoomListener = (
+  detail: NativeTerminalZoomDetail,
+  event: CustomEvent<NativeTerminalZoomDetail>,
+) => void;
+type NativeDropListener = (
+  detail: NativeDropEventDetail,
+  event: CustomEvent<NativeDropEventDetail>,
+) => void;
+
+const networkChangeListeners = new Set<NetworkChangeListener>();
+let removeNetworkChangeWindowListener: (() => void) | null = null;
+
+function subscribeNetworkChange(listener: NetworkChangeListener): () => void {
+  networkChangeListeners.add(listener);
+  if (networkChangeListeners.size === 1 && !removeNetworkChangeWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeNetworkChangeDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (typeof detail.online !== 'boolean') return;
+      if (
+        typeof detail.interfaceType !== 'string' ||
+        !VALID_NETWORK_INTERFACES.has(detail.interfaceType)
+      ) {
+        return;
+      }
+      if (
+        typeof detail.generation !== 'number' ||
+        !Number.isFinite(detail.generation) ||
+        detail.generation < 0
+      ) {
+        return;
+      }
+      const normalized: NativeNetworkChangeDetail = {
+        online: detail.online,
+        interfaceType: detail.interfaceType,
+        generation: Math.trunc(detail.generation),
+      };
+      for (const cb of [...networkChangeListeners]) {
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_NETWORK_CHANGE_EVENT, handler);
+    const boundWindow = window;
+    removeNetworkChangeWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_NETWORK_CHANGE_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    networkChangeListeners.delete(listener);
+    if (networkChangeListeners.size === 0 && removeNetworkChangeWindowListener) {
+      removeNetworkChangeWindowListener();
+      removeNetworkChangeWindowListener = null;
+    }
+  };
+}
+
+const terminalZoomListeners = new Set<TerminalZoomListener>();
+let removeTerminalZoomWindowListener: (() => void) | null = null;
+
+function subscribeTerminalZoom(listener: TerminalZoomListener): () => void {
+  terminalZoomListeners.add(listener);
+  if (terminalZoomListeners.size === 1 && !removeTerminalZoomWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeTerminalZoomDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (
+        typeof detail.delta !== 'number' ||
+        !Number.isInteger(detail.delta) ||
+        detail.delta === 0 ||
+        Math.abs(detail.delta) > 20
+      ) {
+        return;
+      }
+      const normalized: NativeTerminalZoomDetail = { delta: detail.delta };
+      for (const cb of [...terminalZoomListeners]) {
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_TERMINAL_ZOOM_EVENT, handler);
+    const boundWindow = window;
+    removeTerminalZoomWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_TERMINAL_ZOOM_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    terminalZoomListeners.delete(listener);
+    if (terminalZoomListeners.size === 0 && removeTerminalZoomWindowListener) {
+      removeTerminalZoomWindowListener();
+      removeTerminalZoomWindowListener = null;
+    }
+  };
+}
+
+const nativeDropListeners = new Set<NativeDropListener>();
+let removeNativeDropWindowListener: (() => void) | null = null;
+
+function subscribeNativeDrop(listener: NativeDropListener): () => void {
+  nativeDropListeners.add(listener);
+  if (nativeDropListeners.size === 1 && !removeNativeDropWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeDropEventDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object' || !Array.isArray(detail.items)) return;
+      const validItems: NativeDropItem[] = [];
+      for (const rawItem of detail.items) {
+        if (validItems.length >= MAX_NATIVE_DROP_ITEMS) break;
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        if (typeof rawItem.kind !== 'string' || !VALID_NATIVE_DROP_KINDS.has(rawItem.kind)) {
+          continue;
+        }
+        if (typeof rawItem.mimeType !== 'string' || !rawItem.mimeType.trim()) continue;
+        if (
+          typeof rawItem.byteLength !== 'number' ||
+          !Number.isFinite(rawItem.byteLength) ||
+          rawItem.byteLength < 0 ||
+          rawItem.byteLength > MAX_NATIVE_DROP_FILE_BYTES
+        ) {
+          continue;
+        }
+        validItems.push({
+          kind: rawItem.kind,
+          ...(typeof rawItem.filename === 'string' ? { filename: rawItem.filename } : {}),
+          mimeType: rawItem.mimeType.trim().toLowerCase(),
+          byteLength: Math.trunc(rawItem.byteLength),
+          ...(typeof rawItem.dataBase64 === 'string' ? { dataBase64: rawItem.dataBase64 } : {}),
+          ...(typeof rawItem.text === 'string' ? { text: rawItem.text } : {}),
+          ...(typeof rawItem.url === 'string' ? { url: rawItem.url } : {}),
+        });
+      }
+      if (validItems.length === 0) return;
+      const skippedCount =
+        typeof detail.skippedCount === 'number' && Number.isFinite(detail.skippedCount)
+          ? Math.max(0, Math.trunc(detail.skippedCount))
+          : 0;
+      const normalized: NativeDropEventDetail = { items: validItems, skippedCount };
+      for (const cb of [...nativeDropListeners]) {
+        if (event.defaultPrevented) break;
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_DROP_EVENT, handler);
+    const boundWindow = window;
+    removeNativeDropWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_DROP_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    nativeDropListeners.delete(listener);
+    if (nativeDropListeners.size === 0 && removeNativeDropWindowListener) {
+      removeNativeDropWindowListener();
+      removeNativeDropWindowListener = null;
+    }
+  };
+}
+
+let nativeKeepAwakeLeaseCount = 0;
+let removeKeepAwakeLifecycleListeners: (() => void) | null = null;
+
+/**
+ * PA-350: Acquires a ref-counted keep-awake lease for the native iOS/iPadOS
+ * shell (`setKeepAwake(true)`). Strict no-op in regular browsers. Used only
+ * while a voice session is live or when the user enables Keep Awake on a live
+ * terminal or CI build watch; automatically releases on pagehide/background.
+ */
+export function acquireNativeKeepAwake(): () => void {
+  const bridge = getNativeBridge();
+  if (!bridge || typeof bridge.setKeepAwake !== 'function') return () => {};
+
+  nativeKeepAwakeLeaseCount += 1;
+  if (nativeKeepAwakeLeaseCount === 1) {
+    nativeBridge.setKeepAwake(true);
+    const cleanups: Array<() => void> = [];
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const boundWindow = window;
+      const onPageHide = (): void => {
+        resetNativeKeepAwakeLeases();
+      };
+      boundWindow.addEventListener('pagehide', onPageHide);
+      cleanups.push(() => boundWindow.removeEventListener('pagehide', onPageHide));
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const boundDoc = document;
+      const onVisibility = (): void => {
+        if (nativeKeepAwakeLeaseCount <= 0) return;
+        if (boundDoc.visibilityState === 'visible') {
+          nativeBridge.setKeepAwake(true);
+        } else {
+          nativeBridge.setKeepAwake(false);
+        }
+      };
+      boundDoc.addEventListener('visibilitychange', onVisibility);
+      cleanups.push(() => boundDoc.removeEventListener('visibilitychange', onVisibility));
+    }
+    removeKeepAwakeLifecycleListeners = () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    nativeKeepAwakeLeaseCount = Math.max(0, nativeKeepAwakeLeaseCount - 1);
+    if (nativeKeepAwakeLeaseCount === 0) {
+      removeKeepAwakeLifecycleListeners?.();
+      removeKeepAwakeLifecycleListeners = null;
+      nativeBridge.setKeepAwake(false);
+    }
+  };
+}
+
+/** Releases all active web keep-awake leases (on logout, pagehide, or in tests). */
+export function resetNativeKeepAwakeLeases(): void {
+  removeKeepAwakeLifecycleListeners?.();
+  removeKeepAwakeLifecycleListeners = null;
+  if (nativeKeepAwakeLeaseCount > 0) {
+    nativeBridge.setKeepAwake(false);
+  }
+  nativeKeepAwakeLeaseCount = 0;
+}
 
 export function requestNotesQuickCapture(): void {
   pendingQuickCapture = true;
@@ -1153,9 +2151,115 @@ export function subscribeNotesQuickCapture(listener: () => void): () => void {
   };
 }
 
+/**
+ * PA-353: Requests entering the voice / Gemini Live flow from a native
+ * `pocketagent://voice` deep link (e.g. iOS 18+ Control Center / Lock Screen).
+ * Strict no-op in regular browsers because `installNativeBridgeHandlers` and
+ * `subscribeVoiceAssist` only activate when `isNativeApp()` is true.
+ */
+export function requestVoiceAssist(): void {
+  pendingVoiceAssist = true;
+  for (const listener of [...voiceAssistListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(VOICE_ASSIST_EVENT)));
+  }
+}
+
+export function consumePendingVoiceAssist(): boolean {
+  if (!pendingVoiceAssist) return false;
+  pendingVoiceAssist = false;
+  return true;
+}
+
+export function clearPendingVoiceAssist(): void {
+  pendingVoiceAssist = false;
+  pendingPlannerChatVoiceId = null;
+}
+
+export function subscribeVoiceAssist(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  voiceAssistListeners.add(listener);
+  return () => {
+    voiceAssistListeners.delete(listener);
+  };
+}
+
+export function requestPlannerChatVoiceStart(chatId: string): void {
+  const trimmed = chatId.trim();
+  if (!trimmed) return;
+  pendingPlannerChatVoiceId = trimmed;
+  for (const listener of [...plannerChatVoiceListeners]) {
+    listener(trimmed);
+  }
+}
+
+export function consumePendingPlannerChatVoiceStart(chatId: string): boolean {
+  if (!pendingPlannerChatVoiceId || pendingPlannerChatVoiceId !== chatId) return false;
+  pendingPlannerChatVoiceId = null;
+  return true;
+}
+
+export function subscribePlannerChatVoiceStart(listener: (chatId: string) => void): () => void {
+  if (!isNativeApp()) return () => {};
+  plannerChatVoiceListeners.add(listener);
+  return () => {
+    plannerChatVoiceListeners.delete(listener);
+  };
+}
+
+/**
+ * PA-353: Requests opening today's Daily Note from a native `pocketagent://daily-note`
+ * deep link (e.g. Home Screen widget pinned shortcut). Strict no-op in browsers.
+ */
+export function requestOpenDailyNote(): void {
+  pendingOpenDailyNote = true;
+  for (const listener of [...openDailyNoteListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(OPEN_DAILY_NOTE_EVENT)));
+  }
+}
+
+export function consumePendingOpenDailyNote(): boolean {
+  if (!pendingOpenDailyNote) return false;
+  pendingOpenDailyNote = false;
+  return true;
+}
+
+export function clearPendingOpenDailyNote(): void {
+  pendingOpenDailyNote = false;
+}
+
+export function subscribeOpenDailyNote(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  openDailyNoteListeners.add(listener);
+  return () => {
+    openDailyNoteListeners.delete(listener);
+  };
+}
+
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
+  pendingVoiceAssist = false;
+  voiceAssistListeners.clear();
+  pendingPlannerChatVoiceId = null;
+  plannerChatVoiceListeners.clear();
+  pendingOpenDailyNote = false;
+  openDailyNoteListeners.clear();
+  networkChangeListeners.clear();
+  removeNetworkChangeWindowListener?.();
+  removeNetworkChangeWindowListener = null;
+  terminalZoomListeners.clear();
+  removeTerminalZoomWindowListener?.();
+  removeTerminalZoomWindowListener = null;
+  nativeDropListeners.clear();
+  removeNativeDropWindowListener?.();
+  removeNativeDropWindowListener = null;
+  resetNativeKeepAwakeLeases();
 }
 
 function normalizeSafeHashRoute(raw: string): string | null {
@@ -1186,6 +2290,10 @@ export function installNativeBridgeHandlers(): () => void {
     }
     if (detail.action === 'quick-capture') {
       requestNotesQuickCapture();
+    } else if (detail.action === 'voice') {
+      requestVoiceAssist();
+    } else if (detail.action === 'daily-note') {
+      requestOpenDailyNote();
     }
   });
 

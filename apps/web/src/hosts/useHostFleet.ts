@@ -24,6 +24,11 @@ import {
   subscribeSpotlightResync,
   syncNativeSpotlightItems,
 } from '../agent/spotlight.js';
+import {
+  buildCommandPaletteItems,
+  subscribeCommandPaletteResync,
+  syncNativeCommandPaletteIndex,
+} from '../agent/command-palette.js';
 import { nativeBridge } from '../native-bridge.js';
 import { listLastOpenedNotes } from '../notes/vault-last-note-pref.js';
 import { clientFor } from './HostContext.js';
@@ -264,6 +269,37 @@ export function useHostFleet({
   }, [hosts, slices]);
 
   useEffect(() => subscribeSpotlightResync(() => syncSpotlightRef.current()), []);
+
+  // PA-352: Feed strictly in-memory non-sensitive titles & opaque routes into
+  // the native SwiftUI `⌘K` Command Palette (`syncCommandPaletteIndex`) and
+  // resend on `pocketagent:native-command-palette-resync`. Strict no-op in browsers.
+  const syncCommandPaletteRef = useRef<() => void>(() => {});
+  syncCommandPaletteRef.current = () => {
+    if (!nativeBridge.capabilities.commandPalette || hosts.length === 0) return;
+    const hostEntries = hosts.map((record) => {
+      const hostId = record.endpoint.id;
+      const slice = slices[hostId];
+      return {
+        hostId,
+        label: record.label,
+        projects: slice?.projects ?? null,
+        vaults: slice?.noteVaults ?? null,
+        workspaces: slice?.plannerWorkspaces ?? null,
+        plannerChats: slice?.plannerChats ?? null,
+      };
+    });
+    const items = buildCommandPaletteItems({
+      hosts: hostEntries,
+      recentNotes: listLastOpenedNotes(),
+    });
+    syncNativeCommandPaletteIndex(items);
+  };
+
+  useEffect(() => {
+    syncCommandPaletteRef.current();
+  }, [hosts, slices]);
+
+  useEffect(() => subscribeCommandPaletteResync(() => syncCommandPaletteRef.current()), []);
 
   // Forget slices for hosts that are no longer registered, so removing a host
   // does not leave its chats in memory to reappear if the id is reused.

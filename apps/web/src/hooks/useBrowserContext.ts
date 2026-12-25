@@ -9,6 +9,7 @@ import type {
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
+import { nativeBridge } from '../native-bridge.js';
 
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
 const MAX_LOCAL_QUESTIONS = 20;
@@ -103,6 +104,7 @@ export function useBrowserContext(options: {
   useEffect(() => {
     if (!enabled || !visible) return;
     let cancelled = false;
+    let fatalStopped = false;
     let attempt = 0;
     let controller: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -202,23 +204,31 @@ export function useBrowserContext(options: {
     };
 
     const connect = (): void => {
-      if (cancelled) return;
-      controller = new AbortController();
+      if (cancelled || fatalStopped) return;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      controller?.abort();
+      const ac = new AbortController();
+      controller = ac;
       void api
-        .subscribeBrowserContextEvents(applyEvent, controller.signal)
+        .subscribeBrowserContextEvents(applyEvent, ac.signal)
         .then(() => {
-          if (cancelled) return;
+          if (cancelled || ac.signal.aborted) return;
           scheduleReconnect();
         })
         .catch((err) => {
-          if (cancelled || controller?.signal.aborted) return;
+          if (cancelled || ac.signal.aborted) return;
           if (err instanceof ApiError) {
             if (err.isUnauthorized) {
+              fatalStopped = true;
               onApiErrorRef.current?.(err);
               return;
             }
             if (err.status === 404 || err.status === 403) {
               // Older backend without `/api/browser-context/events` — stop retrying.
+              fatalStopped = true;
               return;
             }
           }
@@ -227,17 +237,28 @@ export function useBrowserContext(options: {
     };
 
     const scheduleReconnect = (): void => {
-      if (cancelled) return;
+      if (cancelled || fatalStopped) return;
+      if (timer !== null) clearTimeout(timer);
       const delay =
         RECONNECT_BACKOFF_MS[Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1)] ?? 15_000;
       attempt += 1;
-      timer = setTimeout(connect, delay);
+      timer = setTimeout(() => {
+        timer = null;
+        connect();
+      }, delay);
     };
+
+    const unsubNetworkChange = nativeBridge.onNetworkChange((detail) => {
+      if (cancelled || fatalStopped || !detail.online) return;
+      attempt = 0;
+      connect();
+    });
 
     connect();
 
     return () => {
       cancelled = true;
+      unsubNetworkChange();
       if (timer !== null) clearTimeout(timer);
       controller?.abort();
     };

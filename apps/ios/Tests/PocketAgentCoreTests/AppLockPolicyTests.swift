@@ -123,6 +123,25 @@ final class AppLockPolicyTests: XCTestCase {
             serverId: "srv-1",
             items: [SpotlightItem(id: "n1", kind: .note, title: "Daily", route: "#/notes/v1/Daily.md")]
         )
+        let quickLookReq = QuickLookRequest(
+            requestId: "ql-1",
+            url: "https://hub.example.com/api/notes/v1/file.pdf",
+            filename: "file.pdf",
+            mimeType: "application/pdf",
+            allowMarkup: true
+        )
+        let paletteReq = CommandPaletteSyncRequest(
+            serverId: "srv-1",
+            items: [CommandPaletteItem(id: "h1", kind: .host, title: "homesrv", route: "#/h/homesrv")]
+        )
+        let offlineNoteReq = OfflineNoteSyncRequest(
+            serverId: "srv-1",
+            vaultId: "v1",
+            path: "notes/intro.md",
+            title: "Intro",
+            markdown: "# Intro",
+            updatedAtMs: 1_735_150_000_000
+        )
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -151,6 +170,13 @@ final class AppLockPolicyTests: XCTestCase {
             (.dismissApprovalBanner, .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-1")), .allow),
             (.syncVoiceState, .syncVoiceState(VoiceStateSyncPayload(active: true, mode: .geminiLive, muted: false, level: 0.4)), .allow),
             (.syncVoiceState, .syncVoiceState(.inactive), .allow),
+            (.showToast, .showToast(NativeToastPayload(kind: .clipboard, message: "Copied from terminal")), .deny),
+            (.setWindowTitle, .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv")), .allow),
+            (.setKeepAwake, .setKeepAwake(true), .deferUntilUnlocked),
+            (.setKeepAwake, .setKeepAwake(false), .allow),
+            (.openQuickLook, .openQuickLook(quickLookReq), .deny),
+            (.syncCommandPaletteIndex, .syncCommandPaletteIndex(paletteReq), .deferUntilUnlocked),
+            (.syncOfflineNote, .syncOfflineNote(offlineNoteReq), .deny),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -184,11 +210,13 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
             case .setSwipeBackEnabled(let enabled):
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
-            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
+            case .setKeepAwake(let active):
+                XCTAssertEqual(entry.expectedWhenLocked, active ? .deferUntilUnlocked : .allow)
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
-            case .showApprovalBanner, .syncSpotlightItems:
+            case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .haptic:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -486,5 +514,120 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertNil(
             AppLockPolicy.resolveRemoteVoiceCommand(.play, isLocked: true, isMuted: true, hasActiveAudioLease: true)
         )
+    }
+
+    func testWindowTitleRedactsToPocketAgentWhenLockedAndOnLogout() {
+        let sensitive = WindowTitlePayload(title: "Notes · Secret Spec", subtitle: "homesrv")
+        XCTAssertEqual(
+            AppLockPolicy.effectiveWindowTitle(sensitive, isLocked: false),
+            sensitive
+        )
+        XCTAssertEqual(
+            AppLockPolicy.effectiveWindowTitle(sensitive, isLocked: true),
+            WindowTitlePayload(title: "PocketAgent", subtitle: nil)
+        )
+
+        var state = WindowTitleStateMachine(isLocked: false, isLoggedOut: false)
+        XCTAssertEqual(state.apply(sensitive), sensitive)
+
+        // Locking immediately resets scene metadata to "PocketAgent" (empty subtitle).
+        XCTAssertEqual(state.setLocked(true), .defaultTitle)
+        // Updating while locked never exposes the title while still locked.
+        let updated = WindowTitlePayload(title: "homesrv · Claude", subtitle: "api")
+        XCTAssertEqual(state.apply(updated), .defaultTitle)
+        // Unlocking restores the latest title when still signed in.
+        XCTAssertEqual(state.setLocked(false), updated)
+
+        // Logout clears stored title permanently (even across lock/unlock cycles).
+        XCTAssertEqual(state.setAuthenticated(false), .defaultTitle)
+        XCTAssertEqual(state.apply(sensitive), .defaultTitle)
+        XCTAssertEqual(state.setLocked(true), .defaultTitle)
+        XCTAssertEqual(state.setLocked(false), .defaultTitle)
+
+        // Fresh sign-in allows titles again.
+        XCTAssertEqual(state.setAuthenticated(true), .defaultTitle)
+        XCTAssertEqual(state.apply(sensitive), sensitive)
+    }
+
+    func testKeepAwakeRefCountsLeasesAndReleasesOnLockBackgroundAndDisconnect() {
+        var state = KeepAwakeState()
+        let sceneA = UUID()
+        let sceneB = UUID()
+
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+
+        // Ref-counted user toggle + two scene web leases.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertEqual(state.activeLeaseCount, 1)
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertTrue(state.setWebLease(true, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 3)
+
+        // Releasing one web lease keeps idle timer disabled while others remain.
+        XCTAssertTrue(state.setWebLease(false, for: sceneA))
+        XCTAssertEqual(state.activeLeaseCount, 2)
+        XCTAssertTrue(state.setUserToggle(false))
+        XCTAssertEqual(state.activeLeaseCount, 1)
+        XCTAssertFalse(state.setWebLease(false, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 0)
+
+        // Locking immediately re-enables idle timer and resets user toggle, while retaining
+        // requested web leases in memory so unlocking re-applies them automatically.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertFalse(state.setLocked(true))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertEqual(state.requestedWebLeaseCount, 1)
+        XCTAssertFalse(state.setUserToggle(true))
+        // Requesting a web lease while locked is deferred (idle timer stays enabled).
+        XCTAssertFalse(state.setWebLease(true, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertEqual(state.requestedWebLeaseCount, 2)
+        // Unlocking re-applies retained web leases while manual user toggle stays reset.
+        XCTAssertTrue(state.setLocked(false))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertTrue(state.shouldDisableIdleTimer)
+        XCTAssertEqual(state.activeLeaseCount, 2)
+
+        // Whole-app backgrounding re-enables idle timer and resets user toggle, while retaining
+        // web leases for app-level foreground restoration.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertFalse(state.setBackgrounded(true))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertTrue(state.setBackgrounded(false))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 2)
+
+        // Offline blip re-enables idle timer immediately and restores automatically when online.
+        XCTAssertFalse(state.setNetworkConnected(false))
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+        XCTAssertFalse(state.setUserToggle(true))
+        XCTAssertTrue(state.setNetworkConnected(true))
+        XCTAssertTrue(state.shouldDisableIdleTimer)
+
+        // Logout clears leases permanently so unlocking or reconnecting does not re-apply them.
+        XCTAssertFalse(state.handleLogout())
+        XCTAssertEqual(state.requestedWebLeaseCount, 0)
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+    }
+
+    func testHeadlessExecutionAndNativeCaptureDeferralUnderAppLock() {
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: false, isLocked: false)))
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: true, isLocked: false)))
+        XCTAssertFalse(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: true, isLocked: true)))
+        XCTAssertFalse(AppLockPolicy.allowsHeadlessExecution(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(isLocked: false))
+
+        let nativeCaptureLink = PocketAgentDeepLink.quickAction(.nativeCapture, hostID: "dev01")
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: nativeCaptureLink, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: nativeCaptureLink, isLocked: false), .allow)
+
+        var buffer = DeferredUnlockBuffer()
+        XCTAssertEqual(buffer.enqueue(.deepLink(nativeCaptureLink), isLocked: true), .deferUntilUnlocked)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(nativeCaptureLink))
     }
 }

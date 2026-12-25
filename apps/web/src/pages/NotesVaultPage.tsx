@@ -46,6 +46,12 @@ import {
   VAULT_SETTINGS_VIRTUAL_PATH,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
+import {
+  describeQuickLookError,
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { ChatStatusDot } from '../components/ChatStatusDot.js';
@@ -112,7 +118,19 @@ import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
 import { useNoteDictation } from '../notes/useNoteDictation.js';
+import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
 import { nativeBridge } from '../native-bridge.js';
+import {
+  classifyNotesNativeDrop,
+  type NotesNativeDropPlan,
+} from '../agent/native-drop.js';
+import {
+  subscribeOfflineNotesResync,
+  syncNativeOfflineNote,
+} from '../notes/offline-cache.js';
 import {
   breakoutDocumentTitle,
   breakoutHostSegment,
@@ -402,6 +420,14 @@ const LazyVaultStudyPanel = lazyWithRetry(
   'VaultStudyPanel',
 );
 
+const LazyNotesQuickCaptureSheet = lazyWithRetry(
+  () =>
+    import('../components/NotesQuickCaptureSheet.js').then((m) => ({
+      default: m.NotesQuickCaptureSheet,
+    })),
+  'NotesQuickCaptureSheet',
+);
+
 type NoteViewMode = 'read' | 'live' | 'source';
 
 interface Props {
@@ -595,6 +621,7 @@ export function NotesVaultPage({
   const [inkPagesPanelOpen, setInkPagesPanelOpen] = useState(isDesktop);
   const [inkNewNotebookMode, setInkNewNotebookMode] = useState<NewNotebookDialogMode | null>(null);
   const [inkStickersModalOpen, setInkStickersModalOpen] = useState(false);
+  const [nativeDropCapture, setNativeDropCapture] = useState<NotesNativeDropPlan | null>(null);
   const [isResizingBreakoutTree, setIsResizingBreakoutTree] = useState(false);
   const isResizingBreakoutTreeRef = useRef(false);
   const [isResizingBreakoutChat, setIsResizingBreakoutChat] = useState(false);
@@ -2718,6 +2745,45 @@ export function NotesVaultPage({
     }
   }, [knowledgeEnabled]);
 
+  // PA-352: Push opened Markdown notes + Knowledge Studio lesson metadata into
+  // the opt-in native iOS/iPadOS OfflineNotesCache (strict no-op in browsers;
+  // native ignores when the opt-in toggle is OFF or App Lock is active).
+  const syncOfflineNoteRef = useRef<() => void>(() => {});
+  syncOfflineNoteRef.current = () => {
+    if (!active || !nativeBridge.capabilities.offlineNotes || !doc) return;
+    if (!isMarkdownPath(doc.path)) return;
+    syncNativeOfflineNote({
+      hostId: hubHostId ?? endpoint.id,
+      vaultId,
+      vaultName: vault?.name ?? null,
+      doc,
+      learningContext: learningNoteContext,
+    });
+  };
+
+  useEffect(() => {
+    syncOfflineNoteRef.current();
+  }, [active, doc, learningNoteContext, vault?.name, vaultId, hubHostId, endpoint.id]);
+
+  useEffect(() => {
+    if (!active) return;
+    return subscribeOfflineNotesResync(() => syncOfflineNoteRef.current());
+  }, [active]);
+
+  // PA-352: Accept iPad Split-View drag-and-drop (`pocketagent:native-drop`) on
+  // Notes — opening Quick Capture pre-filled to clip dropped URLs or stage
+  // dropped images, PDFs, or text. Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!active || !nativeBridge.capabilities.nativeDrop) return;
+    return nativeBridge.onNativeDrop((detail, event) => {
+      if (event.defaultPrevented) return;
+      const plan = classifyNotesNativeDrop(detail);
+      if (!plan) return;
+      event.preventDefault();
+      setNativeDropCapture(plan);
+    });
+  }, [active]);
+
   const loadLearningNoteContext = useCallback(
     async (targetPath: string): Promise<void> => {
       if (!knowledgeEnabled || !targetPath) {
@@ -4233,6 +4299,43 @@ export function NotesVaultPage({
   const resolveVaultDownloadUrl = useCallback(
     (relPath: string, inline?: boolean) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
     [api, vaultId],
+  );
+
+  const handleOpenAttachmentQuickLook = useCallback(
+    (relPath: string, explicitMime?: string | null) => {
+      if (!nativeBridge.capabilities.quickLook) return;
+      const filename = relPath.split('/').pop() ?? relPath;
+      const mimeType = inferQuickLookMimeType(filename, explicitMime);
+      if (!mimeType) return;
+      const url = api.docWorkspaceFileDownloadUrl(vaultId, relPath, true);
+      void nativeBridge
+        .openQuickLook({
+          url,
+          filename,
+          mimeType,
+          allowMarkup: supportsQuickLookMarkup(mimeType),
+        })
+        .then(async (result) => {
+          if (result.status === 'done') {
+            const annotated = quickLookResultToFile(result);
+            if (!annotated) return;
+            try {
+              const saved = await handleUploadPastedImage(annotated);
+              nativeBridge.showToast({
+                kind: 'success',
+                message: `Saved ${saved.name}`,
+              });
+            } catch (err) {
+              onApiError(err);
+              setNoteError(err instanceof ApiError ? err.message : 'Could not save annotated file.');
+            }
+          } else {
+            const msg = describeQuickLookError(result);
+            if (msg) setNoteError(msg);
+          }
+        });
+    },
+    [api, vaultId, handleUploadPastedImage, onApiError],
   );
 
   const handleCreateFolder = async (relPath: string): Promise<void> => {
@@ -6606,6 +6709,26 @@ export function NotesVaultPage({
       virtualLabel: matchedVirtualView?.label ?? null,
     });
   }, [breakout, notePath, vault?.name, matchedVirtualView?.label]);
+
+  // PA-350: Report active note/vault title for iPad Stage Manager / App Switcher
+  // window titles (strict no-op in regular browsers).
+  useEffect(() => {
+    const scopeKey = `notes:${vaultId}`;
+    const label = breakoutDocumentTitle({
+      notePath: notePath ?? null,
+      vaultName: vault?.name ?? null,
+      virtualLabel: matchedVirtualView?.label ?? null,
+    });
+    const subtitle = vault?.name && vault.name !== label ? vault.name : null;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: label,
+      subtitle,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [vaultId, notePath, vault?.name, matchedVirtualView?.label]);
   const canNavigateBack = canGoBack(activeTrail);
   const canNavigateForward = canGoForward(activeTrail);
   const backTargetPath = peekBackPath(activeTrail);
@@ -9347,14 +9470,26 @@ export function NotesVaultPage({
                   alt={notePath}
                   className="notes-attachment-image"
                 />
-                <a
-                  href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
-                  className="notes-btn small"
-                  download
-                >
-                  <Icon name="download" size={14} />
-                  <span>Download</span>
-                </a>
+                <div className="notes-attachment-actions">
+                  {nativeBridge.capabilities.quickLook && inferQuickLookMimeType(notePath) && (
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      onClick={() => handleOpenAttachmentQuickLook(notePath)}
+                    >
+                      <Icon name="eye" size={14} />
+                      <span>Open in Quick Look</span>
+                    </button>
+                  )}
+                  <a
+                    href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
+                    className="notes-btn small"
+                    download
+                  >
+                    <Icon name="download" size={14} />
+                    <span>Download</span>
+                  </a>
+                </div>
               </div>
             ) : attachmentPreview ? (
               <div className="notes-attachment-view">
@@ -9369,14 +9504,35 @@ export function NotesVaultPage({
                 ) : (
                   <p className="project-empty">Preview not available for this file type.</p>
                 )}
-                <a
-                  href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
-                  className="notes-btn small"
-                  download
-                >
-                  <Icon name="download" size={14} />
-                  <span>Download {attachmentPreview.name}</span>
-                </a>
+                <div className="notes-attachment-actions">
+                  {nativeBridge.capabilities.quickLook &&
+                    inferQuickLookMimeType(
+                      attachmentPreview.name || notePath,
+                      attachmentPreview.previewKind === 'pdf' ? 'application/pdf' : null,
+                    ) && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        onClick={() =>
+                          handleOpenAttachmentQuickLook(
+                            notePath,
+                            attachmentPreview.previewKind === 'pdf' ? 'application/pdf' : null,
+                          )
+                        }
+                      >
+                        <Icon name="eye" size={14} />
+                        <span>Open in Quick Look</span>
+                      </button>
+                    )}
+                  <a
+                    href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
+                    className="notes-btn small"
+                    download
+                  >
+                    <Icon name="download" size={14} />
+                    <span>Download {attachmentPreview.name}</span>
+                  </a>
+                </div>
               </div>
             ) : null}
 
@@ -10198,6 +10354,33 @@ export function NotesVaultPage({
             </div>
           </div>
         </div>
+      )}
+
+      {nativeDropCapture && vault && (
+        <Suspense fallback={null}>
+          <LazyNotesQuickCaptureSheet
+            vaults={[vault]}
+            initialVaultId={vaultId}
+            initialTarget={nativeDropCapture.target}
+            initialClipUrl={nativeDropCapture.clipUrl}
+            initialText={nativeDropCapture.text}
+            initialFiles={nativeDropCapture.files}
+            onClose={() => setNativeDropCapture(null)}
+            onCaptured={() => {
+              setNativeDropCapture(null);
+              scheduleTreeRefresh();
+            }}
+            onClipped={() => {
+              setNativeDropCapture(null);
+              scheduleTreeRefresh();
+            }}
+            onOpenNote={(_targetVaultId, targetPath) => {
+              setNativeDropCapture(null);
+              void openNoteDirect(targetPath, { mode: 'permanent' });
+            }}
+            onApiError={onApiError}
+          />
+        </Suspense>
       )}
 
       {confirmDiscardBranch && (

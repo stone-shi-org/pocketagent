@@ -19,6 +19,7 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
+        WatchConnectivityBridge.shared.activate()
         return true
     }
 
@@ -134,6 +135,14 @@ public final class RemotePushManager: ObservableObject {
 
     public var bundleIdentifier: String {
         Bundle.main.bundleIdentifier ?? NativePushConfig.defaultBundleID
+    }
+
+    public var knownServerIDsByURL: [String: String] {
+        state.serverIDsByURL
+    }
+
+    public var pendingUnregisterServerURLs: Set<String> {
+        state.pendingUnregisterURLs()
     }
 
     public var configuredRelayURL: String? {

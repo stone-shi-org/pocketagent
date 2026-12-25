@@ -21,19 +21,22 @@ public struct NativeBottomDockView: View {
     public let onSelectTab: (NativeDockTab) -> Void
     public let onQuickCapture: () -> Void
     public let onOpenServerSwitcher: () -> Void
+    public let onOpenCommandPalette: (() -> Void)?
 
     public init(
         state: NativeDockStateMachine,
         isDarkSurface: Bool = false,
         onSelectTab: @escaping (NativeDockTab) -> Void,
         onQuickCapture: @escaping () -> Void,
-        onOpenServerSwitcher: @escaping () -> Void
+        onOpenServerSwitcher: @escaping () -> Void,
+        onOpenCommandPalette: (() -> Void)? = nil
     ) {
         self.state = state
         self.isDarkSurface = isDarkSurface
         self.onSelectTab = onSelectTab
         self.onQuickCapture = onQuickCapture
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
     }
 
     private var isCompactWidth: Bool {
@@ -51,6 +54,29 @@ public struct NativeBottomDockView: View {
                     .frame(height: 22)
                     .padding(.horizontal, isCompactWidth ? 2 : 4)
                     .opacity(0.35)
+
+                if !isCompactWidth, let onOpenCommandPalette {
+                    Button {
+                        guard !state.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: state.isLocked)
+                        onOpenCommandPalette()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("⌘K")
+                                .font(.caption2.weight(.semibold).monospaced())
+                        }
+                        .foregroundStyle(isDarkSurface ? Color.white.opacity(0.86) : PocketTheme.text.opacity(0.76))
+                        .padding(.horizontal, 8)
+                        .frame(height: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Command palette")
+                    .accessibilityHint("Opens quick search and actions.")
+                    .accessibilityIdentifier("dock.commandPaletteButton")
+                }
 
                 Button {
                     guard !state.isLocked else { return }

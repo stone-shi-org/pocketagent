@@ -9,6 +9,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type MutableRefObject,
 } from 'react';
 import {
   appendNoteContextToPrompt,
@@ -94,6 +95,12 @@ import {
   describeDocumentScanError,
   documentScanResultToFiles,
 } from '../agent/document-scanner.js';
+import {
+  extractNativeDropTexts,
+  extractNativeDropUrls,
+  mergeNativeDropIntoDraft,
+  nativeDropItemsToFiles,
+} from '../agent/native-drop.js';
 import { nativeBridge } from '../native-bridge.js';
 
 export {
@@ -531,6 +538,10 @@ interface Props {
    */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** PA-351: Imperative ref letting chat panes drop annotated Quick Look files into the composer. */
+  attachFilesRef?: MutableRefObject<((files: readonly File[]) => void) | null>;
+  /** PA-352: False when hosted inside a hidden desktop tab so native drops target only the active chat. */
+  active?: boolean;
   /** Live CoderPad.io context summary shown as a read-only chip above the composer. */
   coderpadContext?: CoderPadStatusSummary | null;
   /** Spoken questions detected by the browser extension, shown as one-click chips. */
@@ -871,6 +882,8 @@ export function PromptBox({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  attachFilesRef,
+  active = true,
   coderpadContext = null,
   detectedQuestions,
   onAnswerDetectedQuestion,
@@ -1898,6 +1911,45 @@ export function PromptBox({
   function attach(file: File): void {
     void attachAll([file]);
   }
+
+  const attachAllRef = useRef(attachAll);
+  attachAllRef.current = attachAll;
+  useEffect(() => {
+    if (!attachFilesRef) return;
+    attachFilesRef.current = (files: readonly File[]) => {
+      void attachAllRef.current(files);
+    };
+    return () => {
+      attachFilesRef.current = null;
+    };
+  }, [attachFilesRef]);
+
+  // PA-352: Accept native iPad Split-View drag-and-drop (`pocketagent:native-drop`)
+  // on the active Chat composer — attaching dropped images/PDFs or inserting
+  // dropped URLs/text into the active draft. Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!active || effectiveDisabled || !nativeBridge.capabilities.nativeDrop) return;
+    return nativeBridge.onNativeDrop((detail, event) => {
+      if (event.defaultPrevented) return;
+      const files = nativeDropItemsToFiles(detail.items);
+      const urls = extractNativeDropUrls(detail.items);
+      const texts = extractNativeDropTexts(detail.items);
+
+      let handled = false;
+      if (files.length > 0 && canAttach) {
+        void attachAllRef.current(files);
+        handled = true;
+      }
+      if (urls.length > 0 || texts.length > 0) {
+        setText((prev) => mergeNativeDropIntoDraft(prev, { urls, texts }));
+        handled = true;
+        ref.current?.focus();
+      }
+      if (handled) {
+        event.preventDefault();
+      }
+    });
+  }, [active, effectiveDisabled, canAttach, setText]);
 
   async function handleScanDocument(): Promise<void> {
     if (!canScanDocument || scanningDocument || disabled || isVoiceRecording || isTranscribing) {

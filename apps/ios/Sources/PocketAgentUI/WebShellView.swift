@@ -16,6 +16,7 @@ public struct WebShellView: View {
     public let initialURL: URL?
     @ObservedObject public var shellState: WebShellState
     public let chromeStore: NativeChromeStore?
+    public let toastPresenter: ToastPresenter?
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
@@ -25,6 +26,7 @@ public struct WebShellView: View {
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
+    public var onOpenCommandPalette: (() -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
 
@@ -33,6 +35,7 @@ public struct WebShellView: View {
         initialURL: URL? = nil,
         shellState: WebShellState,
         chromeStore: NativeChromeStore? = nil,
+        toastPresenter: ToastPresenter? = nil,
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
@@ -42,6 +45,7 @@ public struct WebShellView: View {
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
@@ -49,6 +53,7 @@ public struct WebShellView: View {
         self.initialURL = initialURL
         self.shellState = shellState
         self.chromeStore = chromeStore
+        self.toastPresenter = toastPresenter
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
@@ -58,6 +63,7 @@ public struct WebShellView: View {
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -73,6 +79,7 @@ public struct WebShellView: View {
                 initialURL: initialURL,
                 shellState: shellState,
                 chromeStore: chromeStore,
+                toastPresenter: toastPresenter,
                 reloadToken: reloadToken,
                 flushCookiesToken: flushCookiesToken,
                 navigationCommand: navigationCommand,
@@ -82,6 +89,7 @@ public struct WebShellView: View {
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
                 onOpenServerSwitcher: onOpenServerSwitcher,
+                onOpenCommandPalette: onOpenCommandPalette,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow
             )
@@ -106,6 +114,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let initialURL: URL?
     let shellState: WebShellState
     let chromeStore: NativeChromeStore?
+    let toastPresenter: ToastPresenter?
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
@@ -115,6 +124,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
+    let onOpenCommandPalette: (() -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
 
@@ -143,9 +153,11 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         let controller = PocketWebViewController(
             shellState: shellState,
             chromeStore: chromeStore,
+            toastPresenter: toastPresenter,
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
+            onOpenCommandPalette: onOpenCommandPalette,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
@@ -176,6 +188,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
+            onOpenCommandPalette: onOpenCommandPalette,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )

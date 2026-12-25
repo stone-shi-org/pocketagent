@@ -118,6 +118,18 @@ public struct AppGroupPaths: Equatable, Hashable, Sendable {
         rootURL.appendingPathComponent("widget-summary.json", isDirectory: false)
     }
 
+    public var widgetRefreshStateURL: URL {
+        rootURL.appendingPathComponent("widget-refresh-state.json", isDirectory: false)
+    }
+
+    public var appLockStateURL: URL {
+        rootURL.appendingPathComponent("app-lock-state.json", isDirectory: false)
+    }
+
+    public var pendingLaunchURL: URL {
+        rootURL.appendingPathComponent("pending-launch.json", isDirectory: false)
+    }
+
     public var captureHintsURL: URL {
         rootURL.appendingPathComponent("capture-hints.json", isDirectory: false)
     }
@@ -384,6 +396,91 @@ public struct SharedCaptureHintsStore: Sendable {
         let keyed = Dictionary(uniqueKeysWithValues: all.map { ($0.key.uuidString, $0.value) })
         if let data = try? SharedContainerFileIO.makeEncoder().encode(keyed) {
             try? SharedContainerFileIO.writeAtomically(data, to: paths.captureHintsURL)
+        }
+    }
+}
+
+/// Non-secret mirror of App Lock state stored in the shared App Group so extensions
+/// (such as WidgetKit interactive refresh intents) refuse network fetches and never
+/// expose counts while App Lock is enabled and locked.
+public struct SharedAppLockState: Codable, Equatable, Hashable, Sendable {
+    public let isEnabled: Bool
+    public let isLocked: Bool
+    public let updatedAt: Date
+
+    public init(isEnabled: Bool, isLocked: Bool, updatedAt: Date = Date()) {
+        self.isEnabled = isEnabled
+        self.isLocked = isLocked
+        self.updatedAt = updatedAt
+    }
+
+    public var appLockState: AppLockState {
+        AppLockState(isEnabled: isEnabled, isLocked: isLocked)
+    }
+}
+
+public struct SharedAppLockStateStore: Sendable {
+    public let paths: AppGroupPaths
+
+    public init(paths: AppGroupPaths) {
+        self.paths = paths
+    }
+
+    public func load() -> SharedAppLockState? {
+        guard case .success(let state) = loadStrict() else {
+            return nil
+        }
+        return state
+    }
+
+    /// Distinguishes an absent file (`success(nil)`, App Lock not yet enabled/synced)
+    /// from an unreadable or corrupt file (`failure`), allowing callers to fail closed.
+    public func loadStrict() -> Result<SharedAppLockState?, Error> {
+        let url = paths.appLockStateURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .success(nil)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try SharedContainerFileIO.makeDecoder().decode(SharedAppLockState.self, from: data)
+            return .success(decoded)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public func save(_ state: SharedAppLockState) throws {
+        let data = try SharedContainerFileIO.makeEncoder().encode(state)
+        try SharedContainerFileIO.writeAtomically(data, to: paths.appLockStateURL)
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: paths.appLockStateURL)
+    }
+}
+
+/// Cross-process `HeadlessAppLockChecker` reading `SharedAppLockStateStore`.
+/// Fails closed (reports locked) if the persisted state file exists but is corrupt.
+public struct SharedAppLockStateChecker: HeadlessAppLockChecker, Sendable {
+    public let store: SharedAppLockStateStore
+
+    public init(paths: AppGroupPaths) {
+        self.store = SharedAppLockStateStore(paths: paths)
+    }
+
+    public init(store: SharedAppLockStateStore) {
+        self.store = store
+    }
+
+    public func isLockedForHeadlessExecution() -> Bool {
+        switch store.loadStrict() {
+        case .failure:
+            // Fail closed: a corrupt lock-state file must never bypass App Lock.
+            return true
+        case .success(let state?):
+            return !AppLockPolicy.allowsHeadlessExecution(state: state.appLockState)
+        case .success(nil):
+            return false
         }
     }
 }

@@ -18,6 +18,10 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let spotlight: Bool
     public let haptics: Bool
     public let nativeChrome: Bool
+    public let quickLook: Bool
+    public let commandPalette: Bool
+    public let nativeDrop: Bool
+    public let offlineNotes: Bool
 
     public init(
         localNotify: Bool = true,
@@ -29,7 +33,11 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         documentScanner: Bool = false,
         spotlight: Bool = false,
         haptics: Bool = true,
-        nativeChrome: Bool = true
+        nativeChrome: Bool = true,
+        quickLook: Bool = false,
+        commandPalette: Bool = false,
+        nativeDrop: Bool = false,
+        offlineNotes: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -41,6 +49,10 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.spotlight = spotlight
         self.haptics = haptics
         self.nativeChrome = nativeChrome
+        self.quickLook = quickLook
+        self.commandPalette = commandPalette
+        self.nativeDrop = nativeDrop
+        self.offlineNotes = offlineNotes
     }
 }
 
@@ -141,6 +153,12 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case showApprovalBanner
     case dismissApprovalBanner
     case syncVoiceState
+    case showToast
+    case setWindowTitle
+    case setKeepAwake
+    case openQuickLook
+    case syncCommandPaletteIndex
+    case syncOfflineNote
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -163,6 +181,12 @@ public enum BridgeMessage: Equatable, Sendable {
     case showApprovalBanner(ApprovalBannerPayload)
     case dismissApprovalBanner(DismissApprovalBannerPayload)
     case syncVoiceState(VoiceStateSyncPayload)
+    case showToast(NativeToastPayload)
+    case setWindowTitle(WindowTitlePayload)
+    case setKeepAwake(Bool)
+    case openQuickLook(QuickLookRequest)
+    case syncCommandPaletteIndex(CommandPaletteSyncRequest)
+    case syncOfflineNote(OfflineNoteSyncRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -184,6 +208,12 @@ public enum BridgeMessage: Equatable, Sendable {
         case .showApprovalBanner: return .showApprovalBanner
         case .dismissApprovalBanner: return .dismissApprovalBanner
         case .syncVoiceState: return .syncVoiceState
+        case .showToast: return .showToast
+        case .setWindowTitle: return .setWindowTitle
+        case .setKeepAwake: return .setKeepAwake
+        case .openQuickLook: return .openQuickLook
+        case .syncCommandPaletteIndex: return .syncCommandPaletteIndex
+        case .syncOfflineNote: return .syncOfflineNote
         }
     }
 }
@@ -316,6 +346,23 @@ public enum BridgeJSON {
         })();
         """
     }
+
+    /// Static JS function body for `WKWebView.callAsyncJavaScript` when dispatching
+    /// larger payloads (e.g. `pocketagent:native-drop` with base64 attachments).
+    /// Zero untrusted interpolation: `eventName`, `allowedOrigin`, and `payloadJSON`
+    /// arrive as typed JS arguments and are parsed with `JSON.parse` only after
+    /// verifying top-frame and exact `window.location.origin` equality.
+    public static let safeAsyncDispatchScriptBody = """
+    if (typeof window === 'undefined' || window !== window.top || !window.__pocketAgentNative) return false;
+    try {
+      if (!window.location || window.location.origin !== allowedOrigin) return false;
+    } catch (e) {
+      return false;
+    }
+    const detail = JSON.parse(payloadJSON);
+    window.dispatchEvent(new CustomEvent(eventName, { detail, cancelable: true }));
+    return true;
+    """
 
     /// Builds an origin-checked JS snippet that sets or clears
     /// `document.documentElement.dataset.nativeDock` so `html.ios-native`
@@ -693,6 +740,56 @@ public enum BridgeMessageDecoder {
             }
             return .syncVoiceState(try NativeChromeValidator.decodeSyncVoiceState(from: rawDict))
 
+        case .showToast:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .showToast(try NativeToastValidator.decode(from: rawDict))
+
+        case .setWindowTitle:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .setWindowTitle(try WindowTitleValidator.decode(from: rawDict))
+
+        case .setKeepAwake:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "active"])
+            let payload: SetKeepAwakeEnvelope = try decodeTyped(
+                SetKeepAwakeEnvelope.self,
+                from: data,
+                fallbackField: "active"
+            )
+            return .setKeepAwake(payload.active)
+
+        case .openQuickLook:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openQuickLook(
+                try QuickLookRequestValidator.decode(from: rawDict, originGuard: originGuard)
+            )
+
+        case .syncCommandPaletteIndex:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncCommandPaletteIndex(
+                try CommandPaletteRequestValidator.decodeRequest(from: rawDict)
+            )
+
+        case .syncOfflineNote:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncOfflineNote(
+                try OfflineNoteRequestValidator.decode(from: rawDict)
+            )
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -881,4 +978,8 @@ private struct SetSwipeBackEnabledEnvelope: Decodable {
 private struct SetThemeSurfaceEnvelope: Decodable {
     let surface: String
     let backgroundHex: String
+}
+
+private struct SetKeepAwakeEnvelope: Decodable {
+    let active: Bool
 }

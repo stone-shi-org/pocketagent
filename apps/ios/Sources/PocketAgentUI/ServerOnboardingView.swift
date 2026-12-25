@@ -48,6 +48,9 @@ public struct ServerOnboardingView: View {
     @State private var validationError: String?
     @State private var probeState: ProbeState = .idle
     @State private var probeTask: Task<Void, Never>?
+    @State private var suppressNextURLChangeReset = false
+    @State private var lastAutoFilledBonjourName: String?
+    @StateObject private var bonjourBrowser = BonjourBrowser()
 
     private let probeClient = HealthProbeClient()
 
@@ -115,6 +118,10 @@ public struct ServerOnboardingView: View {
                                 .onChange(of: urlInput) { oldValue, newValue in
                                     guard oldValue != newValue else { return }
                                     validationError = nil
+                                    if suppressNextURLChangeReset {
+                                        suppressNextURLChangeReset = false
+                                        return
+                                    }
                                     if probeState != .idle {
                                         probeTask?.cancel()
                                         probeState = .idle
@@ -204,6 +211,10 @@ public struct ServerOnboardingView: View {
                             .stroke(PocketTheme.border, lineWidth: 1)
                     )
 
+                    if !mode.isEditing {
+                        nearbyBonjourSection
+                    }
+
                     if mode.isInitial && !store.profiles.isEmpty {
                         savedProfilesPicker
                     }
@@ -235,7 +246,13 @@ public struct ServerOnboardingView: View {
                 }
             }
         }
+        .onAppear {
+            if !mode.isEditing {
+                bonjourBrowser.start()
+            }
+        }
         .onDisappear {
+            bonjourBrowser.stop()
             probeTask?.cancel()
         }
         .interactiveDismissDisabled(mode.isInitial)
@@ -355,6 +372,119 @@ public struct ServerOnboardingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityIdentifier("onboarding.transportNotice")
+    }
+
+    private var nearbyBonjourSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Nearby on this network")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                if bonjourBrowser.state == .browsing {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 4)
+
+            if !bonjourBrowser.servers.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(bonjourBrowser.servers) { server in
+                        Button {
+                            selectDiscoveredServer(server)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: server.role == .hub ? "network" : "desktopcomputer")
+                                    .font(.subheadline)
+                                    .foregroundStyle(PocketTheme.accent)
+                                    .frame(width: 22)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(server.displayName)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(PocketTheme.text)
+                                            .lineLimit(1)
+                                        if server.role != .unknown {
+                                            Text(server.role == .hub ? "Hub" : "Server")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(PocketTheme.elevated, in: Capsule())
+                                                .foregroundStyle(PocketTheme.textDim)
+                                        }
+                                        if let version = server.version {
+                                            Text("v\(version)")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(PocketTheme.textDim)
+                                        }
+                                    }
+                                    Text(server.urlString)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(PocketTheme.textDim)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.up.left")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PocketTheme.textDim)
+                            }
+                            .padding(12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("onboarding.bonjourRow.\(server.serviceName)")
+
+                        if server.id != bonjourBrowser.servers.last?.id {
+                            Divider().padding(.leading, 44)
+                        }
+                    }
+                }
+                .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(PocketTheme.border, lineWidth: 1)
+                )
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: bonjourBrowser.state == .permissionDenied ? "hand.raised" : "bonjour")
+                        .font(.footnote)
+                        .foregroundStyle(PocketTheme.textDim)
+                    Text(
+                        bonjourBrowser.state == .permissionDenied
+                            ? "Local Network access is disabled in iOS Settings."
+                            : "Searching for PocketAgent servers advertising _pocketagent._tcp…"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(PocketTheme.textDim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(PocketTheme.border, lineWidth: 1)
+                )
+            }
+        }
+        .accessibilityIdentifier("onboarding.bonjourSection")
+    }
+
+    private func selectDiscoveredServer(_ server: BonjourDiscoveredServer) {
+        // Pre-fill URL and probe `/health` without ever auto-connecting or saving;
+        // the user still confirms explicitly via Connect.
+        if urlInput != server.urlString {
+            suppressNextURLChangeReset = true
+            urlInput = server.urlString
+        }
+        let trimmedName = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty || trimmedName == lastAutoFilledBonjourName {
+            nameInput = server.displayName
+            lastAutoFilledBonjourName = server.displayName
+        }
+        runProbe()
     }
 
     private var savedProfilesPicker: some View {

@@ -37,6 +37,8 @@ public final class SharedContainerCoordinator: ObservableObject {
     public let serverSnapshotStore: SharedServerSnapshotStore
     public let queueStore: OfflineCaptureQueueStore
     public let widgetSnapshotStore: WidgetSummarySnapshotStore
+    public let widgetThrottleStore: WidgetRefreshThrottleStore
+    public let pendingLaunchStore: SharedPendingLaunchStore
     public let hintsStore: SharedCaptureHintsStore
 
     @Published public private(set) var pendingCaptureCount: Int = 0
@@ -48,6 +50,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     private let webKitCookies: WebKitSessionCookieProvider
     private let sharedKeychain: SharedSessionKeychain
     private var lastHintsRefresh: [UUID: Date] = [:]
+    private var widgetSummaryGeneration: UInt64 = 0
 
     public init(
         container: ResolvedAppGroupContainer = AppGroupContainerResolver.resolve(),
@@ -58,17 +61,25 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.serverSnapshotStore = SharedServerSnapshotStore(paths: container.paths)
         self.queueStore = OfflineCaptureQueueStore(paths: container.paths)
         self.widgetSnapshotStore = WidgetSummarySnapshotStore(paths: container.paths)
+        self.widgetThrottleStore = WidgetRefreshThrottleStore(paths: container.paths)
+        self.pendingLaunchStore = SharedPendingLaunchStore(paths: container.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
         self.session = session
         self.webKitCookies = WebKitSessionCookieProvider()
         self.sharedKeychain = sharedKeychain
         _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
         _ = queueStore.pruneOrphanedAttachmentFiles()
+        _ = VoiceMemoStagingStore(paths: container.paths).pruneStaleFiles()
+        QuickLookPresenter.pruneStalePreviews()
         refreshPendingCounts()
     }
 
     public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
+        let previousActive = serverSnapshotStore.load()?.activeProfileID
         let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        if previousActive != snapshot.activeProfileID || profiles.isEmpty {
+            widgetSummaryGeneration &+= 1
+        }
         try? serverSnapshotStore.save(snapshot)
         if profiles.isEmpty {
             widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
@@ -87,6 +98,7 @@ public final class SharedContainerCoordinator: ObservableObject {
                 await flushCaptureQueue(for: profile)
             }
         } else {
+            widgetSummaryGeneration &+= 1
             if let origin = profile.origin {
                 sharedKeychain.delete(for: origin)
             }
@@ -96,8 +108,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func syncSessionCookie(for profile: ServerProfile) async {
-        guard AppGroupConfig.isPaidRelease,
-              let url = profile.url,
+        guard let url = profile.url,
               let origin = profile.origin else {
             return
         }
@@ -119,15 +130,22 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func handleServerDeleted(_ profile: ServerProfile) {
+        widgetSummaryGeneration &+= 1
         clearSessionCookie(for: profile)
         queueStore.removeAll(forProfileID: profile.id)
         hintsStore.remove(forProfileID: profile.id)
         lastHintsRefresh.removeValue(forKey: profile.id)
         if widgetSnapshotStore.load()?.profileID == profile.id {
             widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
         }
         refreshPendingCounts()
         reloadWidgets()
+        let remaining = serverSnapshotStore.load()?.profiles.first { $0.id != profile.id }
+        WatchConnectivityBridge.shared.handleServerDeleted(
+            profile,
+            remainingActiveProfile: remaining
+        )
     }
 
     public func refreshPendingCounts() {
@@ -187,17 +205,51 @@ public final class SharedContainerCoordinator: ObservableObject {
         refreshPendingCounts()
     }
 
-    public func refreshWidgetSummary(for profile: ServerProfile?) async {
-        guard let profile else {
-            widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
-            reloadWidgets()
+    public func markWidgetLocked(for profile: ServerProfile?) {
+        widgetSummaryGeneration &+= 1
+        widgetSnapshotStore.saveSafely(WidgetSummaryMapper.locked(profile: profile))
+        reloadWidgets()
+        WatchConnectivityBridge.shared.handleAppLockChanged(
+            isLocked: true,
+            activeProfile: profile
+        )
+    }
+
+    public func refreshWidgetSummary(for profile: ServerProfile?, isLocked: Bool = false) async {
+        if isLocked || AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() {
+            markWidgetLocked(for: profile)
             return
         }
+        guard let profile else {
+            widgetSummaryGeneration &+= 1
+            let unconfigured = WidgetSummaryMapper.unconfigured()
+            widgetSnapshotStore.saveSafely(unconfigured)
+            reloadWidgets()
+            WatchConnectivityBridge.shared.handleSummarySnapshotUpdated(
+                unconfigured,
+                profile: nil,
+                isLocked: false
+            )
+            return
+        }
+        let startGeneration = widgetSummaryGeneration
         let client = WidgetSummaryClient(session: session, cookieProvider: webKitCookies)
         let previous = widgetSnapshotStore.load()
         let snapshot = await client.fetchSummary(for: profile, previous: previous)
+        guard widgetSummaryGeneration == startGeneration,
+              !AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() else {
+            if AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() {
+                markWidgetLocked(for: profile)
+            }
+            return
+        }
         widgetSnapshotStore.saveSafely(snapshot)
         reloadWidgets()
+        WatchConnectivityBridge.shared.handleSummarySnapshotUpdated(
+            snapshot,
+            profile: profile,
+            isLocked: false
+        )
     }
 
     /// Caches only non-secret Hub host `{id, label, isDefault}` and Notes vault `{id, name}`

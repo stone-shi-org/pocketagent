@@ -220,6 +220,171 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - `LiveStatusPillView` (iPad) renders a draggable, collapsible corner glass pill inside Notes and Ink Breakout windows
     whenever `runningAgents > 0` or `pendingApprovals > 0`, opening Agents/Approvals in a second iPad Split View window
     (or jumping in-place when multi-window is unavailable).
+- **Instant reconnect, Bonjour LAN discovery, Stage Manager titles, OSC52 toast, keep-awake & terminal pinch zoom (PA-350, `FreeDev` + `PaidRelease`):**
+  - `NetworkPathState.swift` (Foundation-only `NetworkPathClassifier` + `NetworkPathTransitionTracker`, 250 ms debounce)
+    + `NetworkPathObserver.swift` (`Network.NWPathMonitor`) track `satisfied` ↔ `unsatisfied` and interface/route
+    switches (Wi-Fi ↔ cellular ↔ VPN/Tailscale `utun`, including underlying interface changes beneath `utun`),
+    dispatching `OriginGuard`-checked `pocketagent:network-change` (`{ online, interfaceType, generation }`, deferred
+    while App Lock is active) on recovery or switch. `TerminalConnection` & `ConversationWatchConnection`
+    (`apps/web/src/api/ws-client.ts`) cancel backoff immediately, replace wedged `CONNECTING` sockets, and probe open
+    sockets with `{ type: 'ping' }` (reconnecting with `afterSeq` replay if stale); SSE hooks (`useVaultEvents`,
+    `useBrowserContext`, `subscribePlannerChatEvents`) reset backoff and reconnect immediately (strict no-op in regular
+    browsers).
+  - `BonjourDiscovery.swift` (Foundation-only TXT parser matching `MDNS_TXT_KEYS` + optional `label`/`port` and strict
+    URL normalizer rejecting unsafe schemes/ports/hosts) + `BonjourBrowser.swift` (`NWBrowser` for `_pocketagent._tcp`)
+    run strictly while `ServerOnboardingView` is open (stopping on dismiss) using `NSBonjourServices` and
+    `NSLocalNetworkUsageDescription` declared in both `Info.plist` and `Info-PaidRelease.plist`. Tapping a discovered
+    entry pre-fills the URL/name and probes `GET /health` without ever auto-connecting (`apps/server` already
+    advertises `_pocketagent._tcp` via opt-in `POCKETAGENT_MDNS_ADVERTISE=true`; Hub advertisement is a follow-up).
+  - `ToastPayload.swift` + `ToastOverlayView.swift` handle `showToast({ kind: 'clipboard' | 'info' | 'success', message })`
+    (strict allowlist, 120-scalar cap, denied and cleared while App Lock is active). `handleOsc52ClipboardWrite`
+    (`apps/web/src/terminal/osc52.ts` / `create-terminal.ts`) fires a `light` haptic and shows a transient 1.6 s
+    frosted-glass pill (*"Copied from terminal"*) inside the native shell without ever logging or sending clipboard text.
+  - `WindowTitleSync.swift` (`WindowTitleValidator`, `WindowTitleStateMachine`) + `apps/web/src/agent/window-title.ts`
+    + `App.tsx` wire `setWindowTitle({ title, subtitle? })` (control chars stripped, 80-scalar cap) to per-scene
+    `UIWindowScene.title`/`subtitle`. Allowed as non-UI scene metadata while locked, but strictly redacted to
+    `"PocketAgent"` (empty subtitle) by `WindowTitleStateMachine` and `SceneLockWindowHost` whenever App Lock is active
+    or on logout.
+  - `KeepAwakePolicy.swift` (`KeepAwakeState`) + `KeepAwakeManager.swift` manage `UIApplication.shared.isIdleTimerDisabled`
+    via ref-counted leases from the **Keep Screen Awake** toggle in `ServerSwitcherView` (default off; resets on lock,
+    whole-app background, logout, or active server switch/delete) and per-scene `setKeepAwake(active)` /
+    `acquireNativeKeepAwake()` web leases (live voice sessions, opt-in live terminal or active CI build watch). Observes
+    app-level `UIApplication` background/foreground notifications (not per-scene `scenePhase`) so minimizing/closing
+    one iPad window never disables Keep Awake in another visible window. Always re-enables the idle timer while locked,
+    whole-app backgrounded, or offline while retaining requested web leases in memory (deferring `setKeepAwake(true)`
+    while locked) so unlock / foreground / reconnect restores them automatically; logout, server switch, server delete,
+    per-scene load error, and scene teardown permanently clear affected leases.
+  - `TerminalPinchZoom.swift` (`TerminalPinchQuantizer`) + `PocketWebViewController` (`UIPinchGestureRecognizer`) are
+    active strictly while a PTY terminal is focused or open (disabled on Notes, Ink, Chat, `/code/`, and while locked),
+    emitting discrete 1 pt `pocketagent:terminal-zoom` steps clamped to `9...28` pt with a `selection` haptic detent
+    per step; `TerminalPage.tsx` updates `xterm.js` `fontSize`, triggers `fit.fit()`, and persists via
+    `apps/web/src/agent/terminal-font-pref.ts`.
+- **Zero-load native Quick Capture & voice memos, headless Siri/Shortcuts `AppIntents`, and Quick Look + Apple Pencil Markup (PA-351, `FreeDev` + `PaidRelease`):**
+  - `VoiceMemoStaging.swift` (Foundation-only staging store with path containment, size cap, immediate cleanup, and stale
+    orphan sweep) + `VoiceMemoRecorder.swift` (`AVAudioRecorder` M4A/AAC, live elapsed timer + level meter,
+    `AudioSessionManager` lease) + `NativeQuickCaptureView.swift` provide a zero-load frosted-glass SwiftUI capture sheet
+    launchable from Bottom Dock `+`, offline `ConnectionBannerView`, `OpenNativeQuickCaptureIntent`, or
+    `pocketagent://native-capture` without waiting for `WKWebView`. Reuses `OfflineCaptureQueueStore`, cached host/vault
+    hints (`SharedContainerCoordinator`), and Keychain-mirrored session cookies (`SharedSessionKeychain` stores in
+    app-private Keychain on `FreeDev` with `accessGroup == nil` and in the shared Keychain access group on `PaidRelease`).
+    Supports text/URLs, PhotosPicker, Camera, VisionKit scans, and M4A voice memos across **Notes Clip**, **Daily Note**,
+    **Inbox**, and **Pocket Agent**; uploads directly (with `SameOriginRedirectDelegate`) when online or queues offline
+    with an instant toast + haptic, deleting staged audio/attachment files immediately after confirmed upload, queue
+    handoff, discard, or App Lock.
+  - `HeadlessClient.swift` (Foundation-only) + `HeadlessPocketAgentIntents.swift` add background `AppIntents`
+    (`openAppWhenRun = false`) — `CaptureToPocketAgentIntent`, `CheckPocketAgentStatusIntent`, and `AskPocketAgentIntent`
+    — calling only existing server/Hub endpoints (`GET /api/agents/summary`, `GET /api/hub/agents/summary`,
+    `GET /api/hub/hosts`, `GET /api/notes/vaults`, `POST /api/notes/vaults/:id/{clip,capture}`,
+    `GET /api/planner/workspaces`, `POST /api/planner/chats`, `POST /api/planner/chats/:id/messages`) over `URLSession`
+    with the Keychain session cookie and `SameOriginRedirectDelegate` (refusing cross-origin redirects so cookies are
+    never leaked). All headless intents check `AppLockPolicy.allowsHeadlessExecution(...)` + runtime lock state and
+    refuse with `"Unlock PocketAgent to continue"` when locked or signed out; `AskPocketAgentIntent` never auto-approves
+    tool calls (`permission_request` / `browser_help_request` stops and reports `"Approval needed — open PocketAgent to
+    review."`) and headless intents never run raw shell commands.
+  - `QuickLook.swift` (Core validation/sanitization/temp-dir helpers) + `QuickLookPresenter.swift`
+    (`#if canImport(QuickLook)`, `QLPreviewController`) + `apps/web/src/agent/quick-look.ts` expose
+    `capabilities.quickLook = true` and `openQuickLook({ requestId, url, filename, mimeType, allowMarkup? })` validated
+    with strict key allowlist, `OriginGuard` same-origin enforcement, `FilenameSanitizer`, and MIME allowlist. Downloads
+    the authenticated artifact via `URLSession` (WebView cookies, cross-origin redirect refusal, 20 MiB cap) into an
+    isolated per-preview temporary directory wiped immediately on dismiss/lock/teardown; when `allowMarkup == true` on
+    images/PDFs and the user marks up and taps Done, returns the annotated file in memory (12 MiB raw cap) over
+    `OriginGuard`-checked `pocketagent:native-quicklook-result` (Cancel leaves UI untouched). Wired into Chat
+    (`SentFileChips`, `PlannerChatPane` artifacts, `SessionArtifactsPanel`) and Notes (`NotesVaultPage` image/PDF
+    preview) as a strict no-op in regular browsers.
+- **iPad `⌘K` Command Palette, Split-View drag-and-drop & opt-in Offline Reader (PA-352, `FreeDev` + `PaidRelease`):**
+  - `CommandPalette.swift` (Foundation-only validator, fuzzy matcher, strictly in-memory `CommandPaletteIndexState`) +
+    `CommandPaletteStore.swift` + `CommandPaletteView.swift` render a hardware-composited floating glass modal
+    (`.pocketGlassSurface`, spring animation, full `↑`/`↓`/`⏎`/`⌘⏎`/`Esc` navigation) triggered by `⌘K` (integrated into
+    `HardwareKeyCatalog` as `.openCommandPalette`, falling back to `HardwareKeyCatalog.cmdKFallbackWebPayload` in embedded
+    sheets where the palette is unavailable), iPad bottom dock `⌘K`, or `ServerSwitcherView`. Populated via
+    `syncCommandPaletteIndex({ serverId, items })` (`capabilities.commandPalette = true`, strict allowlist carrying only
+    titles, optional short labels, closed kinds `server|host|session|note|agent|action`, and opaque `#/...` routes —
+    never note bodies, transcripts, or terminal logs; per-item skip, SHA-256 opaque IDs, surrogate-safe 64 KB trimming
+    in TS and `BridgeScript.js`; deferred strictly in memory while locked, hidden while locked, resynced via
+    `pocketagent:native-command-palette-resync`, and wiped immediately on logout/server switch/delete). Routes via
+    `DeepLinkRouter` or opens a new iPad window via `⌘⏎`.
+  - `DropPayload.swift` (Foundation-only `DropPayloadValidator`) + `DropTargetController.swift` (`UIDropInteraction`)
+    accept images (`public.image`, raster allowlist excluding SVG), PDFs (`com.adobe.pdf`), plain text
+    (`public.plain-text`), and HTTP(S) URLs (`public.url`) from Photos, Files, Safari, and Mail (max 5 items, 20 MiB
+    per file / cumulative drop cap, strict filename sanitization, translucent drop-zone overlay denied while locked or
+    off-origin/`/code/`, size-checked before reading into RAM with immediate cleanup of temporary copies). Hands off via
+    `OriginGuard`-checked `callAsyncJavaScript` (`BridgeJSON.safeAsyncDispatchScriptBody`, zero raw string interpolation)
+    as `pocketagent:native-drop` (`capabilities.nativeDrop = true`) to `PromptBox` (attaches files or inserts URL/text)
+    and `NotesVaultPage` (opens lazy `NotesQuickCaptureSheet` in clip or daily-note mode with staged files) as a strict
+    no-op in regular browsers.
+  - `OfflineNotesCache.swift` (Foundation-only `OfflineNotesCache` + `OfflineStudySyncQueue`) + `OfflineNotesStore.swift`
+    + `OfflineReaderView.swift` + `apps/web/src/notes/offline-cache.ts` provide an opt-in offline Markdown reader and
+    Knowledge Studio study checklist behind **Cache Recent Notes Offline** in `ServerSwitcherView` (strictly **OFF** by
+    default with clear privacy disclosure). Scoped per `serverId` (cap 50 notes / 10 MiB LRU) inside app-private
+    Application Support with `.completeFileProtection` and `isExcludedFromBackup = true` (never in the App Group);
+    wiped immediately on logout, server deletion, or toggle-off. `syncOfflineNote` (`capabilities.offlineNotes = true`)
+    accepts strictly Markdown notes & Knowledge Studio lesson metadata (`.md`/`.markdown`, rejecting `.obsidian/`,
+    disallowed fields, and non-Markdown paths; surrogate-safe 56 KB markdown / 64 KB JSON trimming; ignored when toggle
+    is OFF and denied while App Lock is active; resynced via `pocketagent:native-offline-notes-resync`). When offline,
+    `ConnectionBannerView` exposes **Open Offline Reader** (`OfflineReaderView`, dismissed and unreadable while locked);
+    mastery/review updates queue in `OfflineStudySyncQueue` and flush via `PATCH /api/notes/vaults/:id/learning/mastery`
+    (with Hub `/h/<hostId>` prefix, `baseVersion` conflict awareness parking HTTP `409 version_conflict` for explicit
+    user confirmation, and `SameOriginRedirectDelegate`), while appended quick notes queue into `OfflineCaptureQueueStore`.
+- **Interactive Home Screen widgets & iOS 18+ Control Center / Lock Screen controls (PA-353, `PaidRelease`):**
+  - Foundation-only logic lives in `Sources/PocketAgentCore/WidgetInteractivity.swift` (`WidgetPinnedShortcut`,
+    `WidgetStatusConfiguration`, `WidgetDeepLinks`, `WidgetRefreshThrottleState`, `WidgetSummaryRefreshCoordinator`,
+    `SharedPendingLaunchStore`) and `SharedAppLockStateStore` / `SharedAppLockStateChecker` in
+    `AppGroupContainer.swift` (non-secret `app-lock-state.json` mirrored by `AppLockManager`, fail-closed on corrupt
+    files). `FreeDev` and `Package.swift` remain completely unaffected and free of paid entitlements.
+  - `Extensions/WidgetExtension/PocketAgentStatusWidget.swift` upgrades `PocketAgentStatusWidget` (Small & Medium Home
+    Screen + Lock Screen circular/rectangular) to `AppIntentConfiguration` (`PocketAgentStatusWidgetConfigurationIntent`)
+    with iOS 17 `Button(intent: RefreshPocketAgentSummaryIntent())` calling `WidgetSummaryRefreshCoordinator`
+    (`GET /api/agents/summary` or `GET /api/hub/agents/summary` via `URLSessionHeadlessTransport` + `OriginGuard` +
+    `SameOriginRedirectDelegate`, 15 s manual-refresh throttling with backward clock-skew safety, App Lock / signed-out
+    refusal hiding counts behind `.locked`, sanitized error/offline labels, and `WidgetCenter.shared.reloadTimelines`),
+    a Quick Capture action (`pocketagent://native-capture`), and an optional Pinned Shortcut slot restricted to a closed
+    read/open enum (`None` default, `Open Approvals` → `pocketagent://agents`, `Open Daily Note` →
+    `pocketagent://daily-note`, `Open Ink Notebook` → `pocketagent://ink`). Never displays prompts, commands, or note
+    content, and never exposes one-tap Approve/Deny controls.
+  - `Extensions/WidgetExtension/PocketAgentControls.swift` (`#if canImport(WidgetKit) && canImport(AppIntents)`,
+    `@available(iOS 18.0, *)`, registered in `PocketAgentWidgetBundle` while keeping `IPHONEOS_DEPLOYMENT_TARGET: 17.0`)
+    exposes `QuickCaptureControl` (`pocketagent://native-capture`), `VoiceAssistControl` (`pocketagent://voice`), and
+    `AgentsStatusControl` (`pocketagent://agents`) as `ControlWidgetButton`s delegating strictly to `OpenURLIntent`
+    (never executing actions or starting audio inside the extension; `pocketagent://voice` and `pocketagent://daily-note`
+    route through `DeepLinkRouter` → `AppLockPolicy`/`DeferredUnlockBuffer` → `native-bridge.ts`/`App.tsx`/
+    `PlannerChatPane.tsx`, deferred until unlock so the microphone never starts while locked).
+- **Apple Watch companion app, complications, wrist Approve/Deny & voice capture (PA-354, `PaidRelease` only):**
+  - Strictly wired into `PocketAgentPaid` (`PaidRelease`) in `project.yml` as `PocketAgentWatchCore` (compiling only
+    Foundation-only `Sources/PocketAgentCore/WatchCompanion.swift`, so zero networking or Keychain code enters the
+    watch binary), `PocketAgentWatchApp` (`com.shifamily.pocketagent.watchkitapp`, watchOS 10+, pure SwiftUI, zero
+    WebView), and `PocketAgentWatchWidgets` (`com.shifamily.pocketagent.watchkitapp.widgets`, `accessoryCircular` /
+    `accessoryRectangular` / `accessoryInline`). `FreeDev` (`PocketAgent` target/scheme) and `Package.swift`/`xtool`
+    remain completely unaffected and free of paid entitlements (`WatchApp.entitlements` and `WatchWidgets.entitlements`
+    enable only watch-local App Group `group.com.shifamily.pocketagent` in `PaidRelease` for counts-only complication
+    snapshots — zero Keychain access group, zero APNs, zero credentials on the watch).
+  - `Sources/PocketAgentCore/WatchCompanion.swift` implements the strict versioned `WatchConnectivity` wire envelope
+    (`v == 1`, closed `WatchMessageType`, per-type key allowlists, 16 KiB envelope cap, 12-card cap, per-item bad-card
+    skipping, secret/command pattern rejection, surrogate-safe Unicode scalar truncation to 2,000 code points,
+    `WatchComplicationSnapshot` / `WatchComplicationMapper` / `WatchComplicationSnapshotStore`, and `WatchCompanionState`).
+    `Sources/PocketAgentCore/WatchPhoneCoordinator.swift` + `Sources/PocketAgentUI/WatchConnectivityBridge.swift`
+    (guarded `#if PAID_RELEASE && canImport(WatchConnectivity)`, with a zero-overhead no-op stub on `FreeDev`) relay
+    ONLY counts-only summaries, server reachability, opaque server labels, and minimal pending approval cards
+    (`approvalId`, closed `agentKind`, sanitized `hostLabel`, `createdAtEpochSec` — never `sessionId`, `url`, commands,
+    logs, transcripts, file bodies, cookies, or secrets).
+  - **Wrist Approve/Deny:** `WatchStatusView` navigates to `WatchApprovalDetailView` for explicit **Allow** and **Deny**
+    confirmation (watchOS 11+ `handGestureShortcut(.primaryAction)` on **Allow** strictly on the detail confirmation
+    screen; never auto-approves, never times out into Allow, never exposes Allow/Deny on list cards or complications).
+    On iPhone, `WatchPhoneCoordinator.handleApprovalDecision` fails closed when App Lock is locked (via both
+    `AppLockRuntimeTracker` and `SharedAppLockStateChecker`) or signed out, enforces 120 s expiry and bounded nonce
+    replay protection, validates `approvalId` against the authoritative in-memory pending set (rejecting stale/unknown
+    IDs), verifies `serverId` + origin via `NativePushServerMatcher` (matching PA-337 lock-screen actions), and posts to
+    existing `POST [/h/<hostId>]/api/sessions/:id/permissions/:requestId` or
+    `POST [/h/<hostId>]/api/planner/chats/:id/approvals/:approvalId` via `HeadlessHTTPTransport` +
+    `SameOriginRedirectDelegate`.
+  - **Wrist Voice Capture:** `WatchVoiceCaptureView` uses watchOS 10+ native SwiftUI `TextField` dictation to send a
+    bounded, surrogate-safe text note (max 2,000 code points) over `WCSession` to iPhone, where
+    `WatchPhoneCoordinator.handleVoiceCapture` refuses while App Lock is locked or signed out and enqueues into
+    `OfflineCaptureQueueStore` (Daily Note or Inbox, reusing existing cached/live vault hints).
+  - **Wipe & defer-or-resync:** iPhone retains the latest outbound summary in memory and pushes via
+    `WCSession.updateApplicationContext` (plus `sendMessage` when reachable) once activated/reachable, re-checking App
+    Lock before resync. Engaging App Lock, logging out, switching servers, or deleting a server immediately clears
+    iPhone's tracked pending approvals and pushes a neutral/locked/unauthenticated/unconfigured summary (zero counts,
+    empty cards) that clears Watch cards and overwrites the watch complication snapshot.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -233,15 +398,25 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
-  `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
-  `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
-  `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied
-  while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
-  `setThemeSurface`, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
-  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap routing remains deferred
-  until unlock via `PendingIntentRouter`, all native chrome overlays stay hidden while locked, and hardware remote
-  media controls while locked permit only muting/stopping an existing active voice lease — never unmuting).
+  `openQuickLook`, `syncOfflineNote`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
+  `setSwipeBackEnabled(true)`) are denied; `pocketagent://native-capture` is deferred in
+  `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
+  files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
+  refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
+  `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
+  `SpotlightSyncState`), `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`), and
+  `setKeepAwake(true)` (in strictly in-memory `KeepAwakeState`, keeping `isIdleTimerDisabled = false` until unlock) are
+  deferred until unlock (hidden/silent and never indexed/shown/applied while locked, cleared by `dismissApprovalBanner`,
+  `setKeepAwake(false)`, logout, disable, server delete, or server switch; interactive Open/Allow/Deny actions,
+  `CommandPaletteView`, `DropTargetController`, and `OfflineReaderView` are strictly denied/dismissed while locked);
+  non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
+  unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
+  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap
+  routing remains deferred until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while
+  locked, all native chrome/toast overlays stay hidden and `isIdleTimerDisabled` stays `false` while locked, and
+  hardware remote media controls while locked permit only muting/stopping an existing active voice lease — never
+  unmuting).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

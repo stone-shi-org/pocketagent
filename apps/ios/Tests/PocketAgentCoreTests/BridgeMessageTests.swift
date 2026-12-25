@@ -1072,4 +1072,298 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(actionScript.contains(#"new CustomEvent("pocketagent:native-chrome-action""#))
         XCTAssertTrue(actionScript.contains("window.location.origin"))
     }
+
+    func testShowToastSetWindowTitleAndSetKeepAwakeDecodingAndValidation() throws {
+        // showToast: valid kinds
+        for kind in NativeToastKind.allCases {
+            let json = #"{"type":"showToast","kind":""# + kind.rawValue + #"","message":"Copied from terminal"}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard),
+                .showToast(NativeToastPayload(kind: kind, message: "Copied from terminal"))
+            )
+        }
+
+        // showToast: rejects invalid kind, empty/control/oversized message, and extra keys
+        let tooLongToast = String(repeating: "a", count: NativeToastValidator.maxMessageScalars + 1)
+        let badToasts: [(String, BridgeMessageError)] = [
+            (#"{"type":"showToast","kind":"error","message":"Oops"}"#, .invalidField("kind")),
+            (#"{"type":"showToast","kind":"clipboard","message":"   "}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":"line1\nline2"}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":""# + tooLongToast + #""}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":"Copied","clipboardText":"secret"}"#, .disallowedField("clipboardText")),
+        ]
+        for (raw, expected) in badToasts {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // setWindowTitle: valid with and without subtitle, strips control chars and caps length
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setWindowTitle","title":"Notes · ML Wiki","subtitle":"homesrv"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv"))
+        )
+        let noisyTitle = #"{"type":"setWindowTitle","title":"  homesrv\n\t·  Claude  ","subtitle":"  "}"#
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(jsonString: noisyTitle, frame: mainFrame, originGuard: originGuard),
+            .setWindowTitle(WindowTitlePayload(title: "homesrv · Claude", subtitle: nil))
+        )
+        let oversizedTitle = String(repeating: "🚀", count: WindowTitleConstants.maxTitleScalars + 10)
+        let cappedDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"setWindowTitle","title":""# + oversizedTitle + #""}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .setWindowTitle(let payload) = cappedDecoded {
+            XCTAssertEqual(payload.title.unicodeScalars.count, WindowTitleConstants.maxTitleScalars)
+        } else {
+            XCTFail("Expected setWindowTitle")
+        }
+
+        let badTitles: [(String, BridgeMessageError)] = [
+            (#"{"type":"setWindowTitle","title":"   "}"#, .invalidField("title")),
+            (#"{"type":"setWindowTitle","title":42}"#, .invalidField("title")),
+            (#"{"type":"setWindowTitle","title":"OK","subtitle":123}"#, .invalidField("subtitle")),
+            (#"{"type":"setWindowTitle","title":"OK","extra":"nope"}"#, .disallowedField("extra")),
+        ]
+        for (raw, expected) in badTitles {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // setKeepAwake: strict boolean and key allowlist
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setKeepAwake(true)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setKeepAwake(false)
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":"true"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("active"))
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":true,"reason":"test"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("reason"))
+        }
+
+        // Origin-checked Native->Web scripts for network-change and terminal-zoom
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let networkScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:network-change",
+            payload: NetworkChangeEventPayload(online: true, interfaceType: .cellular, generation: 2),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(networkScript.contains(#"new CustomEvent("pocketagent:network-change""#))
+        XCTAssertTrue(networkScript.contains("window.location.origin"))
+        XCTAssertTrue(networkScript.contains(#""interfaceType":"cellular""#))
+
+        let zoomScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:terminal-zoom",
+            payload: TerminalZoomEventPayload(delta: 1),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(zoomScript.contains(#"new CustomEvent("pocketagent:terminal-zoom""#))
+        XCTAssertTrue(zoomScript.contains(#""delta":1"#))
+    }
+
+    func testOpenQuickLookValidationOriginGuardSanitizationAndResultScript() throws {
+        // Valid relative path resolves onto allowedOrigin and sanitizes filename.
+        let relDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_1","url":"/api/planner/chats/c1/artifacts/file?name=shot.png","filename":"folder/shot.png","mimeType":"IMAGE/PNG; charset=binary","allowMarkup":true}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            relDecoded,
+            .openQuickLook(QuickLookRequest(
+                requestId: "ql_1",
+                url: "https://hub.example.com/api/planner/chats/c1/artifacts/file?name=shot.png",
+                filename: "shot.png",
+                mimeType: "image/png",
+                allowMarkup: true
+            ))
+        )
+
+        // Valid absolute same-origin URL with omitted allowMarkup defaults to false.
+        let absDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_2","url":"https://hub.example.com/api/notes/v1/doc.pdf","filename":"../../bad\\doc\u0007.pdf","mimeType":"application/pdf"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            absDecoded,
+            .openQuickLook(QuickLookRequest(
+                requestId: "ql_2",
+                url: "https://hub.example.com/api/notes/v1/doc.pdf",
+                filename: "doc.pdf",
+                mimeType: "application/pdf",
+                allowMarkup: false
+            ))
+        )
+
+        // Oversized filename is bounded while preserving extension and zero separators.
+        let hugeName = String(repeating: "x", count: 260) + ".pdf"
+        let bounded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_3","url":"/api/file","filename":""# + hugeName + #"","mimeType":"application/pdf"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .openQuickLook(let req) = bounded {
+            XCTAssertLessThanOrEqual(req.filename.unicodeScalars.count, QuickLookLimits.maxFilenameLength)
+            XCTAssertTrue(req.filename.hasSuffix(".pdf"))
+            XCTAssertFalse(req.filename.contains("/"))
+            XCTAssertFalse(req.filename.contains("\\"))
+        } else {
+            XCTFail("Expected openQuickLook")
+        }
+
+        // Cross-origin URLs, unsafe schemes, path traversal, disallowed MIME types, and unexpected keys rejected.
+        let badCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"https://evil.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"http://hub.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"https://hub.example.com:8443/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"//evil.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("//evil.example.com/a.pdf")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"file:///etc/passwd","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("file:///etc/passwd")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"javascript:alert(1)","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("javascript:alert(1)")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/../etc/passwd","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("/api/../etc/passwd")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.html","filename":"a.html","mimeType":"text/html"}"#, .invalidField("mimeType")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.bin","filename":"a.bin","mimeType":"application/octet-stream"}"#, .invalidField("mimeType")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"..","mimeType":"application/pdf"}"#, .invalidField("filename")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"   ","mimeType":"application/pdf"}"#, .invalidField("filename")),
+            (#"{"type":"openQuickLook","requestId":"bad id","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .invalidField("requestId")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf","allowMarkup":"yes"}"#, .invalidField("allowMarkup")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf","extra":"nope"}"#, .disallowedField("extra")),
+        ]
+        for (raw, expected) in badCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Native->Web Quick Look result script embeds OriginGuard check and JSON-encoded payload.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let resultScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-quicklook-result",
+            payload: QuickLookResultPayload.doneAnnotated(
+                requestId: "ql_1",
+                filename: "annotated-shot.png",
+                mimeType: "image/png",
+                dataBase64: "iVBORw0KGgo=",
+                byteLength: 8,
+                createdAt: "2026-12-25T12:00:00.000Z"
+            ),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(resultScript.contains(#"new CustomEvent("pocketagent:native-quicklook-result""#))
+        XCTAssertTrue(resultScript.contains("window.location.origin"))
+        XCTAssertTrue(resultScript.contains(#""annotated":true"#))
+    }
+
+    func testSyncCommandPaletteIndexAndSyncOfflineNoteDecodingAndValidation() throws {
+        // Valid syncCommandPaletteIndex with mixed valid + skipped invalid item.
+        let paletteJSON = ##"{"type":"syncCommandPaletteIndex","serverId":"srv-01","items":[{"id":"host:1","kind":"host","title":"Home Lab","subtitle":"Online","route":"#/h/homelab"},{"id":"bad","kind":"note","title":"Secret pah_0123456789abcd","route":"#/notes/v1/x.md"},{"id":"note:2","kind":"note","title":"Study Guide 📚","route":"#/notes/v1/study.md"}]}"##
+        let decodedPalette = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: paletteJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedPalette,
+            .syncCommandPaletteIndex(CommandPaletteSyncRequest(
+                serverId: "srv-01",
+                items: [
+                    CommandPaletteItem(id: "host:1", kind: .host, title: "Home Lab", subtitle: "Online", route: "#/h/homelab"),
+                    CommandPaletteItem(id: "note:2", kind: .note, title: "Study Guide 📚", route: "#/notes/v1/study.md"),
+                ]
+            ))
+        )
+
+        // Disallowed sensitive keys rejected on syncCommandPaletteIndex.
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: ##"{"type":"syncCommandPaletteIndex","serverId":"srv-01","items":[{"id":"n1","kind":"note","title":"Safe","route":"#/notes/v1/a.md","body":"secret body"}]}"##,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("body"))
+        }
+
+        // Valid syncOfflineNote with Knowledge Studio metadata.
+        let offlineJSON = ##"{"type":"syncOfflineNote","serverId":"srv-01","hostId":"dev01","vaultId":"v1","vaultName":"ML Wiki","path":"curriculum/01-intro.md","title":"Intro Lesson 🎓","markdown":"# Intro\n- [ ] Check gradient","version":"abcdef0123456789","mastery":3,"lastReviewed":"2026-12-24","nextReview":"2026-12-31","track":"01-foundations","trackTitle":"Foundations","updatedAt":1735150000000}"##
+        let decodedOffline = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: offlineJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedOffline,
+            .syncOfflineNote(OfflineNoteSyncRequest(
+                serverId: "srv-01",
+                hostId: "dev01",
+                vaultId: "v1",
+                vaultName: "ML Wiki",
+                path: "curriculum/01-intro.md",
+                title: "Intro Lesson 🎓",
+                markdown: "# Intro\n- [ ] Check gradient",
+                version: "abcdef0123456789",
+                mastery: 3,
+                lastReviewed: "2026-12-24",
+                nextReview: "2026-12-31",
+                track: "01-foundations",
+                trackTitle: "Foundations",
+                updatedAtMs: 1_735_150_000_000,
+                truncated: false
+            ))
+        )
+
+        // Disallowed extra keys and non-markdown paths rejected on syncOfflineNote.
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"syncOfflineNote","serverId":"srv-01","vaultId":"v1","path":"a.md","title":"A","markdown":"hi","updatedAt":1735150000000,"terminalOutput":"ls -la"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("terminalOutput"))
+        }
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"syncOfflineNote","serverId":"srv-01","vaultId":"v1","path":".obsidian/workspace.md","title":"A","markdown":"hi","updatedAt":1735150000000}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("path"))
+        }
+    }
 }

@@ -1,15 +1,135 @@
 #if canImport(WidgetKit)
+#if canImport(AppIntents)
+import AppIntents
+#endif
 import Foundation
 import PocketAgentCore
 import SwiftUI
 import WidgetKit
 
+// MARK: - Widget Configuration & Interactive Refresh Intents (iOS 17+)
+
+#if canImport(AppIntents)
+/// Strict closed allowlist of safe read/open shortcuts that a user may pin to
+/// `PocketAgentStatusWidget`. Never includes Approve/Deny or destructive actions.
+enum WidgetPinnedShortcutAppEnum: String, AppEnum, Sendable {
+    case none
+    case openApprovals
+    case openDailyNote
+    case openInkNotebook
+
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Pinned Shortcut")
+
+    static let caseDisplayRepresentations: [WidgetPinnedShortcutAppEnum: DisplayRepresentation] = [
+        .none: DisplayRepresentation(title: "None"),
+        .openApprovals: DisplayRepresentation(
+            title: "Open Approvals",
+            image: .init(systemName: "checkmark.shield")
+        ),
+        .openDailyNote: DisplayRepresentation(
+            title: "Open Daily Note",
+            image: .init(systemName: "calendar")
+        ),
+        .openInkNotebook: DisplayRepresentation(
+            title: "Open Ink Notebook",
+            image: .init(systemName: "pencil.tip.crop.circle")
+        ),
+    ]
+
+    var coreValue: WidgetPinnedShortcut {
+        switch self {
+        case .none: return .none
+        case .openApprovals: return .openApprovals
+        case .openDailyNote: return .openDailyNote
+        case .openInkNotebook: return .openInkNotebook
+        }
+    }
+
+    init(coreValue: WidgetPinnedShortcut) {
+        switch coreValue {
+        case .none: self = .none
+        case .openApprovals: self = .openApprovals
+        case .openDailyNote: self = .openDailyNote
+        case .openInkNotebook: self = .openInkNotebook
+        }
+    }
+}
+
+/// iOS 17 `WidgetConfigurationIntent` letting the user optionally pin ONE safe
+/// read/open shortcut (Open Approvals, Open Daily Note, or Open Ink Notebook).
+struct PocketAgentStatusWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static let title: LocalizedStringResource = "PocketAgent Status"
+    static let description = IntentDescription(
+        "Configure an optional pinned shortcut for the PocketAgent Status widget."
+    )
+
+    @Parameter(title: "Pinned Shortcut", default: WidgetPinnedShortcutAppEnum.none)
+    var pinnedShortcut: WidgetPinnedShortcutAppEnum
+
+    init() {
+        self.pinnedShortcut = .none
+    }
+
+    init(pinnedShortcut: WidgetPinnedShortcutAppEnum) {
+        self.pinnedShortcut = pinnedShortcut
+    }
+
+    var coreConfiguration: WidgetStatusConfiguration {
+        WidgetStatusConfiguration(pinnedShortcut: pinnedShortcut.coreValue)
+    }
+}
+
+/// Interactive iOS 17 `Button(intent:)` action triggering an authenticated
+/// counts-only refresh (`GET /api/agents/summary` or `GET /api/hub/agents/summary`)
+/// with manual-refresh throttling, App Lock refusal, and cross-origin redirect refusal.
+struct RefreshPocketAgentSummaryIntent: AppIntent {
+    static let title: LocalizedStringResource = "Refresh PocketAgent Status"
+    static let description = IntentDescription(
+        "Refreshes counts-only agent and approval status from your active PocketAgent server."
+    )
+    static let openAppWhenRun: Bool = false
+    static let isDiscoverable: Bool = false
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        let container = AppGroupContainerResolver.resolve()
+        let coordinator = WidgetSummaryRefreshCoordinator(
+            paths: container.paths,
+            cookieProvider: SharedSessionKeychain.shared
+        )
+        let outcome = await coordinator.refreshManual()
+        if outcome.shouldReloadTimelines {
+            WidgetCenter.shared.reloadTimelines(ofKind: PocketAgentStatusWidget.kind)
+        }
+        return .result()
+    }
+}
+#endif
+
+// MARK: - Timeline Entry & Provider
+
 struct PocketAgentStatusEntry: TimelineEntry, Sendable {
     let date: Date
     let snapshot: WidgetSummarySnapshot
+    let configuration: WidgetStatusConfiguration
+
+    init(
+        date: Date,
+        snapshot: WidgetSummarySnapshot,
+        configuration: WidgetStatusConfiguration = WidgetStatusConfiguration()
+    ) {
+        self.date = date
+        self.snapshot = snapshot
+        self.configuration = configuration
+    }
 }
 
-struct PocketAgentSummaryProvider: TimelineProvider {
+#if canImport(AppIntents)
+struct PocketAgentSummaryProvider: AppIntentTimelineProvider {
+    typealias Entry = PocketAgentStatusEntry
+    typealias Intent = PocketAgentStatusWidgetConfigurationIntent
+
     private let container: ResolvedAppGroupContainer
     private let keychain: SharedSessionKeychain
 
@@ -22,58 +142,108 @@ struct PocketAgentSummaryProvider: TimelineProvider {
     }
 
     func placeholder(in context: Context) -> PocketAgentStatusEntry {
-        PocketAgentStatusEntry(date: Date(), snapshot: WidgetSummaryMapper.placeholder())
+        PocketAgentStatusEntry(
+            date: Date(),
+            snapshot: WidgetSummaryMapper.placeholder(),
+            configuration: WidgetStatusConfiguration()
+        )
     }
 
-    func getSnapshot(in context: Context, completion: @escaping @Sendable (PocketAgentStatusEntry) -> Void) {
+    func snapshot(
+        for configuration: PocketAgentStatusWidgetConfigurationIntent,
+        in context: Context
+    ) async -> PocketAgentStatusEntry {
         let now = Date()
+        let config = configuration.coreConfiguration
         if context.isPreview {
-            completion(PocketAgentStatusEntry(date: now, snapshot: WidgetSummaryMapper.placeholder(at: now)))
-            return
+            return PocketAgentStatusEntry(
+                date: now,
+                snapshot: WidgetSummaryMapper.placeholder(at: now),
+                configuration: config
+            )
+        }
+        let lockChecker = SharedAppLockStateChecker(paths: container.paths)
+        let serverStore = SharedServerSnapshotStore(paths: container.paths)
+        if lockChecker.isLockedForHeadlessExecution() {
+            return PocketAgentStatusEntry(
+                date: now,
+                snapshot: WidgetSummaryMapper.locked(profile: serverStore.load()?.activeProfile, fetchedAt: now),
+                configuration: config
+            )
         }
         let store = WidgetSummarySnapshotStore(paths: container.paths)
         let cached = store.load() ?? WidgetSummaryMapper.unconfigured(at: now)
-        completion(PocketAgentStatusEntry(date: now, snapshot: cached))
+        return PocketAgentStatusEntry(date: now, snapshot: cached, configuration: config)
     }
 
-    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<PocketAgentStatusEntry>) -> Void) {
-        let paths = container.paths
-        let keychain = self.keychain
-        Task {
-            let now = Date()
-            let serverStore = SharedServerSnapshotStore(paths: paths)
-            let snapshotStore = WidgetSummarySnapshotStore(paths: paths)
-            let previous = snapshotStore.load()
-
-            let snapshot: WidgetSummarySnapshot
-            if let profile = serverStore.load()?.activeProfile {
-                let client = WidgetSummaryClient(cookieProvider: keychain)
-                let fetched = await client.fetchSummary(for: profile, previous: previous, now: now)
-                try? snapshotStore.save(fetched)
-                snapshot = fetched
-            } else {
-                snapshot = WidgetSummaryMapper.unconfigured(at: now)
-            }
-
-            let entry = PocketAgentStatusEntry(date: now, snapshot: snapshot)
-            let nextRefresh = WidgetSummaryMapper.nextRefreshDate(for: snapshot, now: now)
-            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
-        }
+    func timeline(
+        for configuration: PocketAgentStatusWidgetConfigurationIntent,
+        in context: Context
+    ) async -> Timeline<PocketAgentStatusEntry> {
+        let now = Date()
+        let coordinator = WidgetSummaryRefreshCoordinator(
+            paths: container.paths,
+            cookieProvider: keychain
+        )
+        let snapshot = await coordinator.refreshForTimeline(now: now)
+        let entry = PocketAgentStatusEntry(
+            date: now,
+            snapshot: snapshot,
+            configuration: configuration.coreConfiguration
+        )
+        let nextRefresh = WidgetSummaryMapper.nextRefreshDate(for: snapshot, now: now)
+        return Timeline(entries: [entry], policy: .after(nextRefresh))
     }
 }
+#endif
+
+// MARK: - Widget Definition
 
 struct PocketAgentStatusWidget: Widget {
-    static let kind = "com.shifamily.pocketagent.status"
+    nonisolated static let kind = "com.shifamily.pocketagent.status"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: Self.kind, provider: PocketAgentSummaryProvider()) { entry in
+        #if canImport(AppIntents)
+        AppIntentConfiguration(
+            kind: Self.kind,
+            intent: PocketAgentStatusWidgetConfigurationIntent.self,
+            provider: PocketAgentSummaryProvider()
+        ) { entry in
+            PocketAgentStatusWidgetView(entry: entry)
+        }
+        .configurationDisplayName("PocketAgent Status")
+        .description("Live counts-only approvals and active agents with one-tap Refresh, Quick Capture, and an optional pinned shortcut.")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular])
+        #else
+        StaticConfiguration(kind: Self.kind, provider: FallbackSummaryProvider()) { entry in
             PocketAgentStatusWidgetView(entry: entry)
         }
         .configurationDisplayName("PocketAgent Status")
         .description("Pending approvals, active coding and Pocket agents, and server reachability.")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular])
+        #endif
     }
 }
+
+#if !canImport(AppIntents)
+private struct FallbackSummaryProvider: TimelineProvider {
+    func placeholder(in context: Context) -> PocketAgentStatusEntry {
+        PocketAgentStatusEntry(date: Date(), snapshot: WidgetSummaryMapper.placeholder())
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (PocketAgentStatusEntry) -> Void) {
+        completion(PocketAgentStatusEntry(date: Date(), snapshot: WidgetSummaryMapper.placeholder()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<PocketAgentStatusEntry>) -> Void) {
+        let now = Date()
+        let entry = PocketAgentStatusEntry(date: now, snapshot: WidgetSummaryMapper.unconfigured(at: now))
+        completion(Timeline(entries: [entry], policy: .after(now.addingTimeInterval(1800))))
+    }
+}
+#endif
+
+// MARK: - Widget Presentation Views (counts & reachability only; NEVER approve/deny buttons)
 
 private struct PocketAgentStatusWidgetView: View {
     @Environment(\.widgetFamily) private var family
@@ -88,14 +258,38 @@ private struct PocketAgentStatusWidgetView: View {
     private let elevated = Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0)
 
     private var snapshot: WidgetSummarySnapshot { entry.snapshot }
+    private var pinnedShortcut: WidgetPinnedShortcut { entry.configuration.pinnedShortcut }
+
+    private var isRestrictedState: Bool {
+        switch snapshot.reachability {
+        case .locked, .unauthenticated, .unconfigured:
+            return true
+        case .online, .degraded, .offline:
+            return false
+        }
+    }
 
     private var statusColor: Color {
         switch snapshot.reachability {
         case .online: return ok
         case .degraded: return warn
         case .offline: return danger
-        case .unauthenticated, .unconfigured: return dim
+        case .unauthenticated, .unconfigured, .locked: return dim
         }
+    }
+
+    private var statusCaption: String {
+        if snapshot.reachability == .offline, let err = snapshot.lastErrorMessage, !err.isEmpty {
+            return err
+        }
+        return snapshot.reachability.shortLabel
+    }
+
+    private var defaultTapURL: URL {
+        if !isRestrictedState, let pinnedURL = pinnedShortcut.deepLinkURL {
+            return pinnedURL
+        }
+        return WidgetDeepLinks.agentsURL()
     }
 
     var body: some View {
@@ -111,7 +305,7 @@ private struct PocketAgentStatusWidgetView: View {
                 smallView
             }
         }
-        .widgetURL(WidgetSummaryMapper.approvalsURL())
+        .widgetURL(defaultTapURL)
         .containerBackground(for: .widget) {
             if family == .systemSmall || family == .systemMedium {
                 Color.white
@@ -121,12 +315,17 @@ private struct PocketAgentStatusWidgetView: View {
         }
     }
 
+    // MARK: Lock Screen Accessory Families
+
     private var circularView: some View {
         ZStack {
             AccessoryWidgetBackground()
             VStack(spacing: 1) {
-                if snapshot.reachability == .offline || snapshot.reachability == .unauthenticated || snapshot.reachability == .unconfigured {
-                    Image(systemName: snapshot.reachability == .offline ? "wifi.slash" : "lock")
+                if snapshot.reachability == .offline {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 16, weight: .semibold))
+                } else if isRestrictedState {
+                    Image(systemName: snapshot.reachability == .locked ? "lock.fill" : "lock")
                         .font(.system(size: 16, weight: .semibold))
                 } else {
                     Text("\(snapshot.pendingApprovals > 0 ? snapshot.pendingApprovals : snapshot.activeAgents)")
@@ -149,7 +348,10 @@ private struct PocketAgentStatusWidgetView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            if snapshot.reachability == .unconfigured {
+            if snapshot.reachability == .locked {
+                Text("Unlock PocketAgent")
+                    .font(.caption2)
+            } else if snapshot.reachability == .unconfigured {
                 Text("Open app to connect")
                     .font(.caption2)
             } else if snapshot.reachability == .unauthenticated {
@@ -159,7 +361,12 @@ private struct PocketAgentStatusWidgetView: View {
                 Text("\(snapshot.pendingApprovals) waiting · \(snapshot.activeAgents) active")
                     .font(.caption2.weight(.medium))
                     .monospacedDigit()
-                if snapshot.serverKind == .hub && snapshot.totalHosts > 0 {
+                if snapshot.reachability == .offline, let err = snapshot.lastErrorMessage {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if snapshot.serverKind == .hub && snapshot.totalHosts > 0 {
                     Text("\(snapshot.onlineHosts)/\(snapshot.totalHosts) hosts online")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -168,8 +375,10 @@ private struct PocketAgentStatusWidgetView: View {
         }
     }
 
+    // MARK: Home Screen Small (Interactive)
+
     private var smallView: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor)
@@ -178,19 +387,16 @@ private struct PocketAgentStatusWidgetView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(ink)
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: 2)
+                compactRefreshButton
             }
 
-            if snapshot.reachability == .unconfigured || snapshot.reachability == .unauthenticated {
-                Spacer()
-                Text(snapshot.reachability == .unconfigured ? "Connect a server" : "Sign in required")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ink)
-                Text("Tap to open PocketAgent")
-                    .font(.caption2)
-                    .foregroundStyle(dim)
+            if isRestrictedState {
+                Spacer(minLength: 2)
+                restrictedSummaryBlock(compact: true)
+                Spacer(minLength: 2)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     metricRow(
                         label: "Approvals",
                         value: snapshot.pendingApprovals,
@@ -203,22 +409,31 @@ private struct PocketAgentStatusWidgetView: View {
                     )
                 }
                 Spacer(minLength: 0)
-                HStack {
-                    Text(snapshot.reachability.shortLabel)
+            }
+
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(statusCaption)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(statusColor)
-                    Spacer()
-                    Text(snapshot.fetchedAt, style: .time)
-                        .font(.caption2)
-                        .foregroundStyle(dim)
+                        .lineLimit(1)
+                    if !isRestrictedState {
+                        Text(snapshot.fetchedAt, style: .time)
+                            .font(.system(size: 9))
+                            .foregroundStyle(dim)
+                    }
                 }
+                Spacer(minLength: 2)
+                smallQuickActionButtons
             }
         }
         .padding(2)
     }
 
+    // MARK: Home Screen Medium (Interactive)
+
     private var mediumView: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor)
@@ -227,61 +442,252 @@ private struct PocketAgentStatusWidgetView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ink)
                     .lineLimit(1)
-                Text("· \(snapshot.reachability.shortLabel)")
+                Text("· \(statusCaption)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(statusColor)
-                Spacer()
-                if snapshot.serverKind == .hub && snapshot.totalHosts > 0 {
-                    Text("\(snapshot.onlineHosts)/\(snapshot.totalHosts) hosts")
-                        .font(.caption2)
-                        .foregroundStyle(dim)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !isRestrictedState {
+                    if snapshot.serverKind == .hub && snapshot.totalHosts > 0 {
+                        Text("\(snapshot.onlineHosts)/\(snapshot.totalHosts)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(dim)
+                    } else {
+                        Text(snapshot.fetchedAt, style: .time)
+                            .font(.caption2)
+                            .foregroundStyle(dim)
+                    }
                 }
+                mediumRefreshButton
             }
 
-            HStack(spacing: 10) {
-                Link(destination: WidgetSummaryMapper.approvalsURL()) {
-                    statTile(
-                        title: "Approvals",
-                        value: snapshot.pendingApprovals,
-                        subtitle: snapshot.pendingApprovals == 1 ? "Needs you" : "Waiting",
-                        tint: snapshot.pendingApprovals > 0 ? warn : ink
-                    )
-                }
-                Link(destination: WidgetSummaryMapper.approvalsURL()) {
-                    statTile(
-                        title: "Active",
-                        value: snapshot.activeAgents,
-                        subtitle: "\(snapshot.activeCodingAgents) code · \(snapshot.activePocketAgents) agent",
-                        tint: snapshot.activeAgents > 0 ? accent : ink
-                    )
-                }
-                Link(destination: WidgetSummaryMapper.quickCaptureURL()) {
-                    VStack(spacing: 6) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(accent)
-                        Text("Capture")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(ink)
+            HStack(spacing: 8) {
+                if isRestrictedState {
+                    Link(destination: WidgetDeepLinks.agentsURL()) {
+                        restrictedSummaryBlock(compact: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .frame(maxWidth: 74, maxHeight: .infinity)
-                    .background(elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    Link(destination: WidgetDeepLinks.agentsURL()) {
+                        statTile(
+                            title: "Approvals",
+                            value: snapshot.pendingApprovals,
+                            subtitle: snapshot.pendingApprovals == 1 ? "Needs you" : "Waiting",
+                            tint: snapshot.pendingApprovals > 0 ? warn : ink
+                        )
+                    }
+                    Link(destination: WidgetDeepLinks.agentsURL()) {
+                        statTile(
+                            title: "Active",
+                            value: snapshot.activeAgents,
+                            subtitle: "\(snapshot.activeCodingAgents) code · \(snapshot.activePocketAgents) agent",
+                            tint: snapshot.activeAgents > 0 ? accent : ink
+                        )
+                    }
                 }
+
+                mediumActionColumn
             }
         }
         .padding(2)
     }
 
+    // MARK: Interactive Buttons & Action Tiles
+
+    @ViewBuilder
+    private var compactRefreshButton: some View {
+        #if canImport(AppIntents)
+        Button(intent: RefreshPocketAgentSummaryIntent()) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(width: 24, height: 24)
+                .background(elevated, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Refresh PocketAgent status")
+        #endif
+    }
+
+    @ViewBuilder
+    private var mediumRefreshButton: some View {
+        #if canImport(AppIntents)
+        Button(intent: RefreshPocketAgentSummaryIntent()) {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Refresh")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(elevated, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Refresh PocketAgent status")
+        #endif
+    }
+
+    @ViewBuilder
+    private var smallQuickActionButtons: some View {
+        #if canImport(AppIntents)
+        if #available(iOS 18.0, *) {
+            HStack(spacing: 4) {
+                if pinnedShortcut.isActionable {
+                    Button(
+                        intent: OpenPinnedShortcutControlIntent(
+                            shortcut: WidgetPinnedShortcutAppEnum(coreValue: pinnedShortcut)
+                        )
+                    ) {
+                        Image(systemName: pinnedShortcut.systemImage)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ink)
+                            .frame(width: 26, height: 24)
+                            .background(elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(pinnedShortcut.displayTitle)
+                }
+
+                Button(intent: OpenQuickCaptureControlIntent()) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .frame(width: 26, height: 24)
+                        .background(elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Quick Capture")
+            }
+        } else if pinnedShortcut.isActionable {
+            HStack(spacing: 3) {
+                Image(systemName: pinnedShortcut.systemImage)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(pinnedShortcut.shortTitle)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(ink)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(elevated, in: Capsule())
+        } else {
+            EmptyView()
+        }
+        #else
+        EmptyView()
+        #endif
+    }
+
+    @ViewBuilder
+    private var mediumActionColumn: some View {
+        if pinnedShortcut.isActionable, let pinnedURL = pinnedShortcut.deepLinkURL {
+            VStack(spacing: 6) {
+                Link(destination: WidgetDeepLinks.nativeCaptureURL()) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                        Text("Capture")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ink)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 6)
+                    .background(elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                Link(destination: pinnedURL) {
+                    HStack(spacing: 4) {
+                        Image(systemName: pinnedShortcut.systemImage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ink)
+                        Text(pinnedShortcut.shortTitle)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ink)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 6)
+                    .background(elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .frame(width: 92)
+        } else {
+            Link(destination: WidgetDeepLinks.nativeCaptureURL()) {
+                VStack(spacing: 6) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(accent)
+                    Text("Capture")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ink)
+                }
+                .frame(maxWidth: 78, maxHeight: .infinity)
+                .background(elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+    }
+
+    private func restrictedSummaryBlock(compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+            HStack(spacing: 5) {
+                Image(systemName: snapshot.reachability == .locked ? "lock.fill" : "person.crop.circle.badge.exclamationmark")
+                    .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(dim)
+                Text(restrictedHeadline)
+                    .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(ink)
+                    .lineLimit(1)
+            }
+            Text(restrictedSubtitle)
+                .font(.caption2)
+                .foregroundStyle(dim)
+                .lineLimit(2)
+        }
+    }
+
+    private var restrictedHeadline: String {
+        switch snapshot.reachability {
+        case .locked:
+            return "PocketAgent Locked"
+        case .unconfigured:
+            return "Connect a server"
+        case .unauthenticated:
+            return "Sign in required"
+        case .online, .degraded, .offline:
+            return snapshot.serverName
+        }
+    }
+
+    private var restrictedSubtitle: String {
+        switch snapshot.reachability {
+        case .locked:
+            return "Unlock PocketAgent to view live status."
+        case .unconfigured:
+            return "Tap to set up your PocketAgent server."
+        case .unauthenticated:
+            return "Tap to open PocketAgent and sign in."
+        case .online, .degraded, .offline:
+            return statusCaption
+        }
+    }
+
     private func metricRow(label: String, value: Int, color: Color) -> some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text("\(value)")
-                .font(.system(size: 24, weight: .bold, design: .rounded))
+                .font(.system(size: 22, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(color)
             Text(label)
                 .font(.caption)
                 .foregroundStyle(dim)
-            Spacer()
+                .lineLimit(1)
+            Spacer(minLength: 0)
         }
     }
 

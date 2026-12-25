@@ -4,12 +4,18 @@ import Foundation
 public enum QuickAction: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
     case openAgents = "agents"
     case quickCapture = "quick-capture"
+    case nativeCapture = "native-capture"
     case openInkNotebook = "ink"
+    case voiceAssist = "voice"
+    case openDailyNote = "daily-note"
 }
 
 /// Optional follow-up UI action dispatched alongside a `pocketagent:navigate` event.
 public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
     case quickCapture = "quick-capture"
+    case nativeCapture = "native-capture"
+    case voiceAssist = "voice"
+    case openDailyNote = "daily-note"
     /// Navigates to the pending approval so the operator reviews and acts in the UI.
     /// Never auto-approves or auto-denies without in-app confirmation.
     case approvalOpen = "approval-open"
@@ -44,8 +50,14 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.openAgents, hostID: hostParam)
         case "quick-capture", "capture":
             return .quickAction(.quickCapture, hostID: hostParam)
+        case "native-capture", "nativecapture":
+            return .quickAction(.nativeCapture, hostID: hostParam)
         case "ink", "notebook":
             return .quickAction(.openInkNotebook, hostID: hostParam)
+        case "voice", "voice-assist":
+            return .quickAction(.voiceAssist, hostID: hostParam)
+        case "daily-note", "daily":
+            return .quickAction(.openDailyNote, hostID: hostParam)
         case "connect", "add":
             return parsePrefill(queryItems: queryItems)
         case "open":
@@ -79,8 +91,14 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .openAgents
         case "quick-capture", "quickcapture", "capture":
             return .quickCapture
+        case "native-capture", "nativecapture":
+            return .nativeCapture
         case "ink", "ink-notebook", "notebook":
             return .openInkNotebook
+        case "voice", "voice-assist":
+            return .voiceAssist
+        case "daily-note", "daily":
+            return .openDailyNote
         default:
             return nil
         }

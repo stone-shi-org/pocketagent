@@ -3,29 +3,58 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_COMMAND_PALETTE_PAYLOAD_BYTES,
+  MAX_OFFLINE_NOTE_MARKDOWN_BYTES,
+  MAX_OFFLINE_NOTE_PAYLOAD_BYTES,
   MAX_SPOTLIGHT_PAYLOAD_BYTES,
+  MAX_TOAST_MESSAGE_LENGTH,
+  MAX_WINDOW_SUBTITLE_LENGTH,
+  MAX_WINDOW_TITLE_LENGTH,
   NATIVE_CHROME_ACTION_EVENT,
+  NATIVE_COMMAND_PALETTE_RESYNC_EVENT,
+  NATIVE_DROP_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
+  NATIVE_NETWORK_CHANGE_EVENT,
+  NATIVE_OFFLINE_NOTES_RESYNC_EVENT,
+  NATIVE_QUICKLOOK_RESULT_EVENT,
   NATIVE_SCAN_RESULT_EVENT,
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
+  NATIVE_TERMINAL_ZOOM_EVENT,
+  acquireNativeKeepAwake,
+  clearPendingOpenDailyNote,
+  clearPendingVoiceAssist,
   consumePendingNotesQuickCapture,
+  consumePendingOpenDailyNote,
+  consumePendingPlannerChatVoiceStart,
+  consumePendingVoiceAssist,
   getNativeBridge,
   hasUnpairedSurrogate,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
+  requestPlannerChatVoiceStart,
   resetNativeBridgePendingState,
+  resetNativeKeepAwakeLeases,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
+  subscribeOpenDailyNote,
+  subscribePlannerChatVoiceStart,
+  subscribeVoiceAssist,
   truncateSafeUnicode,
   utf8ByteLength,
   type NativeCapabilities,
   type NativeChromeActionDetail,
+  type NativeCommandPaletteItem,
   type NativeDocumentScanResult,
+  type NativeDropEventDetail,
   type NativeHapticStyle,
   type NativeInkSheetResult,
+  type NativeNetworkChangeDetail,
+  type NativeOfflineNoteSyncPayload,
+  type NativeQuickLookResult,
+  type NativeTerminalZoomDetail,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
 import {
@@ -75,6 +104,10 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       spotlight: false,
       haptics: false,
       nativeChrome: false,
+      quickLook: false,
+      commandPalette: false,
+      nativeDrop: false,
+      offlineNotes: false,
       ...caps,
     },
     setAudioActive,
@@ -122,6 +155,10 @@ describe('native-bridge (PA-335)', () => {
       spotlight: false,
       haptics: false,
       nativeChrome: false,
+      quickLook: false,
+      commandPalette: false,
+      nativeDrop: false,
+      offlineNotes: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -241,6 +278,54 @@ describe('native-bridge (PA-335)', () => {
       expect(consumePendingNotesQuickCapture()).toBe(true);
       expect(consumePendingNotesQuickCapture()).toBe(false);
       unsubCapture();
+
+      // PA-353: Voice assist (`pocketagent://voice`) queues and notifies listeners.
+      const onVoice = vi.fn();
+      const unsubVoice = subscribeVoiceAssist(onVoice);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/h/dev02', action: 'voice' } }),
+      );
+      expect(win.location.hash).toBe('#/h/dev02');
+      expect(onVoice).toHaveBeenCalledTimes(1);
+      expect(consumePendingVoiceAssist()).toBe(true);
+      expect(consumePendingVoiceAssist()).toBe(false);
+
+      // Pending voice assist and planner-chat voice start clear cleanly on logout.
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/', action: 'voice' } }),
+      );
+      const onChatVoice = vi.fn();
+      const unsubChatVoice = subscribePlannerChatVoiceStart(onChatVoice);
+      requestPlannerChatVoiceStart('chat-42');
+      expect(onChatVoice).toHaveBeenCalledWith('chat-42');
+      expect(consumePendingPlannerChatVoiceStart('chat-99')).toBe(false);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(true);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(false);
+      requestPlannerChatVoiceStart('chat-42');
+      clearPendingVoiceAssist();
+      expect(consumePendingVoiceAssist()).toBe(false);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(false);
+      unsubChatVoice();
+      unsubVoice();
+
+      // PA-353: Open Daily Note (`pocketagent://daily-note`) queues and notifies listeners.
+      const onDaily = vi.fn();
+      const unsubDaily = subscribeOpenDailyNote(onDaily);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+          detail: { route: '#/notes/v-1?date=today', action: 'daily-note' },
+        }),
+      );
+      expect(win.location.hash).toBe('#/notes/v-1?date=today');
+      expect(onDaily).toHaveBeenCalledTimes(1);
+      expect(consumePendingOpenDailyNote()).toBe(true);
+      expect(consumePendingOpenDailyNote()).toBe(false);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/', action: 'daily-note' } }),
+      );
+      clearPendingOpenDailyNote();
+      expect(consumePendingOpenDailyNote()).toBe(false);
+      unsubDaily();
     } finally {
       cleanup();
     }
@@ -1445,5 +1530,742 @@ describe('native-bridge (PA-335)', () => {
     const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
     expect(css).toContain("html.ios-native[data-native-dock='visible']");
     expect(css).toContain('--ios-native-dock-inset');
+  });
+
+  it('handles PA-350 showToast, setWindowTitle, setKeepAwake, and terminal-zoom/network-change events (strict no-op in browsers)', () => {
+    // 1. Regular browser (no __pocketAgentNative): strict no-op, zero listeners attached.
+    const { win: browserWin, addSpy: browserAddSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+
+    expect(() => {
+      nativeBridge.showToast({ kind: 'clipboard', message: 'Copied from terminal' });
+      nativeBridge.setWindowTitle({ title: 'Notes · ML Wiki', subtitle: 'homesrv' });
+      nativeBridge.setKeepAwake(true);
+      const release = acquireNativeKeepAwake();
+      release();
+    }).not.toThrow();
+
+    const unsubNetBrowser = nativeBridge.onNetworkChange(() => {});
+    const unsubZoomBrowser = nativeBridge.onTerminalZoom(() => {});
+    expect(browserAddSpy).not.toHaveBeenCalled();
+    unsubNetBrowser();
+    unsubZoomBrowser();
+
+    // 2. Native shell: validates enums, strips control chars, truncates surrogate-safely, and ref-counts leases/listeners.
+    const showToast = vi.fn();
+    const setWindowTitle = vi.fn();
+    const setKeepAwake = vi.fn();
+    const { bridge } = makeMockBridge();
+    bridge.showToast = showToast;
+    bridge.setWindowTitle = setWindowTitle;
+    bridge.setKeepAwake = setKeepAwake;
+
+    const { win, addSpy, removeSpy } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    // showToast: valid + emoji surrogate boundary truncation + invalid kind/empty ignored
+    nativeBridge.showToast({ kind: 'clipboard', message: '  Copied\nfrom\tterminal  ' });
+    expect(showToast).toHaveBeenLastCalledWith({ kind: 'clipboard', message: 'Copied from terminal' });
+
+    const longEmojiToast = '📋'.repeat(MAX_TOAST_MESSAGE_LENGTH + 15);
+    nativeBridge.showToast({ kind: 'info', message: longEmojiToast });
+    const toastArg = showToast.mock.calls[showToast.mock.calls.length - 1]![0] as { message: string };
+    expect([...toastArg.message]).toHaveLength(MAX_TOAST_MESSAGE_LENGTH);
+    expect(hasUnpairedSurrogate(toastArg.message)).toBe(false);
+
+    showToast.mockClear();
+    nativeBridge.showToast({ kind: 'evil' as 'info', message: 'Nope' });
+    nativeBridge.showToast({ kind: 'success', message: '   \n\t  ' });
+    expect(showToast).not.toHaveBeenCalled();
+
+    // setWindowTitle: valid + control-char strip + surrogate-safe cap + empty subtitle omitted
+    nativeBridge.setWindowTitle({ title: '  Notes\n· ML Wiki  ', subtitle: '  homesrv\t' });
+    expect(setWindowTitle).toHaveBeenLastCalledWith({
+      title: 'Notes · ML Wiki',
+      subtitle: 'homesrv',
+    });
+
+    const longEmojiTitle = '🧠'.repeat(MAX_WINDOW_TITLE_LENGTH + 10);
+    const longEmojiSubtitle = '⚡'.repeat(MAX_WINDOW_SUBTITLE_LENGTH + 10);
+    nativeBridge.setWindowTitle({ title: longEmojiTitle, subtitle: longEmojiSubtitle });
+    const titleArg = setWindowTitle.mock.calls[setWindowTitle.mock.calls.length - 1]![0] as {
+      title: string;
+      subtitle?: string;
+    };
+    expect([...titleArg.title]).toHaveLength(MAX_WINDOW_TITLE_LENGTH);
+    expect([...titleArg.subtitle!]).toHaveLength(MAX_WINDOW_SUBTITLE_LENGTH);
+    expect(hasUnpairedSurrogate(titleArg.title)).toBe(false);
+    expect(hasUnpairedSurrogate(titleArg.subtitle!)).toBe(false);
+
+    nativeBridge.setWindowTitle({ title: 'PocketAgent', subtitle: '   ' });
+    expect(setWindowTitle).toHaveBeenLastCalledWith({ title: 'PocketAgent' });
+
+    setWindowTitle.mockClear();
+    nativeBridge.setWindowTitle({ title: '  \n\t ' });
+    expect(setWindowTitle).not.toHaveBeenCalled();
+
+    // setKeepAwake & ref-counted acquireNativeKeepAwake
+    const releaseA = acquireNativeKeepAwake();
+    const releaseB = acquireNativeKeepAwake();
+    expect(setKeepAwake).toHaveBeenCalledTimes(1);
+    expect(setKeepAwake).toHaveBeenLastCalledWith(true);
+
+    releaseA();
+    releaseA(); // idempotent double-release must not drop B's lease
+    expect(setKeepAwake).toHaveBeenCalledTimes(1);
+
+    releaseB();
+    expect(setKeepAwake).toHaveBeenCalledTimes(2);
+    expect(setKeepAwake).toHaveBeenLastCalledWith(false);
+    resetNativeKeepAwakeLeases();
+
+    // Ref-counted StrictMode-safe network-change & terminal-zoom listeners
+    const netReceived: NativeNetworkChangeDetail[] = [];
+    const zoomReceived: NativeTerminalZoomDetail[] = [];
+    const unsubNet1 = nativeBridge.onNetworkChange((d) => netReceived.push(d));
+    const unsubNet2 = nativeBridge.onNetworkChange((d) => netReceived.push(d));
+    const unsubZoom1 = nativeBridge.onTerminalZoom((d) => zoomReceived.push(d));
+    const unsubZoom2 = nativeBridge.onTerminalZoom((d) => zoomReceived.push(d));
+
+    // Only one underlying window listener per event type regardless of subscriber count.
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(1);
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(1);
+
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+        detail: { online: true, interfaceType: 'cellular', generation: 3 },
+      }),
+    );
+    // Malformed payloads are ignored
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+        detail: { online: true, interfaceType: 'satellite', generation: 4 },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1 } }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 0 } }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1.5 } }),
+    );
+
+    expect(netReceived).toEqual([
+      { online: true, interfaceType: 'cellular', generation: 3 },
+      { online: true, interfaceType: 'cellular', generation: 3 },
+    ]);
+    expect(zoomReceived).toEqual([{ delta: 1 }, { delta: 1 }]);
+
+    unsubNet1();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(0);
+    unsubNet2();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(1);
+
+    unsubZoom1();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(0);
+    unsubZoom2();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(1);
+  });
+
+  it('installs BridgeScript.js PA-350 methods with surrogate-safe truncation and keeps Bonjour plists in parity', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        haptics: true,
+        nativeChrome: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    installed.showToast!({ kind: 'clipboard', message: 'Copied\nfrom terminal' });
+    installed.showToast!({ kind: 'invalid' as 'info', message: 'Ignored' });
+    installed.setWindowTitle!({
+      title: '🚀'.repeat(90),
+      subtitle: 'homesrv\tdev',
+    });
+    installed.setKeepAwake!(true);
+    installed.setKeepAwake!(false);
+
+    expect(posted).toHaveLength(4);
+    expect(posted[0]).toEqual({
+      type: 'showToast',
+      kind: 'clipboard',
+      message: 'Copied from terminal',
+    });
+    const titlePost = posted[1] as { type: string; title: string; subtitle: string };
+    expect(titlePost.type).toBe('setWindowTitle');
+    expect([...titlePost.title]).toHaveLength(80);
+    expect(hasUnpairedSurrogate(titlePost.title)).toBe(false);
+    expect(titlePost.subtitle).toBe('homesrv dev');
+    expect(posted[2]).toEqual({ type: 'setKeepAwake', active: true });
+    expect(posted[3]).toEqual({ type: 'setKeepAwake', active: false });
+
+    // Info.plist and Info-PaidRelease.plist parity for Bonjour local network discovery
+    // and microphone/camera/photo usage descriptions.
+    const freePlist = readFileSync(resolve(here, '../../ios/Resources/Info.plist'), 'utf8');
+    const paidPlist = readFileSync(
+      resolve(here, '../../ios/Resources/Info-PaidRelease.plist'),
+      'utf8',
+    );
+    for (const plist of [freePlist, paidPlist]) {
+      expect(plist).toContain('<key>NSBonjourServices</key>');
+      expect(plist).toContain('<string>_pocketagent._tcp</string>');
+      expect(plist).toContain('<key>NSLocalNetworkUsageDescription</key>');
+      expect(plist).toContain('<key>NSMicrophoneUsageDescription</key>');
+      expect(plist).toContain('voice memos');
+      expect(plist).toContain('<key>NSCameraUsageDescription</key>');
+      expect(plist).toContain('<key>NSPhotoLibraryAddUsageDescription</key>');
+    }
+  });
+
+  it('keeps openQuickLook a strict no-op in regular browsers and forwards sanitized options when enabled (PA-351)', async () => {
+    // Node/SSR -> strict no-op
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/planner/chats/c1/artifacts/file?name=report.pdf',
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+
+    // Regular browser (no __pocketAgentNative) -> strict no-op, zero listeners attached
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/planner/chats/c1/artifacts/file?name=report.pdf',
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // Bridge without quickLook capability -> suppressed
+    const qlSpy = vi.fn();
+    const disabled = makeMockBridge({ quickLook: false });
+    disabled.bridge.openQuickLook = qlSpy;
+    win.__pocketAgentNative = disabled.bridge;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/file.pdf',
+        filename: 'file.pdf',
+        mimeType: 'application/pdf',
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+    expect(qlSpy).not.toHaveBeenCalled();
+
+    // Enabled bridge -> forwards sanitized options, rejects bad MIME / empty filename, handles annotated return
+    const doneResult: NativeQuickLookResult = {
+      requestId: 'ql_1',
+      status: 'done',
+      annotated: true,
+      filename: 'annotated-shot.png',
+      mimeType: 'image/png',
+      dataBase64: 'iVBORw0KGgo=',
+      byteLength: 8,
+      createdAt: '2026-12-25T12:00:00.000Z',
+    };
+    const enabled = makeMockBridge({ quickLook: true });
+    enabled.bridge.openQuickLook = vi.fn().mockResolvedValue(doneResult);
+    win.__pocketAgentNative = enabled.bridge;
+
+    // Disallowed MIME type rejected client-side before crossing bridge
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_bad_mime',
+        url: '/api/x.html',
+        filename: 'x.html',
+        mimeType: 'text/html',
+      }),
+    ).resolves.toEqual({
+      requestId: 'ql_bad_mime',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'failed',
+    });
+    expect(enabled.bridge.openQuickLook).not.toHaveBeenCalled();
+
+    // Path traversal + emoji boundary filename sanitized without lone UTF-16 surrogates
+    const longEmojiName = `../../dir/${'a'.repeat(195)}🚀🔥.png`;
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_1',
+        url: '/api/planner/chats/c1/artifacts/file?name=shot.png',
+        filename: longEmojiName,
+        mimeType: 'IMAGE/PNG; charset=binary',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual(doneResult);
+    expect(enabled.bridge.openQuickLook).toHaveBeenCalledTimes(1);
+    const forwarded = (enabled.bridge.openQuickLook as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      requestId: string;
+      url: string;
+      filename: string;
+      mimeType: string;
+      allowMarkup: boolean;
+    };
+    expect(forwarded.mimeType).toBe('image/png');
+    expect(forwarded.allowMarkup).toBe(true);
+    expect(forwarded.filename).not.toContain('/');
+    expect(forwarded.filename.endsWith('.png')).toBe(true);
+    expect([...forwarded.filename].length).toBeLessThanOrEqual(200);
+    expect(hasUnpairedSurrogate(forwarded.filename)).toBe(false);
+
+    // Bridge rejection gracefully resolves to cancelled/failed
+    enabled.bridge.openQuickLook = vi.fn().mockRejectedValue(new Error('ql boom'));
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_err',
+        url: '/api/a.pdf',
+        filename: 'a.pdf',
+        mimeType: 'application/pdf',
+      }),
+    ).resolves.toEqual({
+      requestId: 'ql_err',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'failed',
+    });
+  });
+
+  it('installs BridgeScript.js openQuickLook and resolves pocketagent:native-quicklook-result with lazy listener cleanup (PA-351)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        quickLook: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.quickLook).toBe(true);
+
+    const pendingAnnotated = installed.openQuickLook!({
+      requestId: 'ql_req_1',
+      url: '/api/planner/chats/c1/artifacts/file?name=diagram.png',
+      filename: '../../folder/diagram\x07.png',
+      mimeType: 'image/png',
+      allowMarkup: true,
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(posted[0]).toEqual({
+      type: 'openQuickLook',
+      requestId: 'ql_req_1',
+      url: '/api/planner/chats/c1/artifacts/file?name=diagram.png',
+      filename: 'diagram.png',
+      mimeType: 'image/png',
+      allowMarkup: true,
+    });
+
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_QUICKLOOK_RESULT_EVENT, {
+        detail: {
+          requestId: 'ql_req_1',
+          status: 'done',
+          annotated: true,
+          filename: 'annotated-diagram.png',
+          mimeType: 'image/png',
+          dataBase64: 'iVBORw0KGgo=',
+          byteLength: 8,
+          createdAt: '2026-12-25T12:00:00.000Z',
+        },
+      }),
+    );
+    await expect(pendingAnnotated).resolves.toMatchObject({
+      requestId: 'ql_req_1',
+      status: 'done',
+      annotated: true,
+      filename: 'annotated-diagram.png',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+
+    // Unmodified cancel resolves cleanly and detaches listener again.
+    const pendingCancel = installed.openQuickLook!({
+      requestId: 'ql_req_2',
+      url: '/api/notes/v1/slides.pdf',
+      filename: 'slides.pdf',
+      mimeType: 'application/pdf',
+      allowMarkup: true,
+    });
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_QUICKLOOK_RESULT_EVENT, {
+        detail: {
+          requestId: 'ql_req_2',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unmodified',
+        },
+      }),
+    );
+    await expect(pendingCancel).resolves.toEqual({
+      requestId: 'ql_req_2',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unmodified',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps syncCommandPaletteIndex, onNativeDrop, and syncOfflineNote strict no-ops in regular browsers and enforces bounds when enabled (PA-352)', () => {
+    // 1. Node/SSR (no window)
+    delete (globalThis as unknown as { window?: unknown }).window;
+    expect(() =>
+      nativeBridge.syncCommandPaletteIndex({
+        serverId: 'srv-1',
+        items: [{ id: 'h:1', kind: 'host', title: 'homesrv', route: '#/h/homesrv' }],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      nativeBridge.syncOfflineNote({
+        serverId: 'srv-1',
+        vaultId: 'v1',
+        path: 'a.md',
+        title: 'A',
+        markdown: '# A',
+        updatedAt: 1_735_150_000_000,
+      }),
+    ).not.toThrow();
+    expect(() => nativeBridge.onNativeDrop(() => {})()).not.toThrow();
+    expect(() => nativeBridge.onCommandPaletteResync(() => {})()).not.toThrow();
+    expect(() => nativeBridge.onOfflineNotesResync(() => {})()).not.toThrow();
+
+    // 2. Regular browser (no __pocketAgentNative) -> strict no-op, zero listeners attached
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    const unsubDropNoop = nativeBridge.onNativeDrop(() => {});
+    const unsubPalNoop = nativeBridge.onCommandPaletteResync(() => {});
+    const unsubOffNoop = nativeBridge.onOfflineNotesResync(() => {});
+    expect(addSpy).not.toHaveBeenCalled();
+    unsubDropNoop();
+    unsubPalNoop();
+    unsubOffNoop();
+
+    // 3. Bridge with capabilities disabled -> suppressed, zero listeners attached
+    const disabled = makeMockBridge({
+      commandPalette: false,
+      nativeDrop: false,
+      offlineNotes: false,
+    });
+    const paletteSpy = vi.fn();
+    const offlineSpy = vi.fn();
+    disabled.bridge.syncCommandPaletteIndex = paletteSpy;
+    disabled.bridge.syncOfflineNote = offlineSpy;
+    win.__pocketAgentNative = disabled.bridge;
+    nativeBridge.syncCommandPaletteIndex({
+      serverId: 'srv-1',
+      items: [{ id: 'h:1', kind: 'host', title: 'homesrv', route: '#/h/homesrv' }],
+    });
+    nativeBridge.syncOfflineNote({
+      serverId: 'srv-1',
+      vaultId: 'v1',
+      path: 'a.md',
+      title: 'A',
+      markdown: '# A',
+      updatedAt: 1_735_150_000_000,
+    });
+    nativeBridge.onNativeDrop(() => {})();
+    expect(paletteSpy).not.toHaveBeenCalled();
+    expect(offlineSpy).not.toHaveBeenCalled();
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // 4. Bridge with PA-352 capabilities enabled
+    const enabled = makeMockBridge({
+      commandPalette: true,
+      nativeDrop: true,
+      offlineNotes: true,
+    });
+    enabled.bridge.syncCommandPaletteIndex = paletteSpy;
+    enabled.bridge.syncOfflineNote = offlineSpy;
+    win.__pocketAgentNative = enabled.bridge;
+
+    // syncCommandPaletteIndex strips extra fields, skips invalid/secret items, preserves surrogate boundaries
+    nativeBridge.syncCommandPaletteIndex({
+      serverId: 'srv-1',
+      items: [
+        {
+          id: 'note:1',
+          kind: 'note',
+          title: '🚀'.repeat(130),
+          subtitle: 'ML\nVault',
+          route: '#/notes/v1/intro.md',
+          body: 'NEVER FORWARD',
+        } as unknown as NativeCommandPaletteItem,
+        {
+          id: 'bad:secret',
+          kind: 'note',
+          title: 'Token pah_0123456789abcdef',
+          route: '#/notes/v1/secret.md',
+        },
+        {
+          id: 'bad:route',
+          kind: 'action',
+          title: 'Evil',
+          route: 'javascript:alert(1)',
+        },
+      ],
+    });
+    expect(paletteSpy).toHaveBeenCalledTimes(1);
+    const sentPalette = paletteSpy.mock.calls[0]![0] as {
+      serverId: string;
+      items: NativeCommandPaletteItem[];
+    };
+    expect(sentPalette.items).toHaveLength(1);
+    expect([...sentPalette.items[0]!.title]).toHaveLength(120);
+    expect(hasUnpairedSurrogate(sentPalette.items[0]!.title)).toBe(false);
+    expect(sentPalette.items[0]!.subtitle).toBe('ML Vault');
+    expect('body' in sentPalette.items[0]!).toBe(false);
+
+    // syncOfflineNote strips extra keys, rejects .obsidian/ paths, trims huge emoji markdown to <= 64 KB without lone surrogates
+    nativeBridge.syncOfflineNote({
+      serverId: 'srv-1',
+      vaultId: 'v1',
+      path: '.obsidian/app.json',
+      title: 'Nope',
+      markdown: '{}',
+      updatedAt: 1_735_150_000_000,
+    });
+    expect(offlineSpy).not.toHaveBeenCalled();
+
+    const hugeMarkdown = '📘'.repeat(20_000); // 80 KB UTF-8 (> 56 KB markdown & 64 KB JSON cap)
+    nativeBridge.syncOfflineNote({
+      serverId: 'srv-1',
+      hostId: 'dev01',
+      vaultId: 'v1',
+      vaultName: 'ML Wiki',
+      path: 'curriculum/01-intro.md',
+      title: '🎓'.repeat(130),
+      markdown: hugeMarkdown,
+      version: 'abcdef0123456789',
+      mastery: 3,
+      lastReviewed: '2026-12-24',
+      nextReview: '2026-12-31',
+      updatedAt: 1_735_150_000_000,
+      terminalOutput: 'NEVER SEND',
+    } as unknown as NativeOfflineNoteSyncPayload);
+    expect(offlineSpy).toHaveBeenCalledTimes(1);
+    const sentNote = offlineSpy.mock.calls[0]![0] as NativeOfflineNoteSyncPayload &
+      Record<string, unknown>;
+    expect('terminalOutput' in sentNote).toBe(false);
+    expect(sentNote.truncated).toBe(true);
+    expect([...sentNote.title]).toHaveLength(120);
+    expect(hasUnpairedSurrogate(sentNote.title)).toBe(false);
+    expect(hasUnpairedSurrogate(sentNote.markdown)).toBe(false);
+    expect(utf8ByteLength(sentNote.markdown)).toBeLessThanOrEqual(MAX_OFFLINE_NOTE_MARKDOWN_BYTES);
+    expect(
+      utf8ByteLength(JSON.stringify({ type: 'syncOfflineNote', ...sentNote })),
+    ).toBeLessThanOrEqual(MAX_OFFLINE_NOTE_PAYLOAD_BYTES);
+
+    // Ref-counted onNativeDrop listener with defaultPrevented short-circuiting & clean StrictMode teardown
+    const drop1: NativeDropEventDetail[] = [];
+    const drop2: NativeDropEventDetail[] = [];
+    const unsub1 = nativeBridge.onNativeDrop((detail, ev) => {
+      drop1.push(detail);
+      ev.preventDefault();
+    });
+    const unsub2 = nativeBridge.onNativeDrop((detail) => {
+      drop2.push(detail);
+    });
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_DROP_EVENT)).toHaveLength(1);
+
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_DROP_EVENT, {
+        cancelable: true,
+        detail: {
+          items: [
+            { kind: 'url', mimeType: 'text/uri-list', byteLength: 20, url: 'https://example.com' },
+            { kind: 'bogus', mimeType: 'text/plain', byteLength: 5 },
+          ],
+          skippedCount: 0,
+        },
+      }),
+    );
+    expect(drop1).toHaveLength(1);
+    expect(drop1[0]!.items).toHaveLength(1);
+    // Second listener skipped because first called event.preventDefault().
+    expect(drop2).toHaveLength(0);
+
+    unsub1();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_DROP_EVENT)).toHaveLength(0);
+    unsub2();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_DROP_EVENT)).toHaveLength(1);
+
+    // Resync event listeners
+    const palReasons: Array<string | undefined> = [];
+    const offReasons: Array<string | undefined> = [];
+    const unsubPal = nativeBridge.onCommandPaletteResync((d) => palReasons.push(d.reason));
+    const unsubOff = nativeBridge.onOfflineNotesResync((d) => offReasons.push(d.reason));
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_COMMAND_PALETTE_RESYNC_EVENT, { detail: { reason: 'unlocked' } }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, { detail: { reason: 'enabled' } }),
+    );
+    expect(palReasons).toEqual(['unlocked']);
+    expect(offReasons).toEqual(['enabled']);
+    unsubPal();
+    unsubOff();
+  });
+
+  it('installs BridgeScript.js PA-352 syncCommandPaletteIndex and syncOfflineNote with surrogate-safe 64 KB trimming', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<{ raw: string; parsed: Record<string, unknown> }> = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) =>
+              posted.push({ raw, parsed: JSON.parse(raw) as Record<string, unknown> }),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-uuid-1',
+      capabilities: {
+        localNotify: true,
+        commandPalette: true,
+        nativeDrop: true,
+        offlineNotes: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.commandPalette).toBe(true);
+    expect(installed.capabilities.nativeDrop).toBe(true);
+    expect(installed.capabilities.offlineNotes).toBe(true);
+
+    // Command palette: skips bad items, strips disallowed keys, truncates emoji titles safely, stays <= 64 KB.
+    installed.syncCommandPaletteIndex!({
+      serverId: 'srv-uuid-1',
+      items: [
+        {
+          id: 'note:emoji',
+          kind: 'note',
+          title: 'a'.repeat(119) + '🚀🔥',
+          subtitle: 'Vault',
+          route: '#/notes/v1/e.md',
+          secret: 'dropped',
+        } as unknown as NativeCommandPaletteItem,
+        {
+          id: 'bad:secret',
+          kind: 'session',
+          title: 'Bearer sk-123456789012345678901234',
+          route: '#/s/1',
+        },
+      ],
+    });
+    expect(posted).toHaveLength(1);
+    const palMsg = posted[0]!.parsed;
+    expect(palMsg.type).toBe('syncCommandPaletteIndex');
+    const palItems = palMsg.items as Array<Record<string, unknown>>;
+    expect(palItems).toHaveLength(1);
+    expect(palItems[0]!.secret).toBeUndefined();
+    expect(hasUnpairedSurrogate(palItems[0]!.title as string)).toBe(false);
+    expect([...(palItems[0]!.title as string)]).toHaveLength(120);
+    expect(utf8ByteLength(posted[0]!.raw)).toBeLessThanOrEqual(MAX_COMMAND_PALETTE_PAYLOAD_BYTES);
+
+    // Offline note: surrogate-safe binary-search trim within 56 KB markdown & 64 KB JSON budget.
+    installed.syncOfflineNote!({
+      serverId: 'srv-uuid-1',
+      vaultId: 'v1',
+      path: 'curriculum/01-backprop.md',
+      title: 'Backprop 🧠',
+      markdown: '🧠'.repeat(20_000),
+      mastery: 2,
+      nextReview: '2026-12-30',
+      updatedAt: 1_735_150_000_000,
+      transcript: 'NEVER',
+    } as unknown as NativeOfflineNoteSyncPayload);
+    expect(posted).toHaveLength(2);
+    const noteMsg = posted[1]!.parsed;
+    expect(noteMsg.type).toBe('syncOfflineNote');
+    expect(noteMsg.transcript).toBeUndefined();
+    expect(noteMsg.truncated).toBe(true);
+    expect(hasUnpairedSurrogate(noteMsg.markdown as string)).toBe(false);
+    expect(utf8ByteLength(noteMsg.markdown as string)).toBeLessThanOrEqual(
+      MAX_OFFLINE_NOTE_MARKDOWN_BYTES,
+    );
+    expect(utf8ByteLength(posted[1]!.raw)).toBeLessThanOrEqual(MAX_OFFLINE_NOTE_PAYLOAD_BYTES);
   });
 });

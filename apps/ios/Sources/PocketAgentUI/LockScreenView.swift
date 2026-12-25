@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import PocketAgentCore
 import SwiftUI
 import UIKit
 
@@ -95,6 +96,11 @@ struct SceneLockWindowHost: UIViewRepresentable {
                 hide(restoringKeyWindow: hostView.window)
                 return
             }
+
+            // PA-350: Immediately redact Stage Manager / App Switcher scene metadata
+            // while App Lock is active so locked snapshots never leak session or note titles.
+            scene.title = WindowTitleConstants.defaultTitle
+            scene.subtitle = ""
 
             if let existing = lockWindow, existing.windowScene === scene {
                 existing.isHidden = false

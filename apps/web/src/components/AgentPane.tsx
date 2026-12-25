@@ -31,6 +31,10 @@ import {
 import { ApiError } from '../api/client.js';
 import { TerminalConnection, type ConnectionState } from '../api/ws-client.js';
 import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
+import {
   applyEvent,
   applyEvents,
   emptyTranscript,
@@ -58,7 +62,7 @@ import {
 } from './annotations/ask-ai-helpers.js';
 import type { AnchoredRect } from './annotations/helpers.js';
 import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
-import { SessionImageHrefContext } from './FileChips.js';
+import { QuickLookMarkupContext, SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
 import { matchSessionArtifact } from '../agent/session-artifacts-command.js';
 import {
@@ -364,6 +368,18 @@ export function AgentPane({
   const [session, setSession] = useState<SessionInfo | null>(() =>
     initialSession && initialSession.id === sessionId ? initialSession : null,
   );
+  useEffect(() => {
+    if (!active || embedded || !session?.title) return;
+    const scopeKey = `session:${sessionId}`;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: session.title,
+      subtitle: session.workspaceLabel ?? null,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [active, embedded, sessionId, session?.title, session?.workspaceLabel]);
   const [status, setStatus] = useState<SessionStatus>(() =>
     initialSession && initialSession.id === sessionId ? initialSession.status : 'starting',
   );
@@ -1318,6 +1334,11 @@ export function AgentPane({
     (name: string, download = false) => api.sessionArtifactFileUrl(sessionId, name, download),
     [api, sessionId],
   );
+
+  const promptAttachFilesRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const handleQuickLookAnnotatedFile = useCallback((file: File) => {
+    promptAttachFilesRef.current?.([file]);
+  }, []);
 
   const readSessionArtifactText = useCallback(
     (name: string, signal?: AbortSignal) => api.readSessionArtifactText(sessionId, name, signal),
@@ -2837,6 +2858,9 @@ export function AgentPane({
       )}
 
       <SessionImageHrefContext.Provider value={sessionImageHref}>
+        <QuickLookMarkupContext.Provider
+          value={session?.transport === 'structured' ? handleQuickLookAnnotatedFile : null}
+        >
         <Transcript
           state={transcript}
           history={history}
@@ -2884,6 +2908,7 @@ export function AgentPane({
             }
           }}
         />
+        </QuickLookMarkupContext.Provider>
       </SessionImageHrefContext.Provider>
 
       {annotatePopover && (
@@ -3016,11 +3041,13 @@ export function AgentPane({
       <PromptBox
         key={sessionId}
         sessionId={sessionId}
+        active={active}
         historyKey={session?.cwd ? codePromptHistoryKey(session.cwd) : undefined}
         onSend={handleSend}
         disabled={inputDisabled}
         supportsImageAttachment={session?.transport === 'structured'}
         onUploadFile={session?.transport === 'structured' ? uploadFile : undefined}
+        attachFilesRef={session?.transport === 'structured' ? promptAttachFilesRef : undefined}
         workspaceFiles={workspaceFiles}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
@@ -3082,6 +3109,9 @@ export function AgentPane({
           artifactUrlFor={sessionArtifactUrl}
           readArtifactText={readSessionArtifactText}
           sessionImageHref={sessionImageHref}
+          onQuickLookAnnotatedFile={
+            session?.transport === 'structured' ? handleQuickLookAnnotatedFile : undefined
+          }
         />
       )}
       </div>

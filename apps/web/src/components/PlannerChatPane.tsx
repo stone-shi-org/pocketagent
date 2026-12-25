@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { nativeBridge } from '../native-bridge.js';
+import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
+import {
+  consumePendingPlannerChatVoiceStart,
+  isNativeApp,
+  nativeBridge,
+  subscribePlannerChatVoiceStart,
+} from '../native-bridge.js';
 import type {
   AgentBuildWatch,
   AgentEvent,
@@ -112,7 +121,13 @@ import { MIC_CHANGE_EVENT } from '../audio/devices.js';
 import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
 import { GeminiLiveController, type GeminiLiveState } from '../audio/gemini-live.js';
 import { getGeminiLivePref, setGeminiLivePref } from '../agent/voice-prefs.js';
-import { ArtifactHrefContext, AttachmentHrefContext } from './FileChips.js';
+import { ArtifactHrefContext, AttachmentHrefContext, QuickLookMarkupContext } from './FileChips.js';
+import {
+  describeQuickLookError,
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
 import { DocRedlineView } from './DocRedlineView.js';
 import { diffFromToolInput, diffLines, lockWarningFromToolInput, redlineFromToolInput } from '../agent/diff.js';
 import {
@@ -756,6 +771,8 @@ export function PlannerChatPane({
   const [confirmCleanAll, setConfirmCleanAll] = useState(false);
   const [deletingArtifact, setDeletingArtifact] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [voiceSettingsLoaded, setVoiceSettingsLoaded] = useState(false);
+  const [liveSettingsLoadedForChatId, setLiveSettingsLoadedForChatId] = useState<string | null>(null);
   const [geminiLiveActive, setGeminiLiveActive] = useState(false);
   const [pipelineLiveActive, setPipelineLiveActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -816,8 +833,11 @@ export function PlannerChatPane({
           res.settings.voiceTurnSensitivity,
           res.settings.voiceTurnSilenceMs,
         );
+        setVoiceSettingsLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setVoiceSettingsLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -826,6 +846,7 @@ export function PlannerChatPane({
   // whenever the chat (and so possibly its agent) changes; a failure leaves
   // the default pipeline, which is what every agent had before this existed.
   const chatWorkspaceId = chat?.workspaceId ?? null;
+  const loadedChatId = chat?.id ?? null;
   const [agentDefaultModelId, setAgentDefaultModelId] = useState<string | null>(null);
   // Starter chips: this agent's own list, else the global one (Settings →
   // Pocket Agent). Fetched beside the agent; a failure leaves the defaults.
@@ -833,6 +854,7 @@ export function PlannerChatPane({
     useState<readonly PlannerStarterPrompt[]>(DEFAULT_PLANNER_STARTER_PROMPTS);
   useEffect(() => {
     let cancelled = false;
+    setLiveSettingsLoadedForChatId(null);
     void Promise.all([
       api.listPlannerWorkspaces(),
       api.getGeminiLiveSettings(),
@@ -858,12 +880,19 @@ export function PlannerChatPane({
             plannerSettings.noteAutocompleteContextLevel ?? 'basic',
           );
         }
+        if (loadedChatId === chatId) {
+          setLiveSettingsLoadedForChatId(chatId);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled && loadedChatId === chatId) {
+          setLiveSettingsLoadedForChatId(chatId);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [api, chatWorkspaceId, endpoint.id]);
+  }, [api, chatWorkspaceId, loadedChatId, chatId, endpoint.id]);
   const geminiSelected = liveProvider === 'gemini-live';
   const [geminiInfoOpen, setGeminiInfoOpen] = useState(false);
   const geminiInfoRef = useRef<HTMLSpanElement | null>(null);
@@ -1371,6 +1400,17 @@ export function PlannerChatPane({
     () => extractConversationTailForAutocomplete(transcript?.items ?? []),
     [transcript?.items],
   );
+  useEffect(() => {
+    if (!active || embedded || !chat?.title) return;
+    const scopeKey = `planner:${chatId}`;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: chat.title,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [active, embedded, chatId, chat?.title]);
   const autocompleteTarget = useMemo(() => ({ chatId }), [chatId]);
 
   const refreshArtifacts = useCallback(async () => {
@@ -1426,6 +1466,40 @@ export function PlannerChatPane({
       const inline = isViewableInline(artifact.name);
       const url = api.plannerChatArtifactFileUrl(chatId, artifact.name, !inline);
       window.open(url, '_blank', 'noopener,noreferrer');
+    },
+    [api, chatId],
+  );
+
+  const promptAttachFilesRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const handleQuickLookAnnotatedFile = useCallback((file: File) => {
+    promptAttachFilesRef.current?.([file]);
+  }, []);
+
+  const handleQuickLookArtifact = useCallback(
+    (artifact: PlannerArtifact) => {
+      if (!nativeBridge.capabilities.quickLook) return;
+      const mimeType = inferQuickLookMimeType(artifact.name);
+      if (!mimeType) return;
+      const url = api.plannerChatArtifactFileUrl(chatId, artifact.name, false);
+      void nativeBridge
+        .openQuickLook({
+          url,
+          filename: artifact.name,
+          mimeType,
+          allowMarkup: supportsQuickLookMarkup(mimeType),
+        })
+        .then((result) => {
+          if (result.status === 'done') {
+            const annotated = quickLookResultToFile(result);
+            if (annotated) {
+              promptAttachFilesRef.current?.([annotated]);
+              setArtifactsOpen(false);
+            }
+          } else {
+            const errMsg = describeQuickLookError(result);
+            if (errMsg) setArtifactsError(errMsg);
+          }
+        });
     },
     [api, chatId],
   );
@@ -2156,6 +2230,49 @@ export function PlannerChatPane({
     geminiRef.current?.stopSpeaking();
   }, []);
 
+  // PA-353: Start or offer voice entry when opened via `pocketagent://voice`
+  // (Control Center / Lock Screen Voice Assist control, deferred until unlock).
+  // Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!isNativeApp() || embedded || active === false) return;
+    if (!voiceSettingsLoaded || liveSettingsLoadedForChatId !== chatId) return;
+
+    const tryStartVoice = (): void => {
+      if (!consumePendingPlannerChatVoiceStart(chatId)) return;
+      if (isGeminiConfigured) {
+        if (!geminiLiveActive) {
+          handleToggleGeminiLive(true);
+        }
+      } else if (voiceEnabled) {
+        if (!pipelineLiveActive) {
+          handleTogglePipelineLive(true);
+        }
+      } else {
+        showLiveListenNotice(
+          'Voice mode is not configured yet. Configure Voice or Gemini Live in Providers & Models.',
+        );
+      }
+    };
+
+    tryStartVoice();
+    return subscribePlannerChatVoiceStart((targetChatId) => {
+      if (targetChatId === chatId) tryStartVoice();
+    });
+  }, [
+    embedded,
+    active,
+    chatId,
+    voiceSettingsLoaded,
+    liveSettingsLoadedForChatId,
+    isGeminiConfigured,
+    geminiLiveActive,
+    voiceEnabled,
+    pipelineLiveActive,
+    handleToggleGeminiLive,
+    handleTogglePipelineLive,
+    showLiveListenNotice,
+  ]);
+
   const handleInterrupt = useCallback(() => {
     sendAbortControllerRef.current?.abort();
     sendAbortControllerRef.current = null;
@@ -2869,7 +2986,8 @@ export function PlannerChatPane({
       ) : (
         <AttachmentHrefContext.Provider value={attachmentHref}>
           <ArtifactHrefContext.Provider value={artifactHref}>
-            <Transcript
+            <QuickLookMarkupContext.Provider value={handleQuickLookAnnotatedFile}>
+              <Transcript
               state={transcript}
               jumpTarget={jumpTarget}
               busy={isChatBusy}
@@ -2914,6 +3032,7 @@ export function PlannerChatPane({
                 }
               }}
             />
+            </QuickLookMarkupContext.Provider>
           </ArtifactHrefContext.Provider>
         </AttachmentHrefContext.Provider>
       )}
@@ -3246,12 +3365,14 @@ export function PlannerChatPane({
       <PromptBox
         key={`planner_${chatId}`}
         sessionId={`planner_${chatId}`}
+        active={active}
         historyKey={plannerPromptHistoryKey()}
         onSend={handleSend}
         disabled={disabled}
         supportsImageAttachment={true}
         attachmentNote={imageNote}
         onUploadFile={uploadFile}
+        attachFilesRef={promptAttachFilesRef}
         workspaceFiles={workspaceFilePaths}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
@@ -3407,6 +3528,17 @@ export function PlannerChatPane({
                         </span>
                       </button>
                       <div className="planner-artifact-item-actions">
+                        {nativeBridge.capabilities.quickLook && inferQuickLookMimeType(artifact.name) && (
+                          <button
+                            type="button"
+                            className="planner-artifact-btn"
+                            onClick={() => handleQuickLookArtifact(artifact)}
+                            aria-label={`Open ${artifact.name} in Quick Look`}
+                            title="Open in Quick Look & Markup"
+                          >
+                            <Icon name="eye" size={14} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="planner-artifact-btn"

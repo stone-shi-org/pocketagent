@@ -1,3 +1,6 @@
+import { copyText } from '../agent/clipboard.js';
+import { nativeBridge } from '../native-bridge.js';
+
 /**
  * Decodes an OSC 52 ("set clipboard") payload — everything after `52;` and
  * before the terminator — into the text it is asking to be copied, or `null`
@@ -31,4 +34,24 @@ export function decodeOsc52Payload(data: string): string | null {
   } catch {
     return null; // Malformed base64 from whatever sent it.
   }
+}
+
+/**
+ * PA-350: Handles an OSC 52 clipboard write from xterm.js. Copies via `copyText`
+ * and, strictly inside the native iOS/iPadOS shell, fires a crisp `light` haptic
+ * and transient frosted-glass pill toast (`"Copied from terminal"`). Never logs,
+ * persists, or transmits clipboard contents over the native bridge.
+ */
+export async function handleOsc52ClipboardWrite(
+  data: string,
+  copy: (text: string) => Promise<boolean> = copyText,
+): Promise<boolean> {
+  const text = decodeOsc52Payload(data);
+  if (!text) return false;
+  const copied = await copy(text);
+  if (copied && nativeBridge.isAvailable) {
+    nativeBridge.haptic('light');
+    nativeBridge.showToast({ kind: 'clipboard', message: 'Copied from terminal' });
+  }
+  return copied;
 }

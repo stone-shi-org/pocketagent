@@ -153,6 +153,7 @@ public final class PocketWebViewController: UIViewController {
     public let webView: PocketWKWebView
     public let shellState: WebShellState
     public let chromeStore: NativeChromeStore?
+    public let toastPresenter: ToastPresenter?
     public let isPresentedAsSheet: Bool
 
     private let audioSessionInstanceID = UUID()
@@ -174,6 +175,7 @@ public final class PocketWebViewController: UIViewController {
 
     private var onDidFinishLoad: ((UUID, Date) -> Void)?
     private var onOpenServerSwitcher: (() -> Void)?
+    private var onOpenCommandPalette: (() -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
 
@@ -182,7 +184,15 @@ public final class PocketWebViewController: UIViewController {
     private var urlObservation: NSKeyValueObservation?
     private var keyboardObserver: NSObjectProtocol?
     private var spotlightResyncObserver: NSObjectProtocol?
+    private var commandPaletteResyncObserver: NSObjectProtocol?
+    private var offlineNotesResyncObserver: NSObjectProtocol?
+    private var networkPathObserver: NSObjectProtocol?
     private var pendingSpotlightResyncReason: SpotlightResyncReason?
+    private var pendingCommandPaletteResyncReason: CommandPaletteResyncReason?
+    private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason?
+    private var pendingNetworkChange: NetworkChangeEventPayload?
+    private var dropTargetController: DropTargetController?
+    private var windowTitleState = WindowTitleStateMachine()
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
@@ -190,6 +200,11 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
     private weak var presentedScannerController: UIViewController?
+    private var activeQuickLookRequestID: String?
+    private var activeQuickLookHandle: QuickLookPresentationHandle?
+    private var isTerminalFocused = false
+    private var terminalPinchQuantizer = TerminalPinchQuantizer()
+    private var terminalPinchGestureRecognizer: UIPinchGestureRecognizer?
     private var swipeBackEnabled = false
     private var swipeBackDidTriggerThresholdHaptic = false
     private var swipeBackGestureRecognizer: UIScreenEdgePanGestureRecognizer?
@@ -209,19 +224,23 @@ public final class PocketWebViewController: UIViewController {
     public init(
         shellState: WebShellState,
         chromeStore: NativeChromeStore? = nil,
+        toastPresenter: ToastPresenter? = nil,
         isPresentedAsSheet: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
         self.shellState = shellState
         self.chromeStore = chromeStore
+        self.toastPresenter = toastPresenter
         self.isPresentedAsSheet = isPresentedAsSheet
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
 
@@ -271,6 +290,7 @@ public final class PocketWebViewController: UIViewController {
         Task { @MainActor in
             AudioSessionManager.shared.unregisterRemoteCommandHandler(for: instanceID)
             AudioSessionManager.shared.setActive(false, for: instanceID)
+            KeepAwakeManager.shared.releaseWebOwner(instanceID)
         }
     }
 
@@ -297,21 +317,40 @@ public final class PocketWebViewController: UIViewController {
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         chromeStore?.setLocked(locked)
+        if !isPresentedAsSheet {
+            KeepAwakeManager.shared.setLocked(locked)
+        }
+        windowTitleState.setLocked(locked)
+        applyWindowSceneTitle()
         if locked {
+            toastPresenter?.dismiss()
+            dropTargetController?.cancelActiveDrop()
+            isTerminalFocused = false
             cancelActiveSwipeBackGesture()
+            cancelActiveTerminalPinchGesture()
             dismissPresentedModalsForLock()
             webView.endEditing(true)
             resignFirstResponder()
         } else {
             flushPendingNavigationIfNeeded()
             flushPendingSpotlightResyncIfNeeded()
+            flushPendingCommandPaletteResyncIfNeeded()
+            flushPendingOfflineNotesResyncIfNeeded()
+            flushPendingNetworkChangeIfNeeded()
+            // Re-apply scene title on the next main-actor turn as well so any
+            // lock-overlay window dismissal cannot leave Stage Manager stale.
+            Task { @MainActor [weak self] in
+                self?.applyWindowSceneTitle()
+            }
         }
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
     }
 
     public func dismissPresentedModalsForLock() {
         dismissActiveInkSheet(notifyWeb: true)
         dismissActiveDocumentScanner(notifyWeb: true)
+        dismissActiveQuickLook(notifyReason: .locked)
         uiDelegateProxy?.cancelPendingJSDialog()
         if let presented = presentedViewController {
             if let modal = presented as? LockDismissibleModal {
@@ -358,13 +397,21 @@ public final class PocketWebViewController: UIViewController {
         ])
 
         installSwipeBackGesture()
+        installTerminalPinchGesture()
+        installDropInteraction()
         installObservations()
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        applyWindowSceneTitle()
     }
 
     public func configure(
         isLockedProvider: (() -> Bool)? = nil,
         onDidFinishLoad: ((UUID, Date) -> Void)?,
         onOpenServerSwitcher: (() -> Void)?,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?
     ) {
@@ -373,6 +420,7 @@ public final class PocketWebViewController: UIViewController {
         }
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -384,13 +432,21 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask?.cancel()
         initialPaintRevealTask = nil
         swipeBackEnabled = false
+        isTerminalFocused = false
         cancelActiveSwipeBackGesture()
+        cancelActiveTerminalPinchGesture()
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
+        dropTargetController?.uninstall()
+        dropTargetController = nil
+        toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveQuickLook(notifyReason: nil)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.onDockVisibilityChanged = nil
         chromeStore?.onVoiceNowPlayingChanged = nil
         chromeStore?.teardown()
@@ -408,7 +464,22 @@ public final class PocketWebViewController: UIViewController {
             NotificationCenter.default.removeObserver(spotlightResyncObserver)
             self.spotlightResyncObserver = nil
         }
+        if let commandPaletteResyncObserver {
+            NotificationCenter.default.removeObserver(commandPaletteResyncObserver)
+            self.commandPaletteResyncObserver = nil
+        }
+        if let offlineNotesResyncObserver {
+            NotificationCenter.default.removeObserver(offlineNotesResyncObserver)
+            self.offlineNotesResyncObserver = nil
+        }
+        if let networkPathObserver {
+            NotificationCenter.default.removeObserver(networkPathObserver)
+            self.networkPathObserver = nil
+        }
         pendingSpotlightResyncReason = nil
+        pendingCommandPaletteResyncReason = nil
+        pendingOfflineNotesResyncReason = nil
+        pendingNetworkChange = nil
     }
 
     public func loadIfNeeded(profile: ServerProfile, initialURL: URL? = nil) {
@@ -423,20 +494,33 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask = nil
         lastPrefetchedSignature = nil
         pendingSpotlightResyncReason = nil
+        pendingCommandPaletteResyncReason = nil
+        pendingOfflineNotesResyncReason = nil
+        pendingNetworkChange = nil
+        dropTargetController?.cancelActiveDrop()
         if let previousProfileID = activeProfileID, previousProfileID != profile.id {
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
+            CommandPaletteStore.shared.handleServerSwitched(from: previousProfileID)
         }
         swipeBackEnabled = false
+        isTerminalFocused = false
         cancelActiveSwipeBackGesture()
+        cancelActiveTerminalPinchGesture()
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
+        toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveQuickLook(notifyReason: nil)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
         chromeStore?.resetStateOnLogoutOrServerSwitch()
         chromeStore?.setHasLoadError(false)
         syncNativeDockAttribute(visible: false)
         webView.suppressInputAssistant = false
+        windowTitleState.resetForServerSwitch()
+        applyWindowSceneTitle()
         applyThemeSurface(.defaultLight)
 
         activeProfile = profile
@@ -586,6 +670,16 @@ public final class PocketWebViewController: UIViewController {
         switch action {
         case .forwardToWeb(let payload):
             NativeBridgeHandler.dispatchNativeKey(payload, to: webView, originGuard: originGuard)
+        case .openCommandPalette:
+            if !isPresentedAsSheet, let onOpenCommandPalette {
+                onOpenCommandPalette()
+            } else {
+                NativeBridgeHandler.dispatchNativeKey(
+                    HardwareKeyCatalog.cmdKFallbackWebPayload,
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
         case .reload:
             reload()
         case .navigateBack:
@@ -667,6 +761,18 @@ public final class PocketWebViewController: UIViewController {
             // Buffer latest validated payload strictly in memory (never indexed
             // while locked; cleared on logout/disable/server switch) until unlock.
             SpotlightIndexManager.shared.deferWebItems(request, for: activeProfile)
+        case .syncCommandPaletteIndex(let request):
+            // Buffer latest validated payload strictly in memory (never shown
+            // while locked; cleared on logout/server switch) until unlock.
+            CommandPaletteStore.shared.deferWebItems(request, for: activeProfile)
+        case .setKeepAwake(true):
+            // Record the web's requested keep-awake lease in memory while locked;
+            // KeepAwakeState keeps the idle timer enabled until unlock.
+            KeepAwakeManager.shared.setWebLease(
+                true,
+                for: audioSessionInstanceID,
+                profileID: activeProfileID
+            )
         default:
             break
         }
@@ -695,28 +801,62 @@ public final class PocketWebViewController: UIViewController {
             routeNewWindowURL(target)
 
         case .setTerminalFocused(let focused):
+            isTerminalFocused = focused
             webView.suppressInputAssistant = focused
             if focused {
                 webView.applyInputAssistantSuppression()
             }
+            updateTerminalPinchRecognizerState()
 
         case .openServerSwitcher:
             onOpenServerSwitcher?()
 
         case .setAuthenticated(let authenticated):
             chromeStore?.setAuthenticated(authenticated)
+            windowTitleState.setAuthenticated(authenticated)
+            applyWindowSceneTitle()
             if !authenticated {
+                toastPresenter?.dismiss()
+                pendingNetworkChange = nil
+                isTerminalFocused = false
+                cancelActiveTerminalPinchGesture()
+                updateTerminalPinchRecognizerState()
                 AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+                KeepAwakeManager.shared.handleLogout(
+                    ownerID: audioSessionInstanceID,
+                    profileID: activeProfileID
+                )
                 syncNativeDockAttribute(visible: false)
             }
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            WatchConnectivityBridge.shared.handleAuthenticatedChanged(
+                authenticated,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
             if authenticated {
                 SpotlightIndexManager.shared.handleLogin(for: activeProfile, isLocked: isCurrentlyLocked)
+                CommandPaletteStore.shared.handleLogin(for: activeProfile)
+                OfflineNotesStore.shared.handleLogin(for: activeProfile)
+                if let profile = activeProfile, !isCurrentlyLocked {
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isTornDown else { return }
+                        await OfflineNotesStore.shared.flushStudySyncQueue(
+                            for: profile,
+                            isLocked: self.isCurrentlyLocked
+                        )
+                    }
+                }
             } else {
                 pendingSpotlightResyncReason = nil
+                pendingCommandPaletteResyncReason = nil
+                pendingOfflineNotesResyncReason = nil
+                dropTargetController?.cancelActiveDrop()
                 SpotlightIndexManager.shared.handleLogout(for: activeProfile)
+                CommandPaletteStore.shared.handleLogout(for: activeProfile)
+                OfflineNotesStore.shared.handleLogout(for: activeProfile)
             }
 
         case .openNativeInkSheet(let request):
@@ -752,16 +892,68 @@ public final class PocketWebViewController: UIViewController {
 
         case .syncNavState(let payload):
             chromeStore?.applyNavState(payload)
+            updateTerminalPinchRecognizerState()
 
         case .showApprovalBanner(let payload):
             chromeStore?.applyShowApprovalBanner(payload)
+            WatchConnectivityBridge.shared.handleApprovalBannerShown(
+                payload,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
 
         case .dismissApprovalBanner(let payload):
             chromeStore?.applyDismissApprovalBanner(payload)
+            WatchConnectivityBridge.shared.handleApprovalBannerDismissed(
+                approvalID: payload.approvalId,
+                isLocked: isCurrentlyLocked
+            )
 
         case .syncVoiceState(let payload):
             chromeStore?.applyVoiceState(payload)
+
+        case .showToast(let payload):
+            toastPresenter?.show(payload, isLocked: isCurrentlyLocked)
+
+        case .setWindowTitle(let payload):
+            windowTitleState.apply(payload)
+            applyWindowSceneTitle()
+
+        case .setKeepAwake(let active):
+            KeepAwakeManager.shared.setWebLease(
+                active,
+                for: audioSessionInstanceID,
+                profileID: activeProfileID
+            )
+
+        case .openQuickLook(let request):
+            presentQuickLook(request)
+
+        case .syncCommandPaletteIndex(let request):
+            CommandPaletteStore.shared.syncWebItems(
+                request,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
+
+        case .syncOfflineNote(let request):
+            OfflineNotesStore.shared.receiveOfflineNote(
+                request,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
         }
+    }
+
+    private func applyWindowSceneTitle() {
+        guard !isPresentedAsSheet else { return }
+        guard let scene = view.window?.windowScene else { return }
+        let effective = AppLockPolicy.effectiveWindowTitle(
+            windowTitleState.effective,
+            isLocked: isCurrentlyLocked
+        )
+        scene.title = effective.title
+        scene.subtitle = effective.subtitle ?? ""
     }
 
     private func applyThemeSurface(_ payload: ThemeSurfacePayload) {
@@ -893,6 +1085,112 @@ public final class PocketWebViewController: UIViewController {
         swipeBackGestureRecognizer?.isEnabled = shouldSwipeBackRecognizerBeEnabled
     }
 
+    private var shouldTerminalPinchBeEnabled: Bool {
+        let onTerminalRoute = chromeStore?.dock.nav.routeKind == .terminal
+        return (isTerminalFocused || onTerminalRoute)
+            && !isCurrentlyLocked
+            && !isTornDown
+            && isSwipeBackURLAllowed
+    }
+
+    private var canTerminalPinchNow: Bool {
+        shouldTerminalPinchBeEnabled
+            && AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked)
+            && presentedViewController == nil
+    }
+
+    private func installTerminalPinchGesture() {
+        let recognizer = UIPinchGestureRecognizer(
+            target: self,
+            action: #selector(handleTerminalPinch(_:))
+        )
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = self
+        recognizer.isEnabled = false
+        view.addGestureRecognizer(recognizer)
+        terminalPinchGestureRecognizer = recognizer
+    }
+
+    private func updateTerminalPinchRecognizerState() {
+        let enabled = shouldTerminalPinchBeEnabled
+        if !enabled {
+            terminalPinchQuantizer.end()
+        }
+        terminalPinchGestureRecognizer?.isEnabled = enabled
+    }
+
+    private func cancelActiveTerminalPinchGesture() {
+        terminalPinchQuantizer.end()
+        if let recognizer = terminalPinchGestureRecognizer, recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = shouldTerminalPinchBeEnabled
+        }
+    }
+
+    @objc private func handleTerminalPinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard canTerminalPinchNow else {
+            cancelActiveTerminalPinchGesture()
+            return
+        }
+        switch recognizer.state {
+        case .began:
+            terminalPinchQuantizer.begin()
+        case .changed:
+            let steps = terminalPinchQuantizer.update(scale: Double(recognizer.scale))
+            for delta in steps {
+                guard canTerminalPinchNow else { break }
+                HapticsManager.shared.trigger(.selection, isLocked: isCurrentlyLocked)
+                NativeBridgeHandler.dispatchTerminalZoom(
+                    TerminalZoomEventPayload(delta: delta),
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
+        case .ended, .cancelled, .failed:
+            terminalPinchQuantizer.end()
+        default:
+            break
+        }
+    }
+
+    private var isDropAllowedNow: Bool {
+        !isCurrentlyLocked
+            && !isTornDown
+            && presentedViewController == nil
+            && shellState.loadError == nil
+            && AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked)
+            && isSwipeBackURLAllowed
+    }
+
+    private func installDropInteraction() {
+        let controller = DropTargetController(
+            isAllowedProvider: { [weak self] in self?.isDropAllowedNow ?? false },
+            onDropValidated: { [weak self] batch in
+                self?.handleValidatedDrop(batch)
+            }
+        )
+        controller.install(on: view)
+        dropTargetController = controller
+    }
+
+    private func handleValidatedDrop(_ batch: ValidatedDropBatch) {
+        guard isDropAllowedNow else { return }
+        if !batch.isEmpty {
+            HapticsManager.shared.trigger(.light, isLocked: isCurrentlyLocked)
+            NativeBridgeHandler.dispatchNativeDrop(
+                batch.eventPayload,
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+        if let warning = batch.warningMessage {
+            toastPresenter?.show(
+                NativeToastPayload(kind: .info, message: warning),
+                isLocked: isCurrentlyLocked
+            )
+        }
+    }
+
     private func installSwipeBackGesture() {
         // Keep WKWebView's built-in back/forward gesture disabled globally so WebKit
         // never steals Notes sidebar swipes, Ink strokes, or xterm.js touches.
@@ -1007,6 +1305,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeScanRequestID == nil,
               activeInkRequestID == nil,
+              activeQuickLookRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeScanResult(
@@ -1070,6 +1369,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeInkRequestID == nil,
               activeScanRequestID == nil,
+              activeQuickLookRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeInkResult(
@@ -1114,6 +1414,81 @@ public final class PocketWebViewController: UIViewController {
         }
     }
 
+    private func presentQuickLook(_ request: QuickLookRequest) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .locked),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard QuickLookPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard let originGuard else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .unauthorizedOrigin),
+                to: webView,
+                originGuard: nil
+            )
+            return
+        }
+        guard activeQuickLookRequestID == nil,
+              activeScanRequestID == nil,
+              activeInkRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeQuickLookRequestID = requestID
+        activeQuickLookHandle = QuickLookPresenter.present(
+            request: request,
+            originGuard: originGuard,
+            isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? true },
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeQuickLookRequestID == requestID, !self.isTornDown else { return }
+            self.activeQuickLookRequestID = nil
+            self.activeQuickLookHandle = nil
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveQuickLook(notifyReason: QuickLookCancelReason?) {
+        let requestID = activeQuickLookRequestID
+        let handle = activeQuickLookHandle
+        activeQuickLookRequestID = nil
+        activeQuickLookHandle = nil
+        if let handle {
+            handle.cancelAndDismiss(notifyReason: nil)
+        }
+        if let notifyReason, let requestID {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: requestID, reason: notifyReason),
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+    }
+
     private func installBridgeUserScript() {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
@@ -1146,10 +1521,15 @@ public final class PocketWebViewController: UIViewController {
                 self.shellState.currentURL = url
                 if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                     self.setSwipeBackEnabled(false)
+                    self.isTerminalFocused = false
+                    self.updateTerminalPinchRecognizerState()
+                    self.windowTitleState.resetForServerSwitch()
+                    self.applyWindowSceneTitle()
                     self.applyThemeSurface(.defaultLight)
                     self.syncNativeDockAttribute(visible: false)
                 } else {
                     self.updateSwipeBackRecognizerState()
+                    self.updateTerminalPinchRecognizerState()
                 }
                 if let profileID = self.activeProfileID,
                    self.originGuard?.isSameOriginNavigation(url: url) == true {
@@ -1177,6 +1557,37 @@ public final class PocketWebViewController: UIViewController {
                 self?.handleSpotlightResyncRequested(rawReason: rawReason)
             }
         }
+        commandPaletteResyncObserver = NotificationCenter.default.addObserver(
+            forName: CommandPaletteStore.resyncRequestedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[CommandPaletteStore.resyncReasonUserInfoKey] as? String
+            Task { @MainActor [weak self] in
+                self?.handleCommandPaletteResyncRequested(rawReason: rawReason)
+            }
+        }
+        offlineNotesResyncObserver = NotificationCenter.default.addObserver(
+            forName: OfflineNotesStore.resyncRequestedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[OfflineNotesStore.resyncReasonUserInfoKey] as? String
+            Task { @MainActor [weak self] in
+                self?.handleOfflineNotesResyncRequested(rawReason: rawReason)
+            }
+        }
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkPathObserver.networkDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
+            Task { @MainActor [weak self] in
+                guard let payload else { return }
+                self?.handleNetworkPathDidChange(payload)
+            }
+        }
     }
 
     private func handleNavigationError(_ error: Error) {
@@ -1202,6 +1613,50 @@ public final class PocketWebViewController: UIViewController {
         shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
         chromeStore?.setHasLoadError(true)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
+    }
+
+    private func handleNetworkPathDidChange(_ payload: NetworkChangeEventPayload) {
+        guard !isTornDown, payload.online else { return }
+        if !isCurrentlyLocked, let profile = activeProfile {
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown, !self.isCurrentlyLocked else { return }
+                await OfflineNotesStore.shared.flushStudySyncQueue(
+                    for: profile,
+                    isLocked: self.isCurrentlyLocked
+                )
+            }
+        }
+        if isCurrentlyLocked || !shellState.hasLoadedOnce {
+            pendingNetworkChange = payload
+            return
+        }
+        dispatchNetworkChangeIfEligible(payload)
+    }
+
+    private func flushPendingNetworkChangeIfNeeded() {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let pending = pendingNetworkChange else {
+            return
+        }
+        pendingNetworkChange = nil
+        dispatchNetworkChangeIfEligible(pending)
+    }
+
+    private func dispatchNetworkChangeIfEligible(_ payload: NetworkChangeEventPayload) {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        NativeBridgeHandler.dispatchNetworkChange(
+            payload,
+            to: webView,
+            originGuard: originGuard
+        )
     }
 
     private func flushPendingNavigationIfNeeded() {
@@ -1244,6 +1699,61 @@ public final class PocketWebViewController: UIViewController {
             originGuard: originGuard
         )
     }
+
+    private func handleCommandPaletteResyncRequested(rawReason: String?) {
+        guard !isTornDown else { return }
+        let reason = rawReason.flatMap(CommandPaletteResyncReason.init(rawValue:)) ?? .unlocked
+        pendingCommandPaletteResyncReason = reason
+        flushPendingCommandPaletteResyncIfNeeded()
+    }
+
+    private func flushPendingCommandPaletteResyncIfNeeded() {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let reason = pendingCommandPaletteResyncReason,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingCommandPaletteResyncReason = nil
+        NativeBridgeHandler.dispatchCommandPaletteResync(
+            CommandPaletteResyncEventPayload(reason: reason),
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func handleOfflineNotesResyncRequested(rawReason: String?) {
+        guard !isTornDown, OfflineNotesStore.shared.isEnabled else {
+            pendingOfflineNotesResyncReason = nil
+            return
+        }
+        let reason = rawReason.flatMap(OfflineNotesResyncReason.init(rawValue:)) ?? .enabled
+        pendingOfflineNotesResyncReason = reason
+        flushPendingOfflineNotesResyncIfNeeded()
+    }
+
+    private func flushPendingOfflineNotesResyncIfNeeded() {
+        guard !isTornDown else { return }
+        guard OfflineNotesStore.shared.isEnabled else {
+            pendingOfflineNotesResyncReason = nil
+            return
+        }
+        guard !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let reason = pendingOfflineNotesResyncReason,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingOfflineNotesResyncReason = nil
+        NativeBridgeHandler.dispatchOfflineNotesResync(
+            OfflineNotesResyncEventPayload(reason: reason),
+            to: webView,
+            originGuard: originGuard
+        )
+    }
 }
 
 extension PocketWebViewController: WKNavigationDelegate {
@@ -1260,6 +1770,8 @@ extension PocketWebViewController: WKNavigationDelegate {
             shellState.currentURL = url
             if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                 setSwipeBackEnabled(false)
+                isTerminalFocused = false
+                updateTerminalPinchRecognizerState()
                 applyThemeSurface(.defaultLight)
                 syncNativeDockAttribute(visible: false)
             }
@@ -1283,10 +1795,14 @@ extension PocketWebViewController: WKNavigationDelegate {
             onDidFinishLoad?(activeProfileID, Date())
         }
         syncNativeDockAttribute(visible: chromeStore?.dock.shouldReserveBottomInset ?? false)
+        applyWindowSceneTitle()
         revealAfterFirstPaint()
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
         flushPendingSpotlightResyncIfNeeded()
+        flushPendingCommandPaletteResyncIfNeeded()
+        flushPendingOfflineNotesResyncIfNeeded()
+        flushPendingNetworkChangeIfNeeded()
     }
 
     public func webView(
@@ -1307,8 +1823,15 @@ extension PocketWebViewController: WKNavigationDelegate {
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
         chromeStore?.resetStateOnLogoutOrServerSwitch()
+        toastPresenter?.dismiss()
+        isTerminalFocused = false
+        cancelActiveTerminalPinchGesture()
+        updateTerminalPinchRecognizerState()
+        windowTitleState.resetForServerSwitch()
+        applyWindowSceneTitle()
         self.webView.suppressInputAssistant = false
         setSwipeBackEnabled(false)
         applyThemeSurface(.defaultLight)
@@ -1415,6 +1938,9 @@ extension PocketWebViewController: WKNavigationDelegate {
 
 extension PocketWebViewController: UIGestureRecognizerDelegate {
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            return canTerminalPinchNow
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return true }
         guard canSwipeBackNow else { return false }
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
@@ -1432,6 +1958,11 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            // Only while PTY terminal pinch is active, prevent WKScrollView from
+            // intercepting the pinch as page zoom; Notes/Ink/Chat stay untouched.
+            return canTerminalPinchNow && (otherGestureRecognizer is UIPinchGestureRecognizer)
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
         // Require WKScrollView and inner overflow scroll views (WKChildScrollView)
         // to yield to the left-edge recognizer on enabled detail routes.
@@ -1442,6 +1973,9 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            return false
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
         // Allow simultaneous touch tracking with WebKit's non-pan touch recognizer
         // (UIWebTouchEventsGestureRecognizer) so it does not prevent the left-edge

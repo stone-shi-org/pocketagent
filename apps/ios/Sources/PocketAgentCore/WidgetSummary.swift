@@ -138,6 +138,7 @@ public enum WidgetReachability: String, Codable, Equatable, Hashable, Sendable {
     case offline
     case unauthenticated
     case unconfigured
+    case locked
 
     public var shortLabel: String {
         switch self {
@@ -151,6 +152,8 @@ public enum WidgetReachability: String, Codable, Equatable, Hashable, Sendable {
             return "Sign in"
         case .unconfigured:
             return "Set up"
+        case .locked:
+            return "Locked"
         }
     }
 }
@@ -171,6 +174,9 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
     public let onlineHosts: Int
     public let totalHosts: Int
     public let fetchedAt: Date
+    /// Short, fixed/sanitized non-sensitive error label (e.g. `"Offline"`, `"Redirect blocked"`,
+    /// `"Server error (502)"`), never containing response bodies, URLs, prompts, or secrets.
+    public let lastErrorMessage: String?
 
     public init(
         profileID: UUID? = nil,
@@ -185,7 +191,8 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
         queuedCount: Int = 0,
         onlineHosts: Int = 0,
         totalHosts: Int = 0,
-        fetchedAt: Date = Date()
+        fetchedAt: Date = Date(),
+        lastErrorMessage: String? = nil
     ) {
         self.profileID = profileID
         self.serverName = serverName
@@ -200,6 +207,7 @@ public struct WidgetSummarySnapshot: Codable, Equatable, Hashable, Sendable {
         self.onlineHosts = max(0, onlineHosts)
         self.totalHosts = max(0, totalHosts)
         self.fetchedAt = fetchedAt
+        self.lastErrorMessage = WidgetSummaryMapper.sanitizeErrorMessage(lastErrorMessage)
     }
 
     public func isStale(at now: Date = Date(), maxAgeSeconds: TimeInterval = 900) -> Bool {
@@ -282,9 +290,10 @@ public enum WidgetSummaryMapper {
     public static func offline(
         profile: ServerProfile,
         previous: WidgetSummarySnapshot? = nil,
-        fetchedAt: Date = Date()
+        fetchedAt: Date = Date(),
+        errorMessage: String? = nil
     ) -> WidgetSummarySnapshot {
-        let sameProfile = previous?.profileID == profile.id ? previous : nil
+        let sameProfile = previous?.profileID == profile.id && previous?.reachability != .locked ? previous : nil
         return WidgetSummarySnapshot(
             profileID: profile.id,
             serverName: profile.name,
@@ -298,8 +307,34 @@ public enum WidgetSummaryMapper {
             queuedCount: sameProfile?.queuedCount ?? 0,
             onlineHosts: 0,
             totalHosts: sameProfile?.totalHosts ?? (profile.kind == .hub ? 0 : 1),
-            fetchedAt: sameProfile?.fetchedAt ?? fetchedAt
+            fetchedAt: sameProfile?.fetchedAt ?? fetchedAt,
+            lastErrorMessage: errorMessage ?? "Offline"
         )
+    }
+
+    public static func locked(
+        profile: ServerProfile? = nil,
+        fetchedAt: Date = Date()
+    ) -> WidgetSummarySnapshot {
+        WidgetSummarySnapshot(
+            profileID: profile?.id,
+            serverName: profile?.name ?? "PocketAgent",
+            serverKind: profile?.kind ?? .unknown,
+            reachability: .locked,
+            fetchedAt: fetchedAt,
+            lastErrorMessage: "Unlock PocketAgent"
+        )
+    }
+
+    public static func sanitizeErrorMessage(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        let trimmed = String(String.UnicodeScalarView(cleaned))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(WidgetRefreshPolicy.maxErrorMessageLength))
     }
 
     public static func unconfigured(at now: Date = Date()) -> WidgetSummarySnapshot {
@@ -335,28 +370,22 @@ public enum WidgetSummaryMapper {
             interval = (snapshot.pendingApprovals > 0 || snapshot.activeAgents > 0) ? 300 : 900
         case .offline:
             interval = 600
-        case .unauthenticated, .unconfigured:
+        case .unauthenticated, .unconfigured, .locked:
             interval = 1800
         }
         return now.addingTimeInterval(interval)
     }
 
     public static func approvalsURL(hostID: String? = nil) -> URL {
-        if let hostID, !hostID.isEmpty,
-           var comps = URLComponents(string: "pocketagent://agents") {
-            comps.queryItems = [URLQueryItem(name: "host", value: hostID)]
-            if let url = comps.url { return url }
-        }
-        return URL(string: "pocketagent://agents")!
+        WidgetDeepLinks.agentsURL(hostID: hostID)
     }
 
     public static func quickCaptureURL(hostID: String? = nil) -> URL {
-        if let hostID, !hostID.isEmpty,
-           var comps = URLComponents(string: "pocketagent://quick-capture") {
-            comps.queryItems = [URLQueryItem(name: "host", value: hostID)]
-            if let url = comps.url { return url }
-        }
-        return URL(string: "pocketagent://quick-capture")!
+        WidgetDeepLinks.quickCaptureFallbackURL(hostID: hostID)
+    }
+
+    public static func nativeCaptureURL(hostID: String? = nil) -> URL {
+        WidgetDeepLinks.nativeCaptureURL(hostID: hostID)
     }
 }
 
@@ -385,21 +414,56 @@ public struct WidgetSummarySnapshotStore: Sendable {
     }
 }
 
-/// Lightweight authenticated `URLSession` client fetching `GET /api/agents/summary`
-/// (standalone) or `GET /api/hub/agents/summary` (Hub) for Home & Lock Screen widgets.
-public struct WidgetSummaryClient: @unchecked Sendable {
-    private let session: URLSession
+/// Outcome of a single `WidgetSummaryClient` fetch attempt.
+public struct WidgetSummaryFetchOutcome: Equatable, Sendable {
+    public let snapshot: WidgetSummarySnapshot
+    public let failureReason: WidgetRefreshFailureReason?
+    public let didAttemptNetwork: Bool
+
+    public init(
+        snapshot: WidgetSummarySnapshot,
+        failureReason: WidgetRefreshFailureReason? = nil,
+        didAttemptNetwork: Bool
+    ) {
+        self.snapshot = snapshot
+        self.failureReason = failureReason
+        self.didAttemptNetwork = didAttemptNetwork
+    }
+}
+
+/// Lightweight authenticated client fetching `GET /api/agents/summary` (standalone)
+/// or `GET /api/hub/agents/summary` (Hub) for Home & Lock Screen widgets.
+///
+/// Always validates target URLs against `OriginGuard` and refuses cross-origin
+/// redirects via `HeadlessHTTPTransport` / `SameOriginRedirectDelegate` so session
+/// cookies can never be forwarded to a different origin.
+public struct WidgetSummaryClient: Sendable {
+    private let transport: HeadlessHTTPTransport
     private let cookieProvider: SessionCookieProvider
 
-    public init(session: URLSession = .shared, cookieProvider: SessionCookieProvider) {
-        self.session = session
+    public init(
+        transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
+        cookieProvider: SessionCookieProvider
+    ) {
+        self.transport = transport
+        self.cookieProvider = cookieProvider
+    }
+
+    public init(session: URLSession, cookieProvider: SessionCookieProvider) {
+        let cfg = (session.configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.transport = URLSessionHeadlessTransport(configuration: cfg)
         self.cookieProvider = cookieProvider
     }
 
     public static func makeRequest(for profile: ServerProfile, cookieHeader: String) -> URLRequest? {
         let path = WidgetSummaryMapper.endpointPath(for: profile.kind)
         guard let normalized = try? ServerURLNormalizer.normalize(profile.urlString),
-              let url = URL(string: "\(normalized)\(path)") else {
+              let originGuard = OriginGuard(allowedURLString: normalized),
+              let url = URL(string: "\(normalized)\(path)"),
+              originGuard.isSameOriginNavigation(url: url) else {
             return nil
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
@@ -415,36 +479,116 @@ public struct WidgetSummaryClient: @unchecked Sendable {
         previous: WidgetSummarySnapshot? = nil,
         now: Date = Date()
     ) async -> WidgetSummarySnapshot {
+        await fetchSummaryOutcome(for: profile, previous: previous, now: now).snapshot
+    }
+
+    public func fetchSummaryOutcome(
+        for profile: ServerProfile,
+        previous: WidgetSummarySnapshot? = nil,
+        now: Date = Date()
+    ) async -> WidgetSummaryFetchOutcome {
         guard let baseURL = profile.url,
-              let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
-              !cookieHeader.isEmpty else {
-            return WidgetSummaryMapper.unauthenticated(profile: profile, fetchedAt: now)
+              let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.offline(
+                    profile: profile,
+                    previous: previous,
+                    fetchedAt: now,
+                    errorMessage: "Invalid server URL"
+                ),
+                failureReason: .networkUnavailable,
+                didAttemptNetwork: false
+            )
+        }
+        guard let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.unauthenticated(profile: profile, fetchedAt: now),
+                failureReason: .unauthenticated,
+                didAttemptNetwork: false
+            )
         }
         guard let request = Self.makeRequest(for: profile, cookieHeader: cookieHeader) else {
-            return WidgetSummaryMapper.offline(profile: profile, previous: previous, fetchedAt: now)
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.offline(
+                    profile: profile,
+                    previous: previous,
+                    fetchedAt: now,
+                    errorMessage: "Invalid server URL"
+                ),
+                failureReason: .networkUnavailable,
+                didAttemptNetwork: false
+            )
         }
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                return WidgetSummaryMapper.offline(profile: profile, previous: previous, fetchedAt: now)
-            }
+            let (data, http) = try await transport.data(for: request, originGuard: originGuard)
             if http.statusCode == 401 || http.statusCode == 403 {
-                return WidgetSummaryMapper.unauthenticated(profile: profile, fetchedAt: now)
+                return WidgetSummaryFetchOutcome(
+                    snapshot: WidgetSummaryMapper.unauthenticated(profile: profile, fetchedAt: now),
+                    failureReason: .unauthenticated,
+                    didAttemptNetwork: true
+                )
             }
             guard (200...299).contains(http.statusCode) else {
-                return WidgetSummaryMapper.offline(profile: profile, previous: previous, fetchedAt: now)
+                return WidgetSummaryFetchOutcome(
+                    snapshot: WidgetSummaryMapper.offline(
+                        profile: profile,
+                        previous: previous,
+                        fetchedAt: now,
+                        errorMessage: "Server error (\(http.statusCode))"
+                    ),
+                    failureReason: .serverError,
+                    didAttemptNetwork: true
+                )
             }
             let decoder = JSONDecoder()
             if profile.kind == .hub {
                 if let hubDTO = try? decoder.decode(HubAgentSummaryResponseDTO.self, from: data) {
-                    return WidgetSummaryMapper.fromHub(hubDTO, profile: profile, fetchedAt: now)
+                    return WidgetSummaryFetchOutcome(
+                        snapshot: WidgetSummaryMapper.fromHub(hubDTO, profile: profile, fetchedAt: now),
+                        failureReason: nil,
+                        didAttemptNetwork: true
+                    )
                 }
             } else if let standaloneDTO = try? decoder.decode(AgentStatusSummaryDTO.self, from: data) {
-                return WidgetSummaryMapper.fromStandalone(standaloneDTO, profile: profile, fetchedAt: now)
+                return WidgetSummaryFetchOutcome(
+                    snapshot: WidgetSummaryMapper.fromStandalone(standaloneDTO, profile: profile, fetchedAt: now),
+                    failureReason: nil,
+                    didAttemptNetwork: true
+                )
             }
-            return WidgetSummaryMapper.offline(profile: profile, previous: previous, fetchedAt: now)
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.offline(
+                    profile: profile,
+                    previous: previous,
+                    fetchedAt: now,
+                    errorMessage: "Invalid response"
+                ),
+                failureReason: .invalidResponse,
+                didAttemptNetwork: true
+            )
+        } catch HeadlessClientError.crossOriginRedirectRefused {
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.offline(
+                    profile: profile,
+                    previous: previous,
+                    fetchedAt: now,
+                    errorMessage: "Redirect blocked"
+                ),
+                failureReason: .crossOriginRedirectRefused,
+                didAttemptNetwork: true
+            )
         } catch {
-            return WidgetSummaryMapper.offline(profile: profile, previous: previous, fetchedAt: now)
+            return WidgetSummaryFetchOutcome(
+                snapshot: WidgetSummaryMapper.offline(
+                    profile: profile,
+                    previous: previous,
+                    fetchedAt: now,
+                    errorMessage: "Offline"
+                ),
+                failureReason: .networkUnavailable,
+                didAttemptNetwork: true
+            )
         }
     }
 }
