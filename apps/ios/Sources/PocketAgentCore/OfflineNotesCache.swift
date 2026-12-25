@@ -896,6 +896,24 @@ public final class OfflineNotesCache: @unchecked Sendable {
         try? saveIndexLocked(index, forNormalizedServerID: key)
     }
 
+    /// Returns the cached SHA-256 note version for `(serverID, hostId, vaultId, path)`
+    /// without reading the Markdown body from disk.
+    public func cachedVersion(
+        forServerID serverID: String,
+        hostId: String?,
+        vaultId: String,
+        path: String
+    ) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard defaults.bool(forKey: enabledKey) else { return nil }
+        let key = serverID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard SpotlightRequestValidator.isValidServerID(key) else { return nil }
+        let noteID = OfflineCachedNote.makeNoteID(hostId: hostId, vaultId: vaultId, path: path)
+        let index = loadIndexLocked(forNormalizedServerID: key)
+        return index.entries.first(where: { $0.id == noteID })?.version
+    }
+
     public func stats(forServerID serverID: String) -> OfflineNotesCacheStats {
         lock.lock()
         defer { lock.unlock() }
@@ -1036,6 +1054,9 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
     /// SHA-256 note version captured when the note was cached; nil only after
     /// explicit user conflict override ("Apply Mine").
     public var baseVersion: String?
+    /// Monotonically increasing local edit revision bumped on every merge/update
+    /// so an in-flight flush completion never deletes or clobbers a newer tap.
+    public var revision: Int
     public var status: OfflineStudySyncStatus
     public var attemptCount: Int
     public var lastError: String?
@@ -1043,6 +1064,27 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
     public var conflictActorLabel: String?
     public let createdAt: Date
     public var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case serverId
+        case hostId
+        case vaultId
+        case path
+        case noteTitle
+        case mastery
+        case lastReviewed
+        case nextReview
+        case baseVersion
+        case revision
+        case status
+        case attemptCount
+        case lastError
+        case conflictServerVersion
+        case conflictActorLabel
+        case createdAt
+        case updatedAt
+    }
 
     public init(
         id: UUID = UUID(),
@@ -1055,6 +1097,7 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         lastReviewed: String? = nil,
         nextReview: String? = nil,
         baseVersion: String? = nil,
+        revision: Int = 1,
         status: OfflineStudySyncStatus = .pending,
         attemptCount: Int = 0,
         lastError: String? = nil,
@@ -1073,6 +1116,7 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         self.lastReviewed = lastReviewed
         self.nextReview = nextReview
         self.baseVersion = baseVersion
+        self.revision = max(1, revision)
         self.status = status
         self.attemptCount = max(0, attemptCount)
         self.lastError = lastError
@@ -1080,6 +1124,32 @@ public struct QueuedMasteryUpdate: Codable, Equatable, Hashable, Identifiable, S
         self.conflictActorLabel = conflictActorLabel
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+    }
+
+    /// Backward-compatible decoder defaulting `revision` to `1` for persisted queue
+    /// entries written before revision tracking was added.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.serverId = try container.decode(String.self, forKey: .serverId).lowercased()
+        self.hostId = try container.decodeIfPresent(String.self, forKey: .hostId)
+        self.vaultId = try container.decode(String.self, forKey: .vaultId)
+        self.path = try container.decode(String.self, forKey: .path)
+        self.noteTitle = try container.decode(String.self, forKey: .noteTitle)
+        let rawMastery = try container.decode(Int.self, forKey: .mastery)
+        self.mastery = max(OfflineNotesLimits.minMasteryLevel, min(OfflineNotesLimits.maxMasteryLevel, rawMastery))
+        self.lastReviewed = try container.decodeIfPresent(String.self, forKey: .lastReviewed)
+        self.nextReview = try container.decodeIfPresent(String.self, forKey: .nextReview)
+        self.baseVersion = try container.decodeIfPresent(String.self, forKey: .baseVersion)
+        let rawRevision = try container.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+        self.revision = max(1, rawRevision)
+        self.status = try container.decode(OfflineStudySyncStatus.self, forKey: .status)
+        self.attemptCount = max(0, try container.decode(Int.self, forKey: .attemptCount))
+        self.lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        self.conflictServerVersion = try container.decodeIfPresent(String.self, forKey: .conflictServerVersion)
+        self.conflictActorLabel = try container.decodeIfPresent(String.self, forKey: .conflictActorLabel)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 
     public var noteKey: String {
@@ -1335,6 +1405,9 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
 
     private let lock = NSLock()
     private let fileManager = FileManager.default
+    /// Single-flight guard keyed by normalized `serverId` so concurrent flushes
+    /// can never double-send the same item.
+    private var inFlightServerIDs: Set<String> = []
 
     public init(
         rootDirectoryURL: URL? = nil,
@@ -1399,6 +1472,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             if updated.baseVersion == nil, let baseVersion {
                 updated.baseVersion = baseVersion
             }
+            updated.revision += 1
             updated.status = .pending
             updated.attemptCount = 0
             updated.lastError = nil
@@ -1424,6 +1498,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             lastReviewed: lastReviewed,
             nextReview: nextReview,
             baseVersion: baseVersion,
+            revision: 1,
             status: .pending,
             createdAt: now,
             updatedAt: now
@@ -1443,6 +1518,7 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         var envelope = loadEnvelopeLocked()
         guard let idx = envelope.items.firstIndex(where: { $0.id == id }) else { return nil }
         envelope.items[idx].baseVersion = envelope.items[idx].conflictServerVersion
+        envelope.items[idx].revision += 1
         envelope.items[idx].status = .pending
         envelope.items[idx].attemptCount = 0
         envelope.items[idx].lastError = nil
@@ -1461,7 +1537,11 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         let before = envelope.items.count
         envelope.items.removeAll { $0.id == id }
         if envelope.items.count != before {
-            try? saveEnvelopeLocked(envelope)
+            if envelope.items.isEmpty {
+                try? fileManager.removeItem(at: queueFileURL)
+            } else {
+                try? saveEnvelopeLocked(envelope)
+            }
         }
     }
 
@@ -1488,8 +1568,17 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
     }
 
     /// Flushes due queued mastery updates for `profile` via `transport`.
-    /// Never overwrites a `409 version_conflict` automatically — parks it in
-    /// `.conflict` until the user explicitly chooses **Apply Mine** or **Discard**.
+    ///
+    /// Guarantees:
+    /// - Single-flight per `serverId` so concurrent flushes cannot double-send items.
+    /// - Revision-checked completions on success, `409 version_conflict`, and all
+    ///   failure paths so a newer local mastery tap made while a PATCH is in flight
+    ///   is never deleted or clobbered by the older response: on success with a
+    ///   newer local revision, the item remains `.pending` with `baseVersion`
+    ///   advanced to the server's `newVersion` and the cache retains the newer
+    ///   local values.
+    /// - Never overwrites a `409 version_conflict` automatically — parks it in
+    ///   `.conflict` until the user explicitly chooses **Apply Mine** or **Discard**.
     public func flush(
         for profile: ServerProfile,
         transport: StudyMasteryTransport,
@@ -1497,14 +1586,19 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         now: Date = Date()
     ) async -> StudySyncFlushReport {
         let serverID = profile.id.uuidString.lowercased()
-        let due = allItems(forServerID: serverID).filter {
-            $0.status == .pending || $0.status == .failedRetryable
-        }
-        guard !due.isEmpty else {
+        guard acquireFlushSlot(forServerID: serverID) else {
             return StudySyncFlushReport(
-                remainingPending: allItems(forServerID: serverID).filter {
-                    $0.status == .pending || $0.status == .failedRetryable
-                }.count
+                remainingPending: pendingCount(forServerID: serverID)
+            )
+        }
+        defer { releaseFlushSlot(forServerID: serverID) }
+
+        let dueIDs = allItems(forServerID: serverID)
+            .filter { $0.status == .pending || $0.status == .failedRetryable }
+            .map(\.id)
+        guard !dueIDs.isEmpty else {
+            return StudySyncFlushReport(
+                remainingPending: pendingCount(forServerID: serverID)
             )
         }
 
@@ -1516,54 +1610,87 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         var pausedForAuth = false
         var pausedForOffline = false
 
-        for item in due {
+        for candidateID in dueIDs {
+            if Task.isCancelled { break }
+            // Re-read the latest queued snapshot right before sending so we send the
+            // freshest revision (and skip items wiped/removed while an earlier item ran).
+            guard let sentItem = currentDueItem(id: candidateID, serverID: serverID) else {
+                continue
+            }
+            let sentRevision = sentItem.revision
             attempted += 1
-            let outcome = await transport.sync(update: item, profile: profile)
+            let outcome = await transport.sync(update: sentItem, profile: profile)
+
             switch outcome {
             case .succeeded(let newVersion, let mastery, let lastReviewed, let nextReview):
-                remove(id: item.id)
-                cache?.updateLessonMetadata(
-                    forServerID: serverID,
-                    hostId: item.hostId,
-                    vaultId: item.vaultId,
-                    path: item.path,
+                let handled = applySuccess(
+                    sentItem: sentItem,
+                    sentRevision: sentRevision,
+                    serverID: serverID,
+                    newVersion: newVersion,
                     mastery: mastery,
                     lastReviewed: lastReviewed,
                     nextReview: nextReview,
-                    version: newVersion
+                    cache: cache
                 )
-                succeeded += 1
+                if handled {
+                    succeeded += 1
+                }
 
             case .versionConflict(let serverVersion, let actorLabel, let message):
-                markConflict(
-                    id: item.id,
+                if applyConflictIfUnchanged(
+                    id: sentItem.id,
+                    expectedRevision: sentRevision,
                     serverVersion: serverVersion,
                     actorLabel: actorLabel,
                     message: message,
                     now: now
-                )
-                conflicts += 1
+                ) {
+                    conflicts += 1
+                }
 
             case .needsAuth:
-                markNeedsAuth(id: item.id, now: now)
+                markNeedsAuthIfUnchanged(
+                    id: sentItem.id,
+                    expectedRevision: sentRevision,
+                    now: now
+                )
                 pausedForAuth = true
 
             case .connectivityFailure(let message):
-                markConnectivityFailure(id: item.id, message: message, now: now)
-                retryableFailures += 1
+                if markConnectivityFailureIfUnchanged(
+                    id: sentItem.id,
+                    expectedRevision: sentRevision,
+                    message: message,
+                    now: now
+                ) {
+                    retryableFailures += 1
+                }
                 pausedForOffline = true
 
             case .retryableFailure(let message):
-                let finalStatus = markRetryableFailure(id: item.id, message: message, now: now)
-                if finalStatus == .failedPermanent {
-                    permanentFailures += 1
-                } else {
-                    retryableFailures += 1
+                if let finalStatus = markRetryableFailureIfUnchanged(
+                    id: sentItem.id,
+                    expectedRevision: sentRevision,
+                    message: message,
+                    now: now
+                ) {
+                    if finalStatus == .failedPermanent {
+                        permanentFailures += 1
+                    } else {
+                        retryableFailures += 1
+                    }
                 }
 
             case .permanentFailure(let message):
-                markPermanentFailure(id: item.id, message: message, now: now)
-                permanentFailures += 1
+                if markPermanentFailureIfUnchanged(
+                    id: sentItem.id,
+                    expectedRevision: sentRevision,
+                    message: message,
+                    now: now
+                ) {
+                    permanentFailures += 1
+                }
             }
 
             if pausedForAuth || pausedForOffline {
@@ -1571,9 +1698,6 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             }
         }
 
-        let remaining = allItems(forServerID: serverID).filter {
-            $0.status == .pending || $0.status == .failedRetryable
-        }.count
         return StudySyncFlushReport(
             attempted: attempted,
             succeeded: succeeded,
@@ -1582,20 +1706,128 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             permanentFailures: permanentFailures,
             pausedForAuth: pausedForAuth,
             pausedForOffline: pausedForOffline,
-            remainingPending: remaining
+            remainingPending: pendingCount(forServerID: serverID)
         )
     }
 
     // MARK: - Internal state transitions
 
-    private func markConflict(
+    private func acquireFlushSlot(forServerID serverID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if inFlightServerIDs.contains(serverID) {
+            return false
+        }
+        inFlightServerIDs.insert(serverID)
+        return true
+    }
+
+    private func releaseFlushSlot(forServerID serverID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        inFlightServerIDs.remove(serverID)
+    }
+
+    private func pendingCount(forServerID serverID: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadEnvelopeLocked().items.filter {
+            $0.serverId == serverID && ($0.status == .pending || $0.status == .failedRetryable)
+        }.count
+    }
+
+    private func currentDueItem(id: UUID, serverID: String) -> QueuedMasteryUpdate? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let item = loadEnvelopeLocked().items.first(where: { $0.id == id && $0.serverId == serverID }),
+              item.status == .pending || item.status == .failedRetryable else {
+            return nil
+        }
+        return item
+    }
+
+    /// Atomically applies a successful PATCH response under `lock`:
+    /// - If the item's revision is unchanged, removes it and updates the cache with
+    ///   the server's confirmed values + `newVersion`.
+    /// - If a newer local edit bumped `revision` while the PATCH was in flight,
+    ///   keeps the item `.pending` with `baseVersion = newVersion` and updates the
+    ///   cache using the NEWER local values + `newVersion` so the tap is never lost
+    ///   and the next flush does not hit a guaranteed 409.
+    private func applySuccess(
+        sentItem: QueuedMasteryUpdate,
+        sentRevision: Int,
+        serverID: String,
+        newVersion: String,
+        mastery: Int,
+        lastReviewed: String?,
+        nextReview: String?,
+        cache: OfflineNotesCache?
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var envelope = loadEnvelopeLocked()
+        guard let idx = envelope.items.firstIndex(where: { $0.id == sentItem.id }) else {
+            // Item was wiped/discarded while in flight; do not revive or clobber cache.
+            return false
+        }
+
+        var current = envelope.items[idx]
+        if current.revision == sentRevision {
+            envelope.items.remove(at: idx)
+            if envelope.items.isEmpty {
+                try? fileManager.removeItem(at: queueFileURL)
+            } else {
+                try? saveEnvelopeLocked(envelope)
+            }
+            cache?.updateLessonMetadata(
+                forServerID: serverID,
+                hostId: sentItem.hostId,
+                vaultId: sentItem.vaultId,
+                path: sentItem.path,
+                mastery: mastery,
+                lastReviewed: lastReviewed,
+                nextReview: nextReview,
+                version: newVersion
+            )
+            return true
+        }
+
+        // Newer local edit arrived while this PATCH was in flight.
+        if !newVersion.isEmpty {
+            current.baseVersion = newVersion
+        }
+        current.status = .pending
+        current.attemptCount = 0
+        current.lastError = nil
+        current.conflictServerVersion = nil
+        current.conflictActorLabel = nil
+        envelope.items[idx] = current
+        try? saveEnvelopeLocked(envelope)
+
+        cache?.updateLessonMetadata(
+            forServerID: serverID,
+            hostId: current.hostId,
+            vaultId: current.vaultId,
+            path: current.path,
+            mastery: current.mastery,
+            lastReviewed: current.lastReviewed,
+            nextReview: current.nextReview,
+            version: newVersion.isEmpty ? nil : newVersion
+        )
+        return true
+    }
+
+    @discardableResult
+    private func applyConflictIfUnchanged(
         id: UUID,
+        expectedRevision: Int,
         serverVersion: String?,
         actorLabel: String?,
         message: String,
         now: Date
-    ) {
-        updateItem(id: id) { item in
+    ) -> Bool {
+        updateItemIfRevisionMatches(id: id, expectedRevision: expectedRevision) { item in
             item.status = .conflict
             item.conflictServerVersion = serverVersion
             item.conflictActorLabel = actorLabel
@@ -1604,16 +1836,22 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
-    private func markNeedsAuth(id: UUID, now: Date) {
-        updateItem(id: id) { item in
+    private func markNeedsAuthIfUnchanged(id: UUID, expectedRevision: Int, now: Date) {
+        updateItemIfRevisionMatches(id: id, expectedRevision: expectedRevision) { item in
             item.status = .pending
             item.lastError = "Sign in to PocketAgent to sync study updates."
             item.updatedAt = now
         }
     }
 
-    private func markConnectivityFailure(id: UUID, message: String, now: Date) {
-        updateItem(id: id) { item in
+    @discardableResult
+    private func markConnectivityFailureIfUnchanged(
+        id: UUID,
+        expectedRevision: Int,
+        message: String,
+        now: Date
+    ) -> Bool {
+        updateItemIfRevisionMatches(id: id, expectedRevision: expectedRevision) { item in
             item.status = .failedRetryable
             item.lastError = String(message.prefix(240))
             item.updatedAt = now
@@ -1621,9 +1859,14 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
     }
 
     @discardableResult
-    private func markRetryableFailure(id: UUID, message: String, now: Date) -> OfflineStudySyncStatus {
-        var resulting: OfflineStudySyncStatus = .failedRetryable
-        updateItem(id: id) { item in
+    private func markRetryableFailureIfUnchanged(
+        id: UUID,
+        expectedRevision: Int,
+        message: String,
+        now: Date
+    ) -> OfflineStudySyncStatus? {
+        var resulting: OfflineStudySyncStatus?
+        let matched = updateItemIfRevisionMatches(id: id, expectedRevision: expectedRevision) { item in
             item.attemptCount += 1
             item.lastError = String(message.prefix(240))
             item.updatedAt = now
@@ -1634,24 +1877,39 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
             }
             resulting = item.status
         }
-        return resulting
+        return matched ? resulting : nil
     }
 
-    private func markPermanentFailure(id: UUID, message: String, now: Date) {
-        updateItem(id: id) { item in
+    @discardableResult
+    private func markPermanentFailureIfUnchanged(
+        id: UUID,
+        expectedRevision: Int,
+        message: String,
+        now: Date
+    ) -> Bool {
+        updateItemIfRevisionMatches(id: id, expectedRevision: expectedRevision) { item in
             item.status = .failedPermanent
             item.lastError = String(message.prefix(240))
             item.updatedAt = now
         }
     }
 
-    private func updateItem(id: UUID, mutate: (inout QueuedMasteryUpdate) -> Void) {
+    @discardableResult
+    private func updateItemIfRevisionMatches(
+        id: UUID,
+        expectedRevision: Int,
+        mutate: (inout QueuedMasteryUpdate) -> Void
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         var envelope = loadEnvelopeLocked()
-        guard let idx = envelope.items.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = envelope.items.firstIndex(where: { $0.id == id }),
+              envelope.items[idx].revision == expectedRevision else {
+            return false
+        }
         mutate(&envelope.items[idx])
         try? saveEnvelopeLocked(envelope)
+        return true
     }
 
     private func loadEnvelopeLocked() -> StudySyncQueueEnvelope {

@@ -229,12 +229,14 @@ public struct OfflineReaderView: View {
                     .lineLimit(1)
             }
 
-            if let mastery = note.mastery {
+            let displayedMastery = pendingUpdate?.mastery ?? note.mastery
+            let displayedNextReview = pendingUpdate?.nextReview ?? note.nextReview
+            if let mastery = displayedMastery {
                 HStack(spacing: 6) {
                     Label("L\(mastery) \(OfflineCachedNote.masteryDisplayName(for: mastery))", systemImage: "graduationcap.fill")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(mastery >= 3 ? PocketTheme.ok : PocketTheme.accent)
-                    if let nextReview = note.nextReview {
+                    if let nextReview = displayedNextReview {
                         Text("Review \(nextReview)")
                             .font(.caption2)
                             .foregroundStyle(PocketTheme.textDim)
@@ -321,7 +323,9 @@ public struct OfflineReaderView: View {
         profile: ServerProfile,
         pendingUpdate: QueuedMasteryUpdate?
     ) -> some View {
-        let currentMastery = note.mastery ?? 0
+        let displayedMastery = pendingUpdate?.mastery ?? note.mastery
+        let displayedNextReview = pendingUpdate?.nextReview ?? note.nextReview
+        let currentMastery = displayedMastery ?? 0
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Study Mastery & Review", systemImage: "graduationcap.fill")
@@ -346,6 +350,12 @@ public struct OfflineReaderView: View {
                     Text(pendingUpdate.lastError ?? "This note changed on the server before your offline mastery update synced.")
                         .font(.caption)
                         .foregroundStyle(PocketTheme.text)
+                    Text(
+                        "Pending local edit: L\(pendingUpdate.mastery) \(OfflineCachedNote.masteryDisplayName(for: pendingUpdate.mastery))"
+                        + (pendingUpdate.nextReview.map { " · Review \($0)" } ?? "")
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PocketTheme.textDim)
                     HStack(spacing: 8) {
                         Button("Apply Mine") {
                             notesStore.resolveConflictApplyMine(id: pendingUpdate.id, profile: profile)
@@ -373,11 +383,11 @@ public struct OfflineReaderView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(0...4, id: \.self) { level in
-                        let selected = note.mastery == level
+                        let selected = displayedMastery == level
                         Button {
                             HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
                             let today = Self.isoDateString(for: Date())
-                            let nextDate = note.nextReview ?? Self.isoDateString(
+                            let nextDate = displayedNextReview ?? Self.isoDateString(
                                 for: Calendar.current.date(byAdding: .day, value: Self.suggestedReviewIntervalDays(for: level), to: Date()) ?? Date()
                             )
                             notesStore.queueMasteryUpdate(
@@ -410,7 +420,7 @@ public struct OfflineReaderView: View {
             }
 
             HStack(spacing: 8) {
-                Text("Next review: \(note.nextReview ?? "Not scheduled")")
+                Text("Next review: \(displayedNextReview ?? "Not scheduled")")
                     .font(.caption)
                     .foregroundStyle(PocketTheme.textDim)
                 Spacer()

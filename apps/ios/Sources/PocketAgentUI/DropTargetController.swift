@@ -159,6 +159,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
 
     private func extractCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
         let suggestedName = provider.suggestedName
+        let registeredTypeIDs = provider.registeredTypeIdentifiers
 
         // 1. PDF (`com.adobe.pdf`)
         if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
@@ -167,29 +168,52 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
                 typeIdentifier: UTType.pdf.identifier,
                 kind: .pdf,
                 mimeType: DropPayloadValidator.allowedPDFMimeType,
+                registeredTypeIdentifiers: registeredTypeIDs,
                 suggestedName: suggestedName
             )
         }
 
-        // 2. Raster images (`public.image`) — prefer concrete type to preserve original format.
+        // 2. Raster images (`public.image`) — strictly resolve a concrete allowlisted UTI
+        // via Foundation-only `DropPayloadValidator`. Never default to `image/jpeg` and
+        // never fall back to `UIImage` for SVGs, unknown formats, or mismatched extensions.
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            let (typeID, mimeType) = Self.preferredImageType(for: provider)
+            guard let resolved = DropPayloadValidator.resolveAllowedImageType(
+                registeredTypeIdentifiers: registeredTypeIDs,
+                filename: suggestedName
+            ) else {
+                return RawDropCandidate(
+                    kind: .image,
+                    filename: suggestedName,
+                    mimeType: nil,
+                    registeredTypeIdentifiers: registeredTypeIDs,
+                    data: nil
+                )
+            }
+
             if let fileCandidate = await loadFileAsCandidate(
                 from: provider,
-                typeIdentifier: typeID,
+                typeIdentifier: resolved.typeIdentifier,
                 kind: .image,
-                mimeType: mimeType,
+                mimeType: resolved.mimeType,
+                registeredTypeIdentifiers: registeredTypeIDs,
                 suggestedName: suggestedName
             ) {
                 return fileCandidate
             }
+
+            // Only fall back to in-memory `UIImage` when the provider ALREADY declared
+            // a concrete allowlisted raster UTI + valid filename and simply lacks a file
+            // representation (e.g. direct UIImage drag).
             if provider.canLoadObject(ofClass: UIImage.self),
                let imageCandidate = await loadUIImageAsCandidate(
                    from: provider,
+                   resolvedType: resolved,
                    suggestedName: suggestedName
                ) {
                 return imageCandidate
             }
+
+            return nil
         }
 
         // 3. Web URLs (`public.url`) — only http:// or https:// links (rejects file:// / javascript:).
@@ -214,6 +238,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         typeIdentifier: String,
         kind: DropPayloadItemKind,
         mimeType: String,
+        registeredTypeIdentifiers: [String],
         suggestedName: String?
     ) async -> RawDropCandidate? {
         await withCheckedContinuation { continuation in
@@ -224,6 +249,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
                     at: url,
                     kind: kind,
                     mimeType: mimeType,
+                    registeredTypeIdentifiers: registeredTypeIdentifiers,
                     suggestedName: suggestedName,
                     maxBytes: DropPayloadLimits.maxFileBytes
                 )
@@ -234,6 +260,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
 
     private func loadUIImageAsCandidate(
         from provider: NSItemProvider,
+        resolvedType: ResolvedImageType,
         suggestedName: String?
     ) async -> RawDropCandidate? {
         await withCheckedContinuation { continuation in
@@ -244,27 +271,39 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
                     continuation.resume(returning: nil)
                     return
                 }
-                let data: Data?
-                let mimeType: String
-                if let jpeg = image.jpegData(compressionQuality: 0.90) {
-                    data = jpeg
-                    mimeType = "image/jpeg"
-                } else if let png = image.pngData() {
-                    data = png
-                    mimeType = "image/png"
+                let encoded: (data: Data, mimeType: String, uti: String)?
+                if resolvedType.mimeType == "image/png", let png = image.pngData(), !png.isEmpty {
+                    encoded = (png, "image/png", "public.png")
+                } else if let jpeg = image.jpegData(compressionQuality: 0.90), !jpeg.isEmpty {
+                    encoded = (jpeg, "image/jpeg", "public.jpeg")
+                } else if let png = image.pngData(), !png.isEmpty {
+                    encoded = (png, "image/png", "public.png")
                 } else {
-                    data = nil
-                    mimeType = "image/jpeg"
+                    encoded = nil
                 }
-                guard let data, !data.isEmpty else {
+                guard let encoded else {
                     continuation.resume(returning: nil)
                     return
                 }
+                let stem = suggestedName.flatMap { name -> String? in
+                    let ext = (name as NSString).pathExtension
+                    let candidate = (!ext.isEmpty && DropPayloadValidator.mimeType(forImageExtension: ext) != nil)
+                        ? (name as NSString).deletingPathExtension
+                        : name
+                    return candidate.isEmpty ? nil : candidate
+                }
+                let filename = DropPayloadValidator.sanitizeFilename(
+                    stem,
+                    mimeType: encoded.mimeType,
+                    fallbackStem: "image"
+                )
                 continuation.resume(returning: RawDropCandidate(
                     kind: .image,
-                    filename: suggestedName ?? "image.jpg",
-                    mimeType: mimeType,
-                    data: data
+                    filename: filename,
+                    mimeType: encoded.mimeType,
+                    registeredTypeIdentifiers: [encoded.uti],
+                    fileExtension: DropPayloadValidator.preferredExtension(for: encoded.mimeType),
+                    data: encoded.data
                 ))
             }
         }
@@ -312,40 +351,19 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
             let guardOnce = ResumeOnceBox()
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) { data, _ in
                 guard guardOnce.claim() else { return }
-                guard let data, !data.isEmpty else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let maxRawTextBytes = DropPayloadLimits.maxTextScalars * 4
-                let boundedData = data.count > maxRawTextBytes ? data.prefix(maxRawTextBytes) : data[...]
-                guard let text = String(data: Data(boundedData), encoding: .utf8) else {
+                guard let data,
+                      let decoded = DropPayloadValidator.decodeAndTruncateUTF8Text(data) else {
                     continuation.resume(returning: nil)
                     return
                 }
                 continuation.resume(returning: RawDropCandidate(
                     kind: .text,
                     mimeType: DropPayloadValidator.allowedTextMimeType,
-                    text: text
+                    text: decoded.text,
+                    textWasTruncated: decoded.wasTruncated
                 ))
             }
         }
-    }
-
-    private static func preferredImageType(for provider: NSItemProvider) -> (String, String) {
-        let candidates: [(UTType, String)] = [
-            (.png, "image/png"),
-            (.jpeg, "image/jpeg"),
-            (.webP, "image/webp"),
-            (.gif, "image/gif"),
-            (.heic, "image/heic"),
-            (.heif, "image/heif"),
-            (.tiff, "image/tiff"),
-            (.bmp, "image/bmp"),
-        ]
-        for (utType, mime) in candidates where provider.hasItemConformingToTypeIdentifier(utType.identifier) {
-            return (utType.identifier, mime)
-        }
-        return (UTType.image.identifier, "image/jpeg")
     }
 
     /// Reads a temporary `NSItemProvider` file representation strictly within `maxBytes`
@@ -355,22 +373,35 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         at url: URL?,
         kind: DropPayloadItemKind,
         mimeType: String,
+        registeredTypeIdentifiers: [String],
         suggestedName: String?,
         maxBytes: Int
     ) -> RawDropCandidate? {
         guard let url else { return nil }
         let fileName = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? url.lastPathComponent
+        let fileExt = url.pathExtension.isEmpty ? nil : url.pathExtension
 
         if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
            let fileSize = values.fileSize,
            fileSize > maxBytes {
-            // Return an oversized sentinel payload without loading the full file into memory
-            // so `DropPayloadValidator` produces the crisp size-limit warning.
+            // Sample only the first 64 header bytes (never allocating `maxBytes` in RAM)
+            // so `DropPayloadValidator` still rejects oversized disallowed/spoofed files
+            // as `.disallowedMimeType` and valid oversized files as `.fileTooLarge`.
+            let headerData: Data?
+            if let handle = try? FileHandle(forReadingFrom: url) {
+                defer { try? handle.close() }
+                headerData = (try? handle.read(upToCount: 64)) ?? nil
+            } else {
+                headerData = nil
+            }
             return RawDropCandidate(
                 kind: kind,
                 filename: fileName,
                 mimeType: mimeType,
-                data: Data(count: maxBytes + 1)
+                registeredTypeIdentifiers: kind == .image ? registeredTypeIdentifiers : nil,
+                fileExtension: fileExt,
+                data: headerData,
+                reportedByteCount: fileSize
             )
         }
 
@@ -382,18 +413,12 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
             return nil
         }
 
-        var resolvedMime = mimeType
-        if kind == .image,
-           let utType = UTType(filenameExtension: url.pathExtension),
-           let preferred = utType.preferredMIMEType,
-           let normalized = DropPayloadValidator.normalizeImageMimeType(preferred) {
-            resolvedMime = normalized
-        }
-
         return RawDropCandidate(
             kind: kind,
             filename: fileName,
-            mimeType: resolvedMime,
+            mimeType: mimeType,
+            registeredTypeIdentifiers: kind == .image ? registeredTypeIdentifiers : nil,
+            fileExtension: fileExt,
             data: data
         )
     }

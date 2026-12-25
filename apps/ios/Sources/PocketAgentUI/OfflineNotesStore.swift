@@ -180,6 +180,12 @@ public final class OfflineNotesStore: ObservableObject {
     ) -> QueuedMasteryUpdate? {
         guard isEnabled else { return nil }
         let serverID = profile.id.uuidString.lowercased()
+        let freshestBaseVersion = cache.cachedVersion(
+            forServerID: serverID,
+            hostId: note.hostId,
+            vaultId: note.vaultId,
+            path: note.path
+        ) ?? note.version
         let queued = studyQueue.enqueue(
             serverId: serverID,
             hostId: note.hostId,
@@ -189,7 +195,7 @@ public final class OfflineNotesStore: ObservableObject {
             mastery: mastery,
             lastReviewed: lastReviewed,
             nextReview: nextReview,
-            baseVersion: note.version
+            baseVersion: freshestBaseVersion
         )
         if queued != nil {
             cache.updateLessonMetadata(
@@ -251,6 +257,8 @@ public final class OfflineNotesStore: ObservableObject {
             lastStudySyncMessage = "\(report.conflicts) mastery update\(report.conflicts == 1 ? "" : "s") conflicted with a newer note version."
         } else if report.succeeded > 0 && report.remainingPending == 0 {
             lastStudySyncMessage = "Synced \(report.succeeded) study update\(report.succeeded == 1 ? "" : "s")."
+        } else if report.succeeded > 0 && report.remainingPending > 0 {
+            lastStudySyncMessage = "Synced \(report.succeeded) study update\(report.succeeded == 1 ? "" : "s"); \(report.remainingPending) newer edit\(report.remainingPending == 1 ? "" : "s") pending."
         } else if report.pausedForOffline {
             lastStudySyncMessage = "Offline — \(report.remainingPending) study update(s) queued."
         } else if report.permanentFailures > 0 {

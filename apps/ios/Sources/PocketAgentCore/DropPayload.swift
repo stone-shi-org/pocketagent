@@ -27,24 +27,46 @@ public struct RawDropCandidate: Equatable, Sendable {
     public let kind: DropPayloadItemKind
     public let filename: String?
     public let mimeType: String?
+    /// Concrete UTType identifiers reported by `NSItemProvider.registeredTypeIdentifiers`.
+    /// When present for `.image`, `DropPayloadValidator` requires a concrete allowlisted
+    /// raster type identifier (rejecting `public.svg-image`, generic `public.image`, etc.)
+    /// plus extension and magic-byte consistency.
+    public let registeredTypeIdentifiers: [String]?
+    /// Explicit file extension (e.g. from the delivered file URL), checked strictly
+    /// against the allowlist and resolved MIME.
+    public let fileExtension: String?
     public let data: Data?
+    /// Optional pre-checked byte count for oversized files whose full payload was not
+    /// loaded into RAM (only header bytes were sampled for magic-byte validation).
+    public let reportedByteCount: Int?
     public let text: String?
     public let urlString: String?
+    /// True when the raw UTF-8 text exceeded the drop byte/scalar ceiling and was
+    /// truncated cleanly on a Unicode scalar boundary before validation.
+    public let textWasTruncated: Bool
 
     public init(
         kind: DropPayloadItemKind,
         filename: String? = nil,
         mimeType: String? = nil,
+        registeredTypeIdentifiers: [String]? = nil,
+        fileExtension: String? = nil,
         data: Data? = nil,
+        reportedByteCount: Int? = nil,
         text: String? = nil,
-        urlString: String? = nil
+        urlString: String? = nil,
+        textWasTruncated: Bool = false
     ) {
         self.kind = kind
         self.filename = filename
         self.mimeType = mimeType
+        self.registeredTypeIdentifiers = registeredTypeIdentifiers
+        self.fileExtension = fileExtension
         self.data = data
+        self.reportedByteCount = reportedByteCount
         self.text = text
         self.urlString = urlString
+        self.textWasTruncated = textWasTruncated
     }
 }
 
@@ -92,15 +114,18 @@ public struct ValidatedDropBatch: Equatable, Sendable {
     public let items: [DropPayloadItem]
     public let rejections: [DropPayloadRejection]
     public let totalRawBytes: Int
+    public let hasTruncatedText: Bool
 
     public init(
         items: [DropPayloadItem],
         rejections: [DropPayloadRejection],
-        totalRawBytes: Int
+        totalRawBytes: Int,
+        hasTruncatedText: Bool = false
     ) {
         self.items = items
         self.rejections = rejections
         self.totalRawBytes = totalRawBytes
+        self.hasTruncatedText = hasTruncatedText
     }
 
     public var isEmpty: Bool {
@@ -114,9 +139,9 @@ public struct ValidatedDropBatch: Equatable, Sendable {
         )
     }
 
-    /// Short user-facing warning when one or more items were skipped (never logs raw contents).
+    /// Short user-facing warning when one or more items were skipped or truncated
+    /// (never logs raw contents).
     public var warningMessage: String? {
-        guard !rejections.isEmpty else { return nil }
         let limitMB = max(1, DropPayloadLimits.maxFileBytes / (1024 * 1024))
         for rejection in rejections {
             switch rejection {
@@ -134,7 +159,32 @@ public struct ValidatedDropBatch: Equatable, Sendable {
                 continue
             }
         }
+        if hasTruncatedText {
+            return "Long dropped text was truncated to fit the attachment limit."
+        }
         return nil
+    }
+}
+
+/// Concrete allowlisted image UTI and MIME resolved from `NSItemProvider` metadata.
+public struct ResolvedImageType: Equatable, Sendable {
+    public let typeIdentifier: String
+    public let mimeType: String
+
+    public init(typeIdentifier: String, mimeType: String) {
+        self.typeIdentifier = typeIdentifier
+        self.mimeType = mimeType
+    }
+}
+
+/// Result of safely decoding and scalar-truncating dropped UTF-8 plain text.
+public struct DecodedDropText: Equatable, Sendable {
+    public let text: String
+    public let wasTruncated: Bool
+
+    public init(text: String, wasTruncated: Bool) {
+        self.text = text
+        self.wasTruncated = wasTruncated
     }
 }
 
@@ -174,6 +224,316 @@ public enum DropPayloadValidator {
         "public.url",
         "public.plain-text",
     ]
+
+    /// Strict concrete raster image UTType identifiers mapped to allowlisted MIMEs.
+    /// Generic `public.image` and vector/disallowed formats (e.g. `public.svg-image`,
+    /// `com.microsoft.ico`, `public.avif`, `com.adobe.photoshop-image`) are intentionally absent.
+    public static let allowedImageTypeIdentifiers: [(typeIdentifier: String, mimeType: String)] = [
+        ("public.png", "image/png"),
+        ("public.jpeg", "image/jpeg"),
+        ("org.webmproject.webp", "image/webp"),
+        ("com.compuserve.gif", "image/gif"),
+        ("public.heic", "image/heic"),
+        ("public.heif", "image/heif"),
+        ("public.tiff", "image/tiff"),
+        ("com.microsoft.bmp", "image/bmp"),
+    ]
+
+    private static let explicitlyDisallowedImageTypeIdentifiers: Set<String> = [
+        "public.svg-image",
+        "com.adobe.illustrator.ai-image",
+        "com.adobe.encapsulated-postscript",
+        "com.adobe.photoshop-image",
+        "com.microsoft.ico",
+        "com.apple.icns",
+        "public.avif",
+        "public.html",
+        "public.xml",
+    ]
+
+    public static func mimeType(forImageTypeIdentifier typeIdentifier: String) -> String? {
+        let normalized = typeIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allowedImageTypeIdentifiers.first(where: { $0.typeIdentifier == normalized })?.mimeType
+    }
+
+    public static func mimeType(forImageExtension rawExtension: String) -> String? {
+        let normalized = rawExtension
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        switch normalized {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "tif", "tiff": return "image/tiff"
+        case "bmp": return "image/bmp"
+        default: return nil
+        }
+    }
+
+    /// Returns true if two allowlisted raster image MIMEs are identical or belong to
+    /// the HEIC/HEIF ISO-BMFF container pair (Apple HEIC photos frequently carry `mif1`).
+    public static func areCompatibleImageMimes(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        return (lhs == "image/heic" && rhs == "image/heif")
+            || (lhs == "image/heif" && rhs == "image/heic")
+    }
+
+    /// Sniffs header magic bytes for the allowlisted raster image formats only.
+    /// Returns `nil` for SVG, XML, HTML, ICO, AVIF, PDF, or arbitrary unknown bytes.
+    public static func sniffImageMimeType(from data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(64))
+        guard bytes.count >= 2 else { return nil }
+
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if bytes.count >= 8,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47,
+           bytes[4] == 0x0D, bytes[5] == 0x0A, bytes[6] == 0x1A, bytes[7] == 0x0A {
+            return "image/png"
+        }
+
+        // JPEG: FF D8 FF
+        if bytes.count >= 3,
+           bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "image/jpeg"
+        }
+
+        // GIF: GIF87a / GIF89a
+        if bytes.count >= 6,
+           bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38,
+           (bytes[4] == 0x37 || bytes[4] == 0x39), bytes[5] == 0x61 {
+            return "image/gif"
+        }
+
+        // WebP: RIFF....WEBP
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "image/webp"
+        }
+
+        // TIFF: II*\0 or MM\0*
+        if bytes.count >= 4,
+           ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
+            || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)) {
+            return "image/tiff"
+        }
+
+        // HEIC / HEIF (ISO BMFF `ftyp` box)
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let boxSize = Int(
+                (UInt32(bytes[0]) << 24)
+                    | (UInt32(bytes[1]) << 16)
+                    | (UInt32(bytes[2]) << 8)
+                    | UInt32(bytes[3])
+            )
+            let scanEnd = min(bytes.count, boxSize >= 12 ? boxSize : bytes.count)
+            var brands: [String] = []
+            if let major = String(bytes: bytes[8..<12], encoding: .ascii) {
+                brands.append(major.lowercased())
+            }
+            var offset = 16
+            while offset + 4 <= scanEnd {
+                if let brand = String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii) {
+                    brands.append(brand.lowercased())
+                }
+                offset += 4
+            }
+            let heicBrands: Set<String> = ["heic", "heix", "hevc", "hevx"]
+            let heifBrands: Set<String> = ["mif1", "msf1", "heif"]
+            if brands.contains(where: { heicBrands.contains($0) }) {
+                return "image/heic"
+            }
+            if brands.contains(where: { heifBrands.contains($0) }) {
+                return "image/heif"
+            }
+            return nil
+        }
+
+        // BMP: BM
+        if bytes[0] == 0x42, bytes[1] == 0x4D {
+            return "image/bmp"
+        }
+
+        return nil
+    }
+
+    /// Cheap check rejecting obvious SVG / XML / HTML / PDF byte prefixes even when a
+    /// caller constructs a `RawDropCandidate` without `registeredTypeIdentifiers`.
+    public static func looksLikeDisallowedImagePayload(_ data: Data) -> Bool {
+        var bytes = [UInt8](data.prefix(256))
+        // Strip UTF-8 BOM if present.
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+            bytes.removeFirst(3)
+        }
+        let trimmed = bytes.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D })
+        guard let prefix = String(bytes: trimmed.prefix(32), encoding: .ascii)?.lowercased() else {
+            return false
+        }
+        return prefix.hasPrefix("<svg")
+            || prefix.hasPrefix("<?xml")
+            || prefix.hasPrefix("<!doctype")
+            || prefix.hasPrefix("<html")
+            || prefix.hasPrefix("<script")
+            || prefix.hasPrefix("%pdf-")
+    }
+
+    /// Resolves a concrete allowlisted raster image `(typeIdentifier, mimeType)` from
+    /// an item's registered type identifiers, optional filename / file extension, and
+    /// optional header magic bytes.
+    ///
+    /// Returns `nil` (so the item is skipped per-item) if:
+    /// - any registered type identifier is explicitly disallowed (e.g. `public.svg-image`),
+    /// - no concrete allowlisted image UTI is registered (e.g. only generic `public.image`),
+    /// - the explicit file extension or filename extension maps outside the allowlist or
+    ///   conflicts with the resolved UTI, or
+    /// - `headerBytes` are provided and do not match a compatible allowlisted raster signature.
+    public static func resolveAllowedImageType(
+        registeredTypeIdentifiers: [String],
+        filename: String? = nil,
+        fileExtension: String? = nil,
+        headerBytes: Data? = nil
+    ) -> ResolvedImageType? {
+        let normalizedIDs = registeredTypeIdentifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !normalizedIDs.isEmpty else { return nil }
+
+        if normalizedIDs.contains(where: { explicitlyDisallowedImageTypeIdentifiers.contains($0) }) {
+            return nil
+        }
+
+        let concreteMatches: [ResolvedImageType] = normalizedIDs.compactMap { typeID in
+            guard let mime = mimeType(forImageTypeIdentifier: typeID) else { return nil }
+            return ResolvedImageType(typeIdentifier: typeID, mimeType: mime)
+        }
+        guard !concreteMatches.isEmpty else { return nil }
+
+        var explicitExtMime: String?
+        if let rawExt = fileExtension {
+            let trimmedExt = rawExt
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .lowercased()
+            if !trimmedExt.isEmpty {
+                guard let mapped = mimeType(forImageExtension: trimmedExt) else {
+                    return nil
+                }
+                explicitExtMime = mapped
+            }
+        }
+
+        var nameExtMime: String?
+        if let filename {
+            let normalizedSlashes = filename.replacingOccurrences(of: "\\", with: "/")
+            let lastSeg = (normalizedSlashes as NSString).lastPathComponent
+            let ext = (lastSeg as NSString).pathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            // Ignore pure-digit trailing segments (e.g. "Screenshot 2026-12-25 at 12.30.45")
+            // while strictly validating every alphabetic/alphanumeric extension (.svg, .jpg, .3gp, etc.).
+            if !ext.isEmpty, ext.unicodeScalars.contains(where: { !CharacterSet.decimalDigits.contains($0) }) {
+                guard let mapped = mimeType(forImageExtension: ext) else {
+                    return nil
+                }
+                nameExtMime = mapped
+            }
+        }
+
+        if let explicitExtMime, let nameExtMime, !areCompatibleImageMimes(explicitExtMime, nameExtMime) {
+            return nil
+        }
+
+        let requiredExtMime = explicitExtMime ?? nameExtMime
+        let chosen: ResolvedImageType
+        if let requiredExtMime {
+            guard let matched = concreteMatches.first(where: { areCompatibleImageMimes($0.mimeType, requiredExtMime) }) else {
+                return nil
+            }
+            chosen = matched
+        } else {
+            chosen = concreteMatches[0]
+        }
+
+        if let headerBytes, !headerBytes.isEmpty {
+            guard let sniffedMime = sniffImageMimeType(from: headerBytes),
+                  areCompatibleImageMimes(chosen.mimeType, sniffedMime) else {
+                return nil
+            }
+        }
+
+        return chosen
+    }
+
+    /// Safely decodes UTF-8 dropped text up to `maxBytes` and `maxScalars` without
+    /// ever splitting a multi-byte UTF-8 sequence or Unicode scalar.
+    public static func decodeAndTruncateUTF8Text(
+        _ data: Data,
+        maxBytes: Int = DropPayloadLimits.maxTextScalars * 4,
+        maxScalars: Int = DropPayloadLimits.maxTextScalars
+    ) -> DecodedDropText? {
+        guard !data.isEmpty, maxBytes > 0, maxScalars > 0 else { return nil }
+
+        var wasTruncated = false
+        let slice: Data
+        if data.count > maxBytes {
+            wasTruncated = true
+            slice = trimIncompleteTrailingUTF8Sequence(Data(data.prefix(maxBytes)))
+        } else {
+            slice = data
+        }
+        guard !slice.isEmpty, let decoded = String(data: slice, encoding: .utf8) else {
+            return nil
+        }
+
+        var scalars = String.UnicodeScalarView()
+        var count = 0
+        for scalar in decoded.unicodeScalars {
+            if count >= maxScalars {
+                wasTruncated = true
+                break
+            }
+            scalars.append(scalar)
+            count += 1
+        }
+        return DecodedDropText(text: String(scalars), wasTruncated: wasTruncated)
+    }
+
+    private static func trimIncompleteTrailingUTF8Sequence(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let bytes = [UInt8](data)
+        var idx = bytes.count - 1
+        var continuationCount = 0
+        // A valid UTF-8 sequence has at most 3 continuation bytes (`10xxxxxx`).
+        while idx >= 0 && (bytes[idx] & 0xC0) == 0x80 && continuationCount < 3 {
+            continuationCount += 1
+            idx -= 1
+        }
+        guard idx >= 0 else { return Data() }
+        let lead = bytes[idx]
+        let expectedLen: Int
+        if (lead & 0x80) == 0x00 {
+            expectedLen = 1
+        } else if (lead & 0xE0) == 0xC0 {
+            expectedLen = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expectedLen = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expectedLen = 4
+        } else {
+            // Orphan continuation or invalid lead byte at the cut boundary.
+            return Data(bytes[0..<idx])
+        }
+        let actualLen = bytes.count - idx
+        if actualLen < expectedLen {
+            return Data(bytes[0..<idx])
+        }
+        return data
+    }
 
     public static func normalizeImageMimeType(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -293,6 +653,7 @@ public enum DropPayloadValidator {
         var rejections: [DropPayloadRejection] = []
         var totalBytes = 0
         var recordedItemCapRejection = false
+        var hasTruncatedText = false
 
         for candidate in candidates {
             if accepted.count >= maxItems {
@@ -304,17 +665,57 @@ public enum DropPayloadValidator {
             }
 
             switch candidate.kind {
-            case .image, .pdf:
-                guard let mime = normalizeMimeType(candidate.mimeType, for: candidate.kind) else {
-                    rejections.append(.disallowedMimeType(candidate.mimeType ?? ""))
+            case .image:
+                let resolvedMime: String
+                if let registeredIDs = candidate.registeredTypeIdentifiers {
+                    let header = candidate.data.map { Data($0.prefix(64)) }
+                    guard let resolved = resolveAllowedImageType(
+                        registeredTypeIdentifiers: registeredIDs,
+                        filename: candidate.filename,
+                        fileExtension: candidate.fileExtension,
+                        headerBytes: header
+                    ) else {
+                        rejections.append(.disallowedMimeType(candidate.mimeType ?? registeredIDs.first ?? ""))
+                        continue
+                    }
+                    resolvedMime = resolved.mimeType
+                } else {
+                    guard let mime = normalizeImageMimeType(candidate.mimeType) else {
+                        rejections.append(.disallowedMimeType(candidate.mimeType ?? ""))
+                        continue
+                    }
+                    if let rawExt = candidate.fileExtension?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                        .lowercased(),
+                       !rawExt.isEmpty {
+                        guard let extMime = mimeType(forImageExtension: rawExt),
+                              areCompatibleImageMimes(mime, extMime) else {
+                            rejections.append(.disallowedMimeType(rawExt))
+                            continue
+                        }
+                    }
+                    if let data = candidate.data, looksLikeDisallowedImagePayload(data) {
+                        rejections.append(.disallowedMimeType(mime))
+                        continue
+                    }
+                    resolvedMime = mime
+                }
+
+                let safeName = sanitizeFilename(candidate.filename, mimeType: resolvedMime, fallbackStem: "image")
+                let effectiveBytes = candidate.reportedByteCount ?? candidate.data?.count ?? 0
+                if effectiveBytes <= 0 {
+                    rejections.append(.emptyPayload)
+                    continue
+                }
+                if effectiveBytes > maxFileBytes {
+                    rejections.append(.fileTooLarge(filename: safeName, byteCount: effectiveBytes, maxBytes: maxFileBytes))
                     continue
                 }
                 guard let data = candidate.data, !data.isEmpty else {
                     rejections.append(.emptyPayload)
                     continue
                 }
-                let fallback = candidate.kind == .pdf ? "document" : "image"
-                let safeName = sanitizeFilename(candidate.filename, mimeType: mime, fallbackStem: fallback)
                 if data.count > maxFileBytes {
                     rejections.append(.fileTooLarge(filename: safeName, byteCount: data.count, maxBytes: maxFileBytes))
                     continue
@@ -325,7 +726,45 @@ public enum DropPayloadValidator {
                 }
                 totalBytes += data.count
                 accepted.append(DropPayloadItem(
-                    kind: candidate.kind,
+                    kind: .image,
+                    filename: safeName,
+                    mimeType: resolvedMime,
+                    byteLength: data.count,
+                    dataBase64: data.base64EncodedString(),
+                    text: nil,
+                    url: nil
+                ))
+
+            case .pdf:
+                guard let mime = normalizeMimeType(candidate.mimeType, for: .pdf) else {
+                    rejections.append(.disallowedMimeType(candidate.mimeType ?? ""))
+                    continue
+                }
+                let safeName = sanitizeFilename(candidate.filename, mimeType: mime, fallbackStem: "document")
+                let effectiveBytes = candidate.reportedByteCount ?? candidate.data?.count ?? 0
+                if effectiveBytes <= 0 {
+                    rejections.append(.emptyPayload)
+                    continue
+                }
+                if effectiveBytes > maxFileBytes {
+                    rejections.append(.fileTooLarge(filename: safeName, byteCount: effectiveBytes, maxBytes: maxFileBytes))
+                    continue
+                }
+                guard let data = candidate.data, !data.isEmpty else {
+                    rejections.append(.emptyPayload)
+                    continue
+                }
+                if data.count > maxFileBytes {
+                    rejections.append(.fileTooLarge(filename: safeName, byteCount: data.count, maxBytes: maxFileBytes))
+                    continue
+                }
+                if totalBytes + data.count > maxTotalBytes {
+                    rejections.append(.totalBudgetExceeded(filename: safeName, maxTotalBytes: maxTotalBytes))
+                    continue
+                }
+                totalBytes += data.count
+                accepted.append(DropPayloadItem(
+                    kind: .pdf,
                     filename: safeName,
                     mimeType: mime,
                     byteLength: data.count,
@@ -371,7 +810,8 @@ public enum DropPayloadValidator {
                 }
                 // If a third-party app dropped a standalone http(s) URL as plain text,
                 // preserve it as a clean `.url` item so Notes clips it properly.
-                if let standaloneURL = SharePayloadExtractor.sanitizeHTTPURL(rawText),
+                if !candidate.textWasTruncated,
+                   let standaloneURL = SharePayloadExtractor.sanitizeHTTPURL(rawText),
                    rawText.count <= DropPayloadLimits.maxURLLength {
                     let byteLen = standaloneURL.utf8.count
                     if totalBytes + byteLen > maxTotalBytes {
@@ -390,11 +830,18 @@ public enum DropPayloadValidator {
                     ))
                     continue
                 }
-                let bounded = truncateScalars(rawText, maxScalars: DropPayloadLimits.maxTextScalars)
+                let scalarCount = rawText.unicodeScalars.count
+                let wasTruncated = candidate.textWasTruncated || scalarCount > DropPayloadLimits.maxTextScalars
+                let bounded = scalarCount > DropPayloadLimits.maxTextScalars
+                    ? truncateScalars(rawText, maxScalars: DropPayloadLimits.maxTextScalars)
+                    : rawText
                 let byteLen = bounded.utf8.count
                 if totalBytes + byteLen > maxTotalBytes {
                     rejections.append(.totalBudgetExceeded(filename: "text", maxTotalBytes: maxTotalBytes))
                     continue
+                }
+                if wasTruncated {
+                    hasTruncatedText = true
                 }
                 totalBytes += byteLen
                 accepted.append(DropPayloadItem(
@@ -412,7 +859,8 @@ public enum DropPayloadValidator {
         return ValidatedDropBatch(
             items: accepted,
             rejections: rejections,
-            totalRawBytes: totalBytes
+            totalRawBytes: totalBytes,
+            hasTruncatedText: hasTruncatedText
         )
     }
 
