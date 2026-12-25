@@ -31,6 +31,7 @@ function installMockNativeWindow(syncVoiceState = vi.fn()): {
       spotlight: false,
       haptics: true,
       nativeChrome: true,
+      quickLook: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

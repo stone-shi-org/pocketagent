@@ -34,19 +34,22 @@ public struct ConnectionBannerView: View {
     public let serverURL: String
     public let onRetry: () -> Void
     public let onSwitchServer: () -> Void
+    public let onQuickCapture: (() -> Void)?
 
     public init(
         failure: HealthProbeFailure,
         serverName: String,
         serverURL: String,
         onRetry: @escaping () -> Void,
-        onSwitchServer: @escaping () -> Void
+        onSwitchServer: @escaping () -> Void,
+        onQuickCapture: (() -> Void)? = nil
     ) {
         self.failure = failure
         self.serverName = serverName
         self.serverURL = serverURL
         self.onRetry = onRetry
         self.onSwitchServer = onSwitchServer
+        self.onQuickCapture = onQuickCapture
     }
 
     public var body: some View {
@@ -123,6 +126,18 @@ public struct ConnectionBannerView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(PocketTheme.accent)
                         .accessibilityIdentifier("connection.retryButton")
+
+                        if let onQuickCapture {
+                            Button(action: onQuickCapture) {
+                                Label("Quick Capture Offline", systemImage: "mic.badge.plus")
+                                    .font(.body.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("connection.quickCaptureButton")
+                        }
 
                         Button(action: onSwitchServer) {
                             Label("Switch Server", systemImage: "server.rack")

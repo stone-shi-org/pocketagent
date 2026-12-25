@@ -13490,6 +13490,20 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   color: var(--text-dim);
 }
 .file-chip-remove:hover { background: var(--border); color: var(--text); }
+.file-chip-quicklook {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.file-chip-quicklook:hover { background: var(--border); color: var(--accent); }
 
 /* A file being dragged over the composer. */
 .promptbar.drag-active { outline: 2px dashed var(--accent); outline-offset: 2px; }
@@ -16591,6 +16605,14 @@ a.file-chip-link:hover .file-chip-name { text-decoration: underline; }
   min-height: 60vh;
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+
+.notes-attachment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
 .notes-attachment-text {

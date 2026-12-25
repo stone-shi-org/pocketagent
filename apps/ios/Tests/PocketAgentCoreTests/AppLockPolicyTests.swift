@@ -123,6 +123,13 @@ final class AppLockPolicyTests: XCTestCase {
             serverId: "srv-1",
             items: [SpotlightItem(id: "n1", kind: .note, title: "Daily", route: "#/notes/v1/Daily.md")]
         )
+        let quickLookReq = QuickLookRequest(
+            requestId: "ql-1",
+            url: "https://hub.example.com/api/notes/v1/file.pdf",
+            filename: "file.pdf",
+            mimeType: "application/pdf",
+            allowMarkup: true
+        )
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -155,6 +162,7 @@ final class AppLockPolicyTests: XCTestCase {
             (.setWindowTitle, .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv")), .allow),
             (.setKeepAwake, .setKeepAwake(true), .deny),
             (.setKeepAwake, .setKeepAwake(false), .allow),
+            (.openQuickLook, .openQuickLook(quickLookReq), .deny),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -194,7 +202,7 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -579,5 +587,22 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertFalse(state.setUserToggle(true))
         XCTAssertFalse(state.setNetworkConnected(true))
         XCTAssertFalse(state.shouldDisableIdleTimer)
+    }
+
+    func testHeadlessExecutionAndNativeCaptureDeferralUnderAppLock() {
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: false, isLocked: false)))
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: true, isLocked: false)))
+        XCTAssertFalse(AppLockPolicy.allowsHeadlessExecution(state: AppLockState(isEnabled: true, isLocked: true)))
+        XCTAssertFalse(AppLockPolicy.allowsHeadlessExecution(isLocked: true))
+        XCTAssertTrue(AppLockPolicy.allowsHeadlessExecution(isLocked: false))
+
+        let nativeCaptureLink = PocketAgentDeepLink.quickAction(.nativeCapture, hostID: "dev01")
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: nativeCaptureLink, isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(deepLink: nativeCaptureLink, isLocked: false), .allow)
+
+        var buffer = DeferredUnlockBuffer()
+        XCTAssertEqual(buffer.enqueue(.deepLink(nativeCaptureLink), isLocked: true), .deferUntilUnlocked)
+        XCTAssertNil(buffer.takeIfUnlocked(isLocked: true))
+        XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .deepLink(nativeCaptureLink))
     }
 }

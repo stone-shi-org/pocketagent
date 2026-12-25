@@ -142,6 +142,44 @@ public struct PocketAgentShortcuts: AppShortcutsProvider {
             shortTitle: "Ink Notebook",
             systemImageName: "pencil.tip.crop.circle"
         )
+        AppShortcut(
+            intent: OpenNativeQuickCaptureIntent(),
+            phrases: [
+                "Voice memo in \(.applicationName)",
+                "Native capture in \(.applicationName)",
+                "Instant capture in \(.applicationName)",
+            ],
+            shortTitle: "Native Capture",
+            systemImageName: "mic.badge.plus"
+        )
+        AppShortcut(
+            intent: CheckPocketAgentStatusIntent(),
+            phrases: [
+                "Check \(.applicationName) status",
+                "\(.applicationName) status",
+                "How are my \(.applicationName) agents",
+            ],
+            shortTitle: "PocketAgent Status",
+            systemImageName: "waveform.path.ecg"
+        )
+        AppShortcut(
+            intent: CaptureToPocketAgentIntent(),
+            phrases: [
+                "Capture to \(.applicationName)",
+                "Save note to \(.applicationName)",
+            ],
+            shortTitle: "Capture to PocketAgent",
+            systemImageName: "square.and.arrow.down"
+        )
+        AppShortcut(
+            intent: AskPocketAgentIntent(),
+            phrases: [
+                "Ask \(.applicationName)",
+                "Ask my \(.applicationName) agent",
+            ],
+            shortTitle: "Ask PocketAgent",
+            systemImageName: "sparkles"
+        )
     }
 }
 #endif

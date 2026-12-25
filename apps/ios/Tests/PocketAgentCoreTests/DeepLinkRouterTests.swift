@@ -27,6 +27,18 @@ final class DeepLinkRouterTests: XCTestCase {
             .quickAction(.quickCapture, hostID: nil)
         )
         XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://native-capture")!),
+            .quickAction(.nativeCapture, hostID: nil)
+        )
+        XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://native-capture?host=dev02")!),
+            .quickAction(.nativeCapture, hostID: "dev02")
+        )
+        XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://open?route=native-capture")!),
+            .quickAction(.nativeCapture, hostID: nil)
+        )
+        XCTAssertEqual(
             PocketAgentDeepLink.parse(URL(string: "pocketagent://ink")!),
             .quickAction(.openInkNotebook, hostID: nil)
         )
@@ -83,6 +95,19 @@ final class DeepLinkRouterTests: XCTestCase {
         XCTAssertEqual(
             DeepLinkRouter.resolve(action: .quickCapture, context: hub, hostID: "alpha"),
             ResolvedRoute(hashRoute: "#/h/alpha", action: .quickCapture)
+        )
+
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(action: .nativeCapture, context: standalone),
+            ResolvedRoute(hashRoute: "#/", action: .nativeCapture)
+        )
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(action: .nativeCapture, context: hub, hostID: "alpha"),
+            ResolvedRoute(hashRoute: "#/h/alpha", action: .nativeCapture)
+        )
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(url: URL(string: "pocketagent://native-capture?host=alpha")!, context: hub),
+            ResolvedRoute(hashRoute: "#/h/alpha", action: .nativeCapture)
         )
     }
 

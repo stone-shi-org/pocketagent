@@ -68,6 +68,27 @@ export interface NativeWindowTitlePayload {
 export const MAX_TOAST_MESSAGE_LENGTH = 120;
 export const MAX_WINDOW_TITLE_LENGTH = 80;
 export const MAX_WINDOW_SUBTITLE_LENGTH = 80;
+export const MAX_QUICKLOOK_FILENAME_LENGTH = 200;
+export const MAX_QUICKLOOK_URL_LENGTH = 4096;
+
+const QUICKLOOK_MIME_ALLOWLIST: ReadonlySet<string> = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/tiff',
+  'image/bmp',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
 
 const VALID_NETWORK_INTERFACES: ReadonlySet<string> = new Set<NativeNetworkInterfaceType>([
   'wifi',
@@ -113,6 +134,7 @@ export interface NativeCapabilities {
   readonly spotlight: boolean;
   readonly haptics: boolean;
   readonly nativeChrome: boolean;
+  readonly quickLook: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -444,6 +466,48 @@ export type NativeDocumentScanResult =
   | NativeDocumentScanDoneJPEGResult
   | NativeDocumentScanCancelledResult;
 
+export type NativeQuickLookCancelReason =
+  | 'user'
+  | 'unmodified'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'locked'
+  | 'too_large'
+  | 'fetch_failed'
+  | 'unauthorized_origin'
+  | 'failed';
+
+export interface NativeQuickLookOptions {
+  requestId?: string;
+  url: string;
+  filename: string;
+  mimeType: string;
+  allowMarkup?: boolean;
+}
+
+export interface NativeQuickLookDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly annotated: true;
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly byteLength: number;
+  readonly createdAt: string;
+}
+
+export interface NativeQuickLookCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly annotated: false;
+  readonly reason: NativeQuickLookCancelReason;
+}
+
+export type NativeQuickLookResult =
+  | NativeQuickLookDoneResult
+  | NativeQuickLookCancelledResult;
+
 export type NativeSpotlightItemKind = 'server' | 'note' | 'project' | 'workspace';
 
 export interface NativeSpotlightItem {
@@ -689,6 +753,38 @@ export function sanitizeSpotlightItemsForPayload(
   return safeItems;
 }
 
+export function isAllowedQuickLookMimeType(mimeType: string): boolean {
+  const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return QUICKLOOK_MIME_ALLOWLIST.has(base);
+}
+
+export function sanitizeQuickLookFilename(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const lastSeg = (raw.replace(/\\/g, '/').split('/').pop() ?? '')
+    .replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069:]/g, '')
+    .trim()
+    .replace(/^\.+|\.+$/g, '');
+  if (!lastSeg || lastSeg === '.' || lastSeg === '..') return null;
+  const dotIdx = lastSeg.lastIndexOf('.');
+  let cleaned: string;
+  if (
+    dotIdx > 0 &&
+    dotIdx < lastSeg.length - 1 &&
+    /^[a-z0-9]{1,16}$/i.test(lastSeg.slice(dotIdx + 1))
+  ) {
+    const ext = lastSeg.slice(dotIdx);
+    const stem = truncateSafeUnicode(
+      lastSeg.slice(0, dotIdx),
+      Math.max(1, MAX_QUICKLOOK_FILENAME_LENGTH - ext.length),
+    ).trim();
+    cleaned = `${stem || 'preview'}${ext}`;
+  } else {
+    cleaned = truncateSafeUnicode(lastSeg, MAX_QUICKLOOK_FILENAME_LENGTH).trim();
+  }
+  if (!cleaned || cleaned === '.' || cleaned === '..') return null;
+  return cleaned;
+}
+
 export interface PocketAgentNativeBridge {
   readonly platform: NativePlatform;
   readonly appVersion: string;
@@ -731,6 +827,8 @@ export interface PocketAgentNativeBridge {
   setWindowTitle?(payload: NativeWindowTitlePayload): void;
   /** PA-350: Acquire or release this web scene's idle-timer keep-awake lease. */
   setKeepAwake?(active: boolean): void;
+  /** PA-351: Present native QLPreviewController (+ optional Apple Pencil Markup). */
+  openQuickLook?(options: NativeQuickLookOptions): Promise<NativeQuickLookResult>;
 }
 
 declare global {
@@ -747,6 +845,7 @@ export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resyn
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
 export const NATIVE_TERMINAL_ZOOM_EVENT = 'pocketagent:terminal-zoom';
+export const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -760,6 +859,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   spotlight: false,
   haptics: false,
   nativeChrome: false,
+  quickLook: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1115,6 +1215,73 @@ export const nativeBridge = {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.setKeepAwake !== 'function') return;
     safeCall(() => bridge.setKeepAwake?.(Boolean(active)));
+  },
+
+  openQuickLook(options: NativeQuickLookOptions): Promise<NativeQuickLookResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.quickLook ||
+      typeof bridge.openQuickLook !== 'function'
+    ) {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'unavailable',
+      });
+    }
+    if (!options || typeof options !== 'object') {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'failed',
+      });
+    }
+    const url = typeof options.url === 'string' ? options.url.trim() : '';
+    const mimeType =
+      typeof options.mimeType === 'string'
+        ? (options.mimeType.split(';')[0]?.trim().toLowerCase() ?? '')
+        : '';
+    const filename = sanitizeQuickLookFilename(options.filename);
+    if (
+      !url ||
+      url.length > MAX_QUICKLOOK_URL_LENGTH ||
+      !filename ||
+      !QUICKLOOK_MIME_ALLOWLIST.has(mimeType)
+    ) {
+      return Promise.resolve({
+        requestId: typeof options.requestId === 'string' ? options.requestId : '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'failed',
+      });
+    }
+    const sanitizedOptions: NativeQuickLookOptions = {
+      ...(typeof options.requestId === 'string' && OPAQUE_ID_RE.test(options.requestId)
+        ? { requestId: options.requestId }
+        : {}),
+      url,
+      filename,
+      mimeType,
+      allowMarkup: Boolean(options.allowMarkup),
+    };
+    try {
+      return Promise.resolve(bridge.openQuickLook(sanitizedOptions)).catch(() => ({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled' as const,
+        annotated: false as const,
+        reason: 'failed' as const,
+      }));
+    } catch {
+      return Promise.resolve({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled',
+        annotated: false,
+        reason: 'unavailable',
+      });
+    }
   },
 
   onNetworkChange(

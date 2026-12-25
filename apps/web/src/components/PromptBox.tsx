@@ -9,6 +9,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type MutableRefObject,
 } from 'react';
 import {
   appendNoteContextToPrompt,
@@ -531,6 +532,8 @@ interface Props {
    */
   pendingInlineImage?: PendingInlineImageAttachment | null;
   onConsumePendingInlineImage?: (seq: number) => void;
+  /** PA-351: Imperative ref letting chat panes drop annotated Quick Look files into the composer. */
+  attachFilesRef?: MutableRefObject<((files: readonly File[]) => void) | null>;
   /** Live CoderPad.io context summary shown as a read-only chip above the composer. */
   coderpadContext?: CoderPadStatusSummary | null;
   /** Spoken questions detected by the browser extension, shown as one-click chips. */
@@ -871,6 +874,7 @@ export function PromptBox({
   onPromptSent,
   pendingInlineImage = null,
   onConsumePendingInlineImage,
+  attachFilesRef,
   coderpadContext = null,
   detectedQuestions,
   onAnswerDetectedQuestion,
@@ -1898,6 +1902,18 @@ export function PromptBox({
   function attach(file: File): void {
     void attachAll([file]);
   }
+
+  const attachAllRef = useRef(attachAll);
+  attachAllRef.current = attachAll;
+  useEffect(() => {
+    if (!attachFilesRef) return;
+    attachFilesRef.current = (files: readonly File[]) => {
+      void attachAllRef.current(files);
+    };
+    return () => {
+      attachFilesRef.current = null;
+    };
+  }, [attachFilesRef]);
 
   async function handleScanDocument(): Promise<void> {
     if (!canScanDocument || scanningDocument || disabled || isVoiceRecording || isTranscribing) {

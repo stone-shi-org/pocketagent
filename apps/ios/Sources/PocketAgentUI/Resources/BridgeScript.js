@@ -55,10 +55,13 @@
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
   const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+  const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
   const pendingInkRequests = new Map();
   const pendingScanRequests = new Map();
+  const pendingQuickLookRequests = new Map();
   let inkRequestSeq = 0;
   let scanRequestSeq = 0;
+  let quickLookRequestSeq = 0;
 
   function handleNativeInkResult(event) {
     const detail = event && event.detail;
@@ -84,6 +87,18 @@
     resolver(detail);
   }
 
+  function handleNativeQuickLookResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingQuickLookRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingQuickLookRequests.delete(detail.requestId);
+    if (pendingQuickLookRequests.size === 0) {
+      window.removeEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+    }
+    resolver(detail);
+  }
+
   function nextInkRequestId() {
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
@@ -94,6 +109,12 @@
     scanRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
+  }
+
+  function nextQuickLookRequestId() {
+    quickLookRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'ql_' + Date.now().toString(36) + '_' + quickLookRequestSeq + '_' + rand;
   }
 
   const HAPTIC_STYLES = new Set([
@@ -122,6 +143,24 @@
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
+  const QUICKLOOK_MIME_ALLOWLIST = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/heic',
+    'image/heif',
+    'image/tiff',
+    'image/bmp',
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'application/json',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ]);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
   const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
   const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -247,6 +286,7 @@
     spotlight: Boolean(rawCaps.spotlight),
     haptics: Boolean(rawCaps.haptics),
     nativeChrome: Boolean(rawCaps.nativeChrome),
+    quickLook: Boolean(rawCaps.quickLook),
   });
 
   const configuredServerId =
@@ -677,6 +717,107 @@
       post({
         type: 'setKeepAwake',
         active: Boolean(active),
+      });
+    },
+    openQuickLook: function openQuickLook(options) {
+      if (!capabilities.quickLook) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unavailable',
+        });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({
+            requestId: '',
+            status: 'cancelled',
+            annotated: false,
+            reason: 'unauthorized_origin',
+          });
+        }
+      } catch {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unavailable',
+        });
+      }
+      const opts = options && typeof options === 'object' ? options : null;
+      if (!opts) {
+        return Promise.resolve({
+          requestId: '',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const requestId =
+        typeof opts.requestId === 'string' && OPAQUE_ID_RE.test(opts.requestId)
+          ? opts.requestId
+          : nextQuickLookRequestId();
+      const rawUrl = typeof opts.url === 'string' ? opts.url.trim() : '';
+      const rawFilename = typeof opts.filename === 'string' ? opts.filename : '';
+      const rawMime =
+        typeof opts.mimeType === 'string'
+          ? opts.mimeType.split(';')[0].trim().toLowerCase()
+          : '';
+      if (!rawUrl || rawUrl.length > 4096 || !QUICKLOOK_MIME_ALLOWLIST.has(rawMime)) {
+        return Promise.resolve({
+          requestId,
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const lastSeg = (rawFilename.replace(/\\/g, '/').split('/').pop() || '')
+        .replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069:]/g, '')
+        .trim()
+        .replace(/^\.+|\.+$/g, '');
+      const dotIdx = lastSeg.lastIndexOf('.');
+      let cleanName = '';
+      if (dotIdx > 0 && dotIdx < lastSeg.length - 1 && /^[a-z0-9]{1,16}$/i.test(lastSeg.slice(dotIdx + 1))) {
+        const extPart = lastSeg.slice(dotIdx);
+        const stemPart = truncateSafeUnicode(lastSeg.slice(0, dotIdx), Math.max(1, 200 - extPart.length)).trim();
+        cleanName = (stemPart || 'preview') + extPart;
+      } else {
+        cleanName = truncateSafeUnicode(lastSeg, 200).trim();
+      }
+      if (!cleanName || cleanName === '.' || cleanName === '..') {
+        return Promise.resolve({
+          requestId,
+          status: 'cancelled',
+          annotated: false,
+          reason: 'failed',
+        });
+      }
+      const payload = {
+        type: 'openQuickLook',
+        requestId,
+        url: rawUrl,
+        filename: cleanName,
+        mimeType: rawMime,
+        allowMarkup: Boolean(opts.allowMarkup),
+      };
+      return new Promise(function (resolve) {
+        if (pendingQuickLookRequests.size === 0) {
+          window.addEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+        }
+        pendingQuickLookRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingQuickLookRequests.delete(requestId);
+          if (pendingQuickLookRequests.size === 0) {
+            window.removeEventListener(NATIVE_QUICKLOOK_RESULT_EVENT, handleNativeQuickLookResult);
+          }
+          resolve({
+            requestId,
+            status: 'cancelled',
+            annotated: false,
+            reason: 'unavailable',
+          });
+        }
       });
     },
   });

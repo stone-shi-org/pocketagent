@@ -62,7 +62,7 @@ import {
 } from './annotations/ask-ai-helpers.js';
 import type { AnchoredRect } from './annotations/helpers.js';
 import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
-import { SessionImageHrefContext } from './FileChips.js';
+import { QuickLookMarkupContext, SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
 import { matchSessionArtifact } from '../agent/session-artifacts-command.js';
 import {
@@ -1334,6 +1334,11 @@ export function AgentPane({
     (name: string, download = false) => api.sessionArtifactFileUrl(sessionId, name, download),
     [api, sessionId],
   );
+
+  const promptAttachFilesRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const handleQuickLookAnnotatedFile = useCallback((file: File) => {
+    promptAttachFilesRef.current?.([file]);
+  }, []);
 
   const readSessionArtifactText = useCallback(
     (name: string, signal?: AbortSignal) => api.readSessionArtifactText(sessionId, name, signal),
@@ -2853,6 +2858,9 @@ export function AgentPane({
       )}
 
       <SessionImageHrefContext.Provider value={sessionImageHref}>
+        <QuickLookMarkupContext.Provider
+          value={session?.transport === 'structured' ? handleQuickLookAnnotatedFile : null}
+        >
         <Transcript
           state={transcript}
           history={history}
@@ -2900,6 +2908,7 @@ export function AgentPane({
             }
           }}
         />
+        </QuickLookMarkupContext.Provider>
       </SessionImageHrefContext.Provider>
 
       {annotatePopover && (
@@ -3037,6 +3046,7 @@ export function AgentPane({
         disabled={inputDisabled}
         supportsImageAttachment={session?.transport === 'structured'}
         onUploadFile={session?.transport === 'structured' ? uploadFile : undefined}
+        attachFilesRef={session?.transport === 'structured' ? promptAttachFilesRef : undefined}
         workspaceFiles={workspaceFiles}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
@@ -3098,6 +3108,9 @@ export function AgentPane({
           artifactUrlFor={sessionArtifactUrl}
           readArtifactText={readSessionArtifactText}
           sessionImageHref={sessionImageHref}
+          onQuickLookAnnotatedFile={
+            session?.transport === 'structured' ? handleQuickLookAnnotatedFile : undefined
+          }
         />
       )}
       </div>

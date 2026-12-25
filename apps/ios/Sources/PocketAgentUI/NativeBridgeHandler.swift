@@ -20,6 +20,7 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeChromeActionEventName = "pocketagent:native-chrome-action"
     public static let networkChangeEventName = "pocketagent:network-change"
     public static let terminalZoomEventName = "pocketagent:terminal-zoom"
+    public static let nativeQuickLookResultEventName = "pocketagent:native-quicklook-result"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -95,7 +96,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 documentScanner: DocumentScannerPresenter.isSupportedOnCurrentDevice,
                 spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice,
                 haptics: true,
-                nativeChrome: true
+                nativeChrome: true,
+                quickLook: QuickLookPresenter.isSupportedOnCurrentDevice
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -171,6 +173,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: terminalZoomEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeQuickLookResult(
+        _ payload: QuickLookResultPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeQuickLookResultEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     public static func syncNativeDockVisibilityAttribute(

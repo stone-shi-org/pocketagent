@@ -3,6 +3,12 @@ import type { CoderPadStatusSummary, NotePromptContext } from '@pocketagent/prot
 import type { PromptFileChip } from '../agent/transcript.js';
 import { formatFileSize, type PendingFile } from '../agent/file-attachment.js';
 import { formatSelectionChipLabel, type ActiveNoteContext } from '../notes/note-context.js';
+import {
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
+import { nativeBridge } from '../native-bridge.js';
 import { CopyButton } from './CopyButton.js';
 import { Icon } from './Icon.js';
 
@@ -32,13 +38,23 @@ export const ArtifactHrefContext = createContext<((name: string) => string | nul
  */
 export const SessionImageHrefContext = createContext<((filePath: string) => string | null) | null>(null);
 
+/**
+ * PA-351: Optional callback receiving an annotated `File` returned from native iOS/iPadOS
+ * Quick Look Apple Pencil Markup so chat views can drop it straight back into `PromptBox`.
+ * Strict no-op in regular browsers (`nativeBridge.capabilities.quickLook === false`).
+ */
+export const QuickLookMarkupContext = createContext<((file: File) => void) | null>(null);
+
 /** The files a sent user turn attached, under its header. */
 export function SentFileChips({ files }: { files: readonly PromptFileChip[] }): JSX.Element {
   const hrefFor = useContext(AttachmentHrefContext);
+  const onAnnotatedFile = useContext(QuickLookMarkupContext);
+  const canQuickLook = nativeBridge.capabilities.quickLook;
   return (
     <div className="file-chip-row" aria-label="Attached files">
       {files.map((file) => {
         const href = hrefFor?.(file.path) ?? null;
+        const qlMime = canQuickLook && href ? inferQuickLookMimeType(file.name, file.mediaType) : null;
         const size = file.size !== undefined ? formatFileSize(file.size) : null;
         // PA-137: whether the agent could read a document's text, so a reply
         // that ignores a scan is explained by the chip rather than a mystery.
@@ -65,6 +81,34 @@ export function SentFileChips({ files }: { files: readonly PromptFileChip[] }): 
               </a>
             ) : (
               <span className="file-chip-link">{body}</span>
+            )}
+            {qlMime && href && (
+              <button
+                type="button"
+                className="file-chip-quicklook"
+                aria-label={`Open ${file.name} in Quick Look`}
+                title={
+                  onAnnotatedFile && supportsQuickLookMarkup(qlMime)
+                    ? 'Open in Quick Look & Markup'
+                    : 'Open in Quick Look'
+                }
+                onClick={() => {
+                  void nativeBridge
+                    .openQuickLook({
+                      url: href,
+                      filename: file.name,
+                      mimeType: qlMime,
+                      allowMarkup: Boolean(onAnnotatedFile) && supportsQuickLookMarkup(qlMime),
+                    })
+                    .then((result) => {
+                      if (!onAnnotatedFile) return;
+                      const annotated = quickLookResultToFile(result);
+                      if (annotated) onAnnotatedFile(annotated);
+                    });
+                }}
+              >
+                <Icon name="eye" size={13} />
+              </button>
             )}
             {!href && <CopyButton text={file.path} label="Copy path" />}
           </span>

@@ -194,6 +194,8 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
     private weak var presentedScannerController: UIViewController?
+    private var activeQuickLookRequestID: String?
+    private var activeQuickLookHandle: QuickLookPresentationHandle?
     private var isTerminalFocused = false
     private var terminalPinchQuantizer = TerminalPinchQuantizer()
     private var terminalPinchGestureRecognizer: UIPinchGestureRecognizer?
@@ -330,6 +332,7 @@ public final class PocketWebViewController: UIViewController {
     public func dismissPresentedModalsForLock() {
         dismissActiveInkSheet(notifyWeb: true)
         dismissActiveDocumentScanner(notifyWeb: true)
+        dismissActiveQuickLook(notifyReason: .locked)
         uiDelegateProxy?.cancelPendingJSDialog()
         if let presented = presentedViewController {
             if let modal = presented as? LockDismissibleModal {
@@ -416,6 +419,7 @@ public final class PocketWebViewController: UIViewController {
         toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveQuickLook(notifyReason: nil)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
@@ -470,6 +474,7 @@ public final class PocketWebViewController: UIViewController {
         toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
+        dismissActiveQuickLook(notifyReason: nil)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
@@ -824,6 +829,9 @@ public final class PocketWebViewController: UIViewController {
 
         case .setKeepAwake(let active):
             KeepAwakeManager.shared.setWebLease(active, for: audioSessionInstanceID)
+
+        case .openQuickLook(let request):
+            presentQuickLook(request)
         }
     }
 
@@ -1149,6 +1157,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeScanRequestID == nil,
               activeInkRequestID == nil,
+              activeQuickLookRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeScanResult(
@@ -1212,6 +1221,7 @@ public final class PocketWebViewController: UIViewController {
         }
         guard activeInkRequestID == nil,
               activeScanRequestID == nil,
+              activeQuickLookRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeInkResult(
@@ -1250,6 +1260,81 @@ public final class PocketWebViewController: UIViewController {
         if notifyWeb, let requestID {
             NativeBridgeHandler.dispatchNativeInkResult(
                 .cancelled(requestId: requestID, reason: .dismissed),
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+    }
+
+    private func presentQuickLook(_ request: QuickLookRequest) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .locked),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard QuickLookPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard let originGuard else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .unauthorizedOrigin),
+                to: webView,
+                originGuard: nil
+            )
+            return
+        }
+        guard activeQuickLookRequestID == nil,
+              activeScanRequestID == nil,
+              activeInkRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activeQuickLookRequestID = requestID
+        activeQuickLookHandle = QuickLookPresenter.present(
+            request: request,
+            originGuard: originGuard,
+            isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? true },
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activeQuickLookRequestID == requestID, !self.isTornDown else { return }
+            self.activeQuickLookRequestID = nil
+            self.activeQuickLookHandle = nil
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActiveQuickLook(notifyReason: QuickLookCancelReason?) {
+        let requestID = activeQuickLookRequestID
+        let handle = activeQuickLookHandle
+        activeQuickLookRequestID = nil
+        activeQuickLookHandle = nil
+        if let handle {
+            handle.cancelAndDismiss(notifyReason: nil)
+        }
+        if let notifyReason, let requestID {
+            NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: requestID, reason: notifyReason),
                 to: webView,
                 originGuard: originGuard
             )

@@ -64,6 +64,8 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.sharedKeychain = sharedKeychain
         _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
         _ = queueStore.pruneOrphanedAttachmentFiles()
+        _ = VoiceMemoStagingStore(paths: container.paths).pruneStaleFiles()
+        QuickLookPresenter.pruneStalePreviews()
         refreshPendingCounts()
     }
 
@@ -96,8 +98,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func syncSessionCookie(for profile: ServerProfile) async {
-        guard AppGroupConfig.isPaidRelease,
-              let url = profile.url,
+        guard let url = profile.url,
               let origin = profile.origin else {
             return
         }

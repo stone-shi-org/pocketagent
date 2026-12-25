@@ -85,6 +85,10 @@ public enum DeepLinkRouter {
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .quickCapture)
 
+        case .nativeCapture:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .nativeCapture)
+
         case .openInkNotebook:
             if let last = context.lastInkBreakoutHash,
                let normalized = normalizeHashRoute(last),
@@ -116,6 +120,8 @@ public enum DeepLinkRouter {
             return resolve(action: .openAgents, context: context, hostID: hostID)
         case "quick-capture", "quickcapture", "capture":
             return resolve(action: .quickCapture, context: context, hostID: hostID)
+        case "native-capture", "nativecapture":
+            return resolve(action: .nativeCapture, context: context, hostID: hostID)
         case "ink", "ink-notebook", "notebook":
             return resolve(action: .openInkNotebook, context: context, hostID: hostID)
         default:

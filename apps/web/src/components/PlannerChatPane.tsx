@@ -116,7 +116,13 @@ import { MIC_CHANGE_EVENT } from '../audio/devices.js';
 import { voiceOwners, type VoiceOwnerHandle } from '../audio/voice-owner.js';
 import { GeminiLiveController, type GeminiLiveState } from '../audio/gemini-live.js';
 import { getGeminiLivePref, setGeminiLivePref } from '../agent/voice-prefs.js';
-import { ArtifactHrefContext, AttachmentHrefContext } from './FileChips.js';
+import { ArtifactHrefContext, AttachmentHrefContext, QuickLookMarkupContext } from './FileChips.js';
+import {
+  describeQuickLookError,
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
 import { DocRedlineView } from './DocRedlineView.js';
 import { diffFromToolInput, diffLines, lockWarningFromToolInput, redlineFromToolInput } from '../agent/diff.js';
 import {
@@ -1441,6 +1447,40 @@ export function PlannerChatPane({
       const inline = isViewableInline(artifact.name);
       const url = api.plannerChatArtifactFileUrl(chatId, artifact.name, !inline);
       window.open(url, '_blank', 'noopener,noreferrer');
+    },
+    [api, chatId],
+  );
+
+  const promptAttachFilesRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const handleQuickLookAnnotatedFile = useCallback((file: File) => {
+    promptAttachFilesRef.current?.([file]);
+  }, []);
+
+  const handleQuickLookArtifact = useCallback(
+    (artifact: PlannerArtifact) => {
+      if (!nativeBridge.capabilities.quickLook) return;
+      const mimeType = inferQuickLookMimeType(artifact.name);
+      if (!mimeType) return;
+      const url = api.plannerChatArtifactFileUrl(chatId, artifact.name, false);
+      void nativeBridge
+        .openQuickLook({
+          url,
+          filename: artifact.name,
+          mimeType,
+          allowMarkup: supportsQuickLookMarkup(mimeType),
+        })
+        .then((result) => {
+          if (result.status === 'done') {
+            const annotated = quickLookResultToFile(result);
+            if (annotated) {
+              promptAttachFilesRef.current?.([annotated]);
+              setArtifactsOpen(false);
+            }
+          } else {
+            const errMsg = describeQuickLookError(result);
+            if (errMsg) setArtifactsError(errMsg);
+          }
+        });
     },
     [api, chatId],
   );
@@ -2884,7 +2924,8 @@ export function PlannerChatPane({
       ) : (
         <AttachmentHrefContext.Provider value={attachmentHref}>
           <ArtifactHrefContext.Provider value={artifactHref}>
-            <Transcript
+            <QuickLookMarkupContext.Provider value={handleQuickLookAnnotatedFile}>
+              <Transcript
               state={transcript}
               jumpTarget={jumpTarget}
               busy={isChatBusy}
@@ -2929,6 +2970,7 @@ export function PlannerChatPane({
                 }
               }}
             />
+            </QuickLookMarkupContext.Provider>
           </ArtifactHrefContext.Provider>
         </AttachmentHrefContext.Provider>
       )}
@@ -3267,6 +3309,7 @@ export function PlannerChatPane({
         supportsImageAttachment={true}
         attachmentNote={imageNote}
         onUploadFile={uploadFile}
+        attachFilesRef={promptAttachFilesRef}
         workspaceFiles={workspaceFilePaths}
         vocabularySources={vocabularySources}
         lastAssistantReply={lastAssistantReply}
@@ -3422,6 +3465,17 @@ export function PlannerChatPane({
                         </span>
                       </button>
                       <div className="planner-artifact-item-actions">
+                        {nativeBridge.capabilities.quickLook && inferQuickLookMimeType(artifact.name) && (
+                          <button
+                            type="button"
+                            className="planner-artifact-btn"
+                            onClick={() => handleQuickLookArtifact(artifact)}
+                            aria-label={`Open ${artifact.name} in Quick Look`}
+                            title="Open in Quick Look & Markup"
+                          >
+                            <Icon name="eye" size={14} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="planner-artifact-btn"

@@ -43,6 +43,7 @@ function makeWindow(pencilKit: boolean | 'none') {
             spotlight: false,
             haptics: false,
             nativeChrome: false,
+            quickLook: false,
           },
           setAudioActive: vi.fn(),
           notify: vi.fn(),

@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { SessionArtifact } from '@pocketagent/protocol';
 import { formatFileSize } from '../agent/file-attachment.js';
+import {
+  describeQuickLookError,
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
+import { nativeBridge } from '../native-bridge.js';
 import { Icon, type IconName } from './Icon.js';
 import { Markdown } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
@@ -19,6 +26,7 @@ export interface SessionArtifactsPanelProps {
   artifactUrlFor: (name: string, download?: boolean) => string;
   readArtifactText: (name: string, signal?: AbortSignal) => Promise<string>;
   sessionImageHref: (filePath: string) => string | null;
+  onQuickLookAnnotatedFile?: (file: File) => void;
 }
 
 function formatArtifactDate(ms: number): string {
@@ -71,11 +79,13 @@ export function SessionArtifactsPanel({
   artifactUrlFor,
   readArtifactText,
   sessionImageHref,
+  onQuickLookAnnotatedFile,
 }: SessionArtifactsPanelProps): JSX.Element {
   const [scratchExpanded, setScratchExpanded] = useState(false);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const canQuickLook = nativeBridge.capabilities.quickLook;
 
   const selected = useMemo(
     () => (selectedName ? artifacts.find((a) => a.name === selectedName) ?? null : null),
@@ -147,6 +157,32 @@ export function SessionArtifactsPanel({
     document.body.removeChild(a);
   };
 
+  const openInQuickLook = (name: string): void => {
+    if (!canQuickLook) return;
+    const mimeType = inferQuickLookMimeType(name);
+    if (!mimeType) return;
+    setPreviewError(null);
+    void nativeBridge
+      .openQuickLook({
+        url: artifactUrlFor(name, false),
+        filename: basename(name),
+        mimeType,
+        allowMarkup: Boolean(onQuickLookAnnotatedFile) && supportsQuickLookMarkup(mimeType),
+      })
+      .then((result) => {
+        if (result.status === 'done') {
+          const annotated = quickLookResultToFile(result);
+          if (annotated && onQuickLookAnnotatedFile) {
+            onQuickLookAnnotatedFile(annotated);
+            onClose();
+          }
+        } else {
+          const msg = describeQuickLookError(result);
+          if (msg) setPreviewError(msg);
+        }
+      });
+  };
+
   const renderItem = (artifact: SessionArtifact): JSX.Element => (
     <li key={artifact.name} className="planner-artifact-item session-artifact-item">
       <button
@@ -169,6 +205,17 @@ export function SessionArtifactsPanel({
         </span>
       </button>
       <div className="planner-artifact-item-actions">
+        {canQuickLook && inferQuickLookMimeType(artifact.name) && (
+          <button
+            type="button"
+            className="planner-artifact-btn"
+            onClick={() => openInQuickLook(artifact.name)}
+            aria-label={`Open ${artifact.name} in Quick Look`}
+            title="Open in Quick Look"
+          >
+            <Icon name="eye" size={14} />
+          </button>
+        )}
         <button
           type="button"
           className="planner-artifact-btn"
@@ -230,6 +277,17 @@ export function SessionArtifactsPanel({
           <div className="planner-artifacts-actions">
             {selected ? (
               <>
+                {canQuickLook && inferQuickLookMimeType(selected.name) && (
+                  <button
+                    type="button"
+                    className="planner-artifact-btn"
+                    onClick={() => openInQuickLook(selected.name)}
+                    aria-label={`Open ${selected.name} in Quick Look`}
+                    title="Open in Quick Look"
+                  >
+                    <Icon name="eye" size={14} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="planner-artifact-btn"

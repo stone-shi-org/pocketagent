@@ -4,16 +4,56 @@ import Foundation
 import LocalAuthentication
 import PocketAgentCore
 
+/// Thread-safe mirror of live App Lock state for headless background `AppIntents`.
+///
+/// Defaults to locked whenever App Lock is enabled in `UserDefaults`, so a cold
+/// background Siri/Shortcuts invocation without an unlocked foreground scene
+/// always refuses execution until the user unlocks PocketAgent.
+public final class AppLockRuntimeTracker: @unchecked Sendable {
+    public static let shared = AppLockRuntimeTracker()
+
+    private let lock = NSLock()
+    private var syncedState: AppLockState?
+
+    public init() {}
+
+    public func update(isEnabled: Bool, isLocked: Bool) {
+        lock.lock()
+        syncedState = AppLockState(isEnabled: isEnabled, isLocked: isLocked)
+        lock.unlock()
+    }
+
+    public func isLockedForHeadlessExecution(defaults: UserDefaults = .standard) -> Bool {
+        lock.lock()
+        let current = syncedState
+        lock.unlock()
+
+        let persistedEnabled = defaults.bool(forKey: AppLockManager.defaultsKey)
+        if let current {
+            let effectiveEnabled = current.isEnabled || persistedEnabled
+            let effectiveLocked = current.isLocked || (persistedEnabled && !current.isEnabled)
+            return !AppLockPolicy.allowsHeadlessExecution(
+                state: AppLockState(isEnabled: effectiveEnabled, isLocked: effectiveLocked)
+            )
+        }
+        return persistedEnabled
+    }
+}
+
 /// Optional Face ID / Touch ID / device-passcode unlock gate backed by `UserDefaults`.
 ///
 /// Both enabling and disabling App Lock require device-owner authentication via
 /// `AppLockPolicy`, and toggle attempts are refused while `isLocked` is true.
 @MainActor
 public final class AppLockManager: ObservableObject {
-    public static let defaultsKey = "com.shifamily.pocketagent.appLock.enabled"
+    public nonisolated static let defaultsKey = "com.shifamily.pocketagent.appLock.enabled"
 
-    @Published public private(set) var isEnabled: Bool
-    @Published public private(set) var isLocked: Bool
+    @Published public private(set) var isEnabled: Bool {
+        didSet { syncRuntimeTracker() }
+    }
+    @Published public private(set) var isLocked: Bool {
+        didSet { syncRuntimeTracker() }
+    }
     @Published public private(set) var isAuthenticating = false
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var biometryDisplayName: String = "Passcode"
@@ -28,7 +68,12 @@ public final class AppLockManager: ObservableObject {
         let enabled = defaults.bool(forKey: Self.defaultsKey)
         self.isEnabled = enabled
         self.isLocked = enabled
+        syncRuntimeTracker()
         refreshAvailability()
+    }
+
+    private func syncRuntimeTracker() {
+        AppLockRuntimeTracker.shared.update(isEnabled: isEnabled, isLocked: isLocked)
     }
 
     /// Queries `LAContext` once and caches the result so SwiftUI `body` passes

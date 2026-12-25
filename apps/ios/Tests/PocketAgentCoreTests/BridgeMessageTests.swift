@@ -1197,4 +1197,100 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(zoomScript.contains(#"new CustomEvent("pocketagent:terminal-zoom""#))
         XCTAssertTrue(zoomScript.contains(#""delta":1"#))
     }
+
+    func testOpenQuickLookValidationOriginGuardSanitizationAndResultScript() throws {
+        // Valid relative path resolves onto allowedOrigin and sanitizes filename.
+        let relDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_1","url":"/api/planner/chats/c1/artifacts/file?name=shot.png","filename":"folder/shot.png","mimeType":"IMAGE/PNG; charset=binary","allowMarkup":true}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            relDecoded,
+            .openQuickLook(QuickLookRequest(
+                requestId: "ql_1",
+                url: "https://hub.example.com/api/planner/chats/c1/artifacts/file?name=shot.png",
+                filename: "shot.png",
+                mimeType: "image/png",
+                allowMarkup: true
+            ))
+        )
+
+        // Valid absolute same-origin URL with omitted allowMarkup defaults to false.
+        let absDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_2","url":"https://hub.example.com/api/notes/v1/doc.pdf","filename":"../../bad\\doc\u0007.pdf","mimeType":"application/pdf"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            absDecoded,
+            .openQuickLook(QuickLookRequest(
+                requestId: "ql_2",
+                url: "https://hub.example.com/api/notes/v1/doc.pdf",
+                filename: "doc.pdf",
+                mimeType: "application/pdf",
+                allowMarkup: false
+            ))
+        )
+
+        // Oversized filename is bounded while preserving extension and zero separators.
+        let hugeName = String(repeating: "x", count: 260) + ".pdf"
+        let bounded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"openQuickLook","requestId":"ql_3","url":"/api/file","filename":""# + hugeName + #"","mimeType":"application/pdf"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .openQuickLook(let req) = bounded {
+            XCTAssertLessThanOrEqual(req.filename.unicodeScalars.count, QuickLookLimits.maxFilenameLength)
+            XCTAssertTrue(req.filename.hasSuffix(".pdf"))
+            XCTAssertFalse(req.filename.contains("/"))
+            XCTAssertFalse(req.filename.contains("\\"))
+        } else {
+            XCTFail("Expected openQuickLook")
+        }
+
+        // Cross-origin URLs, unsafe schemes, path traversal, disallowed MIME types, and unexpected keys rejected.
+        let badCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"https://evil.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"http://hub.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"https://hub.example.com:8443/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unauthorizedOrigin),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"//evil.example.com/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("//evil.example.com/a.pdf")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"file:///etc/passwd","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("file:///etc/passwd")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"javascript:alert(1)","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("javascript:alert(1)")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/../etc/passwd","filename":"a.pdf","mimeType":"application/pdf"}"#, .unsafeURL("/api/../etc/passwd")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.html","filename":"a.html","mimeType":"text/html"}"#, .invalidField("mimeType")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.bin","filename":"a.bin","mimeType":"application/octet-stream"}"#, .invalidField("mimeType")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"..","mimeType":"application/pdf"}"#, .invalidField("filename")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"   ","mimeType":"application/pdf"}"#, .invalidField("filename")),
+            (#"{"type":"openQuickLook","requestId":"bad id","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf"}"#, .invalidField("requestId")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf","allowMarkup":"yes"}"#, .invalidField("allowMarkup")),
+            (#"{"type":"openQuickLook","requestId":"ql_1","url":"/api/a.pdf","filename":"a.pdf","mimeType":"application/pdf","extra":"nope"}"#, .disallowedField("extra")),
+        ]
+        for (raw, expected) in badCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Native->Web Quick Look result script embeds OriginGuard check and JSON-encoded payload.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let resultScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-quicklook-result",
+            payload: QuickLookResultPayload.doneAnnotated(
+                requestId: "ql_1",
+                filename: "annotated-shot.png",
+                mimeType: "image/png",
+                dataBase64: "iVBORw0KGgo=",
+                byteLength: 8,
+                createdAt: "2026-12-25T12:00:00.000Z"
+            ),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(resultScript.contains(#"new CustomEvent("pocketagent:native-quicklook-result""#))
+        XCTAssertTrue(resultScript.contains("window.location.origin"))
+        XCTAssertTrue(resultScript.contains(#""annotated":true"#))
+    }
 }

@@ -63,7 +63,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>PocketAgent uses the microphone for voice input, live-listen, and note dictation on your configured server.</string>
+	<string>PocketAgent uses the microphone for voice memos, voice input, live-listen, and note dictation on your configured server.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>PocketAgent uses the camera to take photos and scan documents or whiteboards to attach to notes or agent chats on your configured server.</string>
 	<key>NSFaceIDUsageDescription</key>

@@ -12,6 +12,7 @@ import {
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
   NATIVE_NETWORK_CHANGE_EVENT,
+  NATIVE_QUICKLOOK_RESULT_EVENT,
   NATIVE_SCAN_RESULT_EVENT,
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
   NATIVE_TERMINAL_ZOOM_EVENT,
@@ -34,6 +35,7 @@ import {
   type NativeHapticStyle,
   type NativeInkSheetResult,
   type NativeNetworkChangeDetail,
+  type NativeQuickLookResult,
   type NativeTerminalZoomDetail,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
@@ -84,6 +86,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       spotlight: false,
       haptics: false,
       nativeChrome: false,
+      quickLook: false,
       ...caps,
     },
     setAudioActive,
@@ -131,6 +134,7 @@ describe('native-bridge (PA-335)', () => {
       spotlight: false,
       haptics: false,
       nativeChrome: false,
+      quickLook: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -1651,7 +1655,8 @@ describe('native-bridge (PA-335)', () => {
     expect(posted[2]).toEqual({ type: 'setKeepAwake', active: true });
     expect(posted[3]).toEqual({ type: 'setKeepAwake', active: false });
 
-    // Info.plist and Info-PaidRelease.plist parity for Bonjour local network discovery.
+    // Info.plist and Info-PaidRelease.plist parity for Bonjour local network discovery
+    // and microphone/camera/photo usage descriptions.
     const freePlist = readFileSync(resolve(here, '../../ios/Resources/Info.plist'), 'utf8');
     const paidPlist = readFileSync(
       resolve(here, '../../ios/Resources/Info-PaidRelease.plist'),
@@ -1661,6 +1666,241 @@ describe('native-bridge (PA-335)', () => {
       expect(plist).toContain('<key>NSBonjourServices</key>');
       expect(plist).toContain('<string>_pocketagent._tcp</string>');
       expect(plist).toContain('<key>NSLocalNetworkUsageDescription</key>');
+      expect(plist).toContain('<key>NSMicrophoneUsageDescription</key>');
+      expect(plist).toContain('voice memos');
+      expect(plist).toContain('<key>NSCameraUsageDescription</key>');
+      expect(plist).toContain('<key>NSPhotoLibraryAddUsageDescription</key>');
     }
+  });
+
+  it('keeps openQuickLook a strict no-op in regular browsers and forwards sanitized options when enabled (PA-351)', async () => {
+    // Node/SSR -> strict no-op
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/planner/chats/c1/artifacts/file?name=report.pdf',
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+
+    // Regular browser (no __pocketAgentNative) -> strict no-op, zero listeners attached
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/planner/chats/c1/artifacts/file?name=report.pdf',
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // Bridge without quickLook capability -> suppressed
+    const qlSpy = vi.fn();
+    const disabled = makeMockBridge({ quickLook: false });
+    disabled.bridge.openQuickLook = qlSpy;
+    win.__pocketAgentNative = disabled.bridge;
+    await expect(
+      nativeBridge.openQuickLook({
+        url: '/api/file.pdf',
+        filename: 'file.pdf',
+        mimeType: 'application/pdf',
+      }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unavailable',
+    });
+    expect(qlSpy).not.toHaveBeenCalled();
+
+    // Enabled bridge -> forwards sanitized options, rejects bad MIME / empty filename, handles annotated return
+    const doneResult: NativeQuickLookResult = {
+      requestId: 'ql_1',
+      status: 'done',
+      annotated: true,
+      filename: 'annotated-shot.png',
+      mimeType: 'image/png',
+      dataBase64: 'iVBORw0KGgo=',
+      byteLength: 8,
+      createdAt: '2026-12-25T12:00:00.000Z',
+    };
+    const enabled = makeMockBridge({ quickLook: true });
+    enabled.bridge.openQuickLook = vi.fn().mockResolvedValue(doneResult);
+    win.__pocketAgentNative = enabled.bridge;
+
+    // Disallowed MIME type rejected client-side before crossing bridge
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_bad_mime',
+        url: '/api/x.html',
+        filename: 'x.html',
+        mimeType: 'text/html',
+      }),
+    ).resolves.toEqual({
+      requestId: 'ql_bad_mime',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'failed',
+    });
+    expect(enabled.bridge.openQuickLook).not.toHaveBeenCalled();
+
+    // Path traversal + emoji boundary filename sanitized without lone UTF-16 surrogates
+    const longEmojiName = `../../dir/${'a'.repeat(195)}🚀🔥.png`;
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_1',
+        url: '/api/planner/chats/c1/artifacts/file?name=shot.png',
+        filename: longEmojiName,
+        mimeType: 'IMAGE/PNG; charset=binary',
+        allowMarkup: true,
+      }),
+    ).resolves.toEqual(doneResult);
+    expect(enabled.bridge.openQuickLook).toHaveBeenCalledTimes(1);
+    const forwarded = (enabled.bridge.openQuickLook as ReturnType<typeof vi.fn>).mock.calls[0]![0] as {
+      requestId: string;
+      url: string;
+      filename: string;
+      mimeType: string;
+      allowMarkup: boolean;
+    };
+    expect(forwarded.mimeType).toBe('image/png');
+    expect(forwarded.allowMarkup).toBe(true);
+    expect(forwarded.filename).not.toContain('/');
+    expect(forwarded.filename.endsWith('.png')).toBe(true);
+    expect([...forwarded.filename].length).toBeLessThanOrEqual(200);
+    expect(hasUnpairedSurrogate(forwarded.filename)).toBe(false);
+
+    // Bridge rejection gracefully resolves to cancelled/failed
+    enabled.bridge.openQuickLook = vi.fn().mockRejectedValue(new Error('ql boom'));
+    await expect(
+      nativeBridge.openQuickLook({
+        requestId: 'ql_err',
+        url: '/api/a.pdf',
+        filename: 'a.pdf',
+        mimeType: 'application/pdf',
+      }),
+    ).resolves.toEqual({
+      requestId: 'ql_err',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'failed',
+    });
+  });
+
+  it('installs BridgeScript.js openQuickLook and resolves pocketagent:native-quicklook-result with lazy listener cleanup (PA-351)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        quickLook: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.quickLook).toBe(true);
+
+    const pendingAnnotated = installed.openQuickLook!({
+      requestId: 'ql_req_1',
+      url: '/api/planner/chats/c1/artifacts/file?name=diagram.png',
+      filename: '../../folder/diagram\x07.png',
+      mimeType: 'image/png',
+      allowMarkup: true,
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(posted[0]).toEqual({
+      type: 'openQuickLook',
+      requestId: 'ql_req_1',
+      url: '/api/planner/chats/c1/artifacts/file?name=diagram.png',
+      filename: 'diagram.png',
+      mimeType: 'image/png',
+      allowMarkup: true,
+    });
+
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_QUICKLOOK_RESULT_EVENT, {
+        detail: {
+          requestId: 'ql_req_1',
+          status: 'done',
+          annotated: true,
+          filename: 'annotated-diagram.png',
+          mimeType: 'image/png',
+          dataBase64: 'iVBORw0KGgo=',
+          byteLength: 8,
+          createdAt: '2026-12-25T12:00:00.000Z',
+        },
+      }),
+    );
+    await expect(pendingAnnotated).resolves.toMatchObject({
+      requestId: 'ql_req_1',
+      status: 'done',
+      annotated: true,
+      filename: 'annotated-diagram.png',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+
+    // Unmodified cancel resolves cleanly and detaches listener again.
+    const pendingCancel = installed.openQuickLook!({
+      requestId: 'ql_req_2',
+      url: '/api/notes/v1/slides.pdf',
+      filename: 'slides.pdf',
+      mimeType: 'application/pdf',
+      allowMarkup: true,
+    });
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_QUICKLOOK_RESULT_EVENT, {
+        detail: {
+          requestId: 'ql_req_2',
+          status: 'cancelled',
+          annotated: false,
+          reason: 'unmodified',
+        },
+      }),
+    );
+    await expect(pendingCancel).resolves.toEqual({
+      requestId: 'ql_req_2',
+      status: 'cancelled',
+      annotated: false,
+      reason: 'unmodified',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(2);
   });
 });

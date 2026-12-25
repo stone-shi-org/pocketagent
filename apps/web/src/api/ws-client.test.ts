@@ -897,6 +897,7 @@ function installNativeEventWindow(): {
         spotlight: false,
         haptics: true,
         nativeChrome: true,
+        quickLook: false,
       },
       setAudioActive: () => {},
       notify: () => {},

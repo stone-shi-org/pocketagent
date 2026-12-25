@@ -254,6 +254,38 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     emitting discrete 1 pt `pocketagent:terminal-zoom` steps clamped to `9...28` pt with a `selection` haptic detent
     per step; `TerminalPage.tsx` updates `xterm.js` `fontSize`, triggers `fit.fit()`, and persists via
     `apps/web/src/agent/terminal-font-pref.ts`.
+- **Zero-load native Quick Capture & voice memos, headless Siri/Shortcuts `AppIntents`, and Quick Look + Apple Pencil Markup (PA-351, `FreeDev` + `PaidRelease`):**
+  - `VoiceMemoStaging.swift` (Foundation-only staging store with path containment, size cap, immediate cleanup, and stale
+    orphan sweep) + `VoiceMemoRecorder.swift` (`AVAudioRecorder` M4A/AAC, live elapsed timer + level meter,
+    `AudioSessionManager` lease) + `NativeQuickCaptureView.swift` provide a zero-load frosted-glass SwiftUI capture sheet
+    launchable from Bottom Dock `+`, offline `ConnectionBannerView`, `OpenNativeQuickCaptureIntent`, or
+    `pocketagent://native-capture` without waiting for `WKWebView`. Reuses `OfflineCaptureQueueStore`, cached host/vault
+    hints (`SharedContainerCoordinator`), and Keychain-mirrored session cookies (`SharedSessionKeychain` stores in
+    app-private Keychain on `FreeDev` with `accessGroup == nil` and in the shared Keychain access group on `PaidRelease`).
+    Supports text/URLs, PhotosPicker, Camera, VisionKit scans, and M4A voice memos across **Notes Clip**, **Daily Note**,
+    **Inbox**, and **Pocket Agent**; uploads directly (with `SameOriginRedirectDelegate`) when online or queues offline
+    with an instant toast + haptic, deleting staged audio/attachment files immediately after confirmed upload, queue
+    handoff, discard, or App Lock.
+  - `HeadlessClient.swift` (Foundation-only) + `HeadlessPocketAgentIntents.swift` add background `AppIntents`
+    (`openAppWhenRun = false`) — `CaptureToPocketAgentIntent`, `CheckPocketAgentStatusIntent`, and `AskPocketAgentIntent`
+    — calling only existing server/Hub endpoints (`GET /api/agents/summary`, `GET /api/hub/agents/summary`,
+    `GET /api/hub/hosts`, `GET /api/notes/vaults`, `POST /api/notes/vaults/:id/{clip,capture}`,
+    `GET /api/planner/workspaces`, `POST /api/planner/chats`, `POST /api/planner/chats/:id/messages`) over `URLSession`
+    with the Keychain session cookie and `SameOriginRedirectDelegate` (refusing cross-origin redirects so cookies are
+    never leaked). All headless intents check `AppLockPolicy.allowsHeadlessExecution(...)` + runtime lock state and
+    refuse with `"Unlock PocketAgent to continue"` when locked or signed out; `AskPocketAgentIntent` never auto-approves
+    tool calls (`permission_request` / `browser_help_request` stops and reports `"Approval needed — open PocketAgent to
+    review."`) and headless intents never run raw shell commands.
+  - `QuickLook.swift` (Core validation/sanitization/temp-dir helpers) + `QuickLookPresenter.swift`
+    (`#if canImport(QuickLook)`, `QLPreviewController`) + `apps/web/src/agent/quick-look.ts` expose
+    `capabilities.quickLook = true` and `openQuickLook({ requestId, url, filename, mimeType, allowMarkup? })` validated
+    with strict key allowlist, `OriginGuard` same-origin enforcement, `FilenameSanitizer`, and MIME allowlist. Downloads
+    the authenticated artifact via `URLSession` (WebView cookies, cross-origin redirect refusal, 20 MiB cap) into an
+    isolated per-preview temporary directory wiped immediately on dismiss/lock/teardown; when `allowMarkup == true` on
+    images/PDFs and the user marks up and taps Done, returns the annotated file in memory (12 MiB raw cap) over
+    `OriginGuard`-checked `pocketagent:native-quicklook-result` (Cancel leaves UI untouched). Wired into Chat
+    (`SentFileChips`, `PlannerChatPane` artifacts, `SessionArtifactsPanel`) and Notes (`NotesVaultPage` image/PDF
+    preview) as a strict no-op in regular browsers.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -267,8 +299,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`,
-  `setKeepAwake(true)`) are denied;
+  `openQuickLook`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
+  `setSwipeBackEnabled(true)`, `setKeepAwake(true)`) are denied; `pocketagent://native-capture` is deferred in
+  `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
+  files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
+  refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
   `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
   `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied

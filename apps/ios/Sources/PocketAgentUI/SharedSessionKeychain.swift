@@ -5,13 +5,17 @@ import Security
 #endif
 
 /// Stores and retrieves mirrored PocketAgent session cookies (`pocketagent_sid` /
-/// `pocketagent_hub_sid`) strictly inside the scoped Keychain access group shared
-/// between the main app, Share Extension, and Widget Extension (`PaidRelease` only).
+/// `pocketagent_hub_sid`) strictly inside Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`):
+/// - On `PaidRelease`, uses the shared Keychain access group shared between the main app,
+///   headless `AppIntents`, Share Extension, and Widget Extension.
+/// - On `FreeDev` / SwiftPM, omits `kSecAttrAccessGroup` (zero paid entitlements) so in-app
+///   headless `AppIntents` and zero-load Quick Capture can still read the active session cookie
+///   without booting `WKWebView`.
 ///
 /// Compiled into `PocketAgentUI`, `PocketAgentShareExtension`, and
 /// `PocketAgentWidgetsExtension` (intentionally avoids importing `UIKit` or `WebKit`).
 /// Session cookies are never written to `UserDefaults`, the App Group filesystem,
-/// or logs, and are stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+/// or logs.
 public struct SharedSessionKeychain: SessionCookieProvider, Sendable {
     public static let shared = SharedSessionKeychain()
 
@@ -19,7 +23,7 @@ public struct SharedSessionKeychain: SessionCookieProvider, Sendable {
     private let accessGroup: String?
 
     public init(
-        isEnabled: Bool = AppGroupConfig.isPaidRelease,
+        isEnabled: Bool = true,
         accessGroup: String? = AppGroupConfig.resolveKeychainAccessGroup()
     ) {
         self.isEnabled = isEnabled

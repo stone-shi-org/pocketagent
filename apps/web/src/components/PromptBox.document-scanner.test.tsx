@@ -206,6 +206,7 @@ function installNativeBridge(
       spotlight: false,
       haptics: false,
       nativeChrome: false,
+      quickLook: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

@@ -18,6 +18,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let spotlight: Bool
     public let haptics: Bool
     public let nativeChrome: Bool
+    public let quickLook: Bool
 
     public init(
         localNotify: Bool = true,
@@ -29,7 +30,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         documentScanner: Bool = false,
         spotlight: Bool = false,
         haptics: Bool = true,
-        nativeChrome: Bool = true
+        nativeChrome: Bool = true,
+        quickLook: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -41,6 +43,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.spotlight = spotlight
         self.haptics = haptics
         self.nativeChrome = nativeChrome
+        self.quickLook = quickLook
     }
 }
 
@@ -144,6 +147,7 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case showToast
     case setWindowTitle
     case setKeepAwake
+    case openQuickLook
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -169,6 +173,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case showToast(NativeToastPayload)
     case setWindowTitle(WindowTitlePayload)
     case setKeepAwake(Bool)
+    case openQuickLook(QuickLookRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -193,6 +198,7 @@ public enum BridgeMessage: Equatable, Sendable {
         case .showToast: return .showToast
         case .setWindowTitle: return .setWindowTitle
         case .setKeepAwake: return .setKeepAwake
+        case .openQuickLook: return .openQuickLook
         }
     }
 }
@@ -724,6 +730,15 @@ public enum BridgeMessageDecoder {
                 fallbackField: "active"
             )
             return .setKeepAwake(payload.active)
+
+        case .openQuickLook:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openQuickLook(
+                try QuickLookRequestValidator.decode(from: rawDict, originGuard: originGuard)
+            )
 
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")

@@ -67,6 +67,7 @@ describe('handleOsc52ClipboardWrite (PA-350)', () => {
           spotlight: false,
           haptics: true,
           nativeChrome: true,
+          quickLook: false,
         },
         setAudioActive: () => {},
         notify: () => {},

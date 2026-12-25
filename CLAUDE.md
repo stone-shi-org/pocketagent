@@ -172,6 +172,14 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `ServerSwitcherView` toggle, released on lock/background/disconnect), and `UIPinchGestureRecognizer`
   (`pocketagent:terminal-zoom` 1 pt discrete steps + `selection` haptic, active strictly on PTY terminals and persisted
   in `terminal-font-pref.ts`) remain strict no-ops in regular browsers.
+- Zero-load Quick Capture, headless Siri `AppIntents` & Quick Look Markup (PA-351, `FreeDev` + `PaidRelease`):
+  `NativeQuickCaptureView` + `VoiceMemoRecorder` (M4A/AAC, transient `VoiceMemoStagingStore` wiped on upload/discard)
+  open instantly from Bottom Dock `+`, offline banner, or `pocketagent://native-capture` (deferred while locked)
+  reusing `OfflineCaptureQueueStore` + Keychain session cookies. Headless intents (`CaptureToPocketAgentIntent`,
+  `CheckPocketAgentStatusIntent`, `AskPocketAgentIntent`) use `HeadlessClient` (refuses cross-origin redirects,
+  locked/signed-out states, and never auto-approves). `QuickLookPresenter` (`#if canImport(QuickLook)`,
+  `openQuickLook` → `pocketagent:native-quicklook-result`) fetches same-origin artifacts into per-preview temp dirs
+  cleaned on dismiss, returning Apple Pencil markup in memory (strict no-op in browsers).
 
 ## Architecture
 

@@ -189,10 +189,21 @@ public enum AppLockPolicy {
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
+             .openQuickLook,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// Headless Siri / Shortcuts `AppIntents` may never execute while App Lock is
+    /// enabled and locked.
+    public static func allowsHeadlessExecution(state: AppLockState) -> Bool {
+        !(state.isEnabled && state.isLocked)
+    }
+
+    public static func allowsHeadlessExecution(isLocked: Bool) -> Bool {
+        !isLocked
     }
 
     /// Returns the effective `UIWindowScene` title metadata for the given lock

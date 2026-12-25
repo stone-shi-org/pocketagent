@@ -29,6 +29,8 @@ public struct RootShellView: View {
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
+    @State private var showingNativeQuickCapture = false
+    @State private var nativeQuickCaptureHostID: String?
     @State private var onboardingSheetMode: ServerOnboardingMode?
     @State private var pendingOnboardingMode: ServerOnboardingMode?
     @State private var didAttemptAutoUnlock = false
@@ -84,6 +86,13 @@ public struct RootShellView: View {
         Binding(
             get: { appLock.isLocked ? nil : onboardingSheetMode },
             set: { onboardingSheetMode = appLock.isLocked ? nil : $0 }
+        )
+    }
+
+    private var nativeQuickCaptureBinding: Binding<Bool> {
+        Binding(
+            get: { showingNativeQuickCapture && !appLock.isLocked },
+            set: { showingNativeQuickCapture = appLock.isLocked ? false : $0 }
         )
     }
 
@@ -151,6 +160,9 @@ public struct RootShellView: View {
                             },
                             onSwitchServer: {
                                 openServerSwitcherIfUnlocked()
+                            },
+                            onQuickCapture: {
+                                openNativeQuickCaptureIfUnlocked(hostID: nil)
                             }
                         )
                         .transition(.opacity)
@@ -256,6 +268,23 @@ public struct RootShellView: View {
                 }
             )
             .preferredColorScheme(.light)
+        }
+        .sheet(isPresented: nativeQuickCaptureBinding) {
+            NativeQuickCaptureView(
+                profile: activeProfile,
+                initialHostID: nativeQuickCaptureHostID,
+                appLock: appLock,
+                onCancel: {
+                    showingNativeQuickCapture = false
+                },
+                onCompleted: { confirmationMessage in
+                    showingNativeQuickCapture = false
+                    toastPresenter.show(
+                        NativeToastPayload(kind: .success, message: confirmationMessage),
+                        isLocked: appLock.isLocked
+                    )
+                }
+            )
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -474,8 +503,7 @@ public struct RootShellView: View {
                             chromeActionCommand = WebChromeActionCommand(payload: action)
                         },
                         onQuickCapture: {
-                            guard let action = chromeStore.dock.actionForQuickCapture() else { return }
-                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                            openNativeQuickCaptureIfUnlocked(hostID: nil)
                         },
                         onOpenServerSwitcher: {
                             openServerSwitcherIfUnlocked()
@@ -581,8 +609,20 @@ public struct RootShellView: View {
         showingSwitcher = true
     }
 
+    private func openNativeQuickCaptureIfUnlocked(hostID: String?) {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        showingSwitcher = false
+        onboardingSheetMode = nil
+        pendingOnboardingMode = nil
+        nativeQuickCaptureHostID = hostID
+        showingNativeQuickCapture = true
+    }
+
     private func dismissPresentedSwiftUISheets() {
         showingSwitcher = false
+        showingNativeQuickCapture = false
+        nativeQuickCaptureHostID = nil
         onboardingSheetMode = nil
         pendingOnboardingMode = nil
     }
@@ -727,6 +767,10 @@ public struct RootShellView: View {
             )
 
         case .quickAction(let action, let hostID):
+            if action == .nativeCapture {
+                openNativeQuickCaptureIfUnlocked(hostID: hostID)
+                return
+            }
             guard let profile = activeProfile else { return }
             let context = deepLinkContext(for: profile)
             let resolved = DeepLinkRouter.resolve(action: action, context: context, hostID: hostID)

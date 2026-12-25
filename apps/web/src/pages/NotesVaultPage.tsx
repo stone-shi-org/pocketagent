@@ -46,6 +46,12 @@ import {
   VAULT_SETTINGS_VIRTUAL_PATH,
 } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
+import {
+  describeQuickLookError,
+  inferQuickLookMimeType,
+  quickLookResultToFile,
+  supportsQuickLookMarkup,
+} from '../agent/quick-look.js';
 import { enhanceCodeBlocks, handleCodeBlockClick } from '../agent/code-blocks.js';
 import { renderMarkdown } from '../agent/markdown.js';
 import { ChatStatusDot } from '../components/ChatStatusDot.js';
@@ -4237,6 +4243,43 @@ export function NotesVaultPage({
   const resolveVaultDownloadUrl = useCallback(
     (relPath: string, inline?: boolean) => api.docWorkspaceFileDownloadUrl(vaultId, relPath, inline),
     [api, vaultId],
+  );
+
+  const handleOpenAttachmentQuickLook = useCallback(
+    (relPath: string, explicitMime?: string | null) => {
+      if (!nativeBridge.capabilities.quickLook) return;
+      const filename = relPath.split('/').pop() ?? relPath;
+      const mimeType = inferQuickLookMimeType(filename, explicitMime);
+      if (!mimeType) return;
+      const url = api.docWorkspaceFileDownloadUrl(vaultId, relPath, true);
+      void nativeBridge
+        .openQuickLook({
+          url,
+          filename,
+          mimeType,
+          allowMarkup: supportsQuickLookMarkup(mimeType),
+        })
+        .then(async (result) => {
+          if (result.status === 'done') {
+            const annotated = quickLookResultToFile(result);
+            if (!annotated) return;
+            try {
+              const saved = await handleUploadPastedImage(annotated);
+              nativeBridge.showToast({
+                kind: 'success',
+                message: `Saved ${saved.name}`,
+              });
+            } catch (err) {
+              onApiError(err);
+              setNoteError(err instanceof ApiError ? err.message : 'Could not save annotated file.');
+            }
+          } else {
+            const msg = describeQuickLookError(result);
+            if (msg) setNoteError(msg);
+          }
+        });
+    },
+    [api, vaultId, handleUploadPastedImage, onApiError],
   );
 
   const handleCreateFolder = async (relPath: string): Promise<void> => {
@@ -9371,14 +9414,26 @@ export function NotesVaultPage({
                   alt={notePath}
                   className="notes-attachment-image"
                 />
-                <a
-                  href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
-                  className="notes-btn small"
-                  download
-                >
-                  <Icon name="download" size={14} />
-                  <span>Download</span>
-                </a>
+                <div className="notes-attachment-actions">
+                  {nativeBridge.capabilities.quickLook && inferQuickLookMimeType(notePath) && (
+                    <button
+                      type="button"
+                      className="notes-btn small"
+                      onClick={() => handleOpenAttachmentQuickLook(notePath)}
+                    >
+                      <Icon name="eye" size={14} />
+                      <span>Open in Quick Look</span>
+                    </button>
+                  )}
+                  <a
+                    href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
+                    className="notes-btn small"
+                    download
+                  >
+                    <Icon name="download" size={14} />
+                    <span>Download</span>
+                  </a>
+                </div>
               </div>
             ) : attachmentPreview ? (
               <div className="notes-attachment-view">
@@ -9393,14 +9448,35 @@ export function NotesVaultPage({
                 ) : (
                   <p className="project-empty">Preview not available for this file type.</p>
                 )}
-                <a
-                  href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
-                  className="notes-btn small"
-                  download
-                >
-                  <Icon name="download" size={14} />
-                  <span>Download {attachmentPreview.name}</span>
-                </a>
+                <div className="notes-attachment-actions">
+                  {nativeBridge.capabilities.quickLook &&
+                    inferQuickLookMimeType(
+                      attachmentPreview.name || notePath,
+                      attachmentPreview.previewKind === 'pdf' ? 'application/pdf' : null,
+                    ) && (
+                      <button
+                        type="button"
+                        className="notes-btn small"
+                        onClick={() =>
+                          handleOpenAttachmentQuickLook(
+                            notePath,
+                            attachmentPreview.previewKind === 'pdf' ? 'application/pdf' : null,
+                          )
+                        }
+                      >
+                        <Icon name="eye" size={14} />
+                        <span>Open in Quick Look</span>
+                      </button>
+                    )}
+                  <a
+                    href={api.docWorkspaceFileDownloadUrl(vaultId, notePath, false)}
+                    className="notes-btn small"
+                    download
+                  >
+                    <Icon name="download" size={14} />
+                    <span>Download {attachmentPreview.name}</span>
+                  </a>
+                </div>
               </div>
             ) : null}
 

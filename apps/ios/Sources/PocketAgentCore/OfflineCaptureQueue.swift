@@ -1334,9 +1334,11 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
         title: String?,
         attachments: [CaptureAttachmentPayload]
     ) async -> CaptureDeliveryResult {
-        guard let baseURL = profile.url else {
+        guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
             return .permanentFailure("Invalid server URL.")
         }
+        let redirectGuard = SameOriginRedirectDelegate(originGuard: originGuard)
         var progress = CaptureDeliveryProgress(resolvedPlannerChatID: plannerChatID)
         var reusedAnyAttachment = false
         for (idx, att) in attachments.enumerated() {
@@ -1368,7 +1370,10 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
                 return .permanentFailure("Could not prepare attachment upload.")
             }
             do {
-                let (data, response) = try await session.data(for: uploadReq)
+                let (data, response) = try await session.data(for: uploadReq, delegate: redirectGuard)
+                if redirectGuard.didBlockCrossOriginRedirect {
+                    return .permanentFailure("Refused unexpected cross-origin redirect.")
+                }
                 guard let http = response as? HTTPURLResponse else {
                     return .retryable("No HTTP response during attachment upload.", progress: progress)
                 }
@@ -1411,7 +1416,7 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
             ) else {
                 return .permanentFailure("Could not build clip request.")
             }
-            return await executeJSON(req, progress: progress, reusedAttachments: false)
+            return await executeJSON(req, redirectGuard: redirectGuard, progress: progress, reusedAttachments: false)
 
         case .dailyNote, .inboxNote:
             guard let vaultID else {
@@ -1431,7 +1436,7 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
             ) else {
                 return .permanentFailure("Could not build capture request.")
             }
-            return await executeJSON(req, progress: progress, reusedAttachments: reusedAnyAttachment)
+            return await executeJSON(req, redirectGuard: redirectGuard, progress: progress, reusedAttachments: reusedAnyAttachment)
 
         case .pocketAgent:
             let resolvedChatID: String
@@ -1447,7 +1452,10 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
                     return .permanentFailure("Could not build Pocket Agent chat request.")
                 }
                 do {
-                    let (data, response) = try await session.data(for: createReq)
+                    let (data, response) = try await session.data(for: createReq, delegate: redirectGuard)
+                    if redirectGuard.didBlockCrossOriginRedirect {
+                        return .permanentFailure("Refused unexpected cross-origin redirect.")
+                    }
                     guard let http = response as? HTTPURLResponse else {
                         return .retryable("No HTTP response creating chat.", progress: progress)
                     }
@@ -1486,7 +1494,10 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
             }
             do {
                 // `POST /api/planner/chats/:id/messages` streams SSE; check status immediately via `bytes(for:)`.
-                let (_, response) = try await session.bytes(for: msgReq)
+                let (_, response) = try await session.bytes(for: msgReq, delegate: redirectGuard)
+                if redirectGuard.didBlockCrossOriginRedirect {
+                    return .permanentFailure("Refused unexpected cross-origin redirect.")
+                }
                 guard let http = response as? HTTPURLResponse else {
                     return .retryable("No HTTP response sending message.", progress: progress)
                 }
@@ -1511,11 +1522,15 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
 
     private func executeJSON(
         _ request: URLRequest,
+        redirectGuard: SameOriginRedirectDelegate,
         progress: CaptureDeliveryProgress,
         reusedAttachments: Bool
     ) async -> CaptureDeliveryResult {
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: redirectGuard)
+            if redirectGuard.didBlockCrossOriginRedirect {
+                return .permanentFailure("Refused unexpected cross-origin redirect.")
+            }
             guard let http = response as? HTTPURLResponse else {
                 return .retryable("No HTTP response from server.", progress: progress)
             }
