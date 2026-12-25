@@ -1,22 +1,40 @@
 #if canImport(UIKit)
 import AVFAudio
 import Foundation
+#if canImport(MediaPlayer)
+import MediaPlayer
+#endif
+import PocketAgentCore
 
-/// Manages the shared `AVAudioSession` on behalf of active voice / Gemini Live /
-/// live-listen sessions across all open scenes.
+/// Manages the shared `AVAudioSession`, Lock Screen `MPNowPlayingInfoCenter`
+/// metadata, and `MPRemoteCommandCenter` targets (AirPods stem squeeze /
+/// double-tap & Lock Screen media controls) on behalf of active voice sessions
+/// across all open scenes (PA-335 / PA-348).
 ///
-/// Remains inactive while idle so PocketAgent never hijacks audio routing or ducks
-/// other apps during normal text usage. Each `PocketWebViewController` claims and
-/// releases its own instance ID so closing or crashing a scene on iPad cannot
-/// wedge the microphone open.
+/// Remains completely inactive while idle so PocketAgent never hijacks audio
+/// routing, Now Playing metadata, or media buttons during normal text usage.
+/// Each `PocketWebViewController` claims and releases its own instance ID so
+/// closing or crashing a scene on iPad cannot wedge the microphone or Lock Screen
+/// controls open.
 @MainActor
 public final class AudioSessionManager {
     public static let shared = AudioSessionManager()
 
     private var activeInstances: Set<UUID> = []
+    private var leaseOrder: [UUID] = []
+    private var remoteCommandHandlers: [UUID: @MainActor (NativeRemoteMediaCommand) -> Void] = [:]
+    private var nowPlayingByInstance: [UUID: VoiceNowPlayingSnapshot] = [:]
     private var wasActiveBeforeInterruption = false
     private var isConfigured = false
     private var observers: [NSObjectProtocol] = []
+
+    #if canImport(MediaPlayer)
+    private var togglePlayPauseTarget: Any?
+    private var pauseTarget: Any?
+    private var playTarget: Any?
+    private var stopTarget: Any?
+    private var remoteCommandsRegistered = false
+    #endif
 
     public init() {}
 
@@ -24,12 +42,28 @@ public final class AudioSessionManager {
         !activeInstances.isEmpty
     }
 
+    public func registerRemoteCommandHandler(
+        for instanceID: UUID,
+        handler: @escaping @MainActor (NativeRemoteMediaCommand) -> Void
+    ) {
+        remoteCommandHandlers[instanceID] = handler
+    }
+
+    public func unregisterRemoteCommandHandler(for instanceID: UUID) {
+        remoteCommandHandlers.removeValue(forKey: instanceID)
+        nowPlayingByInstance.removeValue(forKey: instanceID)
+    }
+
     public func setActive(_ active: Bool, for instanceID: UUID) {
         let wasActive = isAudioActive
         if active {
             activeInstances.insert(instanceID)
+            leaseOrder.removeAll { $0 == instanceID }
+            leaseOrder.append(instanceID)
         } else {
             activeInstances.remove(instanceID)
+            leaseOrder.removeAll { $0 == instanceID }
+            nowPlayingByInstance.removeValue(forKey: instanceID)
         }
 
         let nowActive = isAudioActive
@@ -37,12 +71,34 @@ public final class AudioSessionManager {
             activateSession()
         } else if wasActive && !nowActive {
             deactivateSession()
+        } else if nowActive {
+            refreshNowPlayingMetadata()
         }
+    }
+
+    /// Updates Lock Screen / Now Playing metadata strictly while `instanceID`
+    /// holds an active voice lease. Carries only fixed generic titles/status.
+    public func updateNowPlaying(_ snapshot: VoiceNowPlayingSnapshot?, for instanceID: UUID) {
+        guard activeInstances.contains(instanceID) else {
+            nowPlayingByInstance.removeValue(forKey: instanceID)
+            if !isAudioActive {
+                clearNowPlayingMetadata()
+            }
+            return
+        }
+        if let snapshot {
+            nowPlayingByInstance[instanceID] = snapshot
+        } else {
+            nowPlayingByInstance.removeValue(forKey: instanceID)
+        }
+        refreshNowPlayingMetadata()
     }
 
     private func activateSession() {
         installObserversIfNeeded()
         configureCategoryAndActivate()
+        installRemoteCommandTargetsIfNeeded()
+        refreshNowPlayingMetadata()
     }
 
     private func configureCategoryAndActivate() {
@@ -62,12 +118,131 @@ public final class AudioSessionManager {
 
     private func deactivateSession() {
         wasActiveBeforeInterruption = false
+        removeRemoteCommandTargets()
+        clearNowPlayingMetadata()
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setActive(false, options: [.notifyOthersOnDeactivation])
         } catch {
             // Ignore deactivation errors if the system already reclaimed audio.
         }
+    }
+
+    private var activeOwnerInstanceID: UUID? {
+        leaseOrder.last(where: { activeInstances.contains($0) }) ?? activeInstances.first
+    }
+
+    private func refreshNowPlayingMetadata() {
+        #if canImport(MediaPlayer)
+        guard isAudioActive else {
+            clearNowPlayingMetadata()
+            return
+        }
+        let ownerSnapshot = activeOwnerInstanceID.flatMap { nowPlayingByInstance[$0] }
+            ?? VoiceNowPlayingSnapshot(
+                title: "PocketAgent Voice",
+                subtitle: "PocketAgent · Live",
+                playbackRate: 1.0,
+                isLiveStream: true
+            )
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = [
+            MPMediaItemPropertyTitle: ownerSnapshot.title,
+            MPMediaItemPropertyArtist: ownerSnapshot.subtitle,
+            MPNowPlayingInfoPropertyIsLiveStream: ownerSnapshot.isLiveStream,
+            MPNowPlayingInfoPropertyPlaybackRate: ownerSnapshot.playbackRate,
+        ]
+        center.playbackState = ownerSnapshot.playbackRate > 0 ? .playing : .paused
+        #endif
+    }
+
+    private func clearNowPlayingMetadata() {
+        #if canImport(MediaPlayer)
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        center.playbackState = .stopped
+        #endif
+    }
+
+    private func installRemoteCommandTargetsIfNeeded() {
+        #if canImport(MediaPlayer)
+        guard !remoteCommandsRegistered else { return }
+        remoteCommandsRegistered = true
+        let center = MPRemoteCommandCenter.shared()
+
+        center.togglePlayPauseCommand.isEnabled = true
+        togglePlayPauseTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dispatchRemoteCommand(.togglePlayPause)
+            }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        pauseTarget = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dispatchRemoteCommand(.pause)
+            }
+            return .success
+        }
+
+        center.playCommand.isEnabled = true
+        playTarget = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dispatchRemoteCommand(.play)
+            }
+            return .success
+        }
+
+        center.stopCommand.isEnabled = true
+        stopTarget = center.stopCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dispatchRemoteCommand(.stop)
+            }
+            return .success
+        }
+        #endif
+    }
+
+    private func removeRemoteCommandTargets() {
+        #if canImport(MediaPlayer)
+        guard remoteCommandsRegistered else { return }
+        remoteCommandsRegistered = false
+        let center = MPRemoteCommandCenter.shared()
+
+        if let togglePlayPauseTarget {
+            center.togglePlayPauseCommand.removeTarget(togglePlayPauseTarget)
+            self.togglePlayPauseTarget = nil
+        }
+        center.togglePlayPauseCommand.isEnabled = false
+
+        if let pauseTarget {
+            center.pauseCommand.removeTarget(pauseTarget)
+            self.pauseTarget = nil
+        }
+        center.pauseCommand.isEnabled = false
+
+        if let playTarget {
+            center.playCommand.removeTarget(playTarget)
+            self.playTarget = nil
+        }
+        center.playCommand.isEnabled = false
+
+        if let stopTarget {
+            center.stopCommand.removeTarget(stopTarget)
+            self.stopTarget = nil
+        }
+        center.stopCommand.isEnabled = false
+        #endif
+    }
+
+    private func dispatchRemoteCommand(_ command: NativeRemoteMediaCommand) {
+        guard isAudioActive,
+              let ownerID = activeOwnerInstanceID,
+              let handler = remoteCommandHandlers[ownerID] else {
+            return
+        }
+        handler(command)
     }
 
     private func installObserversIfNeeded() {
@@ -123,6 +298,7 @@ public final class AudioSessionManager {
             let shouldResume = options.contains(.shouldResume)
             if shouldResume && (isAudioActive || wasActiveBeforeInterruption) {
                 configureCategoryAndActivate()
+                refreshNowPlayingMetadata()
             }
             wasActiveBeforeInterruption = false
         @unknown default:
@@ -141,6 +317,7 @@ public final class AudioSessionManager {
             // Re-affirm the category so AirPods connect/disconnect transitions
             // do not leave the mic wedged on a stale route.
             configureCategoryAndActivate()
+            refreshNowPlayingMetadata()
         case .categoryChange:
             let session = AVAudioSession.sharedInstance()
             if session.category != .playAndRecord {
@@ -154,6 +331,7 @@ public final class AudioSessionManager {
     private func handleMediaServicesReset() {
         if isAudioActive {
             configureCategoryAndActivate()
+            refreshNowPlayingMetadata()
         }
     }
 }

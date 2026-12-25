@@ -144,6 +144,17 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   session/terminal text while App Lock is active) into `WKWebView` on first paint, and syncs under-page/safe-area
   backgrounds & status bar polarity via `setThemeSurface({ surface, backgroundHex })` (allowed while locked in
   `AppLockPolicy`, strict `#RRGGBB` + key allowlist, `#0b0e13` on single-column `TerminalPage`, no-op in browsers).
+- Native SwiftUI glass chrome, Voice HUD & AirPods controls (PA-348, `FreeDev` + `PaidRelease`):
+  `NativeChrome.swift` (Foundation-only state machines/validators) + `NativeChromeStore` + `NativeBottomDockView` /
+  `ApprovalBannerView` / `VoiceHUDView` / `LiveStatusPillView` layer `.ultraThinMaterial` (and `#available(iOS 26, *)`
+  `.glassEffect()`) over top-level views, approvals, active voice sessions, and iPad Notes/Ink Breakout windows via
+  origin-scoped, strict-allowlist `syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`, `syncVoiceState`, and
+  `pocketagent:native-chrome-action` (only closed enums, counts, opaque IDs, and relative hash routes — never commands,
+  diffs, prompts, or file paths; `html.ios-native[data-native-dock='visible']` reserves bottom safe-area clearance only
+  while the dock is visible; all overlays hidden and interactive actions denied while App Lock is active, with incoming
+  approval banners deferred until unlock and state cleared on logout/server switch; never auto-approves).
+  `AudioSessionManager` wires `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` (`togglePlayPause`/`pause`/`play`/`stop`)
+  strictly while a voice lease is held and cleans them up immediately on lease release.
 
 ## Architecture
 

@@ -17,6 +17,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let documentScanner: Bool
     public let spotlight: Bool
     public let haptics: Bool
+    public let nativeChrome: Bool
 
     public init(
         localNotify: Bool = true,
@@ -27,7 +28,8 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         liveActivities: Bool = false,
         documentScanner: Bool = false,
         spotlight: Bool = false,
-        haptics: Bool = true
+        haptics: Bool = true,
+        nativeChrome: Bool = true
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -38,6 +40,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.documentScanner = documentScanner
         self.spotlight = spotlight
         self.haptics = haptics
+        self.nativeChrome = nativeChrome
     }
 }
 
@@ -134,6 +137,10 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case haptic
     case setSwipeBackEnabled
     case setThemeSurface
+    case syncNavState
+    case showApprovalBanner
+    case dismissApprovalBanner
+    case syncVoiceState
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -152,6 +159,10 @@ public enum BridgeMessage: Equatable, Sendable {
     case haptic(NativeHapticStyle)
     case setSwipeBackEnabled(Bool)
     case setThemeSurface(ThemeSurfacePayload)
+    case syncNavState(NavStateSyncPayload)
+    case showApprovalBanner(ApprovalBannerPayload)
+    case dismissApprovalBanner(DismissApprovalBannerPayload)
+    case syncVoiceState(VoiceStateSyncPayload)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -169,6 +180,10 @@ public enum BridgeMessage: Equatable, Sendable {
         case .haptic: return .haptic
         case .setSwipeBackEnabled: return .setSwipeBackEnabled
         case .setThemeSurface: return .setThemeSurface
+        case .syncNavState: return .syncNavState
+        case .showApprovalBanner: return .showApprovalBanner
+        case .dismissApprovalBanner: return .dismissApprovalBanner
+        case .syncVoiceState: return .syncVoiceState
         }
     }
 }
@@ -297,6 +312,35 @@ public enum BridgeJSON {
             return false;
           }
           window.dispatchEvent(new CustomEvent(\(nameJSON), { detail: \(payloadJSON), cancelable: true }));
+          return true;
+        })();
+        """
+    }
+
+    /// Builds an origin-checked JS snippet that sets or clears
+    /// `document.documentElement.dataset.nativeDock` so `html.ios-native`
+    /// reserves bottom safe-area clearance strictly while `NativeBottomDockView`
+    /// is visible.
+    public static func makeDockVisibilityScript(
+        visible: Bool,
+        allowedOrigin: Origin
+    ) -> String? {
+        guard let originJSON = encodeForJavaScript(allowedOrigin.serialized) else {
+            return nil
+        }
+        let applyLine = visible
+            ? "document.documentElement.dataset.nativeDock = 'visible';"
+            : "delete document.documentElement.dataset.nativeDock;"
+        return """
+        (function(){
+          if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) return false;
+          if (window !== window.top || !window.__pocketAgentNative) return false;
+          try {
+            if (!window.location || window.location.origin !== \(originJSON)) return false;
+          } catch (e) {
+            return false;
+          }
+          \(applyLine)
           return true;
         })();
         """
@@ -618,6 +662,36 @@ public enum BridgeMessageDecoder {
                 backgroundHexRaw: payload.backgroundHex
             )
             return .setThemeSurface(validated)
+
+        case .syncNavState:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncNavState(try NativeChromeValidator.decodeSyncNavState(from: rawDict))
+
+        case .showApprovalBanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .showApprovalBanner(
+                try NativeChromeValidator.decodeShowApprovalBanner(from: rawDict, originGuard: originGuard)
+            )
+
+        case .dismissApprovalBanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .dismissApprovalBanner(try NativeChromeValidator.decodeDismissApprovalBanner(from: rawDict))
+
+        case .syncVoiceState:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncVoiceState(try NativeChromeValidator.decodeSyncVoiceState(from: rawDict))
 
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")

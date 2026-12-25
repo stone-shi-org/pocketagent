@@ -1979,6 +1979,12 @@ export const PlannerChat = z.object({
    */
   awaitingApproval: z.boolean().optional(),
   /**
+   * PA-348: opaque ID of the first actionable pending tool approval (excluding
+   * browser handoffs), or null/absent when none is pending. Never includes tool
+   * names, commands, diffs, or prompts.
+   */
+  pendingApprovalId: z.string().nullable().optional(),
+  /**
    * PA-165: the chat's last turn finished after anyone last looked at it
    * (`POST /api/chats/read`). See `plannerChatDotState`.
    */

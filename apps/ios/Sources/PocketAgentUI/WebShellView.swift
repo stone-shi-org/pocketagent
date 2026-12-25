@@ -15,10 +15,12 @@ public struct WebShellView: View {
     public let profile: ServerProfile
     public let initialURL: URL?
     @ObservedObject public var shellState: WebShellState
+    public let chromeStore: NativeChromeStore?
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
     public let hardwareKeyCommand: WebHardwareKeyCommand?
+    public let chromeActionCommand: WebChromeActionCommand?
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -30,10 +32,12 @@ public struct WebShellView: View {
         profile: ServerProfile,
         initialURL: URL? = nil,
         shellState: WebShellState,
+        chromeStore: NativeChromeStore? = nil,
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
         hardwareKeyCommand: WebHardwareKeyCommand? = nil,
+        chromeActionCommand: WebChromeActionCommand? = nil,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -44,10 +48,12 @@ public struct WebShellView: View {
         self.profile = profile
         self.initialURL = initialURL
         self.shellState = shellState
+        self.chromeStore = chromeStore
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
         self.hardwareKeyCommand = hardwareKeyCommand
+        self.chromeActionCommand = chromeActionCommand
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -66,10 +72,12 @@ public struct WebShellView: View {
                 profile: profile,
                 initialURL: initialURL,
                 shellState: shellState,
+                chromeStore: chromeStore,
                 reloadToken: reloadToken,
                 flushCookiesToken: flushCookiesToken,
                 navigationCommand: navigationCommand,
                 hardwareKeyCommand: hardwareKeyCommand,
+                chromeActionCommand: chromeActionCommand,
                 isLocked: isLocked,
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
@@ -97,10 +105,12 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let profile: ServerProfile
     let initialURL: URL?
     let shellState: WebShellState
+    let chromeStore: NativeChromeStore?
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
     let hardwareKeyCommand: WebHardwareKeyCommand?
+    let chromeActionCommand: WebChromeActionCommand?
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -115,6 +125,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastFlushCookiesToken: Int
         var lastNavigationCommandID: UUID?
         var lastHardwareKeyCommandID: UUID?
+        var lastChromeActionCommandID: UUID?
         var lastIsLocked: Bool
 
         init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
@@ -131,6 +142,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PocketWebViewController {
         let controller = PocketWebViewController(
             shellState: shellState,
+            chromeStore: chromeStore,
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
@@ -211,6 +223,13 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             context.coordinator.lastHardwareKeyCommandID = keyCommand.id
             Task { @MainActor in
                 uiViewController.performHardwareKeyAction(keyCommand.action)
+            }
+        }
+        if let chromeCommand = chromeActionCommand,
+           context.coordinator.lastChromeActionCommandID != chromeCommand.id {
+            context.coordinator.lastChromeActionCommandID = chromeCommand.id
+            Task { @MainActor in
+                uiViewController.dispatchChromeAction(chromeCommand.payload)
             }
         }
     }

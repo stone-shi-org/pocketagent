@@ -171,8 +171,13 @@ public enum AppLockPolicy {
              .setAuthenticated,
              .syncLiveActivity,
              .endLiveActivity,
-             .setThemeSurface:
+             .setThemeSurface,
+             .syncNavState,
+             .dismissApprovalBanner,
+             .syncVoiceState:
             return .allow
+        case .showApprovalBanner:
+            return .deferUntilUnlocked
         case .openWindow,
              .openServerSwitcher,
              .openNativeInkSheet,
@@ -188,6 +193,70 @@ public enum AppLockPolicy {
         isLocked: Bool
     ) -> Bool {
         evaluate(bridgeMessage: bridgeMessage, isLocked: isLocked) == .allow
+    }
+
+    /// Gating rule for interactive native chrome UI actions (dock taps, approval
+    /// banner Open/Allow/Deny, Voice HUD buttons, Live Status Pill tap).
+    ///
+    /// Every interactive chrome action — especially approval Allow/Deny — is
+    /// strictly denied while App Lock is active (never deferred, never auto-executed).
+    public static func evaluate(
+        chromeAction: NativeChromeActionKind,
+        isLocked: Bool
+    ) -> AppLockAction {
+        guard isLocked else { return .allow }
+        switch chromeAction {
+        case .dockTab,
+             .quickCapture,
+             .approvalOpen,
+             .approvalAllow,
+             .approvalDeny,
+             .voiceToggleMute,
+             .voiceMute,
+             .voiceUnmute,
+             .voiceStop,
+             .statusPillOpenAgents:
+            return .deny
+        }
+    }
+
+    public static func allows(
+        chromeAction: NativeChromeActionKind,
+        isLocked: Bool
+    ) -> Bool {
+        evaluate(chromeAction: chromeAction, isLocked: isLocked) == .allow
+    }
+
+    /// Resolves hardware AirPods / Lock Screen `MPRemoteCommandCenter` controls
+    /// while a voice lease is held.
+    ///
+    /// - Without an active voice lease, every command is refused (`nil`).
+    /// - When App Lock is not active (`isLocked == false`), all four commands work
+    ///   so AirPods stem squeeze / Lock Screen buttons control voice hands-free
+    ///   while the iOS screen is locked in a pocket.
+    /// - While App Lock IS active (`isLocked == true`), only silencing/stopping
+    ///   (`stop`, `pause`, or `togglePlayPause` when currently unmuted) is allowed;
+    ///   unmuting (`play` or `togglePlayPause` when muted) is strictly denied.
+    public static func resolveRemoteVoiceCommand(
+        _ command: NativeRemoteMediaCommand,
+        isLocked: Bool,
+        isMuted: Bool,
+        hasActiveAudioLease: Bool
+    ) -> NativeChromeActionKind? {
+        guard hasActiveAudioLease else { return nil }
+        switch command {
+        case .stop:
+            return .voiceStop
+        case .pause:
+            return .voiceMute
+        case .play:
+            return isLocked ? nil : .voiceUnmute
+        case .togglePlayPause:
+            if !isLocked {
+                return .voiceToggleMute
+            }
+            return isMuted ? nil : .voiceMute
+        }
     }
 
     /// Both enabling and disabling App Lock require device-owner authentication

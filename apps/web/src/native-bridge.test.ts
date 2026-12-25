@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  NATIVE_CHROME_ACTION_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
@@ -16,6 +17,7 @@ import {
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
   type NativeCapabilities,
+  type NativeChromeActionDetail,
   type NativeDocumentScanResult,
   type NativeHapticStyle,
   type NativeInkSheetResult,
@@ -67,6 +69,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       documentScanner: false,
       spotlight: false,
       haptics: false,
+      nativeChrome: false,
       ...caps,
     },
     setAudioActive,
@@ -113,6 +116,7 @@ describe('native-bridge (PA-335)', () => {
       documentScanner: false,
       spotlight: false,
       haptics: false,
+      nativeChrome: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -953,5 +957,307 @@ describe('native-bridge (PA-335)', () => {
     nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: 'rgb(0,0,0)' });
     nativeBridge.setThemeSurface({ surface: 'invalid' as 'light', backgroundHex: '#ffffff' });
     expect(surfaceSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps PA-348 native chrome sync helpers and onNativeChromeAction strict no-ops in regular browsers', () => {
+    // Node / SSR (window undefined)
+    (globalThis as unknown as { window: unknown }).window = undefined;
+    expect(() =>
+      nativeBridge.syncNavState({
+        routeKind: 'home',
+        isHub: true,
+        activeTab: 'home',
+        pendingApprovals: 1,
+        runningAgents: 2,
+        showDock: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      nativeBridge.showApprovalBanner({
+        approvalId: 'ap-1',
+        sessionId: 'sess-1',
+        agentKind: 'coding',
+        url: '#/s/sess-1',
+      }),
+    ).not.toThrow();
+    expect(() => nativeBridge.dismissApprovalBanner({ approvalId: 'ap-1' })).not.toThrow();
+    expect(() =>
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.4,
+      }),
+    ).not.toThrow();
+
+    // Regular browser (window present, __pocketAgentNative undefined): zero listeners attached
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    const listener = vi.fn();
+    const unsub = nativeBridge.onNativeChromeAction(listener);
+    expect(addSpy).not.toHaveBeenCalled();
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'dock-tab', tab: 'agents' },
+      }),
+    );
+    expect(listener).not.toHaveBeenCalled();
+    unsub();
+  });
+
+  it('forwards validated PA-348 chrome sync payloads, strips extra fields, and dispatches pocketagent:native-chrome-action', () => {
+    const syncNavState = vi.fn();
+    const showApprovalBanner = vi.fn();
+    const dismissApprovalBanner = vi.fn();
+    const syncVoiceState = vi.fn();
+
+    // Capability disabled -> suppressed
+    const { bridge: disabled } = makeMockBridge({ nativeChrome: false });
+    disabled.syncNavState = syncNavState;
+    disabled.showApprovalBanner = showApprovalBanner;
+    disabled.dismissApprovalBanner = dismissApprovalBanner;
+    disabled.syncVoiceState = syncVoiceState;
+    const { win } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.syncNavState({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 1,
+      runningAgents: 1,
+      showDock: true,
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-1',
+      sessionId: 'sess-1',
+      agentKind: 'coding',
+      url: '#/s/sess-1',
+    });
+    nativeBridge.dismissApprovalBanner({ approvalId: 'ap-1' });
+    nativeBridge.syncVoiceState({ active: true, mode: 'gemini-live', muted: false, level: 0.5 });
+    expect(syncNavState).not.toHaveBeenCalled();
+    expect(showApprovalBanner).not.toHaveBeenCalled();
+    expect(dismissApprovalBanner).not.toHaveBeenCalled();
+    expect(syncVoiceState).not.toHaveBeenCalled();
+
+    // Capability enabled -> validates enums, clamps counts/levels, strips extra fields
+    const { bridge: enabled } = makeMockBridge({ nativeChrome: true });
+    enabled.syncNavState = syncNavState;
+    enabled.showApprovalBanner = showApprovalBanner;
+    enabled.dismissApprovalBanner = dismissApprovalBanner;
+    enabled.syncVoiceState = syncVoiceState;
+    win.__pocketAgentNative = enabled;
+
+    nativeBridge.syncNavState({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 1500,
+      runningAgents: -4,
+      showDock: true,
+      extraSecret: 'must-strip',
+    } as unknown as Parameters<typeof nativeBridge.syncNavState>[0]);
+    expect(syncNavState).toHaveBeenCalledWith({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 999,
+      runningAgents: 0,
+      showDock: true,
+    });
+
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-42',
+      sessionId: 'sess-9',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '/#/h/dev01/s/sess-9',
+      command: 'rm -rf /',
+      diff: 'secret',
+    } as unknown as Parameters<typeof nativeBridge.showApprovalBanner>[0]);
+    expect(showApprovalBanner).toHaveBeenCalledWith({
+      approvalId: 'ap-42',
+      sessionId: 'sess-9',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-9',
+    });
+
+    // Rejects unsafe URLs or invalid IDs/enums
+    showApprovalBanner.mockClear();
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-bad',
+      sessionId: 'sess-9',
+      agentKind: 'coding',
+      url: 'javascript:alert(1)',
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'bad id',
+      sessionId: 'sess-9',
+      agentKind: 'coding',
+      url: '#/s/sess-9',
+    });
+    expect(showApprovalBanner).not.toHaveBeenCalled();
+
+    nativeBridge.dismissApprovalBanner({ approvalId: 'ap-42' });
+    expect(dismissApprovalBanner).toHaveBeenCalledWith({ approvalId: 'ap-42' });
+
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 2.5,
+    });
+    expect(syncVoiceState).toHaveBeenCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 1,
+    });
+
+    // Rejects active: true with missing mode
+    syncVoiceState.mockClear();
+    nativeBridge.syncVoiceState({ active: true, mode: null, muted: false, level: 0.2 });
+    expect(syncVoiceState).not.toHaveBeenCalled();
+
+    // Dispatches valid pocketagent:native-chrome-action events and ignores unknown actions
+    const received: NativeChromeActionDetail[] = [];
+    const unsub = nativeBridge.onNativeChromeAction((detail) => received.push(detail));
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'dock-tab', tab: 'notes', source: 'dock' },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: {
+          action: 'approval-allow',
+          approvalId: 'ap-42',
+          sessionId: 'sess-9',
+          agentKind: 'coding',
+          source: 'approval-banner',
+        },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'voice-toggle-mute', source: 'remote-command' },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'exec-shell', command: 'id' },
+      }),
+    );
+    unsub();
+
+    expect(received).toEqual([
+      { action: 'dock-tab', tab: 'notes', source: 'dock' },
+      {
+        action: 'approval-allow',
+        approvalId: 'ap-42',
+        sessionId: 'sess-9',
+        agentKind: 'coding',
+        source: 'approval-banner',
+      },
+      { action: 'voice-toggle-mute', source: 'remote-command' },
+    ]);
+  });
+
+  it('installs BridgeScript.js PA-348 chrome bridge methods and preserves html.ios-native dock inset CSS', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        haptics: true,
+        nativeChrome: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.nativeChrome).toBe(true);
+
+    installed.syncNavState!({
+      routeKind: 'agents',
+      isHub: true,
+      activeTab: 'agents',
+      pendingApprovals: 3,
+      runningAgents: 2,
+      showDock: true,
+    });
+    installed.showApprovalBanner!({
+      approvalId: 'ap-1',
+      sessionId: 'sess-1',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-1',
+    });
+    installed.dismissApprovalBanner!({ approvalId: 'ap-1' });
+    installed.syncVoiceState!({
+      active: true,
+      mode: 'dictation',
+      muted: true,
+      level: 0.25,
+    });
+
+    expect(posted).toEqual([
+      {
+        type: 'syncNavState',
+        routeKind: 'agents',
+        isHub: true,
+        pendingApprovals: 3,
+        runningAgents: 2,
+        showDock: true,
+        activeTab: 'agents',
+      },
+      {
+        type: 'showApprovalBanner',
+        approvalId: 'ap-1',
+        sessionId: 'sess-1',
+        agentKind: 'coding',
+        url: '#/h/dev01/s/sess-1',
+        hostId: 'dev01',
+      },
+      {
+        type: 'dismissApprovalBanner',
+        approvalId: 'ap-1',
+      },
+      {
+        type: 'syncVoiceState',
+        active: true,
+        mode: 'dictation',
+        muted: true,
+        level: 0.25,
+      },
+    ]);
+
+    const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
+    expect(css).toContain("html.ios-native[data-native-dock='visible']");
+    expect(css).toContain('--ios-native-dock-inset');
   });
 });

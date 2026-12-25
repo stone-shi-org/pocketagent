@@ -1,0 +1,202 @@
+#if canImport(UIKit)
+import Combine
+import Foundation
+import PocketAgentCore
+import UIKit
+
+/// Scene-scoped observable state driving PA-348's native SwiftUI glass chrome:
+/// `NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, and
+/// `LiveStatusPillView`.
+///
+/// All visibility and queue invariants delegate directly to the Foundation-only
+/// state machines in `PocketAgentCore/NativeChrome.swift`, keeping every rule
+/// unit-testable without UIKit.
+@MainActor
+public final class NativeChromeStore: ObservableObject {
+    @Published public private(set) var dock: NativeDockStateMachine
+    @Published public private(set) var approvals = NativeApprovalBannerQueue()
+    @Published public private(set) var voice = NativeVoiceHUDStateMachine()
+    @Published public private(set) var livePill: NativeLiveStatusPillStateMachine
+    @Published public private(set) var isLocked: Bool
+
+    public var onDockVisibilityChanged: ((Bool) -> Void)?
+    public var onVoiceNowPlayingChanged: ((VoiceNowPlayingSnapshot?) -> Void)?
+
+    nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
+
+    public init(
+        isIPad: Bool = UIDevice.current.userInterfaceIdiom == .pad,
+        isPresentedAsSheet: Bool = false,
+        isLocked: Bool = false
+    ) {
+        self.isLocked = isLocked
+        self.dock = NativeDockStateMachine(
+            isLocked: isLocked,
+            isPresentedAsSheet: isPresentedAsSheet
+        )
+        self.livePill = NativeLiveStatusPillStateMachine(
+            isIPad: isIPad,
+            isLocked: isLocked
+        )
+        installKeyboardObservers()
+    }
+
+    deinit {
+        for observer in keyboardObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public func teardown() {
+        for observer in keyboardObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        keyboardObservers.removeAll()
+        resetStateOnLogoutOrServerSwitch()
+    }
+
+    public var currentApprovalBanner: ApprovalBannerPayload? {
+        approvals.currentBanner(isLocked: isLocked)
+    }
+
+    public var additionalApprovalCount: Int {
+        approvals.additionalQueuedCount(isLocked: isLocked)
+    }
+
+    public var isVoiceHUDVisible: Bool {
+        voice.isHUDVisible(isLocked: isLocked)
+    }
+
+    public func setLocked(_ locked: Bool) {
+        let wasLocked = isLocked
+        guard wasLocked != locked else { return }
+        let oldDockVisible = dock.isVisible
+
+        isLocked = locked
+        dock.isLocked = locked
+        livePill.isLocked = locked
+
+        if wasLocked && !locked {
+            if approvals.promoteDeferredOnUnlock(isLocked: false) {
+                HapticsManager.shared.trigger(.warning, isLocked: false)
+            }
+        }
+
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    public func setHasLoadError(_ hasError: Bool) {
+        let oldDockVisible = dock.isVisible
+        dock.hasLoadError = hasError
+        livePill.hasLoadError = hasError
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    public func setAuthenticated(_ authenticated: Bool) {
+        let oldDockVisible = dock.isVisible
+        if authenticated {
+            dock.isAuthenticated = true
+            livePill.isAuthenticated = true
+        } else {
+            resetStateOnLogoutOrServerSwitch()
+        }
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    public func applyNavState(_ payload: NavStateSyncPayload) {
+        let oldDockVisible = dock.isVisible
+        if payload.showDock || payload.routeKind != .other || payload.pendingApprovals > 0 || payload.runningAgents > 0 {
+            dock.isAuthenticated = true
+            livePill.isAuthenticated = true
+        }
+        dock.nav = payload
+        livePill.nav = payload
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    public func applyShowApprovalBanner(_ payload: ApprovalBannerPayload) {
+        let result = approvals.enqueue(payload, isLocked: isLocked)
+        if result == .presented && !isLocked {
+            HapticsManager.shared.trigger(.warning, isLocked: false)
+        }
+    }
+
+    public func applyDismissApprovalBanner(_ payload: DismissApprovalBannerPayload) {
+        approvals.dismiss(approvalID: payload.approvalId)
+    }
+
+    public func applyVoiceState(_ payload: VoiceStateSyncPayload) {
+        voice.applyVoiceSync(payload)
+        onVoiceNowPlayingChanged?(voice.nowPlayingSnapshot)
+    }
+
+    public func applyAudioLease(_ active: Bool) {
+        voice.setAudioLease(active)
+        onVoiceNowPlayingChanged?(voice.nowPlayingSnapshot)
+    }
+
+    public func setLivePillCollapsed(_ collapsed: Bool) {
+        livePill.isCollapsed = collapsed
+    }
+
+    public func dismissCurrentApprovalLocally() {
+        _ = approvals.dismissCurrentLocallyWithoutDecision(isLocked: isLocked)
+    }
+
+    public func triggerApprovalDecision(_ decision: NativeApprovalBannerDecision) -> NativeChromeActionPayload? {
+        approvals.triggerDecision(decision, isLocked: isLocked)
+    }
+
+    public func resetStateOnLogoutOrServerSwitch() {
+        let oldDockVisible = dock.isVisible
+        dock.clearOnLogoutOrServerSwitch()
+        approvals.clearAll()
+        voice.clearAll()
+        livePill.clearOnLogoutOrServerSwitch()
+        onVoiceNowPlayingChanged?(nil)
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    private func notifyDockVisibilityIfChanged(previous: Bool) {
+        let current = dock.isVisible
+        if current != previous {
+            onDockVisibilityChanged?(current)
+        }
+    }
+
+    private func setKeyboardVisible(_ visible: Bool) {
+        guard dock.isKeyboardVisible != visible else { return }
+        let oldDockVisible = dock.isVisible
+        dock.isKeyboardVisible = visible
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
+    private func installKeyboardObservers() {
+        let center = NotificationCenter.default
+        let willShow = center.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let height = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue.height ?? 0
+            // Ignore tiny hardware-keyboard shortcut-bar-only heights (< 80 pt) on iPad
+            // so the floating glass dock only collapses when a real soft keyboard opens.
+            let isSoftKeyboard = height >= 80
+            Task { @MainActor [weak self] in
+                guard let self, isSoftKeyboard else { return }
+                self.setKeyboardVisible(true)
+            }
+        }
+        let willHide = center.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.setKeyboardVisible(false)
+            }
+        }
+        keyboardObservers = [willShow, willHide]
+    }
+}
+#endif

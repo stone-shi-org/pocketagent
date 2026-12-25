@@ -90,6 +90,13 @@ import {
 import { toPlannerModelInfos } from '../agent/planner-models.js';
 import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
 import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
+import {
+  buildApprovalBannerUrl,
+  clearMountedPendingApproval,
+  registerNativeVoiceSession,
+  reportMountedPendingApproval,
+  type NativeVoiceRegistration,
+} from '../agent/native-chrome.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { latestBuildForPlannerChat, useCiBuilds } from '../hosts/useCiBuilds.js';
 import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
@@ -1817,6 +1824,32 @@ export function PlannerChatPane({
     pendingApprovals: transcript?.pending.length ?? 0,
   });
 
+  // PA-348: Report pending approvals from background Pocket Agent tabs to the
+  // native glass approval banner immediately.
+  useEffect(() => {
+    const reportedIds: string[] = [];
+    const pending = transcript?.pending ?? [];
+    if (!active && pending.length > 0) {
+      const hostSegment = hubHostId ?? (endpoint.id !== 'local' ? endpoint.id : undefined);
+      const url = buildApprovalBannerUrl('pocket', chatId, hostSegment);
+      for (const req of pending) {
+        reportedIds.push(req.id);
+        reportMountedPendingApproval({
+          approvalId: req.id,
+          sessionId: chatId,
+          ...(hostSegment ? { hostId: hostSegment } : {}),
+          agentKind: 'pocket',
+          url,
+        });
+      }
+    }
+    return () => {
+      for (const id of reportedIds) {
+        clearMountedPendingApproval(id);
+      }
+    };
+  }, [active, transcript?.pending, chatId, hubHostId, endpoint.id]);
+
   const effectiveAutoApproveWorkspace = resolveEffectiveAutoApproveWorkspace(
     attachedDocWorkspace,
     vaultInfo,
@@ -2151,6 +2184,7 @@ export function PlannerChatPane({
   useEffect(() => {
     if (!geminiLive || !shouldStream || !voiceOwned) return;
     let cancelled = false;
+    let voiceHud: NativeVoiceRegistration | null = null;
     const controller = new GeminiLiveController({
       chatId,
       api,
@@ -2164,7 +2198,10 @@ export function PlannerChatPane({
         if (!cancelled) setGeminiSaid(text);
       },
       onLevel: (level) => {
-        if (!cancelled) setMicLevel(level);
+        if (!cancelled) {
+          setMicLevel(level);
+          voiceHud?.reportLevel(level);
+        }
       },
       onSpeaking: (speaking) => {
         if (!cancelled) setIsSpeaking(speaking);
@@ -2183,14 +2220,24 @@ export function PlannerChatPane({
       },
     });
     geminiRef.current = controller;
+    voiceHud = registerNativeVoiceSession({
+      mode: 'gemini-live',
+      getMuted: () => controller.isMuted,
+      setMuted: (muted) => controller.setMuted(muted),
+      stop: () => setGeminiLiveActive(false),
+    });
     setLiveListenError(null);
     controller.start().catch((err: unknown) => {
       if (cancelled) return;
+      voiceHud?.unregister();
+      voiceHud = null;
       setLiveListenError(err instanceof Error ? err.message : 'Could not start Gemini Live.');
       setGeminiLiveActive(false);
     });
     return () => {
       cancelled = true;
+      voiceHud?.unregister();
+      voiceHud = null;
       if (geminiRef.current === controller) geminiRef.current = null;
       void controller.stop();
       setGeminiState('stopped');
@@ -2208,6 +2255,7 @@ export function PlannerChatPane({
     }
 
     let controller: LiveListenController | null = null;
+    let voiceHud: NativeVoiceRegistration | null = null;
     let cancelled = false;
 
     const start = async () => {
@@ -2275,8 +2323,13 @@ export function PlannerChatPane({
           ttsQueueRef.current?.resume();
           showLiveListenNotice('Ignored — too short or not sustained');
         },
-        onLevel: setMicLevel,
+        onLevel: (level) => {
+          setMicLevel(level);
+          voiceHud?.reportLevel(level);
+        },
         onError: (message) => {
+          voiceHud?.unregister();
+          voiceHud = null;
           setLiveListenError(message);
           setPipelineLiveActive(false);
           setMicLevel(0);
@@ -2291,9 +2344,17 @@ export function PlannerChatPane({
           return;
         }
         controller = ctrl;
+        voiceHud = registerNativeVoiceSession({
+          mode: 'live-listen',
+          getMuted: () => ctrl.isMuted,
+          setMuted: (muted) => ctrl.setMuted(muted),
+          stop: () => setPipelineLiveActive(false),
+        });
         setLiveListenError(null);
       } catch (err) {
         if (!cancelled) {
+          voiceHud?.unregister();
+          voiceHud = null;
           setLiveListenError(err instanceof Error ? err.message : 'Could not start live listening.');
           setPipelineLiveActive(false);
         }
@@ -2304,6 +2365,8 @@ export function PlannerChatPane({
 
     return () => {
       cancelled = true;
+      voiceHud?.unregister();
+      voiceHud = null;
       if (controller) {
         void controller.stop();
         controller = null;

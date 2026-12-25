@@ -39329,3 +39329,24 @@ html.ios-native #root > .terminal-page > .keybar button:not(.active) {
   border-color: rgb(255 255 255 / 16%);
   color: var(--console-text);
 }
+
+/* ---- PA-348: Bottom safe-area clearance while NativeBottomDockView is visible ---- */
+/* Applied strictly when the native shell sets `data-native-dock="visible"` on
+   `html.ios-native` (automatically cleared on Chat, Terminal, Notes/Ink Breakout,
+   soft keyboard open, App Lock, logout, and server switch). Zero impact in
+   regular desktop or mobile Safari browsers. */
+html.ios-native {
+  --ios-native-dock-inset: 0px;
+}
+
+html.ios-native[data-native-dock='visible'] {
+  --ios-native-dock-inset: 76px;
+  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--ios-native-dock-inset));
+}
+
+html.ios-native[data-native-dock='visible'] .hub-home .home-scroll,
+html.ios-native[data-native-dock='visible'] .fleet-page,
+html.ios-native[data-native-dock='visible'] .hub-agents-page,
+html.ios-native[data-native-dock='visible'] .notes-vault-page {
+  padding-bottom: calc(16px + var(--safe-bottom));
+}

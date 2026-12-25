@@ -5572,12 +5572,19 @@ export class SessionManager {
       ...(session instanceof StructuredSession && session.additionalDirectories.length > 0
         ? { additionalDirectories: [...session.additionalDirectories] }
         : {}),
-      pendingApprovalsCount:
-        session.transport === 'structured' &&
-        'pendingPermissions' in session &&
-        typeof session.pendingPermissions === 'function'
-          ? session.pendingPermissions().length
-          : 0,
+      ...(() => {
+        const pendingPerms =
+          session.transport === 'structured' &&
+          'pendingPermissions' in session &&
+          typeof session.pendingPermissions === 'function'
+            ? session.pendingPermissions()
+            : [];
+        const actionableId = pendingPerms.find((p) => p.questions === null)?.id ?? null;
+        return {
+          pendingApprovalsCount: pendingPerms.length,
+          ...(actionableId ? { pendingApprovalId: actionableId } : {}),
+        };
+      })(),
       voiceModeEnabled: this.isVoiceModeEnabled(session.id),
       lastTurnEndedAt: this.lastTurnEndedAt.get(session.id) ?? null,
       model: this.resolveSessionModelLabel(session),

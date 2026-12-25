@@ -116,6 +116,13 @@ import { nativeBridge } from '../native-bridge.js';
 import { notifyApproval, notifyTurnComplete, ensureNotificationPermission } from '../agent/notifications.js';
 import { takePendingPrompt, setPendingPrompt } from '../agent/pending-prompt.js';
 import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
+import {
+  buildApprovalBannerUrl,
+  clearMountedPendingApproval,
+  registerNativeVoiceSession,
+  reportMountedPendingApproval,
+  type NativeVoiceRegistration,
+} from '../agent/native-chrome.js';
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { latestBuildForSession, useCiBuilds } from '../hosts/useCiBuilds.js';
 import { CiBuildFailureBanner } from './CiBuildFailureBanner.js';
@@ -677,6 +684,32 @@ export function AgentPane({
     startedAtMs: session?.busySince ?? null,
   });
 
+  // PA-348: Report actionable pending approvals from background tabs so the
+  // native floating glass approval banner appears immediately over Notes/Ink/other sessions.
+  useEffect(() => {
+    const reportedIds: string[] = [];
+    if (!active) {
+      const hostSegment = hubHostId ?? (endpoint.id !== 'local' ? endpoint.id : undefined);
+      const url = buildApprovalBannerUrl('coding', sessionId, hostSegment);
+      for (const req of transcript.pending) {
+        if (req.questions !== null) continue;
+        reportedIds.push(req.id);
+        reportMountedPendingApproval({
+          approvalId: req.id,
+          sessionId,
+          ...(hostSegment ? { hostId: hostSegment } : {}),
+          agentKind: 'coding',
+          url,
+        });
+      }
+    }
+    return () => {
+      for (const id of reportedIds) {
+        clearMountedPendingApproval(id);
+      }
+    };
+  }, [active, transcript.pending, sessionId, hubHostId, endpoint.id]);
+
   useEffect(() => {
     // Reset live state when switching sessionId in place so a contiguous replay
     // for the new session never folds onto the previous session's transcript.
@@ -708,6 +741,7 @@ export function AgentPane({
     const ttsQueue = new TtsPlaybackQueue((playing) => setIsSpeaking(playing));
     ttsQueueRef.current = ttsQueue;
     let liveListen: LiveListenController | null = null;
+    let liveListenVoiceHud: NativeVoiceRegistration | null = null;
     let liveListenStarting = false;
     // The most recently requested local capture state, kept separate from
     // `liveListen` itself (which only reflects a *committed* controller) —
@@ -756,6 +790,8 @@ export function AgentPane({
       if (!shouldBeOn) {
         const controller = liveListen;
         liveListen = null;
+        liveListenVoiceHud?.unregister();
+        liveListenVoiceHud = null;
         setMicLevel(0);
         // The local queue is already muted above; notify the server half only
         // when voice mode itself turned off, not when merely hiding this pane.
@@ -893,10 +929,15 @@ export function AgentPane({
           ttsQueue.resume();
           showLiveListenNotice('Ignored — too short or not sustained');
         },
-        onLevel: setMicLevel,
+        onLevel: (level) => {
+          setMicLevel(level);
+          liveListenVoiceHud?.reportLevel(level);
+        },
         onError: (message) => {
           setLiveListenError(message);
           liveListen = null;
+          liveListenVoiceHud?.unregister();
+          liveListenVoiceHud = null;
           desiredLiveListen = false;
           setMicLevel(0);
           // The capture died, possibly mid-utterance and therefore possibly
@@ -922,6 +963,16 @@ export function AgentPane({
           return;
         }
         liveListen = controller;
+        liveListenVoiceHud?.unregister();
+        liveListenVoiceHud = registerNativeVoiceSession({
+          mode: 'live-listen',
+          getMuted: () => controller.isMuted,
+          setMuted: (muted) => controller.setMuted(muted),
+          stop: () => {
+            conn.sendVoiceMode(false);
+            void syncLiveListen(false);
+          },
+        });
         setLiveListenError(null);
       } catch (err) {
         setLiveListenError(err instanceof Error ? err.message : 'Could not start live listening.');
@@ -1143,6 +1194,8 @@ export function AgentPane({
       }
       conn.close();
       connRef.current = null;
+      liveListenVoiceHud?.unregister();
+      liveListenVoiceHud = null;
       // Tear down in the same order they were created — the mic (if live)
       // first, so a leftover `LiveListenController` never keeps a stream
       // open after this tab has navigated away from the session.

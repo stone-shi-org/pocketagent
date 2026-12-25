@@ -690,4 +690,224 @@ final class BridgeMessageTests: XCTestCase {
             XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
         }
     }
+
+    func testSyncNavStateDecodingEnumBoundsPrivacyAndAppLockPolicy() throws {
+        // Valid Hub home nav state with activeTab and bounded counts.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncNavState","routeKind":"home","isHub":true,"activeTab":"home","pendingApprovals":3,"runningAgents":2,"showDock":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncNavState(NavStateSyncPayload(
+                routeKind: .home,
+                isHub: true,
+                activeTab: .home,
+                pendingApprovals: 3,
+                runningAgents: 2,
+                showDock: true
+            ))
+        )
+
+        // Valid breakout state with `activeTab: null` and max counts (999).
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncNavState","routeKind":"ink-breakout","isHub":false,"activeTab":null,"pendingApprovals":999,"runningAgents":999,"showDock":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncNavState(NavStateSyncPayload(
+                routeKind: .inkBreakout,
+                isHub: false,
+                activeTab: nil,
+                pendingApprovals: 999,
+                runningAgents: 999,
+                showDock: false
+            ))
+        )
+
+        // Every closed-enum routeKind decodes cleanly.
+        for kind in NativeNavRouteKind.allCases {
+            let json = #"{"type":"syncNavState","routeKind":""# + kind.rawValue + #"","isHub":false,"activeTab":null,"pendingApprovals":0,"runningAgents":0,"showDock":false}"#
+            let decoded = try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard)
+            if case .syncNavState(let payload) = decoded {
+                XCTAssertEqual(payload.routeKind, kind)
+            } else {
+                XCTFail("Expected syncNavState")
+            }
+        }
+
+        // Rejects invalid enums, out-of-bounds counts, non-integers, bools as numbers, and privacy-violating extra keys.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncNavState","routeKind":"unknown","isHub":false,"activeTab":null,"pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("routeKind")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":"true","activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("isHub")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"settings","pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("activeTab")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":-1,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":1000,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":1.5,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":true,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":1000,"showDock":true}"#, .invalidField("runningAgents")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":1}"#, .invalidField("showDock")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true,"filePath":"/etc/passwd"}"#, .disallowedField("filePath")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true,"prompt":"secret"}"#, .disallowedField("prompt")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+    }
+
+    func testShowAndDismissApprovalBannerDecodingPrivacyBoundsAndOriginChecks() throws {
+        // Coding agent approval with hostId and relative hash URL.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"sess-42","hostId":"dev01","agentKind":"coding","url":"#/h/dev01/s/sess-42"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .showApprovalBanner(ApprovalBannerPayload(
+                approvalId: "ap-1",
+                sessionId: "sess-42",
+                hostId: "dev01",
+                agentKind: .coding,
+                url: "#/h/dev01/s/sess-42"
+            ))
+        )
+
+        // Pocket Agent approval without hostId, using same-origin absolute URL normalized to hash route.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"showApprovalBanner","approvalId":"ap-2","sessionId":"chat-9","agentKind":"pocket","url":"https://hub.example.com/#/planner/chat-9"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .showApprovalBanner(ApprovalBannerPayload(
+                approvalId: "ap-2",
+                sessionId: "chat-9",
+                hostId: nil,
+                agentKind: .pocket,
+                url: "#/planner/chat-9"
+            ))
+        )
+
+        // Valid dismissApprovalBanner.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"dismissApprovalBanner","approvalId":"ap-1"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-1"))
+        )
+
+        // Rejects commands, diffs, prompts, filePaths, titles, bodies, oversized IDs, bad enums, and unsafe/cross-origin URLs.
+        let oversizedID = String(repeating: "a", count: NativeChromeLimits.maxIDLength + 1)
+        let oversizedURL = "#/s/" + String(repeating: "b", count: NativeChromeLimits.maxURLLength)
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","command":"rm -rf /"}"##, .disallowedField("command")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","diff":"-a\n+b"}"##, .disallowedField("diff")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","prompt":"secret prompt"}"##, .disallowedField("prompt")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","filePath":"/Users/me/.env"}"##, .disallowedField("filePath")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","title":"Bash tool"}"##, .disallowedField("title")),
+            (##"{"type":"showApprovalBanner","approvalId":"bad id","sessionId":"s1","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("approvalId")),
+            (##"{"type":"showApprovalBanner","approvalId":""## + oversizedID + ##"","sessionId":"s1","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("approvalId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("sessionId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","hostId":"../etc","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("hostId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"shell","url":"#/s/s1"}"##, .invalidField("agentKind")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":""## + oversizedURL + ##""}"##, .invalidField("url")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"https://evil.example.com/#/s/s1"}"##, .unauthorizedOrigin),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"javascript:alert(1)"}"##, .unsafeURL("javascript:alert(1)")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1?token=leak"}"##, .unsafeURL("#/s/s1?token=leak")),
+            (#"{"type":"dismissApprovalBanner","approvalId":""}"#, .invalidField("approvalId")),
+            (#"{"type":"dismissApprovalBanner","approvalId":"ap-1","reason":"auto"}"#, .disallowedField("reason")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // AppLockPolicy defers showApprovalBanner until unlock and allows dismissApprovalBanner while locked.
+        let sampleBanner = ApprovalBannerPayload(
+            approvalId: "ap-lock",
+            sessionId: "s1",
+            agentKind: .coding,
+            url: "#/s/s1"
+        )
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .showApprovalBanner(sampleBanner), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-lock")), isLocked: true), .allow)
+    }
+
+    func testSyncVoiceStateDecodingBoundsAndPrivacyValidation() throws {
+        for mode in NativeVoiceMode.allCases {
+            let json = #"{"type":"syncVoiceState","active":true,"mode":""# + mode.rawValue + #"","muted":false,"level":0.42}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard),
+                .syncVoiceState(VoiceStateSyncPayload(active: true, mode: mode, muted: false, level: 0.42))
+            )
+        }
+
+        // Inactive voice state allows `mode: null`.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncVoiceState","active":false,"mode":null,"muted":false,"level":0}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncVoiceState(.inactive)
+        )
+
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncVoiceState","active":true,"mode":null,"muted":false,"level":0.2}"#, .invalidField("mode")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"whisper","muted":false,"level":0.2}"#, .invalidField("mode")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":-0.01}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":1.01}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":true}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":"true","mode":"gemini-live","muted":false,"level":0.5}"#, .invalidField("active")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":1,"level":0.5}"#, .invalidField("muted")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":0.5,"transcript":"spoken words"}"#, .disallowedField("transcript")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":0.5,"prompt":"secret"}"#, .disallowedField("prompt")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Origin-checked dock visibility and chrome action scripts enforce `window.location.origin`.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let showDockScript = try XCTUnwrap(BridgeJSON.makeDockVisibilityScript(visible: true, allowedOrigin: origin))
+        XCTAssertTrue(showDockScript.contains("dataset.nativeDock = 'visible'"))
+        XCTAssertTrue(showDockScript.contains("window.location.origin"))
+        XCTAssertTrue(showDockScript.contains("window !== window.top"))
+
+        let hideDockScript = try XCTUnwrap(BridgeJSON.makeDockVisibilityScript(visible: false, allowedOrigin: origin))
+        XCTAssertTrue(hideDockScript.contains("delete document.documentElement.dataset.nativeDock"))
+
+        let actionScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-chrome-action",
+            payload: NativeChromeActionPayload(
+                action: .approvalAllow,
+                approvalId: "ap-1",
+                sessionId: "sess-1",
+                hostId: "dev01",
+                agentKind: .coding,
+                url: "#/h/dev01/s/sess-1",
+                source: .approvalBanner
+            ),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(actionScript.contains(#"new CustomEvent("pocketagent:native-chrome-action""#))
+        XCTAssertTrue(actionScript.contains("window.location.origin"))
+    }
 }

@@ -30,6 +30,18 @@ public struct WebHardwareKeyCommand: Equatable, Sendable {
     }
 }
 
+/// Request delivered from SwiftUI native chrome overlays (Bottom Dock, Approval
+/// Banner, Voice HUD, iPad Live Status Pill) into `PocketWebViewController`.
+public struct WebChromeActionCommand: Equatable, Sendable {
+    public let id: UUID
+    public let payload: NativeChromeActionPayload
+
+    public init(id: UUID = UUID(), payload: NativeChromeActionPayload) {
+        self.id = id
+        self.payload = payload
+    }
+}
+
 /// Request delivered from SwiftUI into `PocketWebViewController` to navigate the SPA.
 public struct WebNavigationCommand: Equatable, Sendable {
     public let id: UUID
@@ -140,6 +152,7 @@ public final class PocketWKWebView: WKWebView {
 public final class PocketWebViewController: UIViewController {
     public let webView: PocketWKWebView
     public let shellState: WebShellState
+    public let chromeStore: NativeChromeStore?
     public let isPresentedAsSheet: Bool
 
     private let audioSessionInstanceID = UUID()
@@ -193,6 +206,7 @@ public final class PocketWebViewController: UIViewController {
 
     public init(
         shellState: WebShellState,
+        chromeStore: NativeChromeStore? = nil,
         isPresentedAsSheet: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -201,6 +215,7 @@ public final class PocketWebViewController: UIViewController {
         onRequestNewWindow: (() -> Void)? = nil
     ) {
         self.shellState = shellState
+        self.chromeStore = chromeStore
         self.isPresentedAsSheet = isPresentedAsSheet
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -221,7 +236,8 @@ public final class PocketWebViewController: UIViewController {
         let bridge = NativeBridgeHandler(
             originGuardProvider: { [weak self] in self?.originGuard },
             isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? false },
-            onMessage: { [weak self] message in self?.handleBridgeMessage(message) }
+            onMessage: { [weak self] message in self?.handleBridgeMessage(message) },
+            onDeferredMessage: { [weak self] message in self?.handleDeferredBridgeMessage(message) }
         )
         self.bridgeHandler = bridge
         config.userContentController.add(
@@ -230,6 +246,17 @@ public final class PocketWebViewController: UIViewController {
         )
 
         self.uiDelegateProxy = PocketWebUIDelegate(owner: self)
+
+        AudioSessionManager.shared.registerRemoteCommandHandler(for: audioSessionInstanceID) { [weak self] command in
+            self?.handleRemoteMediaCommand(command)
+        }
+        chromeStore?.onDockVisibilityChanged = { [weak self] visible in
+            self?.syncNativeDockAttribute(visible: visible)
+        }
+        chromeStore?.onVoiceNowPlayingChanged = { [weak self] snapshot in
+            guard let self else { return }
+            AudioSessionManager.shared.updateNowPlaying(snapshot, for: self.audioSessionInstanceID)
+        }
     }
 
     @available(*, unavailable)
@@ -240,6 +267,7 @@ public final class PocketWebViewController: UIViewController {
     deinit {
         let instanceID = audioSessionInstanceID
         Task { @MainActor in
+            AudioSessionManager.shared.unregisterRemoteCommandHandler(for: instanceID)
             AudioSessionManager.shared.setActive(false, for: instanceID)
         }
     }
@@ -266,6 +294,7 @@ public final class PocketWebViewController: UIViewController {
     /// whenever the shell locks.
     public func setLocked(_ locked: Bool) {
         isLocked = locked
+        chromeStore?.setLocked(locked)
         if locked {
             cancelActiveSwipeBackGesture()
             dismissPresentedModalsForLock()
@@ -357,7 +386,11 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         uiDelegateProxy?.cancelPendingJSDialog()
+        AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        chromeStore?.onDockVisibilityChanged = nil
+        chromeStore?.onVoiceNowPlayingChanged = nil
+        chromeStore?.teardown()
         webView.suppressInputAssistant = false
         downloadHandler.cancelAll()
         webView.configuration.userContentController.removeScriptMessageHandler(
@@ -387,6 +420,10 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        chromeStore?.applyAudioLease(false)
+        chromeStore?.resetStateOnLogoutOrServerSwitch()
+        chromeStore?.setHasLoadError(false)
+        syncNativeDockAttribute(visible: false)
         webView.suppressInputAssistant = false
         applyThemeSurface(.defaultLight)
 
@@ -564,11 +601,67 @@ public final class PocketWebViewController: UIViewController {
         )
     }
 
+    public func dispatchChromeAction(_ payload: NativeChromeActionPayload) {
+        guard !isTornDown,
+              AppLockPolicy.allows(chromeAction: payload.action, isLocked: isCurrentlyLocked) else {
+            return
+        }
+        NativeBridgeHandler.dispatchNativeChromeAction(
+            payload,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func handleRemoteMediaCommand(_ command: NativeRemoteMediaCommand) {
+        guard !isTornDown else { return }
+        let action: NativeChromeActionPayload?
+        if let chromeStore {
+            action = chromeStore.voice.actionForRemoteCommand(command, isLocked: isCurrentlyLocked)
+        } else if let kind = AppLockPolicy.resolveRemoteVoiceCommand(
+            command,
+            isLocked: isCurrentlyLocked,
+            isMuted: false,
+            hasActiveAudioLease: AudioSessionManager.shared.isAudioActive
+        ) {
+            action = NativeChromeActionPayload(action: kind, source: .remoteCommand)
+        } else {
+            action = nil
+        }
+        guard let action else { return }
+        NativeBridgeHandler.dispatchNativeChromeAction(
+            action,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func syncNativeDockAttribute(visible: Bool) {
+        guard !isTornDown else { return }
+        NativeBridgeHandler.syncNativeDockVisibilityAttribute(
+            visible: visible,
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func handleDeferredBridgeMessage(_ message: BridgeMessage) {
+        switch message {
+        case .showApprovalBanner(let payload):
+            // Store strictly in the deferred queue (no visible banner, no haptic)
+            // until App Lock unlocks or `dismissApprovalBanner` / logout clears it.
+            chromeStore?.applyShowApprovalBanner(payload)
+        default:
+            break
+        }
+    }
+
     private func handleBridgeMessage(_ message: BridgeMessage) {
         guard AppLockPolicy.allows(bridgeMessage: message, isLocked: isCurrentlyLocked) else { return }
         switch message {
         case .setAudioActive(let active):
             AudioSessionManager.shared.setActive(active, for: audioSessionInstanceID)
+            chromeStore?.applyAudioLease(active)
 
         case .notify(let payload):
             guard let origin = originGuard?.allowedOrigin else { return }
@@ -595,6 +688,11 @@ public final class PocketWebViewController: UIViewController {
             onOpenServerSwitcher?()
 
         case .setAuthenticated(let authenticated):
+            chromeStore?.setAuthenticated(authenticated)
+            if !authenticated {
+                AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+                syncNativeDockAttribute(visible: false)
+            }
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
@@ -632,6 +730,18 @@ public final class PocketWebViewController: UIViewController {
             if !shellState.hasFinishedInitialPaint {
                 revealAfterFirstPaint()
             }
+
+        case .syncNavState(let payload):
+            chromeStore?.applyNavState(payload)
+
+        case .showApprovalBanner(let payload):
+            chromeStore?.applyShowApprovalBanner(payload)
+
+        case .dismissApprovalBanner(let payload):
+            chromeStore?.applyDismissApprovalBanner(payload)
+
+        case .syncVoiceState(let payload):
+            chromeStore?.applyVoiceState(payload)
         }
     }
 
@@ -1018,6 +1128,7 @@ public final class PocketWebViewController: UIViewController {
                 if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                     self.setSwipeBackEnabled(false)
                     self.applyThemeSurface(.defaultLight)
+                    self.syncNativeDockAttribute(visible: false)
                 } else {
                     self.updateSwipeBackRecognizerState()
                 }
@@ -1061,6 +1172,7 @@ public final class PocketWebViewController: UIViewController {
         shellState.isLoading = false
         shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
+        chromeStore?.setHasLoadError(true)
     }
 
     private func flushPendingNavigationIfNeeded() {
@@ -1082,12 +1194,14 @@ extension PocketWebViewController: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         shellState.loadError = nil
+        chromeStore?.setHasLoadError(false)
         shellState.hasLoadedOnce = true
         if let url = webView.url {
             shellState.currentURL = url
             if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                 setSwipeBackEnabled(false)
                 applyThemeSurface(.defaultLight)
+                syncNativeDockAttribute(visible: false)
             }
         }
         consecutiveTerminations = 0
@@ -1097,6 +1211,7 @@ extension PocketWebViewController: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         shellState.isLoading = false
         shellState.loadError = nil
+        chromeStore?.setHasLoadError(false)
         shellState.hasLoadedOnce = true
         if let url = webView.url {
             shellState.currentURL = url
@@ -1107,6 +1222,7 @@ extension PocketWebViewController: WKNavigationDelegate {
         if let activeProfileID {
             onDidFinishLoad?(activeProfileID, Date())
         }
+        syncNativeDockAttribute(visible: chromeStore?.dock.shouldReserveBottomInset ?? false)
         revealAfterFirstPaint()
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
@@ -1130,6 +1246,8 @@ extension PocketWebViewController: WKNavigationDelegate {
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        chromeStore?.applyAudioLease(false)
+        chromeStore?.resetStateOnLogoutOrServerSwitch()
         self.webView.suppressInputAssistant = false
         setSwipeBackEnabled(false)
         applyThemeSurface(.defaultLight)

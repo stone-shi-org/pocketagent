@@ -187,6 +187,34 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     key allowlist and `#RRGGBB` hex validation, allowed while locked as non-UI visual sync) updates
     `WKWebView.underPageBackgroundColor`, `scrollView.backgroundColor`, container/safe-area backgrounds, and
     `preferredStatusBarStyle` when entering single-column dark `TerminalPage` (`#0b0e13`) vs light Chat/Notes.
+- **Native SwiftUI glass chrome, Voice HUD with AirPods controls & iPad live status pill (PA-348, `FreeDev` + `PaidRelease`):**
+  - Foundation-only validators and state machines live in `Sources/PocketAgentCore/NativeChrome.swift`
+    (`NativeDockStateMachine`, `NativeApprovalBannerQueue`, `NativeVoiceHUDStateMachine`,
+    `NativeLiveStatusPillStateMachine`), backed in `PocketAgentUI` by `NativeChromeStore`, `PocketGlassSurfaceModifier`
+    (`.ultraThinMaterial`, `#if compiler(>=6.2) && os(iOS)` `#available(iOS 26, *) .glassEffect()`, Reduce Transparency
+    fallback), `NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, and `LiveStatusPillView`.
+  - Extends `window.__pocketAgentNative` (`capabilities.nativeChrome = true`, strict no-op in regular browsers) with
+    strict-allowlist, privacy-minimal messages (`syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`,
+    `syncVoiceState`) and `OriginGuard`-checked Native → Web `pocketagent:native-chrome-action` dispatch. Only fixed
+    generic labels, closed enums, bounded counts (`0...999`), opaque IDs (`<= 128` chars), and safe relative hash routes
+    cross the bridge — never shell commands, diffs, prompts, transcripts, or file paths.
+  - `NativeBottomDockView` renders a floating glass capsule (**Home**, **Agents** with pending-approval red badge,
+    **Notes**, **Hub** when connected to a Hub, integrated **`...`** Server Switcher, and **Quick `+`** for Notes Quick
+    Capture) on authenticated top-level views, collapsing via spring animation on Chat, Terminal, Notes/Ink Breakout,
+    soft keyboard open, load error, or App Lock, while syncing `html.ios-native[data-native-dock='visible']` bottom
+    safe-area inset clearance strictly while visible.
+  - `ApprovalBannerView` slides down at the top with a `warning` haptic when a tool approval arrives while viewing
+    Notes, Ink, or another session, displaying fixed generic copy (*"Coding Agent — Approval needed"* /
+    *"Pocket Agent — Approval needed"*) with explicit **Open**, **Allow**, and **Deny** buttons wired through existing
+    `POST /api/sessions/:id/permissions/:requestId` and `POST /api/planner/chats/:id/approvals/:approvalId` endpoints
+    (never auto-approves, zero timers, HTTP `409` question prompts open in-app).
+  - `VoiceHUDView` + `AudioSessionManager` (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`:
+    `togglePlayPauseCommand`, `pauseCommand`, `playCommand`, `stopCommand`) display reactive audio-level bars with
+    **Mute/Unmute** and **Stop** and route AirPods stem squeeze / Lock Screen controls strictly while a voice lease is
+    held, clearing Now Playing metadata and remote command targets immediately on lease release.
+  - `LiveStatusPillView` (iPad) renders a draggable, collapsible corner glass pill inside Notes and Ink Breakout windows
+    whenever `runningAgents > 0` or `pendingApprovals > 0`, opening Agents/Approvals in a second iPad Split View window
+    (or jumping in-place when multi-window is unavailable).
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -201,9 +229,13 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture/index messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
   `syncSpotlightItems`, `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are
-  denied, while non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
-  `setThemeSurface`, `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap
-  routing remains deferred until unlock via `PendingIntentRouter`).
+  denied; `showApprovalBanner` is deferred in `NativeApprovalBannerQueue` until unlock (hidden and silent while locked,
+  cleared by `dismissApprovalBanner`, logout, or server switch; interactive Open/Allow/Deny actions are strictly denied
+  while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `setThemeSurface`, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
+  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap routing remains deferred
+  until unlock via `PendingIntentRouter`, all native chrome overlays stay hidden while locked, and hardware remote
+  media controls while locked permit only muting/stopping an existing active voice lease — never unmuting).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

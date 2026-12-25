@@ -64,7 +64,124 @@ export interface NativeCapabilities {
   readonly documentScanner: boolean;
   readonly spotlight: boolean;
   readonly haptics: boolean;
+  readonly nativeChrome: boolean;
 }
+
+export type NativeNavRouteKind =
+  | 'home'
+  | 'agents'
+  | 'notes'
+  | 'hub'
+  | 'chat'
+  | 'terminal'
+  | 'notes-breakout'
+  | 'ink-breakout'
+  | 'other';
+
+export type NativeDockTab = 'home' | 'agents' | 'notes' | 'hub';
+
+export type NativeApprovalAgentKind = 'coding' | 'pocket';
+
+export type NativeVoiceMode = 'gemini-live' | 'live-listen' | 'dictation' | 'ptt';
+
+export interface NativeNavStatePayload {
+  readonly routeKind: NativeNavRouteKind;
+  readonly isHub: boolean;
+  readonly activeTab: NativeDockTab | null;
+  readonly pendingApprovals: number;
+  readonly runningAgents: number;
+  readonly showDock: boolean;
+}
+
+export interface NativeApprovalBannerPayload {
+  readonly approvalId: string;
+  readonly sessionId: string;
+  readonly hostId?: string;
+  readonly agentKind: NativeApprovalAgentKind;
+  readonly url: string;
+}
+
+export interface NativeDismissApprovalBannerPayload {
+  readonly approvalId: string;
+}
+
+export interface NativeVoiceStatePayload {
+  readonly active: boolean;
+  readonly mode: NativeVoiceMode | null;
+  readonly muted: boolean;
+  readonly level: number;
+}
+
+export type NativeChromeActionKind =
+  | 'dock-tab'
+  | 'quick-capture'
+  | 'approval-open'
+  | 'approval-allow'
+  | 'approval-deny'
+  | 'voice-toggle-mute'
+  | 'voice-mute'
+  | 'voice-unmute'
+  | 'voice-stop'
+  | 'status-pill-open-agents';
+
+export type NativeChromeActionSource =
+  | 'dock'
+  | 'approval-banner'
+  | 'voice-hud'
+  | 'remote-command'
+  | 'status-pill';
+
+export interface NativeChromeActionDetail {
+  readonly action: NativeChromeActionKind;
+  readonly tab?: NativeDockTab;
+  readonly approvalId?: string;
+  readonly sessionId?: string;
+  readonly hostId?: string;
+  readonly agentKind?: NativeApprovalAgentKind;
+  readonly url?: string;
+  readonly source?: NativeChromeActionSource;
+}
+
+const VALID_NAV_ROUTE_KINDS: ReadonlySet<string> = new Set<NativeNavRouteKind>([
+  'home',
+  'agents',
+  'notes',
+  'hub',
+  'chat',
+  'terminal',
+  'notes-breakout',
+  'ink-breakout',
+  'other',
+]);
+const VALID_DOCK_TABS: ReadonlySet<string> = new Set<NativeDockTab>([
+  'home',
+  'agents',
+  'notes',
+  'hub',
+]);
+const VALID_APPROVAL_AGENT_KINDS: ReadonlySet<string> = new Set<NativeApprovalAgentKind>([
+  'coding',
+  'pocket',
+]);
+const VALID_VOICE_MODES: ReadonlySet<string> = new Set<NativeVoiceMode>([
+  'gemini-live',
+  'live-listen',
+  'dictation',
+  'ptt',
+]);
+const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind>([
+  'dock-tab',
+  'quick-capture',
+  'approval-open',
+  'approval-allow',
+  'approval-deny',
+  'voice-toggle-mute',
+  'voice-mute',
+  'voice-unmute',
+  'voice-stop',
+  'status-pill-open-agents',
+]);
+const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 export type NativeNotifyKind = 'approval' | 'turn-complete' | 'idle' | 'info';
 
@@ -321,6 +438,14 @@ export interface PocketAgentNativeBridge {
   setSwipeBackEnabled?(enabled: boolean): void;
   /** PA-346: Sync native under-page/safe-area background and status bar style. */
   setThemeSurface?(payload: NativeThemeSurfacePayload): void;
+  /** PA-348: Sync top-level navigation, dock visibility, and agent/approval counts. */
+  syncNavState?(payload: NativeNavStatePayload): void;
+  /** PA-348: Surface a generic floating approval banner (opaque IDs & route only). */
+  showApprovalBanner?(payload: NativeApprovalBannerPayload): void;
+  /** PA-348: Dismiss a floating approval banner by opaque `approvalId`. */
+  dismissApprovalBanner?(payload: NativeDismissApprovalBannerPayload): void;
+  /** PA-348: Sync active voice session mode, mute state, and normalized audio level. */
+  syncVoiceState?(payload: NativeVoiceStatePayload): void;
 }
 
 declare global {
@@ -333,6 +458,7 @@ export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
+export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -345,6 +471,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   documentScanner: false,
   spotlight: false,
   haptics: false,
+  nativeChrome: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -556,6 +683,147 @@ export const nativeBridge = {
       backgroundHex: payload.backgroundHex.toLowerCase(),
     };
     safeCall(() => bridge.setThemeSurface?.(normalized));
+  },
+
+  syncNavState(payload: NativeNavStatePayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeChrome ||
+      typeof bridge.syncNavState !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.routeKind !== 'string' || !VALID_NAV_ROUTE_KINDS.has(payload.routeKind)) {
+      return;
+    }
+    const activeTab =
+      typeof payload.activeTab === 'string' && VALID_DOCK_TABS.has(payload.activeTab)
+        ? payload.activeTab
+        : null;
+    const pendingApprovals =
+      typeof payload.pendingApprovals === 'number' && Number.isFinite(payload.pendingApprovals)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.pendingApprovals)))
+        : 0;
+    const runningAgents =
+      typeof payload.runningAgents === 'number' && Number.isFinite(payload.runningAgents)
+        ? Math.max(0, Math.min(999, Math.trunc(payload.runningAgents)))
+        : 0;
+    // Strip any extra properties defensively so only closed-enum metadata crosses the bridge.
+    safeCall(() =>
+      bridge.syncNavState?.({
+        routeKind: payload.routeKind,
+        isHub: Boolean(payload.isHub),
+        activeTab,
+        pendingApprovals,
+        runningAgents,
+        showDock: Boolean(payload.showDock),
+      }),
+    );
+  },
+
+  showApprovalBanner(payload: NativeApprovalBannerPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeChrome ||
+      typeof bridge.showApprovalBanner !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const approvalId = typeof payload.approvalId === 'string' ? payload.approvalId.trim() : '';
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+    const rawUrl = typeof payload.url === 'string' ? payload.url.trim() : '';
+    if (!OPAQUE_ID_RE.test(approvalId) || !OPAQUE_ID_RE.test(sessionId)) return;
+    if (
+      typeof payload.agentKind !== 'string' ||
+      !VALID_APPROVAL_AGENT_KINDS.has(payload.agentKind)
+    ) {
+      return;
+    }
+    const safeUrl = normalizeSafeHashRoute(rawUrl);
+    if (!safeUrl || safeUrl.length > 512) return;
+    let hostId: string | undefined;
+    if (typeof payload.hostId === 'string') {
+      const trimmedHost = payload.hostId.trim();
+      if (trimmedHost.length > 0) {
+        if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+        hostId = trimmedHost;
+      }
+    }
+    safeCall(() =>
+      bridge.showApprovalBanner?.({
+        approvalId,
+        sessionId,
+        ...(hostId ? { hostId } : {}),
+        agentKind: payload.agentKind,
+        url: safeUrl,
+      }),
+    );
+  },
+
+  dismissApprovalBanner(payload: NativeDismissApprovalBannerPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeChrome ||
+      typeof bridge.dismissApprovalBanner !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const approvalId = typeof payload.approvalId === 'string' ? payload.approvalId.trim() : '';
+    if (!OPAQUE_ID_RE.test(approvalId)) return;
+    safeCall(() => bridge.dismissApprovalBanner?.({ approvalId }));
+  },
+
+  syncVoiceState(payload: NativeVoiceStatePayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeChrome ||
+      typeof bridge.syncVoiceState !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const active = Boolean(payload.active);
+    const mode =
+      typeof payload.mode === 'string' && VALID_VOICE_MODES.has(payload.mode) ? payload.mode : null;
+    if (active && mode === null) return;
+    const rawLevel =
+      typeof payload.level === 'number' && Number.isFinite(payload.level) ? payload.level : 0;
+    const level = Math.max(0, Math.min(1, rawLevel));
+    safeCall(() =>
+      bridge.syncVoiceState?.({
+        active,
+        mode,
+        muted: Boolean(payload.muted),
+        level,
+      }),
+    );
+  },
+
+  onNativeChromeAction(
+    listener: (
+      detail: NativeChromeActionDetail,
+      event: CustomEvent<NativeChromeActionDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeChromeActionDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (typeof detail.action !== 'string' || !VALID_CHROME_ACTIONS.has(detail.action)) return;
+      listener(detail, event);
+    };
+    window.addEventListener(NATIVE_CHROME_ACTION_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_CHROME_ACTION_EVENT, handler);
   },
 
   onNativeKey(

@@ -146,6 +146,11 @@ final class AppLockPolicyTests: XCTestCase {
             (.setSwipeBackEnabled, .setSwipeBackEnabled(false), .allow),
             (.setThemeSurface, .setThemeSurface(.defaultTerminal), .allow),
             (.setThemeSurface, .setThemeSurface(.defaultLight), .allow),
+            (.syncNavState, .syncNavState(.empty), .allow),
+            (.showApprovalBanner, .showApprovalBanner(ApprovalBannerPayload(approvalId: "ap-1", sessionId: "s-1", agentKind: .coding, url: "#/s/s-1")), .deferUntilUnlocked),
+            (.dismissApprovalBanner, .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-1")), .allow),
+            (.syncVoiceState, .syncVoiceState(VoiceStateSyncPayload(active: true, mode: .geminiLive, muted: false, level: 0.4)), .allow),
+            (.syncVoiceState, .syncVoiceState(.inactive), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -179,8 +184,10 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
             case .setSwipeBackEnabled(let enabled):
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
-            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface:
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
+            case .showApprovalBanner:
+                XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
             case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .syncSpotlightItems, .haptic:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
@@ -299,5 +306,66 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertEqual(buffer.takeIfUnlocked(isLocked: false), .spotlightActivity(spotlightTarget))
         XCTAssertNil(buffer.pending)
         XCTAssertNil(buffer.takeIfUnlocked(isLocked: false))
+    }
+
+    func testDeniesAllInteractiveNativeChromeActionsWhileLocked() {
+        for action in NativeChromeActionKind.allCases {
+            XCTAssertEqual(AppLockPolicy.evaluate(chromeAction: action, isLocked: false), .allow)
+            XCTAssertTrue(AppLockPolicy.allows(chromeAction: action, isLocked: false))
+
+            XCTAssertEqual(AppLockPolicy.evaluate(chromeAction: action, isLocked: true), .deny)
+            XCTAssertFalse(AppLockPolicy.allows(chromeAction: action, isLocked: true))
+        }
+    }
+
+    func testRemoteVoiceCommandGatingRespectsLeaseAndAppLock() {
+        // Without an active audio lease, every remote command is refused.
+        for cmd in NativeRemoteMediaCommand.allCases {
+            XCTAssertNil(
+                AppLockPolicy.resolveRemoteVoiceCommand(cmd, isLocked: false, isMuted: false, hasActiveAudioLease: false)
+            )
+            XCTAssertNil(
+                AppLockPolicy.resolveRemoteVoiceCommand(cmd, isLocked: true, isMuted: false, hasActiveAudioLease: false)
+            )
+        }
+
+        // Unlocked (including standard iOS screen lock when App Lock is off): all 4 work with a lease.
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.togglePlayPause, isLocked: false, isMuted: false, hasActiveAudioLease: true),
+            .voiceToggleMute
+        )
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.pause, isLocked: false, isMuted: false, hasActiveAudioLease: true),
+            .voiceMute
+        )
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.play, isLocked: false, isMuted: true, hasActiveAudioLease: true),
+            .voiceUnmute
+        )
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.stop, isLocked: false, isMuted: false, hasActiveAudioLease: true),
+            .voiceStop
+        )
+
+        // While App Lock is active: stop/pause/mute-only toggle are allowed on an active lease;
+        // unmuting (`play` or `togglePlayPause` while already muted) is strictly denied.
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.stop, isLocked: true, isMuted: false, hasActiveAudioLease: true),
+            .voiceStop
+        )
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.pause, isLocked: true, isMuted: false, hasActiveAudioLease: true),
+            .voiceMute
+        )
+        XCTAssertEqual(
+            AppLockPolicy.resolveRemoteVoiceCommand(.togglePlayPause, isLocked: true, isMuted: false, hasActiveAudioLease: true),
+            .voiceMute
+        )
+        XCTAssertNil(
+            AppLockPolicy.resolveRemoteVoiceCommand(.togglePlayPause, isLocked: true, isMuted: true, hasActiveAudioLease: true)
+        )
+        XCTAssertNil(
+            AppLockPolicy.resolveRemoteVoiceCommand(.play, isLocked: true, isMuted: true, hasActiveAudioLease: true)
+        )
     }
 }

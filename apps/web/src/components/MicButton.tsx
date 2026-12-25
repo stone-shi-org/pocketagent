@@ -1,4 +1,8 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type PointerEvent } from 'react';
+import {
+  registerNativeVoiceSession,
+  type NativeVoiceRegistration,
+} from '../agent/native-chrome.js';
 import { PushToTalkRecorder, VoiceCaptureError, type RecordedUtterance } from '../audio/capture.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
 import { Icon } from './Icon.js';
@@ -55,11 +59,14 @@ export const MicButton = forwardRef<MicButtonHandle, MicButtonProps>(function Mi
   const stateRef = useRef<RecordingState>('idle');
   const pointerDownAtRef = useRef<number>(0);
   const recorderRef = useRef<PushToTalkRecorder | null>(null);
+  const nativeVoiceHudRef = useRef<NativeVoiceRegistration | null>(null);
 
   // Belt and suspenders: a component unmount mid-hold (navigating away) must
   // not leave a live microphone stream behind.
   useEffect(
     () => () => {
+      nativeVoiceHudRef.current?.unregister();
+      nativeVoiceHudRef.current = null;
       void recorderRef.current?.cancel();
     },
     [],
@@ -73,6 +80,8 @@ export const MicButton = forwardRef<MicButtonHandle, MicButtonProps>(function Mi
     const recorder = recorderRef.current;
     stateRef.current = 'idle';
     setRecording(false);
+    nativeVoiceHudRef.current?.unregister();
+    nativeVoiceHudRef.current = null;
     onRecordingChange?.(false);
     onLevel?.(0);
     onOverDiscardChange?.(false);
@@ -89,6 +98,8 @@ export const MicButton = forwardRef<MicButtonHandle, MicButtonProps>(function Mi
     const recorder = recorderRef.current;
     stateRef.current = 'idle';
     setRecording(false);
+    nativeVoiceHudRef.current?.unregister();
+    nativeVoiceHudRef.current = null;
     onRecordingChange?.(false);
     onLevel?.(0);
     onOverDiscardChange?.(false);
@@ -130,7 +141,13 @@ export const MicButton = forwardRef<MicButtonHandle, MicButtonProps>(function Mi
       // Pointer capture can fail on mobile touchscreens if the tap was very fast; non-fatal.
     }
 
-    const recorder = new PushToTalkRecorder({ onLevel, deviceId });
+    const recorder = new PushToTalkRecorder({
+      onLevel: (level) => {
+        onLevel?.(level);
+        nativeVoiceHudRef.current?.reportLevel(level);
+      },
+      deviceId,
+    });
     try {
       await recorder.start();
     } catch (err) {
@@ -148,6 +165,12 @@ export const MicButton = forwardRef<MicButtonHandle, MicButtonProps>(function Mi
 
     stateRef.current = 'recording';
     setRecording(true);
+    nativeVoiceHudRef.current?.unregister();
+    nativeVoiceHudRef.current = registerNativeVoiceSession({
+      mode: 'ptt',
+      getMuted: () => false,
+      stop: () => stopAndEmit(),
+    });
     onRecordingChange?.(true);
   }
 

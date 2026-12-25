@@ -16,19 +16,23 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let navigateEventName = "pocketagent:navigate"
     public static let nativeInkResultEventName = "pocketagent:native-ink-result"
     public static let nativeScanResultEventName = "pocketagent:native-scan-result"
+    public static let nativeChromeActionEventName = "pocketagent:native-chrome-action"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
     private let onMessage: (BridgeMessage) -> Void
+    private let onDeferredMessage: ((BridgeMessage) -> Void)?
 
     public init(
         originGuardProvider: @escaping () -> OriginGuard?,
         isLockedProvider: @escaping () -> Bool = { false },
-        onMessage: @escaping (BridgeMessage) -> Void
+        onMessage: @escaping (BridgeMessage) -> Void,
+        onDeferredMessage: ((BridgeMessage) -> Void)? = nil
     ) {
         self.originGuardProvider = originGuardProvider
         self.isLockedProvider = isLockedProvider
         self.onMessage = onMessage
+        self.onDeferredMessage = onDeferredMessage
         super.init()
     }
 
@@ -55,10 +59,14 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 frame: frame,
                 originGuard: guardObj
             )
-            guard AppLockPolicy.allows(bridgeMessage: decoded, isLocked: isLockedProvider()) else {
+            switch AppLockPolicy.evaluate(bridgeMessage: decoded, isLocked: isLockedProvider()) {
+            case .allow:
+                onMessage(decoded)
+            case .deferUntilUnlocked:
+                onDeferredMessage?(decoded)
+            case .deny:
                 return
             }
-            onMessage(decoded)
         } catch {
             // Silently drop unauthorized, subframe, or malformed bridge messages
             // without logging untrusted payloads.
@@ -83,7 +91,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 liveActivities: LiveActivityManager.isSupportedOnCurrentBuild,
                 documentScanner: DocumentScannerPresenter.isSupportedOnCurrentDevice,
                 spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice,
-                haptics: true
+                haptics: true,
+                nativeChrome: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -127,6 +136,30 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeScanResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNativeChromeAction(
+        _ payload: NativeChromeActionPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeChromeActionEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func syncNativeDockVisibilityAttribute(
+        visible: Bool,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        guard let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true),
+              let script = BridgeJSON.makeDockVisibilityScript(
+                  visible: visible,
+                  allowedOrigin: originGuard.allowedOrigin
+              ) else {
+            return
+        }
+        webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     private static func dispatchEvent<T: Encodable>(

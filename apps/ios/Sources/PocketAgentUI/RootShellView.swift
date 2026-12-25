@@ -15,6 +15,7 @@ public struct RootShellView: View {
     @ObservedObject private var appLock: AppLockManager
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @StateObject private var shellState = WebShellState()
+    @StateObject private var chromeStore = NativeChromeStore()
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -23,6 +24,7 @@ public struct RootShellView: View {
     @State private var initialURL: URL?
     @State private var navigationCommand: WebNavigationCommand?
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
+    @State private var chromeActionCommand: WebChromeActionCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
@@ -96,10 +98,12 @@ public struct RootShellView: View {
                         profile: activeProfile,
                         initialURL: initialURL,
                         shellState: shellState,
+                        chromeStore: chromeStore,
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
                         navigationCommand: navigationCommand,
                         hardwareKeyCommand: hardwareKeyCommand,
+                        chromeActionCommand: chromeActionCommand,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -150,12 +154,7 @@ public struct RootShellView: View {
                         .transition(.opacity)
                         .preferredColorScheme(.light)
                     } else if !appLock.isLocked {
-                        FloatingShellMenuButton(
-                            containerSize: shellBounds,
-                            isDarkSurface: isDarkSurfaceActive
-                        ) {
-                            openServerSwitcherIfUnlocked()
-                        }
+                        nativeChromeOverlays(for: activeProfile)
                     }
                 }
                 .background(
@@ -283,6 +282,7 @@ public struct RootShellView: View {
                 )
         )
         .onChange(of: appLock.isLocked) { _, newLocked in
+            chromeStore.setLocked(newLocked)
             if newLocked {
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
@@ -299,6 +299,9 @@ public struct RootShellView: View {
                 deferredUnlock.clear()
             }
         }
+        .onChange(of: shellState.loadError != nil) { _, hasError in
+            chromeStore.setHasLoadError(hasError)
+        }
         .onChange(of: intentRouter.pending) { _, newRequest in
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
@@ -310,6 +313,7 @@ public struct RootShellView: View {
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
+                chromeStore.resetStateOnLogoutOrServerSwitch()
             }
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
@@ -364,6 +368,7 @@ public struct RootShellView: View {
             }
         }
         .task {
+            chromeStore.setLocked(appLock.isLocked)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
@@ -378,6 +383,144 @@ public struct RootShellView: View {
                 consumeDeferredUnlockEventIfReady()
             }
         }
+    }
+
+    @ViewBuilder
+    private func nativeChromeOverlays(for profile: ServerProfile) -> some View {
+        let springAnim: Animation? = reduceMotion
+            ? nil
+            : .spring(response: 0.34, dampingFraction: 0.84)
+
+        ZStack {
+            // Top overlays: Approval Banner and Voice HUD pill.
+            VStack(spacing: 8) {
+                if let banner = chromeStore.currentApprovalBanner {
+                    ApprovalBannerView(
+                        banner: banner,
+                        additionalQueuedCount: chromeStore.additionalApprovalCount,
+                        isLocked: appLock.isLocked,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onOpen: { dispatchApprovalDecision(.open) },
+                        onAllow: { dispatchApprovalDecision(.allow) },
+                        onDeny: { dispatchApprovalDecision(.deny) },
+                        onHideLocally: { chromeStore.dismissCurrentApprovalLocally() }
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if chromeStore.isVoiceHUDVisible {
+                    VoiceHUDView(
+                        voice: chromeStore.voice.voice,
+                        isLocked: appLock.isLocked,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onToggleMute: {
+                            guard let action = chromeStore.voice.actionForHUDToggleMute(
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onStop: {
+                            guard let action = chromeStore.voice.actionForHUDStop(
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        }
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .animation(springAnim, value: chromeStore.currentApprovalBanner)
+            .animation(springAnim, value: chromeStore.isVoiceHUDVisible)
+
+            // Bottom overlay: floating glass capsule dock (collapses on Chat/Terminal/Breakout/Keyboard).
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if chromeStore.dock.isVisible {
+                    NativeBottomDockView(
+                        state: chromeStore.dock,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onSelectTab: { tab in
+                            guard let action = chromeStore.dock.actionForTabTap(tab) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onQuickCapture: {
+                            guard let action = chromeStore.dock.actionForQuickCapture() else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onOpenServerSwitcher: {
+                            openServerSwitcherIfUnlocked()
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .animation(springAnim, value: chromeStore.dock.isVisible)
+
+            // iPad Breakout Live Status Pill (draggable, collapsible corner capsule).
+            if chromeStore.livePill.isVisible {
+                LiveStatusPillView(
+                    state: chromeStore.livePill,
+                    containerSize: shellBounds,
+                    isDarkSurface: isDarkSurfaceActive,
+                    onOpenAgents: {
+                        openAgentsFromLiveStatusPill(for: profile)
+                    },
+                    onToggleCollapsed: {
+                        withAnimation(springAnim) {
+                            chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
+                        }
+                    }
+                )
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Fallback edge `...` Server Switcher shown only while the bottom dock is collapsed.
+            if chromeStore.dock.shouldShowFloatingEdgeSwitcher {
+                FloatingShellMenuButton(
+                    containerSize: shellBounds,
+                    isDarkSurface: isDarkSurfaceActive
+                ) {
+                    openServerSwitcherIfUnlocked()
+                }
+            }
+        }
+        .animation(springAnim, value: chromeStore.livePill.isVisible)
+        .ignoresSafeArea(.keyboard)
+    }
+
+    private func dispatchApprovalDecision(_ decision: NativeApprovalBannerDecision) {
+        guard !appLock.isLocked,
+              let action = chromeStore.triggerApprovalDecision(decision) else {
+            return
+        }
+        chromeActionCommand = WebChromeActionCommand(payload: action)
+    }
+
+    private func openAgentsFromLiveStatusPill(for profile: ServerProfile) {
+        guard !appLock.isLocked,
+              let action = chromeStore.livePill.actionForTapOpenAgents() else {
+            return
+        }
+        if isMultiWindowSupported,
+           AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+           let targetURL = DeepLinkRouter.buildURL(
+               baseURLString: profile.urlString,
+               hashOrPath: chromeStore.livePill.agentsTargetHashRoute
+           ) {
+            let request = WindowLaunchRequest(
+                profileID: profile.id,
+                urlString: targetURL.absoluteString,
+                isBreakout: false
+            )
+            openWindow(id: WindowLaunchRequest.sceneID, value: request)
+            return
+        }
+        chromeActionCommand = WebChromeActionCommand(payload: action)
     }
 
     private func openNewWindow(for profile: ServerProfile) {

@@ -238,6 +238,7 @@ export class GeminiLiveController {
   /** Messages that must reach Gemini but arrived while reconnecting. */
   private outbox: unknown[] = [];
   private mutedUntilTurnEnd = false;
+  private micMuted = false;
   private releaseNativeAudio: (() => void) | null = null;
 
   constructor(private readonly opts: GeminiLiveControllerOptions) {
@@ -263,6 +264,17 @@ export class GeminiLiveController {
     return this.state;
   }
 
+  get isMuted(): boolean {
+    return this.micMuted;
+  }
+
+  setMuted(muted: boolean): void {
+    this.micMuted = Boolean(muted);
+    if (this.micMuted) {
+      this.opts.onLevel?.(0);
+    }
+  }
+
   async start(): Promise<void> {
     if (!GeminiLiveController.isSupported()) {
       throw new GeminiLiveError('Gemini Live needs a browser with microphone and Web Audio support.');
@@ -279,9 +291,11 @@ export class GeminiLiveController {
     }
     this.mic = new MicStream(
       (chunk) => {
-        if (this.socketLive) this.send(audioMessage(chunk));
+        if (this.socketLive && !this.micMuted) this.send(audioMessage(chunk));
       },
-      this.opts.onLevel,
+      (level) => {
+        this.opts.onLevel?.(this.micMuted ? 0 : level);
+      },
       this.opts.deviceId,
     );
     try {

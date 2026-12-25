@@ -107,6 +107,21 @@
   ]);
   const THEME_SURFACES = new Set(['light', 'dark', 'terminal']);
   const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  const NAV_ROUTE_KINDS = new Set([
+    'home',
+    'agents',
+    'notes',
+    'hub',
+    'chat',
+    'terminal',
+    'notes-breakout',
+    'ink-breakout',
+    'other',
+  ]);
+  const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
+  const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
+  const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   const capabilities = Object.freeze({
@@ -119,6 +134,7 @@
     documentScanner: Boolean(rawCaps.documentScanner),
     spotlight: Boolean(rawCaps.spotlight),
     haptics: Boolean(rawCaps.haptics),
+    nativeChrome: Boolean(rawCaps.nativeChrome),
   });
 
   const configuredServerId =
@@ -380,6 +396,101 @@
         type: 'setThemeSurface',
         surface: input.surface,
         backgroundHex: input.backgroundHex.toLowerCase(),
+      });
+    },
+    syncNavState: function syncNavState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (typeof input.routeKind !== 'string' || !NAV_ROUTE_KINDS.has(input.routeKind)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const pendingApprovals =
+        typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)
+          ? Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals)))
+          : 0;
+      const runningAgents =
+        typeof input.runningAgents === 'number' && Number.isFinite(input.runningAgents)
+          ? Math.max(0, Math.min(999, Math.trunc(input.runningAgents)))
+          : 0;
+      const payload = {
+        type: 'syncNavState',
+        routeKind: input.routeKind,
+        isHub: Boolean(input.isHub),
+        pendingApprovals,
+        runningAgents,
+        showDock: Boolean(input.showDock),
+      };
+      if (typeof input.activeTab === 'string' && DOCK_TABS.has(input.activeTab)) {
+        payload.activeTab = input.activeTab;
+      } else {
+        payload.activeTab = null;
+      }
+      post(payload);
+    },
+    showApprovalBanner: function showApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+      const url = typeof input.url === 'string' ? input.url.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId) || !OPAQUE_ID_RE.test(sessionId)) return;
+      if (typeof input.agentKind !== 'string' || !APPROVAL_AGENT_KINDS.has(input.agentKind)) return;
+      if (!url || url.length > 512) return;
+      const payload = {
+        type: 'showApprovalBanner',
+        approvalId,
+        sessionId,
+        agentKind: input.agentKind,
+        url,
+      };
+      if (typeof input.hostId === 'string') {
+        const trimmedHost = input.hostId.trim();
+        if (trimmedHost.length > 0) {
+          if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+          payload.hostId = trimmedHost;
+        }
+      }
+      post(payload);
+    },
+    dismissApprovalBanner: function dismissApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId)) return;
+      post({
+        type: 'dismissApprovalBanner',
+        approvalId,
+      });
+    },
+    syncVoiceState: function syncVoiceState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const active = Boolean(input.active);
+      const rawMode = typeof input.mode === 'string' && VOICE_MODES.has(input.mode) ? input.mode : null;
+      if (active && !rawMode) return;
+      const rawLevel =
+        typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0;
+      const level = Math.max(0, Math.min(1, rawLevel));
+      post({
+        type: 'syncVoiceState',
+        active,
+        mode: rawMode,
+        muted: Boolean(input.muted),
+        level,
       });
     },
   });

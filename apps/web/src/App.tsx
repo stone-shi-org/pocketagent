@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useCiDockSummary } from './agent/ci-dock.js';
 import {
   getActiveSessionTransport,
@@ -8,6 +8,19 @@ import {
   subscribeActiveSessionTransport,
 } from './agent/ios-navigation.js';
 import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
+import {
+  ApprovalBannerSyncTracker,
+  deriveNativeNavState,
+  fetchPendingApprovalBanners,
+  getLastNotesTarget,
+  getMountedPendingApprovals,
+  handleNativeVoiceChromeAction,
+  isViewingApprovalTarget,
+  rememberLastNotesTarget,
+  resetNativeChromeState,
+  resolveNativeChromeApprovalAction,
+  subscribeMountedPendingApprovals,
+} from './agent/native-chrome.js';
 import { resetSpotlightSyncState } from './agent/spotlight.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import {
@@ -15,6 +28,7 @@ import {
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
+  requestNotesQuickCapture,
 } from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
@@ -124,6 +138,16 @@ export function App(): JSX.Element {
     } else if (auth === 'anonymous') {
       resetLiveActivitySyncState();
       resetSpotlightSyncState();
+      resetNativeChromeState();
+      nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
+      nativeBridge.syncNavState({
+        routeKind: 'other',
+        isHub: false,
+        activeTab: null,
+        pendingApprovals: 0,
+        runningAgents: 0,
+        showDock: false,
+      });
       nativeBridge.setSwipeBackEnabled(false);
       nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
       nativeBridge.setAuthenticated(false);
@@ -230,9 +254,25 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     [onAnonymous],
   );
 
+  const bannerTrackerRef = useRef<ApprovalBannerSyncTracker | null>(null);
+  if (!bannerTrackerRef.current) {
+    bannerTrackerRef.current = new ApprovalBannerSyncTracker();
+  }
+
   const logout = useCallback(async () => {
     resetLiveActivitySyncState();
     resetSpotlightSyncState();
+    bannerTrackerRef.current?.reset(nativeBridge, true);
+    resetNativeChromeState();
+    nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
+    nativeBridge.syncNavState({
+      routeKind: 'other',
+      isHub: false,
+      activeTab: null,
+      pendingApprovals: 0,
+      runningAgents: 0,
+      showDock: false,
+    });
     nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
     nativeBridge.setAuthenticated(false);
     try {
@@ -288,16 +328,223 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
 
   // PA-252: Phone header LIVE pill + bottom sheet, backed by the same shared
   // poller (`useAgentSummary`) as the Hub dashboard and desktop mini panel.
-  // PA-255 / PA-263: Disabled in Notes breakout windows (no global LIVE pill/fleet poller).
+  // PA-255 / PA-263: Disabled in Notes breakout windows in regular browsers;
+  // PA-348 shares the ref-counted poller inside the native iOS/iPadOS shell to
+  // drive the bottom dock badge, floating approval banner, and iPad breakout pill.
+  const nativeChromeEnabled = isNativeApp();
   const phoneLiveEnabled = directory.ready && !desktop && !isBreakout;
   const phoneHubMode = directory.source === 'hub';
   const phoneSummary = useAgentSummary({
     source: phoneHubMode ? 'hub' : 'standalone',
-    enabled: phoneLiveEnabled,
+    enabled: directory.ready && (phoneLiveEnabled || nativeChromeEnabled),
     onApiError: handleApiError,
   });
   const phoneHostId = currentHostId(selection, hosts);
   const phoneEndpoint = useMemo(() => endpointFor(hosts, phoneHostId), [hosts, phoneHostId]);
+
+  // PA-348: Remember the last visited Notes vault so the native dock's Notes tab
+  // reopens it directly.
+  useEffect(() => {
+    if (
+      route.name === 'notes-vault' ||
+      route.name === 'notes-breakout' ||
+      route.name === 'ink-breakout'
+    ) {
+      rememberLastNotesTarget({
+        hostId: hashHostId,
+        vaultId: route.vaultId,
+        ...(route.notePath ? { notePath: route.notePath } : {}),
+      });
+    }
+  }, [route, hashHostId]);
+
+  // PA-348: Sync privacy-minimal nav state (closed enums & counts only) to native
+  // SwiftUI glass chrome (`NativeBottomDockView` & iPad `LiveStatusPillView`).
+  const nativeNavState = useMemo(
+    () =>
+      deriveNativeNavState({
+        route,
+        isHub: phoneHubMode,
+        activeSessionTransport,
+        pendingApprovals: phoneSummary.totals?.needYou ?? 0,
+        runningAgents: phoneSummary.totals?.running ?? 0,
+        pathname: currentPathname,
+      }),
+    [
+      route,
+      phoneHubMode,
+      activeSessionTransport,
+      phoneSummary.totals?.needYou,
+      phoneSummary.totals?.running,
+      currentPathname,
+    ],
+  );
+
+  useEffect(() => {
+    if (!nativeChromeEnabled || !directory.ready) return;
+    nativeBridge.syncNavState(nativeNavState);
+    const resyncOnForeground = (): void => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        nativeBridge.syncNavState(nativeNavState);
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', resyncOnForeground);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', resyncOnForeground);
+    }
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', resyncOnForeground);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', resyncOnForeground);
+      }
+    };
+  }, [nativeChromeEnabled, directory.ready, nativeNavState]);
+
+  // PA-348: Reconcile floating native approval banners for approvals arriving
+  // while viewing Notes, Ink, or another session (combining mounted background
+  // panes with lightweight host summary lookup when `needYou > 0`).
+  const [mountedApprovalsSeq, setMountedApprovalsSeq] = useState(0);
+  useEffect(() => {
+    if (!nativeChromeEnabled) return;
+    return subscribeMountedPendingApprovals(() => setMountedApprovalsSeq((n) => n + 1));
+  }, [nativeChromeEnabled]);
+
+  useEffect(() => {
+    if (!nativeChromeEnabled || !directory.ready) return;
+    let cancelled = false;
+    const tracker = bannerTrackerRef.current!;
+
+    const syncBanners = async (): Promise<void> => {
+      const merged = new Map<string, ReturnType<typeof getMountedPendingApprovals>[number]>();
+      for (const item of getMountedPendingApprovals()) {
+        merged.set(item.approvalId, item);
+      }
+      if ((phoneSummary.totals?.needYou ?? 0) > 0) {
+        const fetched = await fetchPendingApprovalBanners({
+          hosts,
+          hubData: phoneSummary.hubData,
+          standaloneData: phoneSummary.standaloneData,
+        });
+        for (const item of fetched) {
+          merged.set(item.approvalId, item);
+        }
+      }
+      if (cancelled) return;
+      const filtered = [...merged.values()].filter(
+        (banner) => !isViewingApprovalTarget(route, phoneHostId, banner),
+      );
+      tracker.reconcile(filtered, nativeBridge);
+    };
+
+    void syncBanners();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    nativeChromeEnabled,
+    directory.ready,
+    hosts,
+    phoneHostId,
+    phoneSummary.hubData,
+    phoneSummary.standaloneData,
+    phoneSummary.totals?.needYou,
+    phoneSummary.lastUpdatedAt,
+    route,
+    mountedApprovalsSeq,
+  ]);
+
+  // PA-348: Dispatch Native -> Web chrome actions (dock taps, quick capture,
+  // approval banner Open/Allow/Deny, Voice HUD & AirPods controls, iPad pill).
+  useEffect(() => {
+    if (!nativeChromeEnabled) return;
+    return nativeBridge.onNativeChromeAction((detail) => {
+      switch (detail.action) {
+        case 'dock-tab': {
+          if (detail.tab === 'home') {
+            navigate({ name: 'list' });
+          } else if (detail.tab === 'agents') {
+            if (phoneHubMode) navigate({ name: 'hub-agents' }, { hostId: null });
+            else navigate({ name: 'agents' });
+          } else if (detail.tab === 'hub') {
+            if (phoneHubMode) navigate({ name: 'hub' }, { hostId: null });
+          } else if (detail.tab === 'notes') {
+            const recent = getLastNotesTarget();
+            if (recent) {
+              navigate(
+                recent.notePath
+                  ? { name: 'notes-vault', vaultId: recent.vaultId, notePath: recent.notePath }
+                  : { name: 'notes-vault', vaultId: recent.vaultId },
+                { hostId: recent.hostId },
+              );
+              return;
+            }
+            void (async () => {
+              try {
+                const { vaults } = await clientFor(phoneEndpoint).listVaults();
+                const first = vaults[0];
+                if (first) {
+                  navigate({ name: 'notes-vault', vaultId: first.id });
+                  return;
+                }
+              } catch {
+                // Fall back to home if vault list is unavailable.
+              }
+              navigate({ name: 'list' });
+            })();
+          }
+          break;
+        }
+        case 'quick-capture': {
+          if (!desktop && route.name !== 'list') {
+            navigate({ name: 'list' });
+          }
+          requestNotesQuickCapture();
+          break;
+        }
+        case 'status-pill-open-agents': {
+          if (phoneHubMode) navigate({ name: 'hub-agents' }, { hostId: null });
+          else navigate({ name: 'agents' });
+          break;
+        }
+        case 'approval-open':
+        case 'approval-allow':
+        case 'approval-deny': {
+          if (detail.approvalId) {
+            bannerTrackerRef.current?.markActed(detail.approvalId);
+          }
+          void resolveNativeChromeApprovalAction(detail, {
+            hosts,
+            openTarget: (targetHostId, targetRoute) => nav.openOn(targetHostId, targetRoute),
+            refreshSummary: () => void phoneSummary.refresh(),
+            onApiError: handleApiError,
+          });
+          break;
+        }
+        case 'voice-toggle-mute':
+        case 'voice-mute':
+        case 'voice-unmute':
+        case 'voice-stop': {
+          handleNativeVoiceChromeAction(detail);
+          break;
+        }
+      }
+    });
+  }, [
+    nativeChromeEnabled,
+    desktop,
+    route.name,
+    phoneHubMode,
+    phoneEndpoint,
+    hosts,
+    nav,
+    navigate,
+    phoneSummary,
+    handleApiError,
+  ]);
   const phoneCiBuilds = useCiBuilds({
     endpoint: phoneEndpoint,
     enabled: phoneLiveEnabled && !phoneHubMode,
