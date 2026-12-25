@@ -1,5 +1,10 @@
 import type { Route } from '../hooks/useHashRoute.js';
 import { DESKTOP_QUERY } from '../hooks/useMediaQuery.js';
+import {
+  NATIVE_SURFACE_LIGHT,
+  NATIVE_SURFACE_TERMINAL,
+  type NativeThemeSurfacePayload,
+} from '../native-bridge.js';
 import { getLayoutModePref, resolveIsDesktop } from './layout-mode-pref.js';
 
 export type NavTransitionDirection = 'push' | 'pop' | null;
@@ -113,6 +118,25 @@ export function resolveEffectiveSwipeBackEnabled(
     return activeSessionTransport === 'structured';
   }
   return false;
+}
+
+/**
+ * PA-346: Resolves the native iOS/iPadOS surface palette & status bar theme for
+ * the current view. Single-column `TerminalPage` (`transport === 'terminal'`)
+ * uses the dark terminal surface (`#0b0e13`); desktop/iPad split-pane layouts,
+ * `/code/`, Chat, Notes, Settings, and home views stay on the light surface.
+ */
+export function resolveNativeThemeSurface(
+  route: Route,
+  activeSessionTransport: ActiveSessionTransport,
+  opts?: { desktop?: boolean; pathname?: string },
+): NativeThemeSurfacePayload {
+  if (opts?.pathname?.startsWith('/code')) return NATIVE_SURFACE_LIGHT;
+  if (opts?.desktop) return NATIVE_SURFACE_LIGHT;
+  if (route.name === 'terminal' && activeSessionTransport === 'terminal') {
+    return NATIVE_SURFACE_TERMINAL;
+  }
+  return NATIVE_SURFACE_LIGHT;
 }
 
 /**

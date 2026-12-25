@@ -12,6 +12,7 @@ struct PocketAgentApp: App {
     @StateObject private var appLock = AppLockManager()
 
     init() {
+        WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
     }
 

@@ -829,10 +829,29 @@ describe('native-bridge (PA-335)', () => {
     iphone.sandboxWin.__pocketAgentNative?.haptic?.('unknown' as NativeHapticStyle);
     iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(true);
     iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(false);
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'terminal',
+      backgroundHex: '#0B0E13',
+    });
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'light',
+      backgroundHex: '#ffffff',
+    });
+    // Invalid surfaces / hex formats are ignored silently in BridgeScript.js.
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'terminal',
+      backgroundHex: '#fff',
+    });
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'neon' as 'light',
+      backgroundHex: '#0b0e13',
+    });
     expect(iphone.posted).toEqual([
       { type: 'haptic', style: 'medium' },
       { type: 'setSwipeBackEnabled', enabled: true },
       { type: 'setSwipeBackEnabled', enabled: false },
+      { type: 'setThemeSurface', surface: 'terminal', backgroundHex: '#0b0e13' },
+      { type: 'setThemeSurface', surface: 'light', backgroundHex: '#ffffff' },
     ]);
 
     // 2) iPad on allowed origin -> both `ios-native` and `ios-native-ipad`.
@@ -903,5 +922,36 @@ describe('native-bridge (PA-335)', () => {
     expect(dockedRule?.[1]).toBeTruthy();
     expect(dockedRule![1]).toContain('backdrop-filter: none');
     expect(dockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--ios-glass-blur\))/);
+  });
+
+  it('forwards setThemeSurface only with valid surfaces & #RRGGBB hex and stays a strict no-op in regular browsers (PA-346)', () => {
+    // No native bridge installed -> strict no-op without throwing.
+    (globalThis as unknown as { window: unknown }).window = undefined;
+    expect(() =>
+      nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0b0e13' }),
+    ).not.toThrow();
+
+    const surfaceSpy = vi.fn();
+    const { bridge } = makeMockBridge();
+    bridge.setThemeSurface = surfaceSpy;
+    const { win } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0B0E13' });
+    nativeBridge.setThemeSurface({ surface: 'light', backgroundHex: '#FFFFFF' });
+    nativeBridge.setThemeSurface({ surface: 'dark', backgroundHex: '#12161f' });
+    expect(surfaceSpy.mock.calls).toEqual([
+      [{ surface: 'terminal', backgroundHex: '#0b0e13' }],
+      [{ surface: 'light', backgroundHex: '#ffffff' }],
+      [{ surface: 'dark', backgroundHex: '#12161f' }],
+    ]);
+
+    surfaceSpy.mockClear();
+    // Invalid surface or hex values are dropped before hitting the native bridge.
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#fff' });
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0b0e13ff' });
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: 'rgb(0,0,0)' });
+    nativeBridge.setThemeSurface({ surface: 'invalid' as 'light', backgroundHex: '#ffffff' });
+    expect(surfaceSpy).not.toHaveBeenCalled();
   });
 });

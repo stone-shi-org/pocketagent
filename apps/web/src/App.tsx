@@ -3,13 +3,19 @@ import { useCiDockSummary } from './agent/ci-dock.js';
 import {
   getActiveSessionTransport,
   resolveEffectiveSwipeBackEnabled,
+  resolveNativeThemeSurface,
   resolveSwipeBackRoute,
   subscribeActiveSessionTransport,
 } from './agent/ios-navigation.js';
 import { resetLiveActivitySyncState, useCiBuildsLiveActivity } from './agent/live-activity.js';
 import { resetSpotlightSyncState } from './agent/spotlight.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
-import { installNativeBridgeHandlers, isNativeApp, nativeBridge } from './native-bridge.js';
+import {
+  NATIVE_SURFACE_LIGHT,
+  installNativeBridgeHandlers,
+  isNativeApp,
+  nativeBridge,
+} from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -119,7 +125,10 @@ export function App(): JSX.Element {
       resetLiveActivitySyncState();
       resetSpotlightSyncState();
       nativeBridge.setSwipeBackEnabled(false);
+      nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
       nativeBridge.setAuthenticated(false);
+    } else {
+      nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
     }
   }, [auth]);
 
@@ -166,14 +175,20 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     activeSessionTransport,
     currentPathname,
   );
+  const nativeThemeSurface = resolveNativeThemeSurface(route, activeSessionTransport, {
+    desktop,
+    pathname: currentPathname,
+  });
 
   useEffect(() => {
     if (!isNativeApp()) return;
     nativeBridge.setSwipeBackEnabled(swipeBackEnabled);
+    nativeBridge.setThemeSurface(nativeThemeSurface);
 
     const resyncOnForeground = (): void => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         nativeBridge.setSwipeBackEnabled(swipeBackEnabled);
+        nativeBridge.setThemeSurface(nativeThemeSurface);
       }
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -190,7 +205,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         window.removeEventListener('focus', resyncOnForeground);
       }
     };
-  }, [swipeBackEnabled]);
+  }, [swipeBackEnabled, nativeThemeSurface]);
 
   useEffect(() => {
     if (!isNativeApp()) return;
@@ -218,6 +233,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const logout = useCallback(async () => {
     resetLiveActivitySyncState();
     resetSpotlightSyncState();
+    nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
     nativeBridge.setAuthenticated(false);
     try {
       await api.logout();

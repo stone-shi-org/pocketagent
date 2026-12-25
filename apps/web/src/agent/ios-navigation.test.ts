@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Route } from '../hooks/useHashRoute.js';
+import { NATIVE_SURFACE_LIGHT, NATIVE_SURFACE_TERMINAL } from '../native-bridge.js';
 import {
   canRunIosViewTransition,
   clearActiveSessionTransport,
@@ -9,6 +10,7 @@ import {
   reportActiveSessionTransport,
   resetActiveSessionTransport,
   resolveEffectiveSwipeBackEnabled,
+  resolveNativeThemeSurface,
   resolveSwipeBackRoute,
   runIosViewTransition,
 } from './ios-navigation.js';
@@ -239,5 +241,35 @@ describe('ios-navigation (PA-347 View Transitions & smart edge-swipe back)', () 
 
     clearActiveSessionTransport('s1');
     expect(getActiveSessionTransport('s1')).toBeNull();
+  });
+
+  it('resolves dark terminal surface only on single-column xterm TerminalPage and light everywhere else (PA-346)', () => {
+    const sessionRoute: Route = { name: 'terminal', sessionId: 's1' };
+    expect(resolveNativeThemeSurface(sessionRoute, 'terminal', { desktop: false, pathname: '/' })).toEqual(
+      NATIVE_SURFACE_TERMINAL,
+    );
+    // Structured chat sessions, unresolved sessions, desktop split-pane, and /code/ stay light.
+    expect(resolveNativeThemeSurface(sessionRoute, 'structured', { desktop: false, pathname: '/' })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    expect(resolveNativeThemeSurface(sessionRoute, null, { desktop: false, pathname: '/' })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    expect(resolveNativeThemeSurface(sessionRoute, 'terminal', { desktop: true, pathname: '/' })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    expect(resolveNativeThemeSurface(sessionRoute, 'terminal', { desktop: false, pathname: '/code/' })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    // Chat, Notes, Settings, and home stay light.
+    expect(resolveNativeThemeSurface({ name: 'list' }, 'terminal', { desktop: false })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    expect(resolveNativeThemeSurface({ name: 'notes-vault', vaultId: 'v1' }, 'terminal', { desktop: false })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
+    expect(resolveNativeThemeSurface({ name: 'chat', conversationId: 'c1' }, null, { desktop: false })).toEqual(
+      NATIVE_SURFACE_LIGHT,
+    );
   });
 });

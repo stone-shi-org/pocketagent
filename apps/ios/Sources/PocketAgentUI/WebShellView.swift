@@ -11,6 +11,7 @@ import SwiftUI
 /// `window.visualViewport` cleanly to match `useVisualViewportBox` and
 /// `MobileKeyBar` without double-shrinking the view frame.
 public struct WebShellView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let profile: ServerProfile
     public let initialURL: URL?
     @ObservedObject public var shellState: WebShellState
@@ -55,23 +56,40 @@ public struct WebShellView: View {
         self.onRequestNewWindow = onRequestNewWindow
     }
 
+    private var shouldShowLaunchSkeleton: Bool {
+        !isLocked && shellState.loadError == nil && !shellState.hasFinishedInitialPaint
+    }
+
     public var body: some View {
-        WebViewRepresentable(
-            profile: profile,
-            initialURL: initialURL,
-            shellState: shellState,
-            reloadToken: reloadToken,
-            flushCookiesToken: flushCookiesToken,
-            navigationCommand: navigationCommand,
-            hardwareKeyCommand: hardwareKeyCommand,
-            isLocked: isLocked,
-            isLockedProvider: isLockedProvider,
-            onDidFinishLoad: onDidFinishLoad,
-            onOpenServerSwitcher: onOpenServerSwitcher,
-            onOpenWindow: onOpenWindow,
-            onRequestNewWindow: onRequestNewWindow
-        )
-        .ignoresSafeArea(.keyboard)
+        ZStack {
+            WebViewRepresentable(
+                profile: profile,
+                initialURL: initialURL,
+                shellState: shellState,
+                reloadToken: reloadToken,
+                flushCookiesToken: flushCookiesToken,
+                navigationCommand: navigationCommand,
+                hardwareKeyCommand: hardwareKeyCommand,
+                isLocked: isLocked,
+                isLockedProvider: isLockedProvider,
+                onDidFinishLoad: onDidFinishLoad,
+                onOpenServerSwitcher: onOpenServerSwitcher,
+                onOpenWindow: onOpenWindow,
+                onRequestNewWindow: onRequestNewWindow
+            )
+            .ignoresSafeArea(.keyboard)
+
+            if !isLocked && shellState.loadError == nil {
+                LaunchSkeletonView()
+                    .opacity(shouldShowLaunchSkeleton ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(!shouldShowLaunchSkeleton)
+                    .animation(
+                        reduceMotion ? nil : .easeOut(duration: 0.22),
+                        value: shouldShowLaunchSkeleton
+                    )
+            }
+        }
     }
 }
 

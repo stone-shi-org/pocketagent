@@ -17,6 +17,7 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
         return true
     }

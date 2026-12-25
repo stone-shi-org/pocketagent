@@ -9,6 +9,7 @@ import UIKit
 public struct RootShellView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ObservedObject private var store: ServerStore
     @ObservedObject private var appLock: AppLockManager
@@ -55,6 +56,20 @@ public struct RootShellView: View {
         UIDevice.current.userInterfaceIdiom == .pad && UIApplication.shared.supportsMultipleScenes
     }
 
+    private var isDarkSurfaceActive: Bool {
+        activeProfile != nil
+            && !appLock.isLocked
+            && shellState.loadError == nil
+            && shellState.themeSurface.prefersLightStatusBarContent
+    }
+
+    private var activeSurfaceColor: Color {
+        guard activeProfile != nil, !appLock.isLocked, shellState.loadError == nil else {
+            return PocketTheme.background
+        }
+        return Color(themeSurface: shellState.themeSurface)
+    }
+
     private var switcherPresentedBinding: Binding<Bool> {
         Binding(
             get: { showingSwitcher && !appLock.isLocked },
@@ -71,7 +86,9 @@ public struct RootShellView: View {
 
     public var body: some View {
         ZStack {
-            PocketTheme.background.ignoresSafeArea()
+            activeSurfaceColor
+                .ignoresSafeArea()
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: shellState.themeSurface)
 
             if let activeProfile {
                 ZStack(alignment: .top) {
@@ -131,8 +148,12 @@ public struct RootShellView: View {
                             }
                         )
                         .transition(.opacity)
+                        .preferredColorScheme(.light)
                     } else if !appLock.isLocked {
-                        FloatingShellMenuButton(containerSize: shellBounds) {
+                        FloatingShellMenuButton(
+                            containerSize: shellBounds,
+                            isDarkSurface: isDarkSurfaceActive
+                        ) {
                             openServerSwitcherIfUnlocked()
                         }
                     }
@@ -155,6 +176,7 @@ public struct RootShellView: View {
                         shellState.loadError = nil
                     }
                 )
+                .preferredColorScheme(.light)
             }
 
             // Synchronous fallback while `SceneLockWindowHost` waits for its
@@ -163,6 +185,7 @@ public struct RootShellView: View {
             if appLock.isLocked && !hasLockWindow {
                 LockScreenView(appLock: appLock)
                     .transition(.opacity)
+                    .preferredColorScheme(.light)
             }
         }
         .background(
@@ -172,7 +195,7 @@ public struct RootShellView: View {
                 onWindowOverlayChanged: { hasLockWindow = $0 }
             )
         )
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isDarkSurfaceActive ? .dark : .light)
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
             if AppLockPolicy.shouldPromotePendingSheet(
                 isLocked: appLock.isLocked,
@@ -212,6 +235,7 @@ public struct RootShellView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(PocketTheme.elevated)
+            .preferredColorScheme(.light)
             .onAppear {
                 appLock.refreshAvailability()
             }
@@ -230,6 +254,7 @@ public struct RootShellView: View {
                     onboardingSheetMode = nil
                 }
             )
+            .preferredColorScheme(.light)
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -589,6 +614,7 @@ public struct RootShellView: View {
 /// `WKWebView` (container bounds are measured from the background instead).
 private struct FloatingShellMenuButton: View {
     let containerSize: CGSize
+    let isDarkSurface: Bool
     let action: () -> Void
 
     @State private var normalizedY: CGFloat = 0.72
@@ -619,12 +645,17 @@ private struct FloatingShellMenuButton: View {
         Button(action: action) {
             Image(systemName: "ellipsis")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(PocketTheme.text.opacity(0.72))
+                .foregroundStyle(isDarkSurface ? Color.white.opacity(0.86) : PocketTheme.text.opacity(0.72))
                 .frame(width: buttonSize, height: buttonSize)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(
                     Circle()
-                        .stroke(PocketTheme.borderStrong.opacity(0.85), lineWidth: 0.75)
+                        .stroke(
+                            isDarkSurface
+                                ? Color.white.opacity(0.24)
+                                : PocketTheme.borderStrong.opacity(0.85),
+                            lineWidth: 0.75
+                        )
                 )
                 .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
         }

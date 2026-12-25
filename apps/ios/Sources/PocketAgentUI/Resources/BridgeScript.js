@@ -105,6 +105,8 @@
     'warning',
     'error',
   ]);
+  const THEME_SURFACES = new Set(['light', 'dark', 'terminal']);
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
   const capabilities = Object.freeze({
@@ -364,6 +366,21 @@
         return;
       }
       post({ type: 'setSwipeBackEnabled', enabled: Boolean(enabled) });
+    },
+    setThemeSurface: function setThemeSurface(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.surface !== 'string' || !THEME_SURFACES.has(input.surface)) return;
+      if (typeof input.backgroundHex !== 'string' || !HEX_COLOR_RE.test(input.backgroundHex)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({
+        type: 'setThemeSurface',
+        surface: input.surface,
+        backgroundHex: input.backgroundHex.toLowerCase(),
+      });
     },
   });
 

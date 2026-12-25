@@ -601,4 +601,93 @@ final class BridgeMessageTests: XCTestCase {
             XCTAssertEqual(error as? BridgeMessageError, .unauthorizedOrigin)
         }
     }
+
+    func testSetThemeSurfaceDecodingHexValidationAllowlistAndAppLockPolicy() throws {
+        // Valid surfaces and canonical lowercase `#rrggbb` normalization.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#FFFFFF"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setThemeSurface(ThemeSurfacePayload.defaultLight)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0B0E13"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setThemeSurface(ThemeSurfacePayload.defaultTerminal)
+        )
+        let darkDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: ##"{"type":"setThemeSurface","surface":"dark","backgroundHex":"#1a2b3c"}"##,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            darkDecoded,
+            .setThemeSurface(ThemeSurfacePayload(
+                surface: .dark,
+                backgroundHex: "#1a2b3c",
+                rgb: ThemeSurfaceRGB(red: 0x1A, green: 0x2B, blue: 0x3C)
+            ))
+        )
+
+        // Status bar content polarity: light surface -> dark content, dark/terminal -> light content.
+        XCTAssertFalse(ThemeSurfacePayload.defaultLight.prefersLightStatusBarContent)
+        XCTAssertTrue(ThemeSurfacePayload.defaultTerminal.prefersLightStatusBarContent)
+
+        // AppLockPolicy allows `setThemeSurface` as non-UI visual sync while locked.
+        XCTAssertEqual(
+            AppLockPolicy.evaluate(bridgeMessage: .setThemeSurface(.defaultTerminal), isLocked: true),
+            .allow
+        )
+        XCTAssertEqual(
+            AppLockPolicy.evaluate(bridgeMessage: .setThemeSurface(.defaultLight), isLocked: false),
+            .allow
+        )
+
+        // Rejects invalid surfaces, malformed hex strings, wrong types, and extra keys.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (##"{"type":"setThemeSurface"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"sepia","backgroundHex":"#ffffff"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"TERMINAL","backgroundHex":"#0b0e13"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"light"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#fff"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#ffffff00"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"ffffff"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#gggggg"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":" #ffffff "}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"rgb(0,0,0)"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":123456}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0b0e13","extra":true}"##, .disallowedField("extra")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Subframe and cross-origin `setThemeSurface` messages are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0b0e13"}"##,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+    }
 }

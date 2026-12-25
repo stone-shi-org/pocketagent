@@ -167,6 +167,26 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     haptic dispatching `pocketagent:navigate` `action: 'back'`) via `setSwipeBackEnabled(enabled)` — enabled on safe
     detail routes (Chat, Agent detail, Settings, Providers, Cron/Webhook editor, Search), strictly disabled on Notes
     vaults, Ink notebooks/breakouts, `xterm.js` terminals, `/code/`, home screens, and while App Lock is active.
+- **Immutable static asset caching, HTTP compression, persistent `URLCache`, asset prefetch & launch crossfade (PA-346, `FreeDev` + `PaidRelease`):**
+  - `packages/node-kit/src/static-caching.ts` shares the `@fastify/static` `setHeaders` policy (`cacheControl: false`;
+    `/assets/*` → `public, max-age=31536000, immutable`; `/fonts/*`, `/excalidraw-assets/*`, `/pdfjs-assets/*`,
+    `/icon-packs/*` → `public, max-age=604800`; `/`, `/index.html`, `/sw.js`, `/api/*`, `/h/*`, `/code/*` → `no-store`)
+    and `@fastify/compress` configuration (Brotli quality 4 + Gzip, 1 KB threshold, `globalDecompression: false`,
+    explicitly bypassing SSE streams, WebSockets, `/code/*`, `/h/*`, `/mcp`, and already-compressed binaries such as
+    images, PDFs, and `.woff2`) across both `apps/server` and `apps/hub`.
+  - `WebCacheManager.configureSharedCache()` installs a persistent 16 MiB memory / 100 MiB disk `URLCache.shared` at
+    app launch without moving `WKWebView` onto a custom `WKURLSchemeHandler` URL (preserving `HttpOnly` cookies,
+    WebAuthn, relative `/api/` & `/code/` routing, and `OriginGuard`). After `index.html` loads on the configured
+    origin, `AssetPrefetcher` (Foundation-only in `PocketAgentCore`) + `WebCacheManager` warm same-origin `/assets/*`
+    and `/fonts/*` tags over a cookie-free, redirect-blocking `URLSession`, rejecting `/api/*` and cross-origin URLs.
+    Deleting a server evicts its cached assets, and `ServerSwitcherView` exposes **Clear Web Cache** (evicting
+    `URLCache.shared` and WebKit disk/memory/fetch caches while preserving `HttpOnly` login cookies).
+  - `LaunchSkeletonView` renders generic PocketAgent-palette placeholder chrome (never stale session or terminal text,
+    hidden whenever App Lock is active or an error banner shows) and crossfades smoothly into `WKWebView` after the
+    first paint frame. `setThemeSurface({ surface: 'light' | 'dark' | 'terminal', backgroundHex: '#rrggbb' })` (strict
+    key allowlist and `#RRGGBB` hex validation, allowed while locked as non-UI visual sync) updates
+    `WKWebView.underPageBackgroundColor`, `scrollView.backgroundColor`, container/safe-area backgrounds, and
+    `preferredStatusBarStyle` when entering single-column dark `TerminalPage` (`#0b0e13`) vs light Chat/Notes.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -182,7 +202,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   type: UI/capture/index messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
   `syncSpotlightItems`, `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are
   denied, while non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
-  `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap
+  `setThemeSurface`, `setAudioActive(false)`, `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap
   routing remains deferred until unlock via `PendingIntentRouter`).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers

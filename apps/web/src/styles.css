@@ -39290,3 +39290,42 @@ html.ios-native[data-ios-nav-direction='pop']::view-transition-new(root) {
     animation: none;
   }
 }
+
+/* ---- PA-346: Seamless dark surface chrome for full-screen native TerminalPage ---- */
+/* Only targets single-column full-viewport `.terminal-page` directly under `#root`
+   (never `.desktop-shell` split-pane tabs), matching the native `#0b0e13` status bar
+   and safe areas set via `setThemeSurface`. Always pairs `--console` with `--console-text`. */
+html.ios-native #root > .terminal-page {
+  background: var(--console);
+  color: var(--console-text);
+}
+
+html.ios-native #root > .terminal-page > .topbar {
+  background: var(--console);
+  color: var(--console-text);
+  border-bottom-color: rgb(255 255 255 / 12%);
+}
+
+html.ios-native #root > .terminal-page > .topbar .title > span,
+html.ios-native #root > .terminal-page > .topbar .topbar-subtitle {
+  color: rgb(230 237 243 / 72%);
+}
+
+html.ios-native #root > .terminal-page > .topbar .round-btn,
+html.ios-native #root > .terminal-page > .topbar .icon-btn:not(.danger) {
+  color: var(--console-text);
+  border-color: rgb(255 255 255 / 18%);
+  background: rgb(255 255 255 / 8%);
+}
+
+html.ios-native #root > .terminal-page > .keybar {
+  background: var(--console);
+  color: var(--console-text);
+  border-top-color: rgb(255 255 255 / 12%);
+}
+
+html.ios-native #root > .terminal-page > .keybar button:not(.active) {
+  background: rgb(255 255 255 / 10%);
+  border-color: rgb(255 255 255 / 16%);
+  color: var(--console-text);
+}

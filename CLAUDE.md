@@ -132,6 +132,18 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   hops with `document.startViewTransition` (`ios-native` only), while `PocketWebViewController` keeps
   `allowsBackForwardNavigationGestures = false` and runs a left-edge `UIScreenEdgePanGestureRecognizer` controlled by
   `setSwipeBackEnabled(enabled)` (denied while locked, strictly disabled on Notes/Ink/xterm terminals/`/code/`).
+- Immutable static asset caching, HTTP compression, persistent `URLCache`, asset prefetch & launch crossfade (PA-346,
+  `FreeDev` + `PaidRelease`): `packages/node-kit/src/static-caching.ts` wires `@fastify/static` (`cacheControl: false`,
+  `setHeaders`: `/assets/*` → `public, max-age=31536000, immutable`; `/fonts/*`, `/excalidraw-assets/*`,
+  `/pdfjs-assets/*`, `/icon-packs/*` → `public, max-age=604800`; `/`, `/index.html`, `/sw.js`, `/api/*`, `/h/*`,
+  `/code/*` → `no-store`) and `@fastify/compress` (Brotli + Gzip, 1 KB threshold, `globalDecompression: false`,
+  explicitly bypassing SSE streams, WebSockets, `/code/*`, `/h/*`, `/mcp`, and already-compressed binaries) on both
+  `apps/server` and `apps/hub`. `apps/ios` installs a 16 MB memory / 100 MB disk `URLCache.shared` at launch, warms
+  same-origin `/assets/*` and `/fonts/*` via cookie-free `AssetPrefetcher` / `WebCacheManager` (evicted on server
+  delete or **Clear Web Cache** in `ServerSwitcherView`), crossfades a generic `LaunchSkeletonView` (never displaying
+  session/terminal text while App Lock is active) into `WKWebView` on first paint, and syncs under-page/safe-area
+  backgrounds & status bar polarity via `setThemeSurface({ surface, backgroundHex })` (allowed while locked in
+  `AppLockPolicy`, strict `#RRGGBB` + key allowlist, `#0b0e13` on single-column `TerminalPage`, no-op in browsers).
 
 ## Architecture
 

@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import PocketAgentCore
 import SwiftUI
 
 /// Light-only visual tokens mirroring `apps/web/src/styles.css`.
@@ -14,6 +15,16 @@ public enum PocketTheme {
     public static let warn = Color(red: 0xB2 / 255.0, green: 0x6A / 255.0, blue: 0x00 / 255.0)
     public static let danger = Color(red: 0xE0 / 255.0, green: 0x2D / 255.0, blue: 0x23 / 255.0)
     public static let ink = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+}
+
+public extension Color {
+    init(themeSurface: ThemeSurfacePayload) {
+        self.init(
+            red: themeSurface.rgb.redUnit,
+            green: themeSurface.rgb.greenUnit,
+            blue: themeSurface.rgb.blueUnit
+        )
+    }
 }
 
 /// Shell prompt (`>_`) icon matching `apps/web/public/favicon.svg` and `AppIcon.png`.

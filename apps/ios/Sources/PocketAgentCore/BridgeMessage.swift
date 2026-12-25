@@ -133,6 +133,7 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case syncSpotlightItems
     case haptic
     case setSwipeBackEnabled
+    case setThemeSurface
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -150,6 +151,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case syncSpotlightItems(SpotlightSyncRequest)
     case haptic(NativeHapticStyle)
     case setSwipeBackEnabled(Bool)
+    case setThemeSurface(ThemeSurfacePayload)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -166,6 +168,7 @@ public enum BridgeMessage: Equatable, Sendable {
         case .syncSpotlightItems: return .syncSpotlightItems
         case .haptic: return .haptic
         case .setSwipeBackEnabled: return .setSwipeBackEnabled
+        case .setThemeSurface: return .setThemeSurface
         }
     }
 }
@@ -603,6 +606,19 @@ public enum BridgeMessageDecoder {
             )
             return .setSwipeBackEnabled(payload.enabled)
 
+        case .setThemeSurface:
+            try validateAllowedTopLevelKeys(data: data, allowed: ThemeSurfaceValidator.allowedTopLevelKeys)
+            let payload: SetThemeSurfaceEnvelope = try decodeTyped(
+                SetThemeSurfaceEnvelope.self,
+                from: data,
+                fallbackField: "surface"
+            )
+            let validated = try ThemeSurfaceValidator.validate(
+                surfaceRaw: payload.surface,
+                backgroundHexRaw: payload.backgroundHex
+            )
+            return .setThemeSurface(validated)
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -786,4 +802,9 @@ private struct HapticEnvelope: Decodable {
 
 private struct SetSwipeBackEnabledEnvelope: Decodable {
     let enabled: Bool
+}
+
+private struct SetThemeSurfaceEnvelope: Decodable {
+    let surface: String
+    let backgroundHex: String
 }

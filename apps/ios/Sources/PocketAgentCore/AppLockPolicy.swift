@@ -170,7 +170,8 @@ public enum AppLockPolicy {
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
-             .endLiveActivity:
+             .endLiveActivity,
+             .setThemeSurface:
             return .allow
         case .openWindow,
              .openServerSwitcher,

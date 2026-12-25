@@ -28,6 +28,32 @@ const VALID_HAPTIC_STYLES: ReadonlySet<string> = new Set<NativeHapticStyle>([
   'error',
 ]);
 
+export type NativeThemeSurfaceKind = 'light' | 'dark' | 'terminal';
+
+export interface NativeThemeSurfacePayload {
+  readonly surface: NativeThemeSurfaceKind;
+  readonly backgroundHex: string;
+}
+
+const VALID_THEME_SURFACES: ReadonlySet<string> = new Set<NativeThemeSurfaceKind>([
+  'light',
+  'dark',
+  'terminal',
+]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+/** Mirrors `styles.css` `--bg` for native UIKit safe-area/under-page sync (PA-346). */
+export const NATIVE_SURFACE_LIGHT: NativeThemeSurfacePayload = Object.freeze({
+  surface: 'light',
+  backgroundHex: '#ffffff',
+});
+
+/** Mirrors `styles.css` `--console` for full-screen `TerminalPage` sync (PA-346). */
+export const NATIVE_SURFACE_TERMINAL: NativeThemeSurfacePayload = Object.freeze({
+  surface: 'terminal',
+  backgroundHex: '#0b0e13',
+});
+
 export interface NativeCapabilities {
   readonly localNotify: boolean;
   readonly apns: boolean;
@@ -293,6 +319,8 @@ export interface PocketAgentNativeBridge {
   haptic?(style: NativeHapticStyle): void;
   /** PA-347: Enable/disable the native left-edge swipe-back recognizer per route. */
   setSwipeBackEnabled?(enabled: boolean): void;
+  /** PA-346: Sync native under-page/safe-area background and status bar style. */
+  setThemeSurface?(payload: NativeThemeSurfacePayload): void;
 }
 
 declare global {
@@ -513,6 +541,21 @@ export const nativeBridge = {
     const bridge = getNativeBridge();
     if (!bridge || typeof bridge.setSwipeBackEnabled !== 'function') return;
     safeCall(() => bridge.setSwipeBackEnabled?.(Boolean(enabled)));
+  },
+
+  setThemeSurface(payload: NativeThemeSurfacePayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setThemeSurface !== 'function') return;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.surface !== 'string' || !VALID_THEME_SURFACES.has(payload.surface)) return;
+    if (typeof payload.backgroundHex !== 'string' || !HEX_COLOR_RE.test(payload.backgroundHex)) {
+      return;
+    }
+    const normalized: NativeThemeSurfacePayload = {
+      surface: payload.surface,
+      backgroundHex: payload.backgroundHex.toLowerCase(),
+    };
+    safeCall(() => bridge.setThemeSurface?.(normalized));
   },
 
   onNativeKey(

@@ -13,6 +13,8 @@ public final class WebShellState: ObservableObject {
     @Published public var currentURL: URL?
     @Published public var loadError: HealthProbeFailure?
     @Published public var hasLoadedOnce = false
+    @Published public var hasFinishedInitialPaint = false
+    @Published public var themeSurface: ThemeSurfacePayload = .defaultLight
 
     public init() {}
 }
@@ -177,6 +179,9 @@ public final class PocketWebViewController: UIViewController {
     private var swipeBackDidTriggerThresholdHaptic = false
     private var swipeBackGestureRecognizer: UIScreenEdgePanGestureRecognizer?
     private lazy var swipeBackIndicator = SwipeBackEdgeIndicatorView()
+    private var currentThemeSurface: ThemeSurfacePayload = .defaultLight
+    private var initialPaintRevealTask: Task<Void, Never>?
+    private var lastPrefetchedSignature: String?
 
     public var currentOriginGuard: OriginGuard? {
         originGuard
@@ -243,6 +248,10 @@ public final class PocketWebViewController: UIViewController {
         !isCurrentlyLocked
     }
 
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        currentThemeSurface.prefersLightStatusBarContent ? .lightContent : .darkContent
+    }
+
     public override var keyCommands: [UIKeyCommand]? {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad && !isPresentedAsSheet
         return hardwareKeyRouter.keyCommands(
@@ -283,6 +292,9 @@ public final class PocketWebViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
 
+        // Pin WebKit's form controls and CSS color-scheme to PocketAgent's light
+        // palette even when the hosting scene flips status bar style for dark terminals.
+        overrideUserInterfaceStyle = .light
         view.backgroundColor = .white
 
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -291,8 +303,10 @@ public final class PocketWebViewController: UIViewController {
         webView.allowsBackForwardNavigationGestures = false
         webView.isOpaque = true
         webView.backgroundColor = .white
+        webView.underPageBackgroundColor = .white
         webView.scrollView.backgroundColor = .white
         webView.scrollView.bounces = false
+        applyThemeSurface(currentThemeSurface)
         // Let the web app (`viewport-fit=cover` + `env(safe-area-inset-*)`) manage
         // safe areas directly without double-insetting content.
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -335,6 +349,8 @@ public final class PocketWebViewController: UIViewController {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        initialPaintRevealTask?.cancel()
+        initialPaintRevealTask = nil
         swipeBackEnabled = false
         cancelActiveSwipeBackGesture()
         updateSwipeBackRecognizerState()
@@ -362,6 +378,9 @@ public final class PocketWebViewController: UIViewController {
     }
 
     public func load(profile: ServerProfile, initialURL: URL? = nil) {
+        initialPaintRevealTask?.cancel()
+        initialPaintRevealTask = nil
+        lastPrefetchedSignature = nil
         swipeBackEnabled = false
         cancelActiveSwipeBackGesture()
         updateSwipeBackRecognizerState()
@@ -369,6 +388,7 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveDocumentScanner(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         webView.suppressInputAssistant = false
+        applyThemeSurface(.defaultLight)
 
         activeProfile = profile
         activeProfileID = profile.id
@@ -376,6 +396,7 @@ public final class PocketWebViewController: UIViewController {
         originGuard = OriginGuard(allowedURLString: profile.urlString)
         shellState.loadError = nil
         shellState.hasLoadedOnce = false
+        shellState.hasFinishedInitialPaint = false
         consecutiveTerminations = 0
 
         installBridgeUserScript()
@@ -605,6 +626,97 @@ public final class PocketWebViewController: UIViewController {
 
         case .setSwipeBackEnabled(let enabled):
             setSwipeBackEnabled(enabled)
+
+        case .setThemeSurface(let payload):
+            applyThemeSurface(payload)
+            if !shellState.hasFinishedInitialPaint {
+                revealAfterFirstPaint()
+            }
+        }
+    }
+
+    private func applyThemeSurface(_ payload: ThemeSurfacePayload) {
+        let changed = currentThemeSurface != payload
+        currentThemeSurface = payload
+        if shellState.themeSurface != payload {
+            shellState.themeSurface = payload
+        }
+        let color = UIColor(
+            red: CGFloat(payload.rgb.redUnit),
+            green: CGFloat(payload.rgb.greenUnit),
+            blue: CGFloat(payload.rgb.blueUnit),
+            alpha: 1.0
+        )
+        view.backgroundColor = color
+        webView.backgroundColor = color
+        webView.underPageBackgroundColor = color
+        webView.scrollView.backgroundColor = color
+        if changed {
+            setNeedsStatusBarAppearanceUpdate()
+        }
+    }
+
+    private func scheduleCommittedFallbackReveal() {
+        guard !shellState.hasFinishedInitialPaint, initialPaintRevealTask == nil else { return }
+        initialPaintRevealTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, !self.isTornDown else { return }
+            self.shellState.hasFinishedInitialPaint = true
+            self.initialPaintRevealTask = nil
+        }
+    }
+
+    private func revealAfterFirstPaint() {
+        guard !shellState.hasFinishedInitialPaint else { return }
+        initialPaintRevealTask?.cancel()
+        initialPaintRevealTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ceiling = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled, let self, !self.isTornDown else { return }
+                self.shellState.hasFinishedInitialPaint = true
+            }
+            defer {
+                ceiling.cancel()
+                self.initialPaintRevealTask = nil
+            }
+            _ = try? await self.webView.callAsyncJavaScript(
+                "return await new Promise(function(resolve){ if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(function(){ resolve(true); }); } else { resolve(true); } });",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+            guard !Task.isCancelled, !self.isTornDown else { return }
+            self.shellState.hasFinishedInitialPaint = true
+        }
+    }
+
+    private func scheduleAssetPrefetchIfEligible() {
+        guard !isTornDown,
+              let originGuard,
+              let currentURL = webView.url,
+              originGuard.isAllowed(url: currentURL, isMainFrame: true),
+              !currentURL.path.hasPrefix("/code"),
+              let snapshotScript = WebCacheManager.makeAssetTagsSnapshotScript(
+                  allowedOrigin: originGuard.allowedOrigin
+              ) else {
+            return
+        }
+        let signature = "\(originGuard.allowedOrigin.serialized)|\(currentURL.path)"
+        guard lastPrefetchedSignature != signature else { return }
+        lastPrefetchedSignature = signature
+
+        Task { @MainActor [weak self] in
+            guard let self, !self.isTornDown else { return }
+            guard let html = try? await self.webView.evaluateJavaScript(snapshotScript) as? String,
+                  !html.isEmpty else {
+                return
+            }
+            WebCacheManager.shared.warmAssets(
+                fromHTML: html,
+                baseURL: currentURL,
+                originGuard: originGuard
+            )
         }
     }
 
@@ -905,6 +1017,7 @@ public final class PocketWebViewController: UIViewController {
                 self.shellState.currentURL = url
                 if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                     self.setSwipeBackEnabled(false)
+                    self.applyThemeSurface(.defaultLight)
                 } else {
                     self.updateSwipeBackRecognizerState()
                 }
@@ -943,7 +1056,10 @@ public final class PocketWebViewController: UIViewController {
         if let targetURL {
             shellState.currentURL = targetURL
         }
+        initialPaintRevealTask?.cancel()
+        initialPaintRevealTask = nil
         shellState.isLoading = false
+        shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
     }
 
@@ -971,9 +1087,11 @@ extension PocketWebViewController: WKNavigationDelegate {
             shellState.currentURL = url
             if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                 setSwipeBackEnabled(false)
+                applyThemeSurface(.defaultLight)
             }
         }
         consecutiveTerminations = 0
+        scheduleCommittedFallbackReveal()
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -989,6 +1107,8 @@ extension PocketWebViewController: WKNavigationDelegate {
         if let activeProfileID {
             onDidFinishLoad?(activeProfileID, Date())
         }
+        revealAfterFirstPaint()
+        scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
     }
 
@@ -1012,6 +1132,7 @@ extension PocketWebViewController: WKNavigationDelegate {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         self.webView.suppressInputAssistant = false
         setSwipeBackEnabled(false)
+        applyThemeSurface(.defaultLight)
 
         let now = Date()
         if let last = lastProcessTermination, now.timeIntervalSince(last) < 15 {

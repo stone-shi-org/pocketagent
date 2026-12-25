@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
+import zlib from 'node:zlib';
 import Fastify, {
   LogController,
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
 } from 'fastify';
+import compress from '@fastify/compress';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import { AgentInstallService, type InstallRunner, type ScriptFetcher } from './agents/install.js';
@@ -37,15 +39,22 @@ import {
 import { ensureDataDirReady, type Config } from './config/index.js';
 import { AuthService, bearerTokenFrom, isOriginAllowed } from './auth/index.js';
 import {
+  CACHE_CONTROL_NO_STORE,
   ClientErrorStore,
   DeviceApprovalStore,
+  HTTP_COMPRESS_ENCODINGS,
+  HTTP_COMPRESS_THRESHOLD_BYTES,
   authCookieOptions,
   cookieMaxAgeSeconds,
   errorCodeOf,
   hasSetCookieForName,
+  isCompressibleContentType,
   isTopLevelNavigation,
   sessionIdPrefix,
   sessionPublicId,
+  shouldBypassCompressionForRoute,
+  shouldDefaultNoStorePath,
+  staticAssetCacheControl,
   type NativePushServiceOptions,
 } from '@pocketagent/node-kit';
 import {
@@ -2045,6 +2054,26 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     options: { maxPayload: LIMITS.maxMessageBytes },
   });
 
+  // PA-346: Exclude SSE streams, WebSockets, `/code/*` reverse-proxy pipes,
+  // and MCP endpoints before `@fastify/compress` binds its `onRoute` hooks.
+  app.addHook('onRoute', (routeOptions) => {
+    if (shouldBypassCompressionForRoute(routeOptions.url, { websocket: routeOptions.websocket })) {
+      routeOptions.compress = false;
+    }
+  });
+  await app.register(compress, {
+    globalCompression: true,
+    globalDecompression: false,
+    encodings: [...HTTP_COMPRESS_ENCODINGS],
+    threshold: HTTP_COMPRESS_THRESHOLD_BYTES,
+    customTypes: isCompressibleContentType,
+    brotliOptions: {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+      },
+    },
+  });
+
   // ---- Security headers -----------------------------------------------------
   const pinnedExtensionOrigin = config.extensionId ? `chrome-extension://${config.extensionId}` : null;
   app.addHook('onSend', async (request, reply, payload) => {
@@ -2077,6 +2106,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       existingCsp !== SVG_ICON_CSP
     ) {
       reply.header('Content-Security-Policy', APP_CSP);
+    }
+    // PA-346: Keep dynamic API, code-server, health, `/` and `/sw.js` responses
+    // strictly `no-store` unless the route opted into an explicit Cache-Control.
+    if (
+      shouldDefaultNoStorePath(reqPath) &&
+      reply.getHeader('cache-control') === undefined &&
+      reply.raw.getHeader('cache-control') === undefined
+    ) {
+      reply.header('Cache-Control', CACHE_CONTROL_NO_STORE);
     }
     // PA-223: re-issue the auth cookie whenever sliding expiry updated the DB
     // row, so the browser's cookie deadline tracks the database. Skipped when
@@ -2634,7 +2672,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   // ---- Static frontend ------------------------------------------------------
   const shouldServeStatic = options.serveStatic ?? fs.existsSync(config.webDistPath);
   if (shouldServeStatic && fs.existsSync(config.webDistPath)) {
-    await app.register(fastifyStatic, { root: config.webDistPath, index: false });
+    const staticRoot = path.resolve(config.webDistPath);
+    await app.register(fastifyStatic, {
+      root: staticRoot,
+      index: false,
+      // Disable `@fastify/static`'s default `public, max-age=0` so `setHeaders`
+      // governs Cache-Control per asset class without being overwritten.
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        res.setHeader('Cache-Control', staticAssetCacheControl(staticRoot, filePath));
+      },
+    });
 
     // Read once: index.html cannot change while the process is running.
     const indexHtml = fs.readFileSync(path.join(config.webDistPath, 'index.html'));
