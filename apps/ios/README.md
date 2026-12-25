@@ -10,9 +10,10 @@ This directory is a pure Swift project with **no `package.json`**, so `pnpm-work
 apps/ios/
 ├── Package.swift                 # SwiftPM package for xtool / x86sim and `swift test`
 ├── xtool.yml                     # xtool bundle ID, Info.plist, and AppIcon wiring
-├── project.yml                   # XcodeGen spec (FreeDev / PaidRelease, PocketAgentPaid + extensions)
+├── project.yml                   # XcodeGen spec (FreeDev / FreeRelease / PaidRelease, PocketAgentPaid + extensions)
 ├── scripts/
 │   ├── generate.sh               # Generates PocketAgent.xcodeproj via XcodeGen
+│   ├── install-device.sh         # macOS-only (mbp) CLI build + Wi-Fi/USB install via xcodebuild & devicectl
 │   └── archive-testflight.sh     # macOS-only (mbp) PaidRelease archive & TestFlight export/upload
 ├── Resources/
 │   ├── Info.plist                # Multiple scenes, ATS local networking, Live Activities, pocketagent://
@@ -265,11 +266,20 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
    - If Xcode reports that `com.shifamily.pocketagent` is unavailable for your Personal Team, temporarily change **Bundle Identifier** to a unique reverse-DNS string (e.g. `com.<yourname>.pocketagent`).
    - Do **not** add paid capabilities (Push Notifications, App Groups, Associated Domains, iCloud) to `FreeDev`. `FreeDev` intentionally has no `CODE_SIGN_ENTITLEMENTS`; `UIBackgroundModes = ["audio"]` is allowed on free Apple IDs.
 
-4. **Build and run on a physical iPhone or iPad:**
-   - Connect your device via USB (with **Developer Mode** enabled in **Settings → Privacy & Security → Developer Mode**).
-   - Select the `PocketAgent` scheme (its **Run** action uses `FreeDev`) and your device, then press `⌘R`.
+4. **Build and run on a physical iPhone or iPad (Debug or Non-Debug Release, USB or Wi-Fi):**
+   - Connect your device via USB **once** (with **Developer Mode** enabled in **Settings → Privacy & Security → Developer Mode**) and trust `mbp`.
+   - **Enable Wi-Fi installs (one-time per device):** In Xcode open **Window → Devices and Simulators** (`⇧⌘2`), select your iPhone/iPad, and verify **Connect via network** is enabled (on iOS 17+ / Xcode 15+, CoreDevice enables Wi-Fi pairing automatically on the same LAN once paired via USB). Unplug USB — the device stays visible over Wi-Fi.
+   - **Xcode GUI (optimized non-debug build on free Apple ID):** Select the **`PocketAgentFreeRelease`** scheme (`FreeRelease`: `-O`, `wholemodule`, no `DEBUG`, debugger detached, zero paid entitlements) — or `PocketAgent` (`FreeDev`) when debugging — pick your Wi-Fi iPhone/iPad in the destination picker, and press **`⌘R`**.
+   - **1-command CLI over Wi-Fi (no Xcode GUI needed):**
+     ```bash
+     cd apps/ios
+     ./scripts/install-device.sh --list                     # list paired Wi-Fi/USB devices & Team IDs
+     ./scripts/install-device.sh --device "Stone's iPhone"  # build FreeRelease (-O) & install over Wi-Fi
+     ./scripts/install-device.sh --all                      # build once & install onto BOTH iPhone and iPad
+     ```
+     Pass `--config FreeDev` or `--config PaidRelease` to switch configurations, or `DEVELOPMENT_TEAM=<10-CHAR-ID>` if multiple Apple Development identities exist in Keychain.
    - On first install, trust your Personal Team developer profile in **Settings → General → VPN & Device Management**.
-   - Note: free Personal Team profiles expire after 7 days; re-run from Xcode to refresh.
+   - Note: free Personal Team profiles expire after 7 days; re-run `./scripts/install-device.sh --all` (or `⌘R` in Xcode) over Wi-Fi to refresh.
 
 5. **Paid releases (`PaidRelease`):**
    - `project.yml` defines a separate `PocketAgentPaid` target & scheme (built with `PaidRelease`) that embeds

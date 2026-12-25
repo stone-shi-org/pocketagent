@@ -12,6 +12,7 @@ options:
 
 configs:
   FreeDev: debug
+  FreeRelease: release
   PaidRelease: release
 
 settings:
@@ -32,6 +33,15 @@ settings:
       GCC_OPTIMIZATION_LEVEL: 0
       ONLY_ACTIVE_ARCH: YES
       DEBUG_INFORMATION_FORMAT: dwarf
+    FreeRelease:
+      # Optimized non-debug build (`-O`, wholemodule, no `DEBUG` flag) for a free
+      # Personal Team Apple ID — omits paid entitlements and app extensions.
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: FREE_DEV
+      GCC_OPTIMIZATION_LEVEL: s
+      DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      VALIDATE_PRODUCT: YES
     PaidRelease:
       SWIFT_OPTIMIZATION_LEVEL: -O
       SWIFT_COMPILATION_MODE: wholemodule
@@ -96,6 +106,8 @@ targets:
       configs:
         FreeDev:
           DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
         PaidRelease:
           # Set your paid Apple Developer Team ID in Xcode Signing & Capabilities
           # or pass `DEVELOPMENT_TEAM=<TEAM_ID>` to `xcodebuild` on macOS.
@@ -131,6 +143,8 @@ targets:
       configs:
         FreeDev:
           DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
           CODE_SIGN_ENTITLEMENTS: Extensions/ShareExtension/ShareExtension.entitlements
@@ -165,6 +179,8 @@ targets:
         CODE_SIGN_STYLE: Automatic
       configs:
         FreeDev:
+          DEVELOPMENT_TEAM: ""
+        FreeRelease:
           DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
@@ -220,6 +236,8 @@ targets:
       configs:
         FreeDev:
           DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
           CODE_SIGN_ENTITLEMENTS: WatchApp/Widgets/WatchWidgets.entitlements
@@ -266,6 +284,8 @@ targets:
       configs:
         FreeDev:
           DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
           CODE_SIGN_ENTITLEMENTS: WatchApp/WatchApp.entitlements
@@ -310,6 +330,8 @@ targets:
       configs:
         FreeDev:
           DEVELOPMENT_TEAM: ""
+        FreeRelease:
+          DEVELOPMENT_TEAM: ""
         PaidRelease:
           DEVELOPMENT_TEAM: ""
           CODE_SIGN_ENTITLEMENTS: Resources/PocketAgent-PaidRelease.entitlements
@@ -341,11 +363,30 @@ schemes:
       targets:
         - PocketAgentCoreTests
     profile:
-      config: PaidRelease
+      config: FreeRelease
     analyze:
       config: FreeDev
     archive:
-      config: PaidRelease
+      config: FreeRelease
+
+  PocketAgentFreeRelease:
+    build:
+      targets:
+        PocketAgent: all
+        PocketAgentCoreTests: [test]
+    run:
+      config: FreeRelease
+      debugEnabled: false
+    test:
+      config: FreeDev
+      targets:
+        - PocketAgentCoreTests
+    profile:
+      config: FreeRelease
+    analyze:
+      config: FreeRelease
+    archive:
+      config: FreeRelease
 
   PocketAgentPaid:
     build:
