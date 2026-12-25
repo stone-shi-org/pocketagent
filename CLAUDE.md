@@ -158,6 +158,20 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   approval banners deferred until unlock and state cleared on logout/server switch; never auto-approves).
   `AudioSessionManager` wires `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` (`togglePlayPause`/`pause`/`play`/`stop`)
   strictly while a voice lease is held and cleans them up immediately on lease release.
+- Instant reconnect, Bonjour discovery, Stage Manager titles, OSC52 toast, keep-awake & terminal pinch zoom (PA-350,
+  `FreeDev` + `PaidRelease`): `NetworkPathObserver` (`NWPathMonitor`, 250 ms debounce) dispatches `OriginGuard`-checked
+  `pocketagent:network-change` on recovery/interface switches (Wi-Fi↔cellular↔VPN/`utun`, deferred while locked) so
+  `ws-client.ts` (`TerminalConnection`/`ConversationWatchConnection`, probing open sockets with `{ type: 'ping' }`) and
+  SSE hooks (`useVaultEvents`, `useBrowserContext`, `subscribePlannerChatEvents`) immediately reset backoff and
+  reconnect. `BonjourBrowser` (`NWBrowser` for `_pocketagent._tcp`, `NSBonjourServices` +
+  `NSLocalNetworkUsageDescription` in both plists) runs strictly while `ServerOnboardingView` is open and pre-fills +
+  probes `/health` without auto-connecting (`apps/server` already advertises `_pocketagent._tcp` via opt-in
+  `POCKETAGENT_MDNS_ADVERTISE`). `showToast` (denied while locked, OSC52 `"Copied from terminal"` pill + `light`
+  haptic, never logging clipboard), `setWindowTitle` (updates per-scene `UIWindowScene.title`/`subtitle`, strictly
+  redacted to `"PocketAgent"` while locked and on logout), `KeepAwakeManager` (`setKeepAwake` ref-counted leases +
+  `ServerSwitcherView` toggle, released on lock/background/disconnect), and `UIPinchGestureRecognizer`
+  (`pocketagent:terminal-zoom` 1 pt discrete steps + `selection` haptic, active strictly on PTY terminals and persisted
+  in `terminal-font-pref.ts`) remain strict no-ops in regular browsers.
 
 ## Architecture
 

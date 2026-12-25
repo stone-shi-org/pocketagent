@@ -22,6 +22,13 @@ import {
   subscribeMountedPendingApprovals,
 } from './agent/native-chrome.js';
 import { installSpotlightResyncReset, resetSpotlightSyncState } from './agent/spotlight.js';
+import {
+  deriveNativeWindowTitle,
+  getActiveWindowContextTitle,
+  resetActiveWindowContextTitle,
+  subscribeActiveWindowContextTitle,
+  windowTitleScopeKey,
+} from './agent/window-title.js';
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import {
   NATIVE_SURFACE_LIGHT,
@@ -29,6 +36,7 @@ import {
   isNativeApp,
   nativeBridge,
   requestNotesQuickCapture,
+  resetNativeKeepAwakeLeases,
 } from './native-bridge.js';
 import { ApiError } from './api/client.js';
 import { useHashRoute, type Route } from './hooks/useHashRoute.js';
@@ -146,6 +154,8 @@ export function App(): JSX.Element {
       resetLiveActivitySyncState();
       resetSpotlightSyncState();
       resetNativeChromeState();
+      resetNativeKeepAwakeLeases();
+      resetActiveWindowContextTitle();
       nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
       nativeBridge.syncNavState({
         routeKind: 'other',
@@ -155,10 +165,12 @@ export function App(): JSX.Element {
         runningAgents: 0,
         showDock: false,
       });
+      nativeBridge.setWindowTitle({ title: 'PocketAgent' });
       nativeBridge.setSwipeBackEnabled(false);
       nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
       nativeBridge.setAuthenticated(false);
     } else {
+      nativeBridge.setWindowTitle({ title: 'PocketAgent' });
       nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
     }
   }, [auth]);
@@ -271,6 +283,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     resetSpotlightSyncState();
     bannerTrackerRef.current?.reset(nativeBridge, true);
     resetNativeChromeState();
+    resetNativeKeepAwakeLeases();
+    resetActiveWindowContextTitle();
     nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
     nativeBridge.syncNavState({
       routeKind: 'other',
@@ -280,6 +294,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
       runningAgents: 0,
       showDock: false,
     });
+    nativeBridge.setWindowTitle({ title: 'PocketAgent' });
     nativeBridge.setThemeSurface(NATIVE_SURFACE_LIGHT);
     nativeBridge.setAuthenticated(false);
     try {
@@ -348,6 +363,54 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   });
   const phoneHostId = currentHostId(selection, hosts);
   const phoneEndpoint = useMemo(() => endpointFor(hosts, phoneHostId), [hosts, phoneHostId]);
+
+  // PA-350: Keep iPad Stage Manager / App Switcher scene titles aligned with
+  // the active route, host, and session/note title (strict no-op in browsers).
+  const activeTitleScopeKey = windowTitleScopeKey(route);
+  const activeWindowContext = useSyncExternalStore(
+    subscribeActiveWindowContextTitle,
+    () => getActiveWindowContextTitle(activeTitleScopeKey),
+    () => null,
+  );
+  const activeWindowHostLabel = useMemo(() => {
+    if (!phoneHubMode) return null;
+    if (route.name === 'list' && selection.mode === 'all') return null;
+    return hosts.find((candidate) => candidate.endpoint.id === phoneHostId)?.label ?? null;
+  }, [phoneHubMode, route.name, selection.mode, hosts, phoneHostId]);
+  const nativeWindowTitle = useMemo(
+    () =>
+      deriveNativeWindowTitle({
+        route,
+        isHub: phoneHubMode,
+        hostLabel: activeWindowHostLabel,
+        context: activeWindowContext,
+      }),
+    [route, phoneHubMode, activeWindowHostLabel, activeWindowContext],
+  );
+
+  useEffect(() => {
+    if (!nativeChromeEnabled || !directory.ready) return;
+    nativeBridge.setWindowTitle(nativeWindowTitle);
+    const resyncOnForeground = (): void => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        nativeBridge.setWindowTitle(nativeWindowTitle);
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', resyncOnForeground);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', resyncOnForeground);
+    }
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', resyncOnForeground);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', resyncOnForeground);
+      }
+    };
+  }, [nativeChromeEnabled, directory.ready, nativeWindowTitle]);
 
   // PA-348: Remember the last visited Notes vault so the native dock's Notes tab
   // reopens it directly.

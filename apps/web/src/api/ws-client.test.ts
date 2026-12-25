@@ -13,6 +13,10 @@ import {
   type TerminalConnectionHandlers,
 } from './ws-client.js';
 import { DEFAULT_HOST, hostEndpoint, type HostEndpoint } from './host.js';
+import {
+  NATIVE_NETWORK_CHANGE_EVENT,
+  resetNativeBridgePendingState,
+} from '../native-bridge.js';
 
 /** Minimal scriptable WebSocket stand-in. */
 class FakeSocket {
@@ -870,5 +874,227 @@ describe('socket URL: host base path', () => {
     });
     watch.open('conv-1');
     expect(FakeSocket.instances[0]?.url).toBe(`/api/ws?v=${PROTOCOL_VERSION}`);
+  });
+});
+
+function installNativeEventWindow(): {
+  dispatchNetworkChange: (detail: { online: boolean; interfaceType: string; generation: number }) => void;
+  cleanup: () => void;
+} {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const fakeWindow = {
+    __pocketAgentNative: {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        pencilKit: false,
+        liveActivities: false,
+        documentScanner: false,
+        spotlight: false,
+        haptics: true,
+        nativeChrome: true,
+      },
+      setAudioActive: () => {},
+      notify: () => {},
+      openWindow: () => {},
+      setTerminalFocused: () => {},
+      openServerSwitcher: () => {},
+    },
+    addEventListener(type: string, fn: (event: Event) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: (event: Event) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event: Event) {
+      const set = listeners.get(event.type);
+      if (set) {
+        for (const fn of [...set]) fn(event);
+      }
+      return true;
+    },
+  };
+  vi.stubGlobal('window', fakeWindow);
+  return {
+    dispatchNetworkChange(detail) {
+      fakeWindow.dispatchEvent(new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, { detail }));
+    },
+    cleanup() {
+      resetNativeBridgePendingState();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+describe('PA-350: pocketagent:network-change instant reconnect', () => {
+  afterEach(() => {
+    resetNativeBridgePendingState();
+  });
+
+  it('immediately cancels exponential backoff and reconnects TerminalConnection on network recovery', () => {
+    const env = installNativeEventWindow();
+    try {
+      FakeSocket.instances = [];
+      const states: ConnectionState[] = [];
+      const connection = new TerminalConnection({
+        handlers: { onConnectionState: (s) => states.push(s) },
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+        baseDelayMs: 1_000,
+        maxDelayMs: 15_000,
+        random: () => 1, // deterministic full exponential delay
+      });
+
+      connection.open('abc');
+      // Fail 4 times so exponential backoff reaches 8s..15s.
+      for (let i = 0; i < 4; i++) {
+        FakeSocket.instances[FakeSocket.instances.length - 1]!.drop(1006);
+        vi.advanceTimersByTime(15_000);
+      }
+      FakeSocket.instances[FakeSocket.instances.length - 1]!.drop(1006);
+      const countBeforeSwitch = FakeSocket.instances.length;
+
+      // Without network-change, 500ms is nowhere near the 15s backoff.
+      vi.advanceTimersByTime(500);
+      expect(FakeSocket.instances).toHaveLength(countBeforeSwitch);
+
+      // Dispatching online: false does not trigger reconnect.
+      env.dispatchNetworkChange({ online: false, interfaceType: 'none', generation: 0 });
+      expect(FakeSocket.instances).toHaveLength(countBeforeSwitch);
+
+      // Dispatching online: true immediately cancels backoff and opens a fresh socket!
+      env.dispatchNetworkChange({ online: true, interfaceType: 'cellular', generation: 1 });
+      expect(FakeSocket.instances).toHaveLength(countBeforeSwitch + 1);
+
+      // Backoff attempt counter was reset: if this attempt drops, the next retry
+      // fires at baseDelayMs (1_000 ms), NOT maxDelayMs (15_000 ms).
+      FakeSocket.instances[FakeSocket.instances.length - 1]!.drop(1006);
+      vi.advanceTimersByTime(1_000);
+      expect(FakeSocket.instances).toHaveLength(countBeforeSwitch + 2);
+
+      connection.close();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('probes an open socket with ping on interface switch and reconnects if stale (replaying from lastSeq)', () => {
+    const env = installNativeEventWindow();
+    try {
+      FakeSocket.instances = [];
+      const connection = new TerminalConnection({
+        handlers: {},
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+        networkProbeTimeoutMs: 500,
+      });
+
+      connection.open('abc');
+      const first = FakeSocket.instances[0]!;
+      first.open();
+      first.emit({
+        type: 'attached',
+        session: SESSION,
+        replay: { data: 'hi', truncated: false, fromSeq: 0, toSeq: 4 },
+      });
+      first.emit({ type: 'output', sessionId: 'abc', seq: 5, data: '!' });
+
+      // Healthy socket: answers ping with pong -> stays connected without churn.
+      env.dispatchNetworkChange({ online: true, interfaceType: 'vpn', generation: 1 });
+      expect(first.parsedSent()).toContainEqual({ type: 'ping' });
+      first.emit({ type: 'pong' });
+      vi.advanceTimersByTime(1_000);
+      expect(FakeSocket.instances).toHaveLength(1);
+
+      // Stale half-open socket: does not answer ping -> torn down and reconnected after probe timeout.
+      env.dispatchNetworkChange({ online: true, interfaceType: 'cellular', generation: 2 });
+      vi.advanceTimersByTime(499);
+      expect(FakeSocket.instances).toHaveLength(1);
+
+      vi.advanceTimersByTime(1);
+      expect(first.closed).toBe(true);
+      expect(FakeSocket.instances).toHaveLength(2);
+
+      const second = FakeSocket.instances[1]!;
+      second.open();
+      expect(second.parsedSent()).toContainEqual({
+        type: 'attach',
+        sessionId: 'abc',
+        afterSeq: 5,
+        epoch: 'epoch-1',
+      });
+
+      connection.close();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('replaces a wedged CONNECTING socket immediately and ignores events after close or protocol mismatch', () => {
+    const env = installNativeEventWindow();
+    try {
+      FakeSocket.instances = [];
+      const connection = new TerminalConnection({
+        handlers: {},
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+      });
+
+      connection.open('abc');
+      const stuck = FakeSocket.instances[0]!;
+      expect(stuck.readyState).toBe(0);
+
+      env.dispatchNetworkChange({ online: true, interfaceType: 'wifi', generation: 1 });
+      expect(stuck.closed).toBe(true);
+      expect(FakeSocket.instances).toHaveLength(2);
+
+      // Protocol mismatch permanently stops reconnects, even on network-change.
+      FakeSocket.instances[1]!.drop(WsCloseCode.PROTOCOL_MISMATCH, 'v13');
+      env.dispatchNetworkChange({ online: true, interfaceType: 'cellular', generation: 2 });
+      expect(FakeSocket.instances).toHaveLength(2);
+
+      // User close also unsubscribes cleanly.
+      connection.open('abc');
+      expect(FakeSocket.instances).toHaveLength(3);
+      connection.close();
+      env.dispatchNetworkChange({ online: true, interfaceType: 'wifi', generation: 3 });
+      expect(FakeSocket.instances).toHaveLength(3);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('immediately resets backoff for ConversationWatchConnection on pocketagent:network-change', () => {
+    const env = installNativeEventWindow();
+    try {
+      FakeSocket.instances = [];
+      const watch = new ConversationWatchConnection({
+        onRemoved: () => {},
+        createSocket: (url) => new FakeSocket(url) as unknown as WebSocket,
+        baseDelayMs: 2_000,
+        maxDelayMs: 15_000,
+        random: () => 1,
+      });
+
+      watch.open('conv-1');
+      FakeSocket.instances[0]!.drop(1006);
+      vi.advanceTimersByTime(500);
+      expect(FakeSocket.instances).toHaveLength(1);
+
+      env.dispatchNetworkChange({ online: true, interfaceType: 'wifi', generation: 1 });
+      expect(FakeSocket.instances).toHaveLength(2);
+
+      watch.close();
+      env.dispatchNetworkChange({ online: true, interfaceType: 'cellular', generation: 2 });
+      expect(FakeSocket.instances).toHaveLength(2);
+    } finally {
+      env.cleanup();
+    }
   });
 });

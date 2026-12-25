@@ -220,6 +220,40 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   - `LiveStatusPillView` (iPad) renders a draggable, collapsible corner glass pill inside Notes and Ink Breakout windows
     whenever `runningAgents > 0` or `pendingApprovals > 0`, opening Agents/Approvals in a second iPad Split View window
     (or jumping in-place when multi-window is unavailable).
+- **Instant reconnect, Bonjour LAN discovery, Stage Manager titles, OSC52 toast, keep-awake & terminal pinch zoom (PA-350, `FreeDev` + `PaidRelease`):**
+  - `NetworkPathState.swift` (Foundation-only `NetworkPathClassifier` + `NetworkPathTransitionTracker`, 250 ms debounce)
+    + `NetworkPathObserver.swift` (`Network.NWPathMonitor`) track `satisfied` ↔ `unsatisfied` and interface/route
+    switches (Wi-Fi ↔ cellular ↔ VPN/Tailscale `utun`, including underlying interface changes beneath `utun`),
+    dispatching `OriginGuard`-checked `pocketagent:network-change` (`{ online, interfaceType, generation }`, deferred
+    while App Lock is active) on recovery or switch. `TerminalConnection` & `ConversationWatchConnection`
+    (`apps/web/src/api/ws-client.ts`) cancel backoff immediately, replace wedged `CONNECTING` sockets, and probe open
+    sockets with `{ type: 'ping' }` (reconnecting with `afterSeq` replay if stale); SSE hooks (`useVaultEvents`,
+    `useBrowserContext`, `subscribePlannerChatEvents`) reset backoff and reconnect immediately (strict no-op in regular
+    browsers).
+  - `BonjourDiscovery.swift` (Foundation-only TXT parser matching `MDNS_TXT_KEYS` + optional `label`/`port` and strict
+    URL normalizer rejecting unsafe schemes/ports/hosts) + `BonjourBrowser.swift` (`NWBrowser` for `_pocketagent._tcp`)
+    run strictly while `ServerOnboardingView` is open (stopping on dismiss) using `NSBonjourServices` and
+    `NSLocalNetworkUsageDescription` declared in both `Info.plist` and `Info-PaidRelease.plist`. Tapping a discovered
+    entry pre-fills the URL/name and probes `GET /health` without ever auto-connecting (`apps/server` already
+    advertises `_pocketagent._tcp` via opt-in `POCKETAGENT_MDNS_ADVERTISE=true`; Hub advertisement is a follow-up).
+  - `ToastPayload.swift` + `ToastOverlayView.swift` handle `showToast({ kind: 'clipboard' | 'info' | 'success', message })`
+    (strict allowlist, 120-scalar cap, denied and cleared while App Lock is active). `handleOsc52ClipboardWrite`
+    (`apps/web/src/terminal/osc52.ts` / `create-terminal.ts`) fires a `light` haptic and shows a transient 1.6 s
+    frosted-glass pill (*"Copied from terminal"*) inside the native shell without ever logging or sending clipboard text.
+  - `WindowTitleSync.swift` (`WindowTitleValidator`, `WindowTitleStateMachine`) + `apps/web/src/agent/window-title.ts`
+    + `App.tsx` wire `setWindowTitle({ title, subtitle? })` (control chars stripped, 80-scalar cap) to per-scene
+    `UIWindowScene.title`/`subtitle`. Allowed as non-UI scene metadata while locked, but strictly redacted to
+    `"PocketAgent"` (empty subtitle) by `WindowTitleStateMachine` and `SceneLockWindowHost` whenever App Lock is active
+    or on logout.
+  - `KeepAwakePolicy.swift` (`KeepAwakeState`) + `KeepAwakeManager.swift` manage `UIApplication.shared.isIdleTimerDisabled`
+    via ref-counted leases from the **Keep Screen Awake** toggle in `ServerSwitcherView` (default off) and per-scene
+    `setKeepAwake(active)` / `acquireNativeKeepAwake()` web leases (live voice sessions, opt-in live terminal or active
+    CI build watch). All leases release immediately on lock, background, logout, or disconnect.
+  - `TerminalPinchZoom.swift` (`TerminalPinchQuantizer`) + `PocketWebViewController` (`UIPinchGestureRecognizer`) are
+    active strictly while a PTY terminal is focused or open (disabled on Notes, Ink, Chat, `/code/`, and while locked),
+    emitting discrete 1 pt `pocketagent:terminal-zoom` steps clamped to `9...28` pt with a `selection` haptic detent
+    per step; `TerminalPage.tsx` updates `xterm.js` `fontSize`, triggers `fit.fit()`, and persists via
+    `apps/web/src/agent/terminal-font-pref.ts`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -233,15 +267,18 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
+  `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`,
+  `setKeepAwake(true)`) are denied;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
   `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
   `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied
   while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
-  `setThemeSurface`, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
-  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap routing remains deferred
-  until unlock via `PendingIntentRouter`, all native chrome overlays stay hidden while locked, and hardware remote
-  media controls while locked permit only muting/stopping an existing active voice lease — never unmuting).
+  `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out, `syncNavState`,
+  `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`, `setTerminalFocused(false)`,
+  `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap routing remains deferred
+  until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while locked, all native
+  chrome/toast overlays stay hidden and keep-awake leases are released while locked, and hardware remote media controls
+  while locked permit only muting/stopping an existing active voice lease — never unmuting).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

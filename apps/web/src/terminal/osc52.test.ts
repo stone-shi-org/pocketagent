@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { decodeOsc52Payload } from './osc52.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decodeOsc52Payload, handleOsc52ClipboardWrite } from './osc52.js';
 
 /** tmux (and every other OSC 52 sender) base64-encodes UTF-8 bytes. */
 function b64(text: string): string {
@@ -34,5 +34,80 @@ describe('decodeOsc52Payload', () => {
 
   it('returns null rather than throwing on malformed base64', () => {
     expect(decodeOsc52Payload('c;not-valid-base64!!!')).toBeNull();
+  });
+});
+
+describe('handleOsc52ClipboardWrite (PA-350)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('copies text with zero native calls in regular browsers', async () => {
+    const copy = vi.fn(async () => true);
+    const ok = await handleOsc52ClipboardWrite(`c;${b64('secret clipboard value')}`, copy);
+    expect(ok).toBe(true);
+    expect(copy).toHaveBeenCalledWith('secret clipboard value');
+  });
+
+  it('fires a light haptic and fixed clipboard toast inside native shell without leaking clipboard contents', async () => {
+    const haptic = vi.fn();
+    const showToast = vi.fn();
+    vi.stubGlobal('window', {
+      __pocketAgentNative: {
+        platform: 'ios',
+        appVersion: '0.1.0',
+        capabilities: {
+          localNotify: true,
+          apns: false,
+          multiWindow: false,
+          audioSession: true,
+          pencilKit: false,
+          liveActivities: false,
+          documentScanner: false,
+          spotlight: false,
+          haptics: true,
+          nativeChrome: true,
+        },
+        setAudioActive: () => {},
+        notify: () => {},
+        openWindow: () => {},
+        setTerminalFocused: () => {},
+        openServerSwitcher: () => {},
+        haptic,
+        showToast,
+      },
+    });
+
+    const secret = 'super-secret-api-key-12345';
+    const copy = vi.fn(async () => true);
+    const ok = await handleOsc52ClipboardWrite(`c;${b64(secret)}`, copy);
+
+    expect(ok).toBe(true);
+    expect(copy).toHaveBeenCalledWith(secret);
+    expect(haptic).toHaveBeenCalledWith('light');
+    expect(showToast).toHaveBeenCalledWith({
+      kind: 'clipboard',
+      message: 'Copied from terminal',
+    });
+    expect(JSON.stringify(showToast.mock.calls)).not.toContain(secret);
+  });
+
+  it('suppresses toast and haptic when copy fails or payload is invalid', async () => {
+    const haptic = vi.fn();
+    const showToast = vi.fn();
+    vi.stubGlobal('window', {
+      __pocketAgentNative: {
+        platform: 'ios',
+        appVersion: '0.1.0',
+        capabilities: { haptics: true },
+        haptic,
+        showToast,
+      },
+    });
+
+    expect(await handleOsc52ClipboardWrite(`c;${b64('hello')}`, async () => false)).toBe(false);
+    expect(await handleOsc52ClipboardWrite('c;?', async () => true)).toBe(false);
+    expect(haptic).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
   });
 });

@@ -401,6 +401,7 @@ import type {
 } from '@pocketagent/protocol';
 import { AgentStatusSummary } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export class ApiError extends Error {
   constructor(
@@ -2015,7 +2016,9 @@ export function createApiClient(endpoint: HostEndpoint) {
       onEvent: (event: AgentEvent) => void,
       onError?: (err: unknown) => void,
     ): (() => void) => {
-      const controller = new AbortController();
+      let disposed = false;
+      let isFatal = false;
+      let activeController: AbortController | null = null;
       let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
 
       let retryAttempt = 0;
@@ -2023,9 +2026,19 @@ export function createApiClient(endpoint: HostEndpoint) {
       const INITIAL_DELAY_MS = 1000;
       const MAX_DELAY_MS = 30000;
 
+      const clearRetry = (): void => {
+        if (reconnectTimeout) {
+          clearTimeout(reconnectTimeout);
+          reconnectTimeout = null;
+        }
+      };
+
       const connect = async () => {
-        if (controller.signal.aborted) return;
-        let isFatal = false;
+        if (disposed || isFatal) return;
+        clearRetry();
+        activeController?.abort();
+        const attemptController = new AbortController();
+        activeController = attemptController;
         try {
           // hostUrl, not a bare relative path (PA-60): this stream has to
           // come from the host whose chat is on screen, not from whichever
@@ -2036,7 +2049,7 @@ export function createApiClient(endpoint: HostEndpoint) {
               method: 'GET',
               credentials: 'same-origin',
               headers: { accept: 'text/event-stream' },
-              signal: controller.signal,
+              signal: attemptController.signal,
             },
           );
           if (!response.ok) {
@@ -2050,7 +2063,7 @@ export function createApiClient(endpoint: HostEndpoint) {
           if (!reader) return;
           const decoder = new TextDecoder();
           let buffer = '';
-          while (!controller.signal.aborted) {
+          while (!disposed && !attemptController.signal.aborted) {
             const { done, value } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
@@ -2070,24 +2083,37 @@ export function createApiClient(endpoint: HostEndpoint) {
             }
           }
         } catch (err: unknown) {
-          if (controller.signal.aborted) return;
+          if (disposed || attemptController.signal.aborted) return;
           onError?.(err);
         } finally {
-          if (!controller.signal.aborted && !isFatal) {
+          if (!disposed && !isFatal && !attemptController.signal.aborted) {
             retryAttempt++;
             if (retryAttempt <= MAX_RETRIES) {
               const delay = Math.min(INITIAL_DELAY_MS * Math.pow(2, retryAttempt - 1), MAX_DELAY_MS);
-              reconnectTimeout = setTimeout(connect, delay);
+              reconnectTimeout = setTimeout(() => {
+                reconnectTimeout = null;
+                void connect();
+              }, delay);
             }
           }
         }
       };
 
+      // PA-350: On native iOS/iPadOS network recovery/switch, immediately reset
+      // backoff and re-establish any stale SSE connection.
+      const unsubNetworkChange = nativeBridge.onNetworkChange((detail) => {
+        if (disposed || isFatal || !detail.online) return;
+        retryAttempt = 0;
+        void connect();
+      });
+
       void connect();
 
       return () => {
-        controller.abort();
-        if (reconnectTimeout) clearTimeout(reconnectTimeout);
+        disposed = true;
+        unsubNetworkChange();
+        clearRetry();
+        activeController?.abort();
       };
     },
 

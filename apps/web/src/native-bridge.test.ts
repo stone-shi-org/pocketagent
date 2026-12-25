@@ -4,12 +4,18 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_SPOTLIGHT_PAYLOAD_BYTES,
+  MAX_TOAST_MESSAGE_LENGTH,
+  MAX_WINDOW_SUBTITLE_LENGTH,
+  MAX_WINDOW_TITLE_LENGTH,
   NATIVE_CHROME_ACTION_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
+  NATIVE_NETWORK_CHANGE_EVENT,
   NATIVE_SCAN_RESULT_EVENT,
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
+  NATIVE_TERMINAL_ZOOM_EVENT,
+  acquireNativeKeepAwake,
   consumePendingNotesQuickCapture,
   getNativeBridge,
   hasUnpairedSurrogate,
@@ -17,6 +23,7 @@ import {
   isNativeApp,
   nativeBridge,
   resetNativeBridgePendingState,
+  resetNativeKeepAwakeLeases,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
   truncateSafeUnicode,
@@ -26,6 +33,8 @@ import {
   type NativeDocumentScanResult,
   type NativeHapticStyle,
   type NativeInkSheetResult,
+  type NativeNetworkChangeDetail,
+  type NativeTerminalZoomDetail,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
 import {
@@ -1445,5 +1454,213 @@ describe('native-bridge (PA-335)', () => {
     const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
     expect(css).toContain("html.ios-native[data-native-dock='visible']");
     expect(css).toContain('--ios-native-dock-inset');
+  });
+
+  it('handles PA-350 showToast, setWindowTitle, setKeepAwake, and terminal-zoom/network-change events (strict no-op in browsers)', () => {
+    // 1. Regular browser (no __pocketAgentNative): strict no-op, zero listeners attached.
+    const { win: browserWin, addSpy: browserAddSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+
+    expect(() => {
+      nativeBridge.showToast({ kind: 'clipboard', message: 'Copied from terminal' });
+      nativeBridge.setWindowTitle({ title: 'Notes · ML Wiki', subtitle: 'homesrv' });
+      nativeBridge.setKeepAwake(true);
+      const release = acquireNativeKeepAwake();
+      release();
+    }).not.toThrow();
+
+    const unsubNetBrowser = nativeBridge.onNetworkChange(() => {});
+    const unsubZoomBrowser = nativeBridge.onTerminalZoom(() => {});
+    expect(browserAddSpy).not.toHaveBeenCalled();
+    unsubNetBrowser();
+    unsubZoomBrowser();
+
+    // 2. Native shell: validates enums, strips control chars, truncates surrogate-safely, and ref-counts leases/listeners.
+    const showToast = vi.fn();
+    const setWindowTitle = vi.fn();
+    const setKeepAwake = vi.fn();
+    const { bridge } = makeMockBridge();
+    bridge.showToast = showToast;
+    bridge.setWindowTitle = setWindowTitle;
+    bridge.setKeepAwake = setKeepAwake;
+
+    const { win, addSpy, removeSpy } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    // showToast: valid + emoji surrogate boundary truncation + invalid kind/empty ignored
+    nativeBridge.showToast({ kind: 'clipboard', message: '  Copied\nfrom\tterminal  ' });
+    expect(showToast).toHaveBeenLastCalledWith({ kind: 'clipboard', message: 'Copied from terminal' });
+
+    const longEmojiToast = '📋'.repeat(MAX_TOAST_MESSAGE_LENGTH + 15);
+    nativeBridge.showToast({ kind: 'info', message: longEmojiToast });
+    const toastArg = showToast.mock.calls[showToast.mock.calls.length - 1]![0] as { message: string };
+    expect([...toastArg.message]).toHaveLength(MAX_TOAST_MESSAGE_LENGTH);
+    expect(hasUnpairedSurrogate(toastArg.message)).toBe(false);
+
+    showToast.mockClear();
+    nativeBridge.showToast({ kind: 'evil' as 'info', message: 'Nope' });
+    nativeBridge.showToast({ kind: 'success', message: '   \n\t  ' });
+    expect(showToast).not.toHaveBeenCalled();
+
+    // setWindowTitle: valid + control-char strip + surrogate-safe cap + empty subtitle omitted
+    nativeBridge.setWindowTitle({ title: '  Notes\n· ML Wiki  ', subtitle: '  homesrv\t' });
+    expect(setWindowTitle).toHaveBeenLastCalledWith({
+      title: 'Notes · ML Wiki',
+      subtitle: 'homesrv',
+    });
+
+    const longEmojiTitle = '🧠'.repeat(MAX_WINDOW_TITLE_LENGTH + 10);
+    const longEmojiSubtitle = '⚡'.repeat(MAX_WINDOW_SUBTITLE_LENGTH + 10);
+    nativeBridge.setWindowTitle({ title: longEmojiTitle, subtitle: longEmojiSubtitle });
+    const titleArg = setWindowTitle.mock.calls[setWindowTitle.mock.calls.length - 1]![0] as {
+      title: string;
+      subtitle?: string;
+    };
+    expect([...titleArg.title]).toHaveLength(MAX_WINDOW_TITLE_LENGTH);
+    expect([...titleArg.subtitle!]).toHaveLength(MAX_WINDOW_SUBTITLE_LENGTH);
+    expect(hasUnpairedSurrogate(titleArg.title)).toBe(false);
+    expect(hasUnpairedSurrogate(titleArg.subtitle!)).toBe(false);
+
+    nativeBridge.setWindowTitle({ title: 'PocketAgent', subtitle: '   ' });
+    expect(setWindowTitle).toHaveBeenLastCalledWith({ title: 'PocketAgent' });
+
+    setWindowTitle.mockClear();
+    nativeBridge.setWindowTitle({ title: '  \n\t ' });
+    expect(setWindowTitle).not.toHaveBeenCalled();
+
+    // setKeepAwake & ref-counted acquireNativeKeepAwake
+    const releaseA = acquireNativeKeepAwake();
+    const releaseB = acquireNativeKeepAwake();
+    expect(setKeepAwake).toHaveBeenCalledTimes(1);
+    expect(setKeepAwake).toHaveBeenLastCalledWith(true);
+
+    releaseA();
+    releaseA(); // idempotent double-release must not drop B's lease
+    expect(setKeepAwake).toHaveBeenCalledTimes(1);
+
+    releaseB();
+    expect(setKeepAwake).toHaveBeenCalledTimes(2);
+    expect(setKeepAwake).toHaveBeenLastCalledWith(false);
+    resetNativeKeepAwakeLeases();
+
+    // Ref-counted StrictMode-safe network-change & terminal-zoom listeners
+    const netReceived: NativeNetworkChangeDetail[] = [];
+    const zoomReceived: NativeTerminalZoomDetail[] = [];
+    const unsubNet1 = nativeBridge.onNetworkChange((d) => netReceived.push(d));
+    const unsubNet2 = nativeBridge.onNetworkChange((d) => netReceived.push(d));
+    const unsubZoom1 = nativeBridge.onTerminalZoom((d) => zoomReceived.push(d));
+    const unsubZoom2 = nativeBridge.onTerminalZoom((d) => zoomReceived.push(d));
+
+    // Only one underlying window listener per event type regardless of subscriber count.
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(1);
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(1);
+
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+        detail: { online: true, interfaceType: 'cellular', generation: 3 },
+      }),
+    );
+    // Malformed payloads are ignored
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NETWORK_CHANGE_EVENT, {
+        detail: { online: true, interfaceType: 'satellite', generation: 4 },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1 } }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 0 } }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_TERMINAL_ZOOM_EVENT, { detail: { delta: 1.5 } }),
+    );
+
+    expect(netReceived).toEqual([
+      { online: true, interfaceType: 'cellular', generation: 3 },
+      { online: true, interfaceType: 'cellular', generation: 3 },
+    ]);
+    expect(zoomReceived).toEqual([{ delta: 1 }, { delta: 1 }]);
+
+    unsubNet1();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(0);
+    unsubNet2();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_NETWORK_CHANGE_EVENT)).toHaveLength(1);
+
+    unsubZoom1();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(0);
+    unsubZoom2();
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_TERMINAL_ZOOM_EVENT)).toHaveLength(1);
+  });
+
+  it('installs BridgeScript.js PA-350 methods with surrogate-safe truncation and keeps Bonjour plists in parity', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        haptics: true,
+        nativeChrome: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    installed.showToast!({ kind: 'clipboard', message: 'Copied\nfrom terminal' });
+    installed.showToast!({ kind: 'invalid' as 'info', message: 'Ignored' });
+    installed.setWindowTitle!({
+      title: '🚀'.repeat(90),
+      subtitle: 'homesrv\tdev',
+    });
+    installed.setKeepAwake!(true);
+    installed.setKeepAwake!(false);
+
+    expect(posted).toHaveLength(4);
+    expect(posted[0]).toEqual({
+      type: 'showToast',
+      kind: 'clipboard',
+      message: 'Copied from terminal',
+    });
+    const titlePost = posted[1] as { type: string; title: string; subtitle: string };
+    expect(titlePost.type).toBe('setWindowTitle');
+    expect([...titlePost.title]).toHaveLength(80);
+    expect(hasUnpairedSurrogate(titlePost.title)).toBe(false);
+    expect(titlePost.subtitle).toBe('homesrv dev');
+    expect(posted[2]).toEqual({ type: 'setKeepAwake', active: true });
+    expect(posted[3]).toEqual({ type: 'setKeepAwake', active: false });
+
+    // Info.plist and Info-PaidRelease.plist parity for Bonjour local network discovery.
+    const freePlist = readFileSync(resolve(here, '../../ios/Resources/Info.plist'), 'utf8');
+    const paidPlist = readFileSync(
+      resolve(here, '../../ios/Resources/Info-PaidRelease.plist'),
+      'utf8',
+    );
+    for (const plist of [freePlist, paidPlist]) {
+      expect(plist).toContain('<key>NSBonjourServices</key>');
+      expect(plist).toContain('<string>_pocketagent._tcp</string>');
+      expect(plist).toContain('<key>NSLocalNetworkUsageDescription</key>');
+    }
   });
 });

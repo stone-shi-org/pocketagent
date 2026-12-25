@@ -31,6 +31,10 @@ import {
 import { ApiError } from '../api/client.js';
 import { TerminalConnection, type ConnectionState } from '../api/ws-client.js';
 import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
+import {
   applyEvent,
   applyEvents,
   emptyTranscript,
@@ -364,6 +368,18 @@ export function AgentPane({
   const [session, setSession] = useState<SessionInfo | null>(() =>
     initialSession && initialSession.id === sessionId ? initialSession : null,
   );
+  useEffect(() => {
+    if (!active || embedded || !session?.title) return;
+    const scopeKey = `session:${sessionId}`;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: session.title,
+      subtitle: session.workspaceLabel ?? null,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [active, embedded, sessionId, session?.title, session?.workspaceLabel]);
   const [status, setStatus] = useState<SessionStatus>(() =>
     initialSession && initialSession.id === sessionId ? initialSession.status : 'starting',
   );

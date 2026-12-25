@@ -35,6 +35,54 @@ export interface NativeThemeSurfacePayload {
   readonly backgroundHex: string;
 }
 
+export type NativeNetworkInterfaceType =
+  | 'wifi'
+  | 'cellular'
+  | 'wired'
+  | 'vpn'
+  | 'other'
+  | 'none';
+
+export interface NativeNetworkChangeDetail {
+  readonly online: boolean;
+  readonly interfaceType: NativeNetworkInterfaceType;
+  readonly generation: number;
+}
+
+export interface NativeTerminalZoomDetail {
+  readonly delta: number;
+}
+
+export type NativeToastKind = 'clipboard' | 'info' | 'success';
+
+export interface NativeToastPayload {
+  readonly kind: NativeToastKind;
+  readonly message: string;
+}
+
+export interface NativeWindowTitlePayload {
+  readonly title: string;
+  readonly subtitle?: string;
+}
+
+export const MAX_TOAST_MESSAGE_LENGTH = 120;
+export const MAX_WINDOW_TITLE_LENGTH = 80;
+export const MAX_WINDOW_SUBTITLE_LENGTH = 80;
+
+const VALID_NETWORK_INTERFACES: ReadonlySet<string> = new Set<NativeNetworkInterfaceType>([
+  'wifi',
+  'cellular',
+  'wired',
+  'vpn',
+  'other',
+  'none',
+]);
+const VALID_TOAST_KINDS: ReadonlySet<string> = new Set<NativeToastKind>([
+  'clipboard',
+  'info',
+  'success',
+]);
+
 const VALID_THEME_SURFACES: ReadonlySet<string> = new Set<NativeThemeSurfaceKind>([
   'light',
   'dark',
@@ -677,6 +725,12 @@ export interface PocketAgentNativeBridge {
   dismissApprovalBanner?(payload: NativeDismissApprovalBannerPayload): void;
   /** PA-348: Sync active voice session mode, mute state, and normalized audio level. */
   syncVoiceState?(payload: NativeVoiceStatePayload): void;
+  /** PA-350: Display a short transient native frosted-glass pill toast (denied while locked). */
+  showToast?(payload: NativeToastPayload): void;
+  /** PA-350: Update per-scene iPad Stage Manager / App Switcher window title metadata. */
+  setWindowTitle?(payload: NativeWindowTitlePayload): void;
+  /** PA-350: Acquire or release this web scene's idle-timer keep-awake lease. */
+  setKeepAwake?(active: boolean): void;
 }
 
 declare global {
@@ -691,6 +745,8 @@ export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
 export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
+export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
+export const NATIVE_TERMINAL_ZOOM_EVENT = 'pocketagent:terminal-zoom';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -1019,6 +1075,72 @@ export const nativeBridge = {
     );
   },
 
+  showToast(payload: NativeToastPayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.showToast !== 'function') return;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.kind !== 'string' || !VALID_TOAST_KINDS.has(payload.kind)) return;
+    if (typeof payload.message !== 'string') return;
+    const collapsed = payload.message.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    const message = truncateSafeUnicode(collapsed, MAX_TOAST_MESSAGE_LENGTH).trim();
+    if (!message) return;
+    safeCall(() =>
+      bridge.showToast?.({
+        kind: payload.kind,
+        message,
+      }),
+    );
+  },
+
+  setWindowTitle(payload: NativeWindowTitlePayload): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setWindowTitle !== 'function') return;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.title !== 'string') return;
+    const collapsedTitle = payload.title.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    const title = truncateSafeUnicode(collapsedTitle, MAX_WINDOW_TITLE_LENGTH).trim();
+    if (!title) return;
+    let subtitle: string | undefined;
+    if (typeof payload.subtitle === 'string') {
+      const collapsedSub = payload.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const truncatedSub = truncateSafeUnicode(collapsedSub, MAX_WINDOW_SUBTITLE_LENGTH).trim();
+      if (truncatedSub) subtitle = truncatedSub;
+    }
+    safeCall(() =>
+      bridge.setWindowTitle?.(subtitle ? { title, subtitle } : { title }),
+    );
+  },
+
+  setKeepAwake(active: boolean): void {
+    const bridge = getNativeBridge();
+    if (!bridge || typeof bridge.setKeepAwake !== 'function') return;
+    safeCall(() => bridge.setKeepAwake?.(Boolean(active)));
+  },
+
+  onNetworkChange(
+    listener: (
+      detail: NativeNetworkChangeDetail,
+      event: CustomEvent<NativeNetworkChangeDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    return subscribeNetworkChange(listener);
+  },
+
+  onTerminalZoom(
+    listener: (
+      detail: NativeTerminalZoomDetail,
+      event: CustomEvent<NativeTerminalZoomDetail>,
+    ) => void,
+  ): () => void {
+    if (!isNativeApp() || typeof window.addEventListener !== 'function') {
+      return () => {};
+    }
+    return subscribeTerminalZoom(listener);
+  },
+
   onNativeChromeAction(
     listener: (
       detail: NativeChromeActionDetail,
@@ -1129,6 +1251,173 @@ export function resolveNativeTerminalSequence(detail: NativeKeyEventDetail): str
 let pendingQuickCapture = false;
 const quickCaptureListeners = new Set<() => void>();
 
+type NetworkChangeListener = (
+  detail: NativeNetworkChangeDetail,
+  event: CustomEvent<NativeNetworkChangeDetail>,
+) => void;
+type TerminalZoomListener = (
+  detail: NativeTerminalZoomDetail,
+  event: CustomEvent<NativeTerminalZoomDetail>,
+) => void;
+
+const networkChangeListeners = new Set<NetworkChangeListener>();
+let removeNetworkChangeWindowListener: (() => void) | null = null;
+
+function subscribeNetworkChange(listener: NetworkChangeListener): () => void {
+  networkChangeListeners.add(listener);
+  if (networkChangeListeners.size === 1 && !removeNetworkChangeWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeNetworkChangeDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (typeof detail.online !== 'boolean') return;
+      if (
+        typeof detail.interfaceType !== 'string' ||
+        !VALID_NETWORK_INTERFACES.has(detail.interfaceType)
+      ) {
+        return;
+      }
+      if (
+        typeof detail.generation !== 'number' ||
+        !Number.isFinite(detail.generation) ||
+        detail.generation < 0
+      ) {
+        return;
+      }
+      const normalized: NativeNetworkChangeDetail = {
+        online: detail.online,
+        interfaceType: detail.interfaceType,
+        generation: Math.trunc(detail.generation),
+      };
+      for (const cb of [...networkChangeListeners]) {
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_NETWORK_CHANGE_EVENT, handler);
+    const boundWindow = window;
+    removeNetworkChangeWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_NETWORK_CHANGE_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    networkChangeListeners.delete(listener);
+    if (networkChangeListeners.size === 0 && removeNetworkChangeWindowListener) {
+      removeNetworkChangeWindowListener();
+      removeNetworkChangeWindowListener = null;
+    }
+  };
+}
+
+const terminalZoomListeners = new Set<TerminalZoomListener>();
+let removeTerminalZoomWindowListener: (() => void) | null = null;
+
+function subscribeTerminalZoom(listener: TerminalZoomListener): () => void {
+  terminalZoomListeners.add(listener);
+  if (terminalZoomListeners.size === 1 && !removeTerminalZoomWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeTerminalZoomDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (
+        typeof detail.delta !== 'number' ||
+        !Number.isInteger(detail.delta) ||
+        detail.delta === 0 ||
+        Math.abs(detail.delta) > 20
+      ) {
+        return;
+      }
+      const normalized: NativeTerminalZoomDetail = { delta: detail.delta };
+      for (const cb of [...terminalZoomListeners]) {
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_TERMINAL_ZOOM_EVENT, handler);
+    const boundWindow = window;
+    removeTerminalZoomWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_TERMINAL_ZOOM_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    terminalZoomListeners.delete(listener);
+    if (terminalZoomListeners.size === 0 && removeTerminalZoomWindowListener) {
+      removeTerminalZoomWindowListener();
+      removeTerminalZoomWindowListener = null;
+    }
+  };
+}
+
+let nativeKeepAwakeLeaseCount = 0;
+let removeKeepAwakeLifecycleListeners: (() => void) | null = null;
+
+/**
+ * PA-350: Acquires a ref-counted keep-awake lease for the native iOS/iPadOS
+ * shell (`setKeepAwake(true)`). Strict no-op in regular browsers. Used only
+ * while a voice session is live or when the user enables Keep Awake on a live
+ * terminal or CI build watch; automatically releases on pagehide/background.
+ */
+export function acquireNativeKeepAwake(): () => void {
+  const bridge = getNativeBridge();
+  if (!bridge || typeof bridge.setKeepAwake !== 'function') return () => {};
+
+  nativeKeepAwakeLeaseCount += 1;
+  if (nativeKeepAwakeLeaseCount === 1) {
+    nativeBridge.setKeepAwake(true);
+    const cleanups: Array<() => void> = [];
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const boundWindow = window;
+      const onPageHide = (): void => {
+        resetNativeKeepAwakeLeases();
+      };
+      boundWindow.addEventListener('pagehide', onPageHide);
+      cleanups.push(() => boundWindow.removeEventListener('pagehide', onPageHide));
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const boundDoc = document;
+      const onVisibility = (): void => {
+        if (nativeKeepAwakeLeaseCount <= 0) return;
+        if (boundDoc.visibilityState === 'visible') {
+          nativeBridge.setKeepAwake(true);
+        } else {
+          nativeBridge.setKeepAwake(false);
+        }
+      };
+      boundDoc.addEventListener('visibilitychange', onVisibility);
+      cleanups.push(() => boundDoc.removeEventListener('visibilitychange', onVisibility));
+    }
+    removeKeepAwakeLifecycleListeners = () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    nativeKeepAwakeLeaseCount = Math.max(0, nativeKeepAwakeLeaseCount - 1);
+    if (nativeKeepAwakeLeaseCount === 0) {
+      removeKeepAwakeLifecycleListeners?.();
+      removeKeepAwakeLifecycleListeners = null;
+      nativeBridge.setKeepAwake(false);
+    }
+  };
+}
+
+/** Releases all active web keep-awake leases (on logout, pagehide, or in tests). */
+export function resetNativeKeepAwakeLeases(): void {
+  removeKeepAwakeLifecycleListeners?.();
+  removeKeepAwakeLifecycleListeners = null;
+  if (nativeKeepAwakeLeaseCount > 0) {
+    nativeBridge.setKeepAwake(false);
+  }
+  nativeKeepAwakeLeaseCount = 0;
+}
+
 export function requestNotesQuickCapture(): void {
   pendingQuickCapture = true;
   for (const listener of [...quickCaptureListeners]) {
@@ -1156,6 +1445,13 @@ export function subscribeNotesQuickCapture(listener: () => void): () => void {
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
+  networkChangeListeners.clear();
+  removeNetworkChangeWindowListener?.();
+  removeNetworkChangeWindowListener = null;
+  terminalZoomListeners.clear();
+  removeTerminalZoomWindowListener?.();
+  removeTerminalZoomWindowListener = null;
+  resetNativeKeepAwakeLeases();
 }
 
 function normalizeSafeHashRoute(raw: string): string | null {

@@ -141,6 +141,9 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case showApprovalBanner
     case dismissApprovalBanner
     case syncVoiceState
+    case showToast
+    case setWindowTitle
+    case setKeepAwake
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -163,6 +166,9 @@ public enum BridgeMessage: Equatable, Sendable {
     case showApprovalBanner(ApprovalBannerPayload)
     case dismissApprovalBanner(DismissApprovalBannerPayload)
     case syncVoiceState(VoiceStateSyncPayload)
+    case showToast(NativeToastPayload)
+    case setWindowTitle(WindowTitlePayload)
+    case setKeepAwake(Bool)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -184,6 +190,9 @@ public enum BridgeMessage: Equatable, Sendable {
         case .showApprovalBanner: return .showApprovalBanner
         case .dismissApprovalBanner: return .dismissApprovalBanner
         case .syncVoiceState: return .syncVoiceState
+        case .showToast: return .showToast
+        case .setWindowTitle: return .setWindowTitle
+        case .setKeepAwake: return .setKeepAwake
         }
     }
 }
@@ -693,6 +702,29 @@ public enum BridgeMessageDecoder {
             }
             return .syncVoiceState(try NativeChromeValidator.decodeSyncVoiceState(from: rawDict))
 
+        case .showToast:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .showToast(try NativeToastValidator.decode(from: rawDict))
+
+        case .setWindowTitle:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .setWindowTitle(try WindowTitleValidator.decode(from: rawDict))
+
+        case .setKeepAwake:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "active"])
+            let payload: SetKeepAwakeEnvelope = try decodeTyped(
+                SetKeepAwakeEnvelope.self,
+                from: data,
+                fallbackField: "active"
+            )
+            return .setKeepAwake(payload.active)
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -881,4 +913,8 @@ private struct SetSwipeBackEnabledEnvelope: Decodable {
 private struct SetThemeSurfaceEnvelope: Decodable {
     let surface: String
     let backgroundHex: String
+}
+
+private struct SetKeepAwakeEnvelope: Decodable {
+    let active: Bool
 }

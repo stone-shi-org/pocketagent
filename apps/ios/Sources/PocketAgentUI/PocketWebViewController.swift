@@ -153,6 +153,7 @@ public final class PocketWebViewController: UIViewController {
     public let webView: PocketWKWebView
     public let shellState: WebShellState
     public let chromeStore: NativeChromeStore?
+    public let toastPresenter: ToastPresenter?
     public let isPresentedAsSheet: Bool
 
     private let audioSessionInstanceID = UUID()
@@ -182,7 +183,10 @@ public final class PocketWebViewController: UIViewController {
     private var urlObservation: NSKeyValueObservation?
     private var keyboardObserver: NSObjectProtocol?
     private var spotlightResyncObserver: NSObjectProtocol?
+    private var networkPathObserver: NSObjectProtocol?
     private var pendingSpotlightResyncReason: SpotlightResyncReason?
+    private var pendingNetworkChange: NetworkChangeEventPayload?
+    private var windowTitleState = WindowTitleStateMachine()
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
@@ -190,6 +194,9 @@ public final class PocketWebViewController: UIViewController {
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
     private weak var presentedScannerController: UIViewController?
+    private var isTerminalFocused = false
+    private var terminalPinchQuantizer = TerminalPinchQuantizer()
+    private var terminalPinchGestureRecognizer: UIPinchGestureRecognizer?
     private var swipeBackEnabled = false
     private var swipeBackDidTriggerThresholdHaptic = false
     private var swipeBackGestureRecognizer: UIScreenEdgePanGestureRecognizer?
@@ -209,6 +216,7 @@ public final class PocketWebViewController: UIViewController {
     public init(
         shellState: WebShellState,
         chromeStore: NativeChromeStore? = nil,
+        toastPresenter: ToastPresenter? = nil,
         isPresentedAsSheet: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -218,6 +226,7 @@ public final class PocketWebViewController: UIViewController {
     ) {
         self.shellState = shellState
         self.chromeStore = chromeStore
+        self.toastPresenter = toastPresenter
         self.isPresentedAsSheet = isPresentedAsSheet
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -271,6 +280,7 @@ public final class PocketWebViewController: UIViewController {
         Task { @MainActor in
             AudioSessionManager.shared.unregisterRemoteCommandHandler(for: instanceID)
             AudioSessionManager.shared.setActive(false, for: instanceID)
+            KeepAwakeManager.shared.releaseWebOwner(instanceID)
         }
     }
 
@@ -297,16 +307,24 @@ public final class PocketWebViewController: UIViewController {
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         chromeStore?.setLocked(locked)
+        windowTitleState.setLocked(locked)
+        applyWindowSceneTitle()
         if locked {
+            toastPresenter?.dismiss()
+            isTerminalFocused = false
             cancelActiveSwipeBackGesture()
+            cancelActiveTerminalPinchGesture()
+            KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
             dismissPresentedModalsForLock()
             webView.endEditing(true)
             resignFirstResponder()
         } else {
             flushPendingNavigationIfNeeded()
             flushPendingSpotlightResyncIfNeeded()
+            flushPendingNetworkChangeIfNeeded()
         }
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
     }
 
     public func dismissPresentedModalsForLock() {
@@ -358,7 +376,13 @@ public final class PocketWebViewController: UIViewController {
         ])
 
         installSwipeBackGesture()
+        installTerminalPinchGesture()
         installObservations()
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        applyWindowSceneTitle()
     }
 
     public func configure(
@@ -384,13 +408,18 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask?.cancel()
         initialPaintRevealTask = nil
         swipeBackEnabled = false
+        isTerminalFocused = false
         cancelActiveSwipeBackGesture()
+        cancelActiveTerminalPinchGesture()
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
+        toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.onDockVisibilityChanged = nil
         chromeStore?.onVoiceNowPlayingChanged = nil
         chromeStore?.teardown()
@@ -408,7 +437,12 @@ public final class PocketWebViewController: UIViewController {
             NotificationCenter.default.removeObserver(spotlightResyncObserver)
             self.spotlightResyncObserver = nil
         }
+        if let networkPathObserver {
+            NotificationCenter.default.removeObserver(networkPathObserver)
+            self.networkPathObserver = nil
+        }
         pendingSpotlightResyncReason = nil
+        pendingNetworkChange = nil
     }
 
     public func loadIfNeeded(profile: ServerProfile, initialURL: URL? = nil) {
@@ -423,20 +457,28 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask = nil
         lastPrefetchedSignature = nil
         pendingSpotlightResyncReason = nil
+        pendingNetworkChange = nil
         if let previousProfileID = activeProfileID, previousProfileID != profile.id {
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
         }
         swipeBackEnabled = false
+        isTerminalFocused = false
         cancelActiveSwipeBackGesture()
+        cancelActiveTerminalPinchGesture()
         updateSwipeBackRecognizerState()
+        updateTerminalPinchRecognizerState()
+        toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
         chromeStore?.resetStateOnLogoutOrServerSwitch()
         chromeStore?.setHasLoadError(false)
         syncNativeDockAttribute(visible: false)
         webView.suppressInputAssistant = false
+        windowTitleState.resetForServerSwitch()
+        applyWindowSceneTitle()
         applyThemeSurface(.defaultLight)
 
         activeProfile = profile
@@ -695,18 +737,28 @@ public final class PocketWebViewController: UIViewController {
             routeNewWindowURL(target)
 
         case .setTerminalFocused(let focused):
+            isTerminalFocused = focused
             webView.suppressInputAssistant = focused
             if focused {
                 webView.applyInputAssistantSuppression()
             }
+            updateTerminalPinchRecognizerState()
 
         case .openServerSwitcher:
             onOpenServerSwitcher?()
 
         case .setAuthenticated(let authenticated):
             chromeStore?.setAuthenticated(authenticated)
+            windowTitleState.setAuthenticated(authenticated)
+            applyWindowSceneTitle()
             if !authenticated {
+                toastPresenter?.dismiss()
+                pendingNetworkChange = nil
+                isTerminalFocused = false
+                cancelActiveTerminalPinchGesture()
+                updateTerminalPinchRecognizerState()
                 AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut(ownerID: audioSessionInstanceID)
                 syncNativeDockAttribute(visible: false)
             }
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
@@ -752,6 +804,7 @@ public final class PocketWebViewController: UIViewController {
 
         case .syncNavState(let payload):
             chromeStore?.applyNavState(payload)
+            updateTerminalPinchRecognizerState()
 
         case .showApprovalBanner(let payload):
             chromeStore?.applyShowApprovalBanner(payload)
@@ -761,7 +814,28 @@ public final class PocketWebViewController: UIViewController {
 
         case .syncVoiceState(let payload):
             chromeStore?.applyVoiceState(payload)
+
+        case .showToast(let payload):
+            toastPresenter?.show(payload, isLocked: isCurrentlyLocked)
+
+        case .setWindowTitle(let payload):
+            windowTitleState.apply(payload)
+            applyWindowSceneTitle()
+
+        case .setKeepAwake(let active):
+            KeepAwakeManager.shared.setWebLease(active, for: audioSessionInstanceID)
         }
+    }
+
+    private func applyWindowSceneTitle() {
+        guard !isPresentedAsSheet else { return }
+        guard let scene = view.window?.windowScene else { return }
+        let effective = AppLockPolicy.effectiveWindowTitle(
+            windowTitleState.effective,
+            isLocked: isCurrentlyLocked
+        )
+        scene.title = effective.title
+        scene.subtitle = effective.subtitle ?? ""
     }
 
     private func applyThemeSurface(_ payload: ThemeSurfacePayload) {
@@ -891,6 +965,74 @@ public final class PocketWebViewController: UIViewController {
 
     private func updateSwipeBackRecognizerState() {
         swipeBackGestureRecognizer?.isEnabled = shouldSwipeBackRecognizerBeEnabled
+    }
+
+    private var shouldTerminalPinchBeEnabled: Bool {
+        let onTerminalRoute = chromeStore?.dock.nav.routeKind == .terminal
+        return (isTerminalFocused || onTerminalRoute)
+            && !isCurrentlyLocked
+            && !isTornDown
+            && isSwipeBackURLAllowed
+    }
+
+    private var canTerminalPinchNow: Bool {
+        shouldTerminalPinchBeEnabled
+            && AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked)
+            && presentedViewController == nil
+    }
+
+    private func installTerminalPinchGesture() {
+        let recognizer = UIPinchGestureRecognizer(
+            target: self,
+            action: #selector(handleTerminalPinch(_:))
+        )
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = self
+        recognizer.isEnabled = false
+        view.addGestureRecognizer(recognizer)
+        terminalPinchGestureRecognizer = recognizer
+    }
+
+    private func updateTerminalPinchRecognizerState() {
+        let enabled = shouldTerminalPinchBeEnabled
+        if !enabled {
+            terminalPinchQuantizer.end()
+        }
+        terminalPinchGestureRecognizer?.isEnabled = enabled
+    }
+
+    private func cancelActiveTerminalPinchGesture() {
+        terminalPinchQuantizer.end()
+        if let recognizer = terminalPinchGestureRecognizer, recognizer.isEnabled {
+            recognizer.isEnabled = false
+            recognizer.isEnabled = shouldTerminalPinchBeEnabled
+        }
+    }
+
+    @objc private func handleTerminalPinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard canTerminalPinchNow else {
+            cancelActiveTerminalPinchGesture()
+            return
+        }
+        switch recognizer.state {
+        case .began:
+            terminalPinchQuantizer.begin()
+        case .changed:
+            let steps = terminalPinchQuantizer.update(scale: Double(recognizer.scale))
+            for delta in steps {
+                guard canTerminalPinchNow else { break }
+                HapticsManager.shared.trigger(.selection, isLocked: isCurrentlyLocked)
+                NativeBridgeHandler.dispatchTerminalZoom(
+                    TerminalZoomEventPayload(delta: delta),
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
+        case .ended, .cancelled, .failed:
+            terminalPinchQuantizer.end()
+        default:
+            break
+        }
     }
 
     private func installSwipeBackGesture() {
@@ -1146,10 +1288,15 @@ public final class PocketWebViewController: UIViewController {
                 self.shellState.currentURL = url
                 if self.originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                     self.setSwipeBackEnabled(false)
+                    self.isTerminalFocused = false
+                    self.updateTerminalPinchRecognizerState()
+                    self.windowTitleState.resetForServerSwitch()
+                    self.applyWindowSceneTitle()
                     self.applyThemeSurface(.defaultLight)
                     self.syncNativeDockAttribute(visible: false)
                 } else {
                     self.updateSwipeBackRecognizerState()
+                    self.updateTerminalPinchRecognizerState()
                 }
                 if let profileID = self.activeProfileID,
                    self.originGuard?.isSameOriginNavigation(url: url) == true {
@@ -1177,6 +1324,17 @@ public final class PocketWebViewController: UIViewController {
                 self?.handleSpotlightResyncRequested(rawReason: rawReason)
             }
         }
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkPathObserver.networkDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
+            Task { @MainActor [weak self] in
+                guard let payload else { return }
+                self?.handleNetworkPathDidChange(payload)
+            }
+        }
     }
 
     private func handleNavigationError(_ error: Error) {
@@ -1202,6 +1360,41 @@ public final class PocketWebViewController: UIViewController {
         shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
         chromeStore?.setHasLoadError(true)
+        KeepAwakeManager.shared.handleDisconnectedOrLoggedOut(ownerID: audioSessionInstanceID)
+    }
+
+    private func handleNetworkPathDidChange(_ payload: NetworkChangeEventPayload) {
+        guard !isTornDown, payload.online else { return }
+        if isCurrentlyLocked || !shellState.hasLoadedOnce {
+            pendingNetworkChange = payload
+            return
+        }
+        dispatchNetworkChangeIfEligible(payload)
+    }
+
+    private func flushPendingNetworkChangeIfNeeded() {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let pending = pendingNetworkChange else {
+            return
+        }
+        pendingNetworkChange = nil
+        dispatchNetworkChangeIfEligible(pending)
+    }
+
+    private func dispatchNetworkChangeIfEligible(_ payload: NetworkChangeEventPayload) {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        NativeBridgeHandler.dispatchNetworkChange(
+            payload,
+            to: webView,
+            originGuard: originGuard
+        )
     }
 
     private func flushPendingNavigationIfNeeded() {
@@ -1260,6 +1453,8 @@ extension PocketWebViewController: WKNavigationDelegate {
             shellState.currentURL = url
             if originGuard?.isAllowed(url: url, isMainFrame: true) != true || url.path.hasPrefix("/code") {
                 setSwipeBackEnabled(false)
+                isTerminalFocused = false
+                updateTerminalPinchRecognizerState()
                 applyThemeSurface(.defaultLight)
                 syncNativeDockAttribute(visible: false)
             }
@@ -1283,10 +1478,12 @@ extension PocketWebViewController: WKNavigationDelegate {
             onDidFinishLoad?(activeProfileID, Date())
         }
         syncNativeDockAttribute(visible: chromeStore?.dock.shouldReserveBottomInset ?? false)
+        applyWindowSceneTitle()
         revealAfterFirstPaint()
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
         flushPendingSpotlightResyncIfNeeded()
+        flushPendingNetworkChangeIfNeeded()
     }
 
     public func webView(
@@ -1307,8 +1504,15 @@ extension PocketWebViewController: WKNavigationDelegate {
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
         chromeStore?.resetStateOnLogoutOrServerSwitch()
+        toastPresenter?.dismiss()
+        isTerminalFocused = false
+        cancelActiveTerminalPinchGesture()
+        updateTerminalPinchRecognizerState()
+        windowTitleState.resetForServerSwitch()
+        applyWindowSceneTitle()
         self.webView.suppressInputAssistant = false
         setSwipeBackEnabled(false)
         applyThemeSurface(.defaultLight)
@@ -1415,6 +1619,9 @@ extension PocketWebViewController: WKNavigationDelegate {
 
 extension PocketWebViewController: UIGestureRecognizerDelegate {
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            return canTerminalPinchNow
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return true }
         guard canSwipeBackNow else { return false }
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
@@ -1432,6 +1639,11 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            // Only while PTY terminal pinch is active, prevent WKScrollView from
+            // intercepting the pinch as page zoom; Notes/Ink/Chat stay untouched.
+            return canTerminalPinchNow && (otherGestureRecognizer is UIPinchGestureRecognizer)
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
         // Require WKScrollView and inner overflow scroll views (WKChildScrollView)
         // to yield to the left-edge recognizer on enabled detail routes.
@@ -1442,6 +1654,9 @@ extension PocketWebViewController: UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        if gestureRecognizer === terminalPinchGestureRecognizer {
+            return false
+        }
         guard gestureRecognizer === swipeBackGestureRecognizer else { return false }
         // Allow simultaneous touch tracking with WebKit's non-pan touch recognizer
         // (UIWebTouchEventsGestureRecognizer) so it does not prevent the left-edge

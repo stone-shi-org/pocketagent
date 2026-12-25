@@ -112,6 +112,10 @@ import { VaultWorktreeMergeDialog } from '../components/VaultWorktreeMergeDialog
 import { useHostApi, useHostEndpoint, useHubHostId } from '../hosts/HostContext.js';
 import { useIsDesktop, useIsWidePane } from '../hooks/useMediaQuery.js';
 import { useNoteDictation } from '../notes/useNoteDictation.js';
+import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
 import { nativeBridge } from '../native-bridge.js';
 import {
   breakoutDocumentTitle,
@@ -6606,6 +6610,26 @@ export function NotesVaultPage({
       virtualLabel: matchedVirtualView?.label ?? null,
     });
   }, [breakout, notePath, vault?.name, matchedVirtualView?.label]);
+
+  // PA-350: Report active note/vault title for iPad Stage Manager / App Switcher
+  // window titles (strict no-op in regular browsers).
+  useEffect(() => {
+    const scopeKey = `notes:${vaultId}`;
+    const label = breakoutDocumentTitle({
+      notePath: notePath ?? null,
+      vaultName: vault?.name ?? null,
+      virtualLabel: matchedVirtualView?.label ?? null,
+    });
+    const subtitle = vault?.name && vault.name !== label ? vault.name : null;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: label,
+      subtitle,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [vaultId, notePath, vault?.name, matchedVirtualView?.label]);
   const canNavigateBack = canGoBack(activeTrail);
   const canNavigateForward = canGoForward(activeTrail);
   const backTargetPath = peekBackPath(activeTrail);

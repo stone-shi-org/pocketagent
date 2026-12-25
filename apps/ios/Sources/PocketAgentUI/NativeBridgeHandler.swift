@@ -18,6 +18,8 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let nativeScanResultEventName = "pocketagent:native-scan-result"
     public static let nativeSpotlightResyncEventName = "pocketagent:native-spotlight-resync"
     public static let nativeChromeActionEventName = "pocketagent:native-chrome-action"
+    public static let networkChangeEventName = "pocketagent:network-change"
+    public static let terminalZoomEventName = "pocketagent:terminal-zoom"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -153,6 +155,22 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeChromeActionEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchNetworkChange(
+        _ payload: NetworkChangeEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: networkChangeEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchTerminalZoom(
+        _ payload: TerminalZoomEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: terminalZoomEventName, payload: payload, to: webView, originGuard: originGuard)
     }
 
     public static func syncNativeDockVisibilityAttribute(

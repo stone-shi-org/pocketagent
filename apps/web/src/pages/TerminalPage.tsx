@@ -35,7 +35,21 @@ import {
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useVisualViewportBox } from '../hooks/useVisualViewportBox.js';
 import { computeCursorScrollTop } from '../terminal/viewport.js';
-import { nativeBridge, resolveNativeTerminalSequence } from '../native-bridge.js';
+import {
+  resolveInitialTerminalFontSize,
+  setTerminalFontSize,
+  stepTerminalFontSize,
+} from '../agent/terminal-font-pref.js';
+import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
+import {
+  acquireNativeKeepAwake,
+  isNativeApp,
+  nativeBridge,
+  resolveNativeTerminalSequence,
+} from '../native-bridge.js';
 
 interface Props {
   sessionId: string;
@@ -158,6 +172,7 @@ export function TerminalPage({
   const [confirmingStop, setConfirmingStop] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [reattaching, setReattaching] = useState(false);
+  const [keepAwake, setKeepAwake] = useState(false);
   const [recreatePrompt, setRecreatePrompt] = useState<{
     sessionName: string;
     cwd: string;
@@ -506,6 +521,29 @@ export function TerminalPage({
   const takeOverSizeRef = useRef(false);
   takeOverSizeRef.current = takeOverSize;
 
+  // PA-350: Report active terminal title for iPad Stage Manager / App Switcher
+  // window metadata (strict no-op in regular browsers).
+  useEffect(() => {
+    const scopeKey = `session:${sessionId}`;
+    if (!active || !session?.title) return;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: session.title,
+      subtitle: session.workspaceLabel ?? null,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [active, sessionId, session?.title, session?.workspaceLabel]);
+
+  // PA-350: Release opt-in Keep Awake automatically on disconnect, exit,
+  // tab switch, or unmount.
+  const keepAwakeAlive = !isTerminalStatus(status);
+  useEffect(() => {
+    if (!keepAwake || !active || !keepAwakeAlive || connection !== 'connected') return;
+    return acquireNativeKeepAwake();
+  }, [keepAwake, active, keepAwakeAlive, connection]);
+
   // ---- Responsive sizing ---------------------------------------------------
   const applyFit = useCallback((force = false) => {
     const fit = fitRef.current;
@@ -570,6 +608,26 @@ export function TerminalPage({
       window.visualViewport?.removeEventListener('resize', schedule);
     };
   }, [applyFit]);
+
+  // PA-350: Native iOS/iPadOS terminal pinch-to-zoom (`pocketagent:terminal-zoom`).
+  // Steps xterm.js font size in discrete 1 pt increments, persists via
+  // `terminal-font-pref.ts`, and re-fits the grid. Strict no-op in browsers.
+  useEffect(() => {
+    if (!active) return;
+    return nativeBridge.onTerminalZoom((detail) => {
+      const term = termRef.current;
+      if (!term) return;
+      const current =
+        typeof term.options.fontSize === 'number' && Number.isFinite(term.options.fontSize)
+          ? term.options.fontSize
+          : resolveInitialTerminalFontSize();
+      const next = stepTerminalFontSize(current, detail.delta);
+      if (next === current) return;
+      term.options.fontSize = next;
+      setTerminalFontSize(next);
+      applyFit(true);
+    });
+  }, [active, applyFit]);
 
   // ---- Actions -------------------------------------------------------------
   const sendRaw = useCallback((data: string, opts?: { fromTouch?: boolean }) => {
@@ -773,6 +831,21 @@ export function TerminalPage({
           <ConnectionBadge state={connection} />
           <StatusBadge status={status} />
         </div>
+        {isNativeApp() && alive && (
+          <button
+            type="button"
+            className={`icon-btn${keepAwake ? ' active' : ''}`}
+            aria-pressed={keepAwake}
+            aria-label={keepAwake ? 'Disable keep screen awake' : 'Keep screen awake'}
+            title={keepAwake ? 'Screen kept awake while connected' : 'Keep screen awake while connected'}
+            onClick={() => {
+              nativeBridge.haptic('selection');
+              setKeepAwake((v) => !v);
+            }}
+          >
+            {keepAwake ? 'Awake' : 'Wake'}
+          </button>
+        )}
         {alive && (
           <button type="button" className="danger icon-btn" onClick={() => setConfirmingStop(true)}>
             {session?.adopted ? 'Detach' : 'Stop'}

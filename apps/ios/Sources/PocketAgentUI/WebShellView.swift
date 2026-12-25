@@ -16,6 +16,7 @@ public struct WebShellView: View {
     public let initialURL: URL?
     @ObservedObject public var shellState: WebShellState
     public let chromeStore: NativeChromeStore?
+    public let toastPresenter: ToastPresenter?
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
@@ -33,6 +34,7 @@ public struct WebShellView: View {
         initialURL: URL? = nil,
         shellState: WebShellState,
         chromeStore: NativeChromeStore? = nil,
+        toastPresenter: ToastPresenter? = nil,
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
@@ -49,6 +51,7 @@ public struct WebShellView: View {
         self.initialURL = initialURL
         self.shellState = shellState
         self.chromeStore = chromeStore
+        self.toastPresenter = toastPresenter
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
@@ -73,6 +76,7 @@ public struct WebShellView: View {
                 initialURL: initialURL,
                 shellState: shellState,
                 chromeStore: chromeStore,
+                toastPresenter: toastPresenter,
                 reloadToken: reloadToken,
                 flushCookiesToken: flushCookiesToken,
                 navigationCommand: navigationCommand,
@@ -106,6 +110,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let initialURL: URL?
     let shellState: WebShellState
     let chromeStore: NativeChromeStore?
+    let toastPresenter: ToastPresenter?
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
@@ -143,6 +148,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         let controller = PocketWebViewController(
             shellState: shellState,
             chromeStore: chromeStore,
+            toastPresenter: toastPresenter,
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,

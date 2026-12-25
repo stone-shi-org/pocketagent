@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  clearActiveWindowContextTitle,
+  reportActiveWindowContextTitle,
+} from '../agent/window-title.js';
 import { nativeBridge } from '../native-bridge.js';
 import type {
   AgentBuildWatch,
@@ -1371,6 +1375,17 @@ export function PlannerChatPane({
     () => extractConversationTailForAutocomplete(transcript?.items ?? []),
     [transcript?.items],
   );
+  useEffect(() => {
+    if (!active || embedded || !chat?.title) return;
+    const scopeKey = `planner:${chatId}`;
+    reportActiveWindowContextTitle({
+      scopeKey,
+      title: chat.title,
+    });
+    return () => {
+      clearActiveWindowContextTitle(scopeKey);
+    };
+  }, [active, embedded, chatId, chat?.title]);
   const autocompleteTarget = useMemo(() => ({ chatId }), [chatId]);
 
   const refreshArtifacts = useCallback(async () => {

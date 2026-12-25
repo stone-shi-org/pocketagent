@@ -14,6 +14,7 @@ struct PocketAgentApp: App {
     init() {
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
+        NetworkPathObserver.shared.start()
     }
 
     var body: some Scene {

@@ -170,11 +170,14 @@ public enum AppLockPolicy {
             return focused ? .deny : .allow
         case .setSwipeBackEnabled(let enabled):
             return enabled ? .deny : .allow
+        case .setKeepAwake(let active):
+            return active ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
              .endLiveActivity,
              .setThemeSurface,
+             .setWindowTitle,
              .syncNavState,
              .dismissApprovalBanner,
              .syncVoiceState:
@@ -186,9 +189,20 @@ public enum AppLockPolicy {
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
-             .haptic:
+             .haptic,
+             .showToast:
             return .deny
         }
+    }
+
+    /// Returns the effective `UIWindowScene` title metadata for the given lock
+    /// state — always redacting to `"PocketAgent"` (empty subtitle) while App
+    /// Lock is active so locked App Switcher previews never leak session or note titles.
+    public static func effectiveWindowTitle(
+        _ requested: WindowTitlePayload,
+        isLocked: Bool
+    ) -> WindowTitlePayload {
+        isLocked ? .defaultTitle : requested
     }
 
     public static func allows(

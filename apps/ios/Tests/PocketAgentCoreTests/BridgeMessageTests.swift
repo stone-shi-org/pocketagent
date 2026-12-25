@@ -1072,4 +1072,129 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(actionScript.contains(#"new CustomEvent("pocketagent:native-chrome-action""#))
         XCTAssertTrue(actionScript.contains("window.location.origin"))
     }
+
+    func testShowToastSetWindowTitleAndSetKeepAwakeDecodingAndValidation() throws {
+        // showToast: valid kinds
+        for kind in NativeToastKind.allCases {
+            let json = #"{"type":"showToast","kind":""# + kind.rawValue + #"","message":"Copied from terminal"}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard),
+                .showToast(NativeToastPayload(kind: kind, message: "Copied from terminal"))
+            )
+        }
+
+        // showToast: rejects invalid kind, empty/control/oversized message, and extra keys
+        let tooLongToast = String(repeating: "a", count: NativeToastValidator.maxMessageScalars + 1)
+        let badToasts: [(String, BridgeMessageError)] = [
+            (#"{"type":"showToast","kind":"error","message":"Oops"}"#, .invalidField("kind")),
+            (#"{"type":"showToast","kind":"clipboard","message":"   "}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":"line1\nline2"}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":""# + tooLongToast + #""}"#, .invalidField("message")),
+            (#"{"type":"showToast","kind":"clipboard","message":"Copied","clipboardText":"secret"}"#, .disallowedField("clipboardText")),
+        ]
+        for (raw, expected) in badToasts {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // setWindowTitle: valid with and without subtitle, strips control chars and caps length
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setWindowTitle","title":"Notes · ML Wiki","subtitle":"homesrv"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv"))
+        )
+        let noisyTitle = #"{"type":"setWindowTitle","title":"  homesrv\n\t·  Claude  ","subtitle":"  "}"#
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(jsonString: noisyTitle, frame: mainFrame, originGuard: originGuard),
+            .setWindowTitle(WindowTitlePayload(title: "homesrv · Claude", subtitle: nil))
+        )
+        let oversizedTitle = String(repeating: "🚀", count: WindowTitleConstants.maxTitleScalars + 10)
+        let cappedDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"setWindowTitle","title":""# + oversizedTitle + #""}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .setWindowTitle(let payload) = cappedDecoded {
+            XCTAssertEqual(payload.title.unicodeScalars.count, WindowTitleConstants.maxTitleScalars)
+        } else {
+            XCTFail("Expected setWindowTitle")
+        }
+
+        let badTitles: [(String, BridgeMessageError)] = [
+            (#"{"type":"setWindowTitle","title":"   "}"#, .invalidField("title")),
+            (#"{"type":"setWindowTitle","title":42}"#, .invalidField("title")),
+            (#"{"type":"setWindowTitle","title":"OK","subtitle":123}"#, .invalidField("subtitle")),
+            (#"{"type":"setWindowTitle","title":"OK","extra":"nope"}"#, .disallowedField("extra")),
+        ]
+        for (raw, expected) in badTitles {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // setKeepAwake: strict boolean and key allowlist
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setKeepAwake(true)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setKeepAwake(false)
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":"true"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("active"))
+        }
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setKeepAwake","active":true,"reason":"test"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("reason"))
+        }
+
+        // Origin-checked Native->Web scripts for network-change and terminal-zoom
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let networkScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:network-change",
+            payload: NetworkChangeEventPayload(online: true, interfaceType: .cellular, generation: 2),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(networkScript.contains(#"new CustomEvent("pocketagent:network-change""#))
+        XCTAssertTrue(networkScript.contains("window.location.origin"))
+        XCTAssertTrue(networkScript.contains(#""interfaceType":"cellular""#))
+
+        let zoomScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:terminal-zoom",
+            payload: TerminalZoomEventPayload(delta: 1),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(zoomScript.contains(#"new CustomEvent("pocketagent:terminal-zoom""#))
+        XCTAssertTrue(zoomScript.contains(#""delta":1"#))
+    }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { NoteVaultEvent } from '@pocketagent/protocol';
 import { ApiError, type ApiClient } from '../api/client.js';
+import { nativeBridge } from '../native-bridge.js';
 
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 
@@ -108,12 +109,23 @@ export function useVaultEvents({
       }
     };
 
+    // PA-350: On native iOS/iPadOS network path recovery/switch, reset backoff
+    // and abort any stale SSE read immediately instead of waiting for TCP timeout.
+    const unsubNetworkChange = nativeBridge.onNetworkChange((detail) => {
+      if (disposed || !detail.online) return;
+      attempt = 0;
+      clearRetry();
+      controller?.abort();
+      void connect();
+    });
+
     window.addEventListener('online', wakeUp);
     document.addEventListener('visibilitychange', onVisibility);
     void connect();
 
     return () => {
       disposed = true;
+      unsubNetworkChange();
       clearRetry();
       controller?.abort();
       window.removeEventListener('online', wakeUp);

@@ -14,6 +14,7 @@ import {
   type TerminalHintKind,
 } from '@pocketagent/protocol';
 import { DEFAULT_HOST, hostUrl, type HostEndpoint } from './host.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
@@ -145,10 +146,13 @@ export interface TerminalConnectionOptions {
   maxDelayMs?: number;
   /** Deterministic jitter in tests. */
   random?: () => number;
+  /** PA-350: How long to wait for a pong/frame after probing an open socket on network change. */
+  networkProbeTimeoutMs?: number;
 }
 
 const DEFAULT_BASE_DELAY = 500;
 const DEFAULT_MAX_DELAY = 15_000;
+const DEFAULT_NETWORK_PROBE_TIMEOUT_MS = 2_500;
 
 /**
  * The socket URL for one host (PA-60).
@@ -189,7 +193,10 @@ export class TerminalConnection {
   private attempt = 0;
   private state: ConnectionState = 'disconnected';
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private networkProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsubNetworkChange: (() => void) | null = null;
   private closedByUser = false;
+  private fatalClosed = false;
   private pendingSize: { cols: number; rows: number; force?: boolean } | null = null;
   /** See `open`'s `peek` option. */
   private peek = false;
@@ -200,6 +207,7 @@ export class TerminalConnection {
   private readonly baseDelay: number;
   private readonly maxDelay: number;
   private readonly random: () => number;
+  private readonly networkProbeTimeoutMs: number;
 
   constructor(options: TerminalConnectionOptions) {
     this.handlers = options.handlers;
@@ -208,6 +216,7 @@ export class TerminalConnection {
     this.baseDelay = options.baseDelayMs ?? DEFAULT_BASE_DELAY;
     this.maxDelay = options.maxDelayMs ?? DEFAULT_MAX_DELAY;
     this.random = options.random ?? Math.random;
+    this.networkProbeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS;
   }
 
   getState(): ConnectionState {
@@ -235,6 +244,97 @@ export class TerminalConnection {
     if (size) this.pendingSize = size;
     this.peek = opts?.peek ?? false;
     this.closedByUser = false;
+    this.fatalClosed = false;
+    this.ensureNetworkListener();
+    this.connect();
+  }
+
+  private ensureNetworkListener(): void {
+    if (this.unsubNetworkChange) return;
+    this.unsubNetworkChange = nativeBridge.onNetworkChange((detail) => {
+      if (!detail.online) return;
+      this.handleNetworkChange();
+    });
+  }
+
+  private clearNetworkListener(): void {
+    this.unsubNetworkChange?.();
+    this.unsubNetworkChange = null;
+  }
+
+  private clearNetworkProbeTimer(): void {
+    if (this.networkProbeTimer !== null) {
+      clearTimeout(this.networkProbeTimer);
+      this.networkProbeTimer = null;
+    }
+  }
+
+  /**
+   * PA-350: Triggered by native `NWPathMonitor` (`pocketagent:network-change`)
+   * when the device recovers connectivity or switches Wi-Fi <-> cellular <-> VPN.
+   * Immediately cancels exponential backoff, discards half-open connecting
+   * sockets, and probes seemingly-open sockets with `{ type: 'ping' }` so stale
+   * WebKit TCP connections re-establish promptly instead of stalling 15-30 s.
+   */
+  private handleNetworkChange(): void {
+    if (this.closedByUser || this.fatalClosed || !this.sessionId) return;
+    this.attempt = 0;
+
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.connect();
+      return;
+    }
+
+    if (!this.socket) {
+      this.connect();
+      return;
+    }
+
+    if (this.socket.readyState === 0) {
+      this.teardownStaleSocketAndReconnect();
+      return;
+    }
+
+    if (this.socket.readyState === 1) {
+      this.clearNetworkProbeTimer();
+      let sent = false;
+      try {
+        sent = this.send({ type: 'ping' });
+      } catch {
+        sent = false;
+      }
+      if (!sent) {
+        this.teardownStaleSocketAndReconnect();
+        return;
+      }
+      const probedSocket = this.socket;
+      this.networkProbeTimer = setTimeout(() => {
+        this.networkProbeTimer = null;
+        if (this.closedByUser || this.fatalClosed || this.socket !== probedSocket) return;
+        this.teardownStaleSocketAndReconnect();
+      }, this.networkProbeTimeoutMs);
+    }
+  }
+
+  private teardownStaleSocketAndReconnect(): void {
+    this.clearNetworkProbeTimer();
+    const stale = this.socket;
+    this.socket = null;
+    if (stale) {
+      stale.onopen = null;
+      stale.onmessage = null;
+      stale.onerror = null;
+      stale.onclose = null;
+      try {
+        stale.close();
+      } catch {
+        /* already closed or broken */
+      }
+    }
+    this.attempt = 0;
+    this.setState('reconnecting');
     this.connect();
   }
 
@@ -265,6 +365,7 @@ export class TerminalConnection {
     };
 
     socket.onmessage = (event: MessageEvent) => {
+      this.clearNetworkProbeTimer();
       this.handleMessage(event.data);
     };
 
@@ -273,6 +374,7 @@ export class TerminalConnection {
     };
 
     socket.onclose = (event: CloseEvent) => {
+      this.clearNetworkProbeTimer();
       this.socket = null;
       if (this.closedByUser) {
         this.setState('disconnected');
@@ -283,6 +385,8 @@ export class TerminalConnection {
       // is just "Reconnecting…" forever with no way out. Stop and say so,
       // rather than let this look identical to a transient drop.
       if (event.code === WsCloseCode.PROTOCOL_MISMATCH) {
+        this.fatalClosed = true;
+        this.clearNetworkListener();
         this.setState('disconnected');
         this.handlers.onFatal?.({
           reason: 'protocol_mismatch',
@@ -574,6 +678,8 @@ export class TerminalConnection {
   /** Detach and stop reconnecting. The server-side PTY keeps running. */
   close(): void {
     this.closedByUser = true;
+    this.clearNetworkListener();
+    this.clearNetworkProbeTimer();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -608,7 +714,10 @@ export class ConversationWatchConnection {
   private socket: WebSocket | null = null;
   private conversationId: string | null = null;
   private closedByUser = false;
+  private fatalClosed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private networkProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsubNetworkChange: (() => void) | null = null;
   private attempt = 0;
 
   private readonly onRemoved: (conversationId: string) => void;
@@ -618,6 +727,7 @@ export class ConversationWatchConnection {
   private readonly baseDelay: number;
   private readonly maxDelay: number;
   private readonly random: () => number;
+  private readonly networkProbeTimeoutMs: number;
 
   constructor(options: {
     onRemoved: (conversationId: string) => void;
@@ -634,6 +744,7 @@ export class ConversationWatchConnection {
     baseDelayMs?: number;
     maxDelayMs?: number;
     random?: () => number;
+    networkProbeTimeoutMs?: number;
   }) {
     this.onRemoved = options.onRemoved;
     this.onFatal = options.onFatal;
@@ -642,12 +753,86 @@ export class ConversationWatchConnection {
     this.baseDelay = options.baseDelayMs ?? DEFAULT_BASE_DELAY;
     this.maxDelay = options.maxDelayMs ?? DEFAULT_MAX_DELAY;
     this.random = options.random ?? Math.random;
+    this.networkProbeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS;
   }
 
   /** Start watching, connecting if necessary. */
   open(conversationId: string): void {
     this.conversationId = conversationId;
     this.closedByUser = false;
+    this.fatalClosed = false;
+    if (!this.unsubNetworkChange) {
+      this.unsubNetworkChange = nativeBridge.onNetworkChange((detail) => {
+        if (!detail.online) return;
+        this.handleNetworkChange();
+      });
+    }
+    this.connect();
+  }
+
+  private clearNetworkProbeTimer(): void {
+    if (this.networkProbeTimer !== null) {
+      clearTimeout(this.networkProbeTimer);
+      this.networkProbeTimer = null;
+    }
+  }
+
+  private handleNetworkChange(): void {
+    if (this.closedByUser || this.fatalClosed || !this.conversationId) return;
+    this.attempt = 0;
+
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.connect();
+      return;
+    }
+    if (!this.socket) {
+      this.connect();
+      return;
+    }
+    if (this.socket.readyState === 0) {
+      this.teardownStaleSocketAndReconnect();
+      return;
+    }
+    if (this.socket.readyState === 1) {
+      this.clearNetworkProbeTimer();
+      let sent = false;
+      try {
+        this.send({ type: 'ping' });
+        sent = true;
+      } catch {
+        sent = false;
+      }
+      if (!sent) {
+        this.teardownStaleSocketAndReconnect();
+        return;
+      }
+      const probedSocket = this.socket;
+      this.networkProbeTimer = setTimeout(() => {
+        this.networkProbeTimer = null;
+        if (this.closedByUser || this.fatalClosed || this.socket !== probedSocket) return;
+        this.teardownStaleSocketAndReconnect();
+      }, this.networkProbeTimeoutMs);
+    }
+  }
+
+  private teardownStaleSocketAndReconnect(): void {
+    this.clearNetworkProbeTimer();
+    const stale = this.socket;
+    this.socket = null;
+    if (stale) {
+      stale.onopen = null;
+      stale.onmessage = null;
+      stale.onerror = null;
+      stale.onclose = null;
+      try {
+        stale.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    this.attempt = 0;
     this.connect();
   }
 
@@ -670,6 +855,7 @@ export class ConversationWatchConnection {
     };
 
     socket.onmessage = (event: MessageEvent) => {
+      this.clearNetworkProbeTimer();
       if (typeof event.data !== 'string') return;
       let json: unknown;
       try {
@@ -689,6 +875,7 @@ export class ConversationWatchConnection {
     };
 
     socket.onclose = (event: CloseEvent) => {
+      this.clearNetworkProbeTimer();
       this.socket = null;
       if (this.closedByUser) return;
       // Pre-existing bug, fixed under PA-61: this branch was missing entirely,
@@ -698,6 +885,9 @@ export class ConversationWatchConnection {
       // connection indicator. Version skew being the steady state behind a Hub
       // turns that from a rare post-deploy blip into a permanent spin.
       if (event.code === WsCloseCode.PROTOCOL_MISMATCH) {
+        this.fatalClosed = true;
+        this.unsubNetworkChange?.();
+        this.unsubNetworkChange = null;
         this.onFatal?.({
           reason: 'protocol_mismatch',
           hostId: this.endpoint.id,
@@ -730,6 +920,9 @@ export class ConversationWatchConnection {
   /** Stop watching. Nothing on the server side needed this to have happened. */
   close(): void {
     this.closedByUser = true;
+    this.unsubNetworkChange?.();
+    this.unsubNetworkChange = null;
+    this.clearNetworkProbeTimer();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

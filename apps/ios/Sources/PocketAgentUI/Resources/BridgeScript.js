@@ -121,6 +121,7 @@
   const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
   const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
   const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -623,6 +624,59 @@
         mode: rawMode,
         muted: Boolean(input.muted),
         level,
+      });
+    },
+    showToast: function showToast(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.kind !== 'string' || !TOAST_KINDS.has(input.kind)) return;
+      if (typeof input.message !== 'string') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const collapsed = input.message.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const message = truncateSafeUnicode(collapsed, 120).trim();
+      if (!message) return;
+      post({
+        type: 'showToast',
+        kind: input.kind,
+        message,
+      });
+    },
+    setWindowTitle: function setWindowTitle(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.title !== 'string') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const collapsedTitle = input.title.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const title = truncateSafeUnicode(collapsedTitle, 80).trim();
+      if (!title) return;
+      const payload = {
+        type: 'setWindowTitle',
+        title,
+      };
+      if (typeof input.subtitle === 'string') {
+        const collapsedSub = input.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        const subtitle = truncateSafeUnicode(collapsedSub, 80).trim();
+        if (subtitle) {
+          payload.subtitle = subtitle;
+        }
+      }
+      post(payload);
+    },
+    setKeepAwake: function setKeepAwake(active) {
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({
+        type: 'setKeepAwake',
+        active: Boolean(active),
       });
     },
   });

@@ -28774,6 +28774,22 @@ a.json-canvas-file-title:hover {
   color: var(--text-dim);
 }
 
+.agent-status-builds-keep-awake {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.agent-status-builds-keep-awake.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .agent-status-builds-summary {
   margin-left: auto;
   display: inline-flex;

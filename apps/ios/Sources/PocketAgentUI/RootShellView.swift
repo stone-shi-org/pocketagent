@@ -16,6 +16,7 @@ public struct RootShellView: View {
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
+    @StateObject private var toastPresenter = ToastPresenter()
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -99,6 +100,7 @@ public struct RootShellView: View {
                         initialURL: initialURL,
                         shellState: shellState,
                         chromeStore: chromeStore,
+                        toastPresenter: toastPresenter,
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
                         navigationCommand: navigationCommand,
@@ -283,8 +285,10 @@ public struct RootShellView: View {
         )
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
+            KeepAwakeManager.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             if newLocked {
+                toastPresenter.dismiss()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
             } else {
@@ -302,6 +306,9 @@ public struct RootShellView: View {
         }
         .onChange(of: shellState.loadError != nil) { _, hasError in
             chromeStore.setHasLoadError(hasError)
+            if hasError {
+                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut()
+            }
         }
         .onChange(of: intentRouter.pending) { _, newRequest in
             guard newRequest != nil, scenePhase == .active else { return }
@@ -316,6 +323,8 @@ public struct RootShellView: View {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
                 SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
                 chromeStore.resetStateOnLogoutOrServerSwitch()
+                toastPresenter.dismiss()
+                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut()
             }
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
@@ -335,6 +344,8 @@ public struct RootShellView: View {
             case .background:
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
+                KeepAwakeManager.shared.setBackgrounded(true)
+                toastPresenter.dismiss()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
                     dismissPresentedSwiftUISheets()
@@ -349,6 +360,8 @@ public struct RootShellView: View {
             case .inactive:
                 flushCookiesToken &+= 1
             case .active:
+                KeepAwakeManager.shared.setBackgrounded(false)
+                KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
                 if appLock.isLocked && !didAttemptAutoUnlock {
                     didAttemptAutoUnlock = true
@@ -371,6 +384,7 @@ public struct RootShellView: View {
         }
         .task {
             chromeStore.setLocked(appLock.isLocked)
+            KeepAwakeManager.shared.setLocked(appLock.isLocked)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
@@ -432,12 +446,21 @@ public struct RootShellView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                if let toast = toastPresenter.currentToast {
+                    ToastOverlayView(
+                        toast: toast,
+                        isDarkSurface: isDarkSurfaceActive
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 Spacer(minLength: 0)
             }
             .padding(.top, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .animation(springAnim, value: chromeStore.currentApprovalBanner)
             .animation(springAnim, value: chromeStore.isVoiceHUDVisible)
+            .animation(springAnim, value: toastPresenter.currentToast)
 
             // Bottom overlay: floating glass capsule dock (collapses on Chat/Terminal/Breakout/Keyboard).
             VStack(spacing: 0) {

@@ -10,6 +10,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
     @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
+    @ObservedObject private var keepAwake = KeepAwakeManager.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -191,6 +192,25 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { keepAwake.isUserToggleEnabled },
+                        set: { newValue in
+                            keepAwake.setUserToggle(newValue)
+                        }
+                    )) {
+                        Label("Keep Screen Awake", systemImage: "sun.max")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked || !keepAwake.canEnable)
+                    .accessibilityIdentifier("switcher.keepAwakeToggle")
+                } header: {
+                    Text("Display")
+                } footer: {
+                    Text("Prevents auto-lock while monitoring a live session. Resets automatically when locked, backgrounded, or disconnected.")
                 }
 
                 Section {

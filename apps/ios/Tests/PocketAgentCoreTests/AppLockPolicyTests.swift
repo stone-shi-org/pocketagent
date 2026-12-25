@@ -151,6 +151,10 @@ final class AppLockPolicyTests: XCTestCase {
             (.dismissApprovalBanner, .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-1")), .allow),
             (.syncVoiceState, .syncVoiceState(VoiceStateSyncPayload(active: true, mode: .geminiLive, muted: false, level: 0.4)), .allow),
             (.syncVoiceState, .syncVoiceState(.inactive), .allow),
+            (.showToast, .showToast(NativeToastPayload(kind: .clipboard, message: "Copied from terminal")), .deny),
+            (.setWindowTitle, .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv")), .allow),
+            (.setKeepAwake, .setKeepAwake(true), .deny),
+            (.setKeepAwake, .setKeepAwake(false), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -184,11 +188,13 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, focused ? .deny : .allow)
             case .setSwipeBackEnabled(let enabled):
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
-            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
+            case .setKeepAwake(let active):
+                XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .haptic:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
@@ -486,5 +492,92 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertNil(
             AppLockPolicy.resolveRemoteVoiceCommand(.play, isLocked: true, isMuted: true, hasActiveAudioLease: true)
         )
+    }
+
+    func testWindowTitleRedactsToPocketAgentWhenLockedAndOnLogout() {
+        let sensitive = WindowTitlePayload(title: "Notes · Secret Spec", subtitle: "homesrv")
+        XCTAssertEqual(
+            AppLockPolicy.effectiveWindowTitle(sensitive, isLocked: false),
+            sensitive
+        )
+        XCTAssertEqual(
+            AppLockPolicy.effectiveWindowTitle(sensitive, isLocked: true),
+            WindowTitlePayload(title: "PocketAgent", subtitle: nil)
+        )
+
+        var state = WindowTitleStateMachine(isLocked: false, isLoggedOut: false)
+        XCTAssertEqual(state.apply(sensitive), sensitive)
+
+        // Locking immediately resets scene metadata to "PocketAgent" (empty subtitle).
+        XCTAssertEqual(state.setLocked(true), .defaultTitle)
+        // Updating while locked never exposes the title while still locked.
+        let updated = WindowTitlePayload(title: "homesrv · Claude", subtitle: "api")
+        XCTAssertEqual(state.apply(updated), .defaultTitle)
+        // Unlocking restores the latest title when still signed in.
+        XCTAssertEqual(state.setLocked(false), updated)
+
+        // Logout clears stored title permanently (even across lock/unlock cycles).
+        XCTAssertEqual(state.setAuthenticated(false), .defaultTitle)
+        XCTAssertEqual(state.apply(sensitive), .defaultTitle)
+        XCTAssertEqual(state.setLocked(true), .defaultTitle)
+        XCTAssertEqual(state.setLocked(false), .defaultTitle)
+
+        // Fresh sign-in allows titles again.
+        XCTAssertEqual(state.setAuthenticated(true), .defaultTitle)
+        XCTAssertEqual(state.apply(sensitive), sensitive)
+    }
+
+    func testKeepAwakeRefCountsLeasesAndReleasesOnLockBackgroundAndDisconnect() {
+        var state = KeepAwakeState()
+        let sceneA = UUID()
+        let sceneB = UUID()
+
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+
+        // Ref-counted user toggle + two scene web leases.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertEqual(state.activeLeaseCount, 1)
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertTrue(state.setWebLease(true, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 3)
+
+        // Releasing one web lease keeps idle timer disabled while others remain.
+        XCTAssertTrue(state.setWebLease(false, for: sceneA))
+        XCTAssertEqual(state.activeLeaseCount, 2)
+        XCTAssertTrue(state.setUserToggle(false))
+        XCTAssertEqual(state.activeLeaseCount, 1)
+        XCTAssertFalse(state.setWebLease(false, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 0)
+
+        // Locking immediately clears both user toggle and web leases, and refuses new leases while locked.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertFalse(state.setLocked(true))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertFalse(state.setUserToggle(true))
+        XCTAssertFalse(state.setWebLease(true, for: sceneA))
+        // Unlocking keeps leases cleared (default off).
+        XCTAssertFalse(state.setLocked(false))
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+
+        // Backgrounding clears all leases and blocks enabling while backgrounded.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertFalse(state.setBackgrounded(true))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertFalse(state.setWebLease(true, for: sceneA))
+        XCTAssertFalse(state.setBackgrounded(false))
+
+        // Network disconnect clears all leases and blocks enabling while offline.
+        XCTAssertTrue(state.setUserToggle(true))
+        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        XCTAssertFalse(state.setNetworkConnected(false))
+        XCTAssertFalse(state.shouldDisableIdleTimer)
+        XCTAssertFalse(state.setUserToggle(true))
+        XCTAssertFalse(state.setNetworkConnected(true))
+        XCTAssertFalse(state.shouldDisableIdleTimer)
     }
 }

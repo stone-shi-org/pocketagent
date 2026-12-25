@@ -10,6 +10,7 @@ import type { Route } from '../hooks/useHashRoute.js';
 import { clientFor } from '../hosts/HostContext.js';
 import { findHost, type HostRecord } from '../hosts/host-status.js';
 import {
+  acquireNativeKeepAwake,
   isNativeApp,
   nativeBridge,
   type NativeApprovalAgentKind,
@@ -512,6 +513,7 @@ export interface NativeVoiceRegistration {
 interface ActiveVoiceEntry {
   readonly id: number;
   readonly adapter: NativeVoiceSessionAdapter;
+  readonly releaseKeepAwake: () => void;
   lastLevelSentAt: number;
   lastMuted: boolean;
 }
@@ -535,11 +537,16 @@ export function registerNativeVoiceSession(
     };
   }
 
+  // Release any superseded voice entry's keep-awake lease before acquiring a new one.
+  activeVoiceEntry?.releaseKeepAwake();
+
   const id = nextVoiceRegistrationId++;
   const initialMuted = Boolean(adapter.getMuted());
+  const releaseKeepAwake = acquireNativeKeepAwake();
   const entry: ActiveVoiceEntry = {
     id,
     adapter,
+    releaseKeepAwake,
     lastLevelSentAt: 0,
     lastMuted: initialMuted,
   };
@@ -583,6 +590,7 @@ export function registerNativeVoiceSession(
     unregister: () => {
       if (unregistered) return;
       unregistered = true;
+      releaseKeepAwake();
       if (activeVoiceEntry?.id === id) {
         activeVoiceEntry = null;
         nativeBridge.syncVoiceState({
@@ -658,5 +666,6 @@ export function handleNativeVoiceChromeAction(detail: NativeChromeActionDetail):
 export function resetNativeChromeState(): void {
   lastNotesTarget = null;
   mountedPendingApprovals.clear();
+  activeVoiceEntry?.releaseKeepAwake();
   activeVoiceEntry = null;
 }
