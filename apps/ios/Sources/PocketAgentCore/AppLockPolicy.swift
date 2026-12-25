@@ -183,13 +183,15 @@ public enum AppLockPolicy {
              .syncVoiceState:
             return .allow
         case .showApprovalBanner,
-             .syncSpotlightItems:
+             .syncSpotlightItems,
+             .syncCommandPaletteIndex:
             return .deferUntilUnlocked
         case .openWindow,
              .openServerSwitcher,
              .openNativeInkSheet,
              .openDocumentScanner,
              .openQuickLook,
+             .syncOfflineNote,
              .haptic,
              .showToast:
             return .deny

@@ -124,6 +124,14 @@ import {
 } from '../agent/window-title.js';
 import { nativeBridge } from '../native-bridge.js';
 import {
+  classifyNotesNativeDrop,
+  type NotesNativeDropPlan,
+} from '../agent/native-drop.js';
+import {
+  subscribeOfflineNotesResync,
+  syncNativeOfflineNote,
+} from '../notes/offline-cache.js';
+import {
   breakoutDocumentTitle,
   breakoutHostSegment,
   openBreakoutWindow,
@@ -412,6 +420,14 @@ const LazyVaultStudyPanel = lazyWithRetry(
   'VaultStudyPanel',
 );
 
+const LazyNotesQuickCaptureSheet = lazyWithRetry(
+  () =>
+    import('../components/NotesQuickCaptureSheet.js').then((m) => ({
+      default: m.NotesQuickCaptureSheet,
+    })),
+  'NotesQuickCaptureSheet',
+);
+
 type NoteViewMode = 'read' | 'live' | 'source';
 
 interface Props {
@@ -605,6 +621,7 @@ export function NotesVaultPage({
   const [inkPagesPanelOpen, setInkPagesPanelOpen] = useState(isDesktop);
   const [inkNewNotebookMode, setInkNewNotebookMode] = useState<NewNotebookDialogMode | null>(null);
   const [inkStickersModalOpen, setInkStickersModalOpen] = useState(false);
+  const [nativeDropCapture, setNativeDropCapture] = useState<NotesNativeDropPlan | null>(null);
   const [isResizingBreakoutTree, setIsResizingBreakoutTree] = useState(false);
   const isResizingBreakoutTreeRef = useRef(false);
   const [isResizingBreakoutChat, setIsResizingBreakoutChat] = useState(false);
@@ -2727,6 +2744,45 @@ export function NotesVaultPage({
       setLearningNoteContext(null);
     }
   }, [knowledgeEnabled]);
+
+  // PA-352: Push opened Markdown notes + Knowledge Studio lesson metadata into
+  // the opt-in native iOS/iPadOS OfflineNotesCache (strict no-op in browsers;
+  // native ignores when the opt-in toggle is OFF or App Lock is active).
+  const syncOfflineNoteRef = useRef<() => void>(() => {});
+  syncOfflineNoteRef.current = () => {
+    if (!active || !nativeBridge.capabilities.offlineNotes || !doc) return;
+    if (!isMarkdownPath(doc.path)) return;
+    syncNativeOfflineNote({
+      hostId: hubHostId ?? endpoint.id,
+      vaultId,
+      vaultName: vault?.name ?? null,
+      doc,
+      learningContext: learningNoteContext,
+    });
+  };
+
+  useEffect(() => {
+    syncOfflineNoteRef.current();
+  }, [active, doc, learningNoteContext, vault?.name, vaultId, hubHostId, endpoint.id]);
+
+  useEffect(() => {
+    if (!active) return;
+    return subscribeOfflineNotesResync(() => syncOfflineNoteRef.current());
+  }, [active]);
+
+  // PA-352: Accept iPad Split-View drag-and-drop (`pocketagent:native-drop`) on
+  // Notes — opening Quick Capture pre-filled to clip dropped URLs or stage
+  // dropped images, PDFs, or text. Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!active || !nativeBridge.capabilities.nativeDrop) return;
+    return nativeBridge.onNativeDrop((detail, event) => {
+      if (event.defaultPrevented) return;
+      const plan = classifyNotesNativeDrop(detail);
+      if (!plan) return;
+      event.preventDefault();
+      setNativeDropCapture(plan);
+    });
+  }, [active]);
 
   const loadLearningNoteContext = useCallback(
     async (targetPath: string): Promise<void> => {
@@ -10298,6 +10354,33 @@ export function NotesVaultPage({
             </div>
           </div>
         </div>
+      )}
+
+      {nativeDropCapture && vault && (
+        <Suspense fallback={null}>
+          <LazyNotesQuickCaptureSheet
+            vaults={[vault]}
+            initialVaultId={vaultId}
+            initialTarget={nativeDropCapture.target}
+            initialClipUrl={nativeDropCapture.clipUrl}
+            initialText={nativeDropCapture.text}
+            initialFiles={nativeDropCapture.files}
+            onClose={() => setNativeDropCapture(null)}
+            onCaptured={() => {
+              setNativeDropCapture(null);
+              scheduleTreeRefresh();
+            }}
+            onClipped={() => {
+              setNativeDropCapture(null);
+              scheduleTreeRefresh();
+            }}
+            onOpenNote={(_targetVaultId, targetPath) => {
+              setNativeDropCapture(null);
+              void openNoteDirect(targetPath, { mode: 'permanent' });
+            }}
+            onApiError={onApiError}
+          />
+        </Suspense>
       )}
 
       {confirmDiscardBranch && (

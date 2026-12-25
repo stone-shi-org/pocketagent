@@ -21,6 +21,9 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
     public static let networkChangeEventName = "pocketagent:network-change"
     public static let terminalZoomEventName = "pocketagent:terminal-zoom"
     public static let nativeQuickLookResultEventName = "pocketagent:native-quicklook-result"
+    public static let nativeCommandPaletteResyncEventName = "pocketagent:native-command-palette-resync"
+    public static let nativeDropEventName = "pocketagent:native-drop"
+    public static let nativeOfflineNotesResyncEventName = "pocketagent:native-offline-notes-resync"
 
     private let originGuardProvider: () -> OriginGuard?
     private let isLockedProvider: () -> Bool
@@ -97,7 +100,10 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 spotlight: SpotlightIndexManager.isSupportedOnCurrentDevice,
                 haptics: true,
                 nativeChrome: true,
-                quickLook: QuickLookPresenter.isSupportedOnCurrentDevice
+                quickLook: QuickLookPresenter.isSupportedOnCurrentDevice,
+                commandPalette: true,
+                nativeDrop: true,
+                offlineNotes: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {
@@ -181,6 +187,54 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
         originGuard: OriginGuard?
     ) {
         dispatchEvent(name: nativeQuickLookResultEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchCommandPaletteResync(
+        _ payload: CommandPaletteResyncEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeCommandPaletteResyncEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    public static func dispatchOfflineNotesResync(
+        _ payload: OfflineNotesResyncEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        dispatchEvent(name: nativeOfflineNotesResyncEventName, payload: payload, to: webView, originGuard: originGuard)
+    }
+
+    /// Hands off validated in-memory drag-and-drop payloads to `window` via
+    /// `callAsyncJavaScript` arguments (zero untrusted string interpolation into JS
+    /// source and avoids lexical parsing of multi-megabyte inline literals).
+    public static func dispatchNativeDrop(
+        _ payload: NativeDropEventPayload,
+        to webView: WKWebView,
+        originGuard: OriginGuard?
+    ) {
+        guard let originGuard,
+              originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(payload),
+              let payloadJSON = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let arguments: [String: Any] = [
+            "eventName": nativeDropEventName,
+            "allowedOrigin": originGuard.allowedOrigin.serialized,
+            "payloadJSON": payloadJSON,
+        ]
+        webView.callAsyncJavaScript(
+            BridgeJSON.safeAsyncDispatchScriptBody,
+            arguments: arguments,
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
     }
 
     public static func syncNativeDockVisibilityAttribute(

@@ -23,6 +23,14 @@ import {
 } from './agent/native-chrome.js';
 import { installSpotlightResyncReset, resetSpotlightSyncState } from './agent/spotlight.js';
 import {
+  installCommandPaletteResyncReset,
+  resetCommandPaletteSyncState,
+} from './agent/command-palette.js';
+import {
+  installOfflineNotesResyncReset,
+  resetOfflineNotesSyncState,
+} from './notes/offline-cache.js';
+import {
   deriveNativeWindowTitle,
   getActiveWindowContextTitle,
   resetActiveWindowContextTitle,
@@ -140,7 +148,11 @@ export function App(): JSX.Element {
   useEffect(() => {
     const unsubBridge = installNativeBridgeHandlers();
     const unsubSpotlight = installSpotlightResyncReset();
+    const unsubCommandPalette = installCommandPaletteResyncReset();
+    const unsubOfflineNotes = installOfflineNotesResyncReset();
     return () => {
+      unsubOfflineNotes();
+      unsubCommandPalette();
       unsubSpotlight();
       unsubBridge();
     };
@@ -153,6 +165,8 @@ export function App(): JSX.Element {
     } else if (auth === 'anonymous') {
       resetLiveActivitySyncState();
       resetSpotlightSyncState();
+      resetCommandPaletteSyncState();
+      resetOfflineNotesSyncState();
       resetNativeChromeState();
       resetNativeKeepAwakeLeases();
       resetActiveWindowContextTitle();
@@ -281,6 +295,8 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
   const logout = useCallback(async () => {
     resetLiveActivitySyncState();
     resetSpotlightSyncState();
+    resetCommandPaletteSyncState();
+    resetOfflineNotesSyncState();
     bannerTrackerRef.current?.reset(nativeBridge, true);
     resetNativeChromeState();
     resetNativeKeepAwakeLeases();

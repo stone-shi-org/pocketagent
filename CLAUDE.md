@@ -180,6 +180,18 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   locked/signed-out states, and never auto-approves). `QuickLookPresenter` (`#if canImport(QuickLook)`,
   `openQuickLook` → `pocketagent:native-quicklook-result`) fetches same-origin artifacts into per-preview temp dirs
   cleaned on dismiss, returning Apple Pencil markup in memory (strict no-op in browsers).
+- iPad `⌘K` Command Palette, Split-View drag-and-drop & opt-in Offline Reader (PA-352, `FreeDev` + `PaidRelease`):
+  `CommandPaletteView` + `CommandPaletteStore` (`CommandPalette.swift`) open on `⌘K` (falling back to web `⌘K` in
+  embedded sheets) or iPad dock / Server Switcher, populated strictly in memory by `syncCommandPaletteIndex` (titles,
+  closed kinds `server|host|session|note|agent|action`, opaque routes only; per-item skip, surrogate-safe 64 KB cap,
+  deferred while locked, wiped on logout/switch; `⌘⏎` opens a new iPad window). `DropTargetController` +
+  `DropPayloadValidator` attach `UIDropInteraction` (images/PDFs/plain text/HTTP(S) URLs, max 5 items / 20 MiB cap,
+  denied while locked) dispatching `OriginGuard`-checked `pocketagent:native-drop` to `PromptBox` and `NotesVaultPage`.
+  `OfflineNotesCache` + `OfflineStudySyncQueue` + `OfflineReaderView` are gated behind **Cache Recent Notes Offline**
+  (default **OFF**; per-server 50 notes / 10 MiB LRU with `.completeFileProtection` + `isExcludedFromBackup`, wiped on
+  logout/delete/toggle-off; `syncOfflineNote` strictly Markdown + Knowledge Studio metadata, denied while locked/off;
+  flushes mastery via `PATCH /api/notes/vaults/:id/learning/mastery` with `baseVersion` conflict awareness and
+  `SameOriginRedirectDelegate`, quick notes via `OfflineCaptureQueueStore`).
 
 ## Architecture
 

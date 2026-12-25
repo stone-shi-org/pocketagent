@@ -10,12 +10,15 @@ public struct ServerSwitcherView: View {
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
     @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
+    @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
     public let onEditServer: (ServerProfile) -> Void
     public let onDismiss: () -> Void
+    public let onOpenCommandPalette: (() -> Void)?
+    public let onOpenOfflineReader: (() -> Void)?
 
     @State private var copiedURL = false
     @State private var isClearingWebCache = false
@@ -29,7 +32,9 @@ public struct ServerSwitcherView: View {
         onReload: @escaping () -> Void,
         onAddServer: @escaping () -> Void,
         onEditServer: @escaping (ServerProfile) -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping () -> Void,
+        onOpenCommandPalette: (() -> Void)? = nil,
+        onOpenOfflineReader: (() -> Void)? = nil
     ) {
         self.store = store
         self.appLock = appLock
@@ -38,6 +43,8 @@ public struct ServerSwitcherView: View {
         self.onAddServer = onAddServer
         self.onEditServer = onEditServer
         self.onDismiss = onDismiss
+        self.onOpenCommandPalette = onOpenCommandPalette
+        self.onOpenOfflineReader = onOpenOfflineReader
     }
 
     private var urlToCopy: String? {
@@ -49,6 +56,24 @@ public struct ServerSwitcherView: View {
             List {
                 if store.activeProfile != nil {
                     Section("Current Page") {
+                        if let onOpenCommandPalette {
+                            Button {
+                                onDismiss()
+                                onOpenCommandPalette()
+                            } label: {
+                                HStack {
+                                    Label("Command Palette", systemImage: "magnifyingglass")
+                                        .foregroundStyle(PocketTheme.text)
+                                    Spacer()
+                                    Text("⌘K")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                            }
+                            .disabled(appLock.isLocked)
+                            .accessibilityIdentifier("switcher.commandPaletteButton")
+                        }
+
                         Button {
                             onReload()
                             onDismiss()
@@ -118,6 +143,8 @@ public struct ServerSwitcherView: View {
                             LiveActivityManager.shared.handleServerDeleted(removed)
                             sharedCoordinator.handleServerDeleted(removed)
                             spotlightManager.handleServerDeleted(removed)
+                            CommandPaletteStore.shared.handleServerDeleted(removed)
+                            offlineNotesStore.handleServerDeleted(removed)
                         }
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
@@ -211,6 +238,92 @@ public struct ServerSwitcherView: View {
                     Text("Display")
                 } footer: {
                     Text("Prevents auto-lock while monitoring a live session. Resets automatically when locked, backgrounded, or disconnected.")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { offlineNotesStore.isEnabled },
+                        set: { newValue in
+                            offlineNotesStore.setEnabled(
+                                newValue,
+                                activeProfile: store.activeProfile,
+                                isLocked: appLock.isLocked
+                            )
+                        }
+                    )) {
+                        Label("Cache Recent Notes Offline", systemImage: "book.closed")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.offlineNotesToggle")
+
+                    if offlineNotesStore.isEnabled {
+                        if let onOpenOfflineReader {
+                            Button {
+                                onDismiss()
+                                onOpenOfflineReader()
+                            } label: {
+                                HStack {
+                                    Label("Open Offline Reader", systemImage: "text.book.closed")
+                                        .foregroundStyle(PocketTheme.accent)
+                                    Spacer()
+                                    if offlineNotesStore.stats.noteCount > 0 {
+                                        Text("\(offlineNotesStore.stats.noteCount) cached")
+                                            .font(.caption)
+                                            .foregroundStyle(PocketTheme.textDim)
+                                    }
+                                }
+                            }
+                            .disabled(appLock.isLocked || store.activeProfile == nil)
+                            .accessibilityIdentifier("switcher.openOfflineReaderButton")
+                        }
+
+                        if offlineNotesStore.pendingMasteryCount > 0 || offlineNotesStore.conflictMasteryCount > 0 {
+                            HStack {
+                                Label(
+                                    offlineNotesStore.conflictMasteryCount > 0
+                                        ? "\(offlineNotesStore.conflictMasteryCount) mastery conflict\(offlineNotesStore.conflictMasteryCount == 1 ? "" : "s")"
+                                        : "\(offlineNotesStore.pendingMasteryCount) study update\(offlineNotesStore.pendingMasteryCount == 1 ? "" : "s") queued",
+                                    systemImage: offlineNotesStore.conflictMasteryCount > 0
+                                        ? "exclamationmark.triangle"
+                                        : "arrow.triangle.2.circlepath"
+                                )
+                                .foregroundStyle(PocketTheme.text)
+                                Spacer()
+                                if offlineNotesStore.isFlushingStudySync {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button("Sync") {
+                                        Task {
+                                            await offlineNotesStore.flushStudySyncQueue(
+                                                for: store.activeProfile,
+                                                isLocked: appLock.isLocked
+                                            )
+                                        }
+                                    }
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(PocketTheme.accent)
+                                    .disabled(appLock.isLocked || store.activeProfile == nil)
+                                    .accessibilityIdentifier("switcher.syncStudyUpdatesButton")
+                                }
+                            }
+                        }
+
+                        if offlineNotesStore.stats.noteCount > 0 {
+                            Button(role: .destructive) {
+                                offlineNotesStore.clearCachedNotes(for: store.activeProfile)
+                            } label: {
+                                Label("Clear Cached Notes", systemImage: "trash")
+                            }
+                            .disabled(appLock.isLocked)
+                            .accessibilityIdentifier("switcher.clearOfflineNotesButton")
+                        }
+                    }
+                } header: {
+                    Text("Offline Reader")
+                } footer: {
+                    Text("Off by default. Stores up to 50 recently opened Markdown notes and Knowledge Studio lesson metadata (max 10 MB per server) on this device with iOS Data Protection, excluded from iCloud backups — never terminal logs, chat transcripts, or secrets. Turning this off, signing out, or deleting a server wipes cached notes immediately.")
                 }
 
                 Section {
@@ -361,6 +474,8 @@ public struct ServerSwitcherView: View {
                 LiveActivityManager.shared.handleServerDeleted(profile)
                 sharedCoordinator.handleServerDeleted(profile)
                 spotlightManager.handleServerDeleted(profile)
+                CommandPaletteStore.shared.handleServerDeleted(profile)
+                offlineNotesStore.handleServerDeleted(profile)
                 store.delete(id: profile.id)
                 let remaining = store.profiles
                 Task {

@@ -26,6 +26,7 @@ public struct WebShellView: View {
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
     public var onOpenServerSwitcher: (() -> Void)?
+    public var onOpenCommandPalette: (() -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
 
@@ -44,6 +45,7 @@ public struct WebShellView: View {
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
@@ -61,6 +63,7 @@ public struct WebShellView: View {
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -86,6 +89,7 @@ public struct WebShellView: View {
                 isLockedProvider: isLockedProvider,
                 onDidFinishLoad: onDidFinishLoad,
                 onOpenServerSwitcher: onOpenServerSwitcher,
+                onOpenCommandPalette: onOpenCommandPalette,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow
             )
@@ -120,6 +124,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
     let onOpenServerSwitcher: (() -> Void)?
+    let onOpenCommandPalette: (() -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
 
@@ -152,6 +157,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
+            onOpenCommandPalette: onOpenCommandPalette,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )
@@ -182,6 +188,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
+            onOpenCommandPalette: onOpenCommandPalette,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow
         )

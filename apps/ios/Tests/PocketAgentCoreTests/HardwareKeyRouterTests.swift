@@ -103,6 +103,14 @@ final class HardwareKeyRouterTests: XCTestCase {
         XCTAssertEqual(backCmd.flatMap { router.resolve($0, isLocked: false) }, .navigateBack)
         XCTAssertEqual(backCmd.flatMap { router.menuGroup(for: $0) }, .navigation)
 
+        // ⌘K resolves to `.openCommandPalette` while preserving web fallback payload.
+        let cmdK = padCommands.first { ($0.propertyList as? String) == "cmd-k" }
+        XCTAssertEqual(cmdK?.input, "k")
+        XCTAssertEqual(cmdK?.modifierFlags, [.command])
+        XCTAssertEqual(cmdK.flatMap { router.resolve($0, isLocked: false) }, .openCommandPalette)
+        XCTAssertEqual(HardwareKeyCatalog.cmdKFallbackWebPayload.key, "k")
+        XCTAssertTrue(HardwareKeyCatalog.cmdKFallbackWebPayload.metaKey)
+
         // iPhone omits iPad-only New Window (⌘N).
         let phoneCommands = router.keyCommands(action: dummySelector, isPad: false, isLocked: false)
         XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == "cmd-n" })

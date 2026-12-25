@@ -143,6 +143,11 @@
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
+  const COMMAND_PALETTE_KINDS = new Set(['server', 'host', 'session', 'note', 'agent', 'action']);
+  const COMMAND_PALETTE_MAX_ITEMS = 150;
+  const OFFLINE_NOTE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const OFFLINE_NOTE_VERSION_RE = /^[A-Za-z0-9_-]{8,128}$/;
+  const OFFLINE_NOTE_MAX_MARKDOWN_BYTES = 56 * 1024;
   const QUICKLOOK_MIME_ALLOWLIST = new Set([
     'application/pdf',
     'image/png',
@@ -287,6 +292,9 @@
     haptics: Boolean(rawCaps.haptics),
     nativeChrome: Boolean(rawCaps.nativeChrome),
     quickLook: Boolean(rawCaps.quickLook),
+    commandPalette: Boolean(rawCaps.commandPalette),
+    nativeDrop: Boolean(rawCaps.nativeDrop),
+    offlineNotes: Boolean(rawCaps.offlineNotes),
   });
 
   const configuredServerId =
@@ -819,6 +827,203 @@
           });
         }
       });
+    },
+    syncCommandPaletteIndex: function syncCommandPaletteIndex(input) {
+      if (!capabilities.commandPalette || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
+      if (!Array.isArray(input.items)) return;
+
+      const baseBytes = utf8ByteLength(
+        JSON.stringify({ type: 'syncCommandPaletteIndex', serverId: rawServerId, items: [] })
+      );
+      if (baseBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) return;
+
+      const safeItems = [];
+      const seenIds = new Set();
+      let usedBytes = baseBytes;
+
+      for (let i = 0; i < input.items.length && safeItems.length < COMMAND_PALETTE_MAX_ITEMS; i += 1) {
+        const entry = input.items[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const kind = entry.kind;
+        const rawTitle = typeof entry.title === 'string' ? entry.title : '';
+        const rawRoute = typeof entry.route === 'string' ? entry.route : '';
+        if (!id || !SPOTLIGHT_ITEM_ID_RE.test(id) || id.includes('..')) continue;
+        if (typeof kind !== 'string' || !COMMAND_PALETTE_KINDS.has(kind)) continue;
+        const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        if (!collapsedTitle || looksLikeSpotlightSecret(collapsedTitle)) continue;
+        const title = truncateSafeUnicode(collapsedTitle, 120).trim();
+        if (!title || looksLikeSpotlightSecret(title)) continue;
+        const route = normalizeSafeSpotlightRoute(rawRoute);
+        if (!route) continue;
+        let subtitle;
+        if (typeof entry.subtitle === 'string') {
+          const collapsedSub = entry.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+          if (collapsedSub) {
+            if (looksLikeSpotlightSecret(collapsedSub)) continue;
+            const trimmedSub = truncateSafeUnicode(collapsedSub, 80).trim();
+            if (trimmedSub && !looksLikeSpotlightSecret(trimmedSub)) {
+              subtitle = trimmedSub;
+            }
+          }
+        }
+        if (seenIds.has(id)) continue;
+        const item = subtitle ? { id, kind, title, subtitle, route } : { id, kind, title, route };
+        const entryBytes = utf8ByteLength(JSON.stringify(item)) + (safeItems.length > 0 ? 1 : 0);
+        if (usedBytes + entryBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) break;
+        seenIds.add(id);
+        safeItems.push(item);
+        usedBytes += entryBytes;
+      }
+
+      post({
+        type: 'syncCommandPaletteIndex',
+        serverId: rawServerId,
+        items: safeItems,
+      });
+    },
+    syncOfflineNote: function syncOfflineNote(input) {
+      if (!capabilities.offlineNotes || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
+
+      const vaultId = typeof input.vaultId === 'string' ? input.vaultId.trim() : '';
+      if (!vaultId || !OPAQUE_ID_RE.test(vaultId) || vaultId.includes('..')) return;
+
+      const rawPath = typeof input.path === 'string' ? input.path.trim().replace(/\\/g, '/') : '';
+      if (!rawPath || rawPath.startsWith('/') || rawPath.endsWith('/') || /[\x00-\x1f\x7f]/.test(rawPath)) return;
+      if (utf8ByteLength(rawPath) > 512) return;
+      const segs = rawPath.split('/');
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        const lowerSeg = seg.toLowerCase();
+        if (!seg || seg === '.' || seg === '..' || lowerSeg === '.obsidian' || lowerSeg === '.git') return;
+      }
+      const lowerPath = rawPath.toLowerCase();
+      if (!lowerPath.endsWith('.md') && !lowerPath.endsWith('.markdown')) return;
+
+      const rawTitle = typeof input.title === 'string' ? input.title : '';
+      const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const title = truncateSafeUnicode(collapsedTitle, 120).trim();
+      if (!title) return;
+
+      if (typeof input.markdown !== 'string') return;
+      const updatedAt =
+        typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) && input.updatedAt >= 0
+          ? Math.trunc(input.updatedAt)
+          : Date.now();
+
+      const payload = {
+        type: 'syncOfflineNote',
+        serverId: rawServerId,
+        vaultId,
+        path: rawPath,
+        title,
+        markdown: '',
+        updatedAt,
+      };
+
+      if (typeof input.hostId === 'string') {
+        const hostId = input.hostId.trim();
+        if (hostId) {
+          if (!OPAQUE_ID_RE.test(hostId) || hostId.includes('..')) return;
+          payload.hostId = hostId;
+        }
+      }
+      if (typeof input.vaultName === 'string') {
+        const cleanVault = truncateSafeUnicode(
+          input.vaultName.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (cleanVault) payload.vaultName = cleanVault;
+      }
+      if (typeof input.version === 'string') {
+        const ver = input.version.trim();
+        if (ver && OFFLINE_NOTE_VERSION_RE.test(ver)) {
+          payload.version = ver;
+        }
+      }
+      if (
+        typeof input.mastery === 'number' &&
+        Number.isInteger(input.mastery) &&
+        input.mastery >= 0 &&
+        input.mastery <= 4
+      ) {
+        payload.mastery = input.mastery;
+      }
+      if (typeof input.lastReviewed === 'string') {
+        const lr = input.lastReviewed.trim();
+        if (OFFLINE_NOTE_ISO_DATE_RE.test(lr)) payload.lastReviewed = lr;
+      }
+      if (typeof input.nextReview === 'string') {
+        const nr = input.nextReview.trim();
+        if (OFFLINE_NOTE_ISO_DATE_RE.test(nr)) payload.nextReview = nr;
+      }
+      if (typeof input.track === 'string') {
+        const tr = truncateSafeUnicode(
+          input.track.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (tr) payload.track = tr;
+      }
+      if (typeof input.trackTitle === 'string') {
+        const tt = truncateSafeUnicode(
+          input.trackTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          120
+        ).trim();
+        if (tt) payload.trackTitle = tt;
+      }
+
+      const rawMarkdown = input.markdown.replace(/\0/g, '');
+      const cleanMarkdown = truncateSafeUnicode(rawMarkdown, rawMarkdown.length);
+      let truncated = Boolean(input.truncated);
+      let candidate = cleanMarkdown;
+
+      // Trim markdown strictly by Unicode code points (binary search) so both
+      // raw UTF-8 markdown bytes <= 56 KB and serialized JSON <= 64 KB without
+      // ever producing unpaired UTF-16 surrogates.
+      const fitsBudget = function (mdText, isTrunc) {
+        if (utf8ByteLength(mdText) > OFFLINE_NOTE_MAX_MARKDOWN_BYTES) return false;
+        payload.markdown = mdText;
+        if (isTrunc) payload.truncated = true;
+        else delete payload.truncated;
+        return utf8ByteLength(JSON.stringify(payload)) <= SPOTLIGHT_MAX_PAYLOAD_BYTES;
+      };
+
+      if (!fitsBudget(candidate, truncated)) {
+        truncated = true;
+        const cps = Array.from(candidate);
+        let lo = 0;
+        let hi = cps.length;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          const slice = cps.slice(0, mid).join('');
+          if (fitsBudget(slice, true)) lo = mid;
+          else hi = mid - 1;
+        }
+        candidate = cps.slice(0, lo).join('');
+        if (!fitsBudget(candidate, true)) return;
+      }
+
+      post(payload);
     },
   });
 

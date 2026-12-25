@@ -19,6 +19,9 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let haptics: Bool
     public let nativeChrome: Bool
     public let quickLook: Bool
+    public let commandPalette: Bool
+    public let nativeDrop: Bool
+    public let offlineNotes: Bool
 
     public init(
         localNotify: Bool = true,
@@ -31,7 +34,10 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         spotlight: Bool = false,
         haptics: Bool = true,
         nativeChrome: Bool = true,
-        quickLook: Bool = false
+        quickLook: Bool = false,
+        commandPalette: Bool = false,
+        nativeDrop: Bool = false,
+        offlineNotes: Bool = false
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -44,6 +50,9 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.haptics = haptics
         self.nativeChrome = nativeChrome
         self.quickLook = quickLook
+        self.commandPalette = commandPalette
+        self.nativeDrop = nativeDrop
+        self.offlineNotes = offlineNotes
     }
 }
 
@@ -148,6 +157,8 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case setWindowTitle
     case setKeepAwake
     case openQuickLook
+    case syncCommandPaletteIndex
+    case syncOfflineNote
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -174,6 +185,8 @@ public enum BridgeMessage: Equatable, Sendable {
     case setWindowTitle(WindowTitlePayload)
     case setKeepAwake(Bool)
     case openQuickLook(QuickLookRequest)
+    case syncCommandPaletteIndex(CommandPaletteSyncRequest)
+    case syncOfflineNote(OfflineNoteSyncRequest)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -199,6 +212,8 @@ public enum BridgeMessage: Equatable, Sendable {
         case .setWindowTitle: return .setWindowTitle
         case .setKeepAwake: return .setKeepAwake
         case .openQuickLook: return .openQuickLook
+        case .syncCommandPaletteIndex: return .syncCommandPaletteIndex
+        case .syncOfflineNote: return .syncOfflineNote
         }
     }
 }
@@ -331,6 +346,23 @@ public enum BridgeJSON {
         })();
         """
     }
+
+    /// Static JS function body for `WKWebView.callAsyncJavaScript` when dispatching
+    /// larger payloads (e.g. `pocketagent:native-drop` with base64 attachments).
+    /// Zero untrusted interpolation: `eventName`, `allowedOrigin`, and `payloadJSON`
+    /// arrive as typed JS arguments and are parsed with `JSON.parse` only after
+    /// verifying top-frame and exact `window.location.origin` equality.
+    public static let safeAsyncDispatchScriptBody = """
+    if (typeof window === 'undefined' || window !== window.top || !window.__pocketAgentNative) return false;
+    try {
+      if (!window.location || window.location.origin !== allowedOrigin) return false;
+    } catch (e) {
+      return false;
+    }
+    const detail = JSON.parse(payloadJSON);
+    window.dispatchEvent(new CustomEvent(eventName, { detail, cancelable: true }));
+    return true;
+    """
 
     /// Builds an origin-checked JS snippet that sets or clears
     /// `document.documentElement.dataset.nativeDock` so `html.ios-native`
@@ -738,6 +770,24 @@ public enum BridgeMessageDecoder {
             }
             return .openQuickLook(
                 try QuickLookRequestValidator.decode(from: rawDict, originGuard: originGuard)
+            )
+
+        case .syncCommandPaletteIndex:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncCommandPaletteIndex(
+                try CommandPaletteRequestValidator.decodeRequest(from: rawDict)
+            )
+
+        case .syncOfflineNote:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncOfflineNote(
+                try OfflineNoteRequestValidator.decode(from: rawDict)
             )
 
         case .openWindow:

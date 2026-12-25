@@ -175,6 +175,7 @@ public final class PocketWebViewController: UIViewController {
 
     private var onDidFinishLoad: ((UUID, Date) -> Void)?
     private var onOpenServerSwitcher: (() -> Void)?
+    private var onOpenCommandPalette: (() -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
 
@@ -183,9 +184,14 @@ public final class PocketWebViewController: UIViewController {
     private var urlObservation: NSKeyValueObservation?
     private var keyboardObserver: NSObjectProtocol?
     private var spotlightResyncObserver: NSObjectProtocol?
+    private var commandPaletteResyncObserver: NSObjectProtocol?
+    private var offlineNotesResyncObserver: NSObjectProtocol?
     private var networkPathObserver: NSObjectProtocol?
     private var pendingSpotlightResyncReason: SpotlightResyncReason?
+    private var pendingCommandPaletteResyncReason: CommandPaletteResyncReason?
+    private var pendingOfflineNotesResyncReason: OfflineNotesResyncReason?
     private var pendingNetworkChange: NetworkChangeEventPayload?
+    private var dropTargetController: DropTargetController?
     private var windowTitleState = WindowTitleStateMachine()
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
@@ -223,6 +229,7 @@ public final class PocketWebViewController: UIViewController {
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
         onOpenServerSwitcher: (() -> Void)? = nil,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil
     ) {
@@ -233,6 +240,7 @@ public final class PocketWebViewController: UIViewController {
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
 
@@ -313,6 +321,7 @@ public final class PocketWebViewController: UIViewController {
         applyWindowSceneTitle()
         if locked {
             toastPresenter?.dismiss()
+            dropTargetController?.cancelActiveDrop()
             isTerminalFocused = false
             cancelActiveSwipeBackGesture()
             cancelActiveTerminalPinchGesture()
@@ -323,6 +332,8 @@ public final class PocketWebViewController: UIViewController {
         } else {
             flushPendingNavigationIfNeeded()
             flushPendingSpotlightResyncIfNeeded()
+            flushPendingCommandPaletteResyncIfNeeded()
+            flushPendingOfflineNotesResyncIfNeeded()
             flushPendingNetworkChangeIfNeeded()
         }
         updateSwipeBackRecognizerState()
@@ -380,6 +391,7 @@ public final class PocketWebViewController: UIViewController {
 
         installSwipeBackGesture()
         installTerminalPinchGesture()
+        installDropInteraction()
         installObservations()
     }
 
@@ -392,6 +404,7 @@ public final class PocketWebViewController: UIViewController {
         isLockedProvider: (() -> Bool)? = nil,
         onDidFinishLoad: ((UUID, Date) -> Void)?,
         onOpenServerSwitcher: (() -> Void)?,
+        onOpenCommandPalette: (() -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?
     ) {
@@ -400,6 +413,7 @@ public final class PocketWebViewController: UIViewController {
         }
         self.onDidFinishLoad = onDidFinishLoad
         self.onOpenServerSwitcher = onOpenServerSwitcher
+        self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
     }
@@ -416,6 +430,8 @@ public final class PocketWebViewController: UIViewController {
         cancelActiveTerminalPinchGesture()
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
+        dropTargetController?.uninstall()
+        dropTargetController = nil
         toastPresenter?.dismiss()
         dismissActiveInkSheet(notifyWeb: false)
         dismissActiveDocumentScanner(notifyWeb: false)
@@ -441,11 +457,21 @@ public final class PocketWebViewController: UIViewController {
             NotificationCenter.default.removeObserver(spotlightResyncObserver)
             self.spotlightResyncObserver = nil
         }
+        if let commandPaletteResyncObserver {
+            NotificationCenter.default.removeObserver(commandPaletteResyncObserver)
+            self.commandPaletteResyncObserver = nil
+        }
+        if let offlineNotesResyncObserver {
+            NotificationCenter.default.removeObserver(offlineNotesResyncObserver)
+            self.offlineNotesResyncObserver = nil
+        }
         if let networkPathObserver {
             NotificationCenter.default.removeObserver(networkPathObserver)
             self.networkPathObserver = nil
         }
         pendingSpotlightResyncReason = nil
+        pendingCommandPaletteResyncReason = nil
+        pendingOfflineNotesResyncReason = nil
         pendingNetworkChange = nil
     }
 
@@ -461,9 +487,13 @@ public final class PocketWebViewController: UIViewController {
         initialPaintRevealTask = nil
         lastPrefetchedSignature = nil
         pendingSpotlightResyncReason = nil
+        pendingCommandPaletteResyncReason = nil
+        pendingOfflineNotesResyncReason = nil
         pendingNetworkChange = nil
+        dropTargetController?.cancelActiveDrop()
         if let previousProfileID = activeProfileID, previousProfileID != profile.id {
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
+            CommandPaletteStore.shared.handleServerSwitched(from: previousProfileID)
         }
         swipeBackEnabled = false
         isTerminalFocused = false
@@ -633,6 +663,16 @@ public final class PocketWebViewController: UIViewController {
         switch action {
         case .forwardToWeb(let payload):
             NativeBridgeHandler.dispatchNativeKey(payload, to: webView, originGuard: originGuard)
+        case .openCommandPalette:
+            if !isPresentedAsSheet, let onOpenCommandPalette {
+                onOpenCommandPalette()
+            } else {
+                NativeBridgeHandler.dispatchNativeKey(
+                    HardwareKeyCatalog.cmdKFallbackWebPayload,
+                    to: webView,
+                    originGuard: originGuard
+                )
+            }
         case .reload:
             reload()
         case .navigateBack:
@@ -714,6 +754,10 @@ public final class PocketWebViewController: UIViewController {
             // Buffer latest validated payload strictly in memory (never indexed
             // while locked; cleared on logout/disable/server switch) until unlock.
             SpotlightIndexManager.shared.deferWebItems(request, for: activeProfile)
+        case .syncCommandPaletteIndex(let request):
+            // Buffer latest validated payload strictly in memory (never shown
+            // while locked; cleared on logout/server switch) until unlock.
+            CommandPaletteStore.shared.deferWebItems(request, for: activeProfile)
         default:
             break
         }
@@ -771,9 +815,25 @@ public final class PocketWebViewController: UIViewController {
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
             if authenticated {
                 SpotlightIndexManager.shared.handleLogin(for: activeProfile, isLocked: isCurrentlyLocked)
+                CommandPaletteStore.shared.handleLogin(for: activeProfile)
+                OfflineNotesStore.shared.handleLogin(for: activeProfile)
+                if let profile = activeProfile, !isCurrentlyLocked {
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isTornDown else { return }
+                        await OfflineNotesStore.shared.flushStudySyncQueue(
+                            for: profile,
+                            isLocked: self.isCurrentlyLocked
+                        )
+                    }
+                }
             } else {
                 pendingSpotlightResyncReason = nil
+                pendingCommandPaletteResyncReason = nil
+                pendingOfflineNotesResyncReason = nil
+                dropTargetController?.cancelActiveDrop()
                 SpotlightIndexManager.shared.handleLogout(for: activeProfile)
+                CommandPaletteStore.shared.handleLogout(for: activeProfile)
+                OfflineNotesStore.shared.handleLogout(for: activeProfile)
             }
 
         case .openNativeInkSheet(let request):
@@ -832,6 +892,20 @@ public final class PocketWebViewController: UIViewController {
 
         case .openQuickLook(let request):
             presentQuickLook(request)
+
+        case .syncCommandPaletteIndex(let request):
+            CommandPaletteStore.shared.syncWebItems(
+                request,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
+
+        case .syncOfflineNote(let request):
+            OfflineNotesStore.shared.receiveOfflineNote(
+                request,
+                for: activeProfile,
+                isLocked: isCurrentlyLocked
+            )
         }
     }
 
@@ -1040,6 +1114,44 @@ public final class PocketWebViewController: UIViewController {
             terminalPinchQuantizer.end()
         default:
             break
+        }
+    }
+
+    private var isDropAllowedNow: Bool {
+        !isCurrentlyLocked
+            && !isTornDown
+            && presentedViewController == nil
+            && shellState.loadError == nil
+            && AppLockPolicy.allows(.bridgeAction, isLocked: isCurrentlyLocked)
+            && isSwipeBackURLAllowed
+    }
+
+    private func installDropInteraction() {
+        let controller = DropTargetController(
+            isAllowedProvider: { [weak self] in self?.isDropAllowedNow ?? false },
+            onDropValidated: { [weak self] batch in
+                self?.handleValidatedDrop(batch)
+            }
+        )
+        controller.install(on: view)
+        dropTargetController = controller
+    }
+
+    private func handleValidatedDrop(_ batch: ValidatedDropBatch) {
+        guard isDropAllowedNow else { return }
+        if !batch.isEmpty {
+            HapticsManager.shared.trigger(.light, isLocked: isCurrentlyLocked)
+            NativeBridgeHandler.dispatchNativeDrop(
+                batch.eventPayload,
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+        if let warning = batch.warningMessage {
+            toastPresenter?.show(
+                NativeToastPayload(kind: .info, message: warning),
+                isLocked: isCurrentlyLocked
+            )
         }
     }
 
@@ -1409,6 +1521,26 @@ public final class PocketWebViewController: UIViewController {
                 self?.handleSpotlightResyncRequested(rawReason: rawReason)
             }
         }
+        commandPaletteResyncObserver = NotificationCenter.default.addObserver(
+            forName: CommandPaletteStore.resyncRequestedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[CommandPaletteStore.resyncReasonUserInfoKey] as? String
+            Task { @MainActor [weak self] in
+                self?.handleCommandPaletteResyncRequested(rawReason: rawReason)
+            }
+        }
+        offlineNotesResyncObserver = NotificationCenter.default.addObserver(
+            forName: OfflineNotesStore.resyncRequestedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[OfflineNotesStore.resyncReasonUserInfoKey] as? String
+            Task { @MainActor [weak self] in
+                self?.handleOfflineNotesResyncRequested(rawReason: rawReason)
+            }
+        }
         networkPathObserver = NotificationCenter.default.addObserver(
             forName: NetworkPathObserver.networkDidChangeNotification,
             object: nil,
@@ -1450,6 +1582,15 @@ public final class PocketWebViewController: UIViewController {
 
     private func handleNetworkPathDidChange(_ payload: NetworkChangeEventPayload) {
         guard !isTornDown, payload.online else { return }
+        if !isCurrentlyLocked, let profile = activeProfile {
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown, !self.isCurrentlyLocked else { return }
+                await OfflineNotesStore.shared.flushStudySyncQueue(
+                    for: profile,
+                    isLocked: self.isCurrentlyLocked
+                )
+            }
+        }
         if isCurrentlyLocked || !shellState.hasLoadedOnce {
             pendingNetworkChange = payload
             return
@@ -1522,6 +1663,61 @@ public final class PocketWebViewController: UIViewController {
             originGuard: originGuard
         )
     }
+
+    private func handleCommandPaletteResyncRequested(rawReason: String?) {
+        guard !isTornDown else { return }
+        let reason = rawReason.flatMap(CommandPaletteResyncReason.init(rawValue:)) ?? .unlocked
+        pendingCommandPaletteResyncReason = reason
+        flushPendingCommandPaletteResyncIfNeeded()
+    }
+
+    private func flushPendingCommandPaletteResyncIfNeeded() {
+        guard !isTornDown,
+              !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let reason = pendingCommandPaletteResyncReason,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingCommandPaletteResyncReason = nil
+        NativeBridgeHandler.dispatchCommandPaletteResync(
+            CommandPaletteResyncEventPayload(reason: reason),
+            to: webView,
+            originGuard: originGuard
+        )
+    }
+
+    private func handleOfflineNotesResyncRequested(rawReason: String?) {
+        guard !isTornDown, OfflineNotesStore.shared.isEnabled else {
+            pendingOfflineNotesResyncReason = nil
+            return
+        }
+        let reason = rawReason.flatMap(OfflineNotesResyncReason.init(rawValue:)) ?? .enabled
+        pendingOfflineNotesResyncReason = reason
+        flushPendingOfflineNotesResyncIfNeeded()
+    }
+
+    private func flushPendingOfflineNotesResyncIfNeeded() {
+        guard !isTornDown else { return }
+        guard OfflineNotesStore.shared.isEnabled else {
+            pendingOfflineNotesResyncReason = nil
+            return
+        }
+        guard !isCurrentlyLocked,
+              shellState.hasLoadedOnce,
+              let reason = pendingOfflineNotesResyncReason,
+              originGuard?.isAllowed(url: webView.url, isMainFrame: true) == true,
+              !(webView.url?.path.hasPrefix("/code") ?? false) else {
+            return
+        }
+        pendingOfflineNotesResyncReason = nil
+        NativeBridgeHandler.dispatchOfflineNotesResync(
+            OfflineNotesResyncEventPayload(reason: reason),
+            to: webView,
+            originGuard: originGuard
+        )
+    }
 }
 
 extension PocketWebViewController: WKNavigationDelegate {
@@ -1568,6 +1764,8 @@ extension PocketWebViewController: WKNavigationDelegate {
         scheduleAssetPrefetchIfEligible()
         flushPendingNavigationIfNeeded()
         flushPendingSpotlightResyncIfNeeded()
+        flushPendingCommandPaletteResyncIfNeeded()
+        flushPendingOfflineNotesResyncIfNeeded()
         flushPendingNetworkChangeIfNeeded()
     }
 

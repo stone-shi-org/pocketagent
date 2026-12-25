@@ -14,6 +14,8 @@ public struct RootShellView: View {
     @ObservedObject private var store: ServerStore
     @ObservedObject private var appLock: AppLockManager
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
+    @ObservedObject private var commandPaletteStore = CommandPaletteStore.shared
+    @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @StateObject private var shellState = WebShellState()
     @StateObject private var chromeStore = NativeChromeStore()
     @StateObject private var toastPresenter = ToastPresenter()
@@ -29,6 +31,9 @@ public struct RootShellView: View {
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
+    @State private var showingCommandPalette = false
+    @State private var showingOfflineReader = false
+    @State private var pendingOpenOfflineReader = false
     @State private var showingNativeQuickCapture = false
     @State private var nativeQuickCaptureHostID: String?
     @State private var onboardingSheetMode: ServerOnboardingMode?
@@ -96,6 +101,13 @@ public struct RootShellView: View {
         )
     }
 
+    private var offlineReaderBinding: Binding<Bool> {
+        Binding(
+            get: { showingOfflineReader && !appLock.isLocked },
+            set: { showingOfflineReader = appLock.isLocked ? false : $0 }
+        )
+    }
+
     public var body: some View {
         ZStack {
             activeSurfaceColor
@@ -126,11 +138,15 @@ public struct RootShellView: View {
                                     await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
                                     await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
                                     await SharedContainerCoordinator.shared.refreshWidgetSummary(for: loaded)
+                                    await offlineNotesStore.flushStudySyncQueue(for: loaded, isLocked: appLock.isLocked)
                                 }
                             }
                         },
                         onOpenServerSwitcher: {
                             openServerSwitcherIfUnlocked()
+                        },
+                        onOpenCommandPalette: {
+                            toggleCommandPaletteIfUnlocked()
                         },
                         onOpenWindow: { request in
                             guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
@@ -163,14 +179,46 @@ public struct RootShellView: View {
                             },
                             onQuickCapture: {
                                 openNativeQuickCaptureIfUnlocked(hostID: nil)
-                            }
+                            },
+                            offlineNotesCount: offlineNotesStore.stats.noteCount,
+                            onOpenOfflineReader: offlineNotesStore.isEnabled
+                                ? { openOfflineReaderIfUnlocked() }
+                                : nil
                         )
                         .transition(.opacity)
                         .preferredColorScheme(.light)
                     } else if !appLock.isLocked {
                         nativeChromeOverlays(for: activeProfile)
                     }
+
+                    if showingCommandPalette && !appLock.isLocked {
+                        CommandPaletteView(
+                            paletteStore: commandPaletteStore,
+                            activeProfile: activeProfile,
+                            allProfiles: store.profiles,
+                            isMultiWindowSupported: isMultiWindowSupported,
+                            hasOfflineNotes: offlineNotesStore.hasCachedNotes(for: activeProfile),
+                            isLocked: appLock.isLocked,
+                            isDarkSurface: isDarkSurfaceActive,
+                            onSelectItem: { item, openInNewWindow in
+                                handleCommandPaletteSelection(
+                                    item,
+                                    openInNewWindow: openInNewWindow,
+                                    activeProfile: activeProfile
+                                )
+                            },
+                            onDismiss: {
+                                showingCommandPalette = false
+                            }
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                        .zIndex(50)
+                    }
                 }
+                .animation(
+                    reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
+                    value: showingCommandPalette
+                )
                 .background(
                     GeometryReader { proxy in
                         Color.clear
@@ -216,8 +264,15 @@ public struct RootShellView: View {
             ), let pending = pendingOnboardingMode {
                 pendingOnboardingMode = nil
                 onboardingSheetMode = pending
+            } else if AppLockPolicy.shouldPromotePendingSheet(
+                isLocked: appLock.isLocked,
+                hasPendingSheet: pendingOpenOfflineReader
+            ) {
+                pendingOpenOfflineReader = false
+                showingOfflineReader = true
             } else if appLock.isLocked {
                 pendingOnboardingMode = nil
+                pendingOpenOfflineReader = false
             }
         }) {
             ServerSwitcherView(
@@ -243,6 +298,16 @@ public struct RootShellView: View {
                         initialURL = nil
                     }
                     showingSwitcher = false
+                },
+                onOpenCommandPalette: {
+                    openCommandPaletteIfUnlocked()
+                },
+                onOpenOfflineReader: {
+                    if AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+                       activeProfile != nil {
+                        pendingOpenOfflineReader = true
+                        showingSwitcher = false
+                    }
                 }
             )
             .presentationDetents([.medium, .large])
@@ -251,7 +316,18 @@ public struct RootShellView: View {
             .preferredColorScheme(.light)
             .onAppear {
                 appLock.refreshAvailability()
+                offlineNotesStore.refresh(for: activeProfile)
             }
+        }
+        .sheet(isPresented: offlineReaderBinding) {
+            OfflineReaderView(
+                notesStore: offlineNotesStore,
+                appLock: appLock,
+                profile: activeProfile,
+                onDismiss: {
+                    showingOfflineReader = false
+                }
+            )
         }
         .sheet(item: onboardingSheetBinding) { mode in
             ServerOnboardingView(
@@ -316,15 +392,22 @@ public struct RootShellView: View {
             chromeStore.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
+            commandPaletteStore.setLocked(newLocked)
             if newLocked {
                 toastPresenter.dismiss()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
             } else {
                 didAttemptAutoUnlock = false
+                offlineNotesStore.handleUnlock(for: activeProfile)
                 if scenePhase == .active {
                     consumePendingIntentIfReady()
                     consumeDeferredUnlockEventIfReady()
+                    if let profile = activeProfile {
+                        Task { @MainActor in
+                            await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
+                        }
+                    }
                 }
             }
         }
@@ -351,10 +434,13 @@ public struct RootShellView: View {
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
                 SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
+                commandPaletteStore.handleServerSwitched(from: oldID)
+                showingCommandPalette = false
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 toastPresenter.dismiss()
                 KeepAwakeManager.shared.handleDisconnectedOrLoggedOut()
             }
+            offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
@@ -401,10 +487,12 @@ public struct RootShellView: View {
                 RemotePushManager.shared.syncRegistration(for: activeProfile)
                 SharedContainerCoordinator.shared.refreshPendingCounts()
                 if let profile = activeProfile {
+                    offlineNotesStore.refresh(for: profile)
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
                         await SharedContainerCoordinator.shared.flushCaptureQueue(for: profile)
                         await SharedContainerCoordinator.shared.refreshWidgetSummary(for: profile)
+                        await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
                     }
                 }
             @unknown default:
@@ -414,6 +502,8 @@ public struct RootShellView: View {
         .task {
             chromeStore.setLocked(appLock.isLocked)
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
+            commandPaletteStore.setLocked(appLock.isLocked)
+            offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
@@ -507,6 +597,9 @@ public struct RootShellView: View {
                         },
                         onOpenServerSwitcher: {
                             openServerSwitcherIfUnlocked()
+                        },
+                        onOpenCommandPalette: {
+                            toggleCommandPaletteIfUnlocked()
                         }
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -606,13 +699,140 @@ public struct RootShellView: View {
     private func openServerSwitcherIfUnlocked() {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
+        showingCommandPalette = false
         showingSwitcher = true
+    }
+
+    private func openCommandPaletteIfUnlocked() {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        showingSwitcher = false
+        showingCommandPalette = true
+    }
+
+    private func toggleCommandPaletteIfUnlocked() {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        if showingCommandPalette {
+            showingCommandPalette = false
+        } else {
+            showingSwitcher = false
+            showingCommandPalette = true
+        }
+    }
+
+    private func openOfflineReaderIfUnlocked() {
+        guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
+              activeProfile != nil else { return }
+        showingCommandPalette = false
+        showingSwitcher = false
+        offlineNotesStore.refresh(for: activeProfile)
+        showingOfflineReader = true
+    }
+
+    private func handleCommandPaletteSelection(
+        _ item: CommandPaletteItem,
+        openInNewWindow: Bool,
+        activeProfile: ServerProfile
+    ) {
+        guard !appLock.isLocked else {
+            showingCommandPalette = false
+            return
+        }
+        showingCommandPalette = false
+
+        if let builtIn = item.builtInAction {
+            switch builtIn {
+            case .quickCapture:
+                openNativeQuickCaptureIfUnlocked(hostID: nil)
+            case .switchServer:
+                openServerSwitcherIfUnlocked()
+            case .newWindow:
+                guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
+                openNewWindow(for: activeProfile)
+            case .openApprovals:
+                let context = deepLinkContext(for: activeProfile)
+                let resolved = DeepLinkRouter.resolve(action: .openAgents, context: context, hostID: nil)
+                if openInNewWindow && isMultiWindowSupported,
+                   AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+                   let targetURL = DeepLinkRouter.buildURL(
+                       baseURLString: activeProfile.urlString,
+                       hashOrPath: resolved.hashRoute
+                   ) {
+                    openWindow(
+                        id: WindowLaunchRequest.sceneID,
+                        value: WindowLaunchRequest(
+                            profileID: activeProfile.id,
+                            urlString: targetURL.absoluteString,
+                            isBreakout: false
+                        )
+                    )
+                } else {
+                    dispatchResolvedRoute(
+                        resolved,
+                        profile: activeProfile,
+                        actionOverride: nil,
+                        notificationTag: nil
+                    )
+                }
+            case .openOfflineReader:
+                openOfflineReaderIfUnlocked()
+            }
+            return
+        }
+
+        if let serverID = item.serverProfileID, let targetProfile = store.profile(id: serverID) {
+            if openInNewWindow && isMultiWindowSupported,
+               AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) {
+                openWindow(
+                    id: WindowLaunchRequest.sceneID,
+                    value: WindowLaunchRequest(
+                        profileID: targetProfile.id,
+                        urlString: targetProfile.urlString,
+                        isBreakout: false
+                    )
+                )
+            } else if targetProfile.id != activeProfile.id {
+                store.select(id: targetProfile.id)
+                pinnedProfileID = nil
+                initialURL = nil
+            }
+            return
+        }
+
+        let context = deepLinkContext(for: activeProfile)
+        guard let resolved = DeepLinkRouter.resolve(rawRoute: item.route, context: context) else {
+            return
+        }
+        if openInNewWindow && isMultiWindowSupported,
+           AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+           let targetURL = DeepLinkRouter.buildURL(
+               baseURLString: activeProfile.urlString,
+               hashOrPath: resolved.hashRoute
+           ) {
+            openWindow(
+                id: WindowLaunchRequest.sceneID,
+                value: WindowLaunchRequest(
+                    profileID: activeProfile.id,
+                    urlString: targetURL.absoluteString,
+                    isBreakout: DeepLinkRouter.isBreakoutHash(resolved.hashRoute)
+                )
+            )
+            return
+        }
+        dispatchResolvedRoute(
+            resolved,
+            profile: activeProfile,
+            actionOverride: nil,
+            notificationTag: nil
+        )
     }
 
     private func openNativeQuickCaptureIfUnlocked(hostID: String?) {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
         showingSwitcher = false
+        showingCommandPalette = false
         onboardingSheetMode = nil
         pendingOnboardingMode = nil
         nativeQuickCaptureHostID = hostID
@@ -621,6 +841,9 @@ public struct RootShellView: View {
 
     private func dismissPresentedSwiftUISheets() {
         showingSwitcher = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        pendingOpenOfflineReader = false
         showingNativeQuickCapture = false
         nativeQuickCaptureHostID = nil
         onboardingSheetMode = nil
@@ -703,6 +926,8 @@ public struct RootShellView: View {
     private func handleMenuHardwareKeyAction(_ action: HardwareKeyAction) {
         guard AppLockPolicy.allows(.keyCommand, isLocked: appLock.isLocked) else { return }
         switch action {
+        case .openCommandPalette:
+            toggleCommandPaletteIfUnlocked()
         case .reload:
             reloadToken &+= 1
         case .openServerSwitcher:

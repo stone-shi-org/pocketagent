@@ -42,6 +42,7 @@ public enum HardwareKeyInput: Equatable, Hashable, Sendable {
 /// Semantic actions triggered by hardware keyboard shortcuts and native menu bar items.
 public enum HardwareKeyAction: Equatable, Hashable, Sendable {
     case forwardToWeb(NativeKeyEventPayload)
+    case openCommandPalette
     case reload
     case navigateBack
     case newWindow
@@ -85,6 +86,14 @@ public struct HardwareKeyCommandSpec: Equatable, Hashable, Sendable, Identifiabl
 /// Foundation-only source of truth for PocketAgent's hardware keyboard shortcuts
 /// and native iPadOS hold-Cmd Shortcut HUD / Menu Bar groupings.
 public enum HardwareKeyCatalog {
+    /// Fallback web key event forwarded when `⌘K` is invoked in an embedded sheet
+    /// or context where the native Command Palette overlay is unavailable.
+    public static let cmdKFallbackWebPayload = NativeKeyEventPayload(
+        key: "k",
+        code: "KeyK",
+        metaKey: true
+    )
+
     /// Complete ordered list of hardware keyboard commands.
     ///
     /// Every command carries a non-empty `discoverabilityTitle` and maps to one
@@ -97,11 +106,7 @@ public enum HardwareKeyCatalog {
             modifiers: [.command],
             discoverabilityTitle: "Quick Search / Command",
             menuGroup: .navigation,
-            action: .forwardToWeb(NativeKeyEventPayload(
-                key: "k",
-                code: "KeyK",
-                metaKey: true
-            ))
+            action: .openCommandPalette
         ),
         HardwareKeyCommandSpec(
             id: "cmd-r",

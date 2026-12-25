@@ -120,7 +120,7 @@ function toUtf8Bytes(input: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-function sha256Hex128(input: string): string {
+export function sha256Hex128(input: string): string {
   const msg = toUtf8Bytes(input);
   const bitLen = msg.length * 8;
   const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;

@@ -286,6 +286,40 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `OriginGuard`-checked `pocketagent:native-quicklook-result` (Cancel leaves UI untouched). Wired into Chat
     (`SentFileChips`, `PlannerChatPane` artifacts, `SessionArtifactsPanel`) and Notes (`NotesVaultPage` image/PDF
     preview) as a strict no-op in regular browsers.
+- **iPad `⌘K` Command Palette, Split-View drag-and-drop & opt-in Offline Reader (PA-352, `FreeDev` + `PaidRelease`):**
+  - `CommandPalette.swift` (Foundation-only validator, fuzzy matcher, strictly in-memory `CommandPaletteIndexState`) +
+    `CommandPaletteStore.swift` + `CommandPaletteView.swift` render a hardware-composited floating glass modal
+    (`.pocketGlassSurface`, spring animation, full `↑`/`↓`/`⏎`/`⌘⏎`/`Esc` navigation) triggered by `⌘K` (integrated into
+    `HardwareKeyCatalog` as `.openCommandPalette`, falling back to `HardwareKeyCatalog.cmdKFallbackWebPayload` in embedded
+    sheets where the palette is unavailable), iPad bottom dock `⌘K`, or `ServerSwitcherView`. Populated via
+    `syncCommandPaletteIndex({ serverId, items })` (`capabilities.commandPalette = true`, strict allowlist carrying only
+    titles, optional short labels, closed kinds `server|host|session|note|agent|action`, and opaque `#/...` routes —
+    never note bodies, transcripts, or terminal logs; per-item skip, SHA-256 opaque IDs, surrogate-safe 64 KB trimming
+    in TS and `BridgeScript.js`; deferred strictly in memory while locked, hidden while locked, resynced via
+    `pocketagent:native-command-palette-resync`, and wiped immediately on logout/server switch/delete). Routes via
+    `DeepLinkRouter` or opens a new iPad window via `⌘⏎`.
+  - `DropPayload.swift` (Foundation-only `DropPayloadValidator`) + `DropTargetController.swift` (`UIDropInteraction`)
+    accept images (`public.image`, raster allowlist excluding SVG), PDFs (`com.adobe.pdf`), plain text
+    (`public.plain-text`), and HTTP(S) URLs (`public.url`) from Photos, Files, Safari, and Mail (max 5 items, 20 MiB
+    per file / cumulative drop cap, strict filename sanitization, translucent drop-zone overlay denied while locked or
+    off-origin/`/code/`, size-checked before reading into RAM with immediate cleanup of temporary copies). Hands off via
+    `OriginGuard`-checked `callAsyncJavaScript` (`BridgeJSON.safeAsyncDispatchScriptBody`, zero raw string interpolation)
+    as `pocketagent:native-drop` (`capabilities.nativeDrop = true`) to `PromptBox` (attaches files or inserts URL/text)
+    and `NotesVaultPage` (opens lazy `NotesQuickCaptureSheet` in clip or daily-note mode with staged files) as a strict
+    no-op in regular browsers.
+  - `OfflineNotesCache.swift` (Foundation-only `OfflineNotesCache` + `OfflineStudySyncQueue`) + `OfflineNotesStore.swift`
+    + `OfflineReaderView.swift` + `apps/web/src/notes/offline-cache.ts` provide an opt-in offline Markdown reader and
+    Knowledge Studio study checklist behind **Cache Recent Notes Offline** in `ServerSwitcherView` (strictly **OFF** by
+    default with clear privacy disclosure). Scoped per `serverId` (cap 50 notes / 10 MiB LRU) inside app-private
+    Application Support with `.completeFileProtection` and `isExcludedFromBackup = true` (never in the App Group);
+    wiped immediately on logout, server deletion, or toggle-off. `syncOfflineNote` (`capabilities.offlineNotes = true`)
+    accepts strictly Markdown notes & Knowledge Studio lesson metadata (`.md`/`.markdown`, rejecting `.obsidian/`,
+    disallowed fields, and non-Markdown paths; surrogate-safe 56 KB markdown / 64 KB JSON trimming; ignored when toggle
+    is OFF and denied while App Lock is active; resynced via `pocketagent:native-offline-notes-resync`). When offline,
+    `ConnectionBannerView` exposes **Open Offline Reader** (`OfflineReaderView`, dismissed and unreadable while locked);
+    mastery/review updates queue in `OfflineStudySyncQueue` and flush via `PATCH /api/notes/vaults/:id/learning/mastery`
+    (with Hub `/h/<hostId>` prefix, `baseVersion` conflict awareness parking HTTP `409 version_conflict` for explicit
+    user confirmation, and `SameOriginRedirectDelegate`), while appended quick notes queue into `OfflineCaptureQueueStore`.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -299,15 +333,16 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
-  `openQuickLook`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
+  `openQuickLook`, `syncOfflineNote`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
   `setSwipeBackEnabled(true)`, `setKeepAwake(true)`) are denied; `pocketagent://native-capture` is deferred in
   `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
   files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
   refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
-  `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
-  `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
-  `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied
-  while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
+  `SpotlightSyncState`), and `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`) are deferred
+  until unlock (hidden/silent and never indexed/shown while locked, cleared by `dismissApprovalBanner`, logout, disable,
+  or server switch; interactive Open/Allow/Deny actions, `CommandPaletteView`, `DropTargetController`, and
+  `OfflineReaderView` are strictly denied/dismissed while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
   `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out, `syncNavState`,
   `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`, `setTerminalFocused(false)`,
   `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap routing remains deferred

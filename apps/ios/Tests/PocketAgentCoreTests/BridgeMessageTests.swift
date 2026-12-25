@@ -1293,4 +1293,77 @@ final class BridgeMessageTests: XCTestCase {
         XCTAssertTrue(resultScript.contains("window.location.origin"))
         XCTAssertTrue(resultScript.contains(#""annotated":true"#))
     }
+
+    func testSyncCommandPaletteIndexAndSyncOfflineNoteDecodingAndValidation() throws {
+        // Valid syncCommandPaletteIndex with mixed valid + skipped invalid item.
+        let paletteJSON = ##"{"type":"syncCommandPaletteIndex","serverId":"srv-01","items":[{"id":"host:1","kind":"host","title":"Home Lab","subtitle":"Online","route":"#/h/homelab"},{"id":"bad","kind":"note","title":"Secret pah_0123456789abcd","route":"#/notes/v1/x.md"},{"id":"note:2","kind":"note","title":"Study Guide 📚","route":"#/notes/v1/study.md"}]}"##
+        let decodedPalette = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: paletteJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedPalette,
+            .syncCommandPaletteIndex(CommandPaletteSyncRequest(
+                serverId: "srv-01",
+                items: [
+                    CommandPaletteItem(id: "host:1", kind: .host, title: "Home Lab", subtitle: "Online", route: "#/h/homelab"),
+                    CommandPaletteItem(id: "note:2", kind: .note, title: "Study Guide 📚", route: "#/notes/v1/study.md"),
+                ]
+            ))
+        )
+
+        // Disallowed sensitive keys rejected on syncCommandPaletteIndex.
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: ##"{"type":"syncCommandPaletteIndex","serverId":"srv-01","items":[{"id":"n1","kind":"note","title":"Safe","route":"#/notes/v1/a.md","body":"secret body"}]}"##,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("body"))
+        }
+
+        // Valid syncOfflineNote with Knowledge Studio metadata.
+        let offlineJSON = ##"{"type":"syncOfflineNote","serverId":"srv-01","hostId":"dev01","vaultId":"v1","vaultName":"ML Wiki","path":"curriculum/01-intro.md","title":"Intro Lesson 🎓","markdown":"# Intro\n- [ ] Check gradient","version":"abcdef0123456789","mastery":3,"lastReviewed":"2026-12-24","nextReview":"2026-12-31","track":"01-foundations","trackTitle":"Foundations","updatedAt":1735150000000}"##
+        let decodedOffline = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: offlineJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decodedOffline,
+            .syncOfflineNote(OfflineNoteSyncRequest(
+                serverId: "srv-01",
+                hostId: "dev01",
+                vaultId: "v1",
+                vaultName: "ML Wiki",
+                path: "curriculum/01-intro.md",
+                title: "Intro Lesson 🎓",
+                markdown: "# Intro\n- [ ] Check gradient",
+                version: "abcdef0123456789",
+                mastery: 3,
+                lastReviewed: "2026-12-24",
+                nextReview: "2026-12-31",
+                track: "01-foundations",
+                trackTitle: "Foundations",
+                updatedAtMs: 1_735_150_000_000,
+                truncated: false
+            ))
+        )
+
+        // Disallowed extra keys and non-markdown paths rejected on syncOfflineNote.
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"syncOfflineNote","serverId":"srv-01","vaultId":"v1","path":"a.md","title":"A","markdown":"hi","updatedAt":1735150000000,"terminalOutput":"ls -la"}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .disallowedField("terminalOutput"))
+        }
+        XCTAssertThrowsError(try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: #"{"type":"syncOfflineNote","serverId":"srv-01","vaultId":"v1","path":".obsidian/workspace.md","title":"A","markdown":"hi","updatedAt":1735150000000}"#,
+            frame: mainFrame,
+            originGuard: originGuard
+        )) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("path"))
+        }
+    }
 }

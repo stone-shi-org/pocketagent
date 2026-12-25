@@ -135,6 +135,9 @@ export interface NativeCapabilities {
   readonly haptics: boolean;
   readonly nativeChrome: boolean;
   readonly quickLook: boolean;
+  readonly commandPalette: boolean;
+  readonly nativeDrop: boolean;
+  readonly offlineNotes: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -535,6 +538,107 @@ export const MAX_SPOTLIGHT_TITLE_LENGTH = 120;
 export const MAX_SPOTLIGHT_ROUTE_LENGTH = 512;
 export const MAX_SPOTLIGHT_PAYLOAD_BYTES = 64 * 1024;
 
+export type NativeCommandPaletteItemKind =
+  | 'server'
+  | 'host'
+  | 'session'
+  | 'note'
+  | 'agent'
+  | 'action';
+
+export interface NativeCommandPaletteItem {
+  readonly id: string;
+  readonly kind: NativeCommandPaletteItemKind;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly route: string;
+}
+
+export interface NativeCommandPaletteSyncPayload {
+  readonly serverId: string;
+  readonly items: readonly NativeCommandPaletteItem[];
+}
+
+export type NativeCommandPaletteResyncReason = 'unlocked' | 'opened';
+
+export interface NativeCommandPaletteResyncDetail {
+  readonly reason?: NativeCommandPaletteResyncReason;
+}
+
+export const MAX_COMMAND_PALETTE_ITEMS = 150;
+export const MAX_COMMAND_PALETTE_TITLE_LENGTH = 120;
+export const MAX_COMMAND_PALETTE_SUBTITLE_LENGTH = 80;
+export const MAX_COMMAND_PALETTE_PAYLOAD_BYTES = 64 * 1024;
+
+const VALID_COMMAND_PALETTE_KINDS: ReadonlySet<string> = new Set<NativeCommandPaletteItemKind>([
+  'server',
+  'host',
+  'session',
+  'note',
+  'agent',
+  'action',
+]);
+
+export type NativeDropItemKind = 'image' | 'pdf' | 'text' | 'url';
+
+export interface NativeDropItem {
+  readonly kind: NativeDropItemKind;
+  readonly filename?: string | null;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly dataBase64?: string | null;
+  readonly text?: string | null;
+  readonly url?: string | null;
+}
+
+export interface NativeDropEventDetail {
+  readonly items: readonly NativeDropItem[];
+  readonly skippedCount: number;
+}
+
+export const MAX_NATIVE_DROP_ITEMS = 5;
+export const MAX_NATIVE_DROP_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_NATIVE_DROP_TOTAL_BYTES = 20 * 1024 * 1024;
+
+const VALID_NATIVE_DROP_KINDS: ReadonlySet<string> = new Set<NativeDropItemKind>([
+  'image',
+  'pdf',
+  'text',
+  'url',
+]);
+
+export interface NativeOfflineNoteSyncPayload {
+  readonly serverId: string;
+  readonly hostId?: string;
+  readonly vaultId: string;
+  readonly vaultName?: string;
+  readonly path: string;
+  readonly title: string;
+  readonly markdown: string;
+  readonly version?: string;
+  readonly mastery?: number;
+  readonly lastReviewed?: string;
+  readonly nextReview?: string;
+  readonly track?: string;
+  readonly trackTitle?: string;
+  readonly updatedAt: number;
+  readonly truncated?: boolean;
+}
+
+export type NativeOfflineNotesResyncReason = 'enabled' | 'unlocked';
+
+export interface NativeOfflineNotesResyncDetail {
+  readonly reason?: NativeOfflineNotesResyncReason;
+}
+
+export const MAX_OFFLINE_NOTE_MARKDOWN_BYTES = 56 * 1024;
+export const MAX_OFFLINE_NOTE_PAYLOAD_BYTES = 64 * 1024;
+export const MAX_OFFLINE_NOTE_TITLE_LENGTH = 120;
+export const MAX_OFFLINE_NOTE_PATH_LENGTH = 512;
+
+const OFFLINE_NOTE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const OFFLINE_NOTE_VERSION_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
 const SPOTLIGHT_SERVER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
 const SPOTLIGHT_CREDENTIAL_PREFIXES = [
@@ -753,6 +857,249 @@ export function sanitizeSpotlightItemsForPayload(
   return safeItems;
 }
 
+export function sanitizeCommandPaletteItem(
+  item: NativeCommandPaletteItem,
+): NativeCommandPaletteItem | null {
+  if (!item || typeof item !== 'object') return null;
+  if (typeof item.kind !== 'string' || !VALID_COMMAND_PALETTE_KINDS.has(item.kind)) {
+    return null;
+  }
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  if (!id || !isValidSpotlightItemId(id)) return null;
+  const rawTitle = typeof item.title === 'string' ? item.title : '';
+  const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  if (!collapsedTitle || isSecretLikeSpotlightTitle(collapsedTitle)) return null;
+  const title = truncateSafeUnicode(collapsedTitle, MAX_COMMAND_PALETTE_TITLE_LENGTH).trim();
+  if (!title || isSecretLikeSpotlightTitle(title)) return null;
+
+  let subtitle: string | undefined;
+  if (typeof item.subtitle === 'string') {
+    const collapsedSub = item.subtitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+    if (collapsedSub) {
+      if (isSecretLikeSpotlightTitle(collapsedSub)) return null;
+      const cleanSub = truncateSafeUnicode(
+        collapsedSub,
+        MAX_COMMAND_PALETTE_SUBTITLE_LENGTH,
+      ).trim();
+      if (cleanSub && !isSecretLikeSpotlightTitle(cleanSub)) {
+        subtitle = cleanSub;
+      }
+    }
+  }
+
+  const route = typeof item.route === 'string' ? normalizeSafeSpotlightRoute(item.route) : null;
+  if (!route) return null;
+  return subtitle
+    ? { id, kind: item.kind, title, subtitle, route }
+    : { id, kind: item.kind, title, route };
+}
+
+/**
+ * Strips disallowed fields, skips invalid/oversized/secret-like entries per item,
+ * deduplicates by `id`, and trims trailing lower-priority items to stay strictly
+ * inside the 64 KB native bridge JSON budget (`PA-352`).
+ */
+export function sanitizeCommandPaletteItemsForPayload(
+  serverId: string,
+  items: readonly NativeCommandPaletteItem[],
+  maxPayloadBytes = MAX_COMMAND_PALETTE_PAYLOAD_BYTES,
+): NativeCommandPaletteItem[] {
+  const baseBytes = utf8ByteLength(
+    JSON.stringify({ type: 'syncCommandPaletteIndex', serverId, items: [] }),
+  );
+  if (baseBytes > maxPayloadBytes) return [];
+
+  const safeItems: NativeCommandPaletteItem[] = [];
+  const seenIds = new Set<string>();
+  let usedBytes = baseBytes;
+
+  for (const rawItem of items) {
+    if (safeItems.length >= MAX_COMMAND_PALETTE_ITEMS) break;
+    const sanitized = sanitizeCommandPaletteItem(rawItem);
+    if (!sanitized) continue;
+    if (seenIds.has(sanitized.id)) continue;
+    const entryBytes =
+      utf8ByteLength(JSON.stringify(sanitized)) + (safeItems.length > 0 ? 1 : 0);
+    if (usedBytes + entryBytes > maxPayloadBytes) break;
+    seenIds.add(sanitized.id);
+    safeItems.push(sanitized);
+    usedBytes += entryBytes;
+  }
+
+  return safeItems;
+}
+
+export function normalizeSafeOfflineNotePath(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/\\/g, '/');
+  if (
+    !cleaned ||
+    cleaned.startsWith('/') ||
+    cleaned.endsWith('/') ||
+    /[\x00-\x1f\x7f]/.test(cleaned) ||
+    hasUnpairedSurrogate(cleaned) ||
+    utf8ByteLength(cleaned) > MAX_OFFLINE_NOTE_PATH_LENGTH
+  ) {
+    return null;
+  }
+  const segments = cleaned.split('/');
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (!seg || seg === '.' || seg === '..' || lower === '.obsidian' || lower === '.git') {
+      return null;
+    }
+  }
+  const lowerPath = cleaned.toLowerCase();
+  if (!lowerPath.endsWith('.md') && !lowerPath.endsWith('.markdown')) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Validates and trims a `syncOfflineNote` payload strictly to the allowlisted
+ * Markdown + Knowledge Studio metadata schema and the 64 KB bridge JSON cap
+ * using surrogate-safe code-point truncation (`PA-352`).
+ */
+export function sanitizeOfflineNotePayload(
+  input: NativeOfflineNoteSyncPayload,
+  maxPayloadBytes = MAX_OFFLINE_NOTE_PAYLOAD_BYTES,
+): NativeOfflineNoteSyncPayload | null {
+  if (!input || typeof input !== 'object') return null;
+  const serverId = typeof input.serverId === 'string' ? input.serverId.trim() : '';
+  if (!serverId || !isValidSpotlightServerId(serverId)) return null;
+
+  const vaultId = typeof input.vaultId === 'string' ? input.vaultId.trim() : '';
+  if (!vaultId || !OPAQUE_ID_RE.test(vaultId) || vaultId.includes('..')) return null;
+
+  const path = normalizeSafeOfflineNotePath(input.path);
+  if (!path) return null;
+
+  const rawTitle = typeof input.title === 'string' ? input.title : '';
+  const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  const title = truncateSafeUnicode(collapsedTitle, MAX_OFFLINE_NOTE_TITLE_LENGTH).trim();
+  if (!title) return null;
+
+  if (typeof input.markdown !== 'string') return null;
+  const updatedAt =
+    typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) && input.updatedAt >= 0
+      ? Math.trunc(input.updatedAt)
+      : Date.now();
+
+  let hostId: string | undefined;
+  if (typeof input.hostId === 'string') {
+    const h = input.hostId.trim();
+    if (h) {
+      if (!OPAQUE_ID_RE.test(h) || h.includes('..')) return null;
+      hostId = h;
+    }
+  }
+
+  let vaultName: string | undefined;
+  if (typeof input.vaultName === 'string') {
+    const clean = truncateSafeUnicode(
+      input.vaultName.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (clean) vaultName = clean;
+  }
+
+  let version: string | undefined;
+  if (typeof input.version === 'string') {
+    const v = input.version.trim();
+    if (v && OFFLINE_NOTE_VERSION_RE.test(v)) version = v;
+  }
+
+  let mastery: number | undefined;
+  if (
+    typeof input.mastery === 'number' &&
+    Number.isInteger(input.mastery) &&
+    input.mastery >= 0 &&
+    input.mastery <= 4
+  ) {
+    mastery = input.mastery;
+  }
+
+  let lastReviewed: string | undefined;
+  if (typeof input.lastReviewed === 'string') {
+    const lr = input.lastReviewed.trim();
+    if (OFFLINE_NOTE_ISO_DATE_RE.test(lr)) lastReviewed = lr;
+  }
+
+  let nextReview: string | undefined;
+  if (typeof input.nextReview === 'string') {
+    const nr = input.nextReview.trim();
+    if (OFFLINE_NOTE_ISO_DATE_RE.test(nr)) nextReview = nr;
+  }
+
+  let track: string | undefined;
+  if (typeof input.track === 'string') {
+    const tr = truncateSafeUnicode(
+      input.track.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (tr) track = tr;
+  }
+
+  let trackTitle: string | undefined;
+  if (typeof input.trackTitle === 'string') {
+    const tt = truncateSafeUnicode(
+      input.trackTitle.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+      MAX_OFFLINE_NOTE_TITLE_LENGTH,
+    ).trim();
+    if (tt) trackTitle = tt;
+  }
+
+  const rawMarkdown = input.markdown.replace(/\0/g, '');
+  const cleanMarkdown = truncateSafeUnicode(rawMarkdown, rawMarkdown.length);
+
+  const buildEnvelope = (
+    markdown: string,
+    truncated: boolean,
+  ): NativeOfflineNoteSyncPayload => ({
+    serverId,
+    ...(hostId ? { hostId } : {}),
+    vaultId,
+    ...(vaultName ? { vaultName } : {}),
+    path,
+    title,
+    markdown,
+    ...(version ? { version } : {}),
+    ...(mastery !== undefined ? { mastery } : {}),
+    ...(lastReviewed ? { lastReviewed } : {}),
+    ...(nextReview ? { nextReview } : {}),
+    ...(track ? { track } : {}),
+    ...(trackTitle ? { trackTitle } : {}),
+    updatedAt,
+    ...(truncated ? { truncated: true } : {}),
+  });
+
+  const fitsBudget = (markdown: string, truncated: boolean): boolean => {
+    if (utf8ByteLength(markdown) > MAX_OFFLINE_NOTE_MARKDOWN_BYTES) return false;
+    const envelope = { type: 'syncOfflineNote', ...buildEnvelope(markdown, truncated) };
+    return utf8ByteLength(JSON.stringify(envelope)) <= maxPayloadBytes;
+  };
+
+  let truncated = Boolean(input.truncated);
+  if (fitsBudget(cleanMarkdown, truncated)) {
+    return buildEnvelope(cleanMarkdown, truncated);
+  }
+
+  truncated = true;
+  const codePoints = Array.from(cleanMarkdown);
+  let lo = 0;
+  let hi = codePoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const slice = codePoints.slice(0, mid).join('');
+    if (fitsBudget(slice, true)) lo = mid;
+    else hi = mid - 1;
+  }
+  const trimmedMarkdown = codePoints.slice(0, lo).join('');
+  if (!fitsBudget(trimmedMarkdown, true)) return null;
+  return buildEnvelope(trimmedMarkdown, true);
+}
+
 export function isAllowedQuickLookMimeType(mimeType: string): boolean {
   const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
   return QUICKLOOK_MIME_ALLOWLIST.has(base);
@@ -829,6 +1176,10 @@ export interface PocketAgentNativeBridge {
   setKeepAwake?(active: boolean): void;
   /** PA-351: Present native QLPreviewController (+ optional Apple Pencil Markup). */
   openQuickLook?(options: NativeQuickLookOptions): Promise<NativeQuickLookResult>;
+  /** PA-352: Sync strictly in-memory non-sensitive titles & routes for native ⌘K Command Palette. */
+  syncCommandPaletteIndex?(payload: NativeCommandPaletteSyncPayload): void;
+  /** PA-352: Push a recently opened Markdown note + Knowledge Studio metadata to opt-in offline cache. */
+  syncOfflineNote?(payload: NativeOfflineNoteSyncPayload): void;
 }
 
 declare global {
@@ -846,6 +1197,9 @@ export const NATIVE_CHROME_ACTION_EVENT = 'pocketagent:native-chrome-action';
 export const NATIVE_NETWORK_CHANGE_EVENT = 'pocketagent:network-change';
 export const NATIVE_TERMINAL_ZOOM_EVENT = 'pocketagent:terminal-zoom';
 export const NATIVE_QUICKLOOK_RESULT_EVENT = 'pocketagent:native-quicklook-result';
+export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-palette-resync';
+export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
+export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
@@ -860,6 +1214,9 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   haptics: false,
   nativeChrome: false,
   quickLook: false,
+  commandPalette: false,
+  nativeDrop: false,
+  offlineNotes: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1024,6 +1381,39 @@ export const nativeBridge = {
     // batch can cause native rejection.
     const safeItems = sanitizeSpotlightItemsForPayload(serverId, payload.items);
     safeCall(() => bridge.syncSpotlightItems?.({ serverId, items: safeItems }));
+  },
+
+  syncCommandPaletteIndex(payload: NativeCommandPaletteSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.commandPalette ||
+      typeof bridge.syncCommandPaletteIndex !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return;
+    const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
+    if (!serverId || !isValidSpotlightServerId(serverId)) return;
+    const safeItems = sanitizeCommandPaletteItemsForPayload(serverId, payload.items);
+    safeCall(() => bridge.syncCommandPaletteIndex?.({ serverId, items: safeItems }));
+  },
+
+  syncOfflineNote(payload: NativeOfflineNoteSyncPayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.offlineNotes ||
+      typeof bridge.syncOfflineNote !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const serverId = payload.serverId?.trim() || bridge.serverId?.trim() || '';
+    if (!serverId || !isValidSpotlightServerId(serverId)) return;
+    const sanitized = sanitizeOfflineNotePayload({ ...payload, serverId });
+    if (!sanitized) return;
+    safeCall(() => bridge.syncOfflineNote?.(sanitized));
   },
 
   haptic(style: NativeHapticStyle): void {
@@ -1389,6 +1779,81 @@ export const nativeBridge = {
     window.addEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
     return () => window.removeEventListener(NATIVE_SPOTLIGHT_RESYNC_EVENT, handler);
   },
+
+  onCommandPaletteResync(
+    listener: (
+      detail: NativeCommandPaletteResyncDetail,
+      event: CustomEvent<NativeCommandPaletteResyncDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.commandPalette ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeCommandPaletteResyncDetail>;
+      const rawDetail = event.detail;
+      const reason =
+        rawDetail &&
+        typeof rawDetail === 'object' &&
+        (rawDetail.reason === 'unlocked' || rawDetail.reason === 'opened')
+          ? rawDetail.reason
+          : undefined;
+      listener(reason ? { reason } : {}, event);
+    };
+    window.addEventListener(NATIVE_COMMAND_PALETTE_RESYNC_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_COMMAND_PALETTE_RESYNC_EVENT, handler);
+  },
+
+  onNativeDrop(
+    listener: (
+      detail: NativeDropEventDetail,
+      event: CustomEvent<NativeDropEventDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.nativeDrop ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    return subscribeNativeDrop(listener);
+  },
+
+  onOfflineNotesResync(
+    listener: (
+      detail: NativeOfflineNotesResyncDetail,
+      event: CustomEvent<NativeOfflineNotesResyncDetail>,
+    ) => void,
+  ): () => void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.offlineNotes ||
+      typeof window.addEventListener !== 'function'
+    ) {
+      return () => {};
+    }
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeOfflineNotesResyncDetail>;
+      const rawDetail = event.detail;
+      const reason =
+        rawDetail &&
+        typeof rawDetail === 'object' &&
+        (rawDetail.reason === 'enabled' || rawDetail.reason === 'unlocked')
+          ? rawDetail.reason
+          : undefined;
+      listener(reason ? { reason } : {}, event);
+    };
+    window.addEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
+    return () => window.removeEventListener(NATIVE_OFFLINE_NOTES_RESYNC_EVENT, handler);
+  },
 };
 
 /**
@@ -1425,6 +1890,10 @@ type NetworkChangeListener = (
 type TerminalZoomListener = (
   detail: NativeTerminalZoomDetail,
   event: CustomEvent<NativeTerminalZoomDetail>,
+) => void;
+type NativeDropListener = (
+  detail: NativeDropEventDetail,
+  event: CustomEvent<NativeDropEventDetail>,
 ) => void;
 
 const networkChangeListeners = new Set<NetworkChangeListener>();
@@ -1515,6 +1984,71 @@ function subscribeTerminalZoom(listener: TerminalZoomListener): () => void {
     if (terminalZoomListeners.size === 0 && removeTerminalZoomWindowListener) {
       removeTerminalZoomWindowListener();
       removeTerminalZoomWindowListener = null;
+    }
+  };
+}
+
+const nativeDropListeners = new Set<NativeDropListener>();
+let removeNativeDropWindowListener: (() => void) | null = null;
+
+function subscribeNativeDrop(listener: NativeDropListener): () => void {
+  nativeDropListeners.add(listener);
+  if (nativeDropListeners.size === 1 && !removeNativeDropWindowListener) {
+    const handler = (raw: Event): void => {
+      const event = raw as CustomEvent<NativeDropEventDetail>;
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object' || !Array.isArray(detail.items)) return;
+      const validItems: NativeDropItem[] = [];
+      for (const rawItem of detail.items) {
+        if (validItems.length >= MAX_NATIVE_DROP_ITEMS) break;
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        if (typeof rawItem.kind !== 'string' || !VALID_NATIVE_DROP_KINDS.has(rawItem.kind)) {
+          continue;
+        }
+        if (typeof rawItem.mimeType !== 'string' || !rawItem.mimeType.trim()) continue;
+        if (
+          typeof rawItem.byteLength !== 'number' ||
+          !Number.isFinite(rawItem.byteLength) ||
+          rawItem.byteLength < 0 ||
+          rawItem.byteLength > MAX_NATIVE_DROP_FILE_BYTES
+        ) {
+          continue;
+        }
+        validItems.push({
+          kind: rawItem.kind,
+          ...(typeof rawItem.filename === 'string' ? { filename: rawItem.filename } : {}),
+          mimeType: rawItem.mimeType.trim().toLowerCase(),
+          byteLength: Math.trunc(rawItem.byteLength),
+          ...(typeof rawItem.dataBase64 === 'string' ? { dataBase64: rawItem.dataBase64 } : {}),
+          ...(typeof rawItem.text === 'string' ? { text: rawItem.text } : {}),
+          ...(typeof rawItem.url === 'string' ? { url: rawItem.url } : {}),
+        });
+      }
+      if (validItems.length === 0) return;
+      const skippedCount =
+        typeof detail.skippedCount === 'number' && Number.isFinite(detail.skippedCount)
+          ? Math.max(0, Math.trunc(detail.skippedCount))
+          : 0;
+      const normalized: NativeDropEventDetail = { items: validItems, skippedCount };
+      for (const cb of [...nativeDropListeners]) {
+        if (event.defaultPrevented) break;
+        cb(normalized, event);
+      }
+    };
+    window.addEventListener(NATIVE_DROP_EVENT, handler);
+    const boundWindow = window;
+    removeNativeDropWindowListener = () => {
+      boundWindow.removeEventListener(NATIVE_DROP_EVENT, handler);
+    };
+  }
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    nativeDropListeners.delete(listener);
+    if (nativeDropListeners.size === 0 && removeNativeDropWindowListener) {
+      removeNativeDropWindowListener();
+      removeNativeDropWindowListener = null;
     }
   };
 }
@@ -1618,6 +2152,9 @@ export function resetNativeBridgePendingState(): void {
   terminalZoomListeners.clear();
   removeTerminalZoomWindowListener?.();
   removeTerminalZoomWindowListener = null;
+  nativeDropListeners.clear();
+  removeNativeDropWindowListener?.();
+  removeNativeDropWindowListener = null;
   resetNativeKeepAwakeLeases();
 }
 

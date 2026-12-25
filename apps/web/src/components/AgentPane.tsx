@@ -3041,6 +3041,7 @@ export function AgentPane({
       <PromptBox
         key={sessionId}
         sessionId={sessionId}
+        active={active}
         historyKey={session?.cwd ? codePromptHistoryKey(session.cwd) : undefined}
         onSend={handleSend}
         disabled={inputDisabled}

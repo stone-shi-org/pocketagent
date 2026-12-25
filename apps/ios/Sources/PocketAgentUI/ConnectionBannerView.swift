@@ -35,6 +35,8 @@ public struct ConnectionBannerView: View {
     public let onRetry: () -> Void
     public let onSwitchServer: () -> Void
     public let onQuickCapture: (() -> Void)?
+    public let offlineNotesCount: Int
+    public let onOpenOfflineReader: (() -> Void)?
 
     public init(
         failure: HealthProbeFailure,
@@ -42,7 +44,9 @@ public struct ConnectionBannerView: View {
         serverURL: String,
         onRetry: @escaping () -> Void,
         onSwitchServer: @escaping () -> Void,
-        onQuickCapture: (() -> Void)? = nil
+        onQuickCapture: (() -> Void)? = nil,
+        offlineNotesCount: Int = 0,
+        onOpenOfflineReader: (() -> Void)? = nil
     ) {
         self.failure = failure
         self.serverName = serverName
@@ -50,6 +54,8 @@ public struct ConnectionBannerView: View {
         self.onRetry = onRetry
         self.onSwitchServer = onSwitchServer
         self.onQuickCapture = onQuickCapture
+        self.offlineNotesCount = max(0, offlineNotesCount)
+        self.onOpenOfflineReader = onOpenOfflineReader
     }
 
     public var body: some View {
@@ -126,6 +132,23 @@ public struct ConnectionBannerView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(PocketTheme.accent)
                         .accessibilityIdentifier("connection.retryButton")
+
+                        if let onOpenOfflineReader {
+                            Button(action: onOpenOfflineReader) {
+                                Label(
+                                    offlineNotesCount > 0
+                                        ? "Open Offline Reader (\(offlineNotesCount))"
+                                        : "Open Offline Reader",
+                                    systemImage: "book.closed"
+                                )
+                                .font(.body.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(PocketTheme.accent)
+                            .accessibilityIdentifier("connection.offlineReaderButton")
+                        }
 
                         if let onQuickCapture {
                             Button(action: onQuickCapture) {

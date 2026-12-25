@@ -130,6 +130,18 @@ final class AppLockPolicyTests: XCTestCase {
             mimeType: "application/pdf",
             allowMarkup: true
         )
+        let paletteReq = CommandPaletteSyncRequest(
+            serverId: "srv-1",
+            items: [CommandPaletteItem(id: "h1", kind: .host, title: "homesrv", route: "#/h/homesrv")]
+        )
+        let offlineNoteReq = OfflineNoteSyncRequest(
+            serverId: "srv-1",
+            vaultId: "v1",
+            path: "notes/intro.md",
+            title: "Intro",
+            markdown: "# Intro",
+            updatedAtMs: 1_735_150_000_000
+        )
 
         // Explicit locked-state expectations for every BridgeMessageKind (including
         // both boolean directions for state-toggle messages).
@@ -163,6 +175,8 @@ final class AppLockPolicyTests: XCTestCase {
             (.setKeepAwake, .setKeepAwake(true), .deny),
             (.setKeepAwake, .setKeepAwake(false), .allow),
             (.openQuickLook, .openQuickLook(quickLookReq), .deny),
+            (.syncCommandPaletteIndex, .syncCommandPaletteIndex(paletteReq), .deferUntilUnlocked),
+            (.syncOfflineNote, .syncOfflineNote(offlineNoteReq), .deny),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -200,9 +214,9 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
-            case .showApprovalBanner, .syncSpotlightItems:
+            case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }
