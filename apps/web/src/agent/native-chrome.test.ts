@@ -35,6 +35,8 @@ function installMockNativeWindow(syncVoiceState = vi.fn()): {
       commandPalette: false,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: true,
+      spokenCues: true,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),
@@ -455,5 +457,73 @@ describe('native-chrome web coordinator (PA-348)', () => {
       level: 0,
     });
     expect(handleNativeVoiceChromeAction({ action: 'voice-stop' })).toBe(false);
+  });
+
+  it('forwards PA-356 playback levels, phase, transient captions, turn events, and voice-interrupt/ptt actions', () => {
+    const { syncVoiceState } = installMockNativeWindow();
+    let muted = false;
+    const interrupt = vi.fn();
+    const togglePushToTalk = vi.fn();
+
+    const reg = registerNativeVoiceSession({
+      mode: 'gemini-live',
+      getMuted: () => muted,
+      setMuted: (next) => {
+        muted = next;
+      },
+      stop: vi.fn(),
+      interrupt,
+      togglePushToTalk,
+    });
+
+    reg.reportPhase('speaking');
+    expect(syncVoiceState).toHaveBeenLastCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0,
+      playbackLevel: 0,
+      phase: 'speaking',
+    });
+
+    reg.reportPlaybackLevel(0.75);
+    expect(syncVoiceState).toHaveBeenLastCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0,
+      playbackLevel: 0.75,
+      phase: 'speaking',
+    });
+
+    reg.reportCaption({ role: 'assistant', text: 'All green', isFinal: false, turnId: 't-1' });
+    expect(syncVoiceState).toHaveBeenLastCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0,
+      playbackLevel: 0.75,
+      phase: 'speaking',
+      caption: { role: 'assistant', text: 'All green', isFinal: false, turnId: 't-1' },
+    });
+
+    reg.reportTurnEvent('turn-complete');
+    expect(syncVoiceState).toHaveBeenLastCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0,
+      playbackLevel: 0.75,
+      phase: 'speaking',
+      turnEvent: 'turn-complete',
+    });
+
+    expect(handleNativeVoiceChromeAction({ action: 'voice-interrupt', source: 'voice-mode' })).toBe(true);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+
+    expect(handleNativeVoiceChromeAction({ action: 'voice-ptt-toggle', source: 'voice-mode' })).toBe(true);
+    expect(togglePushToTalk).toHaveBeenCalledTimes(1);
+
+    reg.unregister();
   });
 });

@@ -41,6 +41,7 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
         let store = stagingStore
         store.discardAllActive()
         Task { @MainActor in
+            AudioSessionManager.shared.releaseMicLease(for: leaseID)
             AudioSessionManager.shared.setActive(false, for: leaseID)
         }
     }
@@ -79,7 +80,19 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
             return
         }
 
-        AudioSessionManager.shared.setActive(true, for: audioLeaseID)
+        let leaseResult = AudioSessionManager.shared.acquireMicLease(
+            for: audioLeaseID,
+            owner: .voiceMemo
+        )
+        guard leaseResult.isAcquired else {
+            stagingStore.cleanup(fileURL: target.fileURL)
+            if case .busy(let owner) = leaseResult {
+                errorMessage = OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+            } else {
+                errorMessage = "Microphone is currently in use."
+            }
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
@@ -107,7 +120,7 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
             avRecorder.isMeteringEnabled = true
             guard avRecorder.prepareToRecord(), avRecorder.record() else {
                 stagingStore.cleanup(fileURL: target.fileURL)
-                AudioSessionManager.shared.setActive(false, for: audioLeaseID)
+                AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
                 errorMessage = "Could not start voice memo recording."
                 return
             }
@@ -122,7 +135,7 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
             startMeteringLoop()
         } catch {
             stagingStore.cleanup(fileURL: target.fileURL)
-            AudioSessionManager.shared.setActive(false, for: audioLeaseID)
+            AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
             errorMessage = "Could not start voice memo recording: \(error.localizedDescription)"
         }
     }
@@ -144,7 +157,7 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
         self.startedAt = nil
         self.isRecording = false
         self.normalizedLevel = 0
-        AudioSessionManager.shared.setActive(false, for: audioLeaseID)
+        AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
 
         do {
             let finalized = try stagingStore.finalizeRecording(
@@ -188,7 +201,7 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
         self.normalizedLevel = 0
         self.meterSamples = Array(repeating: 0.08, count: 24)
         self.errorMessage = nil
-        AudioSessionManager.shared.setActive(false, for: audioLeaseID)
+        AudioSessionManager.shared.releaseMicLease(for: audioLeaseID)
     }
 
     /// Reads the staged voice memo into an in-memory `CaptureAttachmentPayload`.

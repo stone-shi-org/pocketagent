@@ -132,6 +132,8 @@ describe('quick-look helpers & SentFileChips wiring (PA-351)', () => {
           commandPalette: false,
           nativeDrop: false,
           offlineNotes: false,
+          voiceMode: false,
+          spokenCues: false,
         },
         setAudioActive: () => {},
         notify: () => {},

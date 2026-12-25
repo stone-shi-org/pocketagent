@@ -6,7 +6,8 @@ import UIKit
 import UserNotifications
 import WebKit
 
-/// Minimal `UIApplicationDelegate` bridging APNs device token callbacks into `RemotePushManager`.
+/// Minimal `UIApplicationDelegate` bridging APNs device token callbacks and
+/// Home Screen Quick Actions (`pocketagent://voice-mode`) into the app shell.
 @MainActor
 public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
     public override init() {
@@ -20,7 +21,23 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
         WatchConnectivityBridge.shared.activate()
+        if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+            Self.routeShortcutItem(shortcutItem)
+        }
         return true
+    }
+
+    public func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let shortcutItem = options.shortcutItem {
+            Self.routeShortcutItem(shortcutItem)
+        }
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = PocketAgentSceneDelegate.self
+        return configuration
     }
 
     public func application(
@@ -35,6 +52,34 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         didFailToRegisterForRemoteNotificationsWithError error: Error
     ) {
         RemotePushManager.shared.didFailToRegisterForRemoteNotifications(error: error)
+    }
+
+    @discardableResult
+    static func routeShortcutItem(_ shortcutItem: UIApplicationShortcutItem) -> Bool {
+        if let urlString = shortcutItem.userInfo?["url"] as? String,
+           let url = URL(string: urlString),
+           let link = PocketAgentDeepLink.parse(url) {
+            PendingIntentRouter.shared.enqueue(link)
+            return true
+        }
+        if shortcutItem.type == "com.shifamily.pocketagent.voice-mode" {
+            PendingIntentRouter.shared.enqueue(.quickAction(.voiceMode, hostID: nil))
+            return true
+        }
+        return false
+    }
+}
+
+/// Scene delegate forwarding Home Screen App Icon Quick Actions into `PendingIntentRouter`
+/// (which obeys `AppLockPolicy` deferral in `RootShellView`).
+@MainActor
+public final class PocketAgentSceneDelegate: NSObject, UIWindowSceneDelegate {
+    public func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(PocketAgentAppDelegate.routeShortcutItem(shortcutItem))
     }
 }
 

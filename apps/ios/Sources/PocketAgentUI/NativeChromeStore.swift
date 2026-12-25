@@ -16,12 +16,14 @@ public final class NativeChromeStore: ObservableObject {
     @Published public private(set) var dock: NativeDockStateMachine
     @Published public private(set) var approvals = NativeApprovalBannerQueue()
     @Published public private(set) var voice = NativeVoiceHUDStateMachine()
+    @Published public private(set) var voiceMode = VoiceModeState()
     @Published public private(set) var livePill: NativeLiveStatusPillStateMachine
     @Published public private(set) var isLocked: Bool
 
     public var onDockVisibilityChanged: ((Bool) -> Void)?
     public var onVoiceNowPlayingChanged: ((VoiceNowPlayingSnapshot?) -> Void)?
 
+    private let voiceModeKeepAwakeID = UUID()
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
 
     public init(
@@ -52,6 +54,7 @@ public final class NativeChromeStore: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
         }
         keyboardObservers.removeAll()
+        KeepAwakeManager.shared.setNativeLease(false, for: voiceModeKeepAwakeID)
         resetStateOnLogoutOrServerSwitch()
     }
 
@@ -64,7 +67,39 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     public var isVoiceHUDVisible: Bool {
-        voice.isHUDVisible(isLocked: isLocked)
+        voice.isHUDVisible(isLocked: isLocked) && !voiceMode.isPresented
+    }
+
+    public var isVoiceModePresented: Bool {
+        voiceMode.isPresented && !isLocked
+    }
+
+    @discardableResult
+    public func openVoiceMode(
+        mode: NativeVoiceMode? = nil,
+        hostLabel: String? = nil
+    ) -> Bool {
+        let opened = voiceMode.open(mode: mode ?? voice.voice.mode, hostLabel: hostLabel, isLocked: isLocked)
+        syncVoiceModeKeepAwakeLease()
+        return opened
+    }
+
+    public func dismissVoiceMode() {
+        voiceMode.dismiss()
+        syncVoiceModeKeepAwakeLease()
+    }
+
+    public func endVoiceModeSession() -> NativeChromeActionPayload? {
+        let action = voiceMode.actionForEndSession(isLocked: isLocked)
+        syncVoiceModeKeepAwakeLease()
+        return action
+    }
+
+    private func syncVoiceModeKeepAwakeLease() {
+        KeepAwakeManager.shared.setNativeLease(
+            voiceMode.shouldHoldKeepAwakeLease,
+            for: voiceModeKeepAwakeID
+        )
     }
 
     public func setLocked(_ locked: Bool) {
@@ -75,6 +110,8 @@ public final class NativeChromeStore: ObservableObject {
         isLocked = locked
         dock.isLocked = locked
         livePill.isLocked = locked
+        voiceMode.setLocked(locked)
+        syncVoiceModeKeepAwakeLease()
 
         if wasLocked && !locked {
             if approvals.promoteDeferredOnUnlock(isLocked: false) {
@@ -111,13 +148,17 @@ public final class NativeChromeStore: ObservableObject {
         }
         dock.nav = payload
         livePill.nav = payload
+        voiceMode.syncPendingApprovalsCount(payload.pendingApprovals, isLocked: isLocked)
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
     }
 
     public func applyShowApprovalBanner(_ payload: ApprovalBannerPayload) {
         let result = approvals.enqueue(payload, isLocked: isLocked)
+        let voiceHaptic = voiceMode.notePendingApprovalArrived(isLocked: isLocked)
         if result == .presented && !isLocked {
             HapticsManager.shared.trigger(.warning, isLocked: false)
+        } else if let voiceHaptic, !isLocked {
+            HapticsManager.shared.trigger(voiceHaptic.hapticStyle, isLocked: false)
         }
     }
 
@@ -127,11 +168,19 @@ public final class NativeChromeStore: ObservableObject {
 
     public func applyVoiceState(_ payload: VoiceStateSyncPayload) {
         voice.applyVoiceSync(payload)
+        if let haptic = voiceMode.applyVoiceState(payload, isLocked: isLocked) {
+            HapticsManager.shared.trigger(haptic.hapticStyle, isLocked: isLocked)
+        }
+        syncVoiceModeKeepAwakeLease()
         onVoiceNowPlayingChanged?(voice.nowPlayingSnapshot)
     }
 
     public func applyAudioLease(_ active: Bool) {
         voice.setAudioLease(active)
+        if !active {
+            _ = voiceMode.applyVoiceState(.inactive, isLocked: isLocked)
+            syncVoiceModeKeepAwakeLease()
+        }
         onVoiceNowPlayingChanged?(voice.nowPlayingSnapshot)
     }
 
@@ -152,6 +201,8 @@ public final class NativeChromeStore: ObservableObject {
         dock.clearOnLogoutOrServerSwitch()
         approvals.clearAll()
         voice.clearAll()
+        voiceMode.handleServerSwitched()
+        syncVoiceModeKeepAwakeLease()
         livePill.clearOnLogoutOrServerSwitch()
         onVoiceNowPlayingChanged?(nil)
         notifyDockVisibilityIfChanged(previous: oldDockVisible)

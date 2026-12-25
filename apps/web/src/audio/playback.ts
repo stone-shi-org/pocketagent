@@ -1,4 +1,5 @@
 import { base64ToInt16Array, int16ToFloat32 } from './pcm.js';
+import { rms } from './vad.js';
 import {
   acquireNativeAudioSession,
   getSharedAudioContext,
@@ -88,6 +89,7 @@ export class TtsPlaybackQueue {
   constructor(
     private readonly onPlaybackStateChange?: (playing: boolean) => void,
     private readonly getContext: () => AudioContext = getSharedAudioContext,
+    private readonly onPlaybackLevel?: (level: number) => void,
   ) {}
 
   /**
@@ -158,6 +160,7 @@ export class TtsPlaybackQueue {
     this.releaseNativeAudio?.();
     this.releaseNativeAudio = null;
     this.playing = false;
+    this.onPlaybackLevel?.(0);
   }
 
   /**
@@ -209,6 +212,7 @@ export class TtsPlaybackQueue {
       this.playing = false;
       this.releaseNativeAudio?.();
       this.releaseNativeAudio = null;
+      this.onPlaybackLevel?.(0);
       this.onPlaybackStateChange?.(false);
     }
   }
@@ -241,12 +245,16 @@ export class TtsPlaybackQueue {
         return;
       }
       const float32 = int16ToFloat32(chunk.pcm);
+      this.onPlaybackLevel?.(Math.min(1, rms(float32) * 2.4));
       const buffer = this.context.createBuffer(1, float32.length, chunk.sampleRateHz);
       buffer.getChannelData(0).set(float32);
       const source = this.context.createBufferSource();
       source.buffer = buffer;
       source.connect(this.context.destination);
-      source.onended = () => resolve();
+      source.onended = () => {
+        this.onPlaybackLevel?.(0);
+        resolve();
+      };
       this.currentSource = source;
       source.start();
     });
@@ -287,6 +295,7 @@ export class TtsPlaybackQueue {
     this.currentSource = null;
     this.releaseNativeAudio?.();
     this.releaseNativeAudio = null;
+    this.onPlaybackLevel?.(0);
     // `isPlaying()` must reflect the stop immediately, but the *callback*
     // deliberately isn't invoked here: calling `.stop()` above fires the
     // current chunk's `onended`, which resolves `playChunk`'s promise and

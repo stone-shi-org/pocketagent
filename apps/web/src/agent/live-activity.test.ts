@@ -29,6 +29,8 @@ function installMockBridge(liveActivities: boolean) {
       commandPalette: false,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: false,
+      spokenCues: false,
     },
     setAudioActive: vi.fn(),
     notify: vi.fn(),

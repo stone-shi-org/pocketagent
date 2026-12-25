@@ -112,6 +112,10 @@ public enum DeepLinkRouter {
             let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: hash, action: .voiceAssist)
 
+        case .voiceMode:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .voiceMode)
+
         case .openDailyNote:
             if let safeVault = sanitizeHostID(context.defaultVaultID) {
                 let encodedVault = encodePathSegment(safeVault)
@@ -147,6 +151,8 @@ public enum DeepLinkRouter {
             return resolve(action: .openInkNotebook, context: context, hostID: hostID)
         case "voice", "voice-assist":
             return resolve(action: .voiceAssist, context: context, hostID: hostID)
+        case "voice-mode", "voicemode":
+            return resolve(action: .voiceMode, context: context, hostID: hostID)
         case "daily-note", "daily":
             return resolve(action: .openDailyNote, context: context, hostID: hostID)
         default:

@@ -45,6 +45,8 @@ function installMockNativeBridge(commandPaletteEnabled: boolean) {
       commandPalette: commandPaletteEnabled,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: false,
+      spokenCues: false,
     },
     setAudioActive: () => {},
     notify: () => {},

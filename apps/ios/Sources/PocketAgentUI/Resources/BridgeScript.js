@@ -142,6 +142,10 @@
   const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
   const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
   const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const VOICE_PHASES = new Set(['idle', 'connecting', 'listening', 'thinking', 'speaking', 'reconnecting']);
+  const VOICE_TURN_EVENTS = new Set(['speech-start', 'turn-complete', 'pending-approval', 'clear-captions']);
+  const VOICE_CAPTION_ROLES = new Set(['user', 'assistant']);
+  const SPOKEN_CUE_KINDS = new Set(['agent-finished', 'approval-needed', 'build-failed', 'build-passed']);
   const TOAST_KINDS = new Set(['clipboard', 'info', 'success']);
   const COMMAND_PALETTE_KINDS = new Set(['server', 'host', 'session', 'note', 'agent', 'action']);
   const COMMAND_PALETTE_MAX_ITEMS = 150;
@@ -295,6 +299,8 @@
     commandPalette: Boolean(rawCaps.commandPalette),
     nativeDrop: Boolean(rawCaps.nativeDrop),
     offlineNotes: Boolean(rawCaps.offlineNotes),
+    voiceMode: Boolean(rawCaps.voiceMode),
+    spokenCues: Boolean(rawCaps.spokenCues),
   });
 
   const configuredServerId =
@@ -666,13 +672,85 @@
       const rawLevel =
         typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0;
       const level = Math.max(0, Math.min(1, rawLevel));
-      post({
+      const payload = {
         type: 'syncVoiceState',
         active,
         mode: rawMode,
         muted: Boolean(input.muted),
         level,
-      });
+      };
+      if (typeof input.playbackLevel === 'number' && Number.isFinite(input.playbackLevel)) {
+        payload.playbackLevel = Math.max(0, Math.min(1, input.playbackLevel));
+      }
+      if (typeof input.phase === 'string' && VOICE_PHASES.has(input.phase)) {
+        payload.phase = input.phase;
+      }
+      if (typeof input.turnEvent === 'string' && VOICE_TURN_EVENTS.has(input.turnEvent)) {
+        payload.turnEvent = input.turnEvent;
+      }
+      if (input.caption && typeof input.caption === 'object') {
+        const role = input.caption.role;
+        const rawText = input.caption.text;
+        if (typeof role === 'string' && VOICE_CAPTION_ROLES.has(role) && typeof rawText === 'string') {
+          const collapsed = rawText.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+          const text = truncateSafeUnicode(collapsed, 280).trim();
+          const captionObj = { role, text };
+          if (typeof input.caption.isFinal === 'boolean') {
+            captionObj.isFinal = input.caption.isFinal;
+          }
+          if (typeof input.caption.turnId === 'string') {
+            const turnId = input.caption.turnId.trim();
+            if (turnId && turnId.length <= 64 && OPAQUE_ID_RE.test(turnId)) {
+              captionObj.turnId = turnId;
+            }
+          }
+          payload.caption = captionObj;
+        }
+      }
+      post(payload);
+    },
+    openVoiceMode: function openVoiceMode(options) {
+      if (!capabilities.voiceMode) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const payload = { type: 'openVoiceMode' };
+      if (typeof opts.mode === 'string' && VOICE_MODES.has(opts.mode)) {
+        payload.mode = opts.mode;
+      }
+      if (typeof opts.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          opts.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
+    },
+    announceStatusCue: function announceStatusCue(input) {
+      if (!capabilities.spokenCues || !input || typeof input !== 'object') return;
+      if (typeof input.kind !== 'string' || !SPOKEN_CUE_KINDS.has(input.kind)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const payload = { type: 'announceStatusCue', kind: input.kind };
+      if (typeof input.hostLabel === 'string') {
+        const cleanHost = truncateSafeUnicode(
+          input.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim(),
+          40
+        ).trim();
+        if (cleanHost && !looksLikeSpotlightSecret(cleanHost)) {
+          payload.hostLabel = cleanHost;
+        }
+      }
+      post(payload);
     },
     showToast: function showToast(input) {
       if (!input || typeof input !== 'object') return;

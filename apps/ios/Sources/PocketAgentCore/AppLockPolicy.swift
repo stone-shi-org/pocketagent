@@ -180,7 +180,8 @@ public enum AppLockPolicy {
              .setWindowTitle,
              .syncNavState,
              .dismissApprovalBanner,
-             .syncVoiceState:
+             .syncVoiceState,
+             .announceStatusCue:
             return .allow
         case .showApprovalBanner,
              .syncSpotlightItems,
@@ -192,10 +193,22 @@ public enum AppLockPolicy {
              .openDocumentScanner,
              .openQuickLook,
              .syncOfflineNote,
+             .openVoiceMode,
              .haptic,
              .showToast:
             return .deny
         }
+    }
+
+    /// Full-screen native Voice Mode may never open or remain visible while App Lock is active.
+    public static func allowsVoiceModePresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked) && allows(.mediaCapture, isLocked: isLocked)
+    }
+
+    /// Spoken headphone status cues are muted while App Lock is active unless the user
+    /// explicitly opted into locked cues.
+    public static func allowsSpokenCue(isLocked: Bool, allowWhileLocked: Bool) -> Bool {
+        !isLocked || allowWhileLocked
     }
 
     /// Headless Siri / Shortcuts `AppIntents` may never execute while App Lock is
@@ -245,6 +258,10 @@ public enum AppLockPolicy {
              .voiceMute,
              .voiceUnmute,
              .voiceStop,
+             .voiceInterrupt,
+             .voicePttToggle,
+             .voiceStart,
+             .voiceModeClose,
              .statusPillOpenAgents:
             return .deny
         }

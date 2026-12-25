@@ -108,6 +108,8 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       commandPalette: false,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: false,
+      spokenCues: false,
       ...caps,
     },
     setAudioActive,
@@ -159,6 +161,8 @@ describe('native-bridge (PA-335)', () => {
       commandPalette: false,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: false,
+      spokenCues: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
@@ -2015,6 +2019,8 @@ describe('native-bridge (PA-335)', () => {
       commandPalette: false,
       nativeDrop: false,
       offlineNotes: false,
+      voiceMode: false,
+      spokenCues: false,
     });
     const paletteSpy = vi.fn();
     const offlineSpy = vi.fn();
@@ -2267,5 +2273,233 @@ describe('native-bridge (PA-335)', () => {
       MAX_OFFLINE_NOTE_MARKDOWN_BYTES,
     );
     expect(utf8ByteLength(posted[1]!.raw)).toBeLessThanOrEqual(MAX_OFFLINE_NOTE_PAYLOAD_BYTES);
+  });
+
+  it('handles PA-356 openVoiceMode, caption sync updates, and announceStatusCue (strict no-op in regular browsers)', () => {
+    // 1. Regular browser (no __pocketAgentNative): strict no-op, zero listeners attached.
+    const { win: browserWin, addSpy: browserAddSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = browserWin;
+
+    expect(() => {
+      nativeBridge.openVoiceMode({ mode: 'gemini-live', hostLabel: 'homesrv' });
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.4,
+        playbackLevel: 0.7,
+        phase: 'speaking',
+        turnEvent: 'speech-start',
+        caption: { role: 'assistant', text: 'Working on it.', isFinal: false, turnId: 'turn-1' },
+      });
+      nativeBridge.announceStatusCue({ kind: 'agent-finished', hostLabel: 'homesrv' });
+    }).not.toThrow();
+    expect(browserAddSpy).not.toHaveBeenCalled();
+
+    // 2. Native shell with capabilities disabled -> suppressed.
+    const openVoiceMode = vi.fn();
+    const syncVoiceState = vi.fn();
+    const announceStatusCue = vi.fn();
+    const { bridge: disabled } = makeMockBridge({
+      nativeChrome: false,
+      voiceMode: false,
+      spokenCues: false,
+    });
+    disabled.openVoiceMode = openVoiceMode;
+    disabled.syncVoiceState = syncVoiceState;
+    disabled.announceStatusCue = announceStatusCue;
+    const { win } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.openVoiceMode({ mode: 'gemini-live', hostLabel: 'homesrv' });
+    nativeBridge.announceStatusCue({ kind: 'approval-needed', hostLabel: 'dev01' });
+    expect(openVoiceMode).not.toHaveBeenCalled();
+    expect(announceStatusCue).not.toHaveBeenCalled();
+
+    // 3. Native shell with capabilities enabled -> validates, sanitizes, and strips extra/secret fields.
+    const { bridge: enabled } = makeMockBridge({
+      nativeChrome: true,
+      voiceMode: true,
+      spokenCues: true,
+    });
+    enabled.openVoiceMode = openVoiceMode;
+    enabled.syncVoiceState = syncVoiceState;
+    enabled.announceStatusCue = announceStatusCue;
+    win.__pocketAgentNative = enabled;
+
+    nativeBridge.openVoiceMode({
+      mode: 'gemini-live',
+      hostLabel: '  homesrv\n',
+      prompt: 'must-strip',
+    } as unknown as Parameters<typeof nativeBridge.openVoiceMode>[0]);
+    expect(openVoiceMode).toHaveBeenCalledWith({
+      mode: 'gemini-live',
+      hostLabel: 'homesrv',
+    });
+
+    // Secret-like hostLabel is omitted from openVoiceMode & announceStatusCue.
+    openVoiceMode.mockClear();
+    nativeBridge.openVoiceMode({ mode: 'live-listen', hostLabel: 'Bearer sk-123456789012345678901234' });
+    expect(openVoiceMode).toHaveBeenCalledWith({ mode: 'live-listen' });
+
+    // Extended syncVoiceState with playbackLevel, phase, turnEvent, and surrogate-safe bounded caption.
+    const longCaption = '🎙️'.repeat(300);
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0.42,
+      playbackLevel: 1.8,
+      phase: 'speaking',
+      turnEvent: 'speech-start',
+      caption: {
+        role: 'assistant',
+        text: `  ${longCaption}\n`,
+        isFinal: false,
+        turnId: 'turn_42',
+      },
+    });
+    expect(syncVoiceState).toHaveBeenCalledTimes(1);
+    const voiceArg = syncVoiceState.mock.calls[0]![0] as Record<string, unknown>;
+    expect(voiceArg.active).toBe(true);
+    expect(voiceArg.mode).toBe('gemini-live');
+    expect(voiceArg.level).toBe(0.42);
+    expect(voiceArg.playbackLevel).toBe(1);
+    expect(voiceArg.phase).toBe('speaking');
+    expect(voiceArg.turnEvent).toBe('speech-start');
+    const captionArg = voiceArg.caption as { role: string; text: string; isFinal: boolean; turnId: string };
+    expect(captionArg.role).toBe('assistant');
+    expect(captionArg.isFinal).toBe(false);
+    expect(captionArg.turnId).toBe('turn_42');
+    expect([...captionArg.text]).toHaveLength(280);
+    expect(hasUnpairedSurrogate(captionArg.text)).toBe(false);
+
+    // Invalid caption role or invalid turnEvent are dropped cleanly.
+    syncVoiceState.mockClear();
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'live-listen',
+      muted: false,
+      level: 0.2,
+      phase: 'bogus' as 'listening',
+      turnEvent: 'evil' as 'speech-start',
+      caption: { role: 'system' as 'user', text: 'nope' },
+    });
+    expect(syncVoiceState).toHaveBeenCalledWith({
+      active: true,
+      mode: 'live-listen',
+      muted: false,
+      level: 0.2,
+    });
+
+    // announceStatusCue allows closed enum kinds and strips disallowed keys/secrets.
+    nativeBridge.announceStatusCue({
+      kind: 'approval-needed',
+      hostLabel: 'dev01',
+      command: 'rm -rf /',
+    } as unknown as Parameters<typeof nativeBridge.announceStatusCue>[0]);
+    expect(announceStatusCue).toHaveBeenLastCalledWith({
+      kind: 'approval-needed',
+      hostLabel: 'dev01',
+    });
+    announceStatusCue.mockClear();
+    nativeBridge.announceStatusCue({ kind: 'raw-text' as 'build-passed' });
+    expect(announceStatusCue).not.toHaveBeenCalled();
+
+    // pocketagent:navigate with action: 'voice-mode' triggers voice assist handler.
+    const cleanup = installNativeBridgeHandlers();
+    const onVoice = vi.fn();
+    const unsubVoice = subscribeVoiceAssist(onVoice);
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+        detail: { route: '#/', action: 'voice-mode' },
+      }),
+    );
+    expect(onVoice).toHaveBeenCalledTimes(1);
+    expect(consumePendingVoiceAssist()).toBe(true);
+    unsubVoice();
+    cleanup();
+  });
+
+  it('installs BridgeScript.js PA-356 openVoiceMode, caption sync, and announceStatusCue methods', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<Record<string, unknown>> = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        haptics: true,
+        nativeChrome: true,
+        voiceMode: true,
+        spokenCues: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.voiceMode).toBe(true);
+    expect(installed.capabilities.spokenCues).toBe(true);
+
+    installed.openVoiceMode!({ mode: 'gemini-live', hostLabel: 'homesrv' });
+    installed.syncVoiceState!({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 0.35,
+      playbackLevel: 0.65,
+      phase: 'speaking',
+      turnEvent: 'turn-complete',
+      caption: { role: 'assistant', text: 'Done building.', isFinal: true, turnId: 'turn-9' },
+    });
+    installed.announceStatusCue!({ kind: 'build-failed' });
+
+    expect(posted).toEqual([
+      {
+        type: 'openVoiceMode',
+        mode: 'gemini-live',
+        hostLabel: 'homesrv',
+      },
+      {
+        type: 'syncVoiceState',
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.35,
+        playbackLevel: 0.65,
+        phase: 'speaking',
+        turnEvent: 'turn-complete',
+        caption: {
+          role: 'assistant',
+          text: 'Done building.',
+          isFinal: true,
+          turnId: 'turn-9',
+        },
+      },
+      {
+        type: 'announceStatusCue',
+        kind: 'build-failed',
+      },
+    ]);
   });
 });

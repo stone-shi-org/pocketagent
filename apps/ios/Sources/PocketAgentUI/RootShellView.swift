@@ -67,7 +67,10 @@ public struct RootShellView: View {
     }
 
     private var isDarkSurfaceActive: Bool {
-        activeProfile != nil
+        if chromeStore.isVoiceModePresented {
+            return true
+        }
+        return activeProfile != nil
             && !appLock.isLocked
             && shellState.loadError == nil
             && shellState.themeSurface.prefersLightStatusBarContent
@@ -217,10 +220,53 @@ public struct RootShellView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                         .zIndex(50)
                     }
+
+                    if chromeStore.isVoiceModePresented {
+                        VoiceModeView(
+                            state: chromeStore.voiceMode,
+                            onPrimaryTap: {
+                                guard let action = chromeStore.voiceMode.actionForPrimaryTap(
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                chromeActionCommand = WebChromeActionCommand(payload: action)
+                            },
+                            onToggleMute: {
+                                guard let action = chromeStore.voiceMode.actionForToggleMute(
+                                    isLocked: appLock.isLocked
+                                ) else { return }
+                                chromeActionCommand = WebChromeActionCommand(payload: action)
+                            },
+                            onEnd: {
+                                if let stopAction = chromeStore.endVoiceModeSession() {
+                                    chromeActionCommand = WebChromeActionCommand(payload: stopAction)
+                                }
+                            },
+                            onMinimize: {
+                                chromeStore.dismissVoiceMode()
+                            },
+                            onOpenApprovals: {
+                                chromeStore.dismissVoiceMode()
+                                let context = deepLinkContext(for: activeProfile)
+                                let resolved = DeepLinkRouter.resolve(action: .openAgents, context: context, hostID: nil)
+                                dispatchResolvedRoute(
+                                    resolved,
+                                    profile: activeProfile,
+                                    actionOverride: nil,
+                                    notificationTag: nil
+                                )
+                            }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .zIndex(60)
+                    }
                 }
                 .animation(
                     reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86),
                     value: showingCommandPalette
+                )
+                .animation(
+                    reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86),
+                    value: chromeStore.isVoiceModePresented
                 )
                 .background(
                     GeometryReader { proxy in
@@ -394,6 +440,7 @@ public struct RootShellView: View {
         .onChange(of: appLock.isLocked) { _, newLocked in
             chromeStore.setLocked(newLocked)
             KeepAwakeManager.shared.setLocked(newLocked)
+            SpokenCueService.shared.setLocked(newLocked)
             SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             commandPaletteStore.setLocked(newLocked)
             WatchConnectivityBridge.shared.handleAppLockChanged(
@@ -446,6 +493,7 @@ public struct RootShellView: View {
                 commandPaletteStore.handleServerSwitched(from: oldID)
                 showingCommandPalette = false
                 chromeStore.resetStateOnLogoutOrServerSwitch()
+                SpokenCueService.shared.handleServerSwitched()
                 toastPresenter.dismiss()
                 KeepAwakeManager.shared.handleServerSwitched(from: oldID)
             }
@@ -528,6 +576,7 @@ public struct RootShellView: View {
         .task {
             chromeStore.setLocked(appLock.isLocked)
             KeepAwakeManager.shared.setLocked(appLock.isLocked)
+            SpokenCueService.shared.setLocked(appLock.isLocked)
             commandPaletteStore.setLocked(appLock.isLocked)
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
@@ -590,6 +639,9 @@ public struct RootShellView: View {
                                 isLocked: appLock.isLocked
                             ) else { return }
                             chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onExpand: {
+                            openVoiceModeOverlay(for: profile, triggerWebStart: false)
                         }
                     )
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -630,6 +682,9 @@ public struct RootShellView: View {
                         },
                         onOpenCommandPalette: {
                             toggleCommandPaletteIfUnlocked()
+                        },
+                        onOpenVoiceMode: {
+                            openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
                         }
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -858,6 +913,32 @@ public struct RootShellView: View {
         )
     }
 
+    private func openVoiceModeOverlay(
+        for profile: ServerProfile,
+        hostID: String? = nil,
+        triggerWebStart: Bool
+    ) {
+        guard AppLockPolicy.allowsVoiceModePresentation(isLocked: appLock.isLocked) else {
+            return
+        }
+        showingSwitcher = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        let opened = chromeStore.openVoiceMode(
+            mode: chromeStore.voice.voice.mode,
+            hostLabel: SpokenCuePolicy.validateHostLabel(profile.name)
+        )
+        guard opened, triggerWebStart else { return }
+        let context = deepLinkContext(for: profile)
+        let resolved = DeepLinkRouter.resolve(action: .voiceMode, context: context, hostID: hostID)
+        dispatchResolvedRoute(
+            resolved,
+            profile: profile,
+            actionOverride: .voiceMode,
+            notificationTag: nil
+        )
+    }
+
     private func openNativeQuickCaptureIfUnlocked(hostID: String?) {
         guard AppLockPolicy.allows(.modalPresentation, isLocked: appLock.isLocked),
               activeProfile != nil else { return }
@@ -1027,6 +1108,10 @@ public struct RootShellView: View {
                 return
             }
             guard let profile = activeProfile else { return }
+            if action == .voiceMode {
+                openVoiceModeOverlay(for: profile, hostID: hostID, triggerWebStart: true)
+                return
+            }
             let context = deepLinkContext(for: profile)
             let resolved = DeepLinkRouter.resolve(action: action, context: context, hostID: hostID)
             dispatchResolvedRoute(

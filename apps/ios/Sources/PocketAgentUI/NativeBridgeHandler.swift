@@ -103,7 +103,9 @@ public final class NativeBridgeHandler: NSObject, WKScriptMessageHandler {
                 quickLook: QuickLookPresenter.isSupportedOnCurrentDevice,
                 commandPalette: true,
                 nativeDrop: true,
-                offlineNotes: true
+                offlineNotes: true,
+                voiceMode: true,
+                spokenCues: true
             )
         )
         guard let wrapped = BridgeJSON.wrapBridgeScript(source: source, config: config) else {

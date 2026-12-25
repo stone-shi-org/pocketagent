@@ -901,6 +901,8 @@ function installNativeEventWindow(): {
         commandPalette: false,
         nativeDrop: false,
         offlineNotes: false,
+        voiceMode: false,
+        spokenCues: false,
       },
       setAudioActive: () => {},
       notify: () => {},

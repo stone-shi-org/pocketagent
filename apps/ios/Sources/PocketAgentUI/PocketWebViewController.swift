@@ -788,6 +788,20 @@ public final class PocketWebViewController: UIViewController {
         case .notify(let payload):
             guard let origin = originGuard?.allowedOrigin else { return }
             LocalNotificationService.shared.schedule(payload, serverOrigin: origin)
+            switch payload.kind {
+            case .approval:
+                SpokenCueService.shared.announce(
+                    SpokenCueRequest(kind: .approvalNeeded),
+                    isLocked: isCurrentlyLocked
+                )
+            case .turnComplete:
+                SpokenCueService.shared.announce(
+                    SpokenCueRequest(kind: .agentFinished),
+                    isLocked: isCurrentlyLocked
+                )
+            case .idle, .info:
+                break
+            }
 
         case .openWindow(let hashOrUrl):
             guard let profile = activeProfile,
@@ -831,6 +845,7 @@ public final class PocketWebViewController: UIViewController {
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
             SharedContainerCoordinator.shared.setAuthenticated(authenticated, for: activeProfile)
             LiveActivityManager.shared.setAuthenticated(authenticated, for: activeProfile)
+            SpokenCueService.shared.setAuthenticated(authenticated)
             WatchConnectivityBridge.shared.handleAuthenticatedChanged(
                 authenticated,
                 for: activeProfile,
@@ -867,6 +882,26 @@ public final class PocketWebViewController: UIViewController {
 
         case .endLiveActivity(let request):
             LiveActivityManager.shared.end(request, profile: activeProfile)
+            let resolvedHostLabel = resolveCachedHostLabel(hostID: request.hostID)
+            switch (request.activityKind, request.phase) {
+            case (.agent, .completed):
+                SpokenCueService.shared.announce(
+                    SpokenCueRequest(kind: .agentFinished, hostLabel: resolvedHostLabel),
+                    isLocked: isCurrentlyLocked
+                )
+            case (.ci, .failed):
+                SpokenCueService.shared.announce(
+                    SpokenCueRequest(kind: .buildFailed),
+                    isLocked: isCurrentlyLocked
+                )
+            case (.ci, .passed):
+                SpokenCueService.shared.announce(
+                    SpokenCueRequest(kind: .buildPassed),
+                    isLocked: isCurrentlyLocked
+                )
+            default:
+                break
+            }
 
         case .openDocumentScanner(let request):
             presentDocumentScanner(request)
@@ -896,6 +931,11 @@ public final class PocketWebViewController: UIViewController {
 
         case .showApprovalBanner(let payload):
             chromeStore?.applyShowApprovalBanner(payload)
+            let bannerHostLabel = resolveCachedHostLabel(hostID: payload.hostId)
+            SpokenCueService.shared.announce(
+                SpokenCueRequest(kind: .approvalNeeded, hostLabel: bannerHostLabel),
+                isLocked: isCurrentlyLocked
+            )
             WatchConnectivityBridge.shared.handleApprovalBannerShown(
                 payload,
                 for: activeProfile,
@@ -942,7 +982,28 @@ public final class PocketWebViewController: UIViewController {
                 for: activeProfile,
                 isLocked: isCurrentlyLocked
             )
+
+        case .openVoiceMode(let request):
+            guard !isCurrentlyLocked else { return }
+            let fallbackHost = request.hostLabel ?? activeProfile?.name
+            _ = chromeStore?.openVoiceMode(mode: request.mode, hostLabel: fallbackHost)
+
+        case .announceStatusCue(let request):
+            SpokenCueService.shared.announce(request, isLocked: isCurrentlyLocked)
         }
+    }
+
+    private func resolveCachedHostLabel(hostID: String?) -> String? {
+        guard let hostID, !hostID.isEmpty, let profileID = activeProfileID else {
+            return nil
+        }
+        guard let hints = SharedContainerCoordinator.shared.hintsStore.load(forProfileID: profileID) else {
+            return nil
+        }
+        if let matched = hints.hosts.first(where: { $0.id == hostID }) {
+            return SpokenCuePolicy.validateHostLabel(matched.label)
+        }
+        return nil
     }
 
     private func applyWindowSceneTitle() {

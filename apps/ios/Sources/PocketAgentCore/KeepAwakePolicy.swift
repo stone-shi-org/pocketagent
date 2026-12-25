@@ -26,6 +26,7 @@ public struct KeepAwakeState: Equatable, Sendable {
     public private(set) var userToggleEnabled: Bool = false
     public private(set) var webLeaseOwners: Set<UUID> = []
     public private(set) var webLeaseProfiles: [UUID: UUID] = [:]
+    public private(set) var nativeLeaseOwners: Set<UUID> = []
     public private(set) var isLocked: Bool = false
     public private(set) var isBackgrounded: Bool = false
     public private(set) var isNetworkConnected: Bool = true
@@ -53,7 +54,7 @@ public struct KeepAwakeState: Equatable, Sendable {
     /// Number of effective active leases currently holding the idle timer disabled.
     public var activeLeaseCount: Int {
         guard canEnable else { return 0 }
-        return (userToggleEnabled ? 1 : 0) + webLeaseOwners.count
+        return (userToggleEnabled ? 1 : 0) + webLeaseOwners.count + nativeLeaseOwners.count
     }
 
     public var shouldDisableIdleTimer: Bool {
@@ -110,6 +111,17 @@ public struct KeepAwakeState: Equatable, Sendable {
         return shouldDisableIdleTimer
     }
 
+    /// Acquires or releases a native overlay keep-awake lease (e.g. full-screen Voice Mode).
+    @discardableResult
+    public mutating func setNativeLease(_ active: Bool, for ownerID: UUID) -> Bool {
+        if active {
+            nativeLeaseOwners.insert(ownerID)
+        } else {
+            nativeLeaseOwners.remove(ownerID)
+        }
+        return shouldDisableIdleTimer
+    }
+
     /// Updates App Lock state. Locking immediately re-enables the idle timer and
     /// resets the manual user toggle, while retaining requested web leases in
     /// memory so unlocking restores them automatically.
@@ -118,6 +130,7 @@ public struct KeepAwakeState: Equatable, Sendable {
         isLocked = locked
         if locked {
             userToggleEnabled = false
+            nativeLeaseOwners.removeAll()
         }
         return shouldDisableIdleTimer
     }
@@ -151,6 +164,7 @@ public struct KeepAwakeState: Equatable, Sendable {
         profileID: UUID? = nil
     ) -> Bool {
         userToggleEnabled = false
+        nativeLeaseOwners.removeAll()
         if let ownerID {
             webLeaseOwners.remove(ownerID)
             webLeaseProfiles.removeValue(forKey: ownerID)
@@ -169,6 +183,7 @@ public struct KeepAwakeState: Equatable, Sendable {
     @discardableResult
     public mutating func handleServerSwitched(from previousProfileID: UUID? = nil) -> Bool {
         userToggleEnabled = false
+        nativeLeaseOwners.removeAll()
         if let previousProfileID {
             removeOwners(forProfileID: previousProfileID)
         } else {
@@ -188,6 +203,7 @@ public struct KeepAwakeState: Equatable, Sendable {
         removeOwners(forProfileID: profileID)
         if wasActiveProfile || remainingProfilesEmpty {
             userToggleEnabled = false
+            nativeLeaseOwners.removeAll()
         }
         return shouldDisableIdleTimer
     }

@@ -138,6 +138,8 @@ export interface NativeCapabilities {
   readonly commandPalette: boolean;
   readonly nativeDrop: boolean;
   readonly offlineNotes: boolean;
+  readonly voiceMode: boolean;
+  readonly spokenCues: boolean;
 }
 
 export type NativeNavRouteKind =
@@ -156,6 +158,49 @@ export type NativeDockTab = 'home' | 'agents' | 'notes' | 'hub';
 export type NativeApprovalAgentKind = 'coding' | 'pocket';
 
 export type NativeVoiceMode = 'gemini-live' | 'live-listen' | 'dictation' | 'ptt';
+
+export type NativeVoicePhase =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'reconnecting';
+
+export type NativeVoiceTurnEvent =
+  | 'speech-start'
+  | 'turn-complete'
+  | 'pending-approval'
+  | 'clear-captions';
+
+export type NativeVoiceCaptionRole = 'user' | 'assistant';
+
+export interface NativeVoiceCaptionUpdate {
+  readonly role: NativeVoiceCaptionRole;
+  readonly text: string;
+  readonly isFinal?: boolean;
+  readonly turnId?: string;
+}
+
+export interface NativeVoiceModeOpenOptions {
+  readonly mode?: NativeVoiceMode;
+  readonly hostLabel?: string;
+}
+
+export type NativeSpokenCueKind =
+  | 'agent-finished'
+  | 'approval-needed'
+  | 'build-failed'
+  | 'build-passed';
+
+export interface NativeSpokenCuePayload {
+  readonly kind: NativeSpokenCueKind;
+  readonly hostLabel?: string;
+}
+
+export const MAX_VOICE_CAPTION_LENGTH = 280;
+export const MAX_VOICE_TURN_ID_LENGTH = 64;
+export const MAX_SPOKEN_CUE_HOST_LABEL_LENGTH = 40;
 
 export interface NativeNavStatePayload {
   readonly routeKind: NativeNavRouteKind;
@@ -183,6 +228,10 @@ export interface NativeVoiceStatePayload {
   readonly mode: NativeVoiceMode | null;
   readonly muted: boolean;
   readonly level: number;
+  readonly playbackLevel?: number;
+  readonly phase?: NativeVoicePhase;
+  readonly caption?: NativeVoiceCaptionUpdate;
+  readonly turnEvent?: NativeVoiceTurnEvent;
 }
 
 export type NativeChromeActionKind =
@@ -195,12 +244,17 @@ export type NativeChromeActionKind =
   | 'voice-mute'
   | 'voice-unmute'
   | 'voice-stop'
+  | 'voice-interrupt'
+  | 'voice-ptt-toggle'
+  | 'voice-start'
+  | 'voice-mode-close'
   | 'status-pill-open-agents';
 
 export type NativeChromeActionSource =
   | 'dock'
   | 'approval-banner'
   | 'voice-hud'
+  | 'voice-mode'
   | 'remote-command'
   | 'status-pill';
 
@@ -242,6 +296,30 @@ const VALID_VOICE_MODES: ReadonlySet<string> = new Set<NativeVoiceMode>([
   'dictation',
   'ptt',
 ]);
+const VALID_VOICE_PHASES: ReadonlySet<string> = new Set<NativeVoicePhase>([
+  'idle',
+  'connecting',
+  'listening',
+  'thinking',
+  'speaking',
+  'reconnecting',
+]);
+const VALID_VOICE_TURN_EVENTS: ReadonlySet<string> = new Set<NativeVoiceTurnEvent>([
+  'speech-start',
+  'turn-complete',
+  'pending-approval',
+  'clear-captions',
+]);
+const VALID_VOICE_CAPTION_ROLES: ReadonlySet<string> = new Set<NativeVoiceCaptionRole>([
+  'user',
+  'assistant',
+]);
+const VALID_SPOKEN_CUE_KINDS: ReadonlySet<string> = new Set<NativeSpokenCueKind>([
+  'agent-finished',
+  'approval-needed',
+  'build-failed',
+  'build-passed',
+]);
 const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind>([
   'dock-tab',
   'quick-capture',
@@ -252,6 +330,10 @@ const VALID_CHROME_ACTIONS: ReadonlySet<string> = new Set<NativeChromeActionKind
   'voice-mute',
   'voice-unmute',
   'voice-stop',
+  'voice-interrupt',
+  'voice-ptt-toggle',
+  'voice-start',
+  'voice-mode-close',
   'status-pill-open-agents',
 ]);
 const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -1180,6 +1262,10 @@ export interface PocketAgentNativeBridge {
   syncCommandPaletteIndex?(payload: NativeCommandPaletteSyncPayload): void;
   /** PA-352: Push a recently opened Markdown note + Knowledge Studio metadata to opt-in offline cache. */
   syncOfflineNote?(payload: NativeOfflineNoteSyncPayload): void;
+  /** PA-356: Present full-screen native SwiftUI Voice Mode overlay. */
+  openVoiceMode?(options?: NativeVoiceModeOpenOptions): void;
+  /** PA-356: Trigger an opt-in headphone-only strictly generic spoken status cue. */
+  announceStatusCue?(payload: NativeSpokenCuePayload): void;
 }
 
 declare global {
@@ -1219,6 +1305,8 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   commandPalette: false,
   nativeDrop: false,
   offlineNotes: false,
+  voiceMode: false,
+  spokenCues: false,
 });
 
 export function getNativeBridge(): PocketAgentNativeBridge | null {
@@ -1557,12 +1645,118 @@ export const nativeBridge = {
     const rawLevel =
       typeof payload.level === 'number' && Number.isFinite(payload.level) ? payload.level : 0;
     const level = Math.max(0, Math.min(1, rawLevel));
+
+    let playbackLevel: number | undefined;
+    if (typeof payload.playbackLevel === 'number' && Number.isFinite(payload.playbackLevel)) {
+      playbackLevel = Math.max(0, Math.min(1, payload.playbackLevel));
+    }
+    const phase =
+      typeof payload.phase === 'string' && VALID_VOICE_PHASES.has(payload.phase)
+        ? payload.phase
+        : undefined;
+    const turnEvent =
+      typeof payload.turnEvent === 'string' && VALID_VOICE_TURN_EVENTS.has(payload.turnEvent)
+        ? payload.turnEvent
+        : undefined;
+
+    let caption: NativeVoiceCaptionUpdate | undefined;
+    if (payload.caption && typeof payload.caption === 'object') {
+      const role = payload.caption.role;
+      const rawText = payload.caption.text;
+      if (
+        typeof role === 'string' &&
+        VALID_VOICE_CAPTION_ROLES.has(role) &&
+        typeof rawText === 'string'
+      ) {
+        const collapsed = rawText.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        const text = truncateSafeUnicode(collapsed, MAX_VOICE_CAPTION_LENGTH).trim();
+        const isFinal =
+          typeof payload.caption.isFinal === 'boolean' ? payload.caption.isFinal : undefined;
+        let turnId: string | undefined;
+        if (typeof payload.caption.turnId === 'string') {
+          const trimmedTurn = payload.caption.turnId.trim();
+          if (
+            trimmedTurn.length > 0 &&
+            trimmedTurn.length <= MAX_VOICE_TURN_ID_LENGTH &&
+            OPAQUE_ID_RE.test(trimmedTurn)
+          ) {
+            turnId = trimmedTurn;
+          }
+        }
+        caption = {
+          role,
+          text,
+          ...(isFinal !== undefined ? { isFinal } : {}),
+          ...(turnId !== undefined ? { turnId } : {}),
+        };
+      }
+    }
+
     safeCall(() =>
       bridge.syncVoiceState?.({
         active,
         mode,
         muted: Boolean(payload.muted),
         level,
+        ...(playbackLevel !== undefined ? { playbackLevel } : {}),
+        ...(phase !== undefined ? { phase } : {}),
+        ...(caption !== undefined ? { caption } : {}),
+        ...(turnEvent !== undefined ? { turnEvent } : {}),
+      }),
+    );
+  },
+
+  openVoiceMode(options?: NativeVoiceModeOpenOptions): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.voiceMode ||
+      typeof bridge.openVoiceMode !== 'function'
+    ) {
+      return;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode =
+      typeof opts.mode === 'string' && VALID_VOICE_MODES.has(opts.mode) ? opts.mode : undefined;
+    let hostLabel: string | undefined;
+    if (typeof opts.hostLabel === 'string') {
+      const collapsed = opts.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const safe = truncateSafeUnicode(collapsed, MAX_SPOKEN_CUE_HOST_LABEL_LENGTH).trim();
+      if (safe && !isSecretLikeSpotlightTitle(safe)) {
+        hostLabel = safe;
+      }
+    }
+    safeCall(() =>
+      bridge.openVoiceMode?.({
+        ...(mode !== undefined ? { mode } : {}),
+        ...(hostLabel !== undefined ? { hostLabel } : {}),
+      }),
+    );
+  },
+
+  announceStatusCue(payload: NativeSpokenCuePayload): void {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.spokenCues ||
+      typeof bridge.announceStatusCue !== 'function'
+    ) {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.kind !== 'string' || !VALID_SPOKEN_CUE_KINDS.has(payload.kind)) return;
+    let hostLabel: string | undefined;
+    if (typeof payload.hostLabel === 'string') {
+      const collapsed = payload.hostLabel.replace(/[\r\n\t\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+      const safe = truncateSafeUnicode(collapsed, MAX_SPOKEN_CUE_HOST_LABEL_LENGTH).trim();
+      if (safe && !isSecretLikeSpotlightTitle(safe)) {
+        hostLabel = safe;
+      }
+    }
+    safeCall(() =>
+      bridge.announceStatusCue?.({
+        kind: payload.kind,
+        ...(hostLabel !== undefined ? { hostLabel } : {}),
       }),
     );
   },
@@ -2290,7 +2484,7 @@ export function installNativeBridgeHandlers(): () => void {
     }
     if (detail.action === 'quick-capture') {
       requestNotesQuickCapture();
-    } else if (detail.action === 'voice') {
+    } else if (detail.action === 'voice' || detail.action === 'voice-mode') {
       requestVoiceAssist();
     } else if (detail.action === 'daily-note') {
       requestOpenDailyNote();

@@ -77,7 +77,11 @@ export interface GeminiLiveControllerOptions {
   /** What Gemini has said this turn so far — the strip's "Gemini" line. */
   onSaid?: (text: string) => void;
   onLevel?: (level: number) => void;
+  /** PA-356: Streamed assistant playback RMS energy (`0..1`) for native 120 Hz orb. */
+  onPlaybackLevel?: (level: number) => void;
   onSpeaking?: (speaking: boolean) => void;
+  /** PA-356: Fires when a Gemini Live turn finishes (for turn-boundary haptics). */
+  onTurnComplete?: () => void;
   /** Unrecoverable: the session is over and the caller should turn live mode off. */
   onError?: (message: string) => void;
   /** Informational, e.g. the idle auto-off. The session is over when `stopped` follows. */
@@ -103,13 +107,17 @@ class StreamingPcmPlayer {
   private scheduledEnd = 0;
   private readonly sources = new Set<AudioBufferSourceNode>();
 
-  constructor(private readonly onSpeaking?: (speaking: boolean) => void) {}
+  constructor(
+    private readonly onSpeaking?: (speaking: boolean) => void,
+    private readonly onPlaybackLevel?: (level: number) => void,
+  ) {}
 
   enqueue(base64: string, sampleRateHz: number): void {
     const context = playbackContext();
     if (context.state === 'suspended') void context.resume().catch(() => {});
     const samples = int16ToFloat32(base64ToInt16Array(base64));
     if (samples.length === 0) return;
+    this.onPlaybackLevel?.(Math.min(1, rms(samples) * 2.4));
     const buffer = context.createBuffer(1, samples.length, sampleRateHz);
     buffer.getChannelData(0).set(samples);
     const source = context.createBufferSource();
@@ -122,7 +130,10 @@ class StreamingPcmPlayer {
     this.sources.add(source);
     source.onended = () => {
       this.sources.delete(source);
-      if (this.sources.size === 0) this.onSpeaking?.(false);
+      if (this.sources.size === 0) {
+        this.onPlaybackLevel?.(0);
+        this.onSpeaking?.(false);
+      }
     };
     if (wasSilent) this.onSpeaking?.(true);
   }
@@ -139,7 +150,10 @@ class StreamingPcmPlayer {
     }
     this.sources.clear();
     this.scheduledEnd = 0;
-    if (hadAudio) this.onSpeaking?.(false);
+    if (hadAudio) {
+      this.onPlaybackLevel?.(0);
+      this.onSpeaking?.(false);
+    }
   }
 }
 
@@ -242,7 +256,7 @@ export class GeminiLiveController {
   private releaseNativeAudio: (() => void) | null = null;
 
   constructor(private readonly opts: GeminiLiveControllerOptions) {
-    this.player = new StreamingPcmPlayer(opts.onSpeaking);
+    this.player = new StreamingPcmPlayer(opts.onSpeaking, opts.onPlaybackLevel);
   }
 
   /** Call synchronously inside the click that turns live mode on, so iOS
@@ -514,6 +528,7 @@ export class GeminiLiveController {
         if (report) this.enqueueWork(() => this.opts.api.recordGeminiLiveTranscript(this.opts.chatId, report));
         this.opts.onHeard?.(this.tracker.pendingUserText());
         this.opts.onSaid?.('');
+        this.opts.onTurnComplete?.();
         break;
       }
       case 'toolCall':

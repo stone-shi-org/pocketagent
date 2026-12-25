@@ -385,6 +385,25 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Lock before resync. Engaging App Lock, logging out, switching servers, or deleting a server immediately clears
     iPhone's tracked pending approvals and pushes a neutral/locked/unauthenticated/unconfigured summary (zero counts,
     empty cards) that clears Watch cards and overwrites the watch complication snapshot.
+- **Full-screen native Voice Mode, AirPods spoken status cues & on-device offline dictation (PA-356, `FreeDev` + `PaidRelease`):**
+  - `VoiceMode.swift` (`VoiceModeState`, `VoiceModeValidator`, bounded strictly in-memory active-turn captions) +
+    `VoiceModeView.swift` (`TimelineView(.animation(minimumInterval: 1/120))` + `Canvas` reactive orb, giant eyes-free
+    Push-to-Talk/Interrupt surface, Mute/End/Minimize controls, turn-boundary haptics `.light`/`.success`/`.warning`,
+    and automatic `KeepAwakeManager` native lease) launch from `VoiceHUDView` expand, `NativeBottomDockView`,
+    Home Screen Quick Action / `OpenVoiceModeIntent` (`pocketagent://voice-mode`), or `openVoiceMode(...)`
+    (`capabilities.voiceMode = true`, denied while locked in `AppLockPolicy`; captions wiped immediately on dismiss,
+    App Lock, logout, server switch, or session end). `syncVoiceState` optionally carries bounded `playbackLevel`,
+    `phase`, `caption`, and `turnEvent` while keeping `transcript` and `prompt` strictly disallowed.
+  - `SpokenCuePolicy.swift` + `SpokenCueService.swift` gate **Announce Status on Headphones** (default OFF in
+    `ServerSwitcherView`, plus default-OFF locked-cue opt-in) strictly to connected `.headphones`, `.bluetoothA2DP`,
+    `.bluetoothHFP`, or `.bluetoothLE` routes with zero active voice/dictation leases, ducking music with `.duckOthers`
+    and enforcing strictly fixed generic templates (`"Agent finished"` / `"Approval needed"` + optional validated host
+    label, `"Build failed"`, `"Build passed"`) while rejecting commands, prompts, paths, diffs, and secrets.
+  - `OnDeviceSpeechPolicy.swift` (`AudioMicOwnershipState` single-mic ownership) + `OnDeviceSpeechRecognizer.swift`
+    (`#if canImport(Speech)`, `NSSpeechRecognitionUsageDescription` in both plists) prefer
+    `requiresOnDeviceRecognition = true` (explicitly disclosing when the on-device model is unavailable rather than
+    silently sending audio to Apple cloud), powering offline dictation in `NativeQuickCaptureView` and voice search in
+    `CommandPaletteView` and stopping immediately on cancel, background, or App Lock.
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

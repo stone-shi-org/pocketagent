@@ -64,6 +64,8 @@
 	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PocketAgent uses the microphone for voice memos, voice input, live-listen, and note dictation on your configured server.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>PocketAgent uses on-device speech recognition for offline dictation in Quick Capture and voice search in the Command Palette.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>PocketAgent uses the camera to take photos and scan documents or whiteboards to attach to notes or agent chats on your configured server.</string>
 	<key>NSFaceIDUsageDescription</key>
@@ -78,6 +80,24 @@
 	<true/>
 	<key>PocketAgentAppIdentifierPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.shifamily.pocketagent.voice-mode</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Voice Mode</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>Full-screen hands-free voice</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>waveform.circle.fill</string>
+			<key>UIApplicationShortcutItemUserInfo</key>
+			<dict>
+				<key>url</key>
+				<string>pocketagent://voice-mode</string>
+			</dict>
+		</dict>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

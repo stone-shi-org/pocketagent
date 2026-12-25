@@ -124,6 +124,8 @@ import {
   buildApprovalBannerUrl,
   clearMountedPendingApproval,
   registerNativeVoiceSession,
+  reportActiveVoicePhase,
+  reportActiveVoicePlaybackLevel,
   reportMountedPendingApproval,
   type NativeVoiceRegistration,
 } from '../agent/native-chrome.js';
@@ -754,7 +756,14 @@ export function AgentPane({
     // effect's closure, not component state: neither needs to trigger a
     // re-render on their own, and they must be torn down in lockstep with
     // this same connection on cleanup.
-    const ttsQueue = new TtsPlaybackQueue((playing) => setIsSpeaking(playing));
+    const ttsQueue = new TtsPlaybackQueue(
+      (playing) => {
+        setIsSpeaking(playing);
+        reportActiveVoicePhase(playing ? 'speaking' : 'listening');
+      },
+      undefined,
+      (level) => reportActiveVoicePlaybackLevel(level),
+    );
     ttsQueueRef.current = ttsQueue;
     let liveListen: LiveListenController | null = null;
     let liveListenVoiceHud: NativeVoiceRegistration | null = null;
@@ -930,6 +939,8 @@ export function AgentPane({
          * above. A real command commits it; junk undoes it.
          */
         onSpeechStart: () => {
+          liveListenVoiceHud?.reportTurnEvent('speech-start');
+          liveListenVoiceHud?.reportPhase('listening');
           if (!ttsQueue.isPlaying()) return;
           ttsQueue.pause();
         },
@@ -988,6 +999,7 @@ export function AgentPane({
             conn.sendVoiceMode(false);
             void syncLiveListen(false);
           },
+          interrupt: () => ttsQueue.stop(),
         });
         setLiveListenError(null);
       } catch (err) {
@@ -1105,11 +1117,21 @@ export function AgentPane({
           }
           if (event.kind === 'permission_request') {
             nativeBridge.haptic('warning');
+            liveListenVoiceHud?.reportTurnEvent('pending-approval');
+            nativeBridge.announceStatusCue({
+              kind: 'approval-needed',
+              ...(endpoint.id !== 'local' ? { hostLabel: endpoint.id } : {}),
+            });
             // Only fires when the tab is hidden; the sheet is enough otherwise.
             void notifyApproval(event.title, sessionId, endpoint.id);
           }
           if (event.kind === 'turn_complete') {
             nativeBridge.haptic('success');
+            liveListenVoiceHud?.reportTurnEvent('turn-complete');
+            nativeBridge.announceStatusCue({
+              kind: 'agent-finished',
+              ...(endpoint.id !== 'local' ? { hostLabel: endpoint.id } : {}),
+            });
             setTurnsFinished((n) => n + 1);
             onTurnCompleteRef.current?.();
             // Same tab-hidden gate as the approval alert above; a fully

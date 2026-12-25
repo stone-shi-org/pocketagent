@@ -214,6 +214,15 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   Allow only, never auto-approving) and wrist dictation (surrogate-safe 2,000-code-point cap → `OfflineCaptureQueueStore`
   Daily Note / Inbox) are proxied by iPhone with fail-closed App Lock refusal, nonce replay/expiry checks, pending-set
   & `serverId`-bound resolution (`SameOriginRedirectDelegate`), and immediate watch wipes on lock/logout/server switch/delete.
+- Full-screen native Voice Mode, AirPods spoken status cues & on-device offline dictation (PA-356, `FreeDev` + `PaidRelease`):
+  `VoiceModeView` (`pocketagent://voice-mode`, `openVoiceMode`, Voice HUD expand, Bottom Dock & App Icon Quick Action)
+  renders a 120 Hz orb, eyes-free Push-to-Talk/Interrupt/Mute/End controls, haptic turn boundaries, automatic Keep Awake
+  lease, and strictly in-memory active-turn captions cleared on dismiss/lock/logout/switch. Opt-in `SpokenCueService`
+  (**Announce Status on Headphones**, default OFF) speaks strictly fixed generic templates + optional sanitized host
+  label on wired/Bluetooth headphones only (ducking with `.duckOthers`, suppressed during active voice leases and App
+  Lock unless explicitly opted in). `OnDeviceSpeechRecognizer` (`#if canImport(Speech)`, `requiresOnDeviceRecognition = true`
+  preferred with explicit cloud disclosure) powers offline dictation in `NativeQuickCaptureView` and `CommandPaletteView`
+  with single-mic `AudioSessionManager` coordination. See [apps/ios/README.md](apps/ios/README.md) & [ios-app.md](docs/architecture/ios-app.md).
 
 ## Architecture
 

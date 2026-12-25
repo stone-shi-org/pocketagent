@@ -12,6 +12,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
+    @ObservedObject private var spokenCues = SpokenCueService.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -225,6 +226,40 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { spokenCues.isEnabled },
+                        set: { newValue in
+                            spokenCues.setEnabled(newValue)
+                        }
+                    )) {
+                        Label("Announce Status on Headphones", systemImage: "airpodspro")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("switcher.spokenCuesToggle")
+
+                    if spokenCues.isEnabled {
+                        Toggle(isOn: Binding(
+                            get: { spokenCues.allowWhileLocked },
+                            set: { newValue in
+                                spokenCues.setAllowWhileLocked(newValue)
+                            }
+                        )) {
+                            Label("Allow Cues While App Locked", systemImage: "lock.open")
+                                .foregroundStyle(PocketTheme.text)
+                        }
+                        .tint(PocketTheme.accent)
+                        .disabled(appLock.isLocked)
+                        .accessibilityIdentifier("switcher.spokenCuesLockedToggle")
+                    }
+                } header: {
+                    Text("Voice & Headphones")
+                } footer: {
+                    Text("Off by default. Speaks strictly generic status cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with optional host label only when wired or Bluetooth headphones are connected and no voice session is active. Never reads prompts, commands, diffs, file paths, or note text.")
                 }
 
                 Section {

@@ -7,6 +7,7 @@ public enum QuickAction: String, Codable, Equatable, Hashable, Sendable, CaseIte
     case nativeCapture = "native-capture"
     case openInkNotebook = "ink"
     case voiceAssist = "voice"
+    case voiceMode = "voice-mode"
     case openDailyNote = "daily-note"
 }
 
@@ -15,6 +16,7 @@ public enum DeepLinkAction: String, Codable, Equatable, Hashable, Sendable {
     case quickCapture = "quick-capture"
     case nativeCapture = "native-capture"
     case voiceAssist = "voice"
+    case voiceMode = "voice-mode"
     case openDailyNote = "daily-note"
     /// Navigates to the pending approval so the operator reviews and acts in the UI.
     /// Never auto-approves or auto-denies without in-app confirmation.
@@ -56,6 +58,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .quickAction(.openInkNotebook, hostID: hostParam)
         case "voice", "voice-assist":
             return .quickAction(.voiceAssist, hostID: hostParam)
+        case "voice-mode", "voicemode":
+            return .quickAction(.voiceMode, hostID: hostParam)
         case "daily-note", "daily":
             return .quickAction(.openDailyNote, hostID: hostParam)
         case "connect", "add":
@@ -97,6 +101,8 @@ public enum PocketAgentDeepLink: Equatable, Sendable {
             return .openInkNotebook
         case "voice", "voice-assist":
             return .voiceAssist
+        case "voice-mode", "voicemode":
+            return .voiceMode
         case "daily-note", "daily":
             return .openDailyNote
         default:

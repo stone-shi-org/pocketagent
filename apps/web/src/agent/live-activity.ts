@@ -23,6 +23,7 @@ const MAX_CONCURRENT_CI_ACTIVITIES = 4;
 
 const activeSignatures = new Map<string, string>();
 const trackedCiKeys = new Map<string, { targetId: string; hostId?: string }>();
+const trackedCiCueStates = new Map<string, CiBuildState>();
 
 function trackingKey(kind: 'agent' | 'ci', targetId: string, hostId?: string): string {
   return `${kind}|${hostId ?? ''}|${targetId}`;
@@ -228,9 +229,44 @@ export function syncCiBuildsLiveActivity(items: readonly CiBuildWatchLike[]): vo
   }
 }
 
+/**
+ * PA-356: Emits strictly generic AirPods / headphone spoken cues (`"Build passed"`
+ * / `"Build failed"`) whenever a previously active CI build transitions to a
+ * terminal passed/failed state. Works on both `FreeDev` and `PaidRelease`
+ * (independent of `capabilities.liveActivities`) and is a strict no-op in browsers.
+ */
+export function syncCiBuildSpokenCues(items: readonly CiBuildWatchLike[]): void {
+  if (!nativeBridge.capabilities.spokenCues) return;
+  const seenKeys = new Set<string>();
+  for (const watch of items) {
+    const targetId = watch.id.trim();
+    if (!targetId) continue;
+    const hostId = normalizeHostId(watch.hostId);
+    const key = trackingKey('ci', targetId, hostId);
+    seenKeys.add(key);
+
+    const prevState = trackedCiCueStates.get(key);
+    trackedCiCueStates.set(key, watch.state);
+    const wasActive =
+      prevState === 'waiting' || prevState === 'queued' || prevState === 'running';
+    if (!wasActive) continue;
+    if (watch.state === 'passed') {
+      nativeBridge.announceStatusCue({ kind: 'build-passed' });
+    } else if (watch.state === 'failed') {
+      nativeBridge.announceStatusCue({ kind: 'build-failed' });
+    }
+  }
+  for (const key of [...trackedCiCueStates.keys()]) {
+    if (!seenKeys.has(key)) {
+      trackedCiCueStates.delete(key);
+    }
+  }
+}
+
 export function resetLiveActivitySyncState(): void {
   activeSignatures.clear();
   trackedCiKeys.clear();
+  trackedCiCueStates.clear();
 }
 
 /**
@@ -280,7 +316,12 @@ export function useCiBuildsLiveActivity(
   options: { enabled: boolean },
 ): void {
   useEffect(() => {
-    if (!options.enabled || !nativeBridge.capabilities.liveActivities) return;
-    syncCiBuildsLiveActivity(items);
+    if (!options.enabled) return;
+    if (nativeBridge.capabilities.liveActivities) {
+      syncCiBuildsLiveActivity(items);
+    }
+    if (nativeBridge.capabilities.spokenCues) {
+      syncCiBuildSpokenCues(items);
+    }
   }, [items, options.enabled]);
 }

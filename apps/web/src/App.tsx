@@ -49,6 +49,7 @@ import {
   nativeBridge,
   requestNotesQuickCapture,
   requestPlannerChatVoiceStart,
+  requestVoiceAssist,
   resetNativeKeepAwakeLeases,
   subscribeOpenDailyNote,
   subscribeVoiceAssist,
@@ -718,8 +719,17 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
         case 'voice-toggle-mute':
         case 'voice-mute':
         case 'voice-unmute':
-        case 'voice-stop': {
+        case 'voice-stop':
+        case 'voice-interrupt':
+        case 'voice-ptt-toggle':
+        case 'voice-mode-close': {
           handleNativeVoiceChromeAction(detail);
+          break;
+        }
+        case 'voice-start': {
+          if (!handleNativeVoiceChromeAction(detail)) {
+            requestVoiceAssist();
+          }
           break;
         }
       }

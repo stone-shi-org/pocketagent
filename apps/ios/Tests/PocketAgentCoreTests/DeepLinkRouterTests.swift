@@ -43,6 +43,18 @@ final class DeepLinkRouterTests: XCTestCase {
             .quickAction(.openInkNotebook, hostID: nil)
         )
         XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://voice-mode")!),
+            .quickAction(.voiceMode, hostID: nil)
+        )
+        XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://voice-mode?host=dev02")!),
+            .quickAction(.voiceMode, hostID: "dev02")
+        )
+        XCTAssertEqual(
+            PocketAgentDeepLink.parse(URL(string: "pocketagent://open?route=voice-mode")!),
+            .quickAction(.voiceMode, hostID: nil)
+        )
+        XCTAssertEqual(
             PocketAgentDeepLink.parse(URL(string: "pocketagent://open?route=agents")!),
             .quickAction(.openAgents, hostID: nil)
         )
@@ -108,6 +120,14 @@ final class DeepLinkRouterTests: XCTestCase {
         XCTAssertEqual(
             DeepLinkRouter.resolve(url: URL(string: "pocketagent://native-capture?host=alpha")!, context: hub),
             ResolvedRoute(hashRoute: "#/h/alpha", action: .nativeCapture)
+        )
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(url: URL(string: "pocketagent://voice-mode")!, context: standalone),
+            ResolvedRoute(hashRoute: "#/", action: .voiceMode)
+        )
+        XCTAssertEqual(
+            DeepLinkRouter.resolve(url: URL(string: "pocketagent://voice-mode?host=alpha")!, context: hub),
+            ResolvedRoute(hashRoute: "#/h/alpha", action: .voiceMode)
         )
     }
 

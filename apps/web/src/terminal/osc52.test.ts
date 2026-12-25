@@ -71,6 +71,8 @@ describe('handleOsc52ClipboardWrite (PA-350)', () => {
           commandPalette: false,
           nativeDrop: false,
           offlineNotes: false,
+          voiceMode: false,
+          spokenCues: false,
         },
         setAudioActive: () => {},
         notify: () => {},

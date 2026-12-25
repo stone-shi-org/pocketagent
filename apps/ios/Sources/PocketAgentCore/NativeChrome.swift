@@ -143,6 +143,10 @@ public enum NativeChromeActionKind: String, Codable, Equatable, Hashable, Sendab
     case voiceMute = "voice-mute"
     case voiceUnmute = "voice-unmute"
     case voiceStop = "voice-stop"
+    case voiceInterrupt = "voice-interrupt"
+    case voicePttToggle = "voice-ptt-toggle"
+    case voiceStart = "voice-start"
+    case voiceModeClose = "voice-mode-close"
     case statusPillOpenAgents = "status-pill-open-agents"
 }
 
@@ -151,6 +155,7 @@ public enum NativeChromeActionSource: String, Codable, Equatable, Hashable, Send
     case dock
     case approvalBanner = "approval-banner"
     case voiceHud = "voice-hud"
+    case voiceMode = "voice-mode"
     case remoteCommand = "remote-command"
     case statusPill = "status-pill"
 }
@@ -239,24 +244,40 @@ public struct VoiceStateSyncPayload: Codable, Equatable, Hashable, Sendable {
     public let mode: NativeVoiceMode?
     public let muted: Bool
     public let level: Double
+    public let playbackLevel: Double
+    public let phase: NativeVoicePhase?
+    public let caption: VoiceCaptionUpdate?
+    public let turnEvent: NativeVoiceTurnEvent?
 
     public static let inactive = VoiceStateSyncPayload(
         active: false,
         mode: nil,
         muted: false,
-        level: 0
+        level: 0,
+        playbackLevel: 0,
+        phase: nil,
+        caption: nil,
+        turnEvent: nil
     )
 
     public init(
         active: Bool,
         mode: NativeVoiceMode?,
         muted: Bool,
-        level: Double
+        level: Double,
+        playbackLevel: Double = 0,
+        phase: NativeVoicePhase? = nil,
+        caption: VoiceCaptionUpdate? = nil,
+        turnEvent: NativeVoiceTurnEvent? = nil
     ) {
         self.active = active
         self.mode = mode
         self.muted = muted
         self.level = level
+        self.playbackLevel = playbackLevel
+        self.phase = phase
+        self.caption = caption
+        self.turnEvent = turnEvent
     }
 }
 
@@ -329,6 +350,10 @@ public enum NativeChromeLimits {
         "mode",
         "muted",
         "level",
+        "playbackLevel",
+        "phase",
+        "caption",
+        "turnEvent",
     ]
 }
 
@@ -507,6 +532,42 @@ public enum NativeChromeValidator {
         let muted = try requireBool(rawDict["muted"], field: "muted")
         let level = try requireBoundedDouble(rawDict["level"], field: "level", min: 0.0, max: 1.0)
 
+        let playbackLevel: Double
+        if let rawPlayback = rawDict["playbackLevel"], !(rawPlayback is NSNull) {
+            playbackLevel = try requireBoundedDouble(rawPlayback, field: "playbackLevel", min: 0.0, max: 1.0)
+        } else {
+            playbackLevel = 0.0
+        }
+
+        let phase: NativeVoicePhase?
+        if let rawPhase = rawDict["phase"], !(rawPhase is NSNull) {
+            guard let phaseString = rawPhase as? String,
+                  let parsed = NativeVoicePhase(rawValue: phaseString) else {
+                throw BridgeMessageError.invalidField("phase")
+            }
+            phase = parsed
+        } else {
+            phase = nil
+        }
+
+        let caption: VoiceCaptionUpdate?
+        if let rawCaption = rawDict["caption"], !(rawCaption is NSNull) {
+            caption = try VoiceModeValidator.decodeCaptionUpdate(from: rawCaption)
+        } else {
+            caption = nil
+        }
+
+        let turnEvent: NativeVoiceTurnEvent?
+        if let rawTurnEvent = rawDict["turnEvent"], !(rawTurnEvent is NSNull) {
+            guard let eventString = rawTurnEvent as? String,
+                  let parsed = NativeVoiceTurnEvent(rawValue: eventString) else {
+                throw BridgeMessageError.invalidField("turnEvent")
+            }
+            turnEvent = parsed
+        } else {
+            turnEvent = nil
+        }
+
         let mode: NativeVoiceMode?
         if let rawMode = rawDict["mode"], !(rawMode is NSNull) {
             guard let modeString = rawMode as? String,
@@ -525,7 +586,11 @@ public enum NativeChromeValidator {
             active: active,
             mode: mode,
             muted: muted,
-            level: level
+            level: level,
+            playbackLevel: playbackLevel,
+            phase: phase,
+            caption: caption,
+            turnEvent: turnEvent
         )
     }
 

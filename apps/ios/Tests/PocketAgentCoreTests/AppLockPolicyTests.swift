@@ -177,6 +177,8 @@ final class AppLockPolicyTests: XCTestCase {
             (.openQuickLook, .openQuickLook(quickLookReq), .deny),
             (.syncCommandPaletteIndex, .syncCommandPaletteIndex(paletteReq), .deferUntilUnlocked),
             (.syncOfflineNote, .syncOfflineNote(offlineNoteReq), .deny),
+            (.openVoiceMode, .openVoiceMode(VoiceModeOpenRequest(mode: .geminiLive, hostLabel: "homesrv")), .deny),
+            (.announceStatusCue, .announceStatusCue(SpokenCueRequest(kind: .agentFinished, hostLabel: "homesrv")), .allow),
         ]
 
         // Fails if a new BridgeMessageKind is added to BridgeMessage.swift without
@@ -212,11 +214,11 @@ final class AppLockPolicyTests: XCTestCase {
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
             case .setKeepAwake(let active):
                 XCTAssertEqual(entry.expectedWhenLocked, active ? .deferUntilUnlocked : .allow)
-            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
+            case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState, .announceStatusCue:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
                 XCTAssertEqual(entry.expectedWhenLocked, .deferUntilUnlocked)
-            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .haptic, .showToast:
+            case .openWindow, .openServerSwitcher, .openNativeInkSheet, .openDocumentScanner, .openQuickLook, .syncOfflineNote, .openVoiceMode, .haptic, .showToast:
                 XCTAssertEqual(entry.expectedWhenLocked, .deny)
             }
         }

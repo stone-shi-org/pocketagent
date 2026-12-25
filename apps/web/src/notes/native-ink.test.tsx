@@ -47,6 +47,8 @@ function makeWindow(pencilKit: boolean | 'none') {
             commandPalette: false,
             nativeDrop: false,
             offlineNotes: false,
+            voiceMode: false,
+            spokenCues: false,
           },
           setAudioActive: vi.fn(),
           notify: vi.fn(),
