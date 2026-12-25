@@ -3,7 +3,12 @@ import {
   clearActiveWindowContextTitle,
   reportActiveWindowContextTitle,
 } from '../agent/window-title.js';
-import { nativeBridge } from '../native-bridge.js';
+import {
+  consumePendingPlannerChatVoiceStart,
+  isNativeApp,
+  nativeBridge,
+  subscribePlannerChatVoiceStart,
+} from '../native-bridge.js';
 import type {
   AgentBuildWatch,
   AgentEvent,
@@ -766,6 +771,8 @@ export function PlannerChatPane({
   const [confirmCleanAll, setConfirmCleanAll] = useState(false);
   const [deletingArtifact, setDeletingArtifact] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [voiceSettingsLoaded, setVoiceSettingsLoaded] = useState(false);
+  const [liveSettingsLoadedForChatId, setLiveSettingsLoadedForChatId] = useState<string | null>(null);
   const [geminiLiveActive, setGeminiLiveActive] = useState(false);
   const [pipelineLiveActive, setPipelineLiveActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -826,8 +833,11 @@ export function PlannerChatPane({
           res.settings.voiceTurnSensitivity,
           res.settings.voiceTurnSilenceMs,
         );
+        setVoiceSettingsLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setVoiceSettingsLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -836,6 +846,7 @@ export function PlannerChatPane({
   // whenever the chat (and so possibly its agent) changes; a failure leaves
   // the default pipeline, which is what every agent had before this existed.
   const chatWorkspaceId = chat?.workspaceId ?? null;
+  const loadedChatId = chat?.id ?? null;
   const [agentDefaultModelId, setAgentDefaultModelId] = useState<string | null>(null);
   // Starter chips: this agent's own list, else the global one (Settings →
   // Pocket Agent). Fetched beside the agent; a failure leaves the defaults.
@@ -843,6 +854,7 @@ export function PlannerChatPane({
     useState<readonly PlannerStarterPrompt[]>(DEFAULT_PLANNER_STARTER_PROMPTS);
   useEffect(() => {
     let cancelled = false;
+    setLiveSettingsLoadedForChatId(null);
     void Promise.all([
       api.listPlannerWorkspaces(),
       api.getGeminiLiveSettings(),
@@ -868,12 +880,19 @@ export function PlannerChatPane({
             plannerSettings.noteAutocompleteContextLevel ?? 'basic',
           );
         }
+        if (loadedChatId === chatId) {
+          setLiveSettingsLoadedForChatId(chatId);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled && loadedChatId === chatId) {
+          setLiveSettingsLoadedForChatId(chatId);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [api, chatWorkspaceId, endpoint.id]);
+  }, [api, chatWorkspaceId, loadedChatId, chatId, endpoint.id]);
   const geminiSelected = liveProvider === 'gemini-live';
   const [geminiInfoOpen, setGeminiInfoOpen] = useState(false);
   const geminiInfoRef = useRef<HTMLSpanElement | null>(null);
@@ -2210,6 +2229,49 @@ export function PlannerChatPane({
     ttsQueueRef.current?.stop();
     geminiRef.current?.stopSpeaking();
   }, []);
+
+  // PA-353: Start or offer voice entry when opened via `pocketagent://voice`
+  // (Control Center / Lock Screen Voice Assist control, deferred until unlock).
+  // Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!isNativeApp() || embedded || active === false) return;
+    if (!voiceSettingsLoaded || liveSettingsLoadedForChatId !== chatId) return;
+
+    const tryStartVoice = (): void => {
+      if (!consumePendingPlannerChatVoiceStart(chatId)) return;
+      if (isGeminiConfigured) {
+        if (!geminiLiveActive) {
+          handleToggleGeminiLive(true);
+        }
+      } else if (voiceEnabled) {
+        if (!pipelineLiveActive) {
+          handleTogglePipelineLive(true);
+        }
+      } else {
+        showLiveListenNotice(
+          'Voice mode is not configured yet. Configure Voice or Gemini Live in Providers & Models.',
+        );
+      }
+    };
+
+    tryStartVoice();
+    return subscribePlannerChatVoiceStart((targetChatId) => {
+      if (targetChatId === chatId) tryStartVoice();
+    });
+  }, [
+    embedded,
+    active,
+    chatId,
+    voiceSettingsLoaded,
+    liveSettingsLoadedForChatId,
+    isGeminiConfigured,
+    geminiLiveActive,
+    voiceEnabled,
+    pipelineLiveActive,
+    handleToggleGeminiLive,
+    handleTogglePipelineLive,
+    showLiveListenNotice,
+  ]);
 
   const handleInterrupt = useCallback(() => {
     sendAbortControllerRef.current?.abort();

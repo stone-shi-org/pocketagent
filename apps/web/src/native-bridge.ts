@@ -1201,6 +1201,8 @@ export const NATIVE_COMMAND_PALETTE_RESYNC_EVENT = 'pocketagent:native-command-p
 export const NATIVE_DROP_EVENT = 'pocketagent:native-drop';
 export const NATIVE_OFFLINE_NOTES_RESYNC_EVENT = 'pocketagent:native-offline-notes-resync';
 export const QUICK_CAPTURE_EVENT = 'pocketagent:open-quick-capture';
+export const VOICE_ASSIST_EVENT = 'pocketagent:open-voice-assist';
+export const OPEN_DAILY_NOTE_EVENT = 'pocketagent:open-daily-note';
 
 const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   localNotify: false,
@@ -1882,6 +1884,12 @@ export function resolveNativeTerminalSequence(detail: NativeKeyEventDetail): str
 
 let pendingQuickCapture = false;
 const quickCaptureListeners = new Set<() => void>();
+let pendingVoiceAssist = false;
+const voiceAssistListeners = new Set<() => void>();
+let pendingPlannerChatVoiceId: string | null = null;
+const plannerChatVoiceListeners = new Set<(chatId: string) => void>();
+let pendingOpenDailyNote = false;
+const openDailyNoteListeners = new Set<() => void>();
 
 type NetworkChangeListener = (
   detail: NativeNetworkChangeDetail,
@@ -2143,9 +2151,105 @@ export function subscribeNotesQuickCapture(listener: () => void): () => void {
   };
 }
 
+/**
+ * PA-353: Requests entering the voice / Gemini Live flow from a native
+ * `pocketagent://voice` deep link (e.g. iOS 18+ Control Center / Lock Screen).
+ * Strict no-op in regular browsers because `installNativeBridgeHandlers` and
+ * `subscribeVoiceAssist` only activate when `isNativeApp()` is true.
+ */
+export function requestVoiceAssist(): void {
+  pendingVoiceAssist = true;
+  for (const listener of [...voiceAssistListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(VOICE_ASSIST_EVENT)));
+  }
+}
+
+export function consumePendingVoiceAssist(): boolean {
+  if (!pendingVoiceAssist) return false;
+  pendingVoiceAssist = false;
+  return true;
+}
+
+export function clearPendingVoiceAssist(): void {
+  pendingVoiceAssist = false;
+  pendingPlannerChatVoiceId = null;
+}
+
+export function subscribeVoiceAssist(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  voiceAssistListeners.add(listener);
+  return () => {
+    voiceAssistListeners.delete(listener);
+  };
+}
+
+export function requestPlannerChatVoiceStart(chatId: string): void {
+  const trimmed = chatId.trim();
+  if (!trimmed) return;
+  pendingPlannerChatVoiceId = trimmed;
+  for (const listener of [...plannerChatVoiceListeners]) {
+    listener(trimmed);
+  }
+}
+
+export function consumePendingPlannerChatVoiceStart(chatId: string): boolean {
+  if (!pendingPlannerChatVoiceId || pendingPlannerChatVoiceId !== chatId) return false;
+  pendingPlannerChatVoiceId = null;
+  return true;
+}
+
+export function subscribePlannerChatVoiceStart(listener: (chatId: string) => void): () => void {
+  if (!isNativeApp()) return () => {};
+  plannerChatVoiceListeners.add(listener);
+  return () => {
+    plannerChatVoiceListeners.delete(listener);
+  };
+}
+
+/**
+ * PA-353: Requests opening today's Daily Note from a native `pocketagent://daily-note`
+ * deep link (e.g. Home Screen widget pinned shortcut). Strict no-op in browsers.
+ */
+export function requestOpenDailyNote(): void {
+  pendingOpenDailyNote = true;
+  for (const listener of [...openDailyNoteListeners]) {
+    listener();
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    safeCall(() => window.dispatchEvent(new CustomEvent(OPEN_DAILY_NOTE_EVENT)));
+  }
+}
+
+export function consumePendingOpenDailyNote(): boolean {
+  if (!pendingOpenDailyNote) return false;
+  pendingOpenDailyNote = false;
+  return true;
+}
+
+export function clearPendingOpenDailyNote(): void {
+  pendingOpenDailyNote = false;
+}
+
+export function subscribeOpenDailyNote(listener: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  openDailyNoteListeners.add(listener);
+  return () => {
+    openDailyNoteListeners.delete(listener);
+  };
+}
+
 export function resetNativeBridgePendingState(): void {
   pendingQuickCapture = false;
   quickCaptureListeners.clear();
+  pendingVoiceAssist = false;
+  voiceAssistListeners.clear();
+  pendingPlannerChatVoiceId = null;
+  plannerChatVoiceListeners.clear();
+  pendingOpenDailyNote = false;
+  openDailyNoteListeners.clear();
   networkChangeListeners.clear();
   removeNetworkChangeWindowListener?.();
   removeNetworkChangeWindowListener = null;
@@ -2186,6 +2290,10 @@ export function installNativeBridgeHandlers(): () => void {
     }
     if (detail.action === 'quick-capture') {
       requestNotesQuickCapture();
+    } else if (detail.action === 'voice') {
+      requestVoiceAssist();
+    } else if (detail.action === 'daily-note') {
+      requestOpenDailyNote();
     }
   });
 

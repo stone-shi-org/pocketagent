@@ -40,14 +40,21 @@ import {
 import { registerAudioUnlockListeners } from './audio/audio-context.js';
 import {
   NATIVE_SURFACE_LIGHT,
+  clearPendingOpenDailyNote,
+  clearPendingVoiceAssist,
+  consumePendingOpenDailyNote,
+  consumePendingVoiceAssist,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
   requestNotesQuickCapture,
+  requestPlannerChatVoiceStart,
   resetNativeKeepAwakeLeases,
+  subscribeOpenDailyNote,
+  subscribeVoiceAssist,
 } from './native-bridge.js';
 import { ApiError } from './api/client.js';
-import { useHashRoute, type Route } from './hooks/useHashRoute.js';
+import { parseLocation, useHashRoute, type Route } from './hooks/useHashRoute.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { ProjectsPage } from './pages/ProjectsPage.js';
 import { useIsDesktop } from './hooks/useMediaQuery.js';
@@ -170,6 +177,8 @@ export function App(): JSX.Element {
       resetNativeChromeState();
       resetNativeKeepAwakeLeases();
       resetActiveWindowContextTitle();
+      clearPendingVoiceAssist();
+      clearPendingOpenDailyNote();
       nativeBridge.syncVoiceState({ active: false, mode: null, muted: false, level: 0 });
       nativeBridge.syncNavState({
         routeKind: 'other',
@@ -542,6 +551,102 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
     route,
     mountedApprovalsSeq,
   ]);
+
+  // PA-353: Handle `pocketagent://voice` and `pocketagent://daily-note` native
+  // deep-link actions (from iOS 18+ Control Center / Lock Screen controls and
+  // Home Screen widget pinned shortcuts) once authenticated and the host
+  // directory is ready. Strict no-op in regular browsers.
+  useEffect(() => {
+    if (!isNativeApp() || !directory.ready) return;
+
+    const resolveTargetHostId = (): string => {
+      const hashHost =
+        typeof window !== 'undefined' ? parseLocation(window.location.hash).hostId : null;
+      if (hashHost && hosts.some((h) => h.endpoint.id === hashHost)) {
+        return hashHost;
+      }
+      return phoneHostId;
+    };
+
+    const runVoiceAssist = (): void => {
+      if (!consumePendingVoiceAssist()) return;
+      if (route.name === 'planner-chat') {
+        requestPlannerChatVoiceStart(route.chatId);
+        return;
+      }
+      const targetHostId = resolveTargetHostId();
+      const targetApi = clientFor(nav.endpointFor(targetHostId));
+      void (async () => {
+        try {
+          const [{ workspaces }, { chats }] = await Promise.all([
+            targetApi.listPlannerWorkspaces(),
+            targetApi.listPlannerChats(),
+          ]);
+          const geminiWorkspaceIds = new Set(
+            workspaces.filter((w) => w.liveProvider === 'gemini-live').map((w) => w.id),
+          );
+          const eligibleChats = chats
+            .filter((c) => !c.parentChatId && !c.cronJobId && !c.docWorkspaceId)
+            .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+          const preferredChat =
+            eligibleChats.find((c) => c.workspaceId !== null && geminiWorkspaceIds.has(c.workspaceId)) ??
+            eligibleChats[0];
+
+          if (preferredChat) {
+            requestPlannerChatVoiceStart(preferredChat.id);
+            nav.openOn(targetHostId, { name: 'planner-chat', chatId: preferredChat.id });
+            return;
+          }
+
+          const preferredWorkspace =
+            workspaces.find((w) => w.liveProvider === 'gemini-live') ??
+            workspaces.find((w) => w.isDefault) ??
+            workspaces[0];
+          const created = await targetApi.createPlannerChat(
+            preferredWorkspace ? { workspaceId: preferredWorkspace.id } : {},
+          );
+          requestPlannerChatVoiceStart(created.id);
+          nav.openOn(targetHostId, { name: 'planner-chat', chatId: created.id });
+        } catch (err) {
+          handleApiError(err);
+        }
+      })();
+    };
+
+    const runOpenDailyNote = (): void => {
+      if (!consumePendingOpenDailyNote()) return;
+      if (route.name === 'notes-vault' && route.date === 'today') return;
+      const targetHostId = resolveTargetHostId();
+      const recent = getLastNotesTarget();
+      if (recent && (!recent.hostId || recent.hostId === targetHostId)) {
+        nav.openOn(targetHostId, { name: 'notes-vault', vaultId: recent.vaultId, date: 'today' });
+        return;
+      }
+      const targetApi = clientFor(nav.endpointFor(targetHostId));
+      void (async () => {
+        try {
+          const { vaults } = await targetApi.listVaults();
+          const first = vaults[0];
+          if (first) {
+            nav.openOn(targetHostId, { name: 'notes-vault', vaultId: first.id, date: 'today' });
+            return;
+          }
+        } catch (err) {
+          handleApiError(err);
+        }
+        navigate({ name: 'list' });
+      })();
+    };
+
+    runVoiceAssist();
+    runOpenDailyNote();
+    const unsubVoice = subscribeVoiceAssist(runVoiceAssist);
+    const unsubDaily = subscribeOpenDailyNote(runOpenDailyNote);
+    return () => {
+      unsubVoice();
+      unsubDaily();
+    };
+  }, [directory.ready, hosts, phoneHostId, nav, navigate, route, handleApiError]);
 
   // PA-348: Dispatch Native -> Web chrome actions (dock taps, quick capture,
   // approval banner Open/Allow/Deny, Voice HUD & AirPods controls, iPad pill).

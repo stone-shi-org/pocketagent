@@ -320,6 +320,29 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     mastery/review updates queue in `OfflineStudySyncQueue` and flush via `PATCH /api/notes/vaults/:id/learning/mastery`
     (with Hub `/h/<hostId>` prefix, `baseVersion` conflict awareness parking HTTP `409 version_conflict` for explicit
     user confirmation, and `SameOriginRedirectDelegate`), while appended quick notes queue into `OfflineCaptureQueueStore`.
+- **Interactive Home Screen widgets & iOS 18+ Control Center / Lock Screen controls (PA-353, `PaidRelease`):**
+  - Foundation-only logic lives in `Sources/PocketAgentCore/WidgetInteractivity.swift` (`WidgetPinnedShortcut`,
+    `WidgetStatusConfiguration`, `WidgetDeepLinks`, `WidgetRefreshThrottleState`, `WidgetSummaryRefreshCoordinator`,
+    `SharedPendingLaunchStore`) and `SharedAppLockStateStore` / `SharedAppLockStateChecker` in
+    `AppGroupContainer.swift` (non-secret `app-lock-state.json` mirrored by `AppLockManager`, fail-closed on corrupt
+    files). `FreeDev` and `Package.swift` remain completely unaffected and free of paid entitlements.
+  - `Extensions/WidgetExtension/PocketAgentStatusWidget.swift` upgrades `PocketAgentStatusWidget` (Small & Medium Home
+    Screen + Lock Screen circular/rectangular) to `AppIntentConfiguration` (`PocketAgentStatusWidgetConfigurationIntent`)
+    with iOS 17 `Button(intent: RefreshPocketAgentSummaryIntent())` calling `WidgetSummaryRefreshCoordinator`
+    (`GET /api/agents/summary` or `GET /api/hub/agents/summary` via `URLSessionHeadlessTransport` + `OriginGuard` +
+    `SameOriginRedirectDelegate`, 15 s manual-refresh throttling with backward clock-skew safety, App Lock / signed-out
+    refusal hiding counts behind `.locked`, sanitized error/offline labels, and `WidgetCenter.shared.reloadTimelines`),
+    a Quick Capture action (`pocketagent://native-capture`), and an optional Pinned Shortcut slot restricted to a closed
+    read/open enum (`None` default, `Open Approvals` → `pocketagent://agents`, `Open Daily Note` →
+    `pocketagent://daily-note`, `Open Ink Notebook` → `pocketagent://ink`). Never displays prompts, commands, or note
+    content, and never exposes one-tap Approve/Deny controls.
+  - `Extensions/WidgetExtension/PocketAgentControls.swift` (`#if canImport(WidgetKit) && canImport(AppIntents)`,
+    `@available(iOS 18.0, *)`, registered in `PocketAgentWidgetBundle` while keeping `IPHONEOS_DEPLOYMENT_TARGET: 17.0`)
+    exposes `QuickCaptureControl` (`pocketagent://native-capture`), `VoiceAssistControl` (`pocketagent://voice`), and
+    `AgentsStatusControl` (`pocketagent://agents`) as `ControlWidgetButton`s delegating strictly to `OpenURLIntent`
+    (never executing actions or starting audio inside the extension; `pocketagent://voice` and `pocketagent://daily-note`
+    route through `DeepLinkRouter` → `AppLockPolicy`/`DeferredUnlockBuffer` → `native-bridge.ts`/`App.tsx`/
+    `PlannerChatPane.tsx`, deferred until unlock so the microphone never starts while locked).
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.

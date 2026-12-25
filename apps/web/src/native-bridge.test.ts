@@ -23,16 +23,25 @@ import {
   NATIVE_SPOTLIGHT_RESYNC_EVENT,
   NATIVE_TERMINAL_ZOOM_EVENT,
   acquireNativeKeepAwake,
+  clearPendingOpenDailyNote,
+  clearPendingVoiceAssist,
   consumePendingNotesQuickCapture,
+  consumePendingOpenDailyNote,
+  consumePendingPlannerChatVoiceStart,
+  consumePendingVoiceAssist,
   getNativeBridge,
   hasUnpairedSurrogate,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
+  requestPlannerChatVoiceStart,
   resetNativeBridgePendingState,
   resetNativeKeepAwakeLeases,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
+  subscribeOpenDailyNote,
+  subscribePlannerChatVoiceStart,
+  subscribeVoiceAssist,
   truncateSafeUnicode,
   utf8ByteLength,
   type NativeCapabilities,
@@ -269,6 +278,54 @@ describe('native-bridge (PA-335)', () => {
       expect(consumePendingNotesQuickCapture()).toBe(true);
       expect(consumePendingNotesQuickCapture()).toBe(false);
       unsubCapture();
+
+      // PA-353: Voice assist (`pocketagent://voice`) queues and notifies listeners.
+      const onVoice = vi.fn();
+      const unsubVoice = subscribeVoiceAssist(onVoice);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/h/dev02', action: 'voice' } }),
+      );
+      expect(win.location.hash).toBe('#/h/dev02');
+      expect(onVoice).toHaveBeenCalledTimes(1);
+      expect(consumePendingVoiceAssist()).toBe(true);
+      expect(consumePendingVoiceAssist()).toBe(false);
+
+      // Pending voice assist and planner-chat voice start clear cleanly on logout.
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/', action: 'voice' } }),
+      );
+      const onChatVoice = vi.fn();
+      const unsubChatVoice = subscribePlannerChatVoiceStart(onChatVoice);
+      requestPlannerChatVoiceStart('chat-42');
+      expect(onChatVoice).toHaveBeenCalledWith('chat-42');
+      expect(consumePendingPlannerChatVoiceStart('chat-99')).toBe(false);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(true);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(false);
+      requestPlannerChatVoiceStart('chat-42');
+      clearPendingVoiceAssist();
+      expect(consumePendingVoiceAssist()).toBe(false);
+      expect(consumePendingPlannerChatVoiceStart('chat-42')).toBe(false);
+      unsubChatVoice();
+      unsubVoice();
+
+      // PA-353: Open Daily Note (`pocketagent://daily-note`) queues and notifies listeners.
+      const onDaily = vi.fn();
+      const unsubDaily = subscribeOpenDailyNote(onDaily);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, {
+          detail: { route: '#/notes/v-1?date=today', action: 'daily-note' },
+        }),
+      );
+      expect(win.location.hash).toBe('#/notes/v-1?date=today');
+      expect(onDaily).toHaveBeenCalledTimes(1);
+      expect(consumePendingOpenDailyNote()).toBe(true);
+      expect(consumePendingOpenDailyNote()).toBe(false);
+      win.dispatchEvent(
+        new CustomEvent(NATIVE_NAVIGATE_EVENT, { detail: { route: '#/', action: 'daily-note' } }),
+      );
+      clearPendingOpenDailyNote();
+      expect(consumePendingOpenDailyNote()).toBe(false);
+      unsubDaily();
     } finally {
       cleanup();
     }

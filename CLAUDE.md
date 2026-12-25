@@ -192,6 +192,16 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   logout/delete/toggle-off; `syncOfflineNote` strictly Markdown + Knowledge Studio metadata, denied while locked/off;
   flushes mastery via `PATCH /api/notes/vaults/:id/learning/mastery` with `baseVersion` conflict awareness and
   `SameOriginRedirectDelegate`, quick notes via `OfflineCaptureQueueStore`).
+- Interactive Home Screen widgets & iOS 18+ Control Center / Lock Screen controls (PA-353, `PaidRelease` /
+  `PocketAgentWidgetsExtension`; `FreeDev`/`Package.swift` unaffected): `PocketAgentStatusWidget` adds iOS 17
+  `Button(intent: RefreshPocketAgentSummaryIntent())` (counts-only `GET /api/agents/summary` or
+  `/api/hub/agents/summary` via `WidgetSummaryRefreshCoordinator` with 15 s throttling, `OriginGuard` +
+  `SameOriginRedirectDelegate`, and fail-closed `SharedAppLockStateChecker` refusing & hiding counts while locked or
+  signed out), Quick Capture (`pocketagent://native-capture`), and an optional `WidgetConfigurationIntent` pinned
+  shortcut (`None` | `Open Approvals` | `Open Daily Note` → `pocketagent://daily-note` | `Open Ink Notebook`; never
+  Approve/Deny). `PocketAgentControls.swift` (`#if canImport(WidgetKit)`, `@available(iOS 18.0, *)`) registers
+  `QuickCaptureControl` (`pocketagent://native-capture`), `VoiceAssistControl` (`pocketagent://voice`, deferred while
+  locked so the mic never starts under lock), and `AgentsStatusControl` (`pocketagent://agents`), opening the app only.
 
 ## Architecture
 

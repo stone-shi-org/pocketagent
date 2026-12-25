@@ -37,6 +37,8 @@ public final class SharedContainerCoordinator: ObservableObject {
     public let serverSnapshotStore: SharedServerSnapshotStore
     public let queueStore: OfflineCaptureQueueStore
     public let widgetSnapshotStore: WidgetSummarySnapshotStore
+    public let widgetThrottleStore: WidgetRefreshThrottleStore
+    public let pendingLaunchStore: SharedPendingLaunchStore
     public let hintsStore: SharedCaptureHintsStore
 
     @Published public private(set) var pendingCaptureCount: Int = 0
@@ -58,6 +60,8 @@ public final class SharedContainerCoordinator: ObservableObject {
         self.serverSnapshotStore = SharedServerSnapshotStore(paths: container.paths)
         self.queueStore = OfflineCaptureQueueStore(paths: container.paths)
         self.widgetSnapshotStore = WidgetSummarySnapshotStore(paths: container.paths)
+        self.widgetThrottleStore = WidgetRefreshThrottleStore(paths: container.paths)
+        self.pendingLaunchStore = SharedPendingLaunchStore(paths: container.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: container.paths)
         self.session = session
         self.webKitCookies = WebKitSessionCookieProvider()
@@ -126,6 +130,7 @@ public final class SharedContainerCoordinator: ObservableObject {
         lastHintsRefresh.removeValue(forKey: profile.id)
         if widgetSnapshotStore.load()?.profileID == profile.id {
             widgetSnapshotStore.clear()
+            widgetThrottleStore.clear()
         }
         refreshPendingCounts()
         reloadWidgets()
@@ -188,7 +193,16 @@ public final class SharedContainerCoordinator: ObservableObject {
         refreshPendingCounts()
     }
 
-    public func refreshWidgetSummary(for profile: ServerProfile?) async {
+    public func markWidgetLocked(for profile: ServerProfile?) {
+        widgetSnapshotStore.saveSafely(WidgetSummaryMapper.locked(profile: profile))
+        reloadWidgets()
+    }
+
+    public func refreshWidgetSummary(for profile: ServerProfile?, isLocked: Bool = false) async {
+        if isLocked {
+            markWidgetLocked(for: profile)
+            return
+        }
         guard let profile else {
             widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
             reloadWidgets()

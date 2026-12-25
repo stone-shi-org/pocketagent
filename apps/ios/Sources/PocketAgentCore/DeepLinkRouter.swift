@@ -6,15 +6,18 @@ public struct DeepLinkContext: Equatable, Sendable {
     public let serverKind: ServerKind
     public let defaultHostID: String?
     public let lastInkBreakoutHash: String?
+    public let defaultVaultID: String?
 
     public init(
         serverKind: ServerKind,
         defaultHostID: String? = nil,
-        lastInkBreakoutHash: String? = nil
+        lastInkBreakoutHash: String? = nil,
+        defaultVaultID: String? = nil
     ) {
         self.serverKind = serverKind
         self.defaultHostID = defaultHostID
         self.lastInkBreakoutHash = lastInkBreakoutHash
+        self.defaultVaultID = defaultVaultID
     }
 }
 
@@ -104,6 +107,24 @@ public enum DeepLinkRouter {
             }
             let fallback = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
             return ResolvedRoute(hashRoute: fallback, prefersNewWindowOnIPad: false)
+
+        case .voiceAssist:
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .voiceAssist)
+
+        case .openDailyNote:
+            if let safeVault = sanitizeHostID(context.defaultVaultID) {
+                let encodedVault = encodePathSegment(safeVault)
+                let hash: String
+                if let safeHost {
+                    hash = "#/h/\(encodePathSegment(safeHost))/notes/\(encodedVault)?date=today"
+                } else {
+                    hash = "#/notes/\(encodedVault)?date=today"
+                }
+                return ResolvedRoute(hashRoute: hash, action: .openDailyNote)
+            }
+            let hash = safeHost.map { "#/h/\(encodePathSegment($0))" } ?? "#/"
+            return ResolvedRoute(hashRoute: hash, action: .openDailyNote)
         }
     }
 
@@ -124,6 +145,10 @@ public enum DeepLinkRouter {
             return resolve(action: .nativeCapture, context: context, hostID: hostID)
         case "ink", "ink-notebook", "notebook":
             return resolve(action: .openInkNotebook, context: context, hostID: hostID)
+        case "voice", "voice-assist":
+            return resolve(action: .voiceAssist, context: context, hostID: hostID)
+        case "daily-note", "daily":
+            return resolve(action: .openDailyNote, context: context, hostID: hostID)
         default:
             break
         }

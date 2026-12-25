@@ -74,6 +74,9 @@ public final class AppLockManager: ObservableObject {
 
     private func syncRuntimeTracker() {
         AppLockRuntimeTracker.shared.update(isEnabled: isEnabled, isLocked: isLocked)
+        let paths = AppGroupContainerResolver.resolve().paths
+        let sharedStore = SharedAppLockStateStore(paths: paths)
+        try? sharedStore.save(SharedAppLockState(isEnabled: isEnabled, isLocked: isLocked))
     }
 
     /// Queries `LAContext` once and caches the result so SwiftUI `body` passes

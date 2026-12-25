@@ -137,7 +137,10 @@ public struct RootShellView: View {
                                     await SharedContainerCoordinator.shared.syncSessionCookie(for: loaded)
                                     await SharedContainerCoordinator.shared.flushCaptureQueue(for: loaded)
                                     await SharedContainerCoordinator.shared.refreshCaptureHints(for: loaded)
-                                    await SharedContainerCoordinator.shared.refreshWidgetSummary(for: loaded)
+                                    await SharedContainerCoordinator.shared.refreshWidgetSummary(
+                                        for: loaded,
+                                        isLocked: appLock.isLocked
+                                    )
                                     await offlineNotesStore.flushStudySyncQueue(for: loaded, isLocked: appLock.isLocked)
                                 }
                             }
@@ -397,6 +400,7 @@ public struct RootShellView: View {
                 toastPresenter.dismiss()
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
+                SharedContainerCoordinator.shared.markWidgetLocked(for: activeProfile)
             } else {
                 didAttemptAutoUnlock = false
                 offlineNotesStore.handleUnlock(for: activeProfile)
@@ -405,6 +409,10 @@ public struct RootShellView: View {
                     consumeDeferredUnlockEventIfReady()
                     if let profile = activeProfile {
                         Task { @MainActor in
+                            await SharedContainerCoordinator.shared.refreshWidgetSummary(
+                                for: profile,
+                                isLocked: false
+                            )
                             await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
                         }
                     }
@@ -469,7 +477,10 @@ public struct RootShellView: View {
                 if let profile = activeProfile {
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
-                        await SharedContainerCoordinator.shared.refreshWidgetSummary(for: profile)
+                        await SharedContainerCoordinator.shared.refreshWidgetSummary(
+                            for: profile,
+                            isLocked: appLock.isLocked
+                        )
                     }
                 }
             case .inactive:
@@ -478,6 +489,9 @@ public struct RootShellView: View {
                 KeepAwakeManager.shared.setBackgrounded(false)
                 KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
+                if let pendingLaunchURL = SharedContainerCoordinator.shared.pendingLaunchStore.consumeIfFresh() {
+                    handleDeepLink(pendingLaunchURL)
+                }
                 if appLock.isLocked && !didAttemptAutoUnlock {
                     didAttemptAutoUnlock = true
                     Task { await appLock.unlock() }
@@ -491,7 +505,10 @@ public struct RootShellView: View {
                     Task { @MainActor in
                         await SharedContainerCoordinator.shared.syncSessionCookie(for: profile)
                         await SharedContainerCoordinator.shared.flushCaptureQueue(for: profile)
-                        await SharedContainerCoordinator.shared.refreshWidgetSummary(for: profile)
+                        await SharedContainerCoordinator.shared.refreshWidgetSummary(
+                            for: profile,
+                            isLocked: appLock.isLocked
+                        )
                         await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: appLock.isLocked)
                     }
                 }
@@ -1009,10 +1026,21 @@ public struct RootShellView: View {
     }
 
     private func deepLinkContext(for profile: ServerProfile) -> DeepLinkContext {
-        DeepLinkContext(
+        let hostID = lastRouteStore.lastHostID(for: profile.id)
+        let hints = SharedContainerCoordinator.shared.hintsStore.load(forProfileID: profile.id)
+        let vaultsForHost = hints?.vaults(forHostID: profile.kind == .hub ? hostID : nil) ?? []
+        let defaultVaultID: String?
+        if let lastVault = hints?.lastVaultID,
+           vaultsForHost.isEmpty || vaultsForHost.contains(where: { $0.id == lastVault }) {
+            defaultVaultID = lastVault
+        } else {
+            defaultVaultID = vaultsForHost.first?.id
+        }
+        return DeepLinkContext(
             serverKind: profile.kind,
-            defaultHostID: lastRouteStore.lastHostID(for: profile.id),
-            lastInkBreakoutHash: lastRouteStore.lastInkBreakoutHash(for: profile.id)
+            defaultHostID: hostID,
+            lastInkBreakoutHash: lastRouteStore.lastInkBreakoutHash(for: profile.id),
+            defaultVaultID: defaultVaultID
         )
     }
 
