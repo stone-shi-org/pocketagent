@@ -42,6 +42,7 @@ public struct AppLockState: Equatable, Sendable {
 public enum DeferredUnlockEvent: Equatable, Sendable {
     case deepLink(PocketAgentDeepLink)
     case userActivity(WindowLaunchRequest)
+    case spotlightActivity(SpotlightActivityTarget)
 }
 
 /// Bounded (capacity 1, latest-wins) holder for `DeferredUnlockEvent`s.
@@ -65,7 +66,7 @@ public struct DeferredUnlockBuffer: Equatable, Sendable {
         switch event {
         case .deepLink(let link):
             action = AppLockPolicy.evaluate(deepLink: link, isLocked: isLocked)
-        case .userActivity:
+        case .userActivity, .spotlightActivity:
             action = AppLockPolicy.evaluate(.userActivity, isLocked: isLocked)
         }
         switch action {
@@ -151,9 +152,12 @@ public enum AppLockPolicy {
     ///
     /// Exhaustive over `BridgeMessage` (no `default:`) so adding a new message
     /// requires an explicit classification. Messages that open UI or start
-    /// capture are denied while locked; non-UI state/lifecycle updates and "off"
-    /// messages pass through because the app locks on background and the web
-    /// client does not resend one-shot transitions.
+    /// capture are denied while locked; `.showApprovalBanner` and
+    /// `.syncSpotlightItems` are deferred in memory until unlock (never shown
+    /// or indexed while locked, and cleared on logout/disable/server switch);
+    /// non-UI state/lifecycle updates and "off" messages pass through because
+    /// the app locks on background and the web client does not resend one-shot
+    /// transitions.
     public static func evaluate(
         bridgeMessage: BridgeMessage,
         isLocked: Bool
@@ -164,14 +168,25 @@ public enum AppLockPolicy {
             return active ? .deny : .allow
         case .setTerminalFocused(let focused):
             return focused ? .deny : .allow
+        case .setSwipeBackEnabled(let enabled):
+            return enabled ? .deny : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,
-             .endLiveActivity:
+             .endLiveActivity,
+             .setThemeSurface,
+             .syncNavState,
+             .dismissApprovalBanner,
+             .syncVoiceState:
             return .allow
+        case .showApprovalBanner,
+             .syncSpotlightItems:
+            return .deferUntilUnlocked
         case .openWindow,
              .openServerSwitcher,
-             .openNativeInkSheet:
+             .openNativeInkSheet,
+             .openDocumentScanner,
+             .haptic:
             return .deny
         }
     }
@@ -181,6 +196,70 @@ public enum AppLockPolicy {
         isLocked: Bool
     ) -> Bool {
         evaluate(bridgeMessage: bridgeMessage, isLocked: isLocked) == .allow
+    }
+
+    /// Gating rule for interactive native chrome UI actions (dock taps, approval
+    /// banner Open/Allow/Deny, Voice HUD buttons, Live Status Pill tap).
+    ///
+    /// Every interactive chrome action — especially approval Allow/Deny — is
+    /// strictly denied while App Lock is active (never deferred, never auto-executed).
+    public static func evaluate(
+        chromeAction: NativeChromeActionKind,
+        isLocked: Bool
+    ) -> AppLockAction {
+        guard isLocked else { return .allow }
+        switch chromeAction {
+        case .dockTab,
+             .quickCapture,
+             .approvalOpen,
+             .approvalAllow,
+             .approvalDeny,
+             .voiceToggleMute,
+             .voiceMute,
+             .voiceUnmute,
+             .voiceStop,
+             .statusPillOpenAgents:
+            return .deny
+        }
+    }
+
+    public static func allows(
+        chromeAction: NativeChromeActionKind,
+        isLocked: Bool
+    ) -> Bool {
+        evaluate(chromeAction: chromeAction, isLocked: isLocked) == .allow
+    }
+
+    /// Resolves hardware AirPods / Lock Screen `MPRemoteCommandCenter` controls
+    /// while a voice lease is held.
+    ///
+    /// - Without an active voice lease, every command is refused (`nil`).
+    /// - When App Lock is not active (`isLocked == false`), all four commands work
+    ///   so AirPods stem squeeze / Lock Screen buttons control voice hands-free
+    ///   while the iOS screen is locked in a pocket.
+    /// - While App Lock IS active (`isLocked == true`), only silencing/stopping
+    ///   (`stop`, `pause`, or `togglePlayPause` when currently unmuted) is allowed;
+    ///   unmuting (`play` or `togglePlayPause` when muted) is strictly denied.
+    public static func resolveRemoteVoiceCommand(
+        _ command: NativeRemoteMediaCommand,
+        isLocked: Bool,
+        isMuted: Bool,
+        hasActiveAudioLease: Bool
+    ) -> NativeChromeActionKind? {
+        guard hasActiveAudioLease else { return nil }
+        switch command {
+        case .stop:
+            return .voiceStop
+        case .pause:
+            return .voiceMute
+        case .play:
+            return isLocked ? nil : .voiceUnmute
+        case .togglePlayPause:
+            if !isLocked {
+                return .voiceToggleMute
+            }
+            return isMuted ? nil : .voiceMute
+        }
     }
 
     /// Both enabling and disabling App Lock require device-owner authentication

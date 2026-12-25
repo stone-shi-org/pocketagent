@@ -78,9 +78,29 @@ export class LiveListenController {
   private chunks: Float32Array[] = [];
   private speechStartedAtMs = 0;
   private ownsContext = false;
+  private muted = false;
 
   constructor(private readonly opts: LiveListenOptions) {
     this.endpointer = new SpeechEndpointer({ ...DEFAULT_VAD_OPTIONS, ...opts.vad });
+  }
+
+  get isMuted(): boolean {
+    return this.muted;
+  }
+
+  setMuted(muted: boolean): void {
+    const next = Boolean(muted);
+    if (this.muted === next) return;
+    this.muted = next;
+    if (next) {
+      const wasSpeaking = this.endpointer.isSpeaking();
+      this.chunks = [];
+      this.endpointer.reset();
+      this.opts.onLevel?.(0);
+      if (wasSpeaking) {
+        this.opts.onSpeechDiscarded?.();
+      }
+    }
   }
 
   static isSupported(): boolean {
@@ -182,6 +202,9 @@ export class LiveListenController {
   }
 
   private onFrame(frame: Float32Array): void {
+    if (this.muted) {
+      return;
+    }
     const energy = rms(frame);
     this.opts.onLevel?.(energy);
 

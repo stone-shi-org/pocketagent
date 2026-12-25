@@ -18,6 +18,10 @@ import {
   setCachedNoteDictationCleanupMode,
   subscribeNoteDictationCleanupModeChanged,
 } from '../agent/prompt-autocomplete.js';
+import {
+  registerNativeVoiceSession,
+  type NativeVoiceRegistration,
+} from '../agent/native-chrome.js';
 import type { ApiClient } from '../api/client.js';
 import type { HostEndpoint } from '../api/host.js';
 import { unlockAudioContext } from '../audio/audio-context.js';
@@ -138,6 +142,8 @@ export function resolveReadModeDictationAnchor(
 
 export interface NoteDictationControllerLike {
   readonly mode: ResolvedNoteDictationConfig['mode'];
+  readonly isMuted?: boolean;
+  setMuted?: (muted: boolean) => void;
   start(): Promise<void>;
   stop(): Promise<void>;
 }
@@ -257,6 +263,7 @@ export function resolveSessionCleanupPolicy(ctx: {
  */
 export class NoteDictationSessionManager {
   private controller: NoteDictationControllerLike | null = null;
+  private nativeVoiceHud: NativeVoiceRegistration | null = null;
   private voiceOwner: VoiceOwnerHandle | null = null;
   private sessionSeq = 0;
   private postStopCleanupSeq = 0;
@@ -771,6 +778,7 @@ export class NoteDictationSessionManager {
       onLevel: (nextLevel) => {
         if (!isCurrentSession()) return;
         this.updateUi({ level: nextLevel });
+        this.nativeVoiceHud?.reportLevel(nextLevel);
       },
       onWarning: (message) => {
         if (!isCurrentSession()) return;
@@ -784,6 +792,8 @@ export class NoteDictationSessionManager {
         if (this.controller === controller) {
           this.controller = null;
         }
+        this.nativeVoiceHud?.unregister();
+        this.nativeVoiceHud = null;
         const latest = this.opts.getContext();
         if (latest.notePath === startedNotePath) {
           latest.getEditor()?.stopDictation();
@@ -802,6 +812,13 @@ export class NoteDictationSessionManager {
       ? this.opts.createController(controllerOpts)
       : new NoteDictationController(controllerOpts);
     this.controller = controller;
+    this.nativeVoiceHud?.unregister();
+    this.nativeVoiceHud = registerNativeVoiceSession({
+      mode: 'dictation',
+      getMuted: () => Boolean(controller.isMuted),
+      setMuted: (muted) => controller.setMuted?.(muted),
+      stop: () => this.stop(),
+    });
 
     try {
       await controller.start();
@@ -809,6 +826,8 @@ export class NoteDictationSessionManager {
       if (this.controller === controller) {
         this.controller = null;
       }
+      this.nativeVoiceHud?.unregister();
+      this.nativeVoiceHud = null;
       this.cleanupController.cancel();
       this.opts.getContext().getEditor()?.stopDictation();
       if (this.voiceOwner === ownerHandle) {

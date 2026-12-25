@@ -215,6 +215,7 @@ targets:
       - path: Tests/PocketAgentCoreTests
     dependencies:
       - target: PocketAgentCore
+      - target: PocketAgentUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shifamily.pocketagent.tests

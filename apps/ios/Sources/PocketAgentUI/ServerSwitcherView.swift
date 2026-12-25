@@ -9,6 +9,7 @@ public struct ServerSwitcherView: View {
     @ObservedObject public var store: ServerStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
+    @ObservedObject private var spotlightManager = SpotlightIndexManager.shared
     public let currentURL: URL?
     public let onReload: () -> Void
     public let onAddServer: () -> Void
@@ -16,6 +17,8 @@ public struct ServerSwitcherView: View {
     public let onDismiss: () -> Void
 
     @State private var copiedURL = false
+    @State private var isClearingWebCache = false
+    @State private var webCacheCleared = false
     @State private var editMode: EditMode = .inactive
 
     public init(
@@ -69,6 +72,25 @@ public struct ServerSwitcherView: View {
                         .disabled(urlToCopy == nil)
                         .accessibilityIdentifier("switcher.copyURLButton")
 
+                        Button {
+                            clearWebCache()
+                        } label: {
+                            HStack {
+                                Label(
+                                    webCacheCleared ? "Web Cache Cleared" : "Clear Web Cache",
+                                    systemImage: webCacheCleared ? "checkmark" : "trash"
+                                )
+                                .foregroundStyle(webCacheCleared ? PocketTheme.ok : PocketTheme.text)
+                                Spacer()
+                                if isClearingWebCache {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(appLock.isLocked || isClearingWebCache)
+                        .accessibilityIdentifier("switcher.clearWebCacheButton")
+
                         if let urlToCopy {
                             Text(urlToCopy)
                                 .font(.caption.monospaced())
@@ -87,13 +109,25 @@ public struct ServerSwitcherView: View {
                         store.move(fromOffsets: source, toOffset: destination)
                     }
                     .onDelete { offsets in
+                        var removedProfiles: [ServerProfile] = []
                         for index in offsets where store.profiles.indices.contains(index) {
                             let removed = store.profiles[index]
+                            removedProfiles.append(removed)
                             RemotePushManager.shared.unregister(from: removed)
                             LiveActivityManager.shared.handleServerDeleted(removed)
                             sharedCoordinator.handleServerDeleted(removed)
+                            spotlightManager.handleServerDeleted(removed)
                         }
                         store.delete(atOffsets: offsets)
+                        let remaining = store.profiles
+                        for removed in removedProfiles {
+                            Task {
+                                await WebCacheManager.shared.evictCache(
+                                    for: removed,
+                                    remainingProfiles: remaining
+                                )
+                            }
+                        }
                         if store.activeProfile == nil {
                             onDismiss()
                         }
@@ -157,6 +191,29 @@ public struct ServerSwitcherView: View {
                             .accessibilityIdentifier("switcher.discardFailedCapturesButton")
                         }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { spotlightManager.isEnabled },
+                        set: { newValue in
+                            spotlightManager.setEnabled(
+                                newValue,
+                                profiles: store.profiles,
+                                isLocked: appLock.isLocked
+                            )
+                        }
+                    )) {
+                        Label("Index Titles in Spotlight", systemImage: "magnifyingglass")
+                            .foregroundStyle(PocketTheme.text)
+                    }
+                    .tint(PocketTheme.accent)
+                    .disabled(appLock.isLocked || !SpotlightIndexManager.isSupportedOnCurrentDevice)
+                    .accessibilityIdentifier("switcher.spotlightToggle")
+                } header: {
+                    Text("Spotlight Search")
+                } footer: {
+                    Text("On-device only (never synced to iCloud). Indexes only saved server names, recent note titles, and project/workspace names — never note bodies, transcripts, prompts, or secrets. Turning this off wipes all indexed items immediately.")
                 }
 
                 Section {
@@ -283,7 +340,15 @@ public struct ServerSwitcherView: View {
                 RemotePushManager.shared.unregister(from: profile)
                 LiveActivityManager.shared.handleServerDeleted(profile)
                 sharedCoordinator.handleServerDeleted(profile)
+                spotlightManager.handleServerDeleted(profile)
                 store.delete(id: profile.id)
+                let remaining = store.profiles
+                Task {
+                    await WebCacheManager.shared.evictCache(
+                        for: profile,
+                        remainingProfiles: remaining
+                    )
+                }
                 if store.activeProfile == nil {
                     onDismiss()
                 }
@@ -307,6 +372,18 @@ public struct ServerSwitcherView: View {
         Task {
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             copiedURL = false
+        }
+    }
+
+    private func clearWebCache() {
+        guard !appLock.isLocked, !isClearingWebCache else { return }
+        isClearingWebCache = true
+        Task {
+            await WebCacheManager.shared.clearAllWebCache()
+            isClearingWebCache = false
+            webCacheCleared = true
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            webCacheCleared = false
         }
     }
 }

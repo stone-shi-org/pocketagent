@@ -12,6 +12,7 @@ struct PocketAgentApp: App {
     @StateObject private var appLock = AppLockManager()
 
     init() {
+        WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
     }
 
@@ -25,6 +26,9 @@ struct PocketAgentApp: App {
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .handlesExternalEvents(matching: ["*"])
+        .commands {
+            PocketAgentMenuCommands(appLock: appLock)
+        }
     }
 }
 #endif

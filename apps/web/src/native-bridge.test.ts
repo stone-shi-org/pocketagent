@@ -1,20 +1,30 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_SPOTLIGHT_PAYLOAD_BYTES,
+  NATIVE_CHROME_ACTION_EVENT,
   NATIVE_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_NAVIGATE_EVENT,
+  NATIVE_SCAN_RESULT_EVENT,
+  NATIVE_SPOTLIGHT_RESYNC_EVENT,
   consumePendingNotesQuickCapture,
   getNativeBridge,
+  hasUnpairedSurrogate,
   installNativeBridgeHandlers,
   isNativeApp,
   nativeBridge,
   resetNativeBridgePendingState,
   resolveNativeTerminalSequence,
   subscribeNotesQuickCapture,
+  truncateSafeUnicode,
+  utf8ByteLength,
   type NativeCapabilities,
+  type NativeChromeActionDetail,
+  type NativeDocumentScanResult,
+  type NativeHapticStyle,
   type NativeInkSheetResult,
   type PocketAgentNativeBridge,
 } from './native-bridge.js';
@@ -61,6 +71,10 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       audioSession: true,
       pencilKit: false,
       liveActivities: false,
+      documentScanner: false,
+      spotlight: false,
+      haptics: false,
+      nativeChrome: false,
       ...caps,
     },
     setAudioActive,
@@ -104,12 +118,18 @@ describe('native-bridge (PA-335)', () => {
       audioSession: false,
       pencilKit: false,
       liveActivities: false,
+      documentScanner: false,
+      spotlight: false,
+      haptics: false,
+      nativeChrome: false,
     });
     expect(() => nativeBridge.setAudioActive(true)).not.toThrow();
     expect(() => nativeBridge.notify({ title: 'T', body: 'B', url: '/#/s/1' })).not.toThrow();
     expect(nativeBridge.openWindow('#/breakout/ink/v1')).toBe(false);
     expect(() => nativeBridge.setTerminalFocused(true)).not.toThrow();
     expect(() => nativeBridge.openServerSwitcher()).not.toThrow();
+    expect(() => nativeBridge.haptic('light')).not.toThrow();
+    expect(() => nativeBridge.setSwipeBackEnabled(true)).not.toThrow();
     expect(() => installNativeBridgeHandlers()()).not.toThrow();
   });
 
@@ -123,14 +143,18 @@ describe('native-bridge (PA-335)', () => {
     expect(nativeBridge.openWindow('#/breakout/notes/v1')).toBe(false);
     nativeBridge.setTerminalFocused(true);
     nativeBridge.openServerSwitcher();
+    nativeBridge.haptic('medium');
+    nativeBridge.setSwipeBackEnabled(true);
 
     const unsubKey = nativeBridge.onNativeKey(() => {});
     const unsubNav = nativeBridge.onNavigate(() => {});
+    const unsubSpotlightResync = nativeBridge.onSpotlightResync(() => {});
     const unsubAll = installNativeBridgeHandlers();
     expect(addSpy).not.toHaveBeenCalled();
 
     unsubKey();
     unsubNav();
+    unsubSpotlightResync();
     unsubAll();
   });
 
@@ -476,5 +500,935 @@ describe('native-bridge (PA-335)', () => {
     nativeBridge.endLiveActivity({ activityKind: 'ci', targetId: 'watch-1', phase: 'passed' });
     expect(syncSpy).toHaveBeenCalledTimes(1);
     expect(endSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps openDocumentScanner a strict no-op in regular browsers and forwards when supported (PA-349)', async () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'jpeg', maxPages: 4 })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    const scanSpy = vi.fn();
+    const withoutCap = makeMockBridge({ documentScanner: false });
+    withoutCap.bridge.openDocumentScanner = scanSpy;
+    win.__pocketAgentNative = withoutCap.bridge;
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+    });
+    expect(scanSpy).not.toHaveBeenCalled();
+
+    const donePDF: NativeDocumentScanResult = {
+      requestId: 'scan_1',
+      status: 'done',
+      outputFormat: 'pdf',
+      mimeType: 'application/pdf',
+      pdfBase64: 'JVBERi0xLjQK',
+      byteLength: 9,
+      pageCount: 2,
+      scannedPageCount: 2,
+      truncated: false,
+      createdAt: '2026-12-25T00:00:00.000Z',
+    };
+    const withCap = makeMockBridge({ documentScanner: true });
+    withCap.bridge.openDocumentScanner = vi.fn().mockResolvedValue(donePDF);
+    win.__pocketAgentNative = withCap.bridge;
+    await expect(
+      nativeBridge.openDocumentScanner({ requestId: 'scan_1', outputFormat: 'pdf', maxPages: 8 }),
+    ).resolves.toEqual(donePDF);
+    expect(withCap.bridge.openDocumentScanner).toHaveBeenCalledWith({
+      requestId: 'scan_1',
+      outputFormat: 'pdf',
+      maxPages: 8,
+    });
+
+    withCap.bridge.openDocumentScanner = vi.fn().mockRejectedValue(new Error('camera error'));
+    await expect(nativeBridge.openDocumentScanner({ outputFormat: 'pdf' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'failed',
+    });
+  });
+
+  it('keeps syncSpotlightItems a strict no-op in regular browsers and strips extra fields when enabled (PA-349)', () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    expect(() =>
+      nativeBridge.syncSpotlightItems({
+        serverId: 'srv-1',
+        items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+      }),
+    ).not.toThrow();
+
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+
+    const syncSpy = vi.fn();
+    const disabled = makeMockBridge({ spotlight: false });
+    disabled.bridge.syncSpotlightItems = syncSpy;
+    win.__pocketAgentNative = disabled.bridge;
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [{ id: 'n1', kind: 'note', title: 'Plan', route: '#/notes/v1/Plan.md' }],
+    });
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    const enabled = makeMockBridge({ spotlight: true });
+    enabled.bridge.syncSpotlightItems = syncSpy;
+    win.__pocketAgentNative = enabled.bridge;
+    const itemWithForbiddenBody = {
+      id: 'n1',
+      kind: 'note' as const,
+      title: 'Architecture\nNotes',
+      route: '#/notes/v1/Architecture.md',
+      body: 'NEVER INDEX THIS',
+      secret: 'pah_secret',
+    };
+    const badItems = [
+      {
+        id: 'n-bearer',
+        kind: 'note' as const,
+        title: 'Bearer auth design',
+        route: '#/notes/v1/Bearer.md',
+      },
+      {
+        id: 'n-long',
+        kind: 'note' as const,
+        title: 'Long Route',
+        route: `#/notes/v1/${'%E4%B8%AD'.repeat(58)}.md`,
+      },
+      {
+        id: 'n-query',
+        kind: 'note' as const,
+        title: 'Secret Query',
+        route: '#/notes/v1/a.md?token=abc',
+      },
+    ];
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-1',
+      items: [itemWithForbiddenBody, ...badItems],
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(syncSpy).toHaveBeenCalledWith({
+      serverId: 'srv-1',
+      items: [
+        {
+          id: 'n1',
+          kind: 'note',
+          title: 'Architecture Notes',
+          route: '#/notes/v1/Architecture.md',
+        },
+      ],
+    });
+
+    // onSpotlightResync forwards native resync events only when spotlight capability is true.
+    const onResync = vi.fn();
+    const unsubResync = nativeBridge.onSpotlightResync(onResync);
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_SPOTLIGHT_RESYNC_EVENT, { detail: { reason: 'enabled' } }),
+    );
+    expect(onResync).toHaveBeenCalledTimes(1);
+    expect(onResync.mock.calls[0]![0]).toEqual({ reason: 'enabled' });
+    unsubResync();
+  });
+
+  it('installs BridgeScript.js openDocumentScanner and syncSpotlightItems with lazy cleanup and field stripping (PA-349)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-alpha',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        pencilKit: false,
+        liveActivities: false,
+        documentScanner: true,
+        spotlight: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.documentScanner).toBe(true);
+    expect(installed.capabilities.spotlight).toBe(true);
+    expect(installed.serverId).toBe('srv-alpha');
+
+    const pendingScan = installed.openDocumentScanner!({
+      requestId: 'scan_req_1',
+      outputFormat: 'pdf',
+      maxPages: 6,
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(posted[0]).toEqual({
+      type: 'openDocumentScanner',
+      requestId: 'scan_req_1',
+      outputFormat: 'pdf',
+      maxPages: 6,
+    });
+
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_SCAN_RESULT_EVENT, {
+        detail: {
+          requestId: 'scan_req_1',
+          status: 'done',
+          outputFormat: 'pdf',
+          mimeType: 'application/pdf',
+          pdfBase64: 'JVBERi0xLjQK',
+          byteLength: 9,
+          pageCount: 1,
+          createdAt: '2026-12-25T00:00:00.000Z',
+        },
+      }),
+    );
+    await expect(pendingScan).resolves.toMatchObject({
+      requestId: 'scan_req_1',
+      status: 'done',
+      outputFormat: 'pdf',
+    });
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+
+    installed.syncSpotlightItems!({
+      serverId: '',
+      items: [
+        {
+          id: 'note-1',
+          kind: 'note',
+          title: 'Daily\nLog',
+          route: '#/notes/v1/Daily.md',
+          body: 'should be stripped',
+        } as unknown as { id: string; kind: 'note'; title: string; route: string },
+        {
+          id: 'note-bearer',
+          kind: 'note',
+          title: 'Bearer auth design',
+          route: '#/notes/v1/Bearer.md',
+        },
+        {
+          id: 'note-oversized',
+          kind: 'note',
+          title: 'Too Long',
+          route: `#/notes/v1/${'%E4%B8%AD'.repeat(58)}.md`,
+        },
+      ],
+    });
+    expect(posted[1]).toEqual({
+      type: 'syncSpotlightItems',
+      serverId: 'srv-alpha',
+      items: [
+        {
+          id: 'note-1',
+          kind: 'note',
+          title: 'Daily Log',
+          route: '#/notes/v1/Daily.md',
+        },
+      ],
+    });
+
+    // BridgeScript.js also trims oversized batches under the 64 KB bridge byte cap.
+    const largeItems = Array.from({ length: 100 }, (_, idx) => ({
+      id: `note:${String(idx).padStart(32, '0')}`,
+      kind: 'note' as const,
+      title: `Long Entry ${idx} ${'x'.repeat(90)}`,
+      route: `#/notes/v1/${'b'.repeat(480)}-${idx}.md`,
+    }));
+    installed.syncSpotlightItems!({
+      serverId: 'srv-alpha',
+      items: largeItems,
+    });
+    const postedLarge = posted[2] as { type: string; serverId: string; items: unknown[] };
+    expect(postedLarge.items.length).toBeLessThan(100);
+    expect(postedLarge.items.length).toBeGreaterThan(50);
+    expect(utf8ByteLength(JSON.stringify(postedLarge))).toBeLessThanOrEqual(
+      MAX_SPOTLIGHT_PAYLOAD_BYTES,
+    );
+  });
+
+  it('truncates Spotlight titles by code point without splitting emoji or CJK Extension B surrogate pairs (PA-349 Round 2)', () => {
+    const LONE_SURROGATE_JSON_RE =
+      /\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}/;
+
+    const emojiBoundaryTitle = `${'a'.repeat(119)}😀 notes`;
+    const cjkExtBBoundaryTitle = `${'a'.repeat(119)}𠀀 notes`;
+    const unpairedInputTitle = 'Safe\uD83DTitle\uDE00';
+
+    expect(truncateSafeUnicode(emojiBoundaryTitle, 120)).toBe(`${'a'.repeat(119)}😀`);
+    expect(truncateSafeUnicode(cjkExtBBoundaryTitle, 120)).toBe(`${'a'.repeat(119)}𠀀`);
+    expect(truncateSafeUnicode(unpairedInputTitle, 120)).toBe('SafeTitle');
+
+    // 1) Web wrapper (`nativeBridge.syncSpotlightItems`)
+    const syncSpy = vi.fn();
+    const { bridge } = makeMockBridge({ spotlight: true });
+    bridge.syncSpotlightItems = syncSpy;
+    const { win } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.syncSpotlightItems({
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: emojiBoundaryTitle, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: cjkExtBBoundaryTitle, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: unpairedInputTitle, route: '#/notes/v1/Lone.md' },
+        { id: 'note-bad-route', kind: 'note', title: 'Bad Route', route: '#/notes/v1/bad\uD83D.md' },
+      ],
+    });
+
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    const forwarded = syncSpy.mock.calls[0]![0] as {
+      serverId: string;
+      items: Array<{ id: string; kind: string; title: string; route: string }>;
+    };
+    expect(forwarded.items).toEqual([
+      { id: 'note-emoji', kind: 'note', title: `${'a'.repeat(119)}😀`, route: '#/notes/v1/Emoji.md' },
+      { id: 'note-cjk', kind: 'note', title: `${'a'.repeat(119)}𠀀`, route: '#/notes/v1/Cjk.md' },
+      { id: 'note-lone', kind: 'note', title: 'SafeTitle', route: '#/notes/v1/Lone.md' },
+    ]);
+    const webSerialized = JSON.stringify(forwarded);
+    expect(hasUnpairedSurrogate(webSerialized)).toBe(false);
+    expect(webSerialized).not.toMatch(LONE_SURROGATE_JSON_RE);
+
+    // 2) Injected `BridgeScript.js` (`window.__pocketAgentNative.syncSpotlightItems` & `openNativeInkSheet`)
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const rawPosted: string[] = [];
+    const { win: rawWin } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(rawWin, {
+      top: rawWin,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => rawPosted.push(raw),
+          },
+        },
+      },
+    });
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-unicode',
+      capabilities: { spotlight: true, pencilKit: true },
+    });
+
+    sandboxWin.__pocketAgentNative!.syncSpotlightItems!({
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: emojiBoundaryTitle, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: cjkExtBBoundaryTitle, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: unpairedInputTitle, route: '#/notes/v1/Lone.md' },
+        { id: 'note-bad-route', kind: 'note', title: 'Bad Route', route: '#/notes/v1/bad\uD83D.md' },
+      ],
+    });
+    expect(rawPosted).toHaveLength(1);
+    const rawSpotlightJSON = rawPosted[0]!;
+    expect(hasUnpairedSurrogate(rawSpotlightJSON)).toBe(false);
+    expect(rawSpotlightJSON).not.toMatch(LONE_SURROGATE_JSON_RE);
+    expect(JSON.parse(rawSpotlightJSON)).toEqual({
+      type: 'syncSpotlightItems',
+      serverId: 'srv-unicode',
+      items: [
+        { id: 'note-emoji', kind: 'note', title: `${'a'.repeat(119)}😀`, route: '#/notes/v1/Emoji.md' },
+        { id: 'note-cjk', kind: 'note', title: `${'a'.repeat(119)}𠀀`, route: '#/notes/v1/Cjk.md' },
+        { id: 'note-lone', kind: 'note', title: 'SafeTitle', route: '#/notes/v1/Lone.md' },
+      ],
+    });
+
+    // Ink sheet title truncation at 160 code points also avoids splitting surrogate pairs.
+    void sandboxWin.__pocketAgentNative!.openNativeInkSheet!({
+      requestId: 'ink_emoji_1',
+      title: `${'b'.repeat(159)}😀 tail`,
+    });
+    const rawInkJSON = rawPosted[1]!;
+    expect(hasUnpairedSurrogate(rawInkJSON)).toBe(false);
+    expect(rawInkJSON).not.toMatch(LONE_SURROGATE_JSON_RE);
+    expect(JSON.parse(rawInkJSON).title).toBe(`${'b'.repeat(159)}😀`);
+  });
+
+  it('forwards haptic styles and setSwipeBackEnabled only when native bridge supports them (PA-347)', () => {
+    const hapticSpy = vi.fn();
+    const swipeSpy = vi.fn();
+    const { bridge: disabled } = makeMockBridge({ haptics: false });
+    disabled.haptic = hapticSpy;
+    disabled.setSwipeBackEnabled = swipeSpy;
+    const { win } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    // haptics capability false -> suppressed
+    nativeBridge.haptic('light');
+    expect(hapticSpy).not.toHaveBeenCalled();
+
+    // setSwipeBackEnabled still forwards booleans cleanly when bridge is present
+    nativeBridge.setSwipeBackEnabled(true);
+    nativeBridge.setSwipeBackEnabled(false);
+    expect(swipeSpy).toHaveBeenNthCalledWith(1, true);
+    expect(swipeSpy).toHaveBeenNthCalledWith(2, false);
+
+    // haptics capability true -> all 7 closed-enum styles pass through; invalid values ignored
+    const { bridge: enabled } = makeMockBridge({ haptics: true });
+    enabled.haptic = hapticSpy;
+    enabled.setSwipeBackEnabled = swipeSpy;
+    win.__pocketAgentNative = enabled;
+
+    const allStyles: NativeHapticStyle[] = [
+      'light',
+      'medium',
+      'heavy',
+      'selection',
+      'success',
+      'warning',
+      'error',
+    ];
+    for (const style of allStyles) {
+      nativeBridge.haptic(style);
+    }
+    expect(hapticSpy.mock.calls.map((c) => c[0])).toEqual(allStyles);
+
+    hapticSpy.mockClear();
+    nativeBridge.haptic('invalid-style' as NativeHapticStyle);
+    nativeBridge.haptic('LIGHT' as NativeHapticStyle);
+    expect(hapticSpy).not.toHaveBeenCalled();
+  });
+
+  it('installs BridgeScript.js html.ios-native tagging strictly on allowed main-frame origin and wires haptics/swipe-back (PA-347)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+
+    function runBridgeScript(opts: {
+      platform: 'ios' | 'ipados';
+      origin: string;
+      allowedOrigin: string;
+      isSubframe?: boolean;
+      haptics?: boolean;
+    }) {
+      const posted: unknown[] = [];
+      const classes = new Set<string>();
+      const fakeDoc = {
+        documentElement: {
+          classList: {
+            add: (...names: string[]) => {
+              for (const n of names) classes.add(n);
+            },
+            contains: (n: string) => classes.has(n),
+          },
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      const { win } = createFakeWindow(undefined);
+      win.location.origin = opts.origin;
+      const sandboxWin = Object.assign(win, {
+        top: opts.isSubframe ? {} : win,
+        webkit: {
+          messageHandlers: {
+            pocketAgentNative: {
+              postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+            },
+          },
+        },
+      });
+      const config = {
+        platform: opts.platform,
+        appVersion: '0.1.0',
+        allowedOrigin: opts.allowedOrigin,
+        capabilities: {
+          localNotify: true,
+          apns: false,
+          multiWindow: opts.platform === 'ipados',
+          audioSession: true,
+          pencilKit: false,
+          liveActivities: false,
+          documentScanner: false,
+          spotlight: false,
+          haptics: opts.haptics ?? true,
+        },
+      };
+      const runner = new Function('window', 'document', '__PA_BRIDGE_CONFIG__', scriptSource);
+      runner(sandboxWin, fakeDoc, config);
+      return { sandboxWin, classes, posted };
+    }
+
+    // 1) iPhone on allowed origin -> `ios-native` only (not `ios-native-ipad`), haptics & swipe-back work.
+    const iphone = runBridgeScript({
+      platform: 'ios',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(iphone.classes.has('ios-native')).toBe(true);
+    expect(iphone.classes.has('ios-native-ipad')).toBe(false);
+    expect(iphone.sandboxWin.__pocketAgentNative?.capabilities.haptics).toBe(true);
+    iphone.sandboxWin.__pocketAgentNative?.haptic?.('medium');
+    iphone.sandboxWin.__pocketAgentNative?.haptic?.('unknown' as NativeHapticStyle);
+    iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(true);
+    iphone.sandboxWin.__pocketAgentNative?.setSwipeBackEnabled?.(false);
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'terminal',
+      backgroundHex: '#0B0E13',
+    });
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'light',
+      backgroundHex: '#ffffff',
+    });
+    // Invalid surfaces / hex formats are ignored silently in BridgeScript.js.
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'terminal',
+      backgroundHex: '#fff',
+    });
+    iphone.sandboxWin.__pocketAgentNative?.setThemeSurface?.({
+      surface: 'neon' as 'light',
+      backgroundHex: '#0b0e13',
+    });
+    expect(iphone.posted).toEqual([
+      { type: 'haptic', style: 'medium' },
+      { type: 'setSwipeBackEnabled', enabled: true },
+      { type: 'setSwipeBackEnabled', enabled: false },
+      { type: 'setThemeSurface', surface: 'terminal', backgroundHex: '#0b0e13' },
+      { type: 'setThemeSurface', surface: 'light', backgroundHex: '#ffffff' },
+    ]);
+
+    // 2) iPad on allowed origin -> both `ios-native` and `ios-native-ipad`.
+    const ipad = runBridgeScript({
+      platform: 'ipados',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(ipad.classes.has('ios-native')).toBe(true);
+    expect(ipad.classes.has('ios-native-ipad')).toBe(true);
+
+    // 3) Off-origin document (e.g. SSO redirect) -> NEVER tags `ios-native` or installs bridge.
+    const offOrigin = runBridgeScript({
+      platform: 'ipados',
+      origin: 'https://sso.other.example',
+      allowedOrigin: 'https://hub.example.com',
+    });
+    expect(offOrigin.classes.size).toBe(0);
+    expect(offOrigin.sandboxWin.__pocketAgentNative).toBeUndefined();
+
+    // 4) Subframe even on allowed origin -> NEVER tags `ios-native` or installs bridge.
+    const subframe = runBridgeScript({
+      platform: 'ios',
+      origin: 'https://hub.example.com',
+      allowedOrigin: 'https://hub.example.com',
+      isSubframe: true,
+    });
+    expect(subframe.classes.size).toBe(0);
+    expect(subframe.sandboxWin.__pocketAgentNative).toBeUndefined();
+  });
+
+  it('never adds html.ios-native anywhere in apps/web source files and preserves non-nested pinned glass rules (PA-347)', () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        const st = statSync(full);
+        if (st.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(ts|tsx|js|jsx|html)$/.test(entry) && !/\.test\./.test(entry)) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const webSources = [
+      ...walk(srcRoot),
+      resolve(srcRoot, '../index.html'),
+    ];
+    for (const filePath of webSources) {
+      const content = readFileSync(filePath, 'utf8');
+      // Only reading `classList.contains('ios-native')` is allowed; web code must
+      // never add or toggle `ios-native` / `ios-native-ipad` onto the document.
+      expect(content, filePath).not.toMatch(/classList\.(?:add|toggle|replace)\([^)]*['"]ios-native/);
+      expect(content, filePath).not.toMatch(/class=["'][^"']*ios-native/);
+    }
+
+    // Verify `styles.css` respects single-panel non-nested backdrop-filter and accessibility media queries.
+    const css = readFileSync(resolve(srcRoot, 'styles.css'), 'utf8');
+    expect(css).toContain('html.ios-native .promptbar');
+    expect(css).toContain('html.ios-native .transcript-glass-panel');
+    expect(css).toContain('html.ios-native .turn-header.pinned.docked');
+    expect(css).toContain('@media (prefers-reduced-transparency: reduce)');
+    expect(css).toContain('@media (prefers-reduced-motion: reduce)');
+    const dockedRule = /html\.ios-native\s+\.turn-header\.pinned\.docked\s*\{([^}]*)\}/.exec(css);
+    expect(dockedRule?.[1]).toBeTruthy();
+    expect(dockedRule![1]).toContain('backdrop-filter: none');
+    expect(dockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--ios-glass-blur\))/);
+  });
+
+  it('forwards setThemeSurface only with valid surfaces & #RRGGBB hex and stays a strict no-op in regular browsers (PA-346)', () => {
+    // No native bridge installed -> strict no-op without throwing.
+    (globalThis as unknown as { window: unknown }).window = undefined;
+    expect(() =>
+      nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0b0e13' }),
+    ).not.toThrow();
+
+    const surfaceSpy = vi.fn();
+    const { bridge } = makeMockBridge();
+    bridge.setThemeSurface = surfaceSpy;
+    const { win } = createFakeWindow(bridge);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0B0E13' });
+    nativeBridge.setThemeSurface({ surface: 'light', backgroundHex: '#FFFFFF' });
+    nativeBridge.setThemeSurface({ surface: 'dark', backgroundHex: '#12161f' });
+    expect(surfaceSpy.mock.calls).toEqual([
+      [{ surface: 'terminal', backgroundHex: '#0b0e13' }],
+      [{ surface: 'light', backgroundHex: '#ffffff' }],
+      [{ surface: 'dark', backgroundHex: '#12161f' }],
+    ]);
+
+    surfaceSpy.mockClear();
+    // Invalid surface or hex values are dropped before hitting the native bridge.
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#fff' });
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: '#0b0e13ff' });
+    nativeBridge.setThemeSurface({ surface: 'terminal', backgroundHex: 'rgb(0,0,0)' });
+    nativeBridge.setThemeSurface({ surface: 'invalid' as 'light', backgroundHex: '#ffffff' });
+    expect(surfaceSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps PA-348 native chrome sync helpers and onNativeChromeAction strict no-ops in regular browsers', () => {
+    // Node / SSR (window undefined)
+    (globalThis as unknown as { window: unknown }).window = undefined;
+    expect(() =>
+      nativeBridge.syncNavState({
+        routeKind: 'home',
+        isHub: true,
+        activeTab: 'home',
+        pendingApprovals: 1,
+        runningAgents: 2,
+        showDock: true,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      nativeBridge.showApprovalBanner({
+        approvalId: 'ap-1',
+        sessionId: 'sess-1',
+        agentKind: 'coding',
+        url: '#/s/sess-1',
+      }),
+    ).not.toThrow();
+    expect(() => nativeBridge.dismissApprovalBanner({ approvalId: 'ap-1' })).not.toThrow();
+    expect(() =>
+      nativeBridge.syncVoiceState({
+        active: true,
+        mode: 'gemini-live',
+        muted: false,
+        level: 0.4,
+      }),
+    ).not.toThrow();
+
+    // Regular browser (window present, __pocketAgentNative undefined): zero listeners attached
+    const { win, addSpy } = createFakeWindow(undefined);
+    (globalThis as unknown as { window: unknown }).window = win;
+    const listener = vi.fn();
+    const unsub = nativeBridge.onNativeChromeAction(listener);
+    expect(addSpy).not.toHaveBeenCalled();
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'dock-tab', tab: 'agents' },
+      }),
+    );
+    expect(listener).not.toHaveBeenCalled();
+    unsub();
+  });
+
+  it('forwards validated PA-348 chrome sync payloads, strips extra fields, and dispatches pocketagent:native-chrome-action', () => {
+    const syncNavState = vi.fn();
+    const showApprovalBanner = vi.fn();
+    const dismissApprovalBanner = vi.fn();
+    const syncVoiceState = vi.fn();
+
+    // Capability disabled -> suppressed
+    const { bridge: disabled } = makeMockBridge({ nativeChrome: false });
+    disabled.syncNavState = syncNavState;
+    disabled.showApprovalBanner = showApprovalBanner;
+    disabled.dismissApprovalBanner = dismissApprovalBanner;
+    disabled.syncVoiceState = syncVoiceState;
+    const { win } = createFakeWindow(disabled);
+    (globalThis as unknown as { window: unknown }).window = win;
+
+    nativeBridge.syncNavState({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 1,
+      runningAgents: 1,
+      showDock: true,
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-1',
+      sessionId: 'sess-1',
+      agentKind: 'coding',
+      url: '#/s/sess-1',
+    });
+    nativeBridge.dismissApprovalBanner({ approvalId: 'ap-1' });
+    nativeBridge.syncVoiceState({ active: true, mode: 'gemini-live', muted: false, level: 0.5 });
+    expect(syncNavState).not.toHaveBeenCalled();
+    expect(showApprovalBanner).not.toHaveBeenCalled();
+    expect(dismissApprovalBanner).not.toHaveBeenCalled();
+    expect(syncVoiceState).not.toHaveBeenCalled();
+
+    // Capability enabled -> validates enums, clamps counts/levels, strips extra fields
+    const { bridge: enabled } = makeMockBridge({ nativeChrome: true });
+    enabled.syncNavState = syncNavState;
+    enabled.showApprovalBanner = showApprovalBanner;
+    enabled.dismissApprovalBanner = dismissApprovalBanner;
+    enabled.syncVoiceState = syncVoiceState;
+    win.__pocketAgentNative = enabled;
+
+    nativeBridge.syncNavState({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 1500,
+      runningAgents: -4,
+      showDock: true,
+      extraSecret: 'must-strip',
+    } as unknown as Parameters<typeof nativeBridge.syncNavState>[0]);
+    expect(syncNavState).toHaveBeenCalledWith({
+      routeKind: 'home',
+      isHub: true,
+      activeTab: 'home',
+      pendingApprovals: 999,
+      runningAgents: 0,
+      showDock: true,
+    });
+
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-42',
+      sessionId: 'sess-9',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '/#/h/dev01/s/sess-9',
+      command: 'rm -rf /',
+      diff: 'secret',
+    } as unknown as Parameters<typeof nativeBridge.showApprovalBanner>[0]);
+    expect(showApprovalBanner).toHaveBeenCalledWith({
+      approvalId: 'ap-42',
+      sessionId: 'sess-9',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-9',
+    });
+
+    // Rejects unsafe URLs or invalid IDs/enums
+    showApprovalBanner.mockClear();
+    nativeBridge.showApprovalBanner({
+      approvalId: 'ap-bad',
+      sessionId: 'sess-9',
+      agentKind: 'coding',
+      url: 'javascript:alert(1)',
+    });
+    nativeBridge.showApprovalBanner({
+      approvalId: 'bad id',
+      sessionId: 'sess-9',
+      agentKind: 'coding',
+      url: '#/s/sess-9',
+    });
+    expect(showApprovalBanner).not.toHaveBeenCalled();
+
+    nativeBridge.dismissApprovalBanner({ approvalId: 'ap-42' });
+    expect(dismissApprovalBanner).toHaveBeenCalledWith({ approvalId: 'ap-42' });
+
+    nativeBridge.syncVoiceState({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 2.5,
+    });
+    expect(syncVoiceState).toHaveBeenCalledWith({
+      active: true,
+      mode: 'gemini-live',
+      muted: false,
+      level: 1,
+    });
+
+    // Rejects active: true with missing mode
+    syncVoiceState.mockClear();
+    nativeBridge.syncVoiceState({ active: true, mode: null, muted: false, level: 0.2 });
+    expect(syncVoiceState).not.toHaveBeenCalled();
+
+    // Dispatches valid pocketagent:native-chrome-action events and ignores unknown actions
+    const received: NativeChromeActionDetail[] = [];
+    const unsub = nativeBridge.onNativeChromeAction((detail) => received.push(detail));
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'dock-tab', tab: 'notes', source: 'dock' },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: {
+          action: 'approval-allow',
+          approvalId: 'ap-42',
+          sessionId: 'sess-9',
+          agentKind: 'coding',
+          source: 'approval-banner',
+        },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'voice-toggle-mute', source: 'remote-command' },
+      }),
+    );
+    win.dispatchEvent(
+      new CustomEvent(NATIVE_CHROME_ACTION_EVENT, {
+        detail: { action: 'exec-shell', command: 'id' },
+      }),
+    );
+    unsub();
+
+    expect(received).toEqual([
+      { action: 'dock-tab', tab: 'notes', source: 'dock' },
+      {
+        action: 'approval-allow',
+        approvalId: 'ap-42',
+        sessionId: 'sess-9',
+        agentKind: 'coding',
+        source: 'approval-banner',
+      },
+      { action: 'voice-toggle-mute', source: 'remote-command' },
+    ]);
+  });
+
+  it('installs BridgeScript.js PA-348 chrome bridge methods and preserves html.ios-native dock inset CSS', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: unknown[] = [];
+    const { win } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw)),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        haptics: true,
+        nativeChrome: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.nativeChrome).toBe(true);
+
+    installed.syncNavState!({
+      routeKind: 'agents',
+      isHub: true,
+      activeTab: 'agents',
+      pendingApprovals: 3,
+      runningAgents: 2,
+      showDock: true,
+    });
+    installed.showApprovalBanner!({
+      approvalId: 'ap-1',
+      sessionId: 'sess-1',
+      hostId: 'dev01',
+      agentKind: 'coding',
+      url: '#/h/dev01/s/sess-1',
+    });
+    installed.dismissApprovalBanner!({ approvalId: 'ap-1' });
+    installed.syncVoiceState!({
+      active: true,
+      mode: 'dictation',
+      muted: true,
+      level: 0.25,
+    });
+
+    expect(posted).toEqual([
+      {
+        type: 'syncNavState',
+        routeKind: 'agents',
+        isHub: true,
+        pendingApprovals: 3,
+        runningAgents: 2,
+        showDock: true,
+        activeTab: 'agents',
+      },
+      {
+        type: 'showApprovalBanner',
+        approvalId: 'ap-1',
+        sessionId: 'sess-1',
+        agentKind: 'coding',
+        url: '#/h/dev01/s/sess-1',
+        hostId: 'dev01',
+      },
+      {
+        type: 'dismissApprovalBanner',
+        approvalId: 'ap-1',
+      },
+      {
+        type: 'syncVoiceState',
+        active: true,
+        mode: 'dictation',
+        muted: true,
+        level: 0.25,
+      },
+    ]);
+
+    const css = readFileSync(resolve(here, 'styles.css'), 'utf8');
+    expect(css).toContain("html.ios-native[data-native-dock='visible']");
+    expect(css).toContain('--ios-native-dock-inset');
   });
 });

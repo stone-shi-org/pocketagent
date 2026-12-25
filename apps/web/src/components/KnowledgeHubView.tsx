@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   formatLocalIsoDate,
   normalizeVaultKnowledgeConfig,
@@ -673,7 +674,10 @@ export function KnowledgeHubView({
                 data-testid={`knowledge-tab-${tab.id}`}
                 aria-selected={activeTab === tab.id}
                 className={`knowledge-hub-tab${activeTab === tab.id ? ' active' : ''}`}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  if (activeTab !== tab.id) nativeBridge.haptic('selection');
+                  setActiveTab(tab.id);
+                }}
               >
                 <span>{tab.label}</span>
                 {tab.badge !== null && <span className="knowledge-hub-tab-badge">{tab.badge}</span>}

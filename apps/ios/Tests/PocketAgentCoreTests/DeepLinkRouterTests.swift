@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(CoreSpotlight)
+import CoreSpotlight
+#endif
 @testable import PocketAgentCore
 
 final class DeepLinkRouterTests: XCTestCase {
@@ -323,5 +326,101 @@ final class DeepLinkRouterTests: XCTestCase {
         XCTAssertEqual(FilenameSanitizer.sanitize(""), "download")
         XCTAssertEqual(FilenameSanitizer.sanitize(nil), "download")
         XCTAssertEqual(FilenameSanitizer.sanitize("report\u{0000}.pdf"), "report.pdf")
+    }
+
+    func testSpotlightActivityRoutingAndAppLockDeferral() throws {
+        #if canImport(CoreSpotlight)
+        // Confirm Foundation-only constants stay bit-for-bit aligned with CoreSpotlight SDK constants.
+        XCTAssertEqual(SpotlightConstants.searchableItemActionType, CSSearchableItemActionType)
+        XCTAssertEqual(SpotlightConstants.searchableItemActivityIdentifierKey, CSSearchableItemActivityIdentifier)
+        #endif
+
+        let serverID = UUID().uuidString.lowercased()
+        let opaqueNoteID = "note:9f86d081884c7d659a2feaa0c55ad015"
+        XCTAssertTrue(SpotlightRequestValidator.isValidItemID(opaqueNoteID))
+        let noteItem = SpotlightItem(
+            id: opaqueNoteID,
+            kind: .note,
+            title: "Plan",
+            route: "#/h/dev01/notes/v1/Plan.md"
+        )
+        let uniqueID = SpotlightDomain.uniqueIdentifier(serverID: serverID, item: noteItem)
+
+        let activity = NSUserActivity(activityType: SpotlightConstants.searchableItemActionType)
+        activity.userInfo = [SpotlightConstants.searchableItemActivityIdentifierKey: uniqueID]
+
+        let hubCtx = DeepLinkContext(serverKind: .hub)
+        let resolved = try XCTUnwrap(DeepLinkRouter.resolveSpotlightActivity(activity, context: hubCtx))
+        XCTAssertEqual(resolved.serverID, serverID)
+        XCTAssertEqual(resolved.kind, .note)
+        XCTAssertEqual(resolved.itemID, opaqueNoteID)
+        XCTAssertEqual(
+            resolved.resolvedRoute,
+            ResolvedRoute(hashRoute: "#/h/dev01/notes/v1/Plan.md", prefersNewWindowOnIPad: false)
+        )
+
+        // Breakout ink note from Spotlight requests new window on iPad.
+        let inkItem = SpotlightItem(
+            id: "ink:v1:Sketch.ink.md",
+            kind: .note,
+            title: "Sketch",
+            route: "#/ink-breakout/v1/Sketch.ink.md"
+        )
+        let inkID = SpotlightDomain.uniqueIdentifier(serverID: serverID, item: inkItem)
+        let inkResolved = try XCTUnwrap(
+            DeepLinkRouter.resolveSpotlightActivity(
+                activityType: SpotlightConstants.searchableItemActionType,
+                userInfo: [SpotlightConstants.searchableItemActivityIdentifierKey: inkID],
+                context: DeepLinkContext(serverKind: .standalone)
+            )
+        )
+        XCTAssertEqual(
+            inkResolved.resolvedRoute,
+            ResolvedRoute(hashRoute: "#/breakout/ink/v1/Sketch.ink.md", prefersNewWindowOnIPad: true)
+        )
+
+        // Deferred execution while locked -> drained and resolved after unlock.
+        var deferred = DeferredUnlockBuffer()
+        let parsedTarget = try XCTUnwrap(DeepLinkRouter.parseSpotlightActivity(activity))
+        XCTAssertEqual(
+            deferred.enqueue(.spotlightActivity(parsedTarget), isLocked: true),
+            .deferUntilUnlocked
+        )
+        XCTAssertNil(deferred.takeIfUnlocked(isLocked: true))
+        let drained = try XCTUnwrap(deferred.takeIfUnlocked(isLocked: false))
+        guard case .spotlightActivity(let unlockedTarget) = drained else {
+            return XCTFail("Expected deferred spotlightActivity")
+        }
+        let postUnlock = try XCTUnwrap(DeepLinkRouter.resolve(spotlightTarget: unlockedTarget, context: hubCtx))
+        XCTAssertEqual(postUnlock.resolvedRoute.hashRoute, "#/h/dev01/notes/v1/Plan.md")
+
+        // Rejects wrong activity types, missing identifiers, and unsafe/sensitive Spotlight routes.
+        XCTAssertNil(DeepLinkRouter.resolveSpotlightActivity(
+            activityType: NSUserActivityTypeBrowsingWeb,
+            userInfo: [SpotlightConstants.searchableItemActivityIdentifierKey: uniqueID],
+            context: hubCtx
+        ))
+        XCTAssertNil(DeepLinkRouter.resolveSpotlightActivity(
+            activityType: SpotlightConstants.searchableItemActionType,
+            userInfo: [:],
+            context: hubCtx
+        ))
+        let hostileIdentifiers = [
+            "https://evil.example.com/",
+            "pocketagent://spotlight?server=../bad&route=%23%2F",
+            "pocketagent://spotlight?server=\(serverID)&route=javascript%3Aalert(1)",
+            "pocketagent://spotlight?server=\(serverID)&route=%23%2F..%2Fetc%2Fpasswd",
+            "pocketagent://spotlight?server=\(serverID)&route=%23%2Fnotes%2Fv1%3Ftoken%3Dsecret",
+        ]
+        for hostile in hostileIdentifiers {
+            XCTAssertNil(
+                DeepLinkRouter.resolveSpotlightActivity(
+                    activityType: SpotlightConstants.searchableItemActionType,
+                    userInfo: [SpotlightConstants.searchableItemActivityIdentifierKey: hostile],
+                    context: hubCtx
+                ),
+                "Expected nil for hostile Spotlight identifier \(hostile)"
+            )
+        }
     }
 }

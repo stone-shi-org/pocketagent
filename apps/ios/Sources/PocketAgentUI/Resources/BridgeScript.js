@@ -13,6 +13,33 @@
     return;
   }
 
+  const resolvedPlatform = config.platform === 'ipados' ? 'ipados' : 'ios';
+
+  // PA-347: Tag the root element on the allowed main-frame origin at document start
+  // so `html.ios-native` frosted-glass and View Transition styles never touch regular browsers.
+  function applyNativeRootClasses() {
+    try {
+      if (typeof document === 'undefined' || !document) return false;
+      const root = document.documentElement;
+      if (!root || !root.classList || typeof root.classList.add !== 'function') return false;
+      root.classList.add('ios-native');
+      if (resolvedPlatform === 'ipados') {
+        root.classList.add('ios-native-ipad');
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!applyNativeRootClasses() && typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    const onReady = function () {
+      applyNativeRootClasses();
+      document.removeEventListener('DOMContentLoaded', onReady);
+    };
+    document.addEventListener('DOMContentLoaded', onReady);
+  }
+
   function post(payload) {
     try {
       const webkit = window.webkit;
@@ -27,8 +54,11 @@
   }
 
   const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+  const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
   const pendingInkRequests = new Map();
+  const pendingScanRequests = new Map();
   let inkRequestSeq = 0;
+  let scanRequestSeq = 0;
 
   function handleNativeInkResult(event) {
     const detail = event && event.detail;
@@ -42,10 +72,166 @@
     resolver(detail);
   }
 
+  function handleNativeScanResult(event) {
+    const detail = event && event.detail;
+    if (!detail || typeof detail !== 'object' || typeof detail.requestId !== 'string') return;
+    const resolver = pendingScanRequests.get(detail.requestId);
+    if (!resolver) return;
+    pendingScanRequests.delete(detail.requestId);
+    if (pendingScanRequests.size === 0) {
+      window.removeEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+    }
+    resolver(detail);
+  }
+
   function nextInkRequestId() {
     inkRequestSeq += 1;
     const rand = Math.random().toString(36).slice(2, 10);
     return 'ink_' + Date.now().toString(36) + '_' + inkRequestSeq + '_' + rand;
+  }
+
+  function nextScanRequestId() {
+    scanRequestSeq += 1;
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'scan_' + Date.now().toString(36) + '_' + scanRequestSeq + '_' + rand;
+  }
+
+  const HAPTIC_STYLES = new Set([
+    'light',
+    'medium',
+    'heavy',
+    'selection',
+    'success',
+    'warning',
+    'error',
+  ]);
+  const THEME_SURFACES = new Set(['light', 'dark', 'terminal']);
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  const NAV_ROUTE_KINDS = new Set([
+    'home',
+    'agents',
+    'notes',
+    'hub',
+    'chat',
+    'terminal',
+    'notes-breakout',
+    'ink-breakout',
+    'other',
+  ]);
+  const DOCK_TABS = new Set(['home', 'agents', 'notes', 'hub']);
+  const APPROVAL_AGENT_KINDS = new Set(['coding', 'pocket']);
+  const VOICE_MODES = new Set(['gemini-live', 'live-listen', 'dictation', 'ptt']);
+  const OPAQUE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+  const SPOTLIGHT_ITEM_ID_RE = /^[A-Za-z0-9_.:/-]{1,128}$/;
+  const SPOTLIGHT_MAX_PAYLOAD_BYTES = 64 * 1024;
+  const SPOTLIGHT_CREDENTIAL_PREFIXES = ['pah_', 'pam_', 'pan_', 'phm_', 'pax_', 'pab_', 'pad_'];
+  const SPOTLIGHT_SENSITIVE_QUERY_PARAMS = new Set([
+    'token',
+    'secret',
+    'password',
+    'passwd',
+    'apikey',
+    'api_key',
+    'auth',
+    'authorization',
+    'cookie',
+    'session',
+    'sid',
+  ]);
+  const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  function utf8ByteLength(str) {
+    if (utf8Encoder) return utf8Encoder.encode(str).byteLength;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        bytes += 4;
+        i += 1;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
+  function looksLikeSpotlightSecret(text) {
+    const lower = text.toLowerCase();
+    if (lower.includes('-----begin ') || lower.includes('bearer ')) return true;
+    const tokens = text.split(/[\s=:"'()]+/);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const tLower = tok.toLowerCase();
+      for (let j = 0; j < SPOTLIGHT_CREDENTIAL_PREFIXES.length; j += 1) {
+        if (tLower.startsWith(SPOTLIGHT_CREDENTIAL_PREFIXES[j]) && tok.length >= 12) return true;
+      }
+      if ((tLower.startsWith('sk-') || tLower.startsWith('ghp_') || tLower.startsWith('xoxb-')) && tok.length >= 20) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasUnpairedSurrogate(str) {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+        } else {
+          return true;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function truncateSafeUnicode(str, maxCodePoints) {
+    if (maxCodePoints <= 0) return '';
+    let out = '';
+    let count = 0;
+    for (let i = 0; i < str.length && count < maxCodePoints; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += str[i] + str[i + 1];
+          i += 1;
+          count += 1;
+        }
+      } else if (code < 0xdc00 || code > 0xdfff) {
+        out += str[i];
+        count += 1;
+      }
+    }
+    return out;
+  }
+
+  function normalizeSafeSpotlightRoute(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || /[\x00-\x1f\x7f\\]/.test(trimmed) || hasUnpairedSurrogate(trimmed)) return null;
+    const route = trimmed.startsWith('/#') ? trimmed.slice(1) : trimmed;
+    if (!route.startsWith('#/') || route.startsWith('#//')) return null;
+    const qIdx = route.indexOf('?');
+    const pathPart = qIdx === -1 ? route.slice(1) : route.slice(1, qIdx);
+    const segs = pathPart.split('/');
+    for (let i = 0; i < segs.length; i += 1) {
+      if (segs[i] === '..') return null;
+    }
+    if (route.length > 512 || utf8ByteLength(route) > 512) return null;
+    if (qIdx !== -1) {
+      const pairs = route.slice(qIdx + 1).split('&');
+      for (let i = 0; i < pairs.length; i += 1) {
+        const eq = pairs[i].indexOf('=');
+        const name = (eq === -1 ? pairs[i] : pairs[i].slice(0, eq)).toLowerCase();
+        if (SPOTLIGHT_SENSITIVE_QUERY_PARAMS.has(name)) return null;
+      }
+    }
+    return route;
   }
 
   const rawCaps = config.capabilities && typeof config.capabilities === 'object' ? config.capabilities : {};
@@ -56,11 +242,21 @@
     audioSession: Boolean(rawCaps.audioSession),
     pencilKit: Boolean(rawCaps.pencilKit),
     liveActivities: Boolean(rawCaps.liveActivities),
+    documentScanner: Boolean(rawCaps.documentScanner),
+    spotlight: Boolean(rawCaps.spotlight),
+    haptics: Boolean(rawCaps.haptics),
+    nativeChrome: Boolean(rawCaps.nativeChrome),
   });
 
+  const configuredServerId =
+    typeof config.serverId === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(config.serverId)
+      ? config.serverId
+      : null;
+
   const bridge = Object.freeze({
-    platform: config.platform === 'ipados' ? 'ipados' : 'ios',
+    platform: resolvedPlatform,
     appVersion: typeof config.appVersion === 'string' ? config.appVersion : '0.1.0',
+    serverId: configuredServerId,
     capabilities,
     setAudioActive: function setAudioActive(active) {
       post({ type: 'setAudioActive', active: Boolean(active) });
@@ -158,9 +354,12 @@
         includeVectorStrokes: opts.includeVectorStrokes !== false,
       };
       if (typeof opts.title === 'string') {
-        const cleanTitle = opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        const cleanTitle = truncateSafeUnicode(
+          opts.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+          160
+        ).trim();
         if (cleanTitle.length > 0) {
-          payload.title = cleanTitle.slice(0, 160);
+          payload.title = cleanTitle;
         }
       }
       if (typeof opts.scale === 'number' && Number.isFinite(opts.scale) && opts.scale > 0) {
@@ -199,6 +398,231 @@
           }
           resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
         }
+      });
+    },
+    openDocumentScanner: function openDocumentScanner(options) {
+      if (!capabilities.documentScanner) {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) {
+          return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+        }
+      } catch {
+        return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const requestId =
+        typeof opts.requestId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(opts.requestId)
+          ? opts.requestId
+          : nextScanRequestId();
+      const outputFormat = opts.outputFormat === 'jpeg' ? 'jpeg' : 'pdf';
+      const payload = {
+        type: 'openDocumentScanner',
+        requestId,
+        outputFormat,
+      };
+      if (
+        typeof opts.maxPages === 'number' &&
+        Number.isInteger(opts.maxPages) &&
+        opts.maxPages >= 1 &&
+        opts.maxPages <= 20
+      ) {
+        payload.maxPages = opts.maxPages;
+      }
+
+      return new Promise(function (resolve) {
+        if (pendingScanRequests.size === 0) {
+          window.addEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+        }
+        pendingScanRequests.set(requestId, resolve);
+        if (!post(payload)) {
+          pendingScanRequests.delete(requestId);
+          if (pendingScanRequests.size === 0) {
+            window.removeEventListener(NATIVE_SCAN_RESULT_EVENT, handleNativeScanResult);
+          }
+          resolve({ requestId, status: 'cancelled', reason: 'unavailable' });
+        }
+      });
+    },
+    syncSpotlightItems: function syncSpotlightItems(input) {
+      if (!capabilities.spotlight || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const rawServerId =
+        typeof input.serverId === 'string' && input.serverId.trim().length > 0
+          ? input.serverId.trim()
+          : configuredServerId;
+      if (!rawServerId || !/^[A-Za-z0-9_.-]{1,128}$/.test(rawServerId) || rawServerId.includes('..')) return;
+      if (!Array.isArray(input.items)) return;
+
+      const baseBytes = utf8ByteLength(
+        JSON.stringify({ type: 'syncSpotlightItems', serverId: rawServerId, items: [] })
+      );
+      if (baseBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) return;
+
+      const safeItems = [];
+      const seenIds = new Set();
+      let usedBytes = baseBytes;
+
+      for (let i = 0; i < input.items.length && safeItems.length < 100; i += 1) {
+        const entry = input.items[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const kind = entry.kind;
+        const rawTitle = typeof entry.title === 'string' ? entry.title : '';
+        const rawRoute = typeof entry.route === 'string' ? entry.route : '';
+        if (!id || !SPOTLIGHT_ITEM_ID_RE.test(id) || id.includes('..')) continue;
+        if (kind !== 'server' && kind !== 'note' && kind !== 'project' && kind !== 'workspace') continue;
+        const collapsedTitle = rawTitle.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        if (!collapsedTitle || looksLikeSpotlightSecret(collapsedTitle)) continue;
+        const title = truncateSafeUnicode(collapsedTitle, 120).trim();
+        if (!title || looksLikeSpotlightSecret(title)) continue;
+        const route = normalizeSafeSpotlightRoute(rawRoute);
+        if (!route) continue;
+        if (seenIds.has(id)) continue;
+        const item = { id, kind, title, route };
+        const entryBytes = utf8ByteLength(JSON.stringify(item)) + (safeItems.length > 0 ? 1 : 0);
+        if (usedBytes + entryBytes > SPOTLIGHT_MAX_PAYLOAD_BYTES) break;
+        seenIds.add(id);
+        safeItems.push(item);
+        usedBytes += entryBytes;
+      }
+      post({
+        type: 'syncSpotlightItems',
+        serverId: rawServerId,
+        items: safeItems,
+      });
+    },
+    haptic: function haptic(style) {
+      if (!capabilities.haptics) return;
+      if (typeof style !== 'string' || !HAPTIC_STYLES.has(style)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({ type: 'haptic', style });
+    },
+    setSwipeBackEnabled: function setSwipeBackEnabled(enabled) {
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({ type: 'setSwipeBackEnabled', enabled: Boolean(enabled) });
+    },
+    setThemeSurface: function setThemeSurface(input) {
+      if (!input || typeof input !== 'object') return;
+      if (typeof input.surface !== 'string' || !THEME_SURFACES.has(input.surface)) return;
+      if (typeof input.backgroundHex !== 'string' || !HEX_COLOR_RE.test(input.backgroundHex)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      post({
+        type: 'setThemeSurface',
+        surface: input.surface,
+        backgroundHex: input.backgroundHex.toLowerCase(),
+      });
+    },
+    syncNavState: function syncNavState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      if (typeof input.routeKind !== 'string' || !NAV_ROUTE_KINDS.has(input.routeKind)) return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const pendingApprovals =
+        typeof input.pendingApprovals === 'number' && Number.isFinite(input.pendingApprovals)
+          ? Math.max(0, Math.min(999, Math.trunc(input.pendingApprovals)))
+          : 0;
+      const runningAgents =
+        typeof input.runningAgents === 'number' && Number.isFinite(input.runningAgents)
+          ? Math.max(0, Math.min(999, Math.trunc(input.runningAgents)))
+          : 0;
+      const payload = {
+        type: 'syncNavState',
+        routeKind: input.routeKind,
+        isHub: Boolean(input.isHub),
+        pendingApprovals,
+        runningAgents,
+        showDock: Boolean(input.showDock),
+      };
+      if (typeof input.activeTab === 'string' && DOCK_TABS.has(input.activeTab)) {
+        payload.activeTab = input.activeTab;
+      } else {
+        payload.activeTab = null;
+      }
+      post(payload);
+    },
+    showApprovalBanner: function showApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+      const url = typeof input.url === 'string' ? input.url.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId) || !OPAQUE_ID_RE.test(sessionId)) return;
+      if (typeof input.agentKind !== 'string' || !APPROVAL_AGENT_KINDS.has(input.agentKind)) return;
+      if (!url || url.length > 512) return;
+      const payload = {
+        type: 'showApprovalBanner',
+        approvalId,
+        sessionId,
+        agentKind: input.agentKind,
+        url,
+      };
+      if (typeof input.hostId === 'string') {
+        const trimmedHost = input.hostId.trim();
+        if (trimmedHost.length > 0) {
+          if (!OPAQUE_ID_RE.test(trimmedHost)) return;
+          payload.hostId = trimmedHost;
+        }
+      }
+      post(payload);
+    },
+    dismissApprovalBanner: function dismissApprovalBanner(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const approvalId = typeof input.approvalId === 'string' ? input.approvalId.trim() : '';
+      if (!OPAQUE_ID_RE.test(approvalId)) return;
+      post({
+        type: 'dismissApprovalBanner',
+        approvalId,
+      });
+    },
+    syncVoiceState: function syncVoiceState(input) {
+      if (!capabilities.nativeChrome || !input || typeof input !== 'object') return;
+      try {
+        if (window !== window.top || window.location.origin !== config.allowedOrigin) return;
+      } catch {
+        return;
+      }
+      const active = Boolean(input.active);
+      const rawMode = typeof input.mode === 'string' && VOICE_MODES.has(input.mode) ? input.mode : null;
+      if (active && !rawMode) return;
+      const rawLevel =
+        typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0;
+      const level = Math.max(0, Math.min(1, rawLevel));
+      post({
+        type: 'syncVoiceState',
+        active,
+        mode: rawMode,
+        muted: Boolean(input.muted),
+        level,
       });
     },
   });

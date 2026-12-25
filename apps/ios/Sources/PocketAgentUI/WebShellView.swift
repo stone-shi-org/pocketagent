@@ -11,12 +11,16 @@ import SwiftUI
 /// `window.visualViewport` cleanly to match `useVisualViewportBox` and
 /// `MobileKeyBar` without double-shrinking the view frame.
 public struct WebShellView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let profile: ServerProfile
     public let initialURL: URL?
     @ObservedObject public var shellState: WebShellState
+    public let chromeStore: NativeChromeStore?
     public let reloadToken: Int
     public let flushCookiesToken: Int
     public let navigationCommand: WebNavigationCommand?
+    public let hardwareKeyCommand: WebHardwareKeyCommand?
+    public let chromeActionCommand: WebChromeActionCommand?
     public let isLocked: Bool
     public let isLockedProvider: () -> Bool
     public var onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -28,9 +32,12 @@ public struct WebShellView: View {
         profile: ServerProfile,
         initialURL: URL? = nil,
         shellState: WebShellState,
+        chromeStore: NativeChromeStore? = nil,
         reloadToken: Int,
         flushCookiesToken: Int,
         navigationCommand: WebNavigationCommand? = nil,
+        hardwareKeyCommand: WebHardwareKeyCommand? = nil,
+        chromeActionCommand: WebChromeActionCommand? = nil,
         isLocked: Bool = false,
         isLockedProvider: @escaping () -> Bool = { false },
         onDidFinishLoad: ((UUID, Date) -> Void)? = nil,
@@ -41,9 +48,12 @@ public struct WebShellView: View {
         self.profile = profile
         self.initialURL = initialURL
         self.shellState = shellState
+        self.chromeStore = chromeStore
         self.reloadToken = reloadToken
         self.flushCookiesToken = flushCookiesToken
         self.navigationCommand = navigationCommand
+        self.hardwareKeyCommand = hardwareKeyCommand
+        self.chromeActionCommand = chromeActionCommand
         self.isLocked = isLocked
         self.isLockedProvider = isLockedProvider
         self.onDidFinishLoad = onDidFinishLoad
@@ -52,22 +62,42 @@ public struct WebShellView: View {
         self.onRequestNewWindow = onRequestNewWindow
     }
 
+    private var shouldShowLaunchSkeleton: Bool {
+        !isLocked && shellState.loadError == nil && !shellState.hasFinishedInitialPaint
+    }
+
     public var body: some View {
-        WebViewRepresentable(
-            profile: profile,
-            initialURL: initialURL,
-            shellState: shellState,
-            reloadToken: reloadToken,
-            flushCookiesToken: flushCookiesToken,
-            navigationCommand: navigationCommand,
-            isLocked: isLocked,
-            isLockedProvider: isLockedProvider,
-            onDidFinishLoad: onDidFinishLoad,
-            onOpenServerSwitcher: onOpenServerSwitcher,
-            onOpenWindow: onOpenWindow,
-            onRequestNewWindow: onRequestNewWindow
-        )
-        .ignoresSafeArea(.keyboard)
+        ZStack {
+            WebViewRepresentable(
+                profile: profile,
+                initialURL: initialURL,
+                shellState: shellState,
+                chromeStore: chromeStore,
+                reloadToken: reloadToken,
+                flushCookiesToken: flushCookiesToken,
+                navigationCommand: navigationCommand,
+                hardwareKeyCommand: hardwareKeyCommand,
+                chromeActionCommand: chromeActionCommand,
+                isLocked: isLocked,
+                isLockedProvider: isLockedProvider,
+                onDidFinishLoad: onDidFinishLoad,
+                onOpenServerSwitcher: onOpenServerSwitcher,
+                onOpenWindow: onOpenWindow,
+                onRequestNewWindow: onRequestNewWindow
+            )
+            .ignoresSafeArea(.keyboard)
+
+            if !isLocked && shellState.loadError == nil {
+                LaunchSkeletonView()
+                    .opacity(shouldShowLaunchSkeleton ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(!shouldShowLaunchSkeleton)
+                    .animation(
+                        reduceMotion ? nil : .easeOut(duration: 0.22),
+                        value: shouldShowLaunchSkeleton
+                    )
+            }
+        }
     }
 }
 
@@ -75,9 +105,12 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let profile: ServerProfile
     let initialURL: URL?
     let shellState: WebShellState
+    let chromeStore: NativeChromeStore?
     let reloadToken: Int
     let flushCookiesToken: Int
     let navigationCommand: WebNavigationCommand?
+    let hardwareKeyCommand: WebHardwareKeyCommand?
+    let chromeActionCommand: WebChromeActionCommand?
     let isLocked: Bool
     let isLockedProvider: () -> Bool
     let onDidFinishLoad: ((UUID, Date) -> Void)?
@@ -91,6 +124,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
         var lastReloadToken: Int
         var lastFlushCookiesToken: Int
         var lastNavigationCommandID: UUID?
+        var lastHardwareKeyCommandID: UUID?
+        var lastChromeActionCommandID: UUID?
         var lastIsLocked: Bool
 
         init(reloadToken: Int, flushCookiesToken: Int, isLocked: Bool) {
@@ -107,6 +142,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PocketWebViewController {
         let controller = PocketWebViewController(
             shellState: shellState,
+            chromeStore: chromeStore,
             isLockedProvider: isLockedProvider,
             onDidFinishLoad: onDidFinishLoad,
             onOpenServerSwitcher: onOpenServerSwitcher,
@@ -180,6 +216,20 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
                     actionOverride: command.actionOverride,
                     notificationTag: command.notificationTag
                 )
+            }
+        }
+        if let keyCommand = hardwareKeyCommand,
+           context.coordinator.lastHardwareKeyCommandID != keyCommand.id {
+            context.coordinator.lastHardwareKeyCommandID = keyCommand.id
+            Task { @MainActor in
+                uiViewController.performHardwareKeyAction(keyCommand.action)
+            }
+        }
+        if let chromeCommand = chromeActionCommand,
+           context.coordinator.lastChromeActionCommandID != chromeCommand.id {
+            context.coordinator.lastChromeActionCommandID = chromeCommand.id
+            Task { @MainActor in
+                uiViewController.dispatchChromeAction(chromeCommand.payload)
             }
         }
     }

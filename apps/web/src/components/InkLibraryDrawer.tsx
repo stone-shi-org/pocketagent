@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   isInkNotebookPath,
   stripInkNotebookExtension,
@@ -144,7 +145,10 @@ export function InkLibraryDrawer({
             aria-selected={!showAllFiles}
             className={`ink-library-scope-tab${!showAllFiles ? ' active' : ''}`}
             data-testid="ink-library-notebooks-toggle"
-            onClick={() => setShowAllFiles(false)}
+            onClick={() => {
+              if (showAllFiles) nativeBridge.haptic('selection');
+              setShowAllFiles(false);
+            }}
           >
             Notebooks
           </button>
@@ -154,7 +158,10 @@ export function InkLibraryDrawer({
             aria-selected={showAllFiles}
             className={`ink-library-scope-tab${showAllFiles ? ' active' : ''}`}
             data-testid="ink-library-all-files-toggle"
-            onClick={() => setShowAllFiles(true)}
+            onClick={() => {
+              if (!showAllFiles) nativeBridge.haptic('selection');
+              setShowAllFiles(true);
+            }}
           >
             All vault files
           </button>

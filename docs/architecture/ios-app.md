@@ -129,6 +129,97 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     normalized vector stroke JSON over `pocketagent:native-ink-result` after re-checking `OriginGuard`. Raw drawings stay
     strictly in memory and are never written to disk; **Cancel** leaves note state untouched. Real-iPad benchmark
     protocol and unfilled findings/go-no-go template live in `apps/ios/README.md`.
+- **VisionKit document scanner, on-device CoreSpotlight & iPad hold-`⌘` shortcut HUD (PA-349, `FreeDev` + `PaidRelease`):**
+  - `DocumentScanner.swift` (Core validation/sizing) + `DocumentScannerView.swift` (`#if canImport(VisionKit)`, zero
+    paid entitlements, reuses `NSCameraUsageDescription`) advertise `capabilities.documentScanner` and convert scanned
+    pages strictly in memory to bounded PDF or JPEG payloads (max 20 pages, 12 MiB raw bytes) returned over
+    `pocketagent:native-scan-result` after re-checking `OriginGuard`. Never writes raw scans to disk; Cancel leaves UI
+    untouched; denied (or dismissed cleanly) while App Lock is active. Wired into `NotesQuickCaptureSheet` and
+    `PromptBox`'s `AttachButton` picker (hidden / strict no-op in regular browsers).
+  - `SpotlightIndex.swift` (Core validation, domain codec, activity parser, in-memory `SpotlightSyncState`) +
+    `SpotlightIndexManager.swift` (`#if canImport(CoreSpotlight)`, strictly on-device, zero iCloud sync) are gated
+    behind the opt-in **Index Titles in Spotlight** toggle in `ServerSwitcherView` (off by default).
+    `syncSpotlightItems({ serverId, items })` (max 100 items, 64 KB UTF-8 JSON budget with web-side opaque SHA-256
+    item IDs and lowest-priority tail trimming) accepts **only** `{ id, kind, title, route }` for saved servers, recent
+    note titles, and project/workspace names under `com.shifamily.pocketagent.server.<serverId>`, rejecting payloads
+    with disallowed body/secret/transcript/prompt/terminal fields and skipping invalid/oversized/secret-like items
+    per-entry so one bad entry never discards valid siblings. When disabled or locked, native buffers only the latest
+    validated request per server strictly in memory (never persisted, never indexed while locked) and flushes it plus
+    dispatches `OriginGuard`-checked `pocketagent:native-spotlight-resync` once enabled and unlocked. Wipes the
+    server's domain, clears buffered syncs, and skips logged-out servers immediately on logout, server deletion, or
+    disabling the toggle. `CSSearchableItemActionType` activities route via `DeepLinkRouter` and defer in
+    `DeferredUnlockBuffer` while locked.
+  - `HardwareKeyCatalog.swift` (Core) + `HardwareKeyRouter.swift` + `PocketAgentMenuCommands.swift` (wired in
+    `PocketAgentApp.swift`) annotate every shortcut with a non-empty `discoverabilityTitle` and group them into native
+    *PocketAgent*, *Navigation* (`⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), *Session* (`Esc`, `Ctrl+C/D/Z/L/R`), and *Window* (`⌘N`,
+    iPad) menus for iPadOS's hold-`⌘` shortcut HUD and menu bar, all blocked while App Lock is active.
+- **Native haptics, `html.ios-native` frosted glass, View Transitions & smart swipe-back (PA-347, `FreeDev` + `PaidRelease`):**
+  - `HapticsManager.swift` (pre-prepared `UIImpactFeedbackGenerator` / `UISelectionFeedbackGenerator` /
+    `UINotificationFeedbackGenerator`) handles `haptic(style)` over a strict 7-value closed enum (`light`, `medium`,
+    `heavy`, `selection`, `success`, `warning`, `error`), advertised via `capabilities.haptics = true`, denied while
+    App Lock is active, and zero-overhead no-op in regular browsers.
+  - `BridgeScript.js` tags `document.documentElement` with `ios-native` (and `ios-native-ipad` on iPad) at
+    `.atDocumentStart` on the allowed main-frame origin only (never added inside `apps/web`). All frosted-glass rules
+    (`-webkit-backdrop-filter: blur(24px) saturate(200%)`, `0.5px` inner specular highlight, capsule geometry,
+    `prefers-reduced-transparency` and `prefers-reduced-motion`) live strictly under `html.ios-native` in
+    `apps/web/src/styles.css`, preserving the single-panel non-nested `backdrop-filter` invariant on
+    `.transcript-glass-panel` / `.turn-header.pinned.docked`.
+  - `apps/web/src/agent/ios-navigation.ts` + `useHashRoute.ts` wrap single-column top-level ↔ detail hash transitions
+    with direction-aware `document.startViewTransition` (`cubic-bezier(0.32, 0.72, 0, 1)`, 260 ms) under
+    `html.ios-native`, keeping internal tab switches, Notes tree selection, Ink drawing, and Terminal interactions
+    instantaneous. `PocketWebViewController` keeps `WKWebView.allowsBackForwardNavigationGestures = false` globally and
+    drives a left-edge `UIScreenEdgePanGestureRecognizer` (with native edge-chevron indicator and `light` threshold
+    haptic dispatching `pocketagent:navigate` `action: 'back'`) via `setSwipeBackEnabled(enabled)` — enabled on safe
+    detail routes (Chat, Agent detail, Settings, Providers, Cron/Webhook editor, Search), strictly disabled on Notes
+    vaults, Ink notebooks/breakouts, `xterm.js` terminals, `/code/`, home screens, and while App Lock is active.
+- **Immutable static asset caching, HTTP compression, persistent `URLCache`, asset prefetch & launch crossfade (PA-346, `FreeDev` + `PaidRelease`):**
+  - `packages/node-kit/src/static-caching.ts` shares the `@fastify/static` `setHeaders` policy (`cacheControl: false`;
+    `/assets/*` → `public, max-age=31536000, immutable`; `/fonts/*`, `/excalidraw-assets/*`, `/pdfjs-assets/*`,
+    `/icon-packs/*` → `public, max-age=604800`; `/`, `/index.html`, `/sw.js`, `/api/*`, `/h/*`, `/code/*` → `no-store`)
+    and `@fastify/compress` configuration (Brotli quality 4 + Gzip, 1 KB threshold, `globalDecompression: false`,
+    explicitly bypassing SSE streams, WebSockets, `/code/*`, `/h/*`, `/mcp`, and already-compressed binaries such as
+    images, PDFs, and `.woff2`) across both `apps/server` and `apps/hub`.
+  - `WebCacheManager.configureSharedCache()` installs a persistent 16 MiB memory / 100 MiB disk `URLCache.shared` at
+    app launch without moving `WKWebView` onto a custom `WKURLSchemeHandler` URL (preserving `HttpOnly` cookies,
+    WebAuthn, relative `/api/` & `/code/` routing, and `OriginGuard`). After `index.html` loads on the configured
+    origin, `AssetPrefetcher` (Foundation-only in `PocketAgentCore`) + `WebCacheManager` warm same-origin `/assets/*`
+    and `/fonts/*` tags over a cookie-free, redirect-blocking `URLSession`, rejecting `/api/*` and cross-origin URLs.
+    Deleting a server evicts its cached assets, and `ServerSwitcherView` exposes **Clear Web Cache** (evicting
+    `URLCache.shared` and WebKit disk/memory/fetch caches while preserving `HttpOnly` login cookies).
+  - `LaunchSkeletonView` renders generic PocketAgent-palette placeholder chrome (never stale session or terminal text,
+    hidden whenever App Lock is active or an error banner shows) and crossfades smoothly into `WKWebView` after the
+    first paint frame. `setThemeSurface({ surface: 'light' | 'dark' | 'terminal', backgroundHex: '#rrggbb' })` (strict
+    key allowlist and `#RRGGBB` hex validation, allowed while locked as non-UI visual sync) updates
+    `WKWebView.underPageBackgroundColor`, `scrollView.backgroundColor`, container/safe-area backgrounds, and
+    `preferredStatusBarStyle` when entering single-column dark `TerminalPage` (`#0b0e13`) vs light Chat/Notes.
+- **Native SwiftUI glass chrome, Voice HUD with AirPods controls & iPad live status pill (PA-348, `FreeDev` + `PaidRelease`):**
+  - Foundation-only validators and state machines live in `Sources/PocketAgentCore/NativeChrome.swift`
+    (`NativeDockStateMachine`, `NativeApprovalBannerQueue`, `NativeVoiceHUDStateMachine`,
+    `NativeLiveStatusPillStateMachine`), backed in `PocketAgentUI` by `NativeChromeStore`, `PocketGlassSurfaceModifier`
+    (`.ultraThinMaterial`, `#if compiler(>=6.2) && os(iOS)` `#available(iOS 26, *) .glassEffect()`, Reduce Transparency
+    fallback), `NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, and `LiveStatusPillView`.
+  - Extends `window.__pocketAgentNative` (`capabilities.nativeChrome = true`, strict no-op in regular browsers) with
+    strict-allowlist, privacy-minimal messages (`syncNavState`, `showApprovalBanner`, `dismissApprovalBanner`,
+    `syncVoiceState`) and `OriginGuard`-checked Native → Web `pocketagent:native-chrome-action` dispatch. Only fixed
+    generic labels, closed enums, bounded counts (`0...999`), opaque IDs (`<= 128` chars), and safe relative hash routes
+    cross the bridge — never shell commands, diffs, prompts, transcripts, or file paths.
+  - `NativeBottomDockView` renders a floating glass capsule (**Home**, **Agents** with pending-approval red badge,
+    **Notes**, **Hub** when connected to a Hub, integrated **`...`** Server Switcher, and **Quick `+`** for Notes Quick
+    Capture) on authenticated top-level views, collapsing via spring animation on Chat, Terminal, Notes/Ink Breakout,
+    soft keyboard open, load error, or App Lock, while syncing `html.ios-native[data-native-dock='visible']` bottom
+    safe-area inset clearance strictly while visible.
+  - `ApprovalBannerView` slides down at the top with a `warning` haptic when a tool approval arrives while viewing
+    Notes, Ink, or another session, displaying fixed generic copy (*"Coding Agent — Approval needed"* /
+    *"Pocket Agent — Approval needed"*) with explicit **Open**, **Allow**, and **Deny** buttons wired through existing
+    `POST /api/sessions/:id/permissions/:requestId` and `POST /api/planner/chats/:id/approvals/:approvalId` endpoints
+    (never auto-approves, zero timers, HTTP `409` question prompts open in-app).
+  - `VoiceHUDView` + `AudioSessionManager` (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`:
+    `togglePlayPauseCommand`, `pauseCommand`, `playCommand`, `stopCommand`) display reactive audio-level bars with
+    **Mute/Unmute** and **Stop** and route AirPods stem squeeze / Lock Screen controls strictly while a voice lease is
+    held, clearing Now Playing metadata and remote command targets immediately on lease release.
+  - `LiveStatusPillView` (iPad) renders a draggable, collapsible corner glass pill inside Notes and Ink Breakout windows
+    whenever `runningAgents > 0` or `pendingApprovals > 0`, opening Agents/Approvals in a second iPad Split View window
+    (or jumping in-place when multi-window is unavailable).
 - **Authentication for a native client is not designed yet.** Existing credential classes work only on their own
   surface, so do not reuse one or embed the master token. Get a human decision first, then record it in
   [auth.md](auth.md). Store whatever is chosen in the Keychain, never in `UserDefaults` or logs.
@@ -137,13 +228,20 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
 - **App Lock (`AppLockPolicy`, PA-334):** Optional Face ID / Touch ID / passcode lock renders in a dedicated per-scene
   `UIWindow` (`.alert + 1`) above all sheets/modals, dismisses open sheets/modals on lock, and requires fresh device-owner
   authentication to both enable and disable. While locked, nothing executes visibly: `.openRoute`, `.quickAction`, and
-  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window user activities are
-  held in a latest-wins `DeferredUnlockBuffer` until unlock (with `.prefillServer` still opening the confirmation sheet
-  for unsaved URLs, and the buffer cleared on background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized
-  JS↔Swift bridge messages are gated per type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`,
-  `setAudioActive(true)`, `setTerminalFocused(true)`) are denied, while non-UI lifecycle/"off" messages (`notify`,
-  `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`, `setAudioActive(false)`, `setTerminalFocused(false)`) pass
-  through (notification tap routing remains deferred until unlock via `PendingIntentRouter`).
+  `.prefillServer` deep links (from `onOpenURL`, including widgets and Live Activities) plus window and Spotlight
+  (`CSSearchableItemActionType`) user activities are held in a latest-wins `DeferredUnlockBuffer` until unlock (with
+  `.prefillServer` still opening the confirmation sheet for unsaved URLs, and the buffer cleared on
+  background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
+  type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
+  `haptic`, `setAudioActive(true)`, `setTerminalFocused(true)`, `setSwipeBackEnabled(true)`) are denied;
+  `showApprovalBanner` (in `NativeApprovalBannerQueue`) and `syncSpotlightItems` (in bounded in-memory
+  `SpotlightSyncState`) are deferred until unlock (hidden/silent and never indexed while locked, cleared by
+  `dismissApprovalBanner`, logout, disable, or server switch; interactive Open/Allow/Deny actions are strictly denied
+  while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `setThemeSurface`, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
+  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`) pass through (notification tap routing remains deferred
+  until unlock via `PendingIntentRouter`, all native chrome overlays stay hidden while locked, and hardware remote
+  media controls while locked permit only muting/stopping an existing active voice lease — never unmuting).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

@@ -2,24 +2,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import zlib from 'node:zlib';
 import Fastify, { LogController, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import compress from '@fastify/compress';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import {
+  CACHE_CONTROL_NO_STORE,
   ClientErrorStore,
   DeviceApprovalStore,
+  HTTP_COMPRESS_ENCODINGS,
+  HTTP_COMPRESS_THRESHOLD_BYTES,
   authCookieOptions,
   bearerTokenFrom,
   cookieMaxAgeSeconds,
   errorCodeOf,
   hasSetCookieForName,
+  isCompressibleContentType,
   isOriginAllowed,
   isTopLevelNavigation,
   resolveClientIp,
   resolveClientProto,
   sessionIdPrefix,
   sessionPublicId,
+  shouldBypassCompressionForRoute,
+  shouldDefaultNoStorePath,
+  staticAssetCacheControl,
   type MdnsTransport,
   type NativePushService,
   type NativePushServiceOptions,
@@ -447,6 +456,26 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   await app.register(cookie);
   await app.register(rateLimit, { global: false, max: 300, timeWindow: '1 minute' });
 
+  // PA-346: Exclude SSE streams, WebSockets, Hub `/h/*` & `/api/*` reverse-proxy
+  // pipes, and `/mcp` before `@fastify/compress` attaches its `onRoute` hooks.
+  app.addHook('onRoute', (routeOptions) => {
+    if (shouldBypassCompressionForRoute(routeOptions.url)) {
+      routeOptions.compress = false;
+    }
+  });
+  await app.register(compress, {
+    globalCompression: true,
+    globalDecompression: false,
+    encodings: [...HTTP_COMPRESS_ENCODINGS],
+    threshold: HTTP_COMPRESS_THRESHOLD_BYTES,
+    customTypes: isCompressibleContentType,
+    brotliOptions: {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+      },
+    },
+  });
+
   // ---- Security headers -----------------------------------------------------
   // Identical to the backend's, because the Hub serves the identical bundle:
   // the same xterm inline styles, the same `ws:`/`wss:` connect-src.
@@ -468,6 +497,16 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
         "form-action 'none'",
       ].join('; '),
     );
+    // PA-346: Keep dynamic API, Hub proxy, health, `/` and `/sw.js` responses
+    // strictly `no-store` unless the route opted into an explicit Cache-Control.
+    const reqPath = request.url.split('?')[0] ?? '';
+    if (
+      shouldDefaultNoStorePath(reqPath) &&
+      reply.getHeader('cache-control') === undefined &&
+      reply.raw.getHeader('cache-control') === undefined
+    ) {
+      reply.header('Cache-Control', CACHE_CONTROL_NO_STORE);
+    }
     // PA-223: re-issue the Hub auth cookie whenever sliding expiry updated the
     // DB row, so the browser's cookie deadline moves with `hub_sessions`.
     if (
@@ -759,7 +798,17 @@ export async function buildHubApp(options: BuildHubOptions): Promise<BuiltHub> {
   // *then* restart" caveat verbatim.
   const shouldServeStatic = options.serveStatic ?? fs.existsSync(config.webDistPath);
   if (shouldServeStatic && fs.existsSync(config.webDistPath)) {
-    await app.register(fastifyStatic, { root: config.webDistPath, index: false });
+    const staticRoot = path.resolve(config.webDistPath);
+    await app.register(fastifyStatic, {
+      root: staticRoot,
+      index: false,
+      // Disable `@fastify/static`'s default `public, max-age=0` so `setHeaders`
+      // governs Cache-Control per asset class without being overwritten.
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        res.setHeader('Cache-Control', staticAssetCacheControl(staticRoot, filePath));
+      },
+    });
     const indexHtml = fs.readFileSync(path.join(config.webDistPath, 'index.html'));
     const sendIndex = (reply: FastifyReply): FastifyReply =>
       reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').send(indexHtml);

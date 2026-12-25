@@ -7262,7 +7262,10 @@ export function NotesVaultPage({
             role="tab"
             aria-selected={sidebarTab === 'files'}
             className={`vault-sidebar-tab${sidebarTab === 'files' ? ' active' : ''}`}
-            onClick={() => setSidebarTab('files')}
+            onClick={() => {
+              if (sidebarTab !== 'files') nativeBridge.haptic('selection');
+              setSidebarTab('files');
+            }}
           >
             <Icon name="folder" size={14} />
             <span>Files</span>
@@ -7274,7 +7277,10 @@ export function NotesVaultPage({
             aria-selected={sidebarTab === 'search'}
             data-testid="vault-sidebar-tab-search"
             className={`vault-sidebar-tab${sidebarTab === 'search' ? ' active' : ''}`}
-            onClick={() => setSidebarTab('search')}
+            onClick={() => {
+              if (sidebarTab !== 'search') nativeBridge.haptic('selection');
+              setSidebarTab('search');
+            }}
           >
             <Icon name="search" size={14} />
             <span>Search</span>
@@ -7285,6 +7291,7 @@ export function NotesVaultPage({
             aria-selected={sidebarTab === 'tags'}
             className={`vault-sidebar-tab${sidebarTab === 'tags' ? ' active' : ''}`}
             onClick={() => {
+              if (sidebarTab !== 'tags') nativeBridge.haptic('selection');
               setSidebarTab('tags');
               void loadLinkIndexData();
             }}

@@ -90,6 +90,11 @@ import {
 } from '../agent/autocomplete-metrics.js';
 import { useHostApi, useHostEndpoint } from '../hosts/HostContext.js';
 import { useMediaQuery } from '../hooks/useMediaQuery.js';
+import {
+  describeDocumentScanError,
+  documentScanResultToFiles,
+} from '../agent/document-scanner.js';
+import { nativeBridge } from '../native-bridge.js';
 
 export {
   extractNextWord,
@@ -1206,8 +1211,10 @@ export function PromptBox({
   pendingFilesRef.current = pendingFiles;
   const uploadControllers = useRef(new Map<string, AbortController>());
   const [dragActive, setDragActive] = useState(false);
+  const [scanningDocument, setScanningDocument] = useState(false);
   const supportsFiles = onUploadFile !== undefined;
   const canAttach = supportsImageAttachment || supportsFiles;
+  const canScanDocument = canAttach && nativeBridge.capabilities.documentScanner === true;
   const fileBlock = filesBlockSend(pendingFiles);
   const hasAttachment = attachedImage !== null || pendingFiles.length > 0;
   // PA-191: hide pending note-context chips whenever the typed text invokes a
@@ -1243,6 +1250,15 @@ export function PromptBox({
   }, []);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isVoiceRecording, setIsVoiceRecording] = useState(initialVoiceRecording);
+  const isVoiceRecordingRef = useRef(initialVoiceRecording);
+  isVoiceRecordingRef.current = isVoiceRecording;
+  const handleVoiceRecordingChange = useCallback((next: boolean) => {
+    if (isVoiceRecordingRef.current !== next) {
+      isVoiceRecordingRef.current = next;
+      nativeBridge.haptic('light');
+    }
+    setIsVoiceRecording(next);
+  }, []);
   const [voiceLevel, setVoiceLevel] = useState(initialVoiceLevel);
   const [isOverDiscard, setIsOverDiscard] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(initialTranscribing);
@@ -1775,8 +1791,12 @@ export function PromptBox({
     const sentKey = key;
     const sent = onSend(composed.outgoing, attachedImage ?? undefined, sendableIds());
     if (typeof sent === 'boolean') {
-      if (sent) recordSentAndClear(value, composed.contextApplied, sentKey);
+      if (sent) {
+        nativeBridge.haptic('medium');
+        recordSentAndClear(value, composed.contextApplied, sentKey);
+      }
     } else {
+      nativeBridge.haptic('medium');
       const token = ++sendTokenRef.current;
       sendingRef.current = true;
       setSending(true);
@@ -1879,6 +1899,32 @@ export function PromptBox({
     void attachAll([file]);
   }
 
+  async function handleScanDocument(): Promise<void> {
+    if (!canScanDocument || scanningDocument || disabled || isVoiceRecording || isTranscribing) {
+      return;
+    }
+    setScanningDocument(true);
+    try {
+      const result = await nativeBridge.openDocumentScanner(
+        supportsFiles ? { outputFormat: 'pdf' } : { outputFormat: 'jpeg', maxPages: 1 },
+      );
+      if (!mountedRef.current) return;
+      if (result.status !== 'done') {
+        const msg = describeDocumentScanError(result);
+        if (msg) setAttachError(msg);
+        return;
+      }
+      const files = documentScanResultToFiles(result);
+      if (files.length === 0) {
+        setAttachError('Could not read scanned document.');
+        return;
+      }
+      await attachAll(files);
+    } finally {
+      if (mountedRef.current) setScanningDocument(false);
+    }
+  }
+
   function onDragOver(event: DragEvent<HTMLDivElement>): void {
     if (!canAttach || disabled || !Array.from(event.dataTransfer.types).includes('Files')) return;
     event.preventDefault();
@@ -1961,11 +2007,13 @@ export function PromptBox({
       );
       if (typeof sendResult === 'boolean') {
         if (sendResult) {
+          nativeBridge.haptic('medium');
           recordSentAndClear(fullText, composed.contextApplied, sentKey);
         } else {
           setText(fullText, sentKey);
         }
       } else {
+        nativeBridge.haptic('medium');
         const token = ++sendTokenRef.current;
         sendingRef.current = true;
         setSending(true);
@@ -2787,7 +2835,15 @@ export function PromptBox({
               inputRef={fileInputRef}
               onFiles={(files) => void attachAll(files)}
               anyFile={supportsFiles}
-              disabled={disabled || isVoiceRecording || isTranscribing}
+              disabled={disabled || isVoiceRecording || isTranscribing || scanningDocument}
+              {...(canScanDocument
+                ? {
+                    onScanDocument: () => void handleScanDocument(),
+                    scanDocumentDetail: supportsFiles
+                      ? 'Scan paper or whiteboard as PDF'
+                      : 'Scan paper or whiteboard as photo',
+                  }
+                : {})}
             />
           )}
           {!isVoiceRecording && !isTranscribing && supportsLiveListen && onSetLiveListen && liveListenActive && (
@@ -2855,7 +2911,7 @@ export function PromptBox({
                 ref={micButtonRef}
                 onRecorded={(utterance) => void handleVoiceRecorded(utterance)}
                 onError={setVoiceError}
-                onRecordingChange={setIsVoiceRecording}
+                onRecordingChange={handleVoiceRecordingChange}
                 onLevel={setVoiceLevel}
                 onOverDiscardChange={setIsOverDiscard}
                 disabled={disabled || isTranscribing}

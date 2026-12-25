@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { resolveHostEndpoint, type HostEndpoint } from '../api/host.js';
+import {
+  cancelActiveIosViewTransition,
+  canRunIosViewTransition,
+  getViewTransitionDirection,
+  runIosViewTransition,
+} from '../agent/ios-navigation.js';
 
 export type Route =
   | { name: 'list' }
@@ -480,38 +487,141 @@ export function useHashRoute(): [
   string | null,
 ] {
   const [location, setLocation] = useState<HashLocation>(() => parseLocation(window.location.hash));
+  const locationRef = useRef<HashLocation>(location);
+  locationRef.current = location;
+  // Tracks a View Transition target scheduled via `document.startViewTransition`
+  // whose DOM commit is still deferred pending old-frame capture. Kept in its
+  // own ref (separate from `locationRef`, which is overwritten on every render)
+  // so the `hashchange` triggered by `navigate` updating `window.location.hash`
+  // ignores the in-flight target instead of rendering the new route early.
+  const inFlightTransitionRef = useRef<{
+    hash: string;
+    location: HashLocation;
+    token: number;
+  } | null>(null);
+  const transitionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const commitLocation = useCallback((next: HashLocation) => {
+    const inFlight = inFlightTransitionRef.current;
+    const prev = inFlight?.location ?? locationRef.current;
+    const prevHash = locationToHash(prev.route, prev.hostId);
+    const nextHash = locationToHash(next.route, next.hostId);
+    if (prevHash === nextHash) {
+      return;
+    }
+
+    const renderedHash = locationToHash(locationRef.current.route, locationRef.current.hostId);
+    if (inFlight !== null && nextHash === renderedHash) {
+      // Navigating back to the already-rendered route before the in-flight
+      // transition ever committed: abort the stale transition cleanly.
+      transitionTokenRef.current += 1;
+      inFlightTransitionRef.current = null;
+      cancelActiveIosViewTransition();
+      return;
+    }
+
+    const direction = getViewTransitionDirection(prev.route, next.route);
+    const token = ++transitionTokenRef.current;
+
+    if (!direction || !canRunIosViewTransition()) {
+      if (inFlight !== null) {
+        inFlightTransitionRef.current = null;
+        cancelActiveIosViewTransition();
+      }
+      locationRef.current = next;
+      setLocation(next);
+      return;
+    }
+
+    let committed = false;
+    inFlightTransitionRef.current = { hash: nextHash, location: next, token };
+
+    const applyNext = (syncFlush: boolean): void => {
+      if (committed || !mountedRef.current || transitionTokenRef.current !== token) {
+        return;
+      }
+      committed = true;
+      locationRef.current = next;
+      if (inFlightTransitionRef.current?.token === token) {
+        inFlightTransitionRef.current = null;
+      }
+      if (syncFlush) {
+        try {
+          flushSync(() => setLocation(next));
+          return;
+        } catch {
+          // Fallback cleanly if invoked during an active React render/effect flush.
+        }
+      }
+      setLocation(next);
+    };
+
+    const started = runIosViewTransition(direction, () => applyNext(true), {
+      onSettle: () => {
+        if (inFlightTransitionRef.current?.token === token) {
+          inFlightTransitionRef.current = null;
+        }
+        // If the transition was skipped or aborted before the browser invoked
+        // the update callback (and no newer navigation superseded us), commit
+        // the target route so navigation can never get stuck on the old view.
+        if (!committed && mountedRef.current && transitionTokenRef.current === token) {
+          applyNext(false);
+        }
+      },
+    });
+
+    if (!started && inFlightTransitionRef.current?.token === token) {
+      inFlightTransitionRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    const onChange = (): void => setLocation(parseLocation(window.location.hash));
+    mountedRef.current = true;
+    const onChange = (): void => {
+      const next = parseLocation(window.location.hash);
+      const nextHash = locationToHash(next.route, next.hostId);
+      if (inFlightTransitionRef.current?.hash === nextHash) {
+        return;
+      }
+      commitLocation(next);
+    };
     window.addEventListener('hashchange', onChange);
-    return () => window.removeEventListener('hashchange', onChange);
-  }, []);
+    return () => {
+      mountedRef.current = false;
+      inFlightTransitionRef.current = null;
+      window.removeEventListener('hashchange', onChange);
+    };
+  }, [commitLocation]);
 
-  const navigate = useCallback((next: Route, opts?: { hostId?: string | null }) => {
-    // Update state right away rather than waiting on `hashchange`, which the
-    // browser fires as a separate, later task — not synchronously within this
-    // call. A caller that reads its own props again in the same tick right
-    // after calling `navigate` (e.g. `DesktopShell` closing a tab and falling
-    // back to a neighbor) would otherwise still see the *old* route for one
-    // more render, with nothing to say a new one is already on its way. The
-    // `hashchange` listener still fires when the hash actually changes; it
-    // just re-parses to the same route this already set, which is a harmless
-    // no-op re-render.
-    //
-    // The host is preserved unless the caller explicitly names one. Carrying
-    // it here rather than on every `Route` variant is deliberate: the
-    // alternative makes all 42 `navigate({ ... })` call sites responsible for
-    // threading a field they do not care about, and any one that forgot would
-    // silently teleport the user back to the default host while still
-    // typechecking. It is re-read from the URL rather than from state so that
-    // this stays a pure `useCallback` with no dependency on the current
-    // location — the hash is the authoritative copy either way.
-    const hostId =
-      opts && 'hostId' in opts ? (opts.hostId ?? null) : parseLocation(window.location.hash).hostId;
-    setLocation({ hostId, route: next });
-    const hash = locationToHash(next, hostId);
-    if (window.location.hash !== hash) window.location.hash = hash;
-  }, []);
+  const navigate = useCallback(
+    (next: Route, opts?: { hostId?: string | null }) => {
+      // Update state right away rather than waiting on `hashchange`, which the
+      // browser fires as a separate, later task — not synchronously within this
+      // call. A caller that reads its own props again in the same tick right
+      // after calling `navigate` (e.g. `DesktopShell` closing a tab and falling
+      // back to a neighbor) would otherwise still see the *old* route for one
+      // more render, with nothing to say a new one is already on its way. The
+      // `hashchange` listener still fires when the hash actually changes; it
+      // just re-parses to the same route this already set, which is a harmless
+      // no-op re-render.
+      //
+      // The host is preserved unless the caller explicitly names one. Carrying
+      // it here rather than on every `Route` variant is deliberate: the
+      // alternative makes all 42 `navigate({ ... })` call sites responsible for
+      // threading a field they do not care about, and any one that forgot would
+      // silently teleport the user back to the default host while still
+      // typechecking. It is re-read from the URL rather than from state so that
+      // this stays a pure `useCallback` with no dependency on the current
+      // location — the hash is the authoritative copy either way.
+      const hostId =
+        opts && 'hostId' in opts ? (opts.hostId ?? null) : parseLocation(window.location.hash).hostId;
+      commitLocation({ hostId, route: next });
+      const hash = locationToHash(next, hostId);
+      if (window.location.hash !== hash) window.location.hash = hash;
+    },
+    [commitLocation],
+  );
 
   return [location.route, navigate, resolveHostEndpoint(location.hostId), location.hostId];
 }

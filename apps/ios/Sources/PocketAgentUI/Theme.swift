@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import PocketAgentCore
 import SwiftUI
 
 /// Light-only visual tokens mirroring `apps/web/src/styles.css`.
@@ -14,6 +15,16 @@ public enum PocketTheme {
     public static let warn = Color(red: 0xB2 / 255.0, green: 0x6A / 255.0, blue: 0x00 / 255.0)
     public static let danger = Color(red: 0xE0 / 255.0, green: 0x2D / 255.0, blue: 0x23 / 255.0)
     public static let ink = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+}
+
+public extension Color {
+    init(themeSurface: ThemeSurfacePayload) {
+        self.init(
+            red: themeSurface.rgb.redUnit,
+            green: themeSurface.rgb.greenUnit,
+            blue: themeSurface.rgb.blueUnit
+        )
+    }
 }
 
 /// Shell prompt (`>_`) icon matching `apps/web/public/favicon.svg` and `AppIcon.png`.
@@ -56,6 +67,93 @@ public struct PocketAgentBrandMark: View {
 public enum AppMetadata {
     public static var shortVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    }
+}
+
+/// Shared native SwiftUI glass surface modifier used across PA-348 overlays
+/// (`NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, `LiveStatusPillView`).
+///
+/// Uses genuine iOS 26 Liquid Glass (`.glassEffect()`) when compiled against the
+/// iOS 26+ SDK and running on iOS 26+, `.ultraThinMaterial` with specular
+/// hairline borders on iOS 17–18, and an opaque high-contrast surface whenever
+/// Reduce Transparency is enabled.
+public struct PocketGlassSurfaceModifier<S: Shape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private let shape: S
+    private let interactive: Bool
+    private let isDarkSurface: Bool
+
+    public init(shape: S, interactive: Bool = true, isDarkSurface: Bool = false) {
+        self.shape = shape
+        self.interactive = interactive
+        self.isDarkSurface = isDarkSurface
+    }
+
+    @ViewBuilder
+    public func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(
+                    isDarkSurface ? Color(white: 0.14) : PocketTheme.elevated,
+                    in: shape
+                )
+                .overlay(
+                    shape.stroke(
+                        isDarkSurface ? Color.white.opacity(0.28) : PocketTheme.borderStrong,
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: .black.opacity(isDarkSurface ? 0.30 : 0.10), radius: 10, x: 0, y: 4)
+        } else {
+            #if compiler(>=6.2) && os(iOS)
+            if #available(iOS 26, *) {
+                if interactive {
+                    content.glassEffect(.regular.interactive(), in: shape)
+                } else {
+                    content.glassEffect(.regular, in: shape)
+                }
+            } else {
+                ultraThinFallback(content)
+            }
+            #else
+            ultraThinFallback(content)
+            #endif
+        }
+    }
+
+    private func ultraThinFallback(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(
+                shape.stroke(
+                    isDarkSurface ? Color.white.opacity(0.24) : Color.white.opacity(0.72),
+                    lineWidth: 0.75
+                )
+            )
+            .overlay(
+                shape.stroke(
+                    isDarkSurface ? Color.black.opacity(0.32) : PocketTheme.borderStrong.opacity(0.45),
+                    lineWidth: 0.5
+                )
+            )
+            .shadow(color: .black.opacity(isDarkSurface ? 0.28 : 0.12), radius: 14, x: 0, y: 6)
+    }
+}
+
+public extension View {
+    func pocketGlassSurface<S: Shape>(
+        in shape: S,
+        interactive: Bool = true,
+        isDarkSurface: Bool = false
+    ) -> some View {
+        modifier(
+            PocketGlassSurfaceModifier(
+                shape: shape,
+                interactive: interactive,
+                isDarkSurface: isDarkSurface
+            )
+        )
     }
 }
 #endif

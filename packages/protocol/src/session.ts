@@ -288,6 +288,11 @@ export const SessionInfo = z.object({
    */
   pendingApprovalsCount: z.number().int().nonnegative().default(0),
   /**
+   * PA-348: opaque ID of the first actionable pending tool approval (`questions === null`),
+   * or null/absent when none is pending. Never includes commands, diffs, or prompts.
+   */
+  pendingApprovalId: z.string().nullable().optional(),
+  /**
    * PA-165: epoch ms the session's most recent turn completed, or null when no
    * turn has completed since this server started (in memory only — a restart
    * forgets it, which reads as "nothing unread" rather than every session

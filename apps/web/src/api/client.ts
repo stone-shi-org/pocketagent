@@ -1024,6 +1024,21 @@ export function createApiClient(endpoint: HostEndpoint) {
 
     getSession: (id: string) => request<SessionInfo>(`/api/sessions/${encodeURIComponent(id)}`),
 
+    /** PA-348: Resolves a pending coding-agent tool approval over HTTP (reuses PA-337 route). */
+    resolveSessionPermission: (
+      id: string,
+      requestId: string,
+      decision: 'allow' | 'deny',
+      message?: string,
+    ) =>
+      request<{ ok: true }>(
+        `/api/sessions/${encodeURIComponent(id)}/permissions/${encodeURIComponent(requestId)}`,
+        {
+          method: 'POST',
+          body: JSON.stringify(message ? { decision, message } : { decision }),
+        },
+      ),
+
     scheduleContinueAfterLimit: (id: string) =>
       request<{ scheduledFor: number }>(
         `/api/sessions/${encodeURIComponent(id)}/continue-after-limit`,

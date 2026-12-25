@@ -231,3 +231,16 @@ export {
   type NativePushStatement,
   type NativePushStatusSnapshot,
 } from './apns.js';
+// PA-346: Immutable static asset Cache-Control policy and HTTP compression
+// bypass rules shared by backend (`apps/server`) and Hub (`apps/hub`).
+export {
+  CACHE_CONTROL_NO_STORE,
+  HTTP_COMPRESS_ENCODINGS,
+  HTTP_COMPRESS_THRESHOLD_BYTES,
+  STATIC_CACHE_IMMUTABLE,
+  STATIC_CACHE_VENDOR,
+  isCompressibleContentType,
+  shouldBypassCompressionForRoute,
+  shouldDefaultNoStorePath,
+  staticAssetCacheControl,
+} from './static-caching.js';

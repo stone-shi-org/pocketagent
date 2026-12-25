@@ -113,7 +113,8 @@ export type IconName =
   | 'scissors'
   | 'panel-left'
   | 'bookmark'
-  | 'image';
+  | 'image'
+  | 'scan';
 
 interface Props {
   name: IconName;
@@ -619,6 +620,17 @@ const PATHS: Record<IconName, JSX.Element> = {
     <>
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
       <polyline points="14 2 14 8 20 8" />
+    </>
+  ),
+
+  // PA-349: Document / whiteboard scanner viewfinder corners + scan line.
+  scan: (
+    <>
+      <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+      <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+      <path d="M4 16v2a2 2 0 0 0 2 2h2" />
+      <path d="M16 20h2a2 2 0 0 0 2-2v-2" />
+      <path d="M7 12h10" />
     </>
   ),
 

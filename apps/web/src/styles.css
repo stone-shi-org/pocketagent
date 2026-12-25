@@ -39011,3 +39011,351 @@ input.ink-nb-page-input {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+ * PA-347: Native iOS / iPadOS shell (`html.ios-native` & `html.ios-native-ipad`)
+ *
+ * Scoped strictly under `html.ios-native` (applied only by `BridgeScript.js`
+ * at `.atDocumentStart` on the allowed main-frame origin inside `apps/ios`),
+ * keeping regular desktop and mobile Safari styles byte-for-byte unchanged.
+ * ============================================================================ */
+
+html.ios-native {
+  --ios-glass-blur: blur(24px) saturate(200%);
+  --ios-glass-bg: color-mix(in srgb, var(--bg-elev-2) 74%, transparent);
+  --ios-glass-bg-strong: color-mix(in srgb, var(--bg-elev-2) 84%, transparent);
+  --ios-glass-bg-sheet: color-mix(in srgb, var(--bg-elev-2) 80%, transparent);
+  --ios-glass-bg-picker: color-mix(in srgb, var(--bg-elev-2) 94%, transparent);
+  --ios-glass-border: color-mix(in srgb, var(--border-strong) 58%, rgb(255 255 255 / 60%));
+  --ios-glass-border-focus: color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+  --ios-glass-specular:
+    inset 0 0.5px 0 rgb(255 255 255 / 92%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 62%);
+  --ios-glass-shadow-float:
+    0 12px 32px rgb(15 23 42 / 11%),
+    0 2px 8px rgb(15 23 42 / 6%);
+  --ios-glass-shadow-focus:
+    0 16px 38px rgb(15 23 42 / 14%),
+    0 3px 10px rgb(15 23 42 / 8%);
+  --ios-glass-shadow-panel:
+    0 6px 22px rgb(15 23 42 / 8%),
+    0 1px 3px rgb(15 23 42 / 4%);
+  --ios-nav-curve: cubic-bezier(0.32, 0.72, 0, 1);
+  --ios-nav-duration: 260ms;
+}
+
+/* ---- Floating frosted-glass PromptBox capsule composer ---- */
+
+html.ios-native .promptbar {
+  background: var(--ios-glass-bg);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  border: 0.5px solid var(--ios-glass-border);
+  border-radius: 28px;
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-float);
+  margin: 0 calc(12px + var(--safe-right)) calc(14px + var(--safe-bottom))
+    calc(12px + var(--safe-left));
+  transition:
+    box-shadow 180ms var(--ios-nav-curve),
+    border-color 180ms ease,
+    background-color 180ms ease;
+}
+
+html.ios-native .promptbar:focus-within {
+  background: var(--ios-glass-bg-strong);
+  border-color: var(--ios-glass-border-focus);
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-focus);
+}
+
+html.ios-native.ios-native-ipad .promptbar {
+  border-radius: 28px;
+  margin: 0 calc(14px + var(--safe-right)) calc(16px + var(--safe-bottom))
+    calc(14px + var(--safe-left));
+}
+
+@media (max-width: 600px) {
+  html.ios-native .promptbar {
+    border-radius: 24px;
+    margin: 0 calc(10px + var(--safe-right)) calc(12px + var(--safe-bottom))
+      calc(10px + var(--safe-left));
+    padding: 10px 12px 9px 14px;
+  }
+}
+
+/* Keep the `/` and `@` pickers crisp above `.promptbar` without nesting a second
+   `backdrop-filter` inside `.promptbar`'s own backdrop root on WebKit/iOS. */
+html.ios-native .slash-picker {
+  background: var(--ios-glass-bg-picker);
+  border: 0.5px solid var(--ios-glass-border);
+  border-radius: 18px;
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-focus);
+}
+
+/* ---- Pinned prompt bar (single-panel non-nested backdrop-filter invariant) ---- */
+
+html.ios-native .transcript-glass-panel {
+  background: color-mix(in srgb, var(--bg) 56%, transparent);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  border-bottom: 0.5px solid transparent;
+  transition:
+    opacity 200ms var(--ios-nav-curve),
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+html.ios-native .transcript-glass-panel.visible {
+  border-bottom-color: var(--ios-glass-border);
+  box-shadow:
+    inset 0 -0.5px 0 rgb(255 255 255 / 58%),
+    var(--ios-glass-shadow-panel);
+}
+
+/* Docked pills sit directly over `.transcript-glass-panel` with zero nested
+   `backdrop-filter` so WebKit/iOS composites cleanly without blur glitches. */
+html.ios-native .turn-header.pinned.docked {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: color-mix(in srgb, var(--accent) 12%, rgb(255 255 255 / 44%));
+  border-color: color-mix(in srgb, var(--accent) 28%, rgb(255 255 255 / 62%));
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 88%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 48%),
+    0 2px 6px rgb(15 23 42 / 5%);
+  transition:
+    background-color 200ms var(--ios-nav-curve),
+    border-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+@media (hover: hover) {
+  html.ios-native .turn-header.pinned.docked:hover {
+    background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 54%));
+    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 64%));
+  }
+}
+
+html.ios-native .turn-header.pinned.docked:active {
+  background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 54%));
+  border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 64%));
+}
+
+/* ---- Floating toolbars, bottom sheets, and dialogs ---- */
+
+html.ios-native .ink-nb-fab-pill {
+  background: var(--ios-glass-bg-strong);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  border: 0.5px solid var(--ios-glass-border);
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-float);
+}
+
+html.ios-native .ink-nb-fab-launcher:not(.is-open) {
+  background: var(--ios-glass-bg-strong);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-float);
+}
+
+html.ios-native .sheet,
+html.ios-native .notes-capture-sheet {
+  background: var(--ios-glass-bg-sheet);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  border: 0.5px solid var(--ios-glass-border);
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-focus);
+  padding-bottom: calc(14px + var(--safe-bottom));
+}
+
+html.ios-native .approval-sheet,
+html.ios-native .approval-pill,
+html.ios-native .planner-approval-card {
+  background: var(--ios-glass-bg-sheet);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-focus);
+}
+
+html.ios-native .dialog {
+  background: var(--ios-glass-bg-sheet);
+  -webkit-backdrop-filter: var(--ios-glass-blur);
+  backdrop-filter: var(--ios-glass-blur);
+  border: 0.5px solid var(--ios-glass-border);
+  border-radius: 22px 22px 0 0;
+  box-shadow: var(--ios-glass-specular), var(--ios-glass-shadow-focus);
+}
+
+@media (min-width: 600px) {
+  html.ios-native .dialog {
+    border-radius: 22px;
+  }
+}
+
+/* ---- iOS push/pop View Transitions (`document.startViewTransition`) ---- */
+
+@keyframes ios-nav-push-in {
+  from {
+    transform: translate3d(100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ios-nav-push-out {
+  from {
+    transform: translate3d(0, 0, 0);
+    filter: brightness(1);
+  }
+  to {
+    transform: translate3d(-26%, 0, 0);
+    filter: brightness(0.92);
+  }
+}
+
+@keyframes ios-nav-pop-in {
+  from {
+    transform: translate3d(-26%, 0, 0);
+    filter: brightness(0.92);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+    filter: brightness(1);
+  }
+}
+
+@keyframes ios-nav-pop-out {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+html.ios-native[data-ios-nav-direction='push']::view-transition-old(root) {
+  animation: ios-nav-push-out var(--ios-nav-duration) var(--ios-nav-curve) both;
+  z-index: 1;
+}
+
+html.ios-native[data-ios-nav-direction='push']::view-transition-new(root) {
+  animation: ios-nav-push-in var(--ios-nav-duration) var(--ios-nav-curve) both;
+  box-shadow: -8px 0 24px rgb(15 23 42 / 14%);
+  z-index: 2;
+}
+
+html.ios-native[data-ios-nav-direction='pop']::view-transition-old(root) {
+  animation: ios-nav-pop-out var(--ios-nav-duration) var(--ios-nav-curve) both;
+  box-shadow: -8px 0 24px rgb(15 23 42 / 14%);
+  z-index: 2;
+}
+
+html.ios-native[data-ios-nav-direction='pop']::view-transition-new(root) {
+  animation: ios-nav-pop-in var(--ios-nav-duration) var(--ios-nav-curve) both;
+  z-index: 1;
+}
+
+/* ---- Reduced Transparency & Reduced Motion Accessibility ---- */
+
+@media (prefers-reduced-transparency: reduce) {
+  html.ios-native .promptbar,
+  html.ios-native .promptbar:focus-within,
+  html.ios-native .slash-picker,
+  html.ios-native .transcript-glass-panel,
+  html.ios-native .ink-nb-fab-pill,
+  html.ios-native .ink-nb-fab-launcher:not(.is-open),
+  html.ios-native .sheet,
+  html.ios-native .notes-capture-sheet,
+  html.ios-native .approval-sheet,
+  html.ios-native .approval-pill,
+  html.ios-native .planner-approval-card,
+  html.ios-native .dialog {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--bg-elev-2);
+    border-color: var(--border-strong);
+  }
+
+  html.ios-native .transcript-glass-panel {
+    background: var(--bg);
+  }
+
+  html.ios-native .turn-header.pinned.docked {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-strong));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.ios-native .promptbar,
+  html.ios-native .transcript-glass-panel,
+  html.ios-native .turn-header.pinned.docked,
+  html.ios-native .ink-nb-fab-pill {
+    transition: none;
+  }
+
+  html.ios-native[data-ios-nav-direction]::view-transition-old(root),
+  html.ios-native[data-ios-nav-direction]::view-transition-new(root) {
+    animation: none;
+  }
+}
+
+/* ---- PA-346: Seamless dark surface chrome for full-screen native TerminalPage ---- */
+/* Only targets single-column full-viewport `.terminal-page` directly under `#root`
+   (never `.desktop-shell` split-pane tabs), matching the native `#0b0e13` status bar
+   and safe areas set via `setThemeSurface`. Always pairs `--console` with `--console-text`. */
+html.ios-native #root > .terminal-page {
+  background: var(--console);
+  color: var(--console-text);
+}
+
+html.ios-native #root > .terminal-page > .topbar {
+  background: var(--console);
+  color: var(--console-text);
+  border-bottom-color: rgb(255 255 255 / 12%);
+}
+
+html.ios-native #root > .terminal-page > .topbar .title > span,
+html.ios-native #root > .terminal-page > .topbar .topbar-subtitle {
+  color: rgb(230 237 243 / 72%);
+}
+
+html.ios-native #root > .terminal-page > .topbar .round-btn,
+html.ios-native #root > .terminal-page > .topbar .icon-btn:not(.danger) {
+  color: var(--console-text);
+  border-color: rgb(255 255 255 / 18%);
+  background: rgb(255 255 255 / 8%);
+}
+
+html.ios-native #root > .terminal-page > .keybar {
+  background: var(--console);
+  color: var(--console-text);
+  border-top-color: rgb(255 255 255 / 12%);
+}
+
+html.ios-native #root > .terminal-page > .keybar button:not(.active) {
+  background: rgb(255 255 255 / 10%);
+  border-color: rgb(255 255 255 / 16%);
+  color: var(--console-text);
+}
+
+/* ---- PA-348: Bottom safe-area clearance while NativeBottomDockView is visible ---- */
+/* Applied strictly when the native shell sets `data-native-dock="visible"` on
+   `html.ios-native` (automatically cleared on Chat, Terminal, Notes/Ink Breakout,
+   soft keyboard open, App Lock, logout, and server switch). Zero impact in
+   regular desktop or mobile Safari browsers. */
+html.ios-native {
+  --ios-native-dock-inset: 0px;
+}
+
+html.ios-native[data-native-dock='visible'] {
+  --ios-native-dock-inset: 76px;
+  --safe-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--ios-native-dock-inset));
+}
+
+html.ios-native[data-native-dock='visible'] .hub-home .home-scroll,
+html.ios-native[data-native-dock='visible'] .fleet-page,
+html.ios-native[data-native-dock='visible'] .hub-agents-page,
+html.ios-native[data-native-dock='visible'] .notes-vault-page {
+  padding-bottom: calc(16px + var(--safe-bottom));
+}

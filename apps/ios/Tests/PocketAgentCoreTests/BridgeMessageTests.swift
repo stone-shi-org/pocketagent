@@ -110,6 +110,58 @@ final class BridgeMessageTests: XCTestCase {
                 drawingPolicy: .pencilOnly
             ))
         )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":8}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_1",
+                outputFormat: .pdf,
+                maxPages: 8
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_2","outputFormat":"jpeg"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_2",
+                outputFormat: .jpeg,
+                maxPages: DocumentScanLimits.defaultMaxPages
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_3"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(
+                requestId: "scan_3",
+                outputFormat: .pdf,
+                maxPages: DocumentScanLimits.defaultMaxPages
+            ))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"syncSpotlightItems","serverId":"srv-01","items":[{"id":"note-1","kind":"note","title":"  Architecture Plan ","route":"#/notes/v1/Architecture.md"},{"id":"proj-1","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"},{"id":"ws-1","kind":"workspace","title":"Knowledge Studio","route":"#/notes/v1"},{"id":"srv-1","kind":"server","title":"Home Hub","route":"#/"}]}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-01",
+                items: [
+                    SpotlightItem(id: "note-1", kind: .note, title: "Architecture Plan", route: "#/notes/v1/Architecture.md"),
+                    SpotlightItem(id: "proj-1", kind: .project, title: "PocketAgent", route: "#/new/%2Fsrc%2Fpa"),
+                    SpotlightItem(id: "ws-1", kind: .workspace, title: "Knowledge Studio", route: "#/notes/v1"),
+                    SpotlightItem(id: "srv-1", kind: .server, title: "Home Hub", route: "#/"),
+                ]
+            ))
+        )
     }
 
     func testRejectsUnauthorizedOriginAndSubframes() {
@@ -270,5 +322,754 @@ final class BridgeMessageTests: XCTestCase {
         ))
         XCTAssertTrue(keyScript.contains("172.20.0.34:18787"))
         XCTAssertTrue(keyScript.contains(#"new CustomEvent("pocketagent:native-key""#))
+    }
+
+    func testOpenDocumentScannerValidationAndPageCaps() throws {
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"openDocumentScanner"}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":""}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":"bad id"}"#, .invalidField("requestId")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"png"}"#, .invalidField("outputFormat")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":0}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":-3}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":21}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","maxPages":2.5}"#, .invalidField("maxPages")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","secret":"nope"}"#, .disallowedField("secret")),
+            (#"{"type":"openDocumentScanner","requestId":"scan_1","outputFormat":"pdf","body":"nope"}"#, .disallowedField("body")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Exact boundary maxPages == 1 and maxPages == DocumentScanLimits.maxPages succeed.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_min","outputFormat":"jpeg","maxPages":1}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(requestId: "scan_min", outputFormat: .jpeg, maxPages: 1))
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_max","outputFormat":"pdf","maxPages":20}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .openDocumentScanner(DocumentScanRequest(requestId: "scan_max", outputFormat: .pdf, maxPages: 20))
+        )
+
+        // Subframe & off-origin calls are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"openDocumentScanner","requestId":"scan_sub","outputFormat":"pdf"}"#,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+
+        // Scan result event script checks origin guard and round-trips PDF/JPEG payloads.
+        let pdfPayload = DocumentScanResultPayload.donePDF(
+            requestId: "scan_1",
+            pdfBase64: "JVBERi0xLjQ=",
+            byteLength: 8,
+            pageCount: 2,
+            scannedPageCount: 2,
+            truncated: false,
+            createdAt: "2026-12-25T00:00:00.000Z"
+        )
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let script = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-scan-result",
+            payload: pdfPayload,
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(script.contains(#"new CustomEvent("pocketagent:native-scan-result""#))
+        XCTAssertTrue(script.contains("window.location.origin"))
+
+        let bounded = try XCTUnwrap(DocumentScanRequestValidator.boundedPixelSize(widthPx: 4096, heightPx: 2048))
+        XCTAssertEqual(bounded.widthPx, 2048)
+        XCTAssertEqual(bounded.heightPx, 1024)
+        XCTAssertNil(DocumentScanRequestValidator.boundedPixelSize(widthPx: 0, heightPx: 100))
+    }
+
+    func testSyncSpotlightItemsValidationCapsAndBodySecretRejection() throws {
+        // Rejects body / secret / transcript / prompt / terminalOutput fields at item and envelope levels.
+        let forbiddenFieldCases: [(String, String)] = [
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","body":"private note text"}]}"##, "body"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","content":"markdown body"}]}"##, "content"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","transcript":"chat log"}]}"##, "transcript"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","prompt":"user prompt"}]}"##, "prompt"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","secret":"top-secret"}]}"##, "secret"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","token":"pah_1234567890abcdef"}]}"##, "token"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","items":[{"id":"n1","kind":"note","title":"Plan","route":"#/notes/v1/Plan.md","terminalOutput":"$ ls"}]}"##, "terminalOutput"),
+            (##"{"type":"syncSpotlightItems","serverId":"s1","secret":"leak","items":[]}"##, "secret"),
+        ]
+        for (raw, field) in forbiddenFieldCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected disallowedField(\(field)) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, .disallowedField(field))
+            }
+        }
+
+        // Rejects invalid envelope serverId and non-dictionary items.
+        let envelopeInvalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncSpotlightItems","serverId":"","items":[]}"#, .invalidField("serverId")),
+            (#"{"type":"syncSpotlightItems","serverId":"../evil","items":[]}"#, .invalidField("serverId")),
+            (#"{"type":"syncSpotlightItems","serverId":"s1","items":["not-an-object"]}"#, .invalidField("items")),
+        ]
+        for (raw, expected) in envelopeInvalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Direct title normalization still rejects multi-line and secret-like titles.
+        for badTitle in [
+            "Line 1\nLine 2",
+            "pah_0123456789abcdef",
+            "Bearer my-secret-token",
+            "Bearer auth design",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            XCTAssertThrowsError(try SpotlightRequestValidator.normalizeTitle(badTitle)) { error in
+                XCTAssertEqual(error as? BridgeMessageError, .invalidField("title"))
+            }
+        }
+
+        // Finding 1: Invalid / oversized / secret-like individual items are skipped without
+        // throwing away valid sibling items in the same batch (e.g. a ~55-char CJK note path
+        // percent-encoded past 512 chars, or a note titled "Bearer auth design").
+        let longCjkEncodedPath = String(repeating: "%E4%B8%AD", count: 58) // 522 chars
+        let longCjkRoute = "#/notes/v1/\(longCjkEncodedPath).md"
+        XCTAssertGreaterThan(longCjkRoute.count, SpotlightLimits.maxRouteLength)
+
+        let mixedPayload = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-mixed",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"Valid First","route":"#/notes/v1/First.md"},
+            {"id":"note:22222222222222222222222222222222","kind":"note","title":"Long CJK Note","route":"\(longCjkRoute)"},
+            {"id":"note:33333333333333333333333333333333","kind":"note","title":"Bearer auth design","route":"#/notes/v1/Bearer.md"},
+            {"id":"note:44444444444444444444444444444444","kind":"note","title":"Bearer my-secret-token","route":"#/notes/v1/Token.md"},
+            {"id":"note:55555555555555555555555555555555","kind":"note","title":"pah_0123456789abcdef","route":"#/notes/v1/Cred.md"},
+            {"id":"note:66666666666666666666666666666666","kind":"note","title":"-----BEGIN PRIVATE KEY-----","route":"#/notes/v1/Pem.md"},
+            {"id":"note:77777777777777777777777777777777","kind":"note","title":"Line 1\\nLine 2","route":"#/notes/v1/Multi.md"},
+            {"id":"note:88888888888888888888888888888888","kind":"transcript","title":"Chat","route":"#/c/1"},
+            {"id":"../bad","kind":"note","title":"Bad ID","route":"#/notes/v1/Bad.md"},
+            {"id":"note:99999999999999999999999999999999","kind":"note","title":"External","route":"https://evil.example.com/#/notes/v1"},
+            {"id":"note:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"note","title":"JS","route":"javascript:alert(1)"},
+            {"id":"note:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"note","title":"Query Secret","route":"#/notes/v1?token=abc"},
+            {"id":"project:cccccccccccccccccccccccccccccccc","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"}
+          ]
+        }
+        """
+        let mixedDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: mixedPayload,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            mixedDecoded,
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-mixed",
+                items: [
+                    SpotlightItem(
+                        id: "note:11111111111111111111111111111111",
+                        kind: .note,
+                        title: "Valid First",
+                        route: "#/notes/v1/First.md"
+                    ),
+                    SpotlightItem(
+                        id: "project:cccccccccccccccccccccccccccccccc",
+                        kind: .project,
+                        title: "PocketAgent",
+                        route: "#/new/%2Fsrc%2Fpa"
+                    ),
+                ]
+            ))
+        )
+
+        // Resync event script checks window.location.origin and main-frame guard.
+        let resyncOrigin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let resyncScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-spotlight-resync",
+            payload: SpotlightResyncEventPayload(reason: .enabled),
+            allowedOrigin: resyncOrigin
+        ))
+        XCTAssertTrue(resyncScript.contains(#"new CustomEvent("pocketagent:native-spotlight-resync""#))
+        XCTAssertTrue(resyncScript.contains("window.location.origin"))
+        XCTAssertTrue(resyncScript.contains("window !== window.top"))
+
+        // Enforces max item cap (100 allowed, 101 rejected) and 64 KB payload byte cap.
+        let longValidRoute = "#/notes/v1/" + String(repeating: "a", count: 492) + ".md"
+        XCTAssertLessThanOrEqual(longValidRoute.utf8.count, SpotlightLimits.maxRouteLength)
+        let longValidTitlePrefix = String(repeating: "T", count: 95)
+        let oversizedBatchItems = (0..<SpotlightLimits.maxItemsPerSync).map { idx in
+            let idHex = String(format: "%032x", idx)
+            return ##"{"id":"note:\##(idHex)","kind":"note","title":"\##(longValidTitlePrefix) \##(idx)","route":"\##(longValidRoute)?i=\##(idx)"}"##
+        }.joined(separator: ",")
+        let oversizedBatchJSON = #"{"type":"syncSpotlightItems","serverId":"srv-bytes","items":["# + oversizedBatchItems + "]}"
+        // Over 64 KB fails BridgeMessageDecoder.maxPayloadBytes, so web trims to fit <= 64 KB.
+        XCTAssertGreaterThan(oversizedBatchJSON.utf8.count, BridgeMessageDecoder.maxPayloadBytes)
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: oversizedBatchJSON,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .payloadTooLarge)
+        }
+        func makeSyncJSON(count: Int) -> String {
+            let items = (0..<count).map { idx in
+                ##"{"id":"n\##(idx)","kind":"note","title":"Note \##(idx)","route":"#/notes/v1/n\##(idx).md"}"##
+            }.joined(separator: ",")
+            return #"{"type":"syncSpotlightItems","serverId":"srv-cap","items":["# + items + "]}"
+        }
+
+        let maxDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: makeSyncJSON(count: SpotlightLimits.maxItemsPerSync),
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        if case .syncSpotlightItems(let req) = maxDecoded {
+            XCTAssertEqual(req.items.count, SpotlightLimits.maxItemsPerSync)
+        } else {
+            XCTFail("Expected syncSpotlightItems")
+        }
+
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: makeSyncJSON(count: SpotlightLimits.maxItemsPerSync + 1),
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidField("items"))
+        }
+
+        // Verifies per-server domainIdentifier format.
+        XCTAssertEqual(
+            SpotlightDomain.identifier(forServerID: "srv-123"),
+            "com.shifamily.pocketagent.server.srv-123"
+        )
+    }
+
+    func testSyncSpotlightItemsHandlesSurrogatePairsAndSkipsOverlongEmojiTitles() throws {
+        let prefix119 = String(repeating: "a", count: 119)
+        let prefix120 = String(repeating: "a", count: 120)
+
+        // Valid JSON surrogate pairs at the 120-character boundary (emoji U+1F600 and CJK Ext B U+20000)
+        // decode cleanly, while an over-long emoji title (>120 chars) is skipped without failing siblings.
+        let validAndOverlongJSON = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-unicode",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"\(prefix119)\\ud83d\\ude00","route":"#/notes/v1/Emoji.md"},
+            {"id":"note:22222222222222222222222222222222","kind":"note","title":"\(prefix119)\\ud840\\udc00","route":"#/notes/v1/CjkExtB.md"},
+            {"id":"note:33333333333333333333333333333333","kind":"note","title":"\(prefix120)\\ud83d\\ude00","route":"#/notes/v1/TooLongEmoji.md"},
+            {"id":"note:44444444444444444444444444444444","kind":"note","title":"\(prefix119)\\ud83d\\ude00 notes","route":"#/notes/v1/TooLongNotes.md"},
+            {"id":"project:55555555555555555555555555555555","kind":"project","title":"PocketAgent","route":"#/new/%2Fsrc%2Fpa"}
+          ]
+        }
+        """
+        let decoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: validAndOverlongJSON,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            decoded,
+            .syncSpotlightItems(SpotlightSyncRequest(
+                serverId: "srv-unicode",
+                items: [
+                    SpotlightItem(
+                        id: "note:11111111111111111111111111111111",
+                        kind: .note,
+                        title: prefix119 + "😀",
+                        route: "#/notes/v1/Emoji.md"
+                    ),
+                    SpotlightItem(
+                        id: "note:22222222222222222222222222222222",
+                        kind: .note,
+                        title: prefix119 + "\u{20000}",
+                        route: "#/notes/v1/CjkExtB.md"
+                    ),
+                    SpotlightItem(
+                        id: "project:55555555555555555555555555555555",
+                        kind: .project,
+                        title: "PocketAgent",
+                        route: "#/new/%2Fsrc%2Fpa"
+                    ),
+                ]
+            ))
+        )
+
+        // Confirm unpaired lone surrogate JSON is rejected at JSON decode time (proving JS must never split surrogate pairs).
+        let loneSurrogateJSON = """
+        {
+          "type": "syncSpotlightItems",
+          "serverId": "srv-unicode",
+          "items": [
+            {"id":"note:11111111111111111111111111111111","kind":"note","title":"\(prefix119)\\ud83d","route":"#/notes/v1/Broken.md"}
+          ]
+        }
+        """
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: loneSurrogateJSON,
+                frame: mainFrame,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .invalidJSON)
+        }
+    }
+
+    func testHapticClosedEnumValidationAndAppLockDenial() throws {
+        // Every allowed closed-enum haptic style decodes cleanly on an authorized main frame.
+        for style in NativeHapticStyle.allCases {
+            let json = #"{"type":"haptic","style":""# + style.rawValue + #""}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(
+                    jsonString: json,
+                    frame: mainFrame,
+                    originGuard: originGuard
+                ),
+                .haptic(style),
+                "Expected valid decode for style \(style.rawValue)"
+            )
+            // Allowed while unlocked, strictly denied while App Lock is active.
+            XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .haptic(style), isLocked: false), .allow)
+            XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .haptic(style), isLocked: true), .deny)
+            XCTAssertFalse(AppLockPolicy.allows(bridgeMessage: .haptic(style), isLocked: true))
+        }
+
+        // Rejects unknown enum values, wrong types, missing field, and extra fields.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"haptic"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":""}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"strong"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"LIGHT"}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":1}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":null}"#, .invalidField("style")),
+            (#"{"type":"haptic","style":"light","intensity":1.0}"#, .disallowedField("intensity")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Subframe & cross-origin haptic calls are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"haptic","style":"light"}"#,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+    }
+
+    func testSetSwipeBackEnabledValidationAndAppLockDenial() throws {
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setSwipeBackEnabled(true)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setSwipeBackEnabled(false)
+        )
+
+        // Enabling swipe-back is denied while App Lock is active; disabling passes through.
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(true), isLocked: false), .allow)
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(true), isLocked: true), .deny)
+        XCTAssertFalse(AppLockPolicy.allows(bridgeMessage: .setSwipeBackEnabled(true), isLocked: true))
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .setSwipeBackEnabled(false), isLocked: true), .allow)
+
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"setSwipeBackEnabled"}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":"true"}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":1}"#, .invalidField("enabled")),
+            (#"{"type":"setSwipeBackEnabled","enabled":null}"#, .invalidField("enabled")),
+            (##"{"type":"setSwipeBackEnabled","enabled":true,"route":"#/s/1"}"##, .disallowedField("route")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Cross-origin swipe-back toggles are rejected.
+        let crossOrigin = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "evil.example.com",
+            securityOriginPort: 443,
+            isMainFrame: true,
+            frameURL: URL(string: "https://evil.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"setSwipeBackEnabled","enabled":true}"#,
+                frame: crossOrigin,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .unauthorizedOrigin)
+        }
+    }
+
+    func testSetThemeSurfaceDecodingHexValidationAllowlistAndAppLockPolicy() throws {
+        // Valid surfaces and canonical lowercase `#rrggbb` normalization.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#FFFFFF"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setThemeSurface(ThemeSurfacePayload.defaultLight)
+        )
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0B0E13"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .setThemeSurface(ThemeSurfacePayload.defaultTerminal)
+        )
+        let darkDecoded = try BridgeMessageDecoder.decodeAndAuthorize(
+            jsonString: ##"{"type":"setThemeSurface","surface":"dark","backgroundHex":"#1a2b3c"}"##,
+            frame: mainFrame,
+            originGuard: originGuard
+        )
+        XCTAssertEqual(
+            darkDecoded,
+            .setThemeSurface(ThemeSurfacePayload(
+                surface: .dark,
+                backgroundHex: "#1a2b3c",
+                rgb: ThemeSurfaceRGB(red: 0x1A, green: 0x2B, blue: 0x3C)
+            ))
+        )
+
+        // Status bar content polarity: light surface -> dark content, dark/terminal -> light content.
+        XCTAssertFalse(ThemeSurfacePayload.defaultLight.prefersLightStatusBarContent)
+        XCTAssertTrue(ThemeSurfacePayload.defaultTerminal.prefersLightStatusBarContent)
+
+        // AppLockPolicy allows `setThemeSurface` as non-UI visual sync while locked.
+        XCTAssertEqual(
+            AppLockPolicy.evaluate(bridgeMessage: .setThemeSurface(.defaultTerminal), isLocked: true),
+            .allow
+        )
+        XCTAssertEqual(
+            AppLockPolicy.evaluate(bridgeMessage: .setThemeSurface(.defaultLight), isLocked: false),
+            .allow
+        )
+
+        // Rejects invalid surfaces, malformed hex strings, wrong types, and extra keys.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (##"{"type":"setThemeSurface"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"sepia","backgroundHex":"#ffffff"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"TERMINAL","backgroundHex":"#0b0e13"}"##, .invalidField("surface")),
+            (##"{"type":"setThemeSurface","surface":"light"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#fff"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#ffffff00"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"ffffff"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"#gggggg"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":" #ffffff "}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":"rgb(0,0,0)"}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"light","backgroundHex":123456}"##, .invalidField("backgroundHex")),
+            (##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0b0e13","extra":true}"##, .disallowedField("extra")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Subframe and cross-origin `setThemeSurface` messages are rejected.
+        let subframe = BridgeFrameContext(
+            securityOriginScheme: "https",
+            securityOriginHost: "hub.example.com",
+            securityOriginPort: 443,
+            isMainFrame: false,
+            frameURL: URL(string: "https://hub.example.com/")
+        )
+        XCTAssertThrowsError(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"setThemeSurface","surface":"terminal","backgroundHex":"#0b0e13"}"##,
+                frame: subframe,
+                originGuard: originGuard
+            )
+        ) { error in
+            XCTAssertEqual(error as? BridgeMessageError, .subframeRejected)
+        }
+    }
+
+    func testSyncNavStateDecodingEnumBoundsPrivacyAndAppLockPolicy() throws {
+        // Valid Hub home nav state with activeTab and bounded counts.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncNavState","routeKind":"home","isHub":true,"activeTab":"home","pendingApprovals":3,"runningAgents":2,"showDock":true}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncNavState(NavStateSyncPayload(
+                routeKind: .home,
+                isHub: true,
+                activeTab: .home,
+                pendingApprovals: 3,
+                runningAgents: 2,
+                showDock: true
+            ))
+        )
+
+        // Valid breakout state with `activeTab: null` and max counts (999).
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncNavState","routeKind":"ink-breakout","isHub":false,"activeTab":null,"pendingApprovals":999,"runningAgents":999,"showDock":false}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncNavState(NavStateSyncPayload(
+                routeKind: .inkBreakout,
+                isHub: false,
+                activeTab: nil,
+                pendingApprovals: 999,
+                runningAgents: 999,
+                showDock: false
+            ))
+        )
+
+        // Every closed-enum routeKind decodes cleanly.
+        for kind in NativeNavRouteKind.allCases {
+            let json = #"{"type":"syncNavState","routeKind":""# + kind.rawValue + #"","isHub":false,"activeTab":null,"pendingApprovals":0,"runningAgents":0,"showDock":false}"#
+            let decoded = try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard)
+            if case .syncNavState(let payload) = decoded {
+                XCTAssertEqual(payload.routeKind, kind)
+            } else {
+                XCTFail("Expected syncNavState")
+            }
+        }
+
+        // Rejects invalid enums, out-of-bounds counts, non-integers, bools as numbers, and privacy-violating extra keys.
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncNavState","routeKind":"unknown","isHub":false,"activeTab":null,"pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("routeKind")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":"true","activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("isHub")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"settings","pendingApprovals":0,"runningAgents":0,"showDock":true}"#, .invalidField("activeTab")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":-1,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":1000,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":1.5,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":true,"runningAgents":0,"showDock":true}"#, .invalidField("pendingApprovals")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":1000,"showDock":true}"#, .invalidField("runningAgents")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":1}"#, .invalidField("showDock")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true,"filePath":"/etc/passwd"}"#, .disallowedField("filePath")),
+            (#"{"type":"syncNavState","routeKind":"home","isHub":false,"activeTab":"home","pendingApprovals":0,"runningAgents":0,"showDock":true,"prompt":"secret"}"#, .disallowedField("prompt")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+    }
+
+    func testShowAndDismissApprovalBannerDecodingPrivacyBoundsAndOriginChecks() throws {
+        // Coding agent approval with hostId and relative hash URL.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"sess-42","hostId":"dev01","agentKind":"coding","url":"#/h/dev01/s/sess-42"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .showApprovalBanner(ApprovalBannerPayload(
+                approvalId: "ap-1",
+                sessionId: "sess-42",
+                hostId: "dev01",
+                agentKind: .coding,
+                url: "#/h/dev01/s/sess-42"
+            ))
+        )
+
+        // Pocket Agent approval without hostId, using same-origin absolute URL normalized to hash route.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: ##"{"type":"showApprovalBanner","approvalId":"ap-2","sessionId":"chat-9","agentKind":"pocket","url":"https://hub.example.com/#/planner/chat-9"}"##,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .showApprovalBanner(ApprovalBannerPayload(
+                approvalId: "ap-2",
+                sessionId: "chat-9",
+                hostId: nil,
+                agentKind: .pocket,
+                url: "#/planner/chat-9"
+            ))
+        )
+
+        // Valid dismissApprovalBanner.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"dismissApprovalBanner","approvalId":"ap-1"}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-1"))
+        )
+
+        // Rejects commands, diffs, prompts, filePaths, titles, bodies, oversized IDs, bad enums, and unsafe/cross-origin URLs.
+        let oversizedID = String(repeating: "a", count: NativeChromeLimits.maxIDLength + 1)
+        let oversizedURL = "#/s/" + String(repeating: "b", count: NativeChromeLimits.maxURLLength)
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","command":"rm -rf /"}"##, .disallowedField("command")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","diff":"-a\n+b"}"##, .disallowedField("diff")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","prompt":"secret prompt"}"##, .disallowedField("prompt")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","filePath":"/Users/me/.env"}"##, .disallowedField("filePath")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1","title":"Bash tool"}"##, .disallowedField("title")),
+            (##"{"type":"showApprovalBanner","approvalId":"bad id","sessionId":"s1","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("approvalId")),
+            (##"{"type":"showApprovalBanner","approvalId":""## + oversizedID + ##"","sessionId":"s1","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("approvalId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("sessionId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","hostId":"../etc","agentKind":"coding","url":"#/s/s1"}"##, .invalidField("hostId")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"shell","url":"#/s/s1"}"##, .invalidField("agentKind")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":""## + oversizedURL + ##""}"##, .invalidField("url")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"https://evil.example.com/#/s/s1"}"##, .unauthorizedOrigin),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"javascript:alert(1)"}"##, .unsafeURL("javascript:alert(1)")),
+            (##"{"type":"showApprovalBanner","approvalId":"ap-1","sessionId":"s1","agentKind":"coding","url":"#/s/s1?token=leak"}"##, .unsafeURL("#/s/s1?token=leak")),
+            (#"{"type":"dismissApprovalBanner","approvalId":""}"#, .invalidField("approvalId")),
+            (#"{"type":"dismissApprovalBanner","approvalId":"ap-1","reason":"auto"}"#, .disallowedField("reason")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // AppLockPolicy defers showApprovalBanner until unlock and allows dismissApprovalBanner while locked.
+        let sampleBanner = ApprovalBannerPayload(
+            approvalId: "ap-lock",
+            sessionId: "s1",
+            agentKind: .coding,
+            url: "#/s/s1"
+        )
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .showApprovalBanner(sampleBanner), isLocked: true), .deferUntilUnlocked)
+        XCTAssertEqual(AppLockPolicy.evaluate(bridgeMessage: .dismissApprovalBanner(DismissApprovalBannerPayload(approvalId: "ap-lock")), isLocked: true), .allow)
+    }
+
+    func testSyncVoiceStateDecodingBoundsAndPrivacyValidation() throws {
+        for mode in NativeVoiceMode.allCases {
+            let json = #"{"type":"syncVoiceState","active":true,"mode":""# + mode.rawValue + #"","muted":false,"level":0.42}"#
+            XCTAssertEqual(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: json, frame: mainFrame, originGuard: originGuard),
+                .syncVoiceState(VoiceStateSyncPayload(active: true, mode: mode, muted: false, level: 0.42))
+            )
+        }
+
+        // Inactive voice state allows `mode: null`.
+        XCTAssertEqual(
+            try BridgeMessageDecoder.decodeAndAuthorize(
+                jsonString: #"{"type":"syncVoiceState","active":false,"mode":null,"muted":false,"level":0}"#,
+                frame: mainFrame,
+                originGuard: originGuard
+            ),
+            .syncVoiceState(.inactive)
+        )
+
+        let invalidCases: [(String, BridgeMessageError)] = [
+            (#"{"type":"syncVoiceState","active":true,"mode":null,"muted":false,"level":0.2}"#, .invalidField("mode")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"whisper","muted":false,"level":0.2}"#, .invalidField("mode")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":-0.01}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":1.01}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":true}"#, .invalidField("level")),
+            (#"{"type":"syncVoiceState","active":"true","mode":"gemini-live","muted":false,"level":0.5}"#, .invalidField("active")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":1,"level":0.5}"#, .invalidField("muted")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":0.5,"transcript":"spoken words"}"#, .disallowedField("transcript")),
+            (#"{"type":"syncVoiceState","active":true,"mode":"gemini-live","muted":false,"level":0.5,"prompt":"secret"}"#, .disallowedField("prompt")),
+        ]
+        for (raw, expected) in invalidCases {
+            XCTAssertThrowsError(
+                try BridgeMessageDecoder.decodeAndAuthorize(jsonString: raw, frame: mainFrame, originGuard: originGuard),
+                "Expected \(expected) for \(raw)"
+            ) { error in
+                XCTAssertEqual(error as? BridgeMessageError, expected, "Mismatch for \(raw)")
+            }
+        }
+
+        // Origin-checked dock visibility and chrome action scripts enforce `window.location.origin`.
+        let origin = try XCTUnwrap(Origin(urlString: "https://hub.example.com"))
+        let showDockScript = try XCTUnwrap(BridgeJSON.makeDockVisibilityScript(visible: true, allowedOrigin: origin))
+        XCTAssertTrue(showDockScript.contains("dataset.nativeDock = 'visible'"))
+        XCTAssertTrue(showDockScript.contains("window.location.origin"))
+        XCTAssertTrue(showDockScript.contains("window !== window.top"))
+
+        let hideDockScript = try XCTUnwrap(BridgeJSON.makeDockVisibilityScript(visible: false, allowedOrigin: origin))
+        XCTAssertTrue(hideDockScript.contains("delete document.documentElement.dataset.nativeDock"))
+
+        let actionScript = try XCTUnwrap(BridgeJSON.makeDispatchEventScript(
+            name: "pocketagent:native-chrome-action",
+            payload: NativeChromeActionPayload(
+                action: .approvalAllow,
+                approvalId: "ap-1",
+                sessionId: "sess-1",
+                hostId: "dev01",
+                agentKind: .coding,
+                url: "#/h/dev01/s/sess-1",
+                source: .approvalBanner
+            ),
+            allowedOrigin: origin
+        ))
+        XCTAssertTrue(actionScript.contains(#"new CustomEvent("pocketagent:native-chrome-action""#))
+        XCTAssertTrue(actionScript.contains("window.location.origin"))
     }
 }

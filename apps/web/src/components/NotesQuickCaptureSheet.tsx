@@ -59,6 +59,10 @@ import { MicButton, type MicButtonHandle } from './MicButton.js';
 import { MicPicker } from './MicPicker.js';
 import { formatElapsed } from './PromptBox.js';
 import { isVoiceInputAvailable } from '../agent/feature-availability.js';
+import {
+  describeDocumentScanError,
+  documentScanResultToFiles,
+} from '../agent/document-scanner.js';
 import { nativeBridge } from '../native-bridge.js';
 import { formatNativeInkFilename, nativeInkResultToPngFile } from '../notes/native-ink.js';
 
@@ -131,6 +135,7 @@ export function NotesQuickCaptureSheet({
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
   const [nativeInkOpen, setNativeInkOpen] = useState(false);
+  const [scanningDocument, setScanningDocument] = useState(false);
 
   // PA-330: Clip URL -> raw/ state
   const [clipUrl, setClipUrl] = useState('');
@@ -502,6 +507,7 @@ export function NotesQuickCaptureSheet({
   };
 
   const handleTargetChange = (nextTarget: QuickCaptureMode): void => {
+    if (nextTarget !== target) nativeBridge.haptic('selection');
     setTarget(nextTarget);
     saveCapturePref(hostId, { vaultId, target: nextTarget });
     if (nextTarget !== 'clip') {
@@ -706,6 +712,7 @@ export function NotesQuickCaptureSheet({
       saveCapturePref(hostId, { vaultId: selectedVault.id, target: 'clip' });
       emitVaultTreeChanged({ hostId, vaultId: selectedVault.id });
       const payload = { vaultId: selectedVault.id, clip: result };
+      nativeBridge.haptic('success');
       setClipResult(payload);
       onClipped?.(payload);
     } catch (err) {
@@ -837,6 +844,7 @@ export function NotesQuickCaptureSheet({
             .catch(() => undefined);
         }
       }
+      nativeBridge.haptic('success');
       onCaptured(result);
       onClose();
     } catch (err) {
@@ -967,6 +975,7 @@ export function NotesQuickCaptureSheet({
                     aria-checked={taskDestination === 'board'}
                     className={taskDestination === 'board' ? 'active' : ''}
                     onClick={() => {
+                      if (taskDestination !== 'board') nativeBridge.haptic('selection');
                       setTaskDestination('board');
                       if (!boardPath && boards[0]) {
                         handleBoardChange(boards[0].path);
@@ -983,6 +992,7 @@ export function NotesQuickCaptureSheet({
                     aria-checked={taskDestination === 'daily'}
                     className={taskDestination === 'daily' ? 'active' : ''}
                     onClick={() => {
+                      if (taskDestination !== 'daily') nativeBridge.haptic('selection');
                       setTaskDestination('daily');
                       setError(null);
                     }}
@@ -1236,7 +1246,10 @@ export function NotesQuickCaptureSheet({
                     role="radio"
                     aria-checked={clipSourceTier === 'primary'}
                     className={clipSourceTier === 'primary' ? 'active' : ''}
-                    onClick={() => setClipSourceTier('primary')}
+                    onClick={() => {
+                      if (clipSourceTier !== 'primary') nativeBridge.haptic('selection');
+                      setClipSourceTier('primary');
+                    }}
                     disabled={submitting}
                   >
                     Primary
@@ -1246,7 +1259,10 @@ export function NotesQuickCaptureSheet({
                     role="radio"
                     aria-checked={clipSourceTier === 'commentary'}
                     className={clipSourceTier === 'commentary' ? 'active' : ''}
-                    onClick={() => setClipSourceTier('commentary')}
+                    onClick={() => {
+                      if (clipSourceTier !== 'commentary') nativeBridge.haptic('selection');
+                      setClipSourceTier('commentary');
+                    }}
                     disabled={submitting}
                   >
                     Commentary
@@ -1390,8 +1406,40 @@ export function NotesQuickCaptureSheet({
                 <AttachButton
                   anyFile
                   onFiles={uploadFiles}
-                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
                 />
+              )}
+              {target !== 'clip' && nativeBridge.capabilities.documentScanner && (
+                <button
+                  type="button"
+                  className="attach-btn"
+                  data-testid="notes-capture-scan-document"
+                  aria-label="Scan Document"
+                  title="Scan Document"
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
+                  onClick={() => {
+                    if (scanningDocument) return;
+                    setScanningDocument(true);
+                    void nativeBridge
+                      .openDocumentScanner({ outputFormat: 'pdf' })
+                      .then((result) => {
+                        if (result.status !== 'done') {
+                          const msg = describeDocumentScanError(result);
+                          if (msg) setError(msg);
+                          return;
+                        }
+                        const files = documentScanResultToFiles(result);
+                        if (files.length === 0) {
+                          setError('Could not read scanned document.');
+                          return;
+                        }
+                        uploadFiles(files);
+                      })
+                      .finally(() => setScanningDocument(false));
+                  }}
+                >
+                  <Icon name="scan" size={16} />
+                </button>
               )}
               {target !== 'clip' && nativeBridge.capabilities.pencilKit && (
                 <button
@@ -1400,7 +1448,7 @@ export function NotesQuickCaptureSheet({
                   data-testid="notes-capture-native-ink"
                   aria-label="Sketch with native PencilKit"
                   title="Sketch with native PencilKit (experimental)"
-                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen}
+                  disabled={submitting || isRecording || isTranscribing || nativeInkOpen || scanningDocument}
                   onClick={() => {
                     if (nativeInkOpen) return;
                     setNativeInkOpen(true);

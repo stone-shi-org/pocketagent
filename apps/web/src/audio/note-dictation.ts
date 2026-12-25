@@ -240,6 +240,7 @@ export interface LiveListenControllerLike {
   start(): Promise<void>;
   stop(): Promise<void>;
   flush?: () => boolean;
+  setMuted?: (muted: boolean) => void;
 }
 
 export type BatchTranscribeFn = (
@@ -319,6 +320,7 @@ export class NoteDictationController {
   private started = false;
   private stopping = false;
   private ended = false;
+  private muted = false;
   private stopPromise: Promise<void> | null = null;
 
   // Streaming path resources
@@ -359,6 +361,20 @@ export class NoteDictationController {
 
   isActive(): boolean {
     return this.started && !this.ended;
+  }
+
+  get isMuted(): boolean {
+    return this.muted;
+  }
+
+  setMuted(muted: boolean): void {
+    const next = Boolean(muted);
+    if (this.muted === next) return;
+    this.muted = next;
+    this.liveListen?.setMuted?.(next);
+    if (next) {
+      this.opts.onLevel?.(0);
+    }
   }
 
   private releaseNativeAudio: (() => void) | null = null;
@@ -641,7 +657,7 @@ export class NoteDictationController {
   }
 
   private onStreamingAudioFrame(frame: Float32Array): void {
-    if (this.ended || this.stopping) return;
+    if (this.ended || this.stopping || this.muted) return;
     const energy = rms(frame);
     this.opts.onLevel?.(energy);
 
@@ -864,6 +880,9 @@ export class NoteDictationController {
       ? this.opts.createLiveListen(liveOpts)
       : new LiveListenController(liveOpts);
     this.liveListen = controller;
+    if (this.muted) {
+      controller.setMuted?.(true);
+    }
 
     try {
       await controller.start();

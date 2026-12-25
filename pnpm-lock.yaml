@@ -159,6 +159,9 @@ importers:
 
   apps/hub:
     dependencies:
+      '@fastify/compress':
+        specifier: 9.4.2
+        version: 9.4.2
       '@fastify/cookie':
         specifier: ^11.0.2
         version: 11.1.2
@@ -232,6 +235,9 @@ importers:
       '@anthropic-ai/claude-agent-sdk':
         specifier: ^0.3.227
         version: 0.3.227(@anthropic-ai/sdk@0.116.0(zod@3.25.76))(@modelcontextprotocol/sdk@1.30.0(supports-color@8.1.1)(zod@3.25.76))(zod@3.25.76)
+      '@fastify/compress':
+        specifier: 9.4.2
+        version: 9.4.2
       '@fastify/cookie':
         specifier: ^11.0.2
         version: 11.1.2
@@ -1067,6 +1073,9 @@ packages:
 
   '@fastify/ajv-compiler@4.0.6':
     resolution: {integrity: sha512-NtuzM0SfaMJbGlnjr9LWQUN5LzgSrbB8tf/wRZNas+4E1O/Nmzl53e7ruT61HDZyRCJGC6FxIogmNZO1c5ETBA==}
+
+  '@fastify/compress@9.4.2':
+    resolution: {integrity: sha512-jPL7ibSB/DUAnGvO0yf7QjZsp4Z1hWus2+RirQC2qTYtzfJouUslaDzjUgFwRJbDOBEPfpgdDjOZ+uAjnk41qg==}
 
   '@fastify/cookie@11.1.2':
     resolution: {integrity: sha512-Dtrpk/YOGUsbRMvP/8ZqPpwnMRv0qSqodFdoQ2B589Obc7jw4s4Qla+cV72Bsm7WsZJnqlYFX/i7uSBq0xzg6g==}
@@ -4962,6 +4971,12 @@ snapshots:
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       fast-uri: 4.1.2
+
+  '@fastify/compress@9.4.2':
+    dependencies:
+      '@fastify/accept-negotiator': 2.1.0
+      fastify-plugin: 6.0.0
+      mime-db: 1.54.0
 
   '@fastify/cookie@11.1.2':
     dependencies:

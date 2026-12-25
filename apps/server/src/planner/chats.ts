@@ -2405,12 +2405,15 @@ export class PlannerChatService {
   private attentionFor(
     chat: PlannerChat,
     waiting = false,
-  ): { awaitingApproval: boolean; unread: boolean } {
+  ): { awaitingApproval: boolean; pendingApprovalId?: string; unread: boolean } {
     let awaitingApproval = false;
-    for (const pending of this.pendingTurns.values()) {
+    let pendingApprovalId: string | undefined;
+    for (const [approvalId, pending] of this.pendingTurns.entries()) {
       if (pending.chatId === chat.id) {
         awaitingApproval = true;
-        break;
+        if (pending.kind !== 'browser_help' && pendingApprovalId === undefined) {
+          pendingApprovalId = approvalId;
+        }
       }
     }
     const unread =
@@ -2418,7 +2421,11 @@ export class PlannerChatService {
       !this.activeTurns.has(chat.id) &&
       !waiting &&
       isUnread(chat.lastActivityAt, readChatReadAt(this.opts.db, 'planner', chat.id));
-    return { awaitingApproval, unread };
+    return {
+      awaitingApproval,
+      ...(pendingApprovalId !== undefined ? { pendingApprovalId } : {}),
+      unread,
+    };
   }
 
   /** PA-199 (Round 4 §2): true when a real turn (not just the boot gate) is live or parked on `chatId`. */

@@ -9,11 +9,13 @@ import UIKit
 public struct RootShellView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ObservedObject private var store: ServerStore
     @ObservedObject private var appLock: AppLockManager
     @ObservedObject private var intentRouter = PendingIntentRouter.shared
     @StateObject private var shellState = WebShellState()
+    @StateObject private var chromeStore = NativeChromeStore()
 
     private let launchRequest: WindowLaunchRequest?
     private let lastRouteStore = LastRouteStore()
@@ -21,6 +23,8 @@ public struct RootShellView: View {
     @State private var pinnedProfileID: UUID?
     @State private var initialURL: URL?
     @State private var navigationCommand: WebNavigationCommand?
+    @State private var hardwareKeyCommand: WebHardwareKeyCommand?
+    @State private var chromeActionCommand: WebChromeActionCommand?
     @State private var reloadToken = 0
     @State private var flushCookiesToken = 0
     @State private var showingSwitcher = false
@@ -54,6 +58,20 @@ public struct RootShellView: View {
         UIDevice.current.userInterfaceIdiom == .pad && UIApplication.shared.supportsMultipleScenes
     }
 
+    private var isDarkSurfaceActive: Bool {
+        activeProfile != nil
+            && !appLock.isLocked
+            && shellState.loadError == nil
+            && shellState.themeSurface.prefersLightStatusBarContent
+    }
+
+    private var activeSurfaceColor: Color {
+        guard activeProfile != nil, !appLock.isLocked, shellState.loadError == nil else {
+            return PocketTheme.background
+        }
+        return Color(themeSurface: shellState.themeSurface)
+    }
+
     private var switcherPresentedBinding: Binding<Bool> {
         Binding(
             get: { showingSwitcher && !appLock.isLocked },
@@ -70,7 +88,9 @@ public struct RootShellView: View {
 
     public var body: some View {
         ZStack {
-            PocketTheme.background.ignoresSafeArea()
+            activeSurfaceColor
+                .ignoresSafeArea()
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: shellState.themeSurface)
 
             if let activeProfile {
                 ZStack(alignment: .top) {
@@ -78,9 +98,12 @@ public struct RootShellView: View {
                         profile: activeProfile,
                         initialURL: initialURL,
                         shellState: shellState,
+                        chromeStore: chromeStore,
                         reloadToken: reloadToken,
                         flushCookiesToken: flushCookiesToken,
                         navigationCommand: navigationCommand,
+                        hardwareKeyCommand: hardwareKeyCommand,
+                        chromeActionCommand: chromeActionCommand,
                         isLocked: appLock.isLocked,
                         isLockedProvider: { [weak appLock] in appLock?.isLocked ?? false },
                         onDidFinishLoad: { profileID, date in
@@ -129,10 +152,9 @@ public struct RootShellView: View {
                             }
                         )
                         .transition(.opacity)
+                        .preferredColorScheme(.light)
                     } else if !appLock.isLocked {
-                        FloatingShellMenuButton(containerSize: shellBounds) {
-                            openServerSwitcherIfUnlocked()
-                        }
+                        nativeChromeOverlays(for: activeProfile)
                     }
                 }
                 .background(
@@ -153,6 +175,7 @@ public struct RootShellView: View {
                         shellState.loadError = nil
                     }
                 )
+                .preferredColorScheme(.light)
             }
 
             // Synchronous fallback while `SceneLockWindowHost` waits for its
@@ -161,6 +184,7 @@ public struct RootShellView: View {
             if appLock.isLocked && !hasLockWindow {
                 LockScreenView(appLock: appLock)
                     .transition(.opacity)
+                    .preferredColorScheme(.light)
             }
         }
         .background(
@@ -170,7 +194,7 @@ public struct RootShellView: View {
                 onWindowOverlayChanged: { hasLockWindow = $0 }
             )
         )
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isDarkSurfaceActive ? .dark : .light)
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
             if AppLockPolicy.shouldPromotePendingSheet(
                 isLocked: appLock.isLocked,
@@ -210,6 +234,7 @@ public struct RootShellView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(PocketTheme.elevated)
+            .preferredColorScheme(.light)
             .onAppear {
                 appLock.refreshAvailability()
             }
@@ -228,6 +253,7 @@ public struct RootShellView: View {
                     onboardingSheetMode = nil
                 }
             )
+            .preferredColorScheme(.light)
         }
         .onOpenURL { url in
             handleDeepLink(url)
@@ -241,7 +267,23 @@ public struct RootShellView: View {
                 break
             }
         }
+        .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
+            handleSpotlightActivity(activity)
+        }
+        .focusedSceneValue(
+            \.pocketAgentSceneActions,
+            appLock.isLocked || activeProfile == nil
+                ? nil
+                : PocketAgentSceneActions(
+                    canOpenNewWindow: isMultiWindowSupported,
+                    performAction: { action in
+                        handleMenuHardwareKeyAction(action)
+                    }
+                )
+        )
         .onChange(of: appLock.isLocked) { _, newLocked in
+            chromeStore.setLocked(newLocked)
+            SpotlightIndexManager.shared.setLocked(newLocked, profiles: store.profiles)
             if newLocked {
                 dismissPresentedSwiftUISheets()
                 deferredUnlock.clear()
@@ -258,6 +300,9 @@ public struct RootShellView: View {
                 deferredUnlock.clear()
             }
         }
+        .onChange(of: shellState.loadError != nil) { _, hasError in
+            chromeStore.setHasLoadError(hasError)
+        }
         .onChange(of: intentRouter.pending) { _, newRequest in
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
@@ -269,6 +314,8 @@ public struct RootShellView: View {
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
                 LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
+                SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
+                chromeStore.resetStateOnLogoutOrServerSwitch()
             }
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
@@ -281,6 +328,7 @@ public struct RootShellView: View {
                 profiles: newProfiles,
                 activeProfileID: store.activeProfileID
             )
+            SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -322,10 +370,13 @@ public struct RootShellView: View {
             }
         }
         .task {
+            chromeStore.setLocked(appLock.isLocked)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
             )
+            SpotlightIndexManager.shared.setLocked(appLock.isLocked, profiles: store.profiles)
+            SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
             if appLock.isLocked && !didAttemptAutoUnlock {
                 didAttemptAutoUnlock = true
                 await appLock.unlock()
@@ -335,6 +386,144 @@ public struct RootShellView: View {
                 consumeDeferredUnlockEventIfReady()
             }
         }
+    }
+
+    @ViewBuilder
+    private func nativeChromeOverlays(for profile: ServerProfile) -> some View {
+        let springAnim: Animation? = reduceMotion
+            ? nil
+            : .spring(response: 0.34, dampingFraction: 0.84)
+
+        ZStack {
+            // Top overlays: Approval Banner and Voice HUD pill.
+            VStack(spacing: 8) {
+                if let banner = chromeStore.currentApprovalBanner {
+                    ApprovalBannerView(
+                        banner: banner,
+                        additionalQueuedCount: chromeStore.additionalApprovalCount,
+                        isLocked: appLock.isLocked,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onOpen: { dispatchApprovalDecision(.open) },
+                        onAllow: { dispatchApprovalDecision(.allow) },
+                        onDeny: { dispatchApprovalDecision(.deny) },
+                        onHideLocally: { chromeStore.dismissCurrentApprovalLocally() }
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if chromeStore.isVoiceHUDVisible {
+                    VoiceHUDView(
+                        voice: chromeStore.voice.voice,
+                        isLocked: appLock.isLocked,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onToggleMute: {
+                            guard let action = chromeStore.voice.actionForHUDToggleMute(
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onStop: {
+                            guard let action = chromeStore.voice.actionForHUDStop(
+                                isLocked: appLock.isLocked
+                            ) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        }
+                    )
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .animation(springAnim, value: chromeStore.currentApprovalBanner)
+            .animation(springAnim, value: chromeStore.isVoiceHUDVisible)
+
+            // Bottom overlay: floating glass capsule dock (collapses on Chat/Terminal/Breakout/Keyboard).
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if chromeStore.dock.isVisible {
+                    NativeBottomDockView(
+                        state: chromeStore.dock,
+                        isDarkSurface: isDarkSurfaceActive,
+                        onSelectTab: { tab in
+                            guard let action = chromeStore.dock.actionForTabTap(tab) else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onQuickCapture: {
+                            guard let action = chromeStore.dock.actionForQuickCapture() else { return }
+                            chromeActionCommand = WebChromeActionCommand(payload: action)
+                        },
+                        onOpenServerSwitcher: {
+                            openServerSwitcherIfUnlocked()
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .animation(springAnim, value: chromeStore.dock.isVisible)
+
+            // iPad Breakout Live Status Pill (draggable, collapsible corner capsule).
+            if chromeStore.livePill.isVisible {
+                LiveStatusPillView(
+                    state: chromeStore.livePill,
+                    containerSize: shellBounds,
+                    isDarkSurface: isDarkSurfaceActive,
+                    onOpenAgents: {
+                        openAgentsFromLiveStatusPill(for: profile)
+                    },
+                    onToggleCollapsed: {
+                        withAnimation(springAnim) {
+                            chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
+                        }
+                    }
+                )
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Fallback edge `...` Server Switcher shown only while the bottom dock is collapsed.
+            if chromeStore.dock.shouldShowFloatingEdgeSwitcher {
+                FloatingShellMenuButton(
+                    containerSize: shellBounds,
+                    isDarkSurface: isDarkSurfaceActive
+                ) {
+                    openServerSwitcherIfUnlocked()
+                }
+            }
+        }
+        .animation(springAnim, value: chromeStore.livePill.isVisible)
+        .ignoresSafeArea(.keyboard)
+    }
+
+    private func dispatchApprovalDecision(_ decision: NativeApprovalBannerDecision) {
+        guard !appLock.isLocked,
+              let action = chromeStore.triggerApprovalDecision(decision) else {
+            return
+        }
+        chromeActionCommand = WebChromeActionCommand(payload: action)
+    }
+
+    private func openAgentsFromLiveStatusPill(for profile: ServerProfile) {
+        guard !appLock.isLocked,
+              let action = chromeStore.livePill.actionForTapOpenAgents() else {
+            return
+        }
+        if isMultiWindowSupported,
+           AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+           let targetURL = DeepLinkRouter.buildURL(
+               baseURLString: profile.urlString,
+               hashOrPath: chromeStore.livePill.agentsTargetHashRoute
+           ) {
+            let request = WindowLaunchRequest(
+                profileID: profile.id,
+                urlString: targetURL.absoluteString,
+                isBreakout: false
+            )
+            openWindow(id: WindowLaunchRequest.sceneID, value: request)
+            return
+        }
+        chromeActionCommand = WebChromeActionCommand(payload: action)
     }
 
     private func openNewWindow(for profile: ServerProfile) {
@@ -410,6 +599,59 @@ public struct RootShellView: View {
             handleParsedDeepLink(link, actionOverride: nil, notificationTag: nil)
         case .userActivity(let request):
             applyLaunchRequest(request)
+        case .spotlightActivity(let target):
+            applySpotlightActivity(target)
+        }
+    }
+
+    private func handleSpotlightActivity(_ activity: NSUserActivity) {
+        guard let target = DeepLinkRouter.parseSpotlightActivity(activity) else { return }
+        switch deferredUnlock.enqueue(.spotlightActivity(target), isLocked: appLock.isLocked) {
+        case .allow:
+            applySpotlightActivity(target)
+        case .deferUntilUnlocked, .deny:
+            break
+        }
+    }
+
+    private func applySpotlightActivity(_ target: SpotlightActivityTarget) {
+        guard let matching = store.profiles.first(where: {
+            $0.id.uuidString.lowercased() == target.serverID.lowercased()
+        }) else {
+            return
+        }
+        if matching.id != activeProfile?.id {
+            store.select(id: matching.id)
+            pinnedProfileID = nil
+            initialURL = nil
+        }
+        let context = deepLinkContext(for: matching)
+        guard let resolved = DeepLinkRouter.resolve(spotlightTarget: target, context: context) else {
+            return
+        }
+        dispatchResolvedRoute(
+            resolved.resolvedRoute,
+            profile: matching,
+            actionOverride: nil,
+            notificationTag: nil
+        )
+    }
+
+    private func handleMenuHardwareKeyAction(_ action: HardwareKeyAction) {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: appLock.isLocked) else { return }
+        switch action {
+        case .reload:
+            reloadToken &+= 1
+        case .openServerSwitcher:
+            openServerSwitcherIfUnlocked()
+        case .newWindow:
+            guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked),
+                  let profile = activeProfile else { return }
+            openNewWindow(for: profile)
+        case .lockApp:
+            appLock.lockIfEnabled()
+        case .forwardToWeb, .navigateBack:
+            hardwareKeyCommand = WebHardwareKeyCommand(action: action)
         }
     }
 
@@ -518,6 +760,7 @@ public struct RootShellView: View {
 /// `WKWebView` (container bounds are measured from the background instead).
 private struct FloatingShellMenuButton: View {
     let containerSize: CGSize
+    let isDarkSurface: Bool
     let action: () -> Void
 
     @State private var normalizedY: CGFloat = 0.72
@@ -548,12 +791,17 @@ private struct FloatingShellMenuButton: View {
         Button(action: action) {
             Image(systemName: "ellipsis")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(PocketTheme.text.opacity(0.72))
+                .foregroundStyle(isDarkSurface ? Color.white.opacity(0.86) : PocketTheme.text.opacity(0.72))
                 .frame(width: buttonSize, height: buttonSize)
                 .background(.ultraThinMaterial, in: Circle())
                 .overlay(
                     Circle()
-                        .stroke(PocketTheme.borderStrong.opacity(0.85), lineWidth: 0.75)
+                        .stroke(
+                            isDarkSurface
+                                ? Color.white.opacity(0.24)
+                                : PocketTheme.borderStrong.opacity(0.85),
+                            lineWidth: 0.75
+                        )
                 )
                 .shadow(color: .black.opacity(0.08), radius: 6, x: 0, y: 2)
         }

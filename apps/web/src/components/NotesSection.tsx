@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import {
   buildNewCanvasPath,
   buildNewDashboardPath,
@@ -52,11 +52,16 @@ import {
   submitCreateNotebookPayload,
   type CreateNotebookRequestPayload,
 } from './NewNotebookDialog.js';
-import { NotesQuickCaptureSheet } from './NotesQuickCaptureSheet.js';
+import { lazyWithRetry } from '../lazy-with-retry.js';
 import {
   consumePendingNotesQuickCapture,
   subscribeNotesQuickCapture,
 } from '../native-bridge.js';
+
+const NotesQuickCaptureSheet = lazyWithRetry(
+  () => import('./NotesQuickCaptureSheet.js').then((m) => ({ default: m.NotesQuickCaptureSheet })),
+  'NotesQuickCaptureSheet',
+);
 import { codeServerLink, GIT_STATUS_LABEL, isShortGitBranch } from './ProjectList.js';
 import {
   MenuSubmenu,
@@ -1123,27 +1128,29 @@ export function NotesSection({
         })}
 
       {captureModal.open && vaults.length > 0 && (
-        <NotesQuickCaptureSheet
-          vaults={vaults}
-          initialVaultId={captureModal.vaultId}
-          onClose={() => setCaptureModal({ open: false, vaultId: null })}
-          onCaptured={(result) => {
-            setLastClip(null);
-            setLastCapture(result);
-            void onRefresh();
-          }}
-          onClipped={(result) => {
-            setLastCapture(null);
-            setLastClip(result);
-            void onRefresh();
-          }}
-          onOpenNote={(targetVaultId, targetPath) => {
-            setLastClip(null);
-            onOpenVault(targetVaultId, targetPath);
-          }}
-          onIngestInChat={handleIngestClipInChat}
-          onApiError={onApiError}
-        />
+        <Suspense fallback={null}>
+          <NotesQuickCaptureSheet
+            vaults={vaults}
+            initialVaultId={captureModal.vaultId}
+            onClose={() => setCaptureModal({ open: false, vaultId: null })}
+            onCaptured={(result) => {
+              setLastClip(null);
+              setLastCapture(result);
+              void onRefresh();
+            }}
+            onClipped={(result) => {
+              setLastCapture(null);
+              setLastClip(result);
+              void onRefresh();
+            }}
+            onOpenNote={(targetVaultId, targetPath) => {
+              setLastClip(null);
+              onOpenVault(targetVaultId, targetPath);
+            }}
+            onIngestInChat={handleIngestClipInChat}
+            onApiError={onApiError}
+          />
+        </Suspense>
       )}
 
       {showCreate && (

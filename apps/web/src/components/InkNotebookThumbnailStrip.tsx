@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   generatePaperPageSpec,
   generatePlannerPageSpec,
@@ -334,7 +335,10 @@ function GoodnotesFilterPill({
           title="All pages"
           aria-label="All pages"
           data-testid="ink-nb-panel-tab-all"
-          onClick={() => onSelect('all')}
+          onClick={() => {
+            if (tab !== 'all') nativeBridge.haptic('selection');
+            onSelect('all');
+          }}
         >
           <Icon name="dashboard" size={14} />
         </button>
@@ -346,7 +350,10 @@ function GoodnotesFilterPill({
           title={`Flagged pages (${flaggedCount})`}
           aria-label={`Flagged pages (${flaggedCount})`}
           data-testid="ink-nb-panel-tab-flagged"
-          onClick={() => onSelect('flagged')}
+          onClick={() => {
+            if (tab !== 'flagged') nativeBridge.haptic('selection');
+            onSelect('flagged');
+          }}
         >
           <Icon name="bookmark" size={14} />
           {flaggedCount > 0 && <span className="ink-nb-pill-badge">{flaggedCount}</span>}
@@ -360,7 +367,10 @@ function GoodnotesFilterPill({
           aria-label={`Inked only (${inkedCount})`}
           data-testid="ink-nb-inked-only-toggle"
           aria-pressed={tab === 'inked'}
-          onClick={() => onSelect(tab === 'inked' ? 'all' : 'inked')}
+          onClick={() => {
+            nativeBridge.haptic('selection');
+            onSelect(tab === 'inked' ? 'all' : 'inked');
+          }}
         >
           <Icon name="outline" size={14} />
           {inkedCount > 0 && <span className="ink-nb-pill-badge">{inkedCount}</span>}

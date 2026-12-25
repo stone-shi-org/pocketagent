@@ -36,8 +36,29 @@ public struct ResolvedRoute: Equatable, Sendable {
     }
 }
 
-/// Maps `pocketagent://open?route=...` links, `AppIntents`, and notification URLs
-/// onto the exact hash routes parsed by `apps/web/src/hooks/useHashRoute.ts`.
+/// Resolved CoreSpotlight search result activity routing target.
+public struct ResolvedSpotlightActivity: Equatable, Sendable {
+    public let serverID: String
+    public let resolvedRoute: ResolvedRoute
+    public let kind: SpotlightItemKind?
+    public let itemID: String?
+
+    public init(
+        serverID: String,
+        resolvedRoute: ResolvedRoute,
+        kind: SpotlightItemKind? = nil,
+        itemID: String? = nil
+    ) {
+        self.serverID = serverID
+        self.resolvedRoute = resolvedRoute
+        self.kind = kind
+        self.itemID = itemID
+    }
+}
+
+/// Maps `pocketagent://open?route=...` links, `AppIntents`, Spotlight activities,
+/// and notification URLs onto the exact hash routes parsed by
+/// `apps/web/src/hooks/useHashRoute.ts`.
 ///
 /// Canonical breakout routes in `useHashRoute.ts` are `#/breakout/notes/<vaultId>`
 /// and `#/breakout/ink/<vaultId>`. Legacy shorthand prefixes (`#/notes-breakout/`
@@ -134,6 +155,58 @@ public enum DeepLinkRouter {
         case .openSwitcher, .prefillServer:
             return nil
         }
+    }
+
+    /// Extracts a validated `SpotlightActivityTarget` from a CoreSpotlight
+    /// `CSSearchableItemActionType` activity payload.
+    public static func parseSpotlightActivity(
+        activityType: String,
+        userInfo: [AnyHashable: Any]?
+    ) -> SpotlightActivityTarget? {
+        guard activityType == SpotlightConstants.searchableItemActionType,
+              let identifier = userInfo?[SpotlightConstants.searchableItemActivityIdentifierKey] as? String else {
+            return nil
+        }
+        return SpotlightDomain.parseActivityIdentifier(identifier)
+    }
+
+    public static func parseSpotlightActivity(_ userActivity: NSUserActivity) -> SpotlightActivityTarget? {
+        parseSpotlightActivity(activityType: userActivity.activityType, userInfo: userActivity.userInfo)
+    }
+
+    /// Resolves a validated `SpotlightActivityTarget` into a canonical in-app route.
+    public static func resolve(
+        spotlightTarget: SpotlightActivityTarget,
+        context: DeepLinkContext
+    ) -> ResolvedSpotlightActivity? {
+        guard let resolved = resolve(rawRoute: spotlightTarget.route, context: context) else {
+            return nil
+        }
+        return ResolvedSpotlightActivity(
+            serverID: spotlightTarget.serverID,
+            resolvedRoute: resolved,
+            kind: spotlightTarget.kind,
+            itemID: spotlightTarget.itemID
+        )
+    }
+
+    public static func resolveSpotlightActivity(
+        activityType: String,
+        userInfo: [AnyHashable: Any]?,
+        context: DeepLinkContext
+    ) -> ResolvedSpotlightActivity? {
+        guard let target = parseSpotlightActivity(activityType: activityType, userInfo: userInfo) else {
+            return nil
+        }
+        return resolve(spotlightTarget: target, context: context)
+    }
+
+    public static func resolveSpotlightActivity(
+        _ userActivity: NSUserActivity,
+        context: DeepLinkContext
+    ) -> ResolvedSpotlightActivity? {
+        guard let target = parseSpotlightActivity(userActivity) else { return nil }
+        return resolve(spotlightTarget: target, context: context)
     }
 
     /// Normalizes a raw route (`#/agents`, `/#/agents`, `/agents`, `s/123`) into

@@ -14,6 +14,10 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let audioSession: Bool
     public let pencilKit: Bool
     public let liveActivities: Bool
+    public let documentScanner: Bool
+    public let spotlight: Bool
+    public let haptics: Bool
+    public let nativeChrome: Bool
 
     public init(
         localNotify: Bool = true,
@@ -21,7 +25,11 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         multiWindow: Bool = false,
         audioSession: Bool = true,
         pencilKit: Bool = false,
-        liveActivities: Bool = false
+        liveActivities: Bool = false,
+        documentScanner: Bool = false,
+        spotlight: Bool = false,
+        haptics: Bool = true,
+        nativeChrome: Bool = true
     ) {
         self.localNotify = localNotify
         self.apns = apns
@@ -29,6 +37,10 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.audioSession = audioSession
         self.pencilKit = pencilKit
         self.liveActivities = liveActivities
+        self.documentScanner = documentScanner
+        self.spotlight = spotlight
+        self.haptics = haptics
+        self.nativeChrome = nativeChrome
     }
 }
 
@@ -37,17 +49,20 @@ public struct BridgeBootstrapConfig: Codable, Equatable, Sendable {
     public let platform: BridgePlatform
     public let appVersion: String
     public let allowedOrigin: String
+    public let serverId: String?
     public let capabilities: BridgeCapabilities
 
     public init(
         platform: BridgePlatform,
         appVersion: String,
         allowedOrigin: String,
+        serverId: String? = nil,
         capabilities: BridgeCapabilities
     ) {
         self.platform = platform
         self.appVersion = appVersion
         self.allowedOrigin = allowedOrigin
+        self.serverId = serverId
         self.capabilities = capabilities
     }
 }
@@ -92,6 +107,17 @@ public struct NativeNotificationPayload: Codable, Equatable, Hashable, Sendable 
     }
 }
 
+/// Closed enum of native tactile feedback styles accepted by `haptic(style)`.
+public enum NativeHapticStyle: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case light
+    case medium
+    case heavy
+    case selection
+    case success
+    case warning
+    case error
+}
+
 /// Exhaustive wire message identifiers matching `BridgeMessage` and `BridgeMessageDecoder`.
 ///
 /// Kept paired with `BridgeMessage.kind` and `BridgeMessageDecoder.decode` so
@@ -106,6 +132,15 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case openNativeInkSheet
     case syncLiveActivity
     case endLiveActivity
+    case openDocumentScanner
+    case syncSpotlightItems
+    case haptic
+    case setSwipeBackEnabled
+    case setThemeSurface
+    case syncNavState
+    case showApprovalBanner
+    case dismissApprovalBanner
+    case syncVoiceState
 }
 
 /// Decoded, validated message sent from `BridgeScript.js` to Swift.
@@ -119,6 +154,15 @@ public enum BridgeMessage: Equatable, Sendable {
     case openNativeInkSheet(NativeInkRequest)
     case syncLiveActivity(LiveActivitySyncRequest)
     case endLiveActivity(LiveActivityEndRequest)
+    case openDocumentScanner(DocumentScanRequest)
+    case syncSpotlightItems(SpotlightSyncRequest)
+    case haptic(NativeHapticStyle)
+    case setSwipeBackEnabled(Bool)
+    case setThemeSurface(ThemeSurfacePayload)
+    case syncNavState(NavStateSyncPayload)
+    case showApprovalBanner(ApprovalBannerPayload)
+    case dismissApprovalBanner(DismissApprovalBannerPayload)
+    case syncVoiceState(VoiceStateSyncPayload)
 
     public var kind: BridgeMessageKind {
         switch self {
@@ -131,6 +175,15 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openNativeInkSheet: return .openNativeInkSheet
         case .syncLiveActivity: return .syncLiveActivity
         case .endLiveActivity: return .endLiveActivity
+        case .openDocumentScanner: return .openDocumentScanner
+        case .syncSpotlightItems: return .syncSpotlightItems
+        case .haptic: return .haptic
+        case .setSwipeBackEnabled: return .setSwipeBackEnabled
+        case .setThemeSurface: return .setThemeSurface
+        case .syncNavState: return .syncNavState
+        case .showApprovalBanner: return .showApprovalBanner
+        case .dismissApprovalBanner: return .dismissApprovalBanner
+        case .syncVoiceState: return .syncVoiceState
         }
     }
 }
@@ -144,6 +197,7 @@ public enum BridgeMessageError: Error, Equatable, Sendable {
     case invalidJSON
     case unknownMessageType(String)
     case invalidField(String)
+    case disallowedField(String)
     case unsafeURL(String)
 }
 
@@ -171,7 +225,7 @@ public struct BridgeFrameContext: Equatable, Sendable {
 }
 
 /// Payload dispatched on `window` as `CustomEvent('pocketagent:native-key')`.
-public struct NativeKeyEventPayload: Codable, Equatable, Sendable {
+public struct NativeKeyEventPayload: Codable, Equatable, Hashable, Sendable {
     public let key: String
     public let code: String
     public let ctrlKey: Bool
@@ -258,6 +312,35 @@ public enum BridgeJSON {
             return false;
           }
           window.dispatchEvent(new CustomEvent(\(nameJSON), { detail: \(payloadJSON), cancelable: true }));
+          return true;
+        })();
+        """
+    }
+
+    /// Builds an origin-checked JS snippet that sets or clears
+    /// `document.documentElement.dataset.nativeDock` so `html.ios-native`
+    /// reserves bottom safe-area clearance strictly while `NativeBottomDockView`
+    /// is visible.
+    public static func makeDockVisibilityScript(
+        visible: Bool,
+        allowedOrigin: Origin
+    ) -> String? {
+        guard let originJSON = encodeForJavaScript(allowedOrigin.serialized) else {
+            return nil
+        }
+        let applyLine = visible
+            ? "document.documentElement.dataset.nativeDock = 'visible';"
+            : "delete document.documentElement.dataset.nativeDock;"
+        return """
+        (function(){
+          if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) return false;
+          if (window !== window.top || !window.__pocketAgentNative) return false;
+          try {
+            if (!window.location || window.location.origin !== \(originJSON)) return false;
+          } catch (e) {
+            return false;
+          }
+          \(applyLine)
           return true;
         })();
         """
@@ -491,6 +574,125 @@ public enum BridgeMessageDecoder {
                 drawingPolicy: drawingPolicy
             ))
 
+        case .openDocumentScanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            try DocumentScanRequestValidator.validateTopLevelKeys(rawDict)
+            let payload: OpenDocumentScannerEnvelope = try decodeTyped(
+                OpenDocumentScannerEnvelope.self,
+                from: data,
+                fallbackField: "requestId"
+            )
+            guard DocumentScanRequestValidator.isValidRequestID(payload.requestId) else {
+                throw BridgeMessageError.invalidField("requestId")
+            }
+            let outputFormat: DocumentScanOutputFormat
+            if let rawFormat = payload.outputFormat {
+                guard let parsed = DocumentScanOutputFormat(rawValue: rawFormat) else {
+                    throw BridgeMessageError.invalidField("outputFormat")
+                }
+                outputFormat = parsed
+            } else {
+                outputFormat = .pdf
+            }
+            let rawMaxPagesInt: Int?
+            if let rawMax = rawDict["maxPages"], !(rawMax is NSNull) {
+                guard let number = rawMax as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                    throw BridgeMessageError.invalidField("maxPages")
+                }
+                let doubleValue = number.doubleValue
+                guard doubleValue.isFinite,
+                      doubleValue.rounded(.towardZero) == doubleValue,
+                      doubleValue >= Double(Int.min),
+                      doubleValue <= Double(Int.max) else {
+                    throw BridgeMessageError.invalidField("maxPages")
+                }
+                rawMaxPagesInt = Int(doubleValue)
+            } else {
+                rawMaxPagesInt = nil
+            }
+            let maxPages = try DocumentScanRequestValidator.normalizeMaxPages(rawMaxPagesInt)
+            return .openDocumentScanner(DocumentScanRequest(
+                requestId: payload.requestId,
+                outputFormat: outputFormat,
+                maxPages: maxPages
+            ))
+
+        case .syncSpotlightItems:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            let request = try SpotlightRequestValidator.decodeRequest(from: rawDict)
+            return .syncSpotlightItems(request)
+
+        case .haptic:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "style"])
+            let payload: HapticEnvelope = try decodeTyped(
+                HapticEnvelope.self,
+                from: data,
+                fallbackField: "style"
+            )
+            guard let style = NativeHapticStyle(rawValue: payload.style) else {
+                throw BridgeMessageError.invalidField("style")
+            }
+            return .haptic(style)
+
+        case .setSwipeBackEnabled:
+            try validateAllowedTopLevelKeys(data: data, allowed: ["type", "enabled"])
+            let payload: SetSwipeBackEnabledEnvelope = try decodeTyped(
+                SetSwipeBackEnabledEnvelope.self,
+                from: data,
+                fallbackField: "enabled"
+            )
+            return .setSwipeBackEnabled(payload.enabled)
+
+        case .setThemeSurface:
+            try validateAllowedTopLevelKeys(data: data, allowed: ThemeSurfaceValidator.allowedTopLevelKeys)
+            let payload: SetThemeSurfaceEnvelope = try decodeTyped(
+                SetThemeSurfaceEnvelope.self,
+                from: data,
+                fallbackField: "surface"
+            )
+            let validated = try ThemeSurfaceValidator.validate(
+                surfaceRaw: payload.surface,
+                backgroundHexRaw: payload.backgroundHex
+            )
+            return .setThemeSurface(validated)
+
+        case .syncNavState:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncNavState(try NativeChromeValidator.decodeSyncNavState(from: rawDict))
+
+        case .showApprovalBanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .showApprovalBanner(
+                try NativeChromeValidator.decodeShowApprovalBanner(from: rawDict, originGuard: originGuard)
+            )
+
+        case .dismissApprovalBanner:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .dismissApprovalBanner(try NativeChromeValidator.decodeDismissApprovalBanner(from: rawDict))
+
+        case .syncVoiceState:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .syncVoiceState(try NativeChromeValidator.decodeSyncVoiceState(from: rawDict))
+
         case .openWindow:
             let payload: OpenWindowEnvelope = try decodeTyped(OpenWindowEnvelope.self, from: data, fallbackField: "hashOrUrl")
             let trimmed = payload.hashOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -566,6 +768,19 @@ public enum BridgeMessageDecoder {
         throw BridgeMessageError.unsafeURL(raw)
     }
 
+    private static func validateAllowedTopLevelKeys(
+        data: Data,
+        allowed: Set<String>
+    ) throws {
+        guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+              let rawDict = rawObj as? [String: Any] else {
+            throw BridgeMessageError.invalidJSON
+        }
+        for key in rawDict.keys.sorted() where !allowed.contains(key) {
+            throw BridgeMessageError.disallowedField(key)
+        }
+    }
+
     private static func decodeTyped<T: Decodable>(
         _ type: T.Type,
         from data: Data,
@@ -577,10 +792,12 @@ public enum BridgeMessageDecoder {
             switch error {
             case .keyNotFound(let key, _):
                 throw BridgeMessageError.invalidField(key.stringValue)
-            case .typeMismatch(_, let context), .valueNotFound(_, let context):
+            case .typeMismatch(_, let context),
+                 .valueNotFound(_, let context),
+                 .dataCorrupted(let context):
                 let field = context.codingPath.last?.stringValue ?? fallbackField
                 throw BridgeMessageError.invalidField(field)
-            default:
+            @unknown default:
                 throw BridgeMessageError.invalidField(fallbackField)
             }
         } catch {
@@ -646,4 +863,22 @@ private struct EndLiveActivityEnvelope: Decodable {
     let hostId: String?
     let phase: String?
     let immediate: Bool?
+}
+
+private struct OpenDocumentScannerEnvelope: Decodable {
+    let requestId: String
+    let outputFormat: String?
+}
+
+private struct HapticEnvelope: Decodable {
+    let style: String
+}
+
+private struct SetSwipeBackEnabledEnvelope: Decodable {
+    let enabled: Bool
+}
+
+private struct SetThemeSurfaceEnvelope: Decodable {
+    let surface: String
+    let backgroundHex: String
 }

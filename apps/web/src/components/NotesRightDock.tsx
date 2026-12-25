@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { nativeBridge } from '../native-bridge.js';
 import {
   clampOutlineWidth,
   OUTLINE_PANEL_MAX_WIDTH,
@@ -183,7 +184,10 @@ export function NotesRightDock({
               role="tab"
               aria-selected={resolvedTab === 'outline'}
               className={`notes-right-dock-tab${resolvedTab === 'outline' ? ' active' : ''}`}
-              onClick={() => onSelectTab('outline')}
+              onClick={() => {
+                if (resolvedTab !== 'outline') nativeBridge.haptic('selection');
+                onSelectTab('outline');
+              }}
             >
               <Icon name="outline" size={13} />
               <span>Outline</span>
@@ -196,7 +200,10 @@ export function NotesRightDock({
               role="tab"
               aria-selected={resolvedTab === 'backlinks'}
               className={`notes-right-dock-tab${resolvedTab === 'backlinks' ? ' active' : ''}`}
-              onClick={() => onSelectTab('backlinks')}
+              onClick={() => {
+                if (resolvedTab !== 'backlinks') nativeBridge.haptic('selection');
+                onSelectTab('backlinks');
+              }}
             >
               <Icon name="link" size={13} />
               <span>Backlinks</span>
@@ -209,7 +216,10 @@ export function NotesRightDock({
               role="tab"
               aria-selected={resolvedTab === 'annotations'}
               className={`notes-right-dock-tab${resolvedTab === 'annotations' ? ' active' : ''}`}
-              onClick={() => onSelectTab('annotations')}
+              onClick={() => {
+                if (resolvedTab !== 'annotations') nativeBridge.haptic('selection');
+                onSelectTab('annotations');
+              }}
             >
               <Icon name="highlighter" size={13} />
               <span>Annotations</span>
@@ -223,7 +233,10 @@ export function NotesRightDock({
               data-testid="notes-right-dock-tab-study"
               aria-selected={resolvedTab === 'study'}
               className={`notes-right-dock-tab${resolvedTab === 'study' ? ' active' : ''}`}
-              onClick={() => onSelectTab('study')}
+              onClick={() => {
+                if (resolvedTab !== 'study') nativeBridge.haptic('selection');
+                onSelectTab('study');
+              }}
             >
               <Icon name="brain" size={13} />
               <span>Study</span>

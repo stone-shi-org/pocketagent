@@ -593,4 +593,140 @@ describe('PA-330 NotesQuickCaptureSheet: URL detection, authority toggle, POST /
     expect(html).toContain('aria-label="Why I saved this (optional)"');
     expect(html).toContain('Clip URL</button>');
   });
+
+  it('renders Scan Document button only when capabilities.documentScanner === true and attaches returned PDF and JPEG cleanly (PA-349)', async () => {
+    const TINY_PDF_BASE64 = btoa('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF');
+    const TINY_JPEG_BASE64 = btoa(
+      String.fromCharCode(0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9),
+    );
+
+    // 1. Regular browser (no __pocketAgentNative): button hidden.
+    let tree = renderTree({ initialTarget: 'daily' });
+    expect(
+      collectElements(tree).find((el) => el.props['data-testid'] === 'notes-capture-scan-document'),
+    ).toBeUndefined();
+
+    // 2. Native bridge with documentScanner: false: button hidden.
+    const openDocumentScanner = vi.fn();
+    (globalThis.window as unknown as { __pocketAgentNative?: unknown }).__pocketAgentNative = {
+      platform: 'ios',
+      appVersion: '0.1.0',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: false,
+        audioSession: true,
+        pencilKit: false,
+        liveActivities: false,
+        documentScanner: false,
+        spotlight: false,
+        haptics: false,
+      },
+      setAudioActive: vi.fn(),
+      notify: vi.fn(),
+      openWindow: vi.fn(),
+      setTerminalFocused: vi.fn(),
+      openServerSwitcher: vi.fn(),
+      openDocumentScanner,
+    };
+    resetHooks();
+    tree = renderTree({ initialTarget: 'daily' });
+    expect(
+      collectElements(tree).find((el) => el.props['data-testid'] === 'notes-capture-scan-document'),
+    ).toBeUndefined();
+
+    // 3. Native bridge with documentScanner: true: button renders and attaches PDF + JPEG, while Cancel leaves UI untouched.
+    (
+      globalThis.window as unknown as {
+        __pocketAgentNative: { capabilities: { documentScanner: boolean } };
+      }
+    ).__pocketAgentNative.capabilities.documentScanner = true;
+    resetHooks();
+    tree = renderTree({ initialTarget: 'daily' });
+    let scanBtn = collectElements(tree).find(
+      (el) => el.props['data-testid'] === 'notes-capture-scan-document',
+    );
+    expect(scanBtn).toBeDefined();
+    expect(scanBtn!.props['aria-label']).toBe('Scan Document');
+
+    // PDF scan attaches cleanly via uploadAttachment.
+    mockApi.uploadAttachment.mockResolvedValueOnce({
+      attachmentId: 'att-pdf-1',
+      name: 'scan-20261225-030405.pdf',
+      mediaType: 'application/pdf',
+      size: 33,
+    });
+    openDocumentScanner.mockResolvedValueOnce({
+      requestId: 'scan_pdf_1',
+      status: 'done',
+      outputFormat: 'pdf',
+      mimeType: 'application/pdf',
+      pdfBase64: TINY_PDF_BASE64,
+      byteLength: 33,
+      pageCount: 2,
+      createdAt: '2026-12-25T03:04:05.000Z',
+    });
+    (scanBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = renderTree({ initialTarget: 'daily' });
+    expect(openDocumentScanner).toHaveBeenCalledWith({ outputFormat: 'pdf' });
+    expect(mockApi.uploadAttachment).toHaveBeenCalledTimes(1);
+    const uploadedPdf = mockApi.uploadAttachment.mock.calls[0]![0] as File;
+    expect(uploadedPdf.type).toBe('application/pdf');
+    expect(uploadedPdf.name).toBe('scan-20261225-030405.pdf');
+
+    // JPEG scan attaches cleanly via uploadAttachment too.
+    mockApi.uploadAttachment.mockResolvedValueOnce({
+      attachmentId: 'att-jpg-1',
+      name: 'scan-20261225-030500.jpg',
+      mediaType: 'image/jpeg',
+      size: 12,
+    });
+    openDocumentScanner.mockResolvedValueOnce({
+      requestId: 'scan_jpg_1',
+      status: 'done',
+      outputFormat: 'jpeg',
+      mimeType: 'image/jpeg',
+      pages: [
+        {
+          index: 0,
+          mimeType: 'image/jpeg',
+          jpegBase64: TINY_JPEG_BASE64,
+          widthPx: 800,
+          heightPx: 600,
+          byteLength: 12,
+        },
+      ],
+      byteLength: 12,
+      pageCount: 1,
+      createdAt: '2026-12-25T03:05:00.000Z',
+    });
+    scanBtn = collectElements(tree).find(
+      (el) => el.props['data-testid'] === 'notes-capture-scan-document',
+    );
+    (scanBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = renderTree({ initialTarget: 'daily' });
+    expect(mockApi.uploadAttachment).toHaveBeenCalledTimes(2);
+    const uploadedJpg = mockApi.uploadAttachment.mock.calls[1]![0] as File;
+    expect(uploadedJpg.type).toBe('image/jpeg');
+    expect(uploadedJpg.name).toBe('scan-20261225-030500.jpg');
+
+    // User Cancel leaves attachments and error box untouched.
+    openDocumentScanner.mockResolvedValueOnce({
+      requestId: 'scan_cancel',
+      status: 'cancelled',
+      reason: 'user',
+    });
+    scanBtn = collectElements(tree).find(
+      (el) => el.props['data-testid'] === 'notes-capture-scan-document',
+    );
+    (scanBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = renderTree({ initialTarget: 'daily' });
+    expect(mockApi.uploadAttachment).toHaveBeenCalledTimes(2);
+    expect(
+      collectElements(tree).find((el) => String(el.props.className ?? '').includes('notes-capture-error')),
+    ).toBeUndefined();
+  });
 });
