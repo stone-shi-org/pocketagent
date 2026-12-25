@@ -85,27 +85,78 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for cmd in xcodegen xcodebuild xcrun python3 security; do
+for cmd in xcodegen xcodebuild xcrun python3 security openssl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command '$cmd' is not installed on this Mac." >&2
     exit 1
   fi
 done
 
+# Extract valid Apple Development Team IDs from the X.509 Organizational Unit
+# (`OU=`) of valid codesigning certs — NOT the parenthesized member ID in `CN`,
+# which differs from `DEVELOPMENT_TEAM` on free Personal Team Apple IDs.
+# Prints "TEAM_ID<TAB>CN" lines (deduplicated by TEAM_ID).
 detect_teams() {
-  security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*Apple Development: .* (\([A-Z0-9]\{10\}\))".*/\1/p' \
-    | sort -u
+  python3 - <<'PY'
+import re, subprocess, sys
+
+id_out = subprocess.run(
+    ["security", "find-identity", "-v", "-p", "codesigning"],
+    capture_output=True, text=True, check=False,
+).stdout
+valid_hashes = set(
+    m.group(1).upper()
+    for m in re.finditer(r'\b([0-9A-Fa-f]{40})\b\s+"Apple Development:', id_out)
+)
+if not valid_hashes:
+    sys.exit(0)
+
+pem_out = subprocess.run(
+    ["security", "find-certificate", "-a", "-c", "Apple Development:", "-p"],
+    capture_output=True, text=True, check=False,
+).stdout
+blocks = re.findall(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    pem_out, flags=re.S,
+)
+
+teams = {}
+for pem in blocks:
+    proc = subprocess.run(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha1", "-subject", "-nameopt", "RFC2253"],
+        input=pem, capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        continue
+    out = proc.stdout
+    fp_m = re.search(r"Fingerprint=([0-9A-Fa-f:]+)", out)
+    if not fp_m:
+        continue
+    sha1 = fp_m.group(1).replace(":", "").upper()
+    if sha1 not in valid_hashes:
+        continue
+    ou_m = re.search(r"(?:^|[,/=\s])OU=([A-Z0-9]{10})(?:$|[,/\s])", out, flags=re.M)
+    cn_m = re.search(r"(?:^|[,/=\s])CN=([^,/\n]+)", out, flags=re.M)
+    if ou_m:
+        team_id = ou_m.group(1)
+        cn = cn_m.group(1).strip() if cn_m else ""
+        teams.setdefault(team_id, cn)
+
+for team_id in sorted(teams):
+    print(f"{team_id}\t{teams[team_id]}")
+PY
 }
 
 if [[ "$LIST_ONLY" == "1" ]]; then
   echo "==> Paired iOS / iPadOS devices (Wi-Fi & USB):"
   xcrun devicectl list devices
   echo ""
-  echo "==> Detected Apple Development Team IDs in login Keychain:"
+  echo "==> Detected Apple Development Team IDs (cert OU) in login Keychain:"
   TEAMS="$(detect_teams || true)"
   if [[ -n "$TEAMS" ]]; then
-    printf '%s\n' "$TEAMS" | sed 's/^/  - /'
+    while IFS=$'\t' read -r tid tcn; do
+      [[ -n "$tid" ]] && echo "  - ${tid}  (${tcn})"
+    done <<< "$TEAMS"
   else
     echo "  (none found — sign into Xcode -> Settings -> Accounts once first)"
   fi
@@ -125,15 +176,19 @@ fi
 TEAM_ID="${DEVELOPMENT_TEAM:-}"
 if [[ -z "$TEAM_ID" ]]; then
   DETECTED_TEAMS=()
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && DETECTED_TEAMS+=("$line")
+  DETECTED_LABELS=()
+  while IFS=$'\t' read -r tid tcn; do
+    if [[ -n "$tid" ]]; then
+      DETECTED_TEAMS+=("$tid")
+      DETECTED_LABELS+=("${tid}  (${tcn})")
+    fi
   done < <(detect_teams || true)
   if [[ "${#DETECTED_TEAMS[@]}" -eq 1 ]]; then
     TEAM_ID="${DETECTED_TEAMS[0]}"
     echo "==> Auto-detected DEVELOPMENT_TEAM=${TEAM_ID}"
   elif [[ "${#DETECTED_TEAMS[@]}" -gt 1 ]]; then
     echo "error: multiple Apple Development Team IDs found in Keychain:" >&2
-    printf '  - %s\n' "${DETECTED_TEAMS[@]}" >&2
+    printf '  - %s\n' "${DETECTED_LABELS[@]}" >&2
     echo "Re-run with DEVELOPMENT_TEAM=<10-CHAR-ID> $0 ..." >&2
     exit 1
   else
