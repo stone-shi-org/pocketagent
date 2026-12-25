@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { BrowseEntry, NoteVaultInfo } from '@pocketagent/protocol';
 import { ApiError } from '../api/client.js';
 import { useHostApi } from '../hosts/HostContext.js';
@@ -206,7 +207,7 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
     (mode === 'new' ? name.trim().length > 0 : remoteUrl.trim().length > 0) &&
     (customVaultPath === null || customVaultPath.trim().length > 0);
 
-  return (
+  const dialog = (
     <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog notes-create-dialog"
@@ -461,4 +462,8 @@ export function CreateVaultDialog({ onClose, onCreated, onApiError }: Props): JS
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(dialog, document.body)
+    : dialog;
 }

@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 
 interface Props {
   title: string;
@@ -51,10 +52,11 @@ export function ConfirmDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [onCancel, busy]);
 
-  return (
+  const dialog = (
     <div
-      className="dialog-backdrop"
+      className="dialog-backdrop confirm-dialog-backdrop"
       role="presentation"
+      onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -89,4 +91,12 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+
+  // Portal to `document.body` so callers nested inside scrollable or transformed
+  // containers (e.g. `DeleteWorktreeFlow` inside `.home-scroll` on iPhone, or
+  // floating panels) are never clipped or stacked behind sibling chrome like
+  // `.usage-bars` and `.home-dock`.
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(dialog, document.body)
+    : dialog;
 }

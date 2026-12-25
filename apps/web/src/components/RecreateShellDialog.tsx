@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ApiError } from '../api/client.js';
 
 /**
@@ -80,7 +81,7 @@ export function RecreateShellDialog({
     }
   };
 
-  return (
+  const dialog = (
     <div className="dialog-backdrop" role="presentation">
       <div
         className="dialog"
@@ -118,4 +119,8 @@ export function RecreateShellDialog({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(dialog, document.body)
+    : dialog;
 }

@@ -7,6 +7,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   DEFAULT_QUICK_TASK_DAILY_HEADING,
   formatQuickTaskChecklistLine,
@@ -665,7 +666,7 @@ export function NotesQuickCaptureSheet({
 
   const imagePreviews = pendingFiles.filter((f) => Boolean(previewUrls[f.localId]));
 
-  return (
+  const sheet = (
     <div
       className="sheet-backdrop"
       role="presentation"
@@ -1066,4 +1067,8 @@ export function NotesQuickCaptureSheet({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(sheet, document.body)
+    : sheet;
 }
