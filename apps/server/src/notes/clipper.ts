@@ -928,12 +928,45 @@ function escapePreservingLatexMath(
 }
 
 export interface CreateTurndownOptions {
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (defaults to `baseUrl`). */
+  imageBaseUrl?: string;
+  /** Backwards-compatible fallback base URL when `imageBaseUrl` is omitted. */
   baseUrl?: string;
   /** Optional map of resolved image URL -> replacement Markdown/Obsidian embed (e.g. `![[hash.webp]]`). */
   imageReplacements?: ReadonlyMap<string, string>;
+  /** Optional set of resolved image URLs whose download failed (rendered with a clear fallback, never a broken URL). */
+  failedImageUrls?: ReadonlySet<string>;
+}
+
+/**
+ * Formats a clear, non-broken Markdown fallback for an image that could not be
+ * downloaded or resolved (never fabricating a bogus `zhihu.com/media/...` link).
+ */
+export function formatUnavailableImageFallback(altText?: string | null): string {
+  const cleanAlt = collapseWhitespace(altText ?? '').replace(/[*[\]()]/g, '').trim();
+  return cleanAlt ? `*[Image unavailable: ${cleanAlt}]*` : '*[Image unavailable]*';
+}
+
+function hasNonEmptyImageCandidate(el: DomElementLike): boolean {
+  const candidates = [
+    el.getAttribute?.('data-original'),
+    el.getAttribute?.('data-actualsrc'),
+    el.getAttribute?.('src'),
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('data:') || trimmed.startsWith('javascript:') || trimmed.startsWith('#')) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function createTurndown(opts: CreateTurndownOptions = {}): TurndownService {
+  const effectiveImageBaseUrl =
+    opts.imageBaseUrl !== undefined ? opts.imageBaseUrl : opts.baseUrl;
   const td = new TurndownService({
     headingStyle: 'atx',
     codeBlockStyle: 'fenced',
@@ -969,16 +1002,28 @@ function createTurndown(opts: CreateTurndownOptions = {}): TurndownService {
   });
 
   // PA-342: Resolve lazy-loaded image attributes (`data-original`, `data-actualsrc`)
-  // ahead of placeholder `src`, and apply optional local-image embed replacements.
+  // ahead of placeholder `src` using the exact same `resolveLazyImageUrl` helper
+  // as download extraction, apply local-image embed replacements, and emit a clear
+  // fallback for failed or unresolved relative images.
   td.addRule('lazyAndLocalImage', {
     filter: (node) =>
       node.nodeName === 'IMG' && !isMathImageElement(node as unknown as DomElementLike),
     replacement: (_content, node) => {
       const el = node as unknown as DomElementLike;
-      const resolvedUrl = resolveLazyImageUrl(el, opts.baseUrl);
-      if (!resolvedUrl) return '';
+      if (el.getAttribute?.('data-pa-unresolved-img') === '1') {
+        return formatUnavailableImageFallback(el.getAttribute?.('alt'));
+      }
+      const resolvedUrl = resolveLazyImageUrl(el, effectiveImageBaseUrl);
+      if (!resolvedUrl) {
+        return hasNonEmptyImageCandidate(el)
+          ? formatUnavailableImageFallback(el.getAttribute?.('alt'))
+          : '';
+      }
       const replacement = opts.imageReplacements?.get(resolvedUrl);
       if (replacement) return replacement;
+      if (opts.failedImageUrls?.has(resolvedUrl)) {
+        return formatUnavailableImageFallback(el.getAttribute?.('alt'));
+      }
       const rawAlt = collapseWhitespace(el.getAttribute?.('alt') ?? '').replace(/[[\]]/g, '');
       const rawTitle = collapseWhitespace(el.getAttribute?.('title') ?? '').replace(/"/g, '\\"');
       return rawTitle ? `![${rawAlt}](${resolvedUrl} "${rawTitle}")` : `![${rawAlt}](${resolvedUrl})`;
@@ -1038,15 +1083,28 @@ function createTurndown(opts: CreateTurndownOptions = {}): TurndownService {
   return td;
 }
 
-function resolveRelativeUrlsInDom(doc: LinkedomDocument, baseUrl?: string): void {
-  if (baseUrl) {
+interface ResolveDomUrlsOptions {
+  /** Base URL for resolving relative `<a href>` links (e.g. canonical article URL). */
+  linkBaseUrl?: string;
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (e.g. feed source URL). */
+  imageBaseUrl?: string;
+}
+
+function resolveRelativeUrlsInDom(
+  doc: LinkedomDocument,
+  baseOrOpts?: string | ResolveDomUrlsOptions,
+): void {
+  const linkBaseUrl = typeof baseOrOpts === 'string' ? baseOrOpts : baseOrOpts?.linkBaseUrl;
+  const imageBaseUrl = typeof baseOrOpts === 'string' ? baseOrOpts : baseOrOpts?.imageBaseUrl;
+
+  if (linkBaseUrl) {
     for (const el of doc.querySelectorAll('a[href]')) {
       const val = el.getAttribute('href')?.trim();
       if (!val || val.startsWith('#') || val.startsWith('data:') || val.startsWith('mailto:')) {
         continue;
       }
       try {
-        const abs = new URL(val, baseUrl);
+        const abs = new URL(val, linkBaseUrl);
         if (abs.protocol === 'http:' || abs.protocol === 'https:') {
           el.setAttribute('href', abs.toString());
         } else {
@@ -1068,44 +1126,89 @@ function resolveRelativeUrlsInDom(doc: LinkedomDocument, baseUrl?: string): void
   }
 
   // Resolve lazy-loaded image attributes (`data-original`, `data-actualsrc`)
-  // ahead of placeholder `src`, skipping math `<img>` elements.
+  // ahead of placeholder `src` strictly against `imageBaseUrl` (never against
+  // `linkBaseUrl`), skipping math `<img>` elements.
   for (const el of doc.querySelectorAll('img')) {
-    if (isMathImageElement(el as unknown as DomElementLike)) continue;
-    const resolved = resolveLazyImageUrl(el as unknown as DomElementLike, baseUrl);
+    const domEl = el as unknown as DomElementLike;
+    if (isMathImageElement(domEl)) continue;
+    const resolved = resolveLazyImageUrl(domEl, imageBaseUrl);
     if (resolved) {
       el.setAttribute('src', resolved);
       el.removeAttribute('data-original');
       el.removeAttribute('data-actualsrc');
     } else {
-      const rawSrc = el.getAttribute('src')?.trim() ?? '';
-      if (rawSrc && !rawSrc.startsWith('data:')) {
-        el.removeAttribute('src');
+      if (hasNonEmptyImageCandidate(domEl)) {
+        // Unresolvable relative image (e.g. `/media/<key>` with no feed origin):
+        // mark explicitly so Turndown renders a clear fallback instead of a broken link.
+        el.setAttribute('data-pa-unresolved-img', '1');
       }
+      el.removeAttribute('src');
+      el.removeAttribute('data-original');
+      el.removeAttribute('data-actualsrc');
     }
   }
 }
 
+export interface ExtractedNonMathImages {
+  /** Deduplicated resolved `http(s)://` image URLs ready for download. */
+  urls: string[];
+  /** Count of non-math `<img>` elements with non-placeholder sources that could not be resolved against `imageBaseUrl`. */
+  unresolvedCount: number;
+}
+
 /**
- * PA-342: Extracts deduplicated resolved `http(s)://` image URLs from an HTML
- * snippet AFTER stripping executable/noscript chrome and skipping math `<img>`
- * elements (`eeimg`, `ee_img`, `zhihu.com/equation`). Resolves `data-original`
- * and `data-actualsrc` ahead of placeholder `src`.
+ * PA-342: Single source of truth for scanning non-math `<img>` elements from
+ * HTML against `imageBaseUrl` (e.g. the feed source URL). Strips executable/
+ * noscript chrome, skips math `<img>` elements (`eeimg`, `ee_img`,
+ * `zhihu.com/equation`), and reports both resolved `http(s)://` URLs and any
+ * unresolvable relative image count.
  */
-export function extractNonMathImageUrlsFromHtml(html: string, baseUrl?: string): string[] {
-  if (!html.trim()) return [];
+export function extractNonMathImagesFromHtml(
+  html: string,
+  imageBaseUrl?: string,
+): ExtractedNonMathImages {
+  if (!html.trim()) return { urls: [], unresolvedCount: 0 };
   const { document } = parseHTML(`<div>${html}</div>`);
   for (const el of document.querySelectorAll('script, style, noscript, template, iframe, svg')) {
     el.remove();
   }
   const seen = new Set<string>();
   const urls: string[] = [];
+  let unresolvedCount = 0;
   for (const el of document.querySelectorAll('img')) {
-    const resolved = resolveLazyImageUrl(el as unknown as DomElementLike, baseUrl);
-    if (!resolved || seen.has(resolved)) continue;
+    const domEl = el as unknown as DomElementLike;
+    if (isMathImageElement(domEl)) continue;
+    const resolved = resolveLazyImageUrl(domEl, imageBaseUrl);
+    if (!resolved) {
+      if (hasNonEmptyImageCandidate(domEl)) {
+        unresolvedCount++;
+      }
+      continue;
+    }
+    if (seen.has(resolved)) continue;
     seen.add(resolved);
     urls.push(resolved);
   }
-  return urls;
+  return { urls, unresolvedCount };
+}
+
+/**
+ * PA-342: Convenience helper returning deduplicated resolved `http(s)://`
+ * non-math image URLs from an HTML snippet.
+ */
+export function extractNonMathImageUrlsFromHtml(html: string, imageBaseUrl?: string): string[] {
+  return extractNonMathImagesFromHtml(html, imageBaseUrl).urls;
+}
+
+export interface ConvertHtmlFragmentOptions {
+  /** Base URL for resolving relative `<a href>` links (e.g. item's canonical URL). */
+  linkBaseUrl?: string;
+  /** Base URL for resolving relative `<img src/data-original/data-actualsrc>` URLs (e.g. source feed URL). */
+  imageBaseUrl?: string;
+  /** Map of resolved image URL -> replacement Markdown/Obsidian embed. */
+  imageReplacements?: ReadonlyMap<string, string>;
+  /** Set of resolved image URLs whose download failed (rendered with clear fallback text). */
+  failedImageUrls?: ReadonlySet<string>;
 }
 
 /**
@@ -1113,23 +1216,48 @@ export function extractNonMathImageUrlsFromHtml(html: string, baseUrl?: string):
  * JSON Feed `content_html` item) directly to clean Obsidian Markdown without
  * running Readability's page-level boilerplate pruner (preserving short answers,
  * bullet lists, LaTeX math, lazy-loaded images, and local image embeds).
+ *
+ * Accepts separate `linkBaseUrl` (for `<a href>`) and `imageBaseUrl` (for
+ * `<img>` sources) so relative bridge `/media/<key>` URLs always resolve
+ * identically to `extractNonMathImagesFromHtml` instead of turning into bogus
+ * canonical-host URLs.
  */
 export function convertHtmlFragmentToMarkdown(
   html: string,
-  baseUrl?: string,
-  opts: { imageReplacements?: ReadonlyMap<string, string> } = {},
+  baseUrlOrOpts?: string | ConvertHtmlFragmentOptions,
+  legacyOpts?: Omit<ConvertHtmlFragmentOptions, 'linkBaseUrl'> & { linkBaseUrl?: string },
 ): string {
   if (!html.trim()) return '';
+
+  let linkBaseUrl: string | undefined;
+  let imageBaseUrl: string | undefined;
+  let imageReplacements: ReadonlyMap<string, string> | undefined;
+  let failedImageUrls: ReadonlySet<string> | undefined;
+
+  if (typeof baseUrlOrOpts === 'string') {
+    linkBaseUrl = legacyOpts?.linkBaseUrl ?? baseUrlOrOpts;
+    imageBaseUrl = legacyOpts?.imageBaseUrl ?? baseUrlOrOpts;
+    imageReplacements = legacyOpts?.imageReplacements;
+    failedImageUrls = legacyOpts?.failedImageUrls;
+  } else {
+    const merged = { ...(baseUrlOrOpts ?? {}), ...(legacyOpts ?? {}) };
+    linkBaseUrl = merged.linkBaseUrl;
+    imageBaseUrl = merged.imageBaseUrl;
+    imageReplacements = merged.imageReplacements;
+    failedImageUrls = merged.failedImageUrls;
+  }
+
   const { document } = parseHTML(`<div id="__pa_frag">${html}</div>`);
-  resolveRelativeUrlsInDom(document, baseUrl);
+  resolveRelativeUrlsInDom(document, { linkBaseUrl, imageBaseUrl });
   for (const el of document.querySelectorAll('script, style, noscript, template, iframe, svg')) {
     el.remove();
   }
   const root = document.querySelector('#__pa_frag') ?? document.body ?? document.documentElement;
   const contentHtml = root?.innerHTML ?? '';
   const td = createTurndown({
-    ...(baseUrl ? { baseUrl } : {}),
-    ...(opts.imageReplacements ? { imageReplacements: opts.imageReplacements } : {}),
+    imageBaseUrl,
+    ...(imageReplacements ? { imageReplacements } : {}),
+    ...(failedImageUrls ? { failedImageUrls } : {}),
   });
   return normalizeExtractedText(td.turndown(contentHtml));
 }

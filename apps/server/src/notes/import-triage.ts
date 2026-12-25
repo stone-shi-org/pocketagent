@@ -1951,9 +1951,34 @@ export class NotesImportTriageService {
    * Marks an item as `'imported'` with its landed vault-relative path and
    * clears `raw_html` and `needs_refetch` so SQLite retains only lightweight
    * dedup metadata.
+   *
+   * Strictly conditional on `status = 'approved'` (and optional triage
+   * snapshot `expectedChosenCategory` / `expectedProposedCategory`) so a
+   * concurrent skip or recategorization during a materialization job is never
+   * overwritten. Returns `false` when 0 rows matched.
    */
-  markItemImported(vaultId: string, itemId: string, landedPath: string): boolean {
+  markItemImported(
+    vaultId: string,
+    itemId: string,
+    landedPath: string,
+    opts?: {
+      expectedChosenCategory?: string | null;
+      expectedProposedCategory?: string | null;
+    },
+  ): boolean {
     this.assertNotesVault(vaultId);
+    const whereClauses = ["vault_id = ?", "id = ?", "status = 'approved'"];
+    const params: unknown[] = [landedPath, this.now(), vaultId, itemId];
+
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'expectedChosenCategory')) {
+      whereClauses.push('chosen_category IS ?');
+      params.push(opts.expectedChosenCategory ?? null);
+    }
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'expectedProposedCategory')) {
+      whereClauses.push('proposed_category IS ?');
+      params.push(opts.expectedProposedCategory ?? null);
+    }
+
     const info = this.db
       .prepare(
         `UPDATE note_import_items
@@ -1962,9 +1987,9 @@ export class NotesImportTriageService {
                 raw_html = NULL,
                 needs_refetch = 0,
                 updated_at = ?
-          WHERE vault_id = ? AND id = ?`,
+          WHERE ${whereClauses.join(' AND ')}`,
       )
-      .run(landedPath, this.now(), vaultId, itemId);
+      .run(...params);
     return info.changes > 0;
   }
 }

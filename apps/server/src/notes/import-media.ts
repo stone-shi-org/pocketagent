@@ -426,11 +426,19 @@ export async function downloadImportImages(
     });
   }
 
+  if (opts.signal?.aborted) {
+    throw new SafeFetchError('aborted', 'Image download aborted.');
+  }
+
   let nextIdx = 0;
+  let aborted = false;
 
   const worker = async (): Promise<void> => {
     while (true) {
-      if (opts.signal?.aborted) return;
+      if (opts.signal?.aborted) {
+        aborted = true;
+        return;
+      }
       const idx = nextIdx++;
       if (idx >= toFetch.length) return;
       const imgUrl = toFetch[idx]!;
@@ -470,6 +478,11 @@ export async function downloadImportImages(
           ...(opts.signal ? { signal: opts.signal } : {}),
         });
 
+        if (opts.signal?.aborted) {
+          aborted = true;
+          return;
+        }
+
         if (res.status < 200 || res.status >= 300) {
           failed.push({ url: imgUrl, reason: `HTTP ${res.status}` });
           continue;
@@ -502,7 +515,14 @@ export async function downloadImportImages(
           defaultFileName: `${sha256.slice(0, 16)}.${detected.ext}`,
         };
       } catch (err) {
-        if (opts.signal?.aborted) return;
+        if (
+          opts.signal?.aborted ||
+          (err instanceof SafeFetchError && err.code === 'aborted') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          aborted = true;
+          return;
+        }
         const msg =
           err instanceof SafeFetchError
             ? `${err.code}: ${err.message}`
@@ -517,6 +537,10 @@ export async function downloadImportImages(
   const workerCount = Math.min(concurrency, toFetch.length);
   if (workerCount > 0) {
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  }
+
+  if (aborted || opts.signal?.aborted) {
+    throw new SafeFetchError('aborted', 'Image download aborted.');
   }
 
   const succeeded = downloaded.filter((d): d is DownloadedImportImage => d !== null);

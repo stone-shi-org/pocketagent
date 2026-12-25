@@ -621,10 +621,24 @@ describe('PA-341: Durable SQLite triage queue, sync, backfill, push & batch upda
       },
     ]);
 
-    // Transition z-2 to 'imported' -> raw_html is automatically cleared.
+    // Transition z-2 to 'imported' -> requires status='approved' first; raw_html is automatically cleared.
     const z2Row = activeApp.db
       .prepare("SELECT id FROM note_import_items WHERE vault_id = ? AND external_id = 'z-2'")
       .get(vault.id) as { id: string };
+    expect(
+      activeApp.context.notesImportTriage.markItemImported(
+        vault.id,
+        z2Row.id,
+        'resources/github-repos/cool-tool.md',
+      ),
+    ).toBe(false);
+    const approveZ2Res = await activeApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { ids: [z2Row.id], status: 'approved', chosenCategory: 'github-repos' },
+    });
+    expect(approveZ2Res.statusCode, approveZ2Res.body).toBe(200);
     expect(
       activeApp.context.notesImportTriage.markItemImported(
         vault.id,
@@ -2066,7 +2080,16 @@ describe('PA-341 Rework Round 1: Incremental resume cursor, purged-item refusals
     expect(skipRes.updatedCount).toBe(1);
     expect(skipRes.updated).toEqual([id101]);
     expect(skipRes.refused).toEqual([]);
-    activeApp.context.notesImportTriage.markItemImported(vault.id, id104, 'raw/existing.md');
+    const approve104Res = await activeApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { ids: [id104], status: 'approved', chosenCategory: 'knowledge' },
+    });
+    expect(approve104Res.statusCode, approve104Res.body).toBe(200);
+    expect(
+      activeApp.context.notesImportTriage.markItemImported(vault.id, id104, 'raw/existing.md'),
+    ).toBe(true);
 
     // Mixed approval batch:
     // - id102 (pending with HTML) -> APPROVED

@@ -2178,6 +2178,12 @@ export const MaterializeVaultImportsResponse = z.object({
 });
 export type MaterializeVaultImportsResponse = z.infer<typeof MaterializeVaultImportsResponse>;
 
+export const VaultImportJobSkippedItem = z.object({
+  itemId: z.string(),
+  reason: z.string(),
+});
+export type VaultImportJobSkippedItem = z.infer<typeof VaultImportJobSkippedItem>;
+
 export const VaultImportJobProgressResponse = z.object({
   jobId: z.string(),
   vaultId: z.string(),
@@ -2186,6 +2192,9 @@ export const VaultImportJobProgressResponse = z.object({
   processed: z.number().int().nonnegative(),
   succeeded: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),
+  /** PA-342 rework: Items skipped mid-job because their triage status or category changed. */
+  skipped: z.number().int().nonnegative().optional(),
+  skippedItems: z.array(VaultImportJobSkippedItem).optional(),
   downloadedImages: z.number().int().nonnegative(),
   reusedImages: z.number().int().nonnegative(),
   missingImages: z.number().int().nonnegative(),

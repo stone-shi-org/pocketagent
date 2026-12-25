@@ -487,15 +487,24 @@ export interface GithubCatalogEntry {
   addedDate: string; // YYYY-MM-DD
 }
 
-interface ParsedCatalogRow {
-  repoKey: string;
-  repoCell: string;
-  description: string;
-  stars: string;
-  language: string;
-  sourceNotes: string[];
-  added: string;
-}
+type CatalogTableEntry =
+  | {
+      kind: 'verbatim';
+      rawLine: string;
+    }
+  | {
+      kind: 'repo';
+      repoKey: string;
+      rawLine: string;
+      dirty: boolean;
+      repoCell: string;
+      description: string;
+      stars: string;
+      language: string;
+      sourceNotes: string[];
+      added: string;
+      extraCells: string[];
+    };
 
 const CATALOG_HEADER = '| Repo | Description | Stars | Language | Source Note | Added |';
 const CATALOG_SEPARATOR = '| --- | --- | --- | --- | --- | --- |';
@@ -621,12 +630,40 @@ function formatStars(stars: number | null): string {
   return Math.trunc(stars).toLocaleString('en-US');
 }
 
-function renderCatalogRow(row: ParsedCatalogRow): string {
-  return `| ${row.repoCell} | ${row.description} | ${row.stars} | ${row.language} | ${row.sourceNotes.join(', ')} | ${row.added} |`;
+function renderCatalogEntry(entry: CatalogTableEntry, minCols: number): string {
+  if (entry.kind === 'verbatim') {
+    return entry.rawLine;
+  }
+  if (!entry.dirty) {
+    return entry.rawLine;
+  }
+  const baseCells = [
+    entry.repoCell,
+    entry.description,
+    entry.stars,
+    entry.language,
+    entry.sourceNotes.join(', '),
+    entry.added,
+    ...entry.extraCells,
+  ];
+  while (baseCells.length < minCols) {
+    baseCells.push('');
+  }
+  return `| ${baseCells.join(' | ')} |`;
 }
 
 /**
- * Pure, deterministic deduplicated catalog table merger for `<category.folder>/index.md`.
+ * Pure, deterministic, lossless deduplicated catalog table merger for
+ * `<category.folder>/index.md`.
+ *
+ * Preservation invariants:
+ * - Preserves frontmatter, headings, callouts, and hand-edited text above and
+ *   below the catalog table verbatim.
+ * - Preserves the existing table header/separator (including extra user columns
+ *   and custom column alignments) verbatim.
+ * - Preserves short rows, rows without a recognised GitHub repo key, duplicate
+ *   repo rows, extra columns on recognised rows, and untouched repo rows
+ *   byte-for-byte verbatim — NEVER drops user rows or extra columns.
  */
 export function mergeGithubCatalogMarkdown(
   existingMarkdown: string | null,
@@ -639,14 +676,23 @@ export function mergeGithubCatalogMarkdown(
     linkFormat: ObsidianNewLinkFormat;
   },
 ): { markdown: string; changed: boolean; totalRows: number } {
-  const rows: ParsedCatalogRow[] = [];
+  const tableEntries: CatalogTableEntry[] = [];
   const rowIndexByKey = new Map<string, number>();
 
   let prefixLines: string[] = [];
+  let headerLine = CATALOG_HEADER;
+  let separatorLine = CATALOG_SEPARATOR;
+  let headerColCount = 6;
   let suffixLines: string[] = [];
 
-  if (existingMarkdown && existingMarkdown.trim().length > 0) {
-    const lines = existingMarkdown.replace(/\r\n?/g, '\n').split('\n');
+  const normalizedExisting =
+    existingMarkdown !== null ? existingMarkdown.replace(/\r\n?/g, '\n') : null;
+
+  if (normalizedExisting !== null && normalizedExisting.trim().length > 0) {
+    const rawWithoutSingleTrailingNl = normalizedExisting.endsWith('\n')
+      ? normalizedExisting.slice(0, -1)
+      : normalizedExisting;
+    const lines = rawWithoutSingleTrailingNl.split('\n');
     let headerIdx = -1;
     for (let i = 0; i < lines.length - 1; i++) {
       if (isCatalogHeaderLine(lines[i]!) && isMarkdownSeparatorLine(lines[i + 1]!)) {
@@ -657,6 +703,9 @@ export function mergeGithubCatalogMarkdown(
 
     if (headerIdx !== -1) {
       prefixLines = lines.slice(0, headerIdx);
+      headerLine = lines[headerIdx]!;
+      separatorLine = lines[headerIdx + 1]!;
+      headerColCount = Math.max(6, splitMarkdownTableRow(headerLine)?.length ?? 6);
       let cursor = headerIdx + 2;
       while (cursor < lines.length) {
         const line = lines[cursor]!;
@@ -669,28 +718,37 @@ export function mergeGithubCatalogMarkdown(
               .split(/\s*,\s*/)
               .map((s) => s.trim())
               .filter(Boolean);
-            rowIndexByKey.set(repoKey, rows.length);
-            rows.push({
+            rowIndexByKey.set(repoKey, tableEntries.length);
+            tableEntries.push({
+              kind: 'repo',
               repoKey,
+              rawLine: line,
+              dirty: false,
               repoCell: cells[0]!,
               description: cells[1]!,
               stars: cells[2]!,
               language: cells[3]!,
               sourceNotes,
               added: cells[5]!,
+              extraCells: cells.slice(6),
             });
+          } else {
+            // Preserve unrecognised or duplicate rows verbatim rather than deleting them.
+            tableEntries.push({ kind: 'verbatim', rawLine: line });
           }
+        } else {
+          // Preserve short / hand-edited table rows verbatim.
+          tableEntries.push({ kind: 'verbatim', rawLine: line });
         }
         cursor++;
       }
       suffixLines = lines.slice(cursor);
     } else {
-      // Existing index.md without a catalog table yet -> preserve all user content above.
-      prefixLines = lines;
-      while (prefixLines.length > 0 && prefixLines[prefixLines.length - 1] === '') {
-        prefixLines.pop();
+      // Existing index.md without a catalog table yet -> preserve all user content above verbatim.
+      prefixLines = [...lines];
+      if (prefixLines.length > 0 && prefixLines[prefixLines.length - 1] !== '') {
+        prefixLines.push('');
       }
-      prefixLines.push('');
     }
   } else {
     const safeTitle = `${sanitizeCatalogScalar(opts.categoryLabel, 80) || 'GitHub Repositories'} Catalog`;
@@ -722,44 +780,61 @@ export function mergeGithubCatalogMarkdown(
 
     const existingIdx = rowIndexByKey.get(key);
     if (existingIdx !== undefined) {
-      const existing = rows[existingIdx]!;
-      if (!existing.description && desc) existing.description = desc;
-      if (!existing.stars && stars) existing.stars = stars;
-      if (!existing.language && lang) existing.language = lang;
-      if (!existing.sourceNotes.includes(noteLink)) {
-        existing.sourceNotes.push(noteLink);
+      const existing = tableEntries[existingIdx]!;
+      if (existing.kind === 'repo') {
+        if (!existing.description && desc) {
+          existing.description = desc;
+          existing.dirty = true;
+        }
+        if (!existing.stars && stars) {
+          existing.stars = stars;
+          existing.dirty = true;
+        }
+        if (!existing.language && lang) {
+          existing.language = lang;
+          existing.dirty = true;
+        }
+        if (!existing.sourceNotes.includes(noteLink)) {
+          existing.sourceNotes.push(noteLink);
+          existing.dirty = true;
+        }
       }
     } else {
-      rowIndexByKey.set(key, rows.length);
-      rows.push({
+      rowIndexByKey.set(key, tableEntries.length);
+      tableEntries.push({
+        kind: 'repo',
         repoKey: key,
+        rawLine: '',
+        dirty: true,
         repoCell,
         description: desc,
         stars,
         language: lang,
         sourceNotes: [noteLink],
         added: entry.addedDate,
+        extraCells: new Array<string>(Math.max(0, headerColCount - 6)).fill(''),
       });
     }
   }
 
-  const tableLines = [CATALOG_HEADER, CATALOG_SEPARATOR, ...rows.map(renderCatalogRow)];
-  while (suffixLines.length > 0 && suffixLines[suffixLines.length - 1] === '') {
-    suffixLines.pop();
-  }
-  const assembled = [
-    ...prefixLines,
-    ...tableLines,
-    ...(suffixLines.length > 0 ? ['', ...suffixLines] : []),
-  ].join('\n');
+  const tableLines = [
+    headerLine,
+    separatorLine,
+    ...tableEntries.map((row) => renderCatalogEntry(row, headerColCount)),
+  ];
+  const assembled = [...prefixLines, ...tableLines, ...suffixLines].join('\n');
   const nextMarkdown = `${assembled}\n`;
-  const normalizedExisting =
-    existingMarkdown !== null ? `${existingMarkdown.replace(/\r\n?/g, '\n').replace(/\n*$/, '')}\n` : null;
+  const canonicalExisting =
+    normalizedExisting !== null
+      ? normalizedExisting.endsWith('\n')
+        ? normalizedExisting
+        : `${normalizedExisting}\n`
+      : null;
 
   return {
     markdown: nextMarkdown,
-    changed: normalizedExisting !== nextMarkdown,
-    totalRows: rows.length,
+    changed: canonicalExisting !== nextMarkdown,
+    totalRows: rowIndexByKey.size,
   };
 }
 

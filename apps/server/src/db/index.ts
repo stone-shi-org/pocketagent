@@ -989,6 +989,27 @@ export const NOTE_GITHUB_REPO_CACHE_DDL = `
   CREATE INDEX IF NOT EXISTS idx_note_github_repo_cache_fetched_at
     ON note_github_repo_cache (fetched_at DESC);
 `;
+
+/**
+ * PA-342 (Knowledge Import, Phase 3 rework): Lightweight persistent status
+ * ledger for vault materialization jobs so a job interrupted by a server
+ * restart reports `status = 'failed'` (interrupted) rather than 404 when
+ * polled after restart. Stores ONLY IDs, counts, landed paths, commit SHAs,
+ * and error codes/messages (never item titles, URLs, HTML, or bodies).
+ */
+export const NOTE_IMPORT_JOBS_DDL = `
+  CREATE TABLE IF NOT EXISTS note_import_jobs (
+    job_id       TEXT PRIMARY KEY,
+    vault_id     TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    summary_json TEXT NOT NULL,
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_note_import_jobs_vault_started
+    ON note_import_jobs (vault_id, started_at DESC);
+`;
 export const DOC_WORKSPACES_DDL = `
   CREATE TABLE IF NOT EXISTS doc_workspaces (
     id                 TEXT PRIMARY KEY,
@@ -3194,6 +3215,8 @@ export const MIGRATIONS: readonly string[] = [
   NOTE_IMPORT_QUEUE_DDL,
   // PA-342 (Knowledge Import, Phase 3): Derived GitHub repository metadata cache.
   NOTE_GITHUB_REPO_CACHE_DDL,
+  // PA-342 (Knowledge Import, Phase 3 rework): Persistent job status ledger for restart visibility.
+  NOTE_IMPORT_JOBS_DDL,
 ];
 
 /**
@@ -3996,8 +4019,9 @@ export function openDatabase(databasePath: string): Db {
     db.exec('ALTER TABLE note_import_cursors ADD COLUMN source_url TEXT');
   }
   // PA-342 (Knowledge Import, Phase 3), same positional-migration hazard:
-  // ensure derived `note_github_repo_cache` table exists.
+  // ensure derived `note_github_repo_cache` and `note_import_jobs` tables exist.
   db.exec(NOTE_GITHUB_REPO_CACHE_DDL);
+  db.exec(NOTE_IMPORT_JOBS_DDL);
   if (plannerChatColumns.size > 0 && !plannerChatColumns.has('doc_workspace_id')) {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');

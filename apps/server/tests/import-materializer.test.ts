@@ -508,6 +508,145 @@ describe('PA-342: GitHub repo extraction, cached enricher & catalog index merger
     );
     expect(mdStyle.markdown).toContain('[SGLang 推荐](2026-12-24-sglang.md)');
   });
+
+  it('preserves short rows, non-repo rows, duplicate rows, extra columns, custom alignments, and hand-edited text above/below the table verbatim (Finding 3)', () => {
+    const handEdited = [
+      '---',
+      'type: resource',
+      'title: "My Curated GitHub Picks"',
+      'custom_prop: keep-me',
+      '---',
+      '',
+      '# My Curated GitHub Picks',
+      '',
+      '> [!tip] Hand-written intro note above the table.',
+      '',
+      '| Repo | Description | Stars | Language | Source Note | Added | Status | My Notes |',
+      '| --- | --- | ---: | --- | --- | --- | :---: | --- |',
+      '| short row | only 2 cols |',
+      '| [HuggingFace](https://huggingface.co/spaces/foo) | model hub | - | - | [[hf-note]] | 2026-12-01 | trying | keep this non-repo row |',
+      '| [vllm-project/vllm](https://github.com/vllm-project/vllm) |  |  |  | [[ans-1]] | 2026-12-01 | prod | pinned extra col |',
+      '| [vllm-project/vllm](https://github.com/vllm-project/vllm) | manual duplicate row | 99 | Py | [[dup-note]] | 2026-12-02 | archive | never delete dup |',
+      '| [untouched/repo](https://github.com/untouched/repo) | Already curated | 500 | Rust | [[old]] | 2026-11-15 | done | verbatim untouched |',
+      '',
+      '## Personal Notes Below Table',
+      '- Remember to benchmark tensor parallelism on 2x GPU.',
+      '',
+    ].join('\n');
+
+    const merged = mergeGithubCatalogMarkdown(
+      handEdited,
+      [
+        {
+          repo: {
+            fullName: 'vllm-project/vllm',
+            description: 'High-throughput LLM serving',
+            stars: 42100,
+            language: 'Python',
+            htmlUrl: 'https://github.com/vllm-project/vllm',
+            enriched: true,
+          },
+          sourceNoteRelPath: 'resources/github-repos/2026-12-24-ans-2.md',
+          sourceNoteTitle: 'Answer 2',
+          addedDate: '2026-12-24',
+        },
+        {
+          repo: {
+            fullName: 'sgl-project/sglang',
+            description: 'Structured generation runtime',
+            stars: 9500,
+            language: 'Python',
+            htmlUrl: 'https://github.com/sgl-project/sglang',
+            enriched: true,
+          },
+          sourceNoteRelPath: 'resources/github-repos/2026-12-24-ans-2.md',
+          sourceNoteTitle: 'Answer 2',
+          addedDate: '2026-12-24',
+        },
+      ],
+      {
+        categoryId: 'github-repos',
+        categoryLabel: 'GitHub Repos',
+        catalogDir: 'resources/github-repos',
+        linkStyle: 'wikilink',
+        linkFormat: 'shortest',
+      },
+    );
+
+    expect(merged.changed).toBe(true);
+    // Custom frontmatter, intro callout, header/alignments, and footer prose survive verbatim.
+    expect(merged.markdown).toContain('custom_prop: keep-me');
+    expect(merged.markdown).toContain('> [!tip] Hand-written intro note above the table.');
+    expect(merged.markdown).toContain(
+      '| Repo | Description | Stars | Language | Source Note | Added | Status | My Notes |',
+    );
+    expect(merged.markdown).toContain('| --- | --- | ---: | --- | --- | --- | :---: | --- |');
+    expect(merged.markdown).toContain('## Personal Notes Below Table\n- Remember to benchmark tensor parallelism on 2x GPU.');
+
+    // Short row, non-repo row, duplicate row, and untouched repo row survive verbatim!
+    expect(merged.markdown).toContain('| short row | only 2 cols |');
+    expect(merged.markdown).toContain(
+      '| [HuggingFace](https://huggingface.co/spaces/foo) | model hub | - | - | [[hf-note]] | 2026-12-01 | trying | keep this non-repo row |',
+    );
+    expect(merged.markdown).toContain(
+      '| [vllm-project/vllm](https://github.com/vllm-project/vllm) | manual duplicate row | 99 | Py | [[dup-note]] | 2026-12-02 | archive | never delete dup |',
+    );
+    expect(merged.markdown).toContain(
+      '| [untouched/repo](https://github.com/untouched/repo) | Already curated | 500 | Rust | [[old]] | 2026-11-15 | done | verbatim untouched |',
+    );
+
+    // Recognised row updated in-place preserving its extra columns (`prod` & `pinned extra col`)!
+    expect(merged.markdown).toContain(
+      '| [vllm-project/vllm](https://github.com/vllm-project/vllm) | High-throughput LLM serving | 42,100 | Python | [[ans-1]], [[2026-12-24-ans-2]] | 2026-12-01 | prod | pinned extra col |',
+    );
+
+    // Newly appended row is padded to 8 columns matching the user's header!
+    expect(merged.markdown).toContain(
+      '| [sgl-project/sglang](https://github.com/sgl-project/sglang) | Structured generation runtime | 9,500 | Python | [[2026-12-24-ans-2]] | 2026-12-24 |  |  |',
+    );
+
+    // Idempotent second run produces zero diff (`changed: false`).
+    const secondRun = mergeGithubCatalogMarkdown(
+      merged.markdown,
+      [
+        {
+          repo: {
+            fullName: 'vllm-project/vllm',
+            description: 'High-throughput LLM serving',
+            stars: 42100,
+            language: 'Python',
+            htmlUrl: 'https://github.com/vllm-project/vllm',
+            enriched: true,
+          },
+          sourceNoteRelPath: 'resources/github-repos/2026-12-24-ans-2.md',
+          sourceNoteTitle: 'Answer 2',
+          addedDate: '2026-12-24',
+        },
+        {
+          repo: {
+            fullName: 'sgl-project/sglang',
+            description: 'Structured generation runtime',
+            stars: 9500,
+            language: 'Python',
+            htmlUrl: 'https://github.com/sgl-project/sglang',
+            enriched: true,
+          },
+          sourceNoteRelPath: 'resources/github-repos/2026-12-24-ans-2.md',
+          sourceNoteTitle: 'Answer 2',
+          addedDate: '2026-12-24',
+        },
+      ],
+      {
+        categoryId: 'github-repos',
+        categoryLabel: 'GitHub Repos',
+        catalogDir: 'resources/github-repos',
+        linkStyle: 'wikilink',
+        linkFormat: 'shortest',
+      },
+    );
+    expect(secondRun.changed).toBe(false);
+    expect(secondRun.markdown).toBe(merged.markdown);
+  });
 });
 
 describe('PA-342: End-to-end batch materializer routes, lock/git hygiene, health isolation, and auth boundaries', () => {
@@ -1251,5 +1390,709 @@ describe('PA-342: End-to-end batch materializer routes, lock/git hygiene, health
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  it('downloads relative bridge /media/<key> images against feed origin with origin-bound bearer token, links landed Assets/imports/<sha16>.webp per .obsidian/app.json, counts missing_images, and keeps equations as text (Finding 1)', async () => {
+    const requestedImages: Array<{ url: string; auth: string | undefined }> = [];
+    const okKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const failKey = 'deadbeef404040404040404040404040';
+
+    const t = await createTestApp(
+      {
+        POCKETAGENT_SETTINGS_ENC_KEY: TEST_ENC_KEY_B64,
+        POCKETAGENT_TRUSTED_FEED_ORIGINS: 'http://zhihu-bridge:8090',
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesImportMaterializerOptions: {
+          now: () => new Date('2026-12-24T15:00:00.000Z'),
+          safeFetchImpl: async (url, opts) => {
+            requestedImages.push({ url, auth: opts?.headers?.authorization });
+            if (url === `http://zhihu-bridge:8090/media/${okKey}`) {
+              return makeSafeResponse(url, VALID_WEBP_BYTES, { contentType: 'image/webp' });
+            }
+            if (url === `http://zhihu-bridge:8090/media/${failKey}`) {
+              return makeSafeResponse(url, 'not found', { status: 404, contentType: 'text/plain' });
+            }
+            if (url === 'https://pic1.zhimg.com/v2-external-cdn.png') {
+              return makeSafeResponse(url, VALID_PNG_BYTES, { contentType: 'image/png' });
+            }
+            throw new SafeFetchError('network_error', `Unexpected URL ${url}`);
+          },
+        },
+      },
+    );
+    apps.push(t);
+
+    const bridgeSource: VaultKnowledgeSource = {
+      id: 'zhihu-bridge',
+      name: 'Zhihu Bridge',
+      kind: 'json_feed',
+      urlOrQuery: 'http://zhihu-bridge:8090/feeds/all.json',
+      tier: 'vip',
+      authority: 'commentary',
+      maxItemsPerFetch: 50,
+      enabled: true,
+    };
+
+    const vault = await createVault(t, 'Relative Bridge Media Vault', {
+      enabled: true,
+      sources: [bridgeSource],
+    });
+
+    // Save origin-bound bearer token strictly bound to `http://zhihu-bridge:8090`.
+    const secretRes = await t.app.inject({
+      method: 'PUT',
+      url: `/api/notes/vaults/${vault.id}/feeds/sources/zhihu-bridge/secret`,
+      headers: authHeaders(t.cookie),
+      payload: { token: 'bound-bridge-secret-123' },
+    });
+    expect(secretRes.statusCode).toBe(200);
+
+    // Configure `.obsidian/app.json` with `attachmentFolderPath: "Assets"` and wikilink absolute paths.
+    fs.mkdirSync(path.join(vault.path, '.obsidian'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vault.path, '.obsidian', 'app.json'),
+      JSON.stringify({
+        attachmentFolderPath: 'Assets',
+        useMarkdownLinks: false,
+        newLinkFormat: 'absolute',
+      }),
+      'utf8',
+    );
+
+    // Real bridge-style output shape from `services/zhihu-bridge/src/normalizer.ts`:
+    // relative `<img src="/media/<key>">`, pre-normalized `$...$` + `<span class="ztext-math">` + `eeimg`,
+    // one external CDN image, one broken bridge image, and one relative `<a href="/question/...">` link.
+    const bridgeStyleHtml = [
+      '<p class="zhihu-meta"><strong>Lin Wei</strong> · 1520 votes</p>',
+      '<p>Pre-normalized bridge math $E = mc^2$ and span <span class="ztext-math" data-tex="\\alpha_i + \\beta_j"></span> and legacy <img eeimg="1" class="ee_img" alt="x^2 + y^2" src="https://www.zhihu.com/equation?tex=x%5E2"></p>',
+      `<p><img src="/media/${okKey}" alt="Bridge Diagram"></p>`,
+      `<p><img src="/media/${failKey}" alt="Broken Bridge Fig"></p>`,
+      '<p><img src="https://pic1.zhimg.com/v2-external-cdn.png" alt="External CDN"></p>',
+      '<p>See <a href="/question/42/answer/99">related Zhihu answer</a>.</p>',
+    ].join('\n');
+
+    const pushRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        sourceId: 'zhihu-bridge',
+        items: [
+          {
+            id: 'bridge-rel-1',
+            url: 'https://www.zhihu.com/question/42/answer/1001',
+            title: 'Bridge Relative Media Wikilink',
+            date_published: '2026-12-24T09:00:00.000Z',
+            content_html: bridgeStyleHtml,
+          },
+          {
+            id: 'bridge-rel-2',
+            url: 'https://www.zhihu.com/question/42/answer/1002',
+            title: 'Bridge Relative Media Markdown',
+            date_published: '2026-12-24T09:05:00.000Z',
+            content_html: bridgeStyleHtml,
+          },
+        ],
+      },
+    });
+    expect(pushRes.statusCode, pushRes.body).toBe(200);
+
+    const listed = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    const id1 = listed.items.find((i) => i.externalId === 'bridge-rel-1')!.id;
+    const id2 = listed.items.find((i) => i.externalId === 'bridge-rel-2')!.id;
+
+    // Approve & materialize item 1 under wikilink mode.
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [id1], status: 'approved', chosenCategory: 'knowledge' },
+    });
+    const start1 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: { itemIds: [id1] },
+    });
+    const job1 = await waitForJobFinished(t, vault.id, start1.json().jobId);
+    expect(job1.status).toBe('completed');
+    expect(job1.succeeded).toBe(1);
+    expect(job1.downloadedImages).toBe(2);
+    expect(job1.missingImages).toBe(1);
+
+    const webpSha16 = crypto.createHash('sha256').update(VALID_WEBP_BYTES).digest('hex').slice(0, 16);
+    const pngSha16 = crypto.createHash('sha256').update(VALID_PNG_BYTES).digest('hex').slice(0, 16);
+
+    // Assert download requests targeted the feed origin with bearer token ONLY on the feed origin!
+    expect(requestedImages).toContainEqual({
+      url: `http://zhihu-bridge:8090/media/${okKey}`,
+      auth: 'Bearer bound-bridge-secret-123',
+    });
+    expect(requestedImages).toContainEqual({
+      url: `http://zhihu-bridge:8090/media/${failKey}`,
+      auth: 'Bearer bound-bridge-secret-123',
+    });
+    expect(requestedImages).toContainEqual({
+      url: 'https://pic1.zhimg.com/v2-external-cdn.png',
+      auth: undefined,
+    });
+    expect(requestedImages.some((r) => r.url.includes('zhihu.com/media/'))).toBe(false);
+    expect(requestedImages.some((r) => r.url.includes('zhihu.com/equation'))).toBe(false);
+
+    // Assert landed image files exist under `Assets/imports/`.
+    expect(fs.existsSync(path.join(vault.path, 'Assets', 'imports', `${webpSha16}.webp`))).toBe(true);
+    expect(fs.existsSync(path.join(vault.path, 'Assets', 'imports', `${pngSha16}.png`))).toBe(true);
+
+    // Assert note links landed `Assets/imports/<sha16>.webp`, counts missing_images, keeps equations as text,
+    // resolves relative `<a href>` against canonical Zhihu URL, and NEVER links bogus `zhihu.com/media/...`!
+    const note1Md = fs.readFileSync(path.join(vault.path, job1.landedPaths[0]!), 'utf8');
+    expect(note1Md).toContain(`![[Assets/imports/${webpSha16}.webp]]`);
+    expect(note1Md).toContain(`![[Assets/imports/${pngSha16}.png]]`);
+    expect(note1Md).toContain('missing_images: 1');
+    expect(note1Md).toContain('*[Image unavailable: Broken Bridge Fig]*');
+    expect(note1Md).toContain('[related Zhihu answer](https://www.zhihu.com/question/42/answer/99)');
+    expect(note1Md).toContain('$E = mc^2$');
+    expect(note1Md).toContain('$\\alpha_i + \\beta_j$');
+    expect(note1Md).toContain('$x^2 + y^2$');
+    expect(note1Md).not.toContain('zhihu.com/media/');
+
+    // Switch `.obsidian/app.json` to `useMarkdownLinks: true, newLinkFormat: "relative"` and materialize item 2!
+    fs.writeFileSync(
+      path.join(vault.path, '.obsidian', 'app.json'),
+      JSON.stringify({
+        attachmentFolderPath: 'Assets',
+        useMarkdownLinks: true,
+        newLinkFormat: 'relative',
+      }),
+      'utf8',
+    );
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [id2], status: 'approved', chosenCategory: 'knowledge' },
+    });
+    const start2 = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: { itemIds: [id2] },
+    });
+    const job2 = await waitForJobFinished(t, vault.id, start2.json().jobId);
+    expect(job2.status).toBe('completed');
+    expect(job2.reusedImages).toBe(2);
+    const note2Md = fs.readFileSync(path.join(vault.path, job2.landedPaths[0]!), 'utf8');
+    expect(note2Md).toContain(`![${webpSha16}.webp](../Assets/imports/${webpSha16}.webp)`);
+    expect(note2Md).toContain(`![${pngSha16}.png](../Assets/imports/${pngSha16}.png)`);
+    expect(note2Md).not.toContain('zhihu.com/media/');
+  });
+
+  it('respects mid-job skip and recategorization (changed_during_job) and makes markItemImported conditional on status=approved (Finding 2)', async () => {
+    let notifySkipItemFetching!: () => void;
+    const skipItemFetching = new Promise<void>((r) => {
+      notifySkipItemFetching = r;
+    });
+    let releaseSkipItemFetch!: () => void;
+    const skipItemGate = new Promise<void>((r) => {
+      releaseSkipItemFetch = r;
+    });
+
+    let notifyRecatItemFetching!: () => void;
+    const recatItemFetching = new Promise<void>((r) => {
+      notifyRecatItemFetching = r;
+    });
+    let releaseRecatItemFetch!: () => void;
+    const recatItemGate = new Promise<void>((r) => {
+      releaseRecatItemFetch = r;
+    });
+
+    const t = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesImportMaterializerOptions: {
+          now: () => new Date('2026-12-24T16:00:00.000Z'),
+          safeFetchImpl: async (url) => {
+            if (url.includes('skip-item.png')) {
+              notifySkipItemFetching();
+              await skipItemGate;
+            }
+            if (url.includes('recat-item.png')) {
+              notifyRecatItemFetching();
+              await recatItemGate;
+            }
+            return makeSafeResponse(url, VALID_PNG_BYTES, { contentType: 'image/png' });
+          },
+        },
+      },
+    );
+    apps.push(t);
+
+    const vault = await createVault(t, 'Mid-Job Triage Vault', { enabled: true });
+
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        items: [
+          {
+            id: 'mid-skip',
+            url: 'https://example.com/mid-skip',
+            title: 'Will Be Skipped Mid Job',
+            content_html: '<p><img src="https://cdn.example.com/skip-item.png">Skip body</p>',
+          },
+          {
+            id: 'mid-recat',
+            url: 'https://example.com/mid-recat',
+            title: 'Will Be Recategorized Mid Job',
+            content_html: '<p><img src="https://cdn.example.com/recat-item.png">Recat body</p>',
+          },
+          {
+            id: 'mid-keep',
+            url: 'https://example.com/mid-keep',
+            title: 'Stays Approved Throughout',
+            content_html: '<p>Keep body</p>',
+          },
+        ],
+      },
+    });
+
+    const listed = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    const idSkip = listed.items.find((i) => i.externalId === 'mid-skip')!.id;
+    const idRecat = listed.items.find((i) => i.externalId === 'mid-recat')!.id;
+    const idKeep = listed.items.find((i) => i.externalId === 'mid-keep')!.id;
+
+    // Enforce deterministic processing order (`ORDER BY created_at ASC`): mid-skip -> mid-recat -> mid-keep.
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(1000, idSkip);
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(2000, idRecat);
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(3000, idKeep);
+
+    // Approve all 3 into `knowledge` (`raw/`).
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [idSkip, idRecat, idKeep], status: 'approved', chosenCategory: 'knowledge' },
+    });
+
+    const startRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(startRes.statusCode).toBe(202);
+    const jobId = startRes.json().jobId as string;
+
+    // While `mid-skip` is downloading its image, skip it via PATCH /imports/batch!
+    await skipItemFetching;
+    const skipPatch = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [idSkip], status: 'skipped' },
+    });
+    expect(skipPatch.statusCode).toBe(200);
+    releaseSkipItemFetch();
+
+    // While `mid-recat` is downloading its image, recategorize it from `knowledge` -> `reading`!
+    await recatItemFetching;
+    const recatPatch = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [idRecat], chosenCategory: 'reading' },
+    });
+    expect(recatPatch.statusCode).toBe(200);
+    releaseRecatItemFetch();
+
+    const progress = await waitForJobFinished(t, vault.id, jobId);
+    expect(progress.status).toBe('completed');
+    expect(progress.total).toBe(3);
+    expect(progress.processed).toBe(3);
+    expect(progress.succeeded).toBe(1);
+    expect(progress.failed).toBe(0);
+    expect(progress.skipped).toBe(2);
+    expect(progress.skippedItems).toEqual(
+      expect.arrayContaining([
+        { itemId: idSkip, reason: 'changed_during_job' },
+        { itemId: idRecat, reason: 'changed_during_job' },
+      ]),
+    );
+    expect(progress.landedPaths).toHaveLength(1);
+    expect(progress.landedPaths[0]).toContain('stays-approved-throughout');
+
+    // Neither skipped nor recategorized item was written under `raw/`.
+    const rawFiles = fs.readdirSync(path.join(vault.path, 'raw'));
+    expect(rawFiles).toHaveLength(1);
+    expect(rawFiles[0]).toContain('stays-approved-throughout');
+
+    // Verify DB states: `mid-skip` stayed skipped; `mid-recat` stayed approved in `reading` with raw_html intact!
+    const skipRow = t.db
+      .prepare('SELECT status, landed_path, raw_html FROM note_import_items WHERE id = ?')
+      .get(idSkip) as { status: string; landed_path: string | null; raw_html: string | null };
+    expect(skipRow).toEqual({ status: 'skipped', landed_path: null, raw_html: null });
+
+    const recatRow = t.db
+      .prepare('SELECT status, chosen_category, landed_path, raw_html FROM note_import_items WHERE id = ?')
+      .get(idRecat) as {
+      status: string;
+      chosen_category: string | null;
+      landed_path: string | null;
+      raw_html: string | null;
+    };
+    expect(recatRow.status).toBe('approved');
+    expect(recatRow.chosen_category).toBe('reading');
+    expect(recatRow.landed_path).toBeNull();
+    expect(recatRow.raw_html).toContain('Recat body');
+
+    // Direct SQL guard: `markItemImported` refuses non-approved rows or mismatched category snapshot.
+    expect(t.context.notesImportTriage.markItemImported(vault.id, idSkip, 'raw/bogus.md')).toBe(false);
+    expect(
+      t.context.notesImportTriage.markItemImported(vault.id, idRecat, 'raw/wrong-cat.md', {
+        expectedChosenCategory: 'knowledge',
+      }),
+    ).toBe(false);
+
+    // Follow-up materialize lands `mid-recat` cleanly into `archive/reading/`!
+    const followUp = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    expect(followUp.statusCode).toBe(202);
+    const job2 = await waitForJobFinished(t, vault.id, followUp.json().jobId);
+    expect(job2.succeeded).toBe(1);
+    expect(job2.landedPaths[0]).toMatch(/^archive\/reading\//);
+  });
+
+  it('on mid-job abort during image download leaves interrupted item approved and unwritten, while finalizing catalog + scoped git commit for already-landed items (Finding 4)', async () => {
+    let notifySecondFetching!: () => void;
+    const secondFetching = new Promise<void>((r) => {
+      notifySecondFetching = r;
+    });
+
+    const t = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesImportMaterializerOptions: {
+          now: () => new Date('2026-12-24T17:00:00.000Z'),
+          safeFetchImpl: async (url, opts) => {
+            if (url.startsWith('https://api.github.com/repos/')) {
+              return makeSafeResponse(
+                url,
+                JSON.stringify({
+                  full_name: 'vllm-project/vllm',
+                  description: 'Fast LLM engine',
+                  stargazers_count: 42100,
+                  language: 'Python',
+                  html_url: 'https://github.com/vllm-project/vllm',
+                }),
+                { contentType: 'application/json' },
+              );
+            }
+            if (url.includes('hang-until-abort.png')) {
+              notifySecondFetching();
+              return await new Promise<SafeFetchResponse>((_resolve, reject) => {
+                if (opts?.signal?.aborted) {
+                  reject(new SafeFetchError('aborted', 'Aborted'));
+                  return;
+                }
+                opts?.signal?.addEventListener(
+                  'abort',
+                  () => reject(new SafeFetchError('aborted', 'Aborted')),
+                  { once: true },
+                );
+              });
+            }
+            return makeSafeResponse(url, VALID_PNG_BYTES, { contentType: 'image/png' });
+          },
+        },
+      },
+    );
+    apps.push(t);
+
+    const vault = await createVault(t, 'Abort Finalize Vault', { enabled: true });
+    git(vault.path, ['init', '-b', 'main']);
+    git(vault.path, ['add', '.pocketagent-notes/vault.json']);
+    git(vault.path, ['commit', '-m', 'init']);
+    const initialCommits = Number(git(vault.path, ['rev-list', '--count', 'HEAD']));
+
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        items: [
+          {
+            id: 'abort-1-landed-gh',
+            url: 'https://www.zhihu.com/answer/5001',
+            title: 'First Landed GitHub Note',
+            content_html: '<p>Check <a href="https://github.com/vllm-project/vllm">vLLM</a>.</p>',
+          },
+          {
+            id: 'abort-2-downloading-img',
+            url: 'https://www.zhihu.com/answer/5002',
+            title: 'Interrupted During Image Download',
+            content_html:
+              '<p><img src="https://cdn.example.com/hang-until-abort.png">Should stay approved!</p>',
+          },
+          {
+            id: 'abort-3-unstarted',
+            url: 'https://www.zhihu.com/answer/5003',
+            title: 'Never Reached Before Abort',
+            content_html: '<p>Still queued.</p>',
+          },
+        ],
+      },
+    });
+
+    const listed = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    const id1 = listed.items.find((i) => i.externalId === 'abort-1-landed-gh')!.id;
+    const id2 = listed.items.find((i) => i.externalId === 'abort-2-downloading-img')!.id;
+    const id3 = listed.items.find((i) => i.externalId === 'abort-3-unstarted')!.id;
+
+    // Enforce deterministic processing order (`ORDER BY created_at ASC`): id1 -> id2 -> id3.
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(1000, id1);
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(2000, id2);
+    t.db.prepare('UPDATE note_import_items SET created_at = ? WHERE id = ?').run(3000, id3);
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [id1], status: 'approved', chosenCategory: 'github-repos' },
+    });
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [id2, id3], status: 'approved', chosenCategory: 'knowledge' },
+    });
+
+    // All 3 items are in ONE chunk (`batchSize: 10`). Abort while item 2 is downloading its image!
+    const startRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: { batchSize: 10 },
+    });
+    expect(startRes.statusCode).toBe(202);
+    const jobId = startRes.json().jobId as string;
+
+    await secondFetching;
+    expect(t.context.notesImportMaterializer.cancelJob(vault.id, jobId)).toBe(true);
+
+    const progress = await waitForJobFinished(t, vault.id, jobId);
+    expect(progress.status).toBe('failed');
+    expect(progress.succeeded).toBe(1);
+    expect(progress.landedPaths).toHaveLength(1);
+    expect(progress.landedPaths[0]).toMatch(/^resources\/github-repos\//);
+
+    // 1. Item 1 already landed -> its catalog `index.md` AND scoped git commit MUST be present!
+    const catalogPath = path.join(vault.path, 'resources/github-repos/index.md');
+    expect(fs.existsSync(catalogPath)).toBe(true);
+    expect(fs.readFileSync(catalogPath, 'utf8')).toContain('vllm-project/vllm');
+    expect(progress.commitShas).toHaveLength(1);
+    const commitsAfter = Number(git(vault.path, ['rev-list', '--count', 'HEAD']));
+    expect(commitsAfter - initialCommits).toBe(1);
+    expect(git(vault.path, ['status', '--short'])).toBe('');
+
+    // 2. Item 2 (aborted during image download) and item 3 MUST stay `approved` with `raw_html` intact and ZERO files written in `raw/`!
+    expect(fs.existsSync(path.join(vault.path, 'raw'))).toBe(false);
+    const row1 = t.db
+      .prepare('SELECT status, landed_path, raw_html FROM note_import_items WHERE id = ?')
+      .get(id1) as { status: string; landed_path: string | null; raw_html: string | null };
+    const row2 = t.db
+      .prepare('SELECT status, landed_path, raw_html FROM note_import_items WHERE id = ?')
+      .get(id2) as { status: string; landed_path: string | null; raw_html: string | null };
+    const row3 = t.db
+      .prepare('SELECT status, landed_path, raw_html FROM note_import_items WHERE id = ?')
+      .get(id3) as { status: string; landed_path: string | null; raw_html: string | null };
+
+    expect(row1.status).toBe('imported');
+    expect(row1.landed_path).toBe(progress.landedPaths[0]);
+    expect(row1.raw_html).toBeNull();
+
+    expect(row2.status).toBe('approved');
+    expect(row2.landed_path).toBeNull();
+    expect(row2.raw_html).toContain('Should stay approved!');
+
+    expect(row3.status).toBe('approved');
+    expect(row3.landed_path).toBeNull();
+    expect(row3.raw_html).toContain('Still queued.');
+  });
+
+  it('idempotently reuses an already-landed note on crash-recovery retry and marks leftover running jobs as failed/interrupted on restart', async () => {
+    const t = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesImportMaterializerOptions: {
+          now: () => new Date('2026-12-24T18:00:00.000Z'),
+        },
+      },
+    );
+    apps.push(t);
+
+    const vault = await createVault(t, 'Recovery Vault', { enabled: true });
+
+    // Simulate a crash after writing the note on disk but BEFORE `markItemImported` committed in SQLite.
+    const existingRel = 'raw/2026-12-24-crash-recovery-note.md';
+    fs.mkdirSync(path.join(vault.path, 'raw'), { recursive: true });
+    fs.writeFileSync(
+      path.join(vault.path, existingRel),
+      '---\ntype: raw\ntitle: "Crash Recovery Note"\nsource_url: "https://www.zhihu.com/answer/8888"\n---\n\n# Crash Recovery Note\n\nAlready landed.\n',
+      'utf8',
+    );
+
+    await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(t.cookie),
+      payload: {
+        items: [
+          {
+            id: 'crash-1',
+            url: 'https://www.zhihu.com/question/1/answer/8888',
+            title: 'Crash Recovery Note',
+            date_published: '2026-12-24T12:00:00.000Z',
+            content_html: '<p>Already landed.</p>',
+          },
+        ],
+      },
+    });
+    const listed = (
+      await t.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports`,
+        headers: authHeaders(t.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    const itemId = listed.items[0]!.id;
+
+    await t.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(t.cookie),
+      payload: { ids: [itemId], status: 'approved', chosenCategory: 'knowledge' },
+    });
+
+    const startRes = await t.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(t.cookie),
+      payload: {},
+    });
+    const job = await waitForJobFinished(t, vault.id, startRes.json().jobId);
+    expect(job.status).toBe('completed');
+    expect(job.succeeded).toBe(1);
+    expect(job.landedPaths).toEqual([existingRel]);
+    // Must NOT create a `-2.md` duplicate!
+    expect(fs.readdirSync(path.join(vault.path, 'raw'))).toEqual(['2026-12-24-crash-recovery-note.md']);
+
+    // Simulate a server restart with a leftover `status = 'running'` job row in SQLite `note_import_jobs`.
+    const leftoverJobId = 'mat_leftover_before_restart';
+    t.db
+      .prepare(
+        `INSERT INTO note_import_jobs (job_id, vault_id, status, summary_json, started_at, finished_at)
+         VALUES (?, ?, 'running', ?, ?, NULL)`,
+      )
+      .run(
+        leftoverJobId,
+        vault.id,
+        JSON.stringify({
+          jobId: leftoverJobId,
+          vaultId: vault.id,
+          status: 'running',
+          total: 5,
+          processed: 2,
+          succeeded: 2,
+          failed: 0,
+          skipped: 0,
+          skippedItems: [],
+          downloadedImages: 1,
+          reusedImages: 0,
+          missingImages: 0,
+          landedPaths: ['raw/a.md', 'raw/b.md'],
+          errors: [],
+          commitShas: [],
+          startedAt: 1700000000000,
+          finishedAt: null,
+        }),
+        1700000000000,
+      );
+
+    // Boot a fresh materializer instance against the same DB (simulating server restart).
+    const { NotesImportMaterializerService } = await import('../src/notes/import-materializer.js');
+    const restarted = new NotesImportMaterializerService({
+      db: t.db,
+      docWorkspaces: t.context.docWorkspaces,
+      notesVaultConfig: t.context.notesVaultConfig,
+      notesImportTriage: t.context.notesImportTriage,
+    });
+    const afterRestart = restarted.getJobProgress(vault.id, leftoverJobId);
+    expect(afterRestart.status).toBe('failed');
+    expect(afterRestart.finishedAt).not.toBeNull();
+    expect(afterRestart.errors.some((e) => e.message.toLowerCase().includes('interrupted'))).toBe(true);
   });
 });

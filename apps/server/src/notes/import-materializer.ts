@@ -11,6 +11,7 @@ import {
   type MaterializeVaultImportsResponse,
   type VaultImportJobError,
   type VaultImportJobProgressResponse,
+  type VaultImportJobSkippedItem,
   type VaultImportJobStatus,
   type VaultKnowledgeCategory,
   type VaultKnowledgeSource,
@@ -22,6 +23,7 @@ import {
 } from '../doc-workspaces/index.js';
 import { openNoFollow } from '../fs-safe.js';
 import {
+  SafeFetchError,
   normalizeTrustedOrigin,
   safeFetch,
   type SafeFetchDnsLookup,
@@ -33,7 +35,8 @@ import {
   buildClippedMarkdown,
   canonicalizeClipUrl,
   convertHtmlFragmentToMarkdown,
-  extractNonMathImageUrlsFromHtml,
+  extractNonMathImagesFromHtml,
+  formatUnavailableImageFallback,
   slugifyClipTitle,
 } from './clipper.js';
 import type { NotesFeedSecretStore } from './feed-secrets.js';
@@ -70,26 +73,44 @@ import type { NotesVaultConfigService } from './vault-config.js';
 /**
  * PA-342 (Knowledge Import, Phase 3): Background batch vault materializer.
  *
- * Security, lock & git hygiene invariants:
+ * Security, lock, abort & durability invariants:
  * - Enforces strictly ONE active materialization job per vault (`409 job_already_running`).
- * - Materializes ONLY `status = 'approved'` rows from `note_import_items`.
+ * - Materializes ONLY `status = 'approved'` rows from `note_import_items` with
+ *   non-empty `raw_html`.
+ * - Resolves image sources (`src`, `data-original`, `data-actualsrc`) strictly
+ *   against the source feed URL (`source.urlOrQuery` or persisted cursor
+ *   `source_url`) using the exact same `resolveLazyImageUrl` helper for both
+ *   download extraction and Markdown rewriting, while resolving `<a href>` links
+ *   against the item's canonical URL. Relative `/media/<key>` bridge URLs never
+ *   turn into bogus `zhihu.com/media/...` links; failed or unresolvable images
+ *   increment `missing_images` and render a clear fallback.
+ * - Re-checks `status = 'approved'` AND the exact triage category snapshot
+ *   before conversion AND inside `withVaultWriteLock`, and uses conditional SQL
+ *   (`WHERE status = 'approved' AND chosen_category IS ?`) in `markItemImported`
+ *   with orphan file cleanup on 0-row updates, so mid-job skips or
+ *   recategorizations are respected cleanly (`changed_during_job`).
  * - Performs HTML -> Markdown conversion, local image downloads, and optional
  *   GitHub REST API lookups strictly OUTSIDE `NotesSyncService.withVaultWriteLock`
  *   so editor saves never stall or hit `503 lock_timeout`.
- * - Acquires `withVaultWriteLock` + `withFileMutationLock` briefly while
- *   landing images and Markdown files atomically (`openNoFollow` + `O_CREAT | O_EXCL`
- *   + `fs.realpath` containment), records `doc_file_versions`, marks
- *   `note_import_items.status = 'imported'` with `landed_path` (clearing
- *   `raw_html`), refreshes `NotesLinkIndexService`, updates `<category.folder>/index.md`
- *   for `extractGithubRepos: true` categories, and produces ONE scoped git commit
- *   (`notesSync.commitScopedPaths`) + `notesSync.syncVault` per batch chunk.
- * - Never writes item titles, URLs, excerpts, HTML, or Markdown bodies to logs.
+ * - On abort/cancel/shutdown, leaves interrupted (unlanded) items `approved`
+ *   with `raw_html` intact (aborted image downloads NEVER land a note), while
+ *   still finalizing `<category.folder>/index.md` catalog updates, link index
+ *   refreshes, and the scoped git commit for items that already landed in the
+ *   current chunk.
+ * - Crash-recovery idempotency: before writing a new note file, checks for an
+ *   existing contained note in `category.folder` with the same canonical
+ *   `source_url` and reuses it rather than creating a `-2.md` duplicate.
+ * - Persists lightweight job progress in SQLite `note_import_jobs` (IDs, counts,
+ *   paths, commit SHAs, error messages only — never item content) and marks any
+ *   leftover `running` rows as `failed` (interrupted) on server restart.
  */
 
 const MAX_RETAINED_JOBS = 100;
 const MAX_COLLISION_ATTEMPTS = 50;
 const DEFAULT_SYNC_WAIT_MS = 5_000;
 const MAX_JOB_ERRORS = 500;
+const MAX_JOB_SKIPPED_ITEMS = 500;
+const DEDUP_FRONTMATTER_READ_BYTES = 8 * 1024;
 
 export type ImportMaterializerErrorCode =
   | 'job_already_running'
@@ -106,6 +127,13 @@ export class ImportMaterializerError extends Error {
     readonly statusCode: number,
     readonly details?: Record<string, unknown>,
   ) {
+    super(message);
+  }
+}
+
+class MaterializeAbortedError extends Error {
+  override readonly name = 'MaterializeAbortedError';
+  constructor(message = 'Materialization job aborted.') {
     super(message);
   }
 }
@@ -144,6 +172,8 @@ interface InternalMaterializeJob {
   processed: number;
   succeeded: number;
   failed: number;
+  skipped: number;
+  skippedItems: VaultImportJobSkippedItem[];
   downloadedImages: number;
   reusedImages: number;
   missingImages: number;
@@ -154,6 +184,37 @@ interface InternalMaterializeJob {
   finishedAt: number | null;
   abortController: AbortController;
 }
+
+interface PersistedJobRow {
+  job_id: string;
+  vault_id: string;
+  status: VaultImportJobStatus;
+  summary_json: string;
+  started_at: number;
+  finished_at: number | null;
+}
+
+interface LiveTriageStateRow {
+  status: string;
+  chosen_category: string | null;
+  proposed_category: string | null;
+}
+
+type SingleItemOutcome =
+  | {
+      kind: 'landed';
+      landedPath: string;
+      reusedExistingNote: boolean;
+      category: VaultKnowledgeCategory;
+      createdImages: number;
+      reusedImages: number;
+      missingImages: number;
+      createdImagePaths: string[];
+      catalogEntries: GithubCatalogEntry[];
+    }
+  | {
+      kind: 'changed_during_job';
+    };
 
 function formatUtcDate(date: Date): string {
   const y = date.getUTCFullYear();
@@ -190,13 +251,40 @@ function parseOutboundUrlsJson(rawJson: string | null | undefined): string[] {
   }
 }
 
-function tryOriginOf(rawUrl: string | undefined): string | null {
+function tryOriginOf(rawUrl: string | undefined | null): string | null {
   if (!rawUrl) return null;
   try {
-    return new URL(rawUrl).origin;
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.origin;
   } catch {
     return null;
   }
+}
+
+function parseYamlSourceUrlFromFrontmatter(headText: string): string | null {
+  const stripped = headText.startsWith('\uFEFF') ? headText.slice(1) : headText;
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(stripped);
+  if (!fmMatch) return null;
+  for (const line of (fmMatch[1] ?? '').split(/\r?\n/)) {
+    const kv = /^source_url\s*:\s*(.*)$/i.exec(line);
+    if (!kv) continue;
+    const raw = (kv[1] ?? '').trim();
+    if (!raw) return null;
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === 'string') return parsed.trim();
+      } catch {
+        return raw.slice(1, -1).trim();
+      }
+    }
+    if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+      return raw.slice(1, -1).replace(/''/g, "'").trim();
+    }
+    return raw;
+  }
+  return null;
 }
 
 function snapshotJob(job: InternalMaterializeJob): VaultImportJobProgressResponse {
@@ -208,6 +296,8 @@ function snapshotJob(job: InternalMaterializeJob): VaultImportJobProgressRespons
     processed: job.processed,
     succeeded: job.succeeded,
     failed: job.failed,
+    skipped: job.skipped,
+    skippedItems: job.skippedItems.map((s) => ({ ...s })),
     downloadedImages: job.downloadedImages,
     reusedImages: job.reusedImages,
     missingImages: job.missingImages,
@@ -276,10 +366,26 @@ export class NotesImportMaterializerService {
       ...(opts.githubEnrichEnabled !== undefined ? { enabled: opts.githubEnrichEnabled } : {}),
       now: () => this.now().getTime(),
     });
+    this.markInterruptedJobsOnBoot();
   }
 
   attachSyncService(sync: NotesSyncService): void {
     this.notesSync = sync;
+  }
+
+  /**
+   * Aborts a currently running job for `(vaultId, jobId)`. In-progress unlanded
+   * items stay `approved` with `raw_html` intact; items already landed in the
+   * current chunk still receive catalog updates and a scoped git commit before
+   * the job settles to `status = 'failed'`.
+   */
+  cancelJob(vaultId: string, jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    if (!job || job.vaultId !== vaultId || job.status !== 'running') {
+      return false;
+    }
+    job.abortController.abort();
+    return true;
   }
 
   async stop(): Promise<void> {
@@ -290,6 +396,145 @@ export class NotesImportMaterializerService {
     }
     if (this.runningPromises.size > 0) {
       await Promise.allSettled([...this.runningPromises]);
+    }
+  }
+
+  private hasJobsTable(): boolean {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'note_import_jobs' LIMIT 1`,
+        )
+        .get() as { name: string } | undefined;
+      return row !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  private markInterruptedJobsOnBoot(): void {
+    if (!this.hasJobsTable()) return;
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT job_id, vault_id, status, summary_json, started_at, finished_at
+             FROM note_import_jobs
+            WHERE status = 'running'`,
+        )
+        .all() as PersistedJobRow[];
+      if (rows.length === 0) return;
+
+      const finishedAt = this.now().getTime();
+      const updateStmt = this.db.prepare(
+        `UPDATE note_import_jobs
+            SET status = 'failed',
+                summary_json = ?,
+                finished_at = ?
+          WHERE job_id = ?`,
+      );
+      const tx = this.db.transaction(() => {
+        for (const row of rows) {
+          let parsed: VaultImportJobProgressResponse | null = null;
+          try {
+            parsed = JSON.parse(row.summary_json) as VaultImportJobProgressResponse;
+          } catch {
+            parsed = null;
+          }
+          const updated: VaultImportJobProgressResponse = {
+            jobId: row.job_id,
+            vaultId: row.vault_id,
+            status: 'failed',
+            total: parsed?.total ?? 0,
+            processed: parsed?.processed ?? 0,
+            succeeded: parsed?.succeeded ?? 0,
+            failed: parsed?.failed ?? 0,
+            skipped: parsed?.skipped ?? 0,
+            skippedItems: parsed?.skippedItems ?? [],
+            downloadedImages: parsed?.downloadedImages ?? 0,
+            reusedImages: parsed?.reusedImages ?? 0,
+            missingImages: parsed?.missingImages ?? 0,
+            landedPaths: parsed?.landedPaths ?? [],
+            errors: [
+              ...(parsed?.errors ?? []),
+              { itemId: '', message: 'interrupted: Job interrupted by server restart.' },
+            ],
+            commitShas: parsed?.commitShas ?? [],
+            startedAt: row.started_at,
+            finishedAt,
+          };
+          updateStmt.run(JSON.stringify(updated), finishedAt, row.job_id);
+        }
+      });
+      tx();
+    } catch {
+      // Best-effort boot repair.
+    }
+  }
+
+  private persistJobSnapshot(job: InternalMaterializeJob): void {
+    if (!this.hasJobsTable()) return;
+    try {
+      const snap = snapshotJob(job);
+      this.db
+        .prepare(
+          `INSERT INTO note_import_jobs (
+             job_id, vault_id, status, summary_json, started_at, finished_at
+           ) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (job_id) DO UPDATE SET
+             status = excluded.status,
+             summary_json = excluded.summary_json,
+             finished_at = excluded.finished_at`,
+        )
+        .run(
+          job.jobId,
+          job.vaultId,
+          job.status,
+          JSON.stringify(snap),
+          job.startedAt,
+          job.finishedAt,
+        );
+      // Bounded per-vault retention (keep most recent MAX_RETAINED_JOBS finished jobs).
+      this.db
+        .prepare(
+          `DELETE FROM note_import_jobs
+            WHERE vault_id = ?
+              AND status != 'running'
+              AND job_id NOT IN (
+                SELECT job_id FROM note_import_jobs
+                 WHERE vault_id = ?
+                 ORDER BY started_at DESC
+                 LIMIT ?
+              )`,
+        )
+        .run(job.vaultId, job.vaultId, MAX_RETAINED_JOBS);
+    } catch {
+      // Persistence is best-effort and must never fail materialization.
+    }
+  }
+
+  private loadPersistedJob(vaultId: string, jobId: string): VaultImportJobProgressResponse | null {
+    if (!this.hasJobsTable()) return null;
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT job_id, vault_id, status, summary_json, started_at, finished_at
+             FROM note_import_jobs
+            WHERE vault_id = ? AND job_id = ?
+            LIMIT 1`,
+        )
+        .get(vaultId, jobId) as PersistedJobRow | undefined;
+      if (!row) return null;
+      const parsed = JSON.parse(row.summary_json) as VaultImportJobProgressResponse;
+      return {
+        ...parsed,
+        jobId: row.job_id,
+        vaultId: row.vault_id,
+        status: row.status,
+        startedAt: row.started_at,
+        finishedAt: row.finished_at,
+      };
+    } catch {
+      return null;
     }
   }
 
@@ -347,6 +592,44 @@ export class NotesImportMaterializerService {
       .all(vaultId) as NoteImportItemRow[];
   }
 
+  private readLiveTriageState(vaultId: string, itemId: string): LiveTriageStateRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT status, chosen_category, proposed_category
+           FROM note_import_items
+          WHERE vault_id = ? AND id = ?
+          LIMIT 1`,
+      )
+      .get(vaultId, itemId) as LiveTriageStateRow | undefined;
+    return row ?? null;
+  }
+
+  private matchesTriageSnapshot(live: LiveTriageStateRow | null, snapshot: NoteImportItemRow): boolean {
+    if (!live) return false;
+    if (live.status !== 'approved') return false;
+    if (live.chosen_category !== snapshot.chosen_category) return false;
+    if (snapshot.chosen_category === null && live.proposed_category !== snapshot.proposed_category) {
+      return false;
+    }
+    return true;
+  }
+
+  private readCursorSourceUrl(vaultId: string, sourceId: string): string | null {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT source_url
+             FROM note_import_cursors
+            WHERE vault_id = ? AND source_id = ?
+            LIMIT 1`,
+        )
+        .get(vaultId, sourceId) as { source_url: string | null } | undefined;
+      return row?.source_url && row.source_url.trim().length > 0 ? row.source_url.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Starts an asynchronous background materialization job for approved items in
    * `vaultId`. Enforces strictly one active job per vault.
@@ -387,6 +670,8 @@ export class NotesImportMaterializerService {
         processed: 0,
         succeeded: 0,
         failed: 0,
+        skipped: 0,
+        skippedItems: [],
         downloadedImages: 0,
         reusedImages: 0,
         missingImages: 0,
@@ -398,6 +683,7 @@ export class NotesImportMaterializerService {
         abortController: new AbortController(),
       };
       this.jobs.set(jobId, emptyJob);
+      this.persistJobSnapshot(emptyJob);
       this.pruneOldJobs();
       return {
         ok: true,
@@ -416,6 +702,8 @@ export class NotesImportMaterializerService {
       processed: 0,
       succeeded: 0,
       failed: 0,
+      skipped: 0,
+      skippedItems: [],
       downloadedImages: 0,
       reusedImages: 0,
       missingImages: 0,
@@ -429,6 +717,7 @@ export class NotesImportMaterializerService {
 
     this.jobs.set(jobId, job);
     this.activeJobByVault.set(vaultId, jobId);
+    this.persistJobSnapshot(job);
     this.pruneOldJobs();
 
     const runPromise = Promise.resolve()
@@ -442,6 +731,7 @@ export class NotesImportMaterializerService {
             message: err instanceof Error ? err.message : 'Materialization job failed.',
           });
         }
+        this.persistJobSnapshot(job);
         this.logger?.warn({ vaultId, jobId, err }, 'import materialization job failed unexpectedly');
       })
       .finally(() => {
@@ -464,15 +754,25 @@ export class NotesImportMaterializerService {
 
   getJobProgress(vaultId: string, jobId: string): VaultImportJobProgressResponse {
     this.requireNotesVaultRealRoot(vaultId);
-    const job = this.jobs.get(jobId);
-    if (!job || job.vaultId !== vaultId) {
-      throw new ImportMaterializerError(
-        `Import materialization job "${jobId}" not found for this vault.`,
-        'job_not_found',
-        404,
-      );
+    const inMem = this.jobs.get(jobId);
+    if (inMem && inMem.vaultId === vaultId) {
+      return snapshotJob(inMem);
     }
-    return snapshotJob(job);
+    const persisted = this.loadPersistedJob(vaultId, jobId);
+    if (persisted) {
+      return persisted;
+    }
+    throw new ImportMaterializerError(
+      `Import materialization job "${jobId}" not found for this vault.`,
+      'job_not_found',
+      404,
+    );
+  }
+
+  private throwIfAborted(signal: AbortSignal): void {
+    if (this.stopped || signal.aborted) {
+      throw new MaterializeAbortedError('Materialization job aborted.');
+    }
   }
 
   private ensureContainedDirectory(vaultRealRoot: string, relDir: string): string {
@@ -514,6 +814,85 @@ export class NotesImportMaterializerService {
       current = realNext;
     }
     return current;
+  }
+
+  /**
+   * Crash-recovery idempotency helper: detects an already-landed regular note
+   * inside `targetFolder` whose frontmatter `source_url` matches
+   * `canonicalSourceUrl`, so retrying after a crash between note write and
+   * `markItemImported` reuses the existing path instead of writing `-2.md`.
+   */
+  private findExistingLandedNoteInFolder(
+    vaultId: string,
+    vaultRealRoot: string,
+    targetFolder: string,
+    canonicalSourceUrl: string,
+    primaryFileName: string,
+  ): string | null {
+    if (!canonicalSourceUrl || !/^https?:\/\//i.test(canonicalSourceUrl)) {
+      return null;
+    }
+
+    const verifyNoteMatchesUrl = (relPath: string): boolean => {
+      const absPath = path.join(vaultRealRoot, relPath);
+      let fd: number | null = null;
+      try {
+        fd = openNoFollow(absPath, fs.constants.O_RDONLY);
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) return false;
+        const realTarget = fs.realpathSync(absPath);
+        if (!isContained(vaultRealRoot, realTarget)) return false;
+        const buf = Buffer.allocUnsafe(Math.min(DEDUP_FRONTMATTER_READ_BYTES, Math.max(1, stat.size)));
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        const rawUrl = parseYamlSourceUrlFromFrontmatter(buf.subarray(0, n).toString('utf8'));
+        if (!rawUrl) return false;
+        try {
+          return canonicalizeClipUrl(rawUrl) === canonicalSourceUrl;
+        } catch {
+          return rawUrl === canonicalSourceUrl;
+        }
+      } catch {
+        return false;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    const folderPrefix = `${targetFolder}/`;
+
+    // 1. Fast check: primary deterministic filename (`<folder>/<date>-<slug>.md`).
+    const primaryRel = `${folderPrefix}${primaryFileName}`;
+    if (verifyNoteMatchesUrl(primaryRel)) {
+      return primaryRel;
+    }
+
+    // 2. Check derived `note_knowledge_meta` rows under this exact folder.
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT rel_path
+             FROM note_knowledge_meta
+            WHERE vault_id = ? AND source_url = ?
+            LIMIT 25`,
+        )
+        .all(vaultId, canonicalSourceUrl) as Array<{ rel_path?: string }>;
+      for (const row of rows) {
+        if (!row?.rel_path) continue;
+        const rel = row.rel_path.replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!rel.startsWith(folderPrefix)) continue;
+        if (verifyNoteMatchesUrl(rel)) return rel;
+      }
+    } catch {
+      // fall through
+    }
+
+    return null;
   }
 
   private async triggerBoundedSync(vaultId: string): Promise<void> {
@@ -565,8 +944,20 @@ export class NotesImportMaterializerService {
       }
     };
 
+    const recordSkipped = (itemId: string, reason: string): void => {
+      job.skipped++;
+      if (job.skippedItems.length < MAX_JOB_SKIPPED_ITEMS) {
+        job.skippedItems.push({ itemId, reason });
+      }
+    };
+
+    let wasAborted = false;
+
     for (let chunkStart = 0; chunkStart < items.length; chunkStart += batchSize) {
-      if (this.stopped || abortController.signal.aborted) break;
+      if (this.stopped || abortController.signal.aborted) {
+        wasAborted = true;
+        break;
+      }
       const chunk = items.slice(chunkStart, chunkStart + batchSize);
       const chunkTouchedPaths = new Set<string>();
       const chunkMarkdownPaths = new Set<string>();
@@ -576,120 +967,160 @@ export class NotesImportMaterializerService {
       >();
       let chunkNotesCount = 0;
 
-      for (const item of chunk) {
-        if (this.stopped || abortController.signal.aborted) break;
-        try {
-          const outcome = await this.materializeSingleItem({
-            vaultId,
-            item,
-            categoryById,
-            sourceById,
-            signal: abortController.signal,
-          });
-
-          job.succeeded++;
-          job.processed++;
-          job.downloadedImages += outcome.createdImages;
-          job.reusedImages += outcome.reusedImages;
-          job.missingImages += outcome.missingImages;
-          job.landedPaths.push(outcome.landedPath);
-
-          chunkNotesCount++;
-          chunkTouchedPaths.add(outcome.landedPath);
-          chunkMarkdownPaths.add(outcome.landedPath);
-          for (const imgPath of outcome.createdImagePaths) {
-            chunkTouchedPaths.add(imgPath);
-          }
-          if (outcome.catalogEntries.length > 0) {
-            let bucket = chunkCatalogByCategory.get(outcome.category.id);
-            if (!bucket) {
-              bucket = { category: outcome.category, entries: [] };
-              chunkCatalogByCategory.set(outcome.category.id, bucket);
-            }
-            bucket.entries.push(...outcome.catalogEntries);
-          }
-        } catch (err) {
-          if (this.stopped || abortController.signal.aborted) break;
-          job.failed++;
-          job.processed++;
-          recordError(
-            item.id,
-            err instanceof Error ? err.message : 'Failed to materialize import item.',
-          );
-        }
-      }
-
-      if (this.stopped || abortController.signal.aborted) break;
-
-      // Update `<category.folder>/index.md` catalogs once per chunk inside vault lock.
-      if (chunkCatalogByCategory.size > 0) {
-        const updateCatalogsUnderLock = async (): Promise<void> => {
-          const vaultRealRoot = this.requireNotesVaultRealRoot(vaultId);
-          const obsidianConfig = readObsidianVaultConfig(vaultRealRoot);
-          const linkFormat = readObsidianLinkFormat(vaultRealRoot);
-          for (const { category, entries } of chunkCatalogByCategory.values()) {
-            try {
-              const res = await updateGithubCatalogIndexOnDisk({
-                vaultId,
-                vaultRealRoot,
-                categoryFolder: category.folder,
-                categoryId: category.id,
-                categoryLabel: category.label,
-                entries,
-                linkStyle: obsidianConfig.linkStyle,
-                linkFormat,
-                docWorkspaces: this.docWorkspaces,
-              });
-              if (res.changed) {
-                chunkTouchedPaths.add(res.relPath);
-                chunkMarkdownPaths.add(res.relPath);
+      const finalizeChunk = async (allowRemoteSync: boolean): Promise<void> => {
+        // Update `<category.folder>/index.md` catalogs once per chunk inside vault lock,
+        // even if the job was aborted mid-chunk after earlier items already landed!
+        if (chunkCatalogByCategory.size > 0) {
+          const updateCatalogsUnderLock = async (): Promise<void> => {
+            const vaultRealRoot = this.requireNotesVaultRealRoot(vaultId);
+            const obsidianConfig = readObsidianVaultConfig(vaultRealRoot);
+            const linkFormat = readObsidianLinkFormat(vaultRealRoot);
+            for (const { category, entries } of chunkCatalogByCategory.values()) {
+              try {
+                const res = await updateGithubCatalogIndexOnDisk({
+                  vaultId,
+                  vaultRealRoot,
+                  categoryFolder: category.folder,
+                  categoryId: category.id,
+                  categoryLabel: category.label,
+                  entries,
+                  linkStyle: obsidianConfig.linkStyle,
+                  linkFormat,
+                  docWorkspaces: this.docWorkspaces,
+                });
+                if (res.changed) {
+                  chunkTouchedPaths.add(res.relPath);
+                  chunkMarkdownPaths.add(res.relPath);
+                }
+              } catch (err) {
+                recordError(
+                  '',
+                  `Catalog update failed for "${category.folder}/index.md": ${
+                    err instanceof Error ? err.message : 'unknown error'
+                  }`,
+                );
               }
-            } catch (err) {
-              recordError(
-                '',
-                `Catalog update failed for "${category.folder}/index.md": ${
-                  err instanceof Error ? err.message : 'unknown error'
-                }`,
-              );
+            }
+          };
+
+          if (this.notesSync) {
+            await this.notesSync.withVaultWriteLock(vaultId, () => updateCatalogsUnderLock());
+          } else {
+            await updateCatalogsUnderLock();
+          }
+        }
+
+        // Refresh NotesLinkIndexService for all landed Markdown notes + catalog indexes.
+        if (this.notesLinks && chunkMarkdownPaths.size > 0) {
+          for (const mdPath of chunkMarkdownPaths) {
+            try {
+              this.notesLinks.indexFile(vaultId, mdPath);
+            } catch {
+              // best-effort; watcher/next query reconciles if needed
             }
           }
-        };
-
-        if (this.notesSync) {
-          await this.notesSync.withVaultWriteLock(vaultId, () => updateCatalogsUnderLock());
-        } else {
-          await updateCatalogsUnderLock();
         }
-      }
 
-      // Refresh NotesLinkIndexService for all landed Markdown notes + catalog indexes.
-      if (this.notesLinks && chunkMarkdownPaths.size > 0) {
-        for (const mdPath of chunkMarkdownPaths) {
-          try {
-            this.notesLinks.indexFile(vaultId, mdPath);
-          } catch {
-            // best-effort; watcher/next query reconciles if needed
+        // Create ONE scoped git commit for all landed paths in this chunk (including
+        // partial chunks finalized on abort so already-imported items are never stranded).
+        if (this.notesSync && chunkTouchedPaths.size > 0) {
+          const commitMsg = `Import ${chunkNotesCount} ${chunkNotesCount === 1 ? 'note' : 'notes'} via PocketAgent`;
+          const commitSha = await this.notesSync.commitScopedPaths(
+            vaultId,
+            Array.from(chunkTouchedPaths),
+            commitMsg,
+          );
+          if (commitSha) {
+            job.commitShas.push(commitSha);
+          }
+          if (allowRemoteSync) {
+            await this.triggerBoundedSync(vaultId);
           }
         }
+        this.persistJobSnapshot(job);
+      };
+
+      try {
+        for (const item of chunk) {
+          if (this.stopped || abortController.signal.aborted) {
+            wasAborted = true;
+            break;
+          }
+          try {
+            const outcome = await this.materializeSingleItem({
+              vaultId,
+              item,
+              categoryById,
+              sourceById,
+              signal: abortController.signal,
+            });
+
+            if (outcome.kind === 'changed_during_job') {
+              job.processed++;
+              recordSkipped(item.id, 'changed_during_job');
+              this.persistJobSnapshot(job);
+              continue;
+            }
+
+            job.succeeded++;
+            job.processed++;
+            job.downloadedImages += outcome.createdImages;
+            job.reusedImages += outcome.reusedImages;
+            job.missingImages += outcome.missingImages;
+            job.landedPaths.push(outcome.landedPath);
+
+            chunkNotesCount++;
+            chunkTouchedPaths.add(outcome.landedPath);
+            chunkMarkdownPaths.add(outcome.landedPath);
+            for (const imgPath of outcome.createdImagePaths) {
+              chunkTouchedPaths.add(imgPath);
+            }
+            if (outcome.catalogEntries.length > 0) {
+              let bucket = chunkCatalogByCategory.get(outcome.category.id);
+              if (!bucket) {
+                bucket = { category: outcome.category, entries: [] };
+                chunkCatalogByCategory.set(outcome.category.id, bucket);
+              }
+              bucket.entries.push(...outcome.catalogEntries);
+            }
+            this.persistJobSnapshot(job);
+          } catch (err) {
+            if (
+              err instanceof MaterializeAbortedError ||
+              (err instanceof SafeFetchError && err.code === 'aborted') ||
+              this.stopped ||
+              abortController.signal.aborted
+            ) {
+              wasAborted = true;
+              break;
+            }
+            job.failed++;
+            job.processed++;
+            recordError(
+              item.id,
+              err instanceof Error ? err.message : 'Failed to materialize import item.',
+            );
+            this.persistJobSnapshot(job);
+          }
+        }
+      } finally {
+        await finalizeChunk(!wasAborted && !this.stopped && !abortController.signal.aborted);
       }
 
-      // Create ONE scoped git commit + sync per batch chunk.
-      if (this.notesSync && chunkTouchedPaths.size > 0) {
-        const commitMsg = `Import ${chunkNotesCount} ${chunkNotesCount === 1 ? 'note' : 'notes'} via PocketAgent`;
-        const commitSha = await this.notesSync.commitScopedPaths(
-          vaultId,
-          Array.from(chunkTouchedPaths),
-          commitMsg,
-        );
-        if (commitSha) {
-          job.commitShas.push(commitSha);
-        }
-        await this.triggerBoundedSync(vaultId);
+      if (wasAborted || this.stopped || abortController.signal.aborted) {
+        wasAborted = true;
+        break;
       }
     }
 
-    job.status = this.stopped || abortController.signal.aborted ? 'failed' : 'completed';
+    if (wasAborted || this.stopped || abortController.signal.aborted) {
+      job.status = 'failed';
+      recordError('', 'interrupted: Materialization job aborted before completion.');
+    } else {
+      job.status = 'completed';
+    }
     job.finishedAt = this.now().getTime();
+    this.persistJobSnapshot(job);
 
     // Privacy invariant: log IDs and counts only — NEVER titles, URLs, excerpts, or Markdown.
     this.logger?.info?.(
@@ -701,6 +1132,7 @@ export class NotesImportMaterializerService {
         processed: job.processed,
         succeeded: job.succeeded,
         failed: job.failed,
+        skipped: job.skipped,
         downloadedImages: job.downloadedImages,
         reusedImages: job.reusedImages,
         missingImages: job.missingImages,
@@ -716,16 +1148,17 @@ export class NotesImportMaterializerService {
     categoryById: ReadonlyMap<string, VaultKnowledgeCategory>;
     sourceById: ReadonlyMap<string, VaultKnowledgeSource>;
     signal: AbortSignal;
-  }): Promise<{
-    landedPath: string;
-    category: VaultKnowledgeCategory;
-    createdImages: number;
-    reusedImages: number;
-    missingImages: number;
-    createdImagePaths: string[];
-    catalogEntries: GithubCatalogEntry[];
-  }> {
+  }): Promise<SingleItemOutcome> {
     const { vaultId, item, categoryById, sourceById, signal } = params;
+
+    this.throwIfAborted(signal);
+
+    // Fast pre-check before doing any network I/O: if the user skipped or
+    // recategorized this item after the job started, leave it untouched.
+    const liveBefore = this.readLiveTriageState(vaultId, item.id);
+    if (!this.matchesTriageSnapshot(liveBefore, item)) {
+      return { kind: 'changed_during_job' };
+    }
 
     // ---- Phase 1 (UNLOCKED): resolve config, download images, convert HTML->MD, enrich GitHub ----
     // Never land an excerpt-only note when full HTML content is missing or purged:
@@ -766,7 +1199,8 @@ export class NotesImportMaterializerService {
     const linkFormat = readObsidianLinkFormat(vaultRealRootBefore);
 
     const source = sourceById.get(item.source_id);
-    const sourceInitialOrigin = tryOriginOf(source?.urlOrQuery);
+    const persistedFeedSourceUrl = source?.urlOrQuery ?? this.readCursorSourceUrl(vaultId, item.source_id);
+    const sourceInitialOrigin = tryOriginOf(persistedFeedSourceUrl);
 
     let canonicalSourceUrl = item.canonical_url.trim();
     if (canonicalSourceUrl) {
@@ -777,17 +1211,24 @@ export class NotesImportMaterializerService {
       }
     }
 
-    const imageBaseUrl = source?.urlOrQuery || canonicalSourceUrl || undefined;
-    const linkBaseUrl = canonicalSourceUrl || source?.urlOrQuery || undefined;
+    // CRITICAL (Finding 1): Image sources (`src`/`data-original`/`data-actualsrc`,
+    // including relative bridge `/media/<key>` URLs) MUST resolve strictly against
+    // the feed source URL — NEVER against the item's canonical URL (e.g. zhihu.com),
+    // whereas `<a href>` links resolve against `linkBaseUrl` (the canonical URL).
+    const imageBaseUrl = persistedFeedSourceUrl || undefined;
+    const linkBaseUrl = canonicalSourceUrl || persistedFeedSourceUrl || undefined;
 
     let downloadedImages: DownloadedImportImage[] = [];
     let missingImages = 0;
     let mediaLandingDir: string | null = null;
     const imageReplacements = new Map<string, string>();
+    const failedImageUrls = new Set<string>();
 
     if (category.downloadImages && item.raw_html) {
-      const candidateUrls = extractNonMathImageUrlsFromHtml(item.raw_html, imageBaseUrl);
-      if (candidateUrls.length > 0) {
+      const extractedImages = extractNonMathImagesFromHtml(item.raw_html, imageBaseUrl);
+      missingImages += extractedImages.unresolvedCount;
+
+      if (extractedImages.urls.length > 0) {
         const rawObsidianAtt = readRawObsidianAttachmentFolderPath(vaultRealRootBefore);
         const effectiveAttSetting =
           rawObsidianAtt.trim().length > 0 ? rawObsidianAtt : obsidianConfig.attachmentFolderPath;
@@ -796,18 +1237,17 @@ export class NotesImportMaterializerService {
         let bearerToken: string | null = null;
         if (
           this.feedSecrets &&
-          source &&
           sourceInitialOrigin !== null &&
-          (source.kind === 'json_feed' || source.kind === 'rss')
+          (!source || source.kind === 'json_feed' || source.kind === 'rss')
         ) {
           bearerToken = this.feedSecrets.getTokenForOrigin(
             vaultId,
-            source.id,
+            item.source_id,
             sourceInitialOrigin,
           );
         }
 
-        const dlResult = await downloadImportImages(candidateUrls, {
+        const dlResult = await downloadImportImages(extractedImages.urls, {
           safeFetchImpl: this.safeFetchImpl,
           dnsLookup: this.dnsLookup,
           trustedOrigins: this.trustedOrigins,
@@ -820,8 +1260,14 @@ export class NotesImportMaterializerService {
           signal,
         });
 
+        // Never land a note if the job was aborted while downloading images!
+        this.throwIfAborted(signal);
+
         downloadedImages = dlResult.downloaded;
-        missingImages = dlResult.missingImages;
+        missingImages += dlResult.missingImages;
+        for (const f of dlResult.failed) {
+          failedImageUrls.add(f.url);
+        }
 
         for (const img of downloadedImages) {
           const predictedRelPath = `${mediaLandingDir}/${img.defaultFileName}`;
@@ -836,9 +1282,14 @@ export class NotesImportMaterializerService {
       }
     }
 
-    // HTML -> Markdown conversion runs strictly OUTSIDE vault locks.
-    const bodyMarkdown = convertHtmlFragmentToMarkdown(item.raw_html, linkBaseUrl, {
+    // HTML -> Markdown conversion runs strictly OUTSIDE vault locks using the
+    // exact same `imageBaseUrl` as `extractNonMathImagesFromHtml` for images
+    // and `linkBaseUrl` for `<a href>` links.
+    const bodyMarkdown = convertHtmlFragmentToMarkdown(item.raw_html, {
+      ...(linkBaseUrl ? { linkBaseUrl } : {}),
+      ...(imageBaseUrl ? { imageBaseUrl } : {}),
       ...(imageReplacements.size > 0 ? { imageReplacements } : {}),
+      ...(failedImageUrls.size > 0 ? { failedImageUrls } : {}),
     });
     if (!bodyMarkdown.trim()) {
       throw new ImportMaterializerError(
@@ -861,11 +1312,14 @@ export class NotesImportMaterializerService {
       });
       if (extracted.length > 0) {
         enrichedRepoMap = await this.githubEnricher.enrichMany(extracted, { signal });
+        this.throwIfAborted(signal);
         reposForFrontmatter = extracted.map(
           (r) => enrichedRepoMap.get(r.toLowerCase())?.fullName ?? r,
         );
       }
     }
+
+    this.throwIfAborted(signal);
 
     const clippedDate = this.now();
     const clippedAt = clippedDate.toISOString();
@@ -896,15 +1350,68 @@ export class NotesImportMaterializerService {
         ...(catTag ? { tags: [catTag] } : {}),
       });
 
-    // ---- Phase 2 (BRIEF LOCKED WRITE): land images + Markdown note + SQLite status ----
-    const landUnderVaultLock = async (): Promise<{
-      landedPath: string;
-      createdImages: number;
-      reusedImages: number;
-      finalMissingImages: number;
-      createdImagePaths: string[];
-    }> => {
+    // ---- Phase 2 (BRIEF LOCKED WRITE): verify triage snapshot, land images + note, conditional SQL mark ----
+    const landUnderVaultLock = async (): Promise<
+      | { kind: 'changed_during_job' }
+      | {
+          kind: 'landed';
+          landedPath: string;
+          reusedExistingNote: boolean;
+          createdImages: number;
+          reusedImages: number;
+          finalMissingImages: number;
+          createdImagePaths: string[];
+        }
+    > => {
+      this.throwIfAborted(signal);
+
+      // Re-verify live triage state INSIDE the vault write lock before touching
+      // any file on disk: if skipped or recategorized mid-job, leave untouched!
+      const liveLocked = this.readLiveTriageState(vaultId, item.id);
+      if (!this.matchesTriageSnapshot(liveLocked, item)) {
+        return { kind: 'changed_during_job' };
+      }
+
       const lockedRoot = this.requireNotesVaultRealRoot(vaultId);
+      const conditionalMarkOpts = {
+        expectedChosenCategory: item.chosen_category,
+        ...(item.chosen_category === null
+          ? { expectedProposedCategory: item.proposed_category }
+          : {}),
+      };
+
+      // Crash-recovery idempotency: if a prior run already wrote the exact note
+      // for this `source_url` inside `targetFolder` before crashing prior to
+      // `markItemImported`, reuse that file rather than creating a `-2.md` copy.
+      const primaryFileName = `${datePrefix}-${slug}.md`;
+      const existingNoteRelPath = this.findExistingLandedNoteInFolder(
+        vaultId,
+        lockedRoot,
+        targetFolder,
+        canonicalSourceUrl,
+        primaryFileName,
+      );
+      if (existingNoteRelPath) {
+        const marked = this.notesImportTriage.markItemImported(
+          vaultId,
+          item.id,
+          existingNoteRelPath,
+          conditionalMarkOpts,
+        );
+        if (!marked) {
+          return { kind: 'changed_during_job' };
+        }
+        return {
+          kind: 'landed',
+          landedPath: existingNoteRelPath,
+          reusedExistingNote: true,
+          createdImages: 0,
+          reusedImages: 0,
+          finalMissingImages: missingImages,
+          createdImagePaths: [],
+        };
+      }
+
       let finalBody = bodyMarkdown;
       let createdImages = 0;
       let reusedImages = 0;
@@ -949,11 +1456,11 @@ export class NotesImportMaterializerService {
             if (err instanceof ImportMediaError && err.code === 'forbidden') {
               throw err;
             }
-            // Non-fatal image write failure -> revert embed to remote URL and increment missing_images.
+            // Non-fatal image write failure -> replace embed with clear fallback and increment missing_images.
             finalMissingImages++;
             const oldEmbed = imageReplacements.get(img.sourceUrl);
             if (oldEmbed) {
-              finalBody = finalBody.split(oldEmbed).join(`![](${img.sourceUrl})`);
+              finalBody = finalBody.split(oldEmbed).join(formatUnavailableImageFallback());
             }
           }
         }
@@ -977,10 +1484,16 @@ export class NotesImportMaterializerService {
         this.docWorkspaces.assertNotIgnoredOrHiddenNotePath(vaultId, relPath, { isDir: false });
         const targetAbs = path.join(targetDirReal, fileName);
 
-        const created = await this.docWorkspaces.withFileMutationLock(
+        const writeResult = await this.docWorkspaces.withFileMutationLock(
           targetAbs,
           vaultId,
-          async () => {
+          async (): Promise<'eexist' | 'changed_during_job' | 'landed'> => {
+            // Re-check live triage state right before disk creation.
+            const liveInner = this.readLiveTriageState(vaultId, item.id);
+            if (!this.matchesTriageSnapshot(liveInner, item)) {
+              return 'changed_during_job';
+            }
+
             let fd: number | null = null;
             try {
               fd = openNoFollow(
@@ -1001,7 +1514,7 @@ export class NotesImportMaterializerService {
                 }
               }
               const code = (err as NodeJS.ErrnoException)?.code;
-              if (code === 'EEXIST') return false;
+              if (code === 'EEXIST') return 'eexist';
               if (code === 'ELOOP') {
                 throw new ImportMaterializerError(
                   `Refusing to write through symbolic link at "${relPath}".`,
@@ -1026,6 +1539,24 @@ export class NotesImportMaterializerService {
               );
             }
 
+            // Conditional SQL mark (`WHERE status = 'approved' AND chosen_category IS ?`):
+            // if a concurrent triage update raced in and updated 0 rows, unlink the
+            // freshly written file so we never leave an orphaned note on disk.
+            const marked = this.notesImportTriage.markItemImported(
+              vaultId,
+              item.id,
+              relPath,
+              conditionalMarkOpts,
+            );
+            if (!marked) {
+              try {
+                fs.rmSync(targetAbs, { force: true });
+              } catch {
+                // best-effort orphan cleanup
+              }
+              return 'changed_during_job';
+            }
+
             await this.docWorkspaces.recordMutationAfterWrite(
               {
                 workspaceId: vaultId,
@@ -1037,13 +1568,15 @@ export class NotesImportMaterializerService {
               writtenReal,
               'user',
             );
-            return true;
+            return 'landed';
           },
         );
 
-        if (!created) continue;
+        if (writeResult === 'eexist') continue;
+        if (writeResult === 'changed_during_job') {
+          return { kind: 'changed_during_job' };
+        }
 
-        this.notesImportTriage.markItemImported(vaultId, item.id, relPath);
         this.docWorkspaces.publishWorkspaceEvent(vaultId, {
           type: 'tree_changed',
           vaultId,
@@ -1051,7 +1584,9 @@ export class NotesImportMaterializerService {
         });
 
         return {
+          kind: 'landed',
           landedPath: relPath,
+          reusedExistingNote: false,
           createdImages,
           reusedImages,
           finalMissingImages,
@@ -1069,6 +1604,10 @@ export class NotesImportMaterializerService {
     const landed = this.notesSync
       ? await this.notesSync.withVaultWriteLock(vaultId, () => landUnderVaultLock())
       : await landUnderVaultLock();
+
+    if (landed.kind === 'changed_during_job') {
+      return { kind: 'changed_during_job' };
+    }
 
     const catalogEntries: GithubCatalogEntry[] = [];
     if (category.extractGithubRepos && reposForFrontmatter.length > 0) {
@@ -1092,7 +1631,9 @@ export class NotesImportMaterializerService {
     }
 
     return {
+      kind: 'landed',
       landedPath: landed.landedPath,
+      reusedExistingNote: landed.reusedExistingNote,
       category,
       createdImages: landed.createdImages,
       reusedImages: landed.reusedImages,

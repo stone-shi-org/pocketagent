@@ -21,6 +21,7 @@ import {
   countWords,
   extractFirstHeading,
   extractHtmlToMarkdown,
+  extractNonMathImagesFromHtml,
   extractNonMathImageUrlsFromHtml,
   normalizeExtractedText,
   parseArxivAtomMetadata,
@@ -1194,5 +1195,58 @@ describe('PA-342 Clipper upgrades: LaTeX math, lazy images, CJK slugs/counts, Zh
     expect(rawMd).toContain('type: raw');
     expect(rawMd).toContain('ingested: false');
     expect(rawMd).not.toContain('missing_images:');
+  });
+
+  it('resolves relative /media/<key> images against imageBaseUrl and links against linkBaseUrl using a single shared resolver, emitting clear fallbacks on failed/unresolved images', () => {
+    const bridgeHtml = [
+      '<p class="zhihu-meta"><strong>Lin Wei</strong> · 420 votes</p>',
+      '<p>Inline $E = mc^2$ and <span class="ztext-math" data-tex="\\alpha_i + \\beta_j"></span></p>',
+      '<p><img src="/media/a1b2c3d4e5f60718293a4b5c6d7e8f90" alt="KV Cache"></p>',
+      '<p><img src="/media/missing404key" alt="Missing Fig"></p>',
+      '<p>Read <a href="/question/42/answer/99">related answer</a>.</p>',
+    ].join('\n');
+
+    const extracted = extractNonMathImagesFromHtml(
+      bridgeHtml,
+      'http://zhihu-bridge:8090/feeds/all.json',
+    );
+    expect(extracted).toEqual({
+      urls: [
+        'http://zhihu-bridge:8090/media/a1b2c3d4e5f60718293a4b5c6d7e8f90',
+        'http://zhihu-bridge:8090/media/missing404key',
+      ],
+      unresolvedCount: 0,
+    });
+
+    const md = convertHtmlFragmentToMarkdown(bridgeHtml, {
+      linkBaseUrl: 'https://www.zhihu.com/answer/1001',
+      imageBaseUrl: 'http://zhihu-bridge:8090/feeds/all.json',
+      imageReplacements: new Map([
+        [
+          'http://zhihu-bridge:8090/media/a1b2c3d4e5f60718293a4b5c6d7e8f90',
+          '![[Assets/imports/deadbeef01234567.webp]]',
+        ],
+      ]),
+      failedImageUrls: new Set(['http://zhihu-bridge:8090/media/missing404key']),
+    });
+
+    expect(md).toContain('$E = mc^2$');
+    expect(md).toContain('$\\alpha_i + \\beta_j$');
+    expect(md).toContain('![[Assets/imports/deadbeef01234567.webp]]');
+    expect(md).toContain('*[Image unavailable: Missing Fig]*');
+    expect(md).toContain('[related answer](https://www.zhihu.com/question/42/answer/99)');
+    expect(md).not.toContain('zhihu.com/media/');
+    expect(md).not.toContain('http://zhihu-bridge:8090/media/missing404key');
+
+    // Relative /media/<key> with NO imageBaseUrl reports unresolvedCount and renders fallback (never fabricates zhihu.com/media/...).
+    const noBaseExtracted = extractNonMathImagesFromHtml(bridgeHtml, undefined);
+    expect(noBaseExtracted).toEqual({ urls: [], unresolvedCount: 2 });
+    const noBaseMd = convertHtmlFragmentToMarkdown(bridgeHtml, {
+      linkBaseUrl: 'https://www.zhihu.com/answer/1001',
+      imageBaseUrl: undefined,
+    });
+    expect(noBaseMd).toContain('*[Image unavailable: KV Cache]*');
+    expect(noBaseMd).toContain('*[Image unavailable: Missing Fig]*');
+    expect(noBaseMd).not.toContain('zhihu.com/media/');
   });
 });
