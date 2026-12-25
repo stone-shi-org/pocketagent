@@ -741,7 +741,7 @@ export function TerminalPage({
 
   return (
     <div
-      className="terminal-page"
+      className="terminal-page terminal-page--pty"
       style={
         vvBox
           ? {

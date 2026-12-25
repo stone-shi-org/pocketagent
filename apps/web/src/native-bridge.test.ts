@@ -1097,6 +1097,21 @@ describe('native-bridge (PA-335)', () => {
     expect(dockedRule?.[1]).toBeTruthy();
     expect(dockedRule![1]).toContain('backdrop-filter: none');
     expect(dockedRule![1]).not.toMatch(/backdrop-filter:\s*(?:blur|var\(--ios-glass-blur\))/);
+
+    // Regression: PA-346 dark native terminal chrome must ONLY target opt-in
+    // `.terminal-page.terminal-page--pty` (raw PTY TerminalPage), never bare
+    // `.terminal-page` which structured AgentPane and ChatPreviewPane also share.
+    expect(css).not.toMatch(/html\.ios-native\s+#root\s*>\s*\.terminal-page(?:\s*[{>])/);
+    expect(css).toContain('html.ios-native #root > .terminal-page.terminal-page--pty');
+    expect(readFileSync(resolve(srcRoot, 'pages/TerminalPage.tsx'), 'utf8')).toContain(
+      'terminal-page terminal-page--pty',
+    );
+    expect(readFileSync(resolve(srcRoot, 'components/AgentPane.tsx'), 'utf8')).not.toContain(
+      'terminal-page--pty',
+    );
+    expect(readFileSync(resolve(srcRoot, 'components/ChatPreviewPane.tsx'), 'utf8')).not.toContain(
+      'terminal-page--pty',
+    );
   });
 
   it('forwards setThemeSurface only with valid surfaces & #RRGGBB hex and stays a strict no-op in regular browsers (PA-346)', () => {
