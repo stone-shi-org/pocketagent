@@ -11,7 +11,7 @@ set -euo pipefail
 # Optional env vars:
 #   DEVELOPMENT_TEAM          10-char Team ID (auto-detected if 1 Apple Development cert exists)
 #   PRODUCT_BUNDLE_IDENTIFIER override bundle ID (FreeDev / FreeRelease only)
-#   DERIVED_DATA_DIR          build cache dir (defaults to apps/ios/build/device-derived)
+#   DERIVED_DATA_DIR          build cache dir (defaults to ~/Library/Caches/PocketAgent/device-derived)
 #
 # Usage:
 #   ./scripts/install-device.sh --list
@@ -290,7 +290,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DERIVED_DIR="${DERIVED_DATA_DIR:-${IOS_DIR}/build/device-derived}"
+DERIVED_DIR="${DERIVED_DATA_DIR:-${HOME}/Library/Caches/PocketAgent/device-derived}"
 
 case "$CONFIG" in
   FreeRelease) SCHEME="PocketAgentFreeRelease" ;;

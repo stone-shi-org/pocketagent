@@ -59,6 +59,7 @@ targets:
       base:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
+        SWIFT_INSTALL_OBJC_HEADER: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGNING_ALLOWED: NO
 
@@ -75,6 +76,7 @@ targets:
       base:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
+        SWIFT_INSTALL_OBJC_HEADER: NO
         CODE_SIGNING_ALLOWED: NO
 
   PocketAgent:
@@ -199,6 +201,7 @@ targets:
       base:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
+        SWIFT_INSTALL_OBJC_HEADER: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGNING_ALLOWED: NO
         WATCHOS_DEPLOYMENT_TARGET: "10.0"
