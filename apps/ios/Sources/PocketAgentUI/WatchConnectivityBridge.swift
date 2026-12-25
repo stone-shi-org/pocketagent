@@ -77,15 +77,18 @@ public final class WatchConnectivityBridge: NSObject {
 
     private let coordinator: WatchPhoneCoordinator
     private let container: ResolvedAppGroupContainer
+    private let lockChecker: CompositeWatchAppLockChecker
     private var isActivated = false
 
     public override init() {
         let resolvedContainer = AppGroupContainerResolver.resolve()
+        let checker = CompositeWatchAppLockChecker(paths: resolvedContainer.paths)
         self.container = resolvedContainer
+        self.lockChecker = checker
         self.coordinator = WatchPhoneCoordinator(
             transport: URLSessionHeadlessTransport(),
             cookieProvider: CompositeWatchSessionCookieProvider(),
-            lockChecker: CompositeWatchAppLockChecker(paths: resolvedContainer.paths),
+            lockChecker: checker,
             queueStore: SharedContainerCoordinator.shared.queueStore,
             hintsStore: SharedContainerCoordinator.shared.hintsStore,
             serverIdentityProvider: LiveWatchServerIdentityProvider()
@@ -111,8 +114,7 @@ public final class WatchConnectivityBridge: NSObject {
             )
             pushSummaryToWatch(summary)
             if !isLocked, let activeProfile {
-                let live = await coordinator.refreshFromServer(profile: activeProfile)
-                pushSummaryToWatch(live)
+                handleRefreshOutcome(await coordinator.refreshFromServerOutcome(profile: activeProfile))
             }
         }
     }
@@ -125,8 +127,7 @@ public final class WatchConnectivityBridge: NSObject {
             )
             pushSummaryToWatch(summary)
             if !isLocked, let activeProfile {
-                let refreshed = await coordinator.refreshFromServer(profile: activeProfile)
-                pushSummaryToWatch(refreshed)
+                handleRefreshOutcome(await coordinator.refreshFromServerOutcome(profile: activeProfile))
             }
         }
     }
@@ -151,8 +152,7 @@ public final class WatchConnectivityBridge: NSObject {
             )
             pushSummaryToWatch(summary)
             if authenticated, let profile {
-                let live = await coordinator.refreshFromServer(profile: profile)
-                pushSummaryToWatch(live)
+                handleRefreshOutcome(await coordinator.refreshFromServerOutcome(profile: profile))
             }
         }
     }
@@ -162,8 +162,7 @@ public final class WatchConnectivityBridge: NSObject {
             let summary = await coordinator.handleServerSwitched(to: profile)
             pushSummaryToWatch(isLocked ? .locked() : summary)
             if !isLocked, let profile {
-                let refreshed = await coordinator.refreshFromServer(profile: profile)
-                pushSummaryToWatch(refreshed)
+                handleRefreshOutcome(await coordinator.refreshFromServerOutcome(profile: profile))
             }
         }
     }
@@ -200,8 +199,7 @@ public final class WatchConnectivityBridge: NSObject {
             if !summary.reachability.isRestricted,
                let profile,
                snapshot.pendingApprovals > summary.pendingApprovals.count {
-                let live = await coordinator.refreshFromServer(profile: profile)
-                pushSummaryToWatch(live)
+                handleRefreshOutcome(await coordinator.refreshFromServerOutcome(profile: profile))
             }
         }
     }
@@ -232,6 +230,19 @@ public final class WatchConnectivityBridge: NSObject {
 
     // MARK: - Outbound delivery & defer-or-resync
 
+    private func handleRefreshOutcome(_ outcome: WatchRefreshResult) {
+        switch outcome {
+        case .refreshed(let summary):
+            pushSummaryToWatch(summary)
+        case .abandoned(let currentSummary):
+            // Ensure a newly detected fail-closed lock still pushes `.locked` to Watch,
+            // while never overwriting an already-pushed logout/switch/delete summary.
+            if currentSummary.reachability == .locked {
+                pushSummaryToWatch(currentSummary)
+            }
+        }
+    }
+
     private func resyncLatestSummaryIfReady() {
         Task { @MainActor in
             let summary = await coordinator.summaryForResync()
@@ -240,6 +251,8 @@ public final class WatchConnectivityBridge: NSObject {
     }
 
     private func pushSummaryToWatch(_ summary: WatchSummaryPayload) {
+        // Fail-closed re-check immediately before publishing anything over WatchConnectivity.
+        let safeSummary = lockChecker.isLockedForHeadlessExecution() ? .locked() : summary
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated,
@@ -248,7 +261,7 @@ public final class WatchConnectivityBridge: NSObject {
             // Retain in `coordinator.latestSummary` until watch session activates or pairs.
             return
         }
-        guard let wireDict = try? WatchMessageCodec.encodeToDictionary(.summarySync(summary)) else {
+        guard let wireDict = try? WatchMessageCodec.encodeToDictionary(.summarySync(safeSummary)) else {
             return
         }
         do {
@@ -272,10 +285,13 @@ public final class WatchConnectivityBridge: NSObject {
 
         switch message {
         case .requestSync:
-            let refreshed = await coordinator.refreshFromServer(profile: fallbackProfile)
-            pushSummaryToWatch(refreshed)
+            let outcome = await coordinator.refreshFromServerOutcome(profile: fallbackProfile)
+            if case .refreshed(let fresh) = outcome {
+                pushSummaryToWatch(fresh)
+            }
+            let replySummary = lockChecker.isLockedForHeadlessExecution() ? .locked() : outcome.summary
             if let replyBox,
-               let dict = try? WatchMessageCodec.encodeToDictionary(.summarySync(refreshed)) {
+               let dict = try? WatchMessageCodec.encodeToDictionary(.summarySync(replySummary)) {
                 replyBox.reply(dict)
             }
 
@@ -289,10 +305,12 @@ public final class WatchConnectivityBridge: NSObject {
                let dict = try? WatchMessageCodec.encodeToDictionary(.approvalDecisionResponse(response)) {
                 replyBox.reply(dict)
             }
-            if response.status.isSuccess, let profile = fallbackProfile {
+            if response.status.isSuccess,
+               !lockChecker.isLockedForHeadlessExecution(),
+               let profile = fallbackProfile {
                 await SharedContainerCoordinator.shared.refreshWidgetSummary(
                     for: profile,
-                    isLocked: AppLockRuntimeTracker.shared.isLockedForHeadlessExecution()
+                    isLocked: false
                 )
             }
 

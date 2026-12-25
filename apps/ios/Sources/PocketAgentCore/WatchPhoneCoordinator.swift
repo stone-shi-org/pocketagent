@@ -114,6 +114,11 @@ public struct WatchNonceReplayTracker: Equatable, Sendable {
         }
     }
 
+    public func contains(_ nonce: String, now: Date) -> Bool {
+        guard let seenAt = seenAtByNonce[nonce] else { return false }
+        return now.timeIntervalSince(seenAt) <= retentionSeconds
+    }
+
     /// Returns `true` if `nonce` is fresh and records it; returns `false` if already seen.
     @discardableResult
     public mutating func acceptIfFresh(_ nonce: String, now: Date) -> Bool {
@@ -207,6 +212,26 @@ private struct WatchMinimalVaultsResponseDTO: Decodable {
     let vaults: [SharedVaultHint]
 }
 
+/// Outcome of a `WatchPhoneCoordinator.refreshFromServerOutcome` call.
+/// Distinguishes a live committed refresh from one abandoned due to an intervening
+/// wipe (App Lock, logout, server switch, or server delete).
+public enum WatchRefreshResult: Equatable, Sendable {
+    case refreshed(WatchSummaryPayload)
+    case abandoned(currentSummary: WatchSummaryPayload)
+
+    public var summary: WatchSummaryPayload {
+        switch self {
+        case .refreshed(let summary), .abandoned(let summary):
+            return summary
+        }
+    }
+
+    public var wasAbandoned: Bool {
+        if case .abandoned = self { return true }
+        return false
+    }
+}
+
 // MARK: - Foundation-Only iPhone Coordinator
 
 /// Coordinates all iPhone-side Apple Watch companion logic strictly in Foundation
@@ -220,14 +245,20 @@ private struct WatchMinimalVaultsResponseDTO: Decodable {
 /// 2. App Lock is enforced fail-closed (`lockChecker.isLockedForHeadlessExecution()`):
 ///    approvals and voice captures are refused while locked, and locking immediately
 ///    pushes a `.locked` summary clearing pending cards on the watch.
-/// 3. Wrist Allow/Deny validates `approvalId` against the authoritative in-memory
+/// 3. A monotonic `stateGeneration` counter is bumped on every wipe/invalidation path
+///    (App Lock engage, logout, server switch, server delete). Async refreshes,
+///    approval decisions, and voice captures capture `stateGeneration` on entry and
+///    verify BOTH `stateGeneration` AND `lockChecker` after every `await` — abandoning
+///    stale results without writing approvals, consuming nonces, sending POSTs, or
+///    publishing unlocked summaries.
+/// 4. Wrist Allow/Deny validates `approvalId` against the authoritative in-memory
 ///    pending set, checks expiry + replay nonce, binds to the server via
 ///    `NativePushServerMatcher` (origin + opaque `serverId` + not detaching), and
 ///    submits through `NativePushRequestBuilder.approvalDecisionRequest` +
 ///    `HeadlessHTTPTransport` (`SameOriginRedirectDelegate` refuses cross-origin redirects).
-/// 4. Logout, server switch, server delete, and App Lock engage immediately clear
+/// 5. Logout, server switch, server delete, and App Lock engage immediately clear
 ///    tracked approvals and produce a neutral/empty summary for `updateApplicationContext`.
-/// 5. Latest summary is retained in memory so Watch session activation / reachability
+/// 6. Latest summary is retained in memory so Watch session activation / reachability
 ///    changes resync automatically instead of silently dropping updates.
 public actor WatchPhoneCoordinator {
     private static let maxTrackedApprovalsInMemory = WatchCompanionLimits.maxPendingApprovalCards * 4
@@ -240,10 +271,12 @@ public actor WatchPhoneCoordinator {
     private let hintsStore: SharedCaptureHintsStore
     private let serverIdentityProvider: WatchServerIdentityProvider
 
+    private var stateGeneration: UInt64 = 0
     private var activeProfile: ServerProfile?
     private var isAuthenticated: Bool = false
     private var trackedApprovals: [String: WatchTrackedApproval] = [:]
     private var replayTracker = WatchNonceReplayTracker()
+    private var inFlightNonces: Set<String> = []
     private var latestWidgetSnapshot: WidgetSummarySnapshot?
     private var latestSummary: WatchSummaryPayload = .unconfigured()
     private var hasPendingSummaryPush: Bool = false
@@ -266,12 +299,20 @@ public actor WatchPhoneCoordinator {
 
     // MARK: - Introspection & Defer-or-Resync
 
+    public func currentStateGeneration() -> UInt64 {
+        stateGeneration
+    }
+
     public func currentLatestSummary() -> WatchSummaryPayload {
         latestSummary
     }
 
     public func currentTrackedApprovalIDs() -> Set<String> {
         Set(trackedApprovals.keys)
+    }
+
+    public func isNonceRecorded(_ nonce: String, now: Date = Date()) -> Bool {
+        replayTracker.contains(nonce, now: now)
     }
 
     public func needsSummaryPush() -> Bool {
@@ -286,9 +327,7 @@ public actor WatchPhoneCoordinator {
     /// Re-checks `lockChecker` so a previously unlocked summary can never leak after locking.
     public func summaryForResync(now: Date = Date()) -> WatchSummaryPayload {
         if lockChecker.isLockedForHeadlessExecution() {
-            let locked = WatchSummaryPayload.locked(at: now)
-            latestSummary = locked
-            return locked
+            return wipeForLock(now: now)
         }
         return latestSummary
     }
@@ -301,11 +340,17 @@ public actor WatchPhoneCoordinator {
         activeProfile: ServerProfile?,
         now: Date = Date()
     ) -> WatchSummaryPayload {
+        let profileChanged = self.activeProfile?.id != activeProfile?.id
+            || self.activeProfile?.urlString != activeProfile?.urlString
         self.activeProfile = activeProfile
         if isLocked || lockChecker.isLockedForHeadlessExecution() {
-            // Clear watch-exposed cards immediately and push neutral locked state.
+            // Clear watch-exposed cards immediately, bump generation, and push neutral locked state.
+            return wipeForLock(now: now)
+        }
+        if profileChanged {
+            bumpGeneration()
             trackedApprovals.removeAll()
-            return recordOutboundSummary(.locked(at: now))
+            latestWidgetSnapshot = nil
         }
         return rebuildCurrentSummary(now: now)
     }
@@ -317,10 +362,16 @@ public actor WatchPhoneCoordinator {
         now: Date = Date()
     ) -> WatchSummaryPayload {
         if let profile {
+            if self.activeProfile?.id != profile.id || self.activeProfile?.urlString != profile.urlString {
+                bumpGeneration()
+                trackedApprovals.removeAll()
+                latestWidgetSnapshot = nil
+            }
             self.activeProfile = profile
         }
         self.isAuthenticated = authenticated
         if !authenticated {
+            bumpGeneration()
             trackedApprovals.removeAll()
             latestWidgetSnapshot = nil
             if lockChecker.isLockedForHeadlessExecution() {
@@ -341,13 +392,14 @@ public actor WatchPhoneCoordinator {
     ) -> WatchSummaryPayload {
         let changed = activeProfile?.id != profile?.id || activeProfile?.urlString != profile?.urlString
         activeProfile = profile
-        if changed {
+        if changed || profile == nil {
+            bumpGeneration()
             trackedApprovals.removeAll()
             latestWidgetSnapshot = nil
             isAuthenticated = false
         }
         if lockChecker.isLockedForHeadlessExecution() {
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         guard let profile else {
             return recordOutboundSummary(.unconfigured(at: now))
@@ -367,6 +419,7 @@ public actor WatchPhoneCoordinator {
         remainingActiveProfile: ServerProfile?,
         now: Date = Date()
     ) -> WatchSummaryPayload {
+        bumpGeneration()
         trackedApprovals = trackedApprovals.filter { $0.value.profileID != deletedProfile.id }
         if latestWidgetSnapshot?.profileID == deletedProfile.id {
             latestWidgetSnapshot = nil
@@ -376,7 +429,7 @@ public actor WatchPhoneCoordinator {
             isAuthenticated = false
         }
         if lockChecker.isLockedForHeadlessExecution() {
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         guard let remaining = activeProfile else {
             return recordOutboundSummary(.unconfigured(at: now))
@@ -394,20 +447,17 @@ public actor WatchPhoneCoordinator {
     ) -> WatchSummaryPayload {
         if let profile {
             if activeProfile?.id != profile.id {
+                bumpGeneration()
                 trackedApprovals.removeAll()
             }
             activeProfile = profile
         }
         if lockChecker.isLockedForHeadlessExecution() || snapshot.reachability == .locked {
-            trackedApprovals.removeAll()
-            latestWidgetSnapshot = nil
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         latestWidgetSnapshot = snapshot
-        if snapshot.reachability == .unauthenticated {
-            isAuthenticated = false
-            trackedApprovals.removeAll()
-        } else if snapshot.reachability == .unconfigured {
+        if snapshot.reachability == .unauthenticated || snapshot.reachability == .unconfigured {
+            bumpGeneration()
             isAuthenticated = false
             trackedApprovals.removeAll()
         } else if snapshot.reachability == .online || snapshot.reachability == .degraded {
@@ -428,12 +478,12 @@ public actor WatchPhoneCoordinator {
         now: Date = Date()
     ) -> WatchSummaryPayload {
         if activeProfile?.id != profile.id {
+            bumpGeneration()
             trackedApprovals.removeAll()
             activeProfile = profile
         }
         if lockChecker.isLockedForHeadlessExecution() {
-            trackedApprovals.removeAll()
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         guard let origin = profile.origin else {
             return latestSummary
@@ -472,8 +522,7 @@ public actor WatchPhoneCoordinator {
     ) -> WatchSummaryPayload {
         trackedApprovals.removeValue(forKey: approvalID)
         if lockChecker.isLockedForHeadlessExecution() {
-            trackedApprovals.removeAll()
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         return rebuildCurrentSummary(now: now)
     }
@@ -486,12 +535,12 @@ public actor WatchPhoneCoordinator {
         now: Date = Date()
     ) -> WatchSummaryPayload {
         if activeProfile?.id != profile.id {
+            bumpGeneration()
             trackedApprovals.removeAll()
             activeProfile = profile
         }
         if lockChecker.isLockedForHeadlessExecution() {
-            trackedApprovals.removeAll()
-            return recordOutboundSummary(.locked(at: now))
+            return wipeForLock(now: now)
         }
         upsertTrackedApproval(tracked)
         return rebuildCurrentSummary(now: now)
@@ -507,39 +556,62 @@ public actor WatchPhoneCoordinator {
         profile: ServerProfile? = nil,
         now: Date = Date()
     ) async -> WatchSummaryPayload {
+        await refreshFromServerOutcome(profile: profile, now: now).summary
+    }
+
+    /// Generation- and lock-safe refresh returning `.abandoned` whenever an intervening
+    /// wipe (App Lock engage, logout, server switch, or server delete) occurred during
+    /// any suspended `await` — ensuring stale approvals/summaries are never written back.
+    public func refreshFromServerOutcome(
+        profile: ServerProfile? = nil,
+        now: Date = Date()
+    ) async -> WatchRefreshResult {
+        if lockChecker.isLockedForHeadlessExecution() {
+            return .refreshed(wipeForLock(now: now))
+        }
+
         let effectiveProfile = profile ?? activeProfile
         if let profile {
-            if activeProfile?.id != profile.id {
+            if activeProfile?.id != profile.id || activeProfile?.urlString != profile.urlString {
+                bumpGeneration()
                 trackedApprovals.removeAll()
+                latestWidgetSnapshot = nil
             }
             activeProfile = profile
         }
 
-        if lockChecker.isLockedForHeadlessExecution() {
-            trackedApprovals.removeAll()
-            return recordOutboundSummary(.locked(at: now))
-        }
-
         guard let active = effectiveProfile else {
+            bumpGeneration()
             trackedApprovals.removeAll()
-            return recordOutboundSummary(.unconfigured(at: now))
+            latestWidgetSnapshot = nil
+            return .refreshed(recordOutboundSummary(.unconfigured(at: now)))
         }
 
         guard let baseURL = active.url,
               let origin = active.origin,
               let originGuard = OriginGuard(allowedURLString: active.urlString) else {
-            return recordOutboundSummary(.offline(serverLabel: active.name, at: now))
+            return .refreshed(recordOutboundSummary(.offline(serverLabel: active.name, at: now)))
         }
 
-        guard let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+        // Capture generation AFTER resolving initial target state and BEFORE first `await`.
+        let startGeneration = stateGeneration
+
+        let cookieHeader = await cookieProvider.cookieHeader(for: baseURL)
+        if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+            return .abandoned(currentSummary: abandoned)
+        }
+
+        guard let cookieHeader,
               !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            bumpGeneration()
             isAuthenticated = false
             trackedApprovals.removeAll()
-            return recordOutboundSummary(.unauthenticated(serverLabel: active.name, at: now))
+            latestWidgetSnapshot = nil
+            return .refreshed(recordOutboundSummary(.unauthenticated(serverLabel: active.name, at: now)))
         }
 
         guard let summaryReq = WidgetSummaryClient.makeRequest(for: active, cookieHeader: cookieHeader) else {
-            return recordOutboundSummary(.offline(serverLabel: active.name, at: now))
+            return .refreshed(recordOutboundSummary(.offline(serverLabel: active.name, at: now)))
         }
 
         let summaryData: Data
@@ -547,20 +619,31 @@ public actor WatchPhoneCoordinator {
         do {
             (summaryData, summaryHTTP) = try await transport.data(for: summaryReq, originGuard: originGuard)
         } catch {
-            return recordOutboundSummary(.offline(serverLabel: active.name, at: now))
+            if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+                return .abandoned(currentSummary: abandoned)
+            }
+            return .refreshed(recordOutboundSummary(.offline(serverLabel: active.name, at: now)))
+        }
+
+        if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+            return .abandoned(currentSummary: abandoned)
         }
 
         if summaryHTTP.statusCode == 401 || summaryHTTP.statusCode == 403 {
+            bumpGeneration()
             isAuthenticated = false
             trackedApprovals.removeAll()
-            return recordOutboundSummary(.unauthenticated(serverLabel: active.name, at: now))
+            latestWidgetSnapshot = nil
+            return .refreshed(recordOutboundSummary(.unauthenticated(serverLabel: active.name, at: now)))
         }
         guard (200...299).contains(summaryHTTP.statusCode) else {
-            return recordOutboundSummary(.offline(serverLabel: active.name, at: now))
+            return .refreshed(recordOutboundSummary(.offline(serverLabel: active.name, at: now)))
         }
 
-        isAuthenticated = true
         let identity = await serverIdentityProvider.currentServerIdentity()
+        if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+            return .abandoned(currentSummary: abandoned)
+        }
         let boundServerID = identity.serverIDsByURL[active.urlString]
 
         let decoder = JSONDecoder()
@@ -576,9 +659,12 @@ public actor WatchPhoneCoordinator {
                     .filter { $0.online && $0.status == "ok" && ($0.summary?.needYou ?? 0) > 0 }
                     .prefix(Self.maxHubHostsToQuery)
                 for host in candidateHosts {
+                    if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+                        return .abandoned(currentSummary: abandoned)
+                    }
                     let codingNeed = host.summary?.byKind.coding.needYou ?? 0
                     let pocketNeed = host.summary?.byKind.pocket.needYou ?? 0
-                    let hostItems = await fetchMinimalApprovalsForHost(
+                    guard let hostItems = await fetchMinimalApprovalsForHost(
                         profile: active,
                         origin: origin,
                         originGuard: originGuard,
@@ -588,13 +674,24 @@ public actor WatchPhoneCoordinator {
                         serverID: boundServerID,
                         includeCoding: codingNeed > 0,
                         includePocket: pocketNeed > 0,
+                        expectedGeneration: startGeneration,
                         now: now
-                    )
+                    ) else {
+                        let current = currentSafeSummaryAfterCheck(now: now)
+                        return .abandoned(currentSummary: current)
+                    }
                     for item in hostItems {
                         freshApprovals[item.approvalId] = item
                     }
                 }
             }
+
+            // Final gate immediately before committing approvals and publishing summary.
+            if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+                return .abandoned(currentSummary: abandoned)
+            }
+
+            isAuthenticated = true
             reconcileTrackedApprovals(freshApprovals, forProfileID: active.id)
 
             let payload = WatchSummaryPayload(
@@ -609,16 +706,16 @@ public actor WatchPhoneCoordinator {
                 pendingApprovals: projectedWatchCards(),
                 updatedAtEpochSec: Int64(now.timeIntervalSince1970)
             )
-            return recordOutboundSummary(payload)
+            return .refreshed(recordOutboundSummary(payload))
         }
 
         guard let standaloneDTO = try? decoder.decode(AgentStatusSummaryDTO.self, from: summaryData) else {
-            return recordOutboundSummary(.offline(serverLabel: active.name, at: now))
+            return .refreshed(recordOutboundSummary(.offline(serverLabel: active.name, at: now)))
         }
 
         var freshApprovals: [String: WatchTrackedApproval] = [:]
         if standaloneDTO.needYou > 0 {
-            let items = await fetchMinimalApprovalsForHost(
+            guard let items = await fetchMinimalApprovalsForHost(
                 profile: active,
                 origin: origin,
                 originGuard: originGuard,
@@ -628,12 +725,23 @@ public actor WatchPhoneCoordinator {
                 serverID: boundServerID,
                 includeCoding: standaloneDTO.byKind.coding.needYou > 0,
                 includePocket: standaloneDTO.byKind.pocket.needYou > 0,
+                expectedGeneration: startGeneration,
                 now: now
-            )
+            ) else {
+                let current = currentSafeSummaryAfterCheck(now: now)
+                return .abandoned(currentSummary: current)
+            }
             for item in items {
                 freshApprovals[item.approvalId] = item
             }
         }
+
+        // Final gate immediately before committing approvals and publishing summary.
+        if let abandoned = abandonedSummaryIfInvalid(startGeneration: startGeneration, now: now) {
+            return .abandoned(currentSummary: abandoned)
+        }
+
+        isAuthenticated = true
         reconcileTrackedApprovals(freshApprovals, forProfileID: active.id)
 
         let payload = WatchSummaryPayload(
@@ -648,24 +756,25 @@ public actor WatchPhoneCoordinator {
             pendingApprovals: projectedWatchCards(),
             updatedAtEpochSec: Int64(now.timeIntervalSince1970)
         )
-        return recordOutboundSummary(payload)
+        return .refreshed(recordOutboundSummary(payload))
     }
 
     // MARK: - Wrist Approve / Deny Resolution
 
     /// Processes an explicit Allow/Deny decision from the Apple Watch detail
     /// confirmation screen. Never auto-approves, always enforces App Lock fail-closed,
-    /// expiry, nonce replay protection, pending-set membership, `serverId` binding,
-    /// and cross-origin redirect refusal.
+    /// generation stability across every `await`, expiry, nonce replay protection,
+    /// pending-set membership, `serverId` binding, and cross-origin redirect refusal.
     public func handleApprovalDecision(
         _ request: WatchApprovalDecisionRequest,
         fallbackProfile: ServerProfile? = nil,
         now: Date = Date()
     ) async -> (response: WatchApprovalDecisionResponse, updatedSummary: WatchSummaryPayload) {
+        let startGeneration = stateGeneration
+
         // 1. App Lock gating (fail-closed).
         if lockChecker.isLockedForHeadlessExecution() {
-            trackedApprovals.removeAll()
-            let locked = recordOutboundSummary(.locked(at: now))
+            let locked = wipeForLock(now: now)
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
                 nonce: request.nonce,
@@ -685,18 +794,21 @@ public actor WatchPhoneCoordinator {
                 status: .expired,
                 message: "Request expired. Refresh on Watch."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
         }
 
-        // 3. Replay / duplicate nonce protection.
-        guard replayTracker.acceptIfFresh(request.nonce, now: now) else {
+        // 3. Non-mutating replay / concurrent in-flight nonce check.
+        //    The nonce is committed to `replayTracker` only after the final `await`
+        //    and final App Lock + generation check immediately before sending the POST,
+        //    so a lock/wipe during cookie or identity lookup never burns a nonce.
+        if replayTracker.contains(request.nonce, now: now) || inFlightNonces.contains(request.nonce) {
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
                 nonce: request.nonce,
                 status: .duplicate,
                 message: "Decision already processed."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
         }
 
         // 4. Signed-in & active profile check.
@@ -714,10 +826,20 @@ public actor WatchPhoneCoordinator {
             return (resp, summary)
         }
 
-        guard let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+        inFlightNonces.insert(request.nonce)
+        defer { inFlightNonces.remove(request.nonce) }
+
+        let cookieHeader = await cookieProvider.cookieHeader(for: baseURL)
+        if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
+        }
+
+        guard let cookieHeader,
               !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            bumpGeneration()
             isAuthenticated = false
             trackedApprovals.removeAll()
+            latestWidgetSnapshot = nil
             let summary = recordOutboundSummary(.unauthenticated(serverLabel: profile.name, at: now))
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
@@ -743,13 +865,29 @@ public actor WatchPhoneCoordinator {
 
         // 6. Server identity (`serverId` + origin + non-detaching) verification matching PA-337.
         let identity = await serverIdentityProvider.currentServerIdentity()
+        if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
+        }
+
+        // Re-verify `approvalId` is still pending and unchanged after the identity await.
+        guard let currentTracked = trackedApprovals[request.approvalId],
+              currentTracked == tracked else {
+            let resp = WatchApprovalDecisionResponse(
+                approvalId: request.approvalId,
+                nonce: request.nonce,
+                status: .expired,
+                message: "Approval is no longer pending."
+            )
+            return (resp, rebuildCurrentSummary(now: now))
+        }
+
         let match = NativePushServerMatcher.resolve(
             profiles: identity.profiles,
             activeProfile: profile,
             serverIDsByURL: identity.serverIDsByURL,
             pendingUnregisterURLs: identity.pendingUnregisterURLs,
-            payloadServerID: tracked.serverID,
-            expectedOrigin: tracked.origin
+            payloadServerID: currentTracked.serverID,
+            expectedOrigin: currentTracked.origin
         )
         let matchedProfile: ServerProfile
         let verifiedIdentity: Bool
@@ -768,11 +906,12 @@ public actor WatchPhoneCoordinator {
             return (resp, rebuildCurrentSummary(now: now))
         }
 
-        // 7. Submit through the exact existing approval resolution path with SameOriginRedirectDelegate.
+        // 7. Build HTTP request & enforce final fail-closed gate right before sending POST
+        //    (strictly synchronous: zero `await`s between this check and transport dispatch).
         let allow = request.decision == .allow
         guard let httpReq = NativePushRequestBuilder.approvalDecisionRequest(
             baseURLString: matchedProfile.urlString,
-            target: tracked.target,
+            target: currentTracked.target,
             allow: allow,
             cookieHeader: cookieHeader
         ) else {
@@ -782,12 +921,25 @@ public actor WatchPhoneCoordinator {
                 status: .error,
                 message: "Invalid approval endpoint."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
+        }
+
+        if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
+        }
+        guard replayTracker.acceptIfFresh(request.nonce, now: now) else {
+            let resp = WatchApprovalDecisionResponse(
+                approvalId: request.approvalId,
+                nonce: request.nonce,
+                status: .duplicate,
+                message: "Decision already processed."
+            )
+            return (resp, currentSafeSummaryAfterCheck(now: now))
         }
 
         let statusCode: Int
         do {
-            if tracked.target.expectsStreamingResponse {
+            if currentTracked.target.expectsStreamingResponse {
                 let http = try await transport.streamSSE(
                     for: httpReq,
                     originGuard: originGuard,
@@ -800,21 +952,33 @@ public actor WatchPhoneCoordinator {
                 statusCode = http.statusCode
             }
         } catch HeadlessClientError.crossOriginRedirectRefused {
+            if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+                return aborted
+            }
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
                 nonce: request.nonce,
                 status: .error,
                 message: "Blocked cross-origin redirect."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
         } catch {
+            if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+                return aborted
+            }
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
                 nonce: request.nonce,
                 status: .error,
                 message: "Could not reach server."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
+        }
+
+        // Re-check generation and App Lock after the POST await so an intervening wipe
+        // is NEVER overwritten with unlocked/stale summary state.
+        if let aborted = abortedDecisionIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
         }
 
         let outcome = ApprovalActionOutcome.fromHTTPStatus(
@@ -848,8 +1012,10 @@ public actor WatchPhoneCoordinator {
             return (resp, summary)
 
         case .needsReauth:
+            bumpGeneration()
             isAuthenticated = false
             trackedApprovals.removeAll()
+            latestWidgetSnapshot = nil
             let summary = recordOutboundSummary(.unauthenticated(serverLabel: matchedProfile.name, at: now))
             let resp = WatchApprovalDecisionResponse(
                 approvalId: request.approvalId,
@@ -866,7 +1032,7 @@ public actor WatchPhoneCoordinator {
                 status: .refusedRequiresInApp,
                 message: "Answer this prompt on iPhone."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
 
         case .serverMismatch, .unverifiedServer, .notFoundUnverified, .failed:
             let resp = WatchApprovalDecisionResponse(
@@ -875,7 +1041,7 @@ public actor WatchPhoneCoordinator {
                 status: .error,
                 message: "Server error (\(statusCode))."
             )
-            return (resp, latestSummary)
+            return (resp, currentSafeSummaryAfterCheck(now: now))
         }
     }
 
@@ -883,14 +1049,17 @@ public actor WatchPhoneCoordinator {
 
     /// Accepts a bounded, surrogate-safe voice note from Apple Watch and enqueues it
     /// into `OfflineCaptureQueueStore` (Daily Note or Inbox). Strictly refuses while
-    /// App Lock is enabled and locked.
+    /// App Lock is enabled and locked or if a wipe occurs across any `await`.
     public func handleVoiceCapture(
         _ request: WatchVoiceCaptureRequest,
         fallbackProfile: ServerProfile? = nil,
         now: Date = Date()
     ) async -> WatchVoiceCaptureResponse {
+        let startGeneration = stateGeneration
+
         // 1. App Lock gating (fail-closed).
         if lockChecker.isLockedForHeadlessExecution() {
+            _ = wipeForLock(now: now)
             return WatchVoiceCaptureResponse(
                 nonce: request.nonce,
                 status: .refusedLocked,
@@ -924,8 +1093,8 @@ public actor WatchPhoneCoordinator {
             )
         }
 
-        // 4. Replay / duplicate nonce check.
-        guard replayTracker.acceptIfFresh(request.nonce, now: now) else {
+        // 4. Non-mutating replay / concurrent in-flight nonce check.
+        if replayTracker.contains(request.nonce, now: now) || inFlightNonces.contains(request.nonce) {
             return WatchVoiceCaptureResponse(
                 nonce: request.nonce,
                 status: .deduplicated,
@@ -946,7 +1115,14 @@ public actor WatchPhoneCoordinator {
             )
         }
 
+        inFlightNonces.insert(request.nonce)
+        defer { inFlightNonces.remove(request.nonce) }
+
         let cookieHeader = await cookieProvider.cookieHeader(for: baseURL)
+        if let aborted = abortedVoiceCaptureIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
+        }
+
         let hasValidCookie = cookieHeader.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
         guard isAuthenticated || hasValidCookie else {
             return WatchVoiceCaptureResponse(
@@ -960,8 +1136,12 @@ public actor WatchPhoneCoordinator {
         // 6. Resolve cached (or live) host + vault destination.
         let resolved = await resolveHostAndVaultForCapture(
             profile: profile,
-            cookieHeader: cookieHeader
+            cookieHeader: cookieHeader,
+            expectedGeneration: startGeneration
         )
+        if let aborted = abortedVoiceCaptureIfInvalid(request: request, startGeneration: startGeneration, now: now) {
+            return aborted
+        }
         guard let vaultID = resolved.vaultID else {
             return WatchVoiceCaptureResponse(
                 nonce: request.nonce,
@@ -971,7 +1151,16 @@ public actor WatchPhoneCoordinator {
             )
         }
 
-        // 7. Enqueue into `OfflineCaptureQueueStore` (reusing existing Daily Note / Inbox flow).
+        // 7. Commit nonce and enqueue synchronously after final lock + generation gate.
+        guard replayTracker.acceptIfFresh(request.nonce, now: now) else {
+            return WatchVoiceCaptureResponse(
+                nonce: request.nonce,
+                status: .deduplicated,
+                destination: request.destination,
+                message: "Already saved to \(request.destination.displayName)."
+            )
+        }
+
         let draft = CaptureDraft(
             captureID: "watch-\(request.nonce)",
             profileID: profile.id,
@@ -1011,7 +1200,129 @@ public actor WatchPhoneCoordinator {
 
     // MARK: - Private Helpers
 
+    private func bumpGeneration() {
+        stateGeneration &+= 1
+    }
+
+    @discardableResult
+    private func wipeForLock(now: Date) -> WatchSummaryPayload {
+        bumpGeneration()
+        trackedApprovals.removeAll()
+        latestWidgetSnapshot = nil
+        return recordOutboundSummary(.locked(at: now))
+    }
+
+    private func currentSafeSummaryAfterCheck(now: Date) -> WatchSummaryPayload {
+        if lockChecker.isLockedForHeadlessExecution() {
+            if latestSummary.reachability != .locked || !trackedApprovals.isEmpty {
+                return wipeForLock(now: now)
+            }
+            return latestSummary
+        }
+        return latestSummary
+    }
+
+    private func abandonedSummaryIfInvalid(
+        startGeneration: UInt64,
+        now: Date
+    ) -> WatchSummaryPayload? {
+        if lockChecker.isLockedForHeadlessExecution() {
+            return currentSafeSummaryAfterCheck(now: now)
+        }
+        if stateGeneration != startGeneration {
+            return latestSummary
+        }
+        return nil
+    }
+
+    private func abortedDecisionIfInvalid(
+        request: WatchApprovalDecisionRequest,
+        startGeneration: UInt64,
+        now: Date
+    ) -> (response: WatchApprovalDecisionResponse, updatedSummary: WatchSummaryPayload)? {
+        if lockChecker.isLockedForHeadlessExecution() {
+            let locked = currentSafeSummaryAfterCheck(now: now)
+            let resp = WatchApprovalDecisionResponse(
+                approvalId: request.approvalId,
+                nonce: request.nonce,
+                status: .refusedLocked,
+                message: "Unlock PocketAgent on iPhone to continue."
+            )
+            return (resp, locked)
+        }
+        guard stateGeneration != startGeneration else { return nil }
+        let summary = latestSummary
+        let status: WatchApprovalResultStatus
+        let message: String
+        switch summary.reachability {
+        case .locked:
+            status = .refusedLocked
+            message = "Unlock PocketAgent on iPhone to continue."
+        case .unauthenticated, .unconfigured:
+            status = .refusedSignedOut
+            message = "Sign in to PocketAgent on iPhone."
+        case .online, .degraded, .offline:
+            status = .expired
+            message = "Approval is no longer pending."
+        }
+        return (
+            WatchApprovalDecisionResponse(
+                approvalId: request.approvalId,
+                nonce: request.nonce,
+                status: status,
+                message: message
+            ),
+            summary
+        )
+    }
+
+    private func abortedVoiceCaptureIfInvalid(
+        request: WatchVoiceCaptureRequest,
+        startGeneration: UInt64,
+        now: Date
+    ) -> WatchVoiceCaptureResponse? {
+        if lockChecker.isLockedForHeadlessExecution() {
+            _ = currentSafeSummaryAfterCheck(now: now)
+            return WatchVoiceCaptureResponse(
+                nonce: request.nonce,
+                status: .refusedLocked,
+                destination: request.destination,
+                message: "Unlock PocketAgent on iPhone to save notes."
+            )
+        }
+        guard stateGeneration != startGeneration else { return nil }
+        switch latestSummary.reachability {
+        case .locked:
+            return WatchVoiceCaptureResponse(
+                nonce: request.nonce,
+                status: .refusedLocked,
+                destination: request.destination,
+                message: "Unlock PocketAgent on iPhone to save notes."
+            )
+        case .unauthenticated, .unconfigured:
+            return WatchVoiceCaptureResponse(
+                nonce: request.nonce,
+                status: .refusedSignedOut,
+                destination: request.destination,
+                message: "Sign in to PocketAgent on iPhone."
+            )
+        case .online, .degraded, .offline:
+            return WatchVoiceCaptureResponse(
+                nonce: request.nonce,
+                status: .error,
+                destination: request.destination,
+                message: "Server changed. Try again on Watch."
+            )
+        }
+    }
+
     private func recordOutboundSummary(_ summary: WatchSummaryPayload) -> WatchSummaryPayload {
+        if lockChecker.isLockedForHeadlessExecution(), summary.reachability != .locked {
+            let locked = WatchSummaryPayload.locked(at: summary.updatedAt)
+            latestSummary = locked
+            hasPendingSummaryPush = true
+            return locked
+        }
         latestSummary = summary
         hasPendingSummaryPush = true
         return summary
@@ -1168,8 +1479,9 @@ public actor WatchPhoneCoordinator {
         serverID: String?,
         includeCoding: Bool,
         includePocket: Bool,
+        expectedGeneration: UInt64,
         now: Date
-    ) async -> [WatchTrackedApproval] {
+    ) async -> [WatchTrackedApproval]? {
         var found: [WatchTrackedApproval] = []
         let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
 
@@ -1178,28 +1490,33 @@ public actor WatchPhoneCoordinator {
                baseURLString: profile.urlString,
                path: "\(prefix)/api/sessions",
                cookieHeader: cookieHeader
-           ),
-           let (data, http) = try? await transport.data(for: req, originGuard: originGuard),
-           (200...299).contains(http.statusCode),
-           let decoded = try? JSONDecoder().decode(WatchMinimalSessionsResponseDTO.self, from: data) {
-            for session in decoded.sessions {
-                guard (session.pendingApprovalsCount ?? 0) > 0,
-                      let approvalID = NotificationRoutingPayload.sanitizeOpaqueID(session.pendingApprovalId),
-                      let sessionID = NotificationRoutingPayload.sanitizeOpaqueID(session.id) else {
-                    continue
-                }
-                found.append(
-                    WatchTrackedApproval(
-                        approvalId: approvalID,
-                        target: .session(sessionID: sessionID, approvalID: approvalID, hostID: hostID),
-                        agentKind: .coding,
-                        hostLabel: hostLabel,
-                        profileID: profile.id,
-                        origin: origin,
-                        serverID: serverID,
-                        createdAt: now
+           ) {
+            let codingResult = try? await transport.data(for: req, originGuard: originGuard)
+            if stateGeneration != expectedGeneration || lockChecker.isLockedForHeadlessExecution() {
+                return nil
+            }
+            if let (data, http) = codingResult,
+               (200...299).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(WatchMinimalSessionsResponseDTO.self, from: data) {
+                for session in decoded.sessions {
+                    guard (session.pendingApprovalsCount ?? 0) > 0,
+                          let approvalID = NotificationRoutingPayload.sanitizeOpaqueID(session.pendingApprovalId),
+                          let sessionID = NotificationRoutingPayload.sanitizeOpaqueID(session.id) else {
+                        continue
+                    }
+                    found.append(
+                        WatchTrackedApproval(
+                            approvalId: approvalID,
+                            target: .session(sessionID: sessionID, approvalID: approvalID, hostID: hostID),
+                            agentKind: .coding,
+                            hostLabel: hostLabel,
+                            profileID: profile.id,
+                            origin: origin,
+                            serverID: serverID,
+                            createdAt: now
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -1208,28 +1525,36 @@ public actor WatchPhoneCoordinator {
                baseURLString: profile.urlString,
                path: "\(prefix)/api/planner/chats",
                cookieHeader: cookieHeader
-           ),
-           let (data, http) = try? await transport.data(for: req, originGuard: originGuard),
-           (200...299).contains(http.statusCode),
-           let decoded = try? JSONDecoder().decode(WatchMinimalPlannerChatsResponseDTO.self, from: data) {
-            for chat in decoded.chats {
-                guard chat.awaitingApproval == true,
-                      let approvalID = NotificationRoutingPayload.sanitizeOpaqueID(chat.pendingApprovalId),
-                      let chatID = NotificationRoutingPayload.sanitizeOpaqueID(chat.id) else {
-                    continue
-                }
-                found.append(
-                    WatchTrackedApproval(
-                        approvalId: approvalID,
-                        target: .planner(chatID: chatID, approvalID: approvalID, hostID: hostID),
-                        agentKind: .pocket,
-                        hostLabel: hostLabel,
-                        profileID: profile.id,
-                        origin: origin,
-                        serverID: serverID,
-                        createdAt: now
+           ) {
+            if stateGeneration != expectedGeneration || lockChecker.isLockedForHeadlessExecution() {
+                return nil
+            }
+            let pocketResult = try? await transport.data(for: req, originGuard: originGuard)
+            if stateGeneration != expectedGeneration || lockChecker.isLockedForHeadlessExecution() {
+                return nil
+            }
+            if let (data, http) = pocketResult,
+               (200...299).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(WatchMinimalPlannerChatsResponseDTO.self, from: data) {
+                for chat in decoded.chats {
+                    guard chat.awaitingApproval == true,
+                          let approvalID = NotificationRoutingPayload.sanitizeOpaqueID(chat.pendingApprovalId),
+                          let chatID = NotificationRoutingPayload.sanitizeOpaqueID(chat.id) else {
+                        continue
+                    }
+                    found.append(
+                        WatchTrackedApproval(
+                            approvalId: approvalID,
+                            target: .planner(chatID: chatID, approvalID: approvalID, hostID: hostID),
+                            agentKind: .pocket,
+                            hostLabel: hostLabel,
+                            profileID: profile.id,
+                            origin: origin,
+                            serverID: serverID,
+                            createdAt: now
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -1238,7 +1563,8 @@ public actor WatchPhoneCoordinator {
 
     private func resolveHostAndVaultForCapture(
         profile: ServerProfile,
-        cookieHeader: String?
+        cookieHeader: String?,
+        expectedGeneration: UInt64
     ) async -> (hostID: String?, vaultID: String?) {
         let hints = hintsStore.load(forProfileID: profile.id)
         let hostID: String?
@@ -1267,17 +1593,23 @@ public actor WatchPhoneCoordinator {
                baseURLString: profile.urlString,
                hostID: hostID,
                cookieHeader: cookieHeader
-           ),
-           let (data, http) = try? await transport.data(for: vaultsReq, originGuard: originGuard),
-           (200...299).contains(http.statusCode),
-           let decoded = try? JSONDecoder().decode(WatchMinimalVaultsResponseDTO.self, from: data),
-           let first = decoded.vaults.first {
-            var updatedHints = hints ?? SharedCaptureHints(profileID: profile.id)
-            let key = hostID ?? SharedCaptureHints.defaultHostKey
-            updatedHints.vaultsByHost[key] = decoded.vaults
-            updatedHints.updatedAt = Date()
-            try? hintsStore.save(updatedHints)
-            return (hostID, first.id)
+           ) {
+            let result = try? await transport.data(for: vaultsReq, originGuard: originGuard)
+            guard stateGeneration == expectedGeneration,
+                  !lockChecker.isLockedForHeadlessExecution() else {
+                return (hostID, nil)
+            }
+            if let (data, http) = result,
+               (200...299).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(WatchMinimalVaultsResponseDTO.self, from: data),
+               let first = decoded.vaults.first {
+                var updatedHints = hints ?? SharedCaptureHints(profileID: profile.id)
+                let key = hostID ?? SharedCaptureHints.defaultHostKey
+                updatedHints.vaultsByHost[key] = decoded.vaults
+                updatedHints.updatedAt = Date()
+                try? hintsStore.save(updatedHints)
+                return (hostID, first.id)
+            }
         }
 
         return (hostID, nil)

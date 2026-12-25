@@ -1273,4 +1273,553 @@ final class WatchCompanionTests: XCTestCase {
         XCTAssertTrue(state.summary.pendingApprovals.isEmpty)
         XCTAssertTrue(state.inFlightApprovalIDs.isEmpty)
     }
+
+    // MARK: - 8. Concurrency / Actor Reentrancy Tests (Round 1 Fixes)
+
+    /// Deterministic two-way synchronization gate (zero sleeps) for suspending
+    /// async mocks mid-flight while a lock/logout/switch wipe runs on the actor.
+    private final class AsyncBarrierGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var released = false
+        private var enterWaiter: CheckedContinuation<Void, Never>?
+        private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+        private func registerArrival(_ cont: CheckedContinuation<Void, Never>) -> (CheckedContinuation<Void, Never>?, Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            entered = true
+            let waiter = enterWaiter
+            enterWaiter = nil
+            let shouldResumeNow = released
+            if !shouldResumeNow {
+                releaseWaiter = cont
+            }
+            return (waiter, shouldResumeNow)
+        }
+
+        private func registerEnterWaiter(_ cont: CheckedContinuation<Void, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if entered { return true }
+            enterWaiter = cont
+            return false
+        }
+
+        func arriveAndWaitForRelease() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let (waiter, shouldResumeNow) = registerArrival(cont)
+                waiter?.resume()
+                if shouldResumeNow {
+                    cont.resume()
+                }
+            }
+        }
+
+        func waitUntilArrived() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if registerEnterWaiter(cont) {
+                    cont.resume()
+                }
+            }
+        }
+
+        func release() {
+            lock.lock()
+            released = true
+            let waiter = releaseWaiter
+            releaseWaiter = nil
+            lock.unlock()
+            waiter?.resume()
+        }
+    }
+
+    private final class SuspendableTransport: HeadlessHTTPTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [URLRequest] = []
+        private let suspendPath: String?
+        private let gate: AsyncBarrierGate?
+        private let handler: @Sendable (URLRequest, OriginGuard) throws -> (Data, HTTPURLResponse)
+
+        init(
+            suspendPath: String?,
+            gate: AsyncBarrierGate?,
+            handler: @escaping @Sendable (URLRequest, OriginGuard) throws -> (Data, HTTPURLResponse)
+        ) {
+            self.suspendPath = suspendPath
+            self.gate = gate
+            self.handler = handler
+        }
+
+        var allRequests: [URLRequest] {
+            lock.lock()
+            defer { lock.unlock() }
+            return recorded
+        }
+
+        private func record(_ request: URLRequest) {
+            lock.lock()
+            recorded.append(request)
+            lock.unlock()
+        }
+
+        func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+            record(request)
+            if let suspendPath, let gate, request.url?.path == suspendPath {
+                await gate.arriveAndWaitForRelease()
+            }
+            return try handler(request, originGuard)
+        }
+
+        func streamSSE(
+            for request: URLRequest,
+            originGuard: OriginGuard,
+            maxBytes: Int,
+            onLine: @Sendable (String) -> Bool
+        ) async throws -> HTTPURLResponse {
+            record(request)
+            if let suspendPath, let gate, request.url?.path == suspendPath {
+                await gate.arriveAndWaitForRelease()
+            }
+            return try handler(request, originGuard).1
+        }
+    }
+
+    private struct SuspendableCookieProvider: SessionCookieProvider, Sendable {
+        let cookie: String?
+        let gate: AsyncBarrierGate
+
+        func cookieHeader(for url: URL) async -> String? {
+            await gate.arriveAndWaitForRelease()
+            return cookie
+        }
+    }
+
+    private struct SuspendableIdentityProvider: WatchServerIdentityProvider, Sendable {
+        let snapshot: WatchServerIdentitySnapshot
+        let gate: AsyncBarrierGate
+
+        func currentServerIdentity() async -> WatchServerIdentitySnapshot {
+            await gate.arriveAndWaitForRelease()
+            return snapshot
+        }
+    }
+
+    func testRefreshAbandonedWhenLockedDuringSuspendedTransportAndRecoversOnUnlock() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let profile = try makeProfile(name: "Secret Server", url: "https://pa.example.com", kind: .standalone)
+
+        let summaryJSON = """
+        {
+          "needYou": 2,
+          "running": 3,
+          "unread": 0,
+          "idle": 0,
+          "queued": 0,
+          "byKind": {
+            "coding": { "needYou": 1, "running": 2, "unread": 0, "idle": 0 },
+            "pocket": { "needYou": 1, "running": 1, "unread": 0 }
+          },
+          "computedAt": 1750000000000
+        }
+        """
+        let sessionsJSON = """
+        {
+          "sessions": [
+            { "id": "sess-1", "pendingApprovalsCount": 1, "pendingApprovalId": "apr-stale-1" }
+          ]
+        }
+        """
+        let chatsJSON = """
+        {
+          "chats": [
+            { "id": "chat-1", "awaitingApproval": true, "pendingApprovalId": "apr-stale-2" }
+          ]
+        }
+        """
+
+        let sessionsGate = AsyncBarrierGate()
+        let transport = SuspendableTransport(
+            suspendPath: "/api/sessions",
+            gate: sessionsGate
+        ) { req, _ in
+            switch req.url?.path {
+            case "/api/agents/summary":
+                return (Data(summaryJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            case "/api/sessions":
+                return (Data(sessionsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            case "/api/planner/chats":
+                return (Data(chatsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            default:
+                return (Data(), Self.makeHTTPResponse(url: req.url!, statusCode: 404))
+            }
+        }
+
+        let lockChecker = MutableLockChecker(locked: false)
+        let coordinator = WatchPhoneCoordinator(
+            transport: transport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+            lockChecker: lockChecker,
+            queueStore: OfflineCaptureQueueStore(paths: paths),
+            hintsStore: SharedCaptureHintsStore(paths: paths),
+            serverIdentityProvider: StaticWatchServerIdentityProvider(
+                snapshot: WatchServerIdentitySnapshot(
+                    profiles: [profile],
+                    serverIDsByURL: [profile.urlString: "srv-1"]
+                )
+            )
+        )
+
+        // Start refresh; it will receive 200 on /api/agents/summary and suspend on /api/sessions.
+        let refreshTask = Task {
+            await coordinator.refreshFromServerOutcome(profile: profile, now: now)
+        }
+        await sessionsGate.waitUntilArrived()
+
+        // Engage App Lock mid-flight while /api/sessions is suspended!
+        lockChecker.setLocked(true)
+        let lockedSummary = await coordinator.handleAppLockChanged(
+            isLocked: true,
+            activeProfile: profile,
+            now: now.addingTimeInterval(1)
+        )
+        XCTAssertEqual(lockedSummary.reachability, .locked)
+        XCTAssertEqual(lockedSummary.serverLabel, "PocketAgent")
+        XCTAssertTrue(lockedSummary.pendingApprovals.isEmpty)
+        let needsPushAfterLock = await coordinator.needsSummaryPush()
+        XCTAssertTrue(needsPushAfterLock)
+
+        // Release the suspended /api/sessions response carrying stale approvals.
+        sessionsGate.release()
+        let outcome = await refreshTask.value
+
+        // Abandoned: must NOT write stale approvals, must NOT publish online summary,
+        // and must NOT continue to /api/planner/chats.
+        XCTAssertTrue(outcome.wasAbandoned)
+        XCTAssertEqual(outcome.summary.reachability, .locked)
+        let latestAfterAbandon = await coordinator.currentLatestSummary()
+        XCTAssertEqual(latestAfterAbandon.reachability, .locked)
+        XCTAssertEqual(latestAfterAbandon.serverLabel, "PocketAgent")
+        XCTAssertEqual(latestAfterAbandon.pendingApprovalsCount, 0)
+        XCTAssertTrue(latestAfterAbandon.pendingApprovals.isEmpty)
+        let trackedAfterAbandon = await coordinator.currentTrackedApprovalIDs()
+        XCTAssertTrue(trackedAfterAbandon.isEmpty)
+        XCTAssertFalse(transport.allRequests.contains { $0.url?.path == "/api/planner/chats" })
+
+        // Unlocking later allows a fresh refresh to succeed cleanly (defer-or-resync).
+        lockChecker.setLocked(false)
+        _ = await coordinator.handleAppLockChanged(isLocked: false, activeProfile: profile, now: now.addingTimeInterval(5))
+        let freshOutcome = await coordinator.refreshFromServerOutcome(profile: profile, now: now.addingTimeInterval(6))
+        XCTAssertFalse(freshOutcome.wasAbandoned)
+        XCTAssertEqual(freshOutcome.summary.reachability, .online)
+        XCTAssertEqual(freshOutcome.summary.pendingApprovalsCount, 2)
+        XCTAssertEqual(freshOutcome.summary.pendingApprovals.count, 2)
+        let trackedAfterUnlock = await coordinator.currentTrackedApprovalIDs()
+        XCTAssertEqual(trackedAfterUnlock, Set(["apr-stale-1", "apr-stale-2"]))
+    }
+
+    func testRefreshAbandonedOnLogoutServerSwitchAndServerDeleteDuringSuspendedTransport() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let profileA = try makeProfile(name: "Server A", url: "https://a.example.com", kind: .standalone)
+        let profileB = try makeProfile(name: "Server B", url: "https://b.example.com", kind: .standalone)
+
+        let summaryJSON = """
+        {
+          "needYou": 1,
+          "running": 2,
+          "unread": 0,
+          "idle": 0,
+          "queued": 0,
+          "byKind": {
+            "coding": { "needYou": 1, "running": 2, "unread": 0, "idle": 0 },
+            "pocket": { "needYou": 0, "running": 0, "unread": 0 }
+          },
+          "computedAt": 1750000000000
+        }
+        """
+        let sessionsJSON = """
+        {
+          "sessions": [
+            { "id": "sess-a", "pendingApprovalsCount": 1, "pendingApprovalId": "apr-a-1" }
+          ]
+        }
+        """
+
+        // 1. Logout during suspended /api/agents/summary
+        do {
+            let gate = AsyncBarrierGate()
+            let transport = SuspendableTransport(suspendPath: "/api/agents/summary", gate: gate) { req, _ in
+                if req.url?.path == "/api/agents/summary" {
+                    return (Data(summaryJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+                return (Data(sessionsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            }
+            let coord = WatchPhoneCoordinator(
+                transport: transport,
+                cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+                lockChecker: StaticHeadlessAppLockChecker(locked: false),
+                queueStore: OfflineCaptureQueueStore(paths: paths),
+                hintsStore: SharedCaptureHintsStore(paths: paths),
+                serverIdentityProvider: StaticWatchServerIdentityProvider(
+                    snapshot: WatchServerIdentitySnapshot(profiles: [profileA, profileB])
+                )
+            )
+            let task = Task { await coord.refreshFromServerOutcome(profile: profileA, now: now) }
+            await gate.waitUntilArrived()
+            _ = await coord.handleAuthenticatedChanged(false, profile: profileA, now: now)
+            gate.release()
+            let outcome = await task.value
+
+            XCTAssertTrue(outcome.wasAbandoned)
+            let latest = await coord.currentLatestSummary()
+            XCTAssertEqual(latest.reachability, .unauthenticated)
+            XCTAssertEqual(latest.pendingApprovalsCount, 0)
+            XCTAssertTrue(latest.pendingApprovals.isEmpty)
+            let tracked = await coord.currentTrackedApprovalIDs()
+            XCTAssertTrue(tracked.isEmpty)
+            XCTAssertFalse(transport.allRequests.contains { $0.url?.path == "/api/sessions" })
+        }
+
+        // 2. Server switch (A -> B) during suspended /api/agents/summary
+        do {
+            let gate = AsyncBarrierGate()
+            let transport = SuspendableTransport(suspendPath: "/api/agents/summary", gate: gate) { req, _ in
+                if req.url?.path == "/api/agents/summary" {
+                    return (Data(summaryJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+                return (Data(sessionsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            }
+            let coord = WatchPhoneCoordinator(
+                transport: transport,
+                cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+                lockChecker: StaticHeadlessAppLockChecker(locked: false),
+                queueStore: OfflineCaptureQueueStore(paths: paths),
+                hintsStore: SharedCaptureHintsStore(paths: paths),
+                serverIdentityProvider: StaticWatchServerIdentityProvider(
+                    snapshot: WatchServerIdentitySnapshot(profiles: [profileA, profileB])
+                )
+            )
+            let task = Task { await coord.refreshFromServerOutcome(profile: profileA, now: now) }
+            await gate.waitUntilArrived()
+            _ = await coord.handleServerSwitched(to: profileB, now: now)
+            gate.release()
+            let outcome = await task.value
+
+            XCTAssertTrue(outcome.wasAbandoned)
+            let latest = await coord.currentLatestSummary()
+            XCTAssertEqual(latest.serverLabel, "Server B")
+            XCTAssertEqual(latest.reachability, .offline)
+            XCTAssertTrue(latest.pendingApprovals.isEmpty)
+            let tracked = await coord.currentTrackedApprovalIDs()
+            XCTAssertTrue(tracked.isEmpty)
+        }
+
+        // 3. Server deletion during suspended /api/agents/summary
+        do {
+            let gate = AsyncBarrierGate()
+            let transport = SuspendableTransport(suspendPath: "/api/agents/summary", gate: gate) { req, _ in
+                if req.url?.path == "/api/agents/summary" {
+                    return (Data(summaryJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+                return (Data(sessionsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            }
+            let coord = WatchPhoneCoordinator(
+                transport: transport,
+                cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+                lockChecker: StaticHeadlessAppLockChecker(locked: false),
+                queueStore: OfflineCaptureQueueStore(paths: paths),
+                hintsStore: SharedCaptureHintsStore(paths: paths),
+                serverIdentityProvider: StaticWatchServerIdentityProvider(
+                    snapshot: WatchServerIdentitySnapshot(profiles: [profileA])
+                )
+            )
+            let task = Task { await coord.refreshFromServerOutcome(profile: profileA, now: now) }
+            await gate.waitUntilArrived()
+            _ = await coord.handleServerDeleted(profileA, remainingActiveProfile: nil, now: now)
+            gate.release()
+            let outcome = await task.value
+
+            XCTAssertTrue(outcome.wasAbandoned)
+            let latest = await coord.currentLatestSummary()
+            XCTAssertEqual(latest.reachability, .unconfigured)
+            XCTAssertEqual(latest.serverLabel, "PocketAgent")
+            XCTAssertTrue(latest.pendingApprovals.isEmpty)
+            let tracked = await coord.currentTrackedApprovalIDs()
+            XCTAssertTrue(tracked.isEmpty)
+        }
+    }
+
+    func testApprovalDecisionBlocksPOSTAndPreservesNonceWhenLockedDuringCookieOrIdentityAwaits() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let profile = try makeProfile(name: "Home Server", url: "https://pa.example.com", kind: .standalone)
+        let origin = try XCTUnwrap(profile.origin)
+
+        let tracked = WatchTrackedApproval(
+            approvalId: "apr-race-1",
+            target: .session(sessionID: "sess-1", approvalID: "apr-race-1", hostID: nil),
+            agentKind: .coding,
+            hostLabel: "Home Server",
+            profileID: profile.id,
+            origin: origin,
+            serverID: "srv-1",
+            createdAt: now
+        )
+
+        // Subcase A: Lock engages during `await cookieProvider.cookieHeader(for:)`
+        do {
+            let cookieGate = AsyncBarrierGate()
+            let lockChecker = MutableLockChecker(locked: false)
+            let transport = MockTransport(dataHandler: { req, _ in
+                XCTFail("POST must NOT be sent when lock engaged during cookie await")
+                return (Data(), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            })
+            let coord = WatchPhoneCoordinator(
+                transport: transport,
+                cookieProvider: SuspendableCookieProvider(cookie: "pocketagent_sid=valid", gate: cookieGate),
+                lockChecker: lockChecker,
+                queueStore: OfflineCaptureQueueStore(paths: paths),
+                hintsStore: SharedCaptureHintsStore(paths: paths),
+                serverIdentityProvider: StaticWatchServerIdentityProvider(
+                    snapshot: WatchServerIdentitySnapshot(
+                        profiles: [profile],
+                        serverIDsByURL: [profile.urlString: "srv-1"]
+                    )
+                )
+            )
+            _ = await coord.trackApproval(tracked, profile: profile, now: now)
+
+            let req = WatchApprovalDecisionRequest(
+                approvalId: "apr-race-1",
+                decision: .allow,
+                nonce: "w-nonce-cookie-race",
+                sentAtEpochSec: Int64(now.timeIntervalSince1970)
+            )
+            let task = Task { await coord.handleApprovalDecision(req, now: now) }
+            await cookieGate.waitUntilArrived()
+
+            // Lock engages while cookie lookup is suspended.
+            lockChecker.setLocked(true)
+            _ = await coord.handleAppLockChanged(isLocked: true, activeProfile: profile, now: now)
+            cookieGate.release()
+
+            let (resp, summary) = await task.value
+            XCTAssertEqual(resp.status, .refusedLocked)
+            XCTAssertEqual(summary.reachability, .locked)
+            XCTAssertTrue(transport.allRequests.isEmpty)
+            let nonceBurned = await coord.isNonceRecorded("w-nonce-cookie-race", now: now)
+            XCTAssertFalse(nonceBurned, "Nonce must not be consumed when aborted before POST")
+        }
+
+        // Subcase B: Lock engages during `await serverIdentityProvider.currentServerIdentity()` (final await before POST)
+        // Also verifies that after unlocking and re-tracking, normal flow with the same nonce succeeds!
+        do {
+            let identityGate = AsyncBarrierGate()
+            let lockChecker = MutableLockChecker(locked: false)
+            let transport = MockTransport(dataHandler: { req, _ in
+                XCTAssertEqual(req.httpMethod, "POST")
+                XCTAssertEqual(req.url?.path, "/api/sessions/sess-1/permissions/apr-race-1")
+                return (Data("{\"ok\":true}".utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            })
+            let coord = WatchPhoneCoordinator(
+                transport: transport,
+                cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+                lockChecker: lockChecker,
+                queueStore: OfflineCaptureQueueStore(paths: paths),
+                hintsStore: SharedCaptureHintsStore(paths: paths),
+                serverIdentityProvider: SuspendableIdentityProvider(
+                    snapshot: WatchServerIdentitySnapshot(
+                        profiles: [profile],
+                        serverIDsByURL: [profile.urlString: "srv-1"]
+                    ),
+                    gate: identityGate
+                )
+            )
+            _ = await coord.trackApproval(tracked, profile: profile, now: now)
+
+            let req = WatchApprovalDecisionRequest(
+                approvalId: "apr-race-1",
+                decision: .allow,
+                nonce: "w-nonce-identity-race",
+                sentAtEpochSec: Int64(now.timeIntervalSince1970)
+            )
+            let task = Task { await coord.handleApprovalDecision(req, now: now) }
+            await identityGate.waitUntilArrived()
+
+            // Flip lock checker directly (fail-closed check right before POST, even without explicit handleAppLockChanged).
+            lockChecker.setLocked(true)
+            identityGate.release()
+
+            let (resp, summary) = await task.value
+            XCTAssertEqual(resp.status, .refusedLocked)
+            XCTAssertEqual(summary.reachability, .locked)
+            XCTAssertTrue(transport.allRequests.isEmpty, "POST must NEVER be sent after lock engaged during identity await")
+            let nonceBurned = await coord.isNonceRecorded("w-nonce-identity-race", now: now)
+            XCTAssertFalse(nonceBurned, "Nonce must not be consumed when aborted before POST")
+
+            // Now unlock, re-track approval, and verify normal flow succeeds with the unburned nonce!
+            lockChecker.setLocked(false)
+            _ = await coord.handleAppLockChanged(isLocked: false, activeProfile: profile, now: now)
+            _ = await coord.trackApproval(tracked, profile: profile, now: now)
+            let (retryResp, retrySummary) = await coord.handleApprovalDecision(req, now: now.addingTimeInterval(2))
+            XCTAssertEqual(retryResp.status, .resolved)
+            XCTAssertEqual(retrySummary.reachability, .online)
+            XCTAssertTrue(retrySummary.pendingApprovals.isEmpty)
+            XCTAssertEqual(transport.allRequests.count, 1)
+            let nonceRecordedNow = await coord.isNonceRecorded("w-nonce-identity-race", now: now.addingTimeInterval(2))
+            XCTAssertTrue(nonceRecordedNow)
+        }
+    }
+
+    func testVoiceCaptureAbortsAndPreservesNonceWhenLockedDuringVaultLookupAwait() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let profile = try makeProfile(name: "Home Server", url: "https://pa.example.com", kind: .standalone)
+
+        let vaultGate = AsyncBarrierGate()
+        let vaultsJSON = #"{"vaults":[{"id":"vault-1","name":"Notes"}]}"#
+        let transport = SuspendableTransport(suspendPath: "/api/notes/vaults", gate: vaultGate) { req, _ in
+            (Data(vaultsJSON.utf8), Self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        let lockChecker = MutableLockChecker(locked: false)
+        let queueStore = OfflineCaptureQueueStore(paths: paths)
+        let hintsStore = SharedCaptureHintsStore(paths: paths)
+        let coord = WatchPhoneCoordinator(
+            transport: transport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=valid"),
+            lockChecker: lockChecker,
+            queueStore: queueStore,
+            hintsStore: hintsStore,
+            serverIdentityProvider: StaticWatchServerIdentityProvider(
+                snapshot: WatchServerIdentitySnapshot(profiles: [profile])
+            )
+        )
+        _ = await coord.handleAuthenticatedChanged(true, profile: profile, now: now)
+
+        let req = WatchVoiceCaptureRequest(
+            nonce: "w-voice-race-1",
+            destination: .dailyNote,
+            text: "Should not enqueue after lock",
+            sentAtEpochSec: Int64(now.timeIntervalSince1970)
+        )
+        let task = Task { await coord.handleVoiceCapture(req, now: now) }
+        await vaultGate.waitUntilArrived()
+
+        lockChecker.setLocked(true)
+        _ = await coord.handleAppLockChanged(isLocked: true, activeProfile: profile, now: now)
+        vaultGate.release()
+
+        let resp = await task.value
+        XCTAssertEqual(resp.status, .refusedLocked)
+        XCTAssertTrue(queueStore.allItems().isEmpty, "Must not enqueue voice note after lock engaged")
+        XCTAssertNil(hintsStore.load(forProfileID: profile.id), "Must not cache hints after wipe")
+        let nonceBurned = await coord.isNonceRecorded("w-voice-race-1", now: now)
+        XCTAssertFalse(nonceBurned)
+    }
 }

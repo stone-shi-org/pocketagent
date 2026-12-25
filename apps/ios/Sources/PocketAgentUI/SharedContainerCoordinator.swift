@@ -50,6 +50,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     private let webKitCookies: WebKitSessionCookieProvider
     private let sharedKeychain: SharedSessionKeychain
     private var lastHintsRefresh: [UUID: Date] = [:]
+    private var widgetSummaryGeneration: UInt64 = 0
 
     public init(
         container: ResolvedAppGroupContainer = AppGroupContainerResolver.resolve(),
@@ -74,7 +75,11 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func syncServers(profiles: [ServerProfile], activeProfileID: UUID?) {
+        let previousActive = serverSnapshotStore.load()?.activeProfileID
         let snapshot = SharedServerSnapshot(profiles: profiles, activeProfileID: activeProfileID)
+        if previousActive != snapshot.activeProfileID || profiles.isEmpty {
+            widgetSummaryGeneration &+= 1
+        }
         try? serverSnapshotStore.save(snapshot)
         if profiles.isEmpty {
             widgetSnapshotStore.saveSafely(WidgetSummaryMapper.unconfigured())
@@ -93,6 +98,7 @@ public final class SharedContainerCoordinator: ObservableObject {
                 await flushCaptureQueue(for: profile)
             }
         } else {
+            widgetSummaryGeneration &+= 1
             if let origin = profile.origin {
                 sharedKeychain.delete(for: origin)
             }
@@ -124,6 +130,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func handleServerDeleted(_ profile: ServerProfile) {
+        widgetSummaryGeneration &+= 1
         clearSessionCookie(for: profile)
         queueStore.removeAll(forProfileID: profile.id)
         hintsStore.remove(forProfileID: profile.id)
@@ -199,6 +206,7 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func markWidgetLocked(for profile: ServerProfile?) {
+        widgetSummaryGeneration &+= 1
         widgetSnapshotStore.saveSafely(WidgetSummaryMapper.locked(profile: profile))
         reloadWidgets()
         WatchConnectivityBridge.shared.handleAppLockChanged(
@@ -208,11 +216,12 @@ public final class SharedContainerCoordinator: ObservableObject {
     }
 
     public func refreshWidgetSummary(for profile: ServerProfile?, isLocked: Bool = false) async {
-        if isLocked {
+        if isLocked || AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() {
             markWidgetLocked(for: profile)
             return
         }
         guard let profile else {
+            widgetSummaryGeneration &+= 1
             let unconfigured = WidgetSummaryMapper.unconfigured()
             widgetSnapshotStore.saveSafely(unconfigured)
             reloadWidgets()
@@ -223,9 +232,17 @@ public final class SharedContainerCoordinator: ObservableObject {
             )
             return
         }
+        let startGeneration = widgetSummaryGeneration
         let client = WidgetSummaryClient(session: session, cookieProvider: webKitCookies)
         let previous = widgetSnapshotStore.load()
         let snapshot = await client.fetchSummary(for: profile, previous: previous)
+        guard widgetSummaryGeneration == startGeneration,
+              !AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() else {
+            if AppLockRuntimeTracker.shared.isLockedForHeadlessExecution() {
+                markWidgetLocked(for: profile)
+            }
+            return
+        }
         widgetSnapshotStore.saveSafely(snapshot)
         reloadWidgets()
         WatchConnectivityBridge.shared.handleSummarySnapshotUpdated(

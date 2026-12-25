@@ -544,4 +544,155 @@ final class WidgetInteractivityTests: XCTestCase {
         XCTAssertTrue(store.saveIfAllowed(WidgetDeepLinks.voiceURL(), now: now))
         XCTAssertNil(store.consumeIfFresh(now: now.addingTimeInterval(120)))
     }
+
+    private final class AsyncWidgetGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var arrived = false
+        private var released = false
+        private var arrivalCont: CheckedContinuation<Void, Never>?
+        private var releaseCont: CheckedContinuation<Void, Never>?
+
+        private func registerEnter(_ cont: CheckedContinuation<Void, Never>) -> (CheckedContinuation<Void, Never>?, Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            arrived = true
+            let waiter = arrivalCont
+            arrivalCont = nil
+            let shouldResumeNow = released
+            if !shouldResumeNow {
+                releaseCont = cont
+            }
+            return (waiter, shouldResumeNow)
+        }
+
+        private func registerWait(_ cont: CheckedContinuation<Void, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if arrived { return true }
+            arrivalCont = cont
+            return false
+        }
+
+        func enterAndWait() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let (waiter, shouldResumeNow) = registerEnter(cont)
+                waiter?.resume()
+                if shouldResumeNow {
+                    cont.resume()
+                }
+            }
+        }
+
+        func waitArrival() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if registerWait(cont) {
+                    cont.resume()
+                }
+            }
+        }
+
+        func release() {
+            lock.lock()
+            released = true
+            let waiter = releaseCont
+            releaseCont = nil
+            lock.unlock()
+            waiter?.resume()
+        }
+    }
+
+    private final class MutableWidgetLockChecker: HeadlessAppLockChecker, @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        func setLocked(_ locked: Bool) {
+            lock.lock()
+            value = locked
+            lock.unlock()
+        }
+
+        func isLockedForHeadlessExecution() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class GatedWidgetTransport: HeadlessHTTPTransport, @unchecked Sendable {
+        let gate: AsyncWidgetGate
+        let body: Data
+
+        init(gate: AsyncWidgetGate, body: Data) {
+            self.gate = gate
+            self.body = body
+        }
+
+        func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
+            await gate.enterAndWait()
+            return (body, WidgetInteractivityTests.makeResponse(url: request.url!, statusCode: 200))
+        }
+
+        func streamSSE(
+            for request: URLRequest,
+            originGuard: OriginGuard,
+            maxBytes: Int,
+            onLine: @Sendable (String) -> Bool
+        ) async throws -> HTTPURLResponse {
+            fatalError("Unexpected SSE call")
+        }
+    }
+
+    func testWidgetRefreshRefusesAndDoesNotWriteUnlockedSnapshotWhenLockedMidFlight() async throws {
+        let (paths, cleanup) = try makeTempPaths()
+        defer { cleanup() }
+        let profile = try ServerProfile(name: "HomeSrv", urlString: "https://pa.example.com", kind: .standalone)
+        try SharedServerSnapshotStore(paths: paths).save(
+            SharedServerSnapshot(profiles: [profile], activeProfileID: profile.id)
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // 1. Manual refresh locked mid-flight must write locked snapshot (never unlocked counts).
+        let manualGate = AsyncWidgetGate()
+        let lockChecker = MutableWidgetLockChecker()
+        let manualCoord = WidgetSummaryRefreshCoordinator(
+            paths: paths,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=ok"),
+            transport: GatedWidgetTransport(gate: manualGate, body: Data(standaloneSummaryJSON.utf8)),
+            lockChecker: lockChecker,
+            minimumRefreshInterval: 0
+        )
+        let manualTask = Task { await manualCoord.refreshManual(now: t0) }
+        await manualGate.waitArrival()
+        lockChecker.setLocked(true)
+        manualGate.release()
+        let manualOutcome = await manualTask.value
+
+        guard case .refused(.locked, let manualSnap, _) = manualOutcome else {
+            return XCTFail("Expected .refused(.locked), got \(manualOutcome)")
+        }
+        XCTAssertEqual(manualSnap.reachability, .locked)
+        XCTAssertEqual(manualSnap.pendingApprovals, 0)
+        XCTAssertEqual(WidgetSummarySnapshotStore(paths: paths).load()?.reachability, .locked)
+
+        // 2. Timeline refresh locked mid-flight must also keep locked snapshot on disk.
+        lockChecker.setLocked(false)
+        let timelineGate = AsyncWidgetGate()
+        let timelineCoord = WidgetSummaryRefreshCoordinator(
+            paths: paths,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=ok"),
+            transport: GatedWidgetTransport(gate: timelineGate, body: Data(standaloneSummaryJSON.utf8)),
+            lockChecker: lockChecker,
+            minimumRefreshInterval: 0
+        )
+        let timelineTask = Task { await timelineCoord.refreshForTimeline(now: t0.addingTimeInterval(30)) }
+        await timelineGate.waitArrival()
+        lockChecker.setLocked(true)
+        timelineGate.release()
+        let timelineSnap = await timelineTask.value
+
+        XCTAssertEqual(timelineSnap.reachability, .locked)
+        XCTAssertEqual(timelineSnap.pendingApprovals, 0)
+        XCTAssertEqual(WidgetSummarySnapshotStore(paths: paths).load()?.reachability, .locked)
+    }
 }

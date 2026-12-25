@@ -322,6 +322,32 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
         }
 
         let fetch = await client.fetchSummaryOutcome(for: profile, previous: previous, now: now)
+
+        // Fail-closed re-check after the network await so locking or switching servers
+        // mid-refresh never writes an unlocked or stale snapshot to the App Group.
+        if lockChecker.isLockedForHeadlessExecution() {
+            let locked = WidgetSummaryMapper.locked(
+                profile: serverStore.load()?.activeProfile ?? profile,
+                fetchedAt: now
+            )
+            try? snapshotStore.save(locked)
+            return .refused(
+                reason: .locked,
+                snapshot: locked,
+                message: "Unlock PocketAgent to refresh."
+            )
+        }
+        let currentActive = serverStore.load()?.activeProfile
+        guard currentActive?.id == profile.id else {
+            let fallback = currentActive.map { WidgetSummaryMapper.offline(profile: $0, fetchedAt: now) }
+                ?? WidgetSummaryMapper.unconfigured(at: now)
+            return .refused(
+                reason: currentActive == nil ? .unconfigured : .networkUnavailable,
+                snapshot: snapshotStore.load() ?? fallback,
+                message: "Active server changed."
+            )
+        }
+
         try? snapshotStore.save(fetch.snapshot)
 
         if fetch.didAttemptNetwork {
@@ -402,6 +428,21 @@ public struct WidgetSummaryRefreshCoordinator: Sendable {
 
         let previous = snapshotStore.load()
         let fetch = await client.fetchSummaryOutcome(for: profile, previous: previous, now: now)
+
+        // Fail-closed re-check after the network await so locking or switching servers
+        // mid-refresh never persists an unlocked or stale snapshot to disk.
+        if lockChecker.isLockedForHeadlessExecution() {
+            let locked = WidgetSummaryMapper.locked(
+                profile: serverStore.load()?.activeProfile ?? profile,
+                fetchedAt: now
+            )
+            try? snapshotStore.save(locked)
+            return locked
+        }
+        guard serverStore.load()?.activeProfile?.id == profile.id else {
+            return snapshotStore.load() ?? WidgetSummaryMapper.unconfigured(at: now)
+        }
+
         try? snapshotStore.save(fetch.snapshot)
         return fetch.snapshot
     }
