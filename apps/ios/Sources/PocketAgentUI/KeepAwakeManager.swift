@@ -7,8 +7,12 @@ import UIKit
 /// Manages `UIApplication.shared.isIdleTimerDisabled` using reference-counted
 /// leases backed by `KeepAwakeState` (PA-350).
 ///
-/// Always re-enables the idle timer when App Lock activates, the app enters the
-/// background, or the server connection drops/logs out.
+/// Observes app-level `UIApplication` background/foreground notifications (not
+/// per-scene `scenePhase`) so minimizing or closing one iPad Stage Manager
+/// window never disrupts Keep Awake in another visible window. Always
+/// re-enables the idle timer while locked, whole-app backgrounded, or offline,
+/// while retaining requested web leases in memory so unlock / foreground /
+/// reconnect restores them automatically.
 @MainActor
 public final class KeepAwakeManager: ObservableObject {
     public static let shared = KeepAwakeManager()
@@ -18,10 +22,13 @@ public final class KeepAwakeManager: ObservableObject {
     @Published public private(set) var canEnable: Bool = true
     @Published public private(set) var activeLeaseCount: Int = 0
 
-    private var state = KeepAwakeState()
+    private var state: KeepAwakeState
     nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 
     public init() {
+        self.state = KeepAwakeState(
+            isBackgrounded: UIApplication.shared.applicationState == .background
+        )
         installLifecycleObservers()
         applyState()
     }
@@ -37,8 +44,8 @@ public final class KeepAwakeManager: ObservableObject {
         applyState()
     }
 
-    public func setWebLease(_ active: Bool, for ownerID: UUID) {
-        state.setWebLease(active, for: ownerID)
+    public func setWebLease(_ active: Bool, for ownerID: UUID, profileID: UUID? = nil) {
+        state.setWebLease(active, for: ownerID, profileID: profileID)
         applyState()
     }
 
@@ -62,8 +69,26 @@ public final class KeepAwakeManager: ObservableObject {
         applyState()
     }
 
-    public func handleDisconnectedOrLoggedOut(ownerID: UUID? = nil) {
-        state.handleDisconnectedOrLoggedOut(ownerID: ownerID)
+    public func handleLogout(ownerID: UUID? = nil, profileID: UUID? = nil) {
+        state.handleLogout(ownerID: ownerID, profileID: profileID)
+        applyState()
+    }
+
+    public func handleServerSwitched(from previousProfileID: UUID? = nil) {
+        state.handleServerSwitched(from: previousProfileID)
+        applyState()
+    }
+
+    public func handleServerDeleted(
+        profileID: UUID,
+        wasActiveProfile: Bool = false,
+        remainingProfilesEmpty: Bool = false
+    ) {
+        state.handleServerDeleted(
+            profileID: profileID,
+            wasActiveProfile: wasActiveProfile,
+            remainingProfilesEmpty: remainingProfilesEmpty
+        )
         applyState()
     }
 

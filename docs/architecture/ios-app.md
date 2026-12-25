@@ -246,9 +246,14 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `"PocketAgent"` (empty subtitle) by `WindowTitleStateMachine` and `SceneLockWindowHost` whenever App Lock is active
     or on logout.
   - `KeepAwakePolicy.swift` (`KeepAwakeState`) + `KeepAwakeManager.swift` manage `UIApplication.shared.isIdleTimerDisabled`
-    via ref-counted leases from the **Keep Screen Awake** toggle in `ServerSwitcherView` (default off) and per-scene
-    `setKeepAwake(active)` / `acquireNativeKeepAwake()` web leases (live voice sessions, opt-in live terminal or active
-    CI build watch). All leases release immediately on lock, background, logout, or disconnect.
+    via ref-counted leases from the **Keep Screen Awake** toggle in `ServerSwitcherView` (default off; resets on lock,
+    whole-app background, logout, or active server switch/delete) and per-scene `setKeepAwake(active)` /
+    `acquireNativeKeepAwake()` web leases (live voice sessions, opt-in live terminal or active CI build watch). Observes
+    app-level `UIApplication` background/foreground notifications (not per-scene `scenePhase`) so minimizing/closing
+    one iPad window never disables Keep Awake in another visible window. Always re-enables the idle timer while locked,
+    whole-app backgrounded, or offline while retaining requested web leases in memory (deferring `setKeepAwake(true)`
+    while locked) so unlock / foreground / reconnect restores them automatically; logout, server switch, server delete,
+    per-scene load error, and scene teardown permanently clear affected leases.
   - `TerminalPinchZoom.swift` (`TerminalPinchQuantizer`) + `PocketWebViewController` (`UIPinchGestureRecognizer`) are
     active strictly while a PTY terminal is focused or open (disabled on Notes, Ink, Chat, `/code/`, and while locked),
     emitting discrete 1 pt `pocketagent:terminal-zoom` steps clamped to `9...28` pt with a `selection` haptic detent
@@ -394,21 +399,24 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
   background/re-lock/disable), while `.openSwitcher` is denied. Origin-authorized JS↔Swift bridge messages are gated per
   type: UI/capture messages (`openWindow`, `openServerSwitcher`, `openNativeInkSheet`, `openDocumentScanner`,
   `openQuickLook`, `syncOfflineNote`, `haptic`, `showToast`, `setAudioActive(true)`, `setTerminalFocused(true)`,
-  `setSwipeBackEnabled(true)`, `setKeepAwake(true)`) are denied; `pocketagent://native-capture` is deferred in
+  `setSwipeBackEnabled(true)`) are denied; `pocketagent://native-capture` is deferred in
   `DeferredUnlockBuffer` until unlock while any open `NativeQuickCaptureView` sheet is dismissed and staged voice/media
   files are wiped on lock; headless Siri/Shortcuts `AppIntents` check `AppLockPolicy.allowsHeadlessExecution(...)` and
   refuse with `"Unlock PocketAgent to continue"` whenever App Lock is active or signed out;
   `showApprovalBanner` (in `NativeApprovalBannerQueue`), `syncSpotlightItems` (in bounded in-memory
-  `SpotlightSyncState`), and `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`) are deferred
-  until unlock (hidden/silent and never indexed/shown while locked, cleared by `dismissApprovalBanner`, logout, disable,
-  or server switch; interactive Open/Allow/Deny actions, `CommandPaletteView`, `DropTargetController`, and
-  `OfflineReaderView` are strictly denied/dismissed while locked); non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
-  `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out, `syncNavState`,
-  `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`, `setTerminalFocused(false)`,
-  `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap routing remains deferred
-  until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while locked, all native
-  chrome/toast overlays stay hidden and keep-awake leases are released while locked, and hardware remote media controls
-  while locked permit only muting/stopping an existing active voice lease — never unmuting).
+  `SpotlightSyncState`), `syncCommandPaletteIndex` (in strictly in-memory `CommandPaletteIndexState`), and
+  `setKeepAwake(true)` (in strictly in-memory `KeepAwakeState`, keeping `isIdleTimerDisabled = false` until unlock) are
+  deferred until unlock (hidden/silent and never indexed/shown/applied while locked, cleared by `dismissApprovalBanner`,
+  `setKeepAwake(false)`, logout, disable, server delete, or server switch; interactive Open/Allow/Deny actions,
+  `CommandPaletteView`, `DropTargetController`, and `OfflineReaderView` are strictly denied/dismissed while locked);
+  non-UI lifecycle/"off" messages (`notify`, `setAuthenticated`, `syncLiveActivity`, `endLiveActivity`,
+  `setThemeSurface`, `setWindowTitle` — always redacted to `"PocketAgent"` while locked/logged out and restored on
+  unlock, `syncNavState`, `dismissApprovalBanner`, `syncVoiceState`, `setAudioActive(false)`,
+  `setTerminalFocused(false)`, `setSwipeBackEnabled(false)`, `setKeepAwake(false)`) pass through (notification tap
+  routing remains deferred until unlock via `PendingIntentRouter`, `pocketagent:network-change` defers latest-wins while
+  locked, all native chrome/toast overlays stay hidden and `isIdleTimerDisabled` stays `false` while locked, and
+  hardware remote media controls while locked permit only muting/stopping an existing active voice lease — never
+  unmuting).
 - iOS blocks plain HTTP by default (App Transport Security). `Resources/Info.plist`, `Resources/Info-PaidRelease.plist`,
   and the extension plists set `NSAllowsLocalNetworking = true` (no `NSExceptionDomains`), which per Apple's rules covers
   local/Tailscale IP literals (`100.x`, `fd7a:`, RFC 1918), unqualified hostnames (including MagicDNS short names), and

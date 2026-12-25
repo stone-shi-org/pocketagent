@@ -135,6 +135,7 @@ public struct ServerSwitcherView: View {
                         store.move(fromOffsets: source, toOffset: destination)
                     }
                     .onDelete { offsets in
+                        let previousActiveID = store.activeProfileID
                         var removedProfiles: [ServerProfile] = []
                         for index in offsets where store.profiles.indices.contains(index) {
                             let removed = store.profiles[index]
@@ -149,6 +150,11 @@ public struct ServerSwitcherView: View {
                         store.delete(atOffsets: offsets)
                         let remaining = store.profiles
                         for removed in removedProfiles {
+                            keepAwake.handleServerDeleted(
+                                profileID: removed.id,
+                                wasActiveProfile: removed.id == previousActiveID,
+                                remainingProfilesEmpty: remaining.isEmpty
+                            )
                             Task {
                                 await WebCacheManager.shared.evictCache(
                                     for: removed,
@@ -470,6 +476,7 @@ public struct ServerSwitcherView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
+                let wasActive = profile.id == store.activeProfileID
                 RemotePushManager.shared.unregister(from: profile)
                 LiveActivityManager.shared.handleServerDeleted(profile)
                 sharedCoordinator.handleServerDeleted(profile)
@@ -478,6 +485,11 @@ public struct ServerSwitcherView: View {
                 offlineNotesStore.handleServerDeleted(profile)
                 store.delete(id: profile.id)
                 let remaining = store.profiles
+                keepAwake.handleServerDeleted(
+                    profileID: profile.id,
+                    wasActiveProfile: wasActive,
+                    remainingProfilesEmpty: remaining.isEmpty
+                )
                 Task {
                     await WebCacheManager.shared.evictCache(
                         for: profile,

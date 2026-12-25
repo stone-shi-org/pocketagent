@@ -430,9 +430,6 @@ public struct RootShellView: View {
         }
         .onChange(of: shellState.loadError != nil) { _, hasError in
             chromeStore.setHasLoadError(hasError)
-            if hasError {
-                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut()
-            }
         }
         .onChange(of: intentRouter.pending) { _, newRequest in
             guard newRequest != nil, scenePhase == .active else { return }
@@ -450,7 +447,7 @@ public struct RootShellView: View {
                 showingCommandPalette = false
                 chromeStore.resetStateOnLogoutOrServerSwitch()
                 toastPresenter.dismiss()
-                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut()
+                KeepAwakeManager.shared.handleServerSwitched(from: oldID)
             }
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
@@ -481,7 +478,6 @@ public struct RootShellView: View {
             case .background:
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
-                KeepAwakeManager.shared.setBackgrounded(true)
                 toastPresenter.dismiss()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
@@ -500,7 +496,6 @@ public struct RootShellView: View {
             case .inactive:
                 flushCookiesToken &+= 1
             case .active:
-                KeepAwakeManager.shared.setBackgrounded(false)
                 KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
                 if let pendingLaunchURL = SharedContainerCoordinator.shared.pendingLaunchStore.consumeIfFresh() {

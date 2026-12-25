@@ -171,7 +171,7 @@ public enum AppLockPolicy {
         case .setSwipeBackEnabled(let enabled):
             return enabled ? .deny : .allow
         case .setKeepAwake(let active):
-            return active ? .deny : .allow
+            return active ? .deferUntilUnlocked : .allow
         case .notify,
              .setAuthenticated,
              .syncLiveActivity,

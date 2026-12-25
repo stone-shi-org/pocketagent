@@ -317,6 +317,9 @@ public final class PocketWebViewController: UIViewController {
     public func setLocked(_ locked: Bool) {
         isLocked = locked
         chromeStore?.setLocked(locked)
+        if !isPresentedAsSheet {
+            KeepAwakeManager.shared.setLocked(locked)
+        }
         windowTitleState.setLocked(locked)
         applyWindowSceneTitle()
         if locked {
@@ -325,7 +328,6 @@ public final class PocketWebViewController: UIViewController {
             isTerminalFocused = false
             cancelActiveSwipeBackGesture()
             cancelActiveTerminalPinchGesture()
-            KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
             dismissPresentedModalsForLock()
             webView.endEditing(true)
             resignFirstResponder()
@@ -335,6 +337,11 @@ public final class PocketWebViewController: UIViewController {
             flushPendingCommandPaletteResyncIfNeeded()
             flushPendingOfflineNotesResyncIfNeeded()
             flushPendingNetworkChangeIfNeeded()
+            // Re-apply scene title on the next main-actor turn as well so any
+            // lock-overlay window dismissal cannot leave Stage Manager stale.
+            Task { @MainActor [weak self] in
+                self?.applyWindowSceneTitle()
+            }
         }
         updateSwipeBackRecognizerState()
         updateTerminalPinchRecognizerState()
@@ -758,6 +765,14 @@ public final class PocketWebViewController: UIViewController {
             // Buffer latest validated payload strictly in memory (never shown
             // while locked; cleared on logout/server switch) until unlock.
             CommandPaletteStore.shared.deferWebItems(request, for: activeProfile)
+        case .setKeepAwake(true):
+            // Record the web's requested keep-awake lease in memory while locked;
+            // KeepAwakeState keeps the idle timer enabled until unlock.
+            KeepAwakeManager.shared.setWebLease(
+                true,
+                for: audioSessionInstanceID,
+                profileID: activeProfileID
+            )
         default:
             break
         }
@@ -807,7 +822,10 @@ public final class PocketWebViewController: UIViewController {
                 cancelActiveTerminalPinchGesture()
                 updateTerminalPinchRecognizerState()
                 AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
-                KeepAwakeManager.shared.handleDisconnectedOrLoggedOut(ownerID: audioSessionInstanceID)
+                KeepAwakeManager.shared.handleLogout(
+                    ownerID: audioSessionInstanceID,
+                    profileID: activeProfileID
+                )
                 syncNativeDockAttribute(visible: false)
             }
             RemotePushManager.shared.setAuthenticated(authenticated, for: activeProfile)
@@ -902,7 +920,11 @@ public final class PocketWebViewController: UIViewController {
             applyWindowSceneTitle()
 
         case .setKeepAwake(let active):
-            KeepAwakeManager.shared.setWebLease(active, for: audioSessionInstanceID)
+            KeepAwakeManager.shared.setWebLease(
+                active,
+                for: audioSessionInstanceID,
+                profileID: activeProfileID
+            )
 
         case .openQuickLook(let request):
             presentQuickLook(request)
@@ -1591,7 +1613,7 @@ public final class PocketWebViewController: UIViewController {
         shellState.hasFinishedInitialPaint = true
         shellState.loadError = HealthProbeFailure.from(error: error, targetURL: targetURL)
         chromeStore?.setHasLoadError(true)
-        KeepAwakeManager.shared.handleDisconnectedOrLoggedOut(ownerID: audioSessionInstanceID)
+        KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
     }
 
     private func handleNetworkPathDidChange(_ payload: NetworkChangeEventPayload) {

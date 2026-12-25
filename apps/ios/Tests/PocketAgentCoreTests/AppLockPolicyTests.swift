@@ -172,7 +172,7 @@ final class AppLockPolicyTests: XCTestCase {
             (.syncVoiceState, .syncVoiceState(.inactive), .allow),
             (.showToast, .showToast(NativeToastPayload(kind: .clipboard, message: "Copied from terminal")), .deny),
             (.setWindowTitle, .setWindowTitle(WindowTitlePayload(title: "Notes · ML Wiki", subtitle: "homesrv")), .allow),
-            (.setKeepAwake, .setKeepAwake(true), .deny),
+            (.setKeepAwake, .setKeepAwake(true), .deferUntilUnlocked),
             (.setKeepAwake, .setKeepAwake(false), .allow),
             (.openQuickLook, .openQuickLook(quickLookReq), .deny),
             (.syncCommandPaletteIndex, .syncCommandPaletteIndex(paletteReq), .deferUntilUnlocked),
@@ -211,7 +211,7 @@ final class AppLockPolicyTests: XCTestCase {
             case .setSwipeBackEnabled(let enabled):
                 XCTAssertEqual(entry.expectedWhenLocked, enabled ? .deny : .allow)
             case .setKeepAwake(let active):
-                XCTAssertEqual(entry.expectedWhenLocked, active ? .deny : .allow)
+                XCTAssertEqual(entry.expectedWhenLocked, active ? .deferUntilUnlocked : .allow)
             case .notify, .setAuthenticated, .syncLiveActivity, .endLiveActivity, .setThemeSurface, .setWindowTitle, .syncNavState, .dismissApprovalBanner, .syncVoiceState:
                 XCTAssertEqual(entry.expectedWhenLocked, .allow)
             case .showApprovalBanner, .syncSpotlightItems, .syncCommandPaletteIndex:
@@ -572,34 +572,45 @@ final class AppLockPolicyTests: XCTestCase {
         XCTAssertFalse(state.setWebLease(false, for: sceneB))
         XCTAssertEqual(state.activeLeaseCount, 0)
 
-        // Locking immediately clears both user toggle and web leases, and refuses new leases while locked.
+        // Locking immediately re-enables idle timer and resets user toggle, while retaining
+        // requested web leases in memory so unlocking re-applies them automatically.
         XCTAssertTrue(state.setUserToggle(true))
         XCTAssertTrue(state.setWebLease(true, for: sceneA))
         XCTAssertFalse(state.setLocked(true))
         XCTAssertFalse(state.userToggleEnabled)
         XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertEqual(state.requestedWebLeaseCount, 1)
         XCTAssertFalse(state.setUserToggle(true))
-        XCTAssertFalse(state.setWebLease(true, for: sceneA))
-        // Unlocking keeps leases cleared (default off).
-        XCTAssertFalse(state.setLocked(false))
-        XCTAssertFalse(state.shouldDisableIdleTimer)
+        // Requesting a web lease while locked is deferred (idle timer stays enabled).
+        XCTAssertFalse(state.setWebLease(true, for: sceneB))
+        XCTAssertEqual(state.activeLeaseCount, 0)
+        XCTAssertEqual(state.requestedWebLeaseCount, 2)
+        // Unlocking re-applies retained web leases while manual user toggle stays reset.
+        XCTAssertTrue(state.setLocked(false))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertTrue(state.shouldDisableIdleTimer)
+        XCTAssertEqual(state.activeLeaseCount, 2)
 
-        // Backgrounding clears all leases and blocks enabling while backgrounded.
+        // Whole-app backgrounding re-enables idle timer and resets user toggle, while retaining
+        // web leases for app-level foreground restoration.
         XCTAssertTrue(state.setUserToggle(true))
-        XCTAssertTrue(state.setWebLease(true, for: sceneA))
         XCTAssertFalse(state.setBackgrounded(true))
         XCTAssertFalse(state.userToggleEnabled)
         XCTAssertEqual(state.activeLeaseCount, 0)
-        XCTAssertFalse(state.setWebLease(true, for: sceneA))
-        XCTAssertFalse(state.setBackgrounded(false))
+        XCTAssertTrue(state.setBackgrounded(false))
+        XCTAssertFalse(state.userToggleEnabled)
+        XCTAssertEqual(state.activeLeaseCount, 2)
 
-        // Network disconnect clears all leases and blocks enabling while offline.
-        XCTAssertTrue(state.setUserToggle(true))
-        XCTAssertTrue(state.setWebLease(true, for: sceneA))
+        // Offline blip re-enables idle timer immediately and restores automatically when online.
         XCTAssertFalse(state.setNetworkConnected(false))
         XCTAssertFalse(state.shouldDisableIdleTimer)
         XCTAssertFalse(state.setUserToggle(true))
-        XCTAssertFalse(state.setNetworkConnected(true))
+        XCTAssertTrue(state.setNetworkConnected(true))
+        XCTAssertTrue(state.shouldDisableIdleTimer)
+
+        // Logout clears leases permanently so unlocking or reconnecting does not re-apply them.
+        XCTAssertFalse(state.handleLogout())
+        XCTAssertEqual(state.requestedWebLeaseCount, 0)
         XCTAssertFalse(state.shouldDisableIdleTimer)
     }
 

@@ -169,7 +169,9 @@ The universal iOS/iPadOS shell lives in [apps/ios](apps/ios/README.md) (`com.shi
   `POCKETAGENT_MDNS_ADVERTISE`). `showToast` (denied while locked, OSC52 `"Copied from terminal"` pill + `light`
   haptic, never logging clipboard), `setWindowTitle` (updates per-scene `UIWindowScene.title`/`subtitle`, strictly
   redacted to `"PocketAgent"` while locked and on logout), `KeepAwakeManager` (`setKeepAwake` ref-counted leases +
-  `ServerSwitcherView` toggle, released on lock/background/disconnect), and `UIPinchGestureRecognizer`
+  `ServerSwitcherView` toggle, app-level backgrounding so iPad multi-window stays independent, idle timer always enabled
+  while locked/backgrounded/offline with deferred web leases restored on recovery and cleared on logout/switch/delete),
+  and `UIPinchGestureRecognizer`
   (`pocketagent:terminal-zoom` 1 pt discrete steps + `selection` haptic, active strictly on PTY terminals and persisted
   in `terminal-font-pref.ts`) remain strict no-ops in regular browsers.
 - Zero-load Quick Capture, headless Siri `AppIntents` & Quick Look Markup (PA-351, `FreeDev` + `PaidRelease`):
