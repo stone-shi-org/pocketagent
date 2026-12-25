@@ -1830,6 +1830,8 @@ export const VaultImportItem = z.object({
   reason: z.string().nullable(),
   landedPath: z.string().nullable(),
   hasRawHtml: z.boolean(),
+  /** PA-341 rework: True when a restored/purged item is awaiting `raw_html` refill on next sync/push. */
+  needsRefetch: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -1840,6 +1842,10 @@ export const VaultImportCursor = z.object({
   sourceId: z.string(),
   backfillNextUrl: z.string().nullable(),
   backfillCompleted: z.boolean(),
+  /** PA-341 rework: Resume URL persisted when incremental sync stops before hitting known items. */
+  incrementalNextUrl: z.string().nullable().optional(),
+  /** PA-341 rework: True while an incremental sync run is mid-catchup and will resume from `incrementalNextUrl`. */
+  incrementalPending: z.boolean().optional(),
   lastSyncAt: z.number().int().nullable(),
   lastSyncMode: VaultImportSyncMode.nullable(),
   authRequired: z.boolean(),
@@ -1870,6 +1876,8 @@ export const SyncVaultImportsResponse = z.object({
   pagesFetched: z.number().int().nonnegative(),
   itemsSeen: z.number().int().nonnegative(),
   insertedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Count of existing pending/approved rows whose missing `raw_html` was refilled. */
+  refilledCount: z.number().int().nonnegative().optional(),
   autoSkippedCount: z.number().int().nonnegative(),
   dedupedCount: z.number().int().nonnegative(),
   stoppedEarly: z.boolean(),
@@ -1941,6 +1949,8 @@ export const PushVaultImportsResponse = z.object({
   sourceId: z.string(),
   receivedCount: z.number().int().nonnegative(),
   insertedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Count of existing pending/approved rows whose missing `raw_html` was refilled. */
+  refilledCount: z.number().int().nonnegative().optional(),
   autoSkippedCount: z.number().int().nonnegative(),
   dedupedCount: z.number().int().nonnegative(),
   invalidCount: z.number().int().nonnegative(),
@@ -1995,6 +2005,21 @@ export type ListVaultImportsResponse = z.infer<typeof ListVaultImportsResponse>;
 export const BatchUpdateImportStatus = z.enum(['pending', 'approved', 'skipped']);
 export type BatchUpdateImportStatus = z.infer<typeof BatchUpdateImportStatus>;
 
+export const BatchImportRefusalReason = z.enum([
+  'not_found',
+  'already_imported',
+  'deleted_upstream',
+  'content_purged',
+]);
+export type BatchImportRefusalReason = z.infer<typeof BatchImportRefusalReason>;
+
+export const BatchUpdateVaultImportRefusal = z.object({
+  id: z.string(),
+  reason: BatchImportRefusalReason,
+  message: z.string(),
+});
+export type BatchUpdateVaultImportRefusal = z.infer<typeof BatchUpdateVaultImportRefusal>;
+
 export const VaultImportSelectionFilter = z.object({
   status: VaultImportItemStatus.optional(),
   sourceId: z.string().trim().min(1).max(120).optional(),
@@ -2011,6 +2036,11 @@ export const BatchUpdateVaultImportsRequest = z
     filter: VaultImportSelectionFilter.optional(),
     status: BatchUpdateImportStatus.optional(),
     chosenCategory: z.string().trim().min(1).max(80).nullable().optional(),
+    /**
+     * PA-341 rework: Explicit restore flag moving purged `skipped` rows back to
+     * `pending` with `needs_refetch = true` so the next sync/push refills `raw_html`.
+     */
+    restore: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     const hasIds = Array.isArray(data.ids) && data.ids.length > 0;
@@ -2029,10 +2059,21 @@ export const BatchUpdateVaultImportsRequest = z
         path: ['filter'],
       });
     }
-    if (data.status === undefined && data.chosenCategory === undefined) {
+    if (
+      data.status === undefined &&
+      data.chosenCategory === undefined &&
+      data.restore !== true
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Must specify at least one of "status" or "chosenCategory".',
+        message: 'Must specify at least one of "status", "chosenCategory", or "restore".',
+        path: ['status'],
+      });
+    }
+    if (data.restore === true && data.status !== undefined && data.status !== 'pending') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '"restore: true" can only transition items to "pending".',
         path: ['status'],
       });
     }
@@ -2050,6 +2091,10 @@ export const BatchUpdateVaultImportsResponse = z.object({
   ok: z.literal(true),
   vaultId: z.string(),
   updatedCount: z.number().int().nonnegative(),
+  /** PA-341 rework: Per-item IDs successfully updated in this batch call. */
+  updated: z.array(z.string()).optional(),
+  /** PA-341 rework: Per-item refusals (e.g. `deleted_upstream`, `content_purged`, `already_imported`). */
+  refused: z.array(BatchUpdateVaultImportRefusal).optional(),
 });
 export type BatchUpdateVaultImportsResponse = z.infer<typeof BatchUpdateVaultImportsResponse>;
 

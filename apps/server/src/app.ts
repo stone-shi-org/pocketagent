@@ -1164,6 +1164,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     logger: app.log,
     ...(options.notesImportTriageOptions ?? {}),
   });
+  notesVaultConfig.onKnowledgeSourcesChanged((vaultId, prevSources, nextSources) => {
+    notesImportTriage.resetCursorsForChangedSources(vaultId, prevSources, nextSources);
+  });
   // PA-342 (Knowledge Import, Phase 3): Background batch vault materializer.
   const notesImportMaterializer = new NotesImportMaterializerService({
     db,

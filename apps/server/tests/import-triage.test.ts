@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_VAULT_KNOWLEDGE_CATEGORIES,
@@ -15,9 +16,11 @@ import {
   type BatchUpdateVaultImportsResponse,
   type ClassifyVaultImportsResponse,
   type ListVaultImportsResponse,
+  type MaterializeVaultImportsResponse,
   type NoteVaultInfo,
   type PushVaultImportsResponse,
   type SyncVaultImportsResponse,
+  type VaultImportJobProgressResponse,
   type VaultKnowledgeCategory,
   type VaultKnowledgeSource,
 } from '@pocketagent/protocol';
@@ -33,7 +36,7 @@ import {
   extractHtmlHrefValuesLinear,
   extractUniqueOutboundHosts,
 } from '../src/notes/import-triage.js';
-import { authHeaders, createTestApp, TEST_TOKEN, type TestApp } from './helpers.js';
+import { authHeaders, createTestApp, TEST_TOKEN, waitFor, type TestApp } from './helpers.js';
 
 /**
  * PA-341 (Knowledge Import, Phase 2): Comprehensive tests covering:
@@ -931,7 +934,9 @@ describe('PA-341: Durable SQLite triage queue, sync, backfill, push & batch upda
     const wm = wmRes.json<SyncVaultImportsResponse>();
     expect(wm.ok).toBe(true);
     expect(wm.pagesFetched).toBe(1);
-    expect(wm.insertedCount).toBe(1);
+    // Mid-page watermark stops fetching p2Url while still ingesting remaining unknown
+    // items already present on page 1 (both item-100 and item-101).
+    expect(wm.insertedCount).toBe(2);
     expect(wm.stoppedEarly).toBe(true);
     expect(requestedUrls).toEqual([p1Url]); // Never fetched p2Url!
 
@@ -1019,6 +1024,7 @@ describe('PA-341: Durable SQLite triage queue, sync, backfill, push & batch upda
       sourceId: 'local-export',
       receivedCount: 4,
       insertedCount: 2,
+      refilledCount: 0,
       autoSkippedCount: 1,
       dedupedCount: 1,
       invalidCount: 1,
@@ -1605,5 +1611,844 @@ describe('PA-341: Strict auth & MCP trust boundaries on all /imports/* routes', 
       expect(mcpCall.statusCode).toBe(200);
       expect(mcpCall.body).toContain('not an allowlisted template provisioning route');
     }
+  });
+});
+
+describe('PA-341 Rework Round 1: Incremental resume cursor, purged-item refusals, refill, materializer guard, URL reset & sync mutex', () => {
+  let activeApp: TestApp | null = null;
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    if (activeApp) {
+      await activeApp.cleanup();
+      activeApp = null;
+    }
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  const makeFeedItem = (num: number, overrides: Record<string, unknown> = {}) => ({
+    id: `inc-item-${num}`,
+    url: `https://www.zhihu.com/question/${num}/answer/${num}`,
+    title: `Incremental Item ${num}`,
+    content_html: `<p>Full HTML content for item ${num}</p>`,
+    summary: `Short excerpt ${num}`,
+    _bridge: { collectionName: 'ML', itemType: 'answer', voteupCount: num * 10 },
+    ...overrides,
+  });
+
+  it('recovers with zero skipped items when incremental sync is interrupted by (a) a failed page, (b) maxPages cap, or (c) real auth_required pause, and keeps following 200-with-items advisory auth pages', async () => {
+    const requestedUrls: string[] = [];
+    const p1 = 'https://bridge.example.test/feeds/all.json';
+    const p2 = 'https://bridge.example.test/feeds/all.json?cursor=p2';
+    const p3 = 'https://bridge.example.test/feeds/all.json?cursor=p3';
+    const p4 = 'https://bridge.example.test/feeds/all.json?cursor=p4';
+    const p5 = 'https://bridge.example.test/feeds/all.json?cursor=p5';
+
+    let handlers: Record<string, () => SafeFetchResponse> = {};
+
+    const source: VaultKnowledgeSource = {
+      id: 'zhihu-inc',
+      name: 'Zhihu Incremental',
+      kind: 'json_feed',
+      urlOrQuery: p1,
+      adminUrl: 'https://bridge.example.test/auth',
+      tier: 'vip',
+      authority: 'commentary',
+      maxItemsPerFetch: 20,
+      enabled: true,
+    };
+
+    activeApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesFeedScoutOptions: {
+          safeFetchImpl: async (url: string) => {
+            requestedUrls.push(url);
+            const h = handlers[url];
+            if (!h) throw new Error(`Unexpected URL ${url}`);
+            return h();
+          },
+        },
+      },
+    );
+
+    const vault = await createVault(activeApp, 'Incremental Resume Vault', {
+      enabled: true,
+      sources: [source],
+    });
+
+    // Seed baseline old items (901, 902) representing previously synced history.
+    await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        sourceId: 'zhihu-inc',
+        items: [makeFeedItem(901), makeFeedItem(902)],
+      },
+    });
+
+    // --- Case (a): Failed page (HTTP 500 on p2) ---
+    let failP2 = true;
+    handlers = {
+      [p1]: () =>
+        makeJsonResponse(p1, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p2,
+          items: [makeFeedItem(1), makeFeedItem(2)],
+        }),
+      [p2]: () =>
+        failP2
+          ? makeJsonResponse(p2, { error: 'upstream_500' }, { status: 500 })
+          : makeJsonResponse(p2, {
+              version: 'https://jsonfeed.org/version/1.1',
+              next_url: p3,
+              items: [makeFeedItem(3), makeFeedItem(4)],
+            }),
+      [p3]: () =>
+        makeJsonResponse(p3, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p4,
+          items: [makeFeedItem(5), makeFeedItem(6)],
+        }),
+      [p4]: () =>
+        makeJsonResponse(p4, {
+          version: 'https://jsonfeed.org/version/1.1',
+          items: [makeFeedItem(901), makeFeedItem(902)], // known history watermark
+        }),
+    };
+
+    const failRun1 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(failRun1.ok).toBe(false);
+    expect(failRun1.insertedCount).toBe(2); // p1 saved
+    expect(failRun1.cursor.incrementalPending).toBe(true);
+    expect(failRun1.cursor.incrementalNextUrl).toBe(p2);
+    expect(failRun1.nextUrl).toBe(p2);
+
+    // Recover p2 and re-run incremental -> MUST resume from p2 (NOT restart at p1 and stop early!).
+    failP2 = false;
+    requestedUrls.length = 0;
+    const failRun2 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(failRun2.ok).toBe(true);
+    expect(failRun2.insertedCount).toBe(4); // p2 (3,4) + p3 (5,6)
+    expect(failRun2.stoppedEarly).toBe(true); // stopped at p4 known watermark
+    expect(failRun2.cursor.incrementalPending).toBe(false);
+    expect(failRun2.cursor.incrementalNextUrl).toBeNull();
+    expect(requestedUrls).toEqual([p2, p3, p4]);
+
+    // --- Case (b): maxPages cap (2 pages per run across 4 pages of new items before known p5) ---
+    handlers = {
+      [p1]: () =>
+        makeJsonResponse(p1, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p2,
+          items: [makeFeedItem(11), makeFeedItem(12)],
+        }),
+      [p2]: () =>
+        makeJsonResponse(p2, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p3,
+          items: [makeFeedItem(13), makeFeedItem(14)],
+        }),
+      [p3]: () =>
+        makeJsonResponse(p3, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p4,
+          items: [makeFeedItem(15), makeFeedItem(16)],
+        }),
+      [p4]: () =>
+        makeJsonResponse(p4, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p5,
+          items: [makeFeedItem(17), makeFeedItem(18)],
+        }),
+      [p5]: () =>
+        makeJsonResponse(p5, {
+          version: 'https://jsonfeed.org/version/1.1',
+          items: [makeFeedItem(1), makeFeedItem(2)], // already known from Case (a)
+        }),
+    };
+
+    requestedUrls.length = 0;
+    const capRun1 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 2 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(capRun1.ok).toBe(true);
+    expect(capRun1.insertedCount).toBe(4);
+    expect(capRun1.cursor.incrementalPending).toBe(true);
+    expect(capRun1.cursor.incrementalNextUrl).toBe(p3);
+    expect(requestedUrls).toEqual([p1, p2]);
+
+    requestedUrls.length = 0;
+    const capRun2 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 2 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(capRun2.ok).toBe(true);
+    expect(capRun2.insertedCount).toBe(4);
+    expect(capRun2.cursor.incrementalPending).toBe(true);
+    expect(capRun2.cursor.incrementalNextUrl).toBe(p5);
+    expect(requestedUrls).toEqual([p3, p4]);
+
+    requestedUrls.length = 0;
+    const capRun3 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 2 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(capRun3.ok).toBe(true);
+    expect(capRun3.insertedCount).toBe(0);
+    expect(capRun3.stoppedEarly).toBe(true);
+    expect(capRun3.cursor.incrementalPending).toBe(false);
+    expect(capRun3.cursor.incrementalNextUrl).toBeNull();
+    expect(requestedUrls).toEqual([p5]);
+
+    // --- Case (c): Real auth_required pause (503 on p2) -> resume from p2 with zero gaps ---
+    let authBlockedP2 = true;
+    handlers = {
+      [p1]: () =>
+        makeJsonResponse(p1, {
+          version: 'https://jsonfeed.org/version/1.1',
+          next_url: p2,
+          items: [makeFeedItem(21), makeFeedItem(22)],
+        }),
+      [p2]: () =>
+        authBlockedP2
+          ? makeJsonResponse(
+              p2,
+              { error: 'auth_required', message: 'Cookie expired' },
+              { status: 503, headers: { 'x-bridge-auth-required': '1' } },
+            )
+          : makeJsonResponse(p2, {
+              version: 'https://jsonfeed.org/version/1.1',
+              next_url: p3,
+              items: [makeFeedItem(23), makeFeedItem(24)],
+            }),
+      [p3]: () =>
+        makeJsonResponse(p3, {
+          version: 'https://jsonfeed.org/version/1.1',
+          items: [makeFeedItem(11), makeFeedItem(12)], // known watermark
+        }),
+    };
+
+    requestedUrls.length = 0;
+    const authRun1 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(authRun1.ok).toBe(false);
+    expect(authRun1.authRequired).toBe(true);
+    expect(authRun1.adminUrl).toBe('https://bridge.example.test/auth');
+    expect(authRun1.insertedCount).toBe(2);
+    expect(authRun1.cursor.incrementalPending).toBe(true);
+    expect(authRun1.cursor.incrementalNextUrl).toBe(p2);
+
+    authBlockedP2 = false;
+    requestedUrls.length = 0;
+    const authRun2 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(authRun2.ok).toBe(true);
+    expect(authRun2.authRequired).toBe(false);
+    expect(authRun2.insertedCount).toBe(2);
+    expect(authRun2.cursor.incrementalPending).toBe(false);
+    expect(authRun2.cursor.incrementalNextUrl).toBeNull();
+    expect(requestedUrls).toEqual([p2, p3]);
+
+    // Also test real auth pause on HTTP 200 with authRequired: true and NO usable items.
+    handlers = {
+      [p1]: () =>
+        makeJsonResponse(
+          p1,
+          {
+            version: 'https://jsonfeed.org/version/1.1',
+            _bridge: { authRequired: true, authReason: 'No cached items, re-login required' },
+            items: [],
+          },
+          { status: 200, headers: { 'x-bridge-auth-required': '1' } },
+        ),
+    };
+    const emptyAuthRun = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(emptyAuthRun.ok).toBe(false);
+    expect(emptyAuthRun.authRequired).toBe(true);
+    expect(emptyAuthRun.cursor.incrementalPending).toBe(true);
+
+    // --- Case (d): HTTP 200 with usable cached items + X-Bridge-Auth-Required: 1 keeps following next_url! ---
+    // Also verify cross-origin next_url is ignored and never stored in note_import_cursors.
+    handlers = {
+      [p1]: () =>
+        makeJsonResponse(
+          p1,
+          {
+            version: 'https://jsonfeed.org/version/1.1',
+            next_url: p2,
+            _bridge: { authRequired: true, authReason: 'Cached data — upstream cookie expired' },
+            items: [makeFeedItem(31), makeFeedItem(32)],
+          },
+          { status: 200, headers: { 'x-bridge-auth-required': '1' } },
+        ),
+      [p2]: () =>
+        makeJsonResponse(
+          p2,
+          {
+            version: 'https://jsonfeed.org/version/1.1',
+            next_url: 'https://evil-cross-origin.example/page3',
+            items: [makeFeedItem(33), makeFeedItem(34)],
+          },
+          { status: 200, headers: { 'x-bridge-auth-required': '1' } },
+        ),
+    };
+
+    requestedUrls.length = 0;
+    const cachedAuthRun = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-inc', mode: 'incremental', maxPages: 5 },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(cachedAuthRun.ok).toBe(true);
+    expect(cachedAuthRun.authRequired).toBe(true);
+    expect(cachedAuthRun.adminUrl).toBe('https://bridge.example.test/auth');
+    expect(cachedAuthRun.pagesFetched).toBe(2);
+    expect(cachedAuthRun.insertedCount).toBe(4); // Both p1 and p2 cached pages ingested!
+    expect(cachedAuthRun.cursor.incrementalPending).toBe(false);
+    expect(cachedAuthRun.cursor.incrementalNextUrl).toBeNull();
+    expect(requestedUrls).toEqual([p1, p2]); // Followed p2, refused cross-origin page3!
+
+    // Verify zero gaps across all 4 scenarios: every expected item landed in SQLite!
+    const allExtIds = (
+      activeApp.db
+        .prepare('SELECT external_id FROM note_import_items WHERE vault_id = ?')
+        .all(vault.id) as Array<{ external_id: string }>
+    ).map((r) => r.external_id);
+    for (const num of [
+      1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24, 31, 32, 33, 34,
+    ]) {
+      expect(allExtIds, `missing item ${num}`).toContain(`inc-item-${num}`);
+    }
+  });
+
+  it('refuses approving deleted_upstream and purged skipped rows, supports restore + refill (needs_refetch), returns per-item updated/refused, and guards materializer against NULL raw_html', async () => {
+    const p1 = 'https://bridge.example.test/feeds/refill.json';
+    let feedBody: unknown = {
+      version: 'https://jsonfeed.org/version/1.1',
+      items: [
+        makeFeedItem(101),
+        makeFeedItem(102),
+        makeFeedItem(103, { _bridge: { deletedUpstream: true } }),
+        makeFeedItem(104),
+      ],
+    };
+
+    const source: VaultKnowledgeSource = {
+      id: 'zhihu-refill',
+      name: 'Zhihu Refill',
+      kind: 'json_feed',
+      urlOrQuery: p1,
+      tier: 'vip',
+      authority: 'commentary',
+      maxItemsPerFetch: 20,
+      enabled: true,
+    };
+
+    activeApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesFeedScoutOptions: {
+          safeFetchImpl: async (url: string) => makeJsonResponse(url, feedBody),
+        },
+      },
+    );
+
+    const vault = await createVault(activeApp, 'Purged Guard Vault', {
+      enabled: true,
+      sources: [source],
+    });
+
+    // Sync initial 4 items: 101/102/104 pending with raw_html; 103 deleted_upstream (raw_html = NULL).
+    const sync1 = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-refill', mode: 'incremental' },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(sync1.insertedCount).toBe(4);
+
+    const idByExt = new Map<string, string>(
+      (
+        activeApp.db
+          .prepare('SELECT id, external_id FROM note_import_items WHERE vault_id = ?')
+          .all(vault.id) as Array<{ id: string; external_id: string }>
+      ).map((r) => [r.external_id, r.id]),
+    );
+    const id101 = idByExt.get('inc-item-101')!;
+    const id102 = idByExt.get('inc-item-102')!;
+    const id103Deleted = idByExt.get('inc-item-103')!;
+    const id104 = idByExt.get('inc-item-104')!;
+
+    // Skip item 101 (purging raw_html) and mark item 104 imported.
+    const skipRes = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id101], status: 'skipped', chosenCategory: 'skip' },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(skipRes.updatedCount).toBe(1);
+    expect(skipRes.updated).toEqual([id101]);
+    expect(skipRes.refused).toEqual([]);
+    activeApp.context.notesImportTriage.markItemImported(vault.id, id104, 'raw/existing.md');
+
+    // Mixed approval batch:
+    // - id102 (pending with HTML) -> APPROVED
+    // - id101 (skipped, raw_html purged) -> REFUSED (`content_purged`)
+    // - id103Deleted (deleted_upstream) -> REFUSED (`deleted_upstream`)
+    // - id104 (imported) -> REFUSED (`already_imported`)
+    // - 'imp_missing' -> REFUSED (`not_found`)
+    const mixedApprove = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: {
+          ids: [id102, id101, id103Deleted, id104, 'imp_missing'],
+          status: 'approved',
+          chosenCategory: 'knowledge',
+        },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(mixedApprove.updatedCount).toBe(1);
+    expect(mixedApprove.updated).toEqual([id102]);
+    expect(mixedApprove.refused?.map((r) => ({ id: r.id, reason: r.reason }))).toEqual([
+      { id: id101, reason: 'content_purged' },
+      { id: id103Deleted, reason: 'deleted_upstream' },
+      { id: id104, reason: 'already_imported' },
+      { id: 'imp_missing', reason: 'not_found' },
+    ]);
+
+    // Attempting to restore deleted_upstream is refused (`deleted_upstream`), but dismissing it to `skipped` works.
+    const restoreDeleted = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id103Deleted], restore: true },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(restoreDeleted.updatedCount).toBe(0);
+    expect(restoreDeleted.refused?.[0]?.reason).toBe('deleted_upstream');
+
+    const skipDeleted = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id103Deleted], status: 'skipped' },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(skipDeleted.updatedCount).toBe(1);
+
+    // Restore purged skipped item 101 -> moves to `pending`, sets `needs_refetch = 1`, clears `'skip'` category.
+    const restore101 = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id101], restore: true },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(restore101.updatedCount).toBe(1);
+    expect(restore101.updated).toEqual([id101]);
+
+    const listRestored = (
+      await activeApp.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports?status=pending`,
+        headers: authHeaders(activeApp.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    const dto101 = listRestored.items.find((i) => i.id === id101)!;
+    expect(dto101.status).toBe('pending');
+    expect(dto101.hasRawHtml).toBe(false);
+    expect(dto101.needsRefetch).toBe(true);
+    expect(dto101.chosenCategory).toBeNull();
+
+    // Still cannot approve item 101 BEFORE raw_html is refilled!
+    const approveBeforeRefill = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id101], status: 'approved', chosenCategory: 'knowledge' },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(approveBeforeRefill.updatedCount).toBe(0);
+    expect(approveBeforeRefill.refused?.[0]?.reason).toBe('content_purged');
+
+    // Re-sync refills raw_html for restored item 101 instead of deduping it away!
+    feedBody = {
+      version: 'https://jsonfeed.org/version/1.1',
+      items: [
+        makeFeedItem(101, { content_html: '<p>Refilled FULL HTML for item 101!</p>' }),
+      ],
+    };
+    const refillSync = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-refill', mode: 'incremental' },
+      })
+    ).json<SyncVaultImportsResponse>();
+    expect(refillSync.ok).toBe(true);
+    expect(refillSync.refilledCount).toBe(1);
+    expect(refillSync.dedupedCount).toBe(0);
+
+    const row101Refilled = activeApp.db
+      .prepare('SELECT status, raw_html, needs_refetch FROM note_import_items WHERE id = ?')
+      .get(id101) as { status: string; raw_html: string | null; needs_refetch: number };
+    expect(row101Refilled).toEqual({
+      status: 'pending',
+      raw_html: '<p>Refilled FULL HTML for item 101!</p>',
+      needs_refetch: 0,
+    });
+
+    // Now approval of item 101 succeeds cleanly!
+    const approveAfterRefill = (
+      await activeApp.app.inject({
+        method: 'PATCH',
+        url: `/api/notes/vaults/${vault.id}/imports/batch`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { ids: [id101], status: 'approved', chosenCategory: 'knowledge' },
+      })
+    ).json<BatchUpdateVaultImportsResponse>();
+    expect(approveAfterRefill.updatedCount).toBe(1);
+    expect(approveAfterRefill.refused).toEqual([]);
+
+    // Also verify push refills a purged pending item!
+    await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/push`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        sourceId: 'zhihu-refill',
+        items: [makeFeedItem(205)],
+      },
+    });
+    const id205 = (
+      activeApp.db
+        .prepare("SELECT id FROM note_import_items WHERE vault_id = ? AND external_id = 'inc-item-205'")
+        .get(vault.id) as { id: string }
+    ).id;
+    await activeApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { ids: [id205], status: 'skipped' },
+    });
+    await activeApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/imports/batch`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { ids: [id205], status: 'pending' },
+    });
+    const refillPush = (
+      await activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/push`,
+        headers: authHeaders(activeApp.cookie),
+        payload: {
+          sourceId: 'zhihu-refill',
+          items: [makeFeedItem(205, { content_html: '<p>Push refilled HTML 205</p>' })],
+        },
+      })
+    ).json<PushVaultImportsResponse>();
+    expect(refillPush.refilledCount).toBe(1);
+    expect(refillPush.dedupedCount).toBe(0);
+
+    // --- Part (c): Materializer refuses/skips approved item whose raw_html is NULL ---
+    // Simulate a legacy/corrupted approved row (id102) whose raw_html is NULL while excerpt is non-empty.
+    activeApp.db
+      .prepare('UPDATE note_import_items SET raw_html = NULL WHERE id = ?')
+      .run(id102);
+
+    const matStartRes = await activeApp.app.inject({
+      method: 'POST',
+      url: `/api/notes/vaults/${vault.id}/imports/materialize`,
+      headers: authHeaders(activeApp.cookie),
+      payload: { itemIds: [id101, id102] },
+    });
+    expect(matStartRes.statusCode, matStartRes.body).toBe(202);
+    const matStart = matStartRes.json<MaterializeVaultImportsResponse>();
+
+    let jobStatus!: VaultImportJobProgressResponse;
+    await waitFor(async () => {
+      const poll = await activeApp!.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports/jobs/${matStart.jobId}`,
+        headers: authHeaders(activeApp!.cookie),
+      });
+      jobStatus = poll.json<VaultImportJobProgressResponse>();
+      return jobStatus.status === 'completed' || jobStatus.status === 'failed';
+    }, 5_000);
+
+    expect(jobStatus.status).toBe('completed');
+    expect(jobStatus.succeeded).toBe(1); // id101 landed cleanly!
+    expect(jobStatus.failed).toBe(1); // id102 refused with content_unavailable!
+    expect(jobStatus.landedPaths).toHaveLength(1);
+    expect(jobStatus.errors).toHaveLength(1);
+    expect(jobStatus.errors[0]!.itemId).toBe(id102);
+    expect(jobStatus.errors[0]!.message).toContain('content_unavailable');
+
+    // Verify id102 stayed `approved` (NOT `imported`) and no excerpt-only file was created for it!
+    const row102After = activeApp.db
+      .prepare('SELECT status, landed_path FROM note_import_items WHERE id = ?')
+      .get(id102) as { status: string; landed_path: string | null };
+    expect(row102After).toEqual({ status: 'approved', landed_path: null });
+    const rawFiles = fs.readdirSync(path.join(vault.path, 'raw'));
+    expect(rawFiles).toHaveLength(1);
+    const landedContent = fs.readFileSync(path.join(vault.path, jobStatus.landedPaths[0]!), 'utf8');
+    expect(landedContent).toContain('Refilled FULL HTML for item 101!');
+  });
+
+  it('resets backfill/incremental cursors on source URL edit, serializes concurrent syncs per (vault, source), and boot-repairs legacy PA-341 SQLite tables', async () => {
+    // 1. Legacy DB boot-repair test (pre-rework PA-341 tables missing new columns)
+    const legacyDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pa-legacy-imp-')));
+    tempDirs.push(legacyDir);
+    const legacyDbPath = path.join(legacyDir, 'legacy.db');
+    const rawDb = new Database(legacyDbPath);
+    rawDb.exec(`
+      CREATE TABLE IF NOT EXISTS doc_workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS note_import_items (
+        id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, source_id TEXT NOT NULL, external_id TEXT NOT NULL,
+        canonical_url TEXT NOT NULL DEFAULT '', collection_name TEXT NOT NULL DEFAULT '', item_type TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', voteup_count INTEGER, published_at TEXT,
+        excerpt TEXT NOT NULL DEFAULT '', raw_html TEXT, outbound_urls_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'pending', proposed_category TEXT, chosen_category TEXT, confidence REAL,
+        reason TEXT, landed_path TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS note_import_cursors (
+        vault_id TEXT NOT NULL, source_id TEXT NOT NULL, backfill_next_url TEXT,
+        backfill_completed INTEGER NOT NULL DEFAULT 0, last_sync_at INTEGER, last_sync_mode TEXT,
+        auth_required INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (vault_id, source_id)
+      );
+    `);
+    rawDb.close();
+
+    const repairedDb = openDatabase(legacyDbPath);
+    const itemCols = new Set(
+      (repairedDb.prepare('PRAGMA table_info(note_import_items)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const cursorCols = new Set(
+      (repairedDb.prepare('PRAGMA table_info(note_import_cursors)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    expect(itemCols.has('needs_refetch')).toBe(true);
+    expect(cursorCols.has('incremental_next_url')).toBe(true);
+    expect(cursorCols.has('incremental_pending')).toBe(true);
+    expect(cursorCols.has('source_url')).toBe(true);
+    repairedDb.close();
+
+    // 2. Concurrent sync mutex + source URL edit cursor reset
+    const p1 = 'https://bridge.example.test/feeds/all.json';
+    const p2 = 'https://bridge.example.test/feeds/all.json?page=2';
+    const p3 = 'https://bridge.example.test/feeds/all.json?page=3';
+    const fetchOrder: string[] = [];
+
+    const source: VaultKnowledgeSource = {
+      id: 'zhihu-mutex',
+      name: 'Zhihu Mutex',
+      kind: 'json_feed',
+      urlOrQuery: p1,
+      tier: 'vip',
+      authority: 'commentary',
+      maxItemsPerFetch: 20,
+      enabled: true,
+    };
+
+    activeApp = await createTestApp(
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        notesFeedScoutOptions: {
+          safeFetchImpl: async (url: string) => {
+            fetchOrder.push(url);
+            // Small async delay on p1 so two concurrent callers overlap if unlocked.
+            if (url === p1) {
+              await new Promise((r) => setTimeout(r, 40));
+              return makeJsonResponse(p1, {
+                version: 'https://jsonfeed.org/version/1.1',
+                next_url: p2,
+                items: [makeFeedItem(301)],
+              });
+            }
+            if (url === p2) {
+              return makeJsonResponse(p2, {
+                version: 'https://jsonfeed.org/version/1.1',
+                next_url: p3,
+                items: [makeFeedItem(302)],
+              });
+            }
+            return makeJsonResponse(url, {
+              version: 'https://jsonfeed.org/version/1.1',
+              items: [makeFeedItem(303)],
+            });
+          },
+        },
+      },
+    );
+
+    const vault = await createVault(activeApp, 'Mutex & URL Reset Vault', {
+      enabled: true,
+      sources: [source],
+    });
+
+    // Launch two concurrent backfill syncs (`maxPages: 1` each) for the same (vault, source).
+    const [resA, resB] = await Promise.all([
+      activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-mutex', mode: 'backfill', maxPages: 1 },
+      }),
+      activeApp.app.inject({
+        method: 'POST',
+        url: `/api/notes/vaults/${vault.id}/imports/sync`,
+        headers: authHeaders(activeApp.cookie),
+        payload: { sourceId: 'zhihu-mutex', mode: 'backfill', maxPages: 1 },
+      }),
+    ]);
+    expect(resA.statusCode).toBe(200);
+    expect(resB.statusCode).toBe(200);
+    // Strictly serialized: first fetched p1 (advancing cursor to p2), second fetched p2 (advancing to p3)!
+    expect(fetchOrder).toEqual([p1, p2]);
+    expect(resB.json<SyncVaultImportsResponse>().cursor.backfillNextUrl).toBe(p3);
+
+    // Also set an incremental cursor to verify BOTH backfill and incremental cursors reset on URL path change.
+    activeApp.db
+      .prepare(
+        `UPDATE note_import_cursors
+            SET incremental_next_url = ?, incremental_pending = 1
+          WHERE vault_id = ? AND source_id = ?`,
+      )
+      .run(p2, vault.id, 'zhihu-mutex');
+
+    const cfgBefore = (
+      await activeApp.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/config`,
+        headers: authHeaders(activeApp.cookie),
+      })
+    ).json<VaultConfigResponse>();
+
+    // Edit source URL path (`/feeds/all.json` -> `/feeds/ml.json`).
+    const patchRes = await activeApp.app.inject({
+      method: 'PATCH',
+      url: `/api/notes/vaults/${vault.id}/config`,
+      headers: authHeaders(activeApp.cookie),
+      payload: {
+        baseVersion: cfgBefore.version,
+        patch: {
+          knowledge: {
+            sources: [{ ...source, urlOrQuery: 'https://bridge.example.test/feeds/ml.json' }],
+          },
+        },
+      },
+    });
+    expect(patchRes.statusCode, patchRes.body).toBe(200);
+
+    const listAfterEdit = (
+      await activeApp.app.inject({
+        method: 'GET',
+        url: `/api/notes/vaults/${vault.id}/imports`,
+        headers: authHeaders(activeApp.cookie),
+      })
+    ).json<ListVaultImportsResponse>();
+    expect(listAfterEdit.cursors).toHaveLength(1);
+    expect(listAfterEdit.cursors[0]!.backfillNextUrl).toBeNull();
+    expect(listAfterEdit.cursors[0]!.backfillCompleted).toBe(false);
+    expect(listAfterEdit.cursors[0]!.incrementalNextUrl).toBeNull();
+    expect(listAfterEdit.cursors[0]!.incrementalPending).toBe(false);
   });
 });

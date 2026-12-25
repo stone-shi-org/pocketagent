@@ -926,6 +926,7 @@ export const NOTE_IMPORT_QUEUE_DDL = `
     confidence         REAL,
     reason             TEXT,
     landed_path        TEXT,
+    needs_refetch      INTEGER NOT NULL DEFAULT 0,
     created_at         INTEGER NOT NULL,
     updated_at         INTEGER NOT NULL,
     UNIQUE (vault_id, source_id, external_id),
@@ -953,15 +954,18 @@ export const NOTE_IMPORT_QUEUE_DDL = `
   END;
 
   CREATE TABLE IF NOT EXISTS note_import_cursors (
-    vault_id           TEXT NOT NULL,
-    source_id          TEXT NOT NULL,
-    backfill_next_url  TEXT,
-    backfill_completed INTEGER NOT NULL DEFAULT 0,
-    last_sync_at       INTEGER,
-    last_sync_mode     TEXT
+    vault_id             TEXT NOT NULL,
+    source_id            TEXT NOT NULL,
+    backfill_next_url    TEXT,
+    backfill_completed   INTEGER NOT NULL DEFAULT 0,
+    incremental_next_url TEXT,
+    incremental_pending  INTEGER NOT NULL DEFAULT 0,
+    source_url           TEXT,
+    last_sync_at         INTEGER,
+    last_sync_mode       TEXT
       CHECK (last_sync_mode IS NULL OR last_sync_mode IN ('incremental', 'backfill')),
-    auth_required      INTEGER NOT NULL DEFAULT 0,
-    last_error         TEXT,
+    auth_required        INTEGER NOT NULL DEFAULT 0,
+    last_error           TEXT,
     PRIMARY KEY (vault_id, source_id),
     FOREIGN KEY (vault_id) REFERENCES doc_workspaces (id) ON DELETE CASCADE
   );
@@ -3962,9 +3966,35 @@ export function openDatabase(databasePath: string): Db {
     );
   }
   // PA-341 (Knowledge Import, Phase 2), same positional-migration hazard:
-  // ensure `note_import_items`, its triggers, and `note_import_cursors` exist.
+  // ensure `note_import_items`, its triggers, `note_import_cursors`, and
+  // PA-341 rework columns (`needs_refetch`, `incremental_next_url`,
+  // `incremental_pending`, `source_url`) exist.
   // Deliberately NO pruning / TTL so skipped items remain deduplicated forever.
   db.exec(NOTE_IMPORT_QUEUE_DDL);
+  const noteImportItemColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_import_items)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (noteImportItemColumns.size > 0 && !noteImportItemColumns.has('needs_refetch')) {
+    db.exec('ALTER TABLE note_import_items ADD COLUMN needs_refetch INTEGER NOT NULL DEFAULT 0');
+  }
+  const noteImportCursorColumns = new Set(
+    (
+      db.prepare('PRAGMA table_info(note_import_cursors)').all() as { name: string }[]
+    ).map((column) => column.name),
+  );
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('incremental_next_url')) {
+    db.exec('ALTER TABLE note_import_cursors ADD COLUMN incremental_next_url TEXT');
+  }
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('incremental_pending')) {
+    db.exec(
+      'ALTER TABLE note_import_cursors ADD COLUMN incremental_pending INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (noteImportCursorColumns.size > 0 && !noteImportCursorColumns.has('source_url')) {
+    db.exec('ALTER TABLE note_import_cursors ADD COLUMN source_url TEXT');
+  }
   // PA-342 (Knowledge Import, Phase 3), same positional-migration hazard:
   // ensure derived `note_github_repo_cache` table exists.
   db.exec(NOTE_GITHUB_REPO_CACHE_DDL);
@@ -6772,6 +6802,7 @@ export interface NoteImportItemRow {
   confidence: number | null;
   reason: string | null;
   landed_path: string | null;
+  needs_refetch: number;
   created_at: number;
   updated_at: number;
 }
@@ -6781,6 +6812,9 @@ export interface NoteImportCursorRow {
   source_id: string;
   backfill_next_url: string | null;
   backfill_completed: number;
+  incremental_next_url: string | null;
+  incremental_pending: number;
+  source_url: string | null;
   last_sync_at: number | null;
   last_sync_mode: 'incremental' | 'backfill' | null;
   auth_required: number;

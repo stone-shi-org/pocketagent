@@ -34,7 +34,6 @@ import {
   canonicalizeClipUrl,
   convertHtmlFragmentToMarkdown,
   extractNonMathImageUrlsFromHtml,
-  normalizeExtractedText,
   slugifyClipTitle,
 } from './clipper.js';
 import type { NotesFeedSecretStore } from './feed-secrets.js';
@@ -96,6 +95,7 @@ export type ImportMaterializerErrorCode =
   | 'job_already_running'
   | 'job_not_found'
   | 'bad_request'
+  | 'content_unavailable'
   | 'forbidden';
 
 export class ImportMaterializerError extends Error {
@@ -324,7 +324,8 @@ export class NotesImportMaterializerService {
           `SELECT id, vault_id, source_id, external_id, canonical_url, collection_name,
                   item_type, title, author, voteup_count, published_at, excerpt,
                   raw_html, outbound_urls_json, status, proposed_category,
-                  chosen_category, confidence, reason, landed_path, created_at, updated_at
+                  chosen_category, confidence, reason, landed_path, needs_refetch,
+                  created_at, updated_at
              FROM note_import_items
             WHERE vault_id = ? AND status = 'approved' AND id IN (${placeholders})
             ORDER BY created_at ASC, id ASC`,
@@ -337,7 +338,8 @@ export class NotesImportMaterializerService {
         `SELECT id, vault_id, source_id, external_id, canonical_url, collection_name,
                 item_type, title, author, voteup_count, published_at, excerpt,
                 raw_html, outbound_urls_json, status, proposed_category,
-                chosen_category, confidence, reason, landed_path, created_at, updated_at
+                chosen_category, confidence, reason, landed_path, needs_refetch,
+                created_at, updated_at
            FROM note_import_items
           WHERE vault_id = ? AND status = 'approved'
           ORDER BY created_at ASC, id ASC`,
@@ -726,6 +728,16 @@ export class NotesImportMaterializerService {
     const { vaultId, item, categoryById, sourceById, signal } = params;
 
     // ---- Phase 1 (UNLOCKED): resolve config, download images, convert HTML->MD, enrich GitHub ----
+    // Never land an excerpt-only note when full HTML content is missing or purged:
+    // refuse early (leaving status='approved') so the user can restore and re-sync.
+    if (!item.raw_html || !item.raw_html.trim()) {
+      throw new ImportMaterializerError(
+        `content_unavailable: Item "${item.id}" has no raw HTML content (missing or purged); restore to pending and re-sync before materializing.`,
+        'content_unavailable',
+        422,
+      );
+    }
+
     const categoryId = item.chosen_category ?? item.proposed_category;
     if (!categoryId || categoryId === IMPORT_CATEGORY_SKIP) {
       throw new ImportMaterializerError(
@@ -825,19 +837,13 @@ export class NotesImportMaterializerService {
     }
 
     // HTML -> Markdown conversion runs strictly OUTSIDE vault locks.
-    let bodyMarkdown = '';
-    if (item.raw_html && item.raw_html.trim()) {
-      bodyMarkdown = convertHtmlFragmentToMarkdown(item.raw_html, linkBaseUrl, {
-        ...(imageReplacements.size > 0 ? { imageReplacements } : {}),
-      });
-    }
-    if (!bodyMarkdown && item.excerpt && item.excerpt.trim()) {
-      bodyMarkdown = normalizeExtractedText(item.excerpt);
-    }
-    if (!bodyMarkdown) {
+    const bodyMarkdown = convertHtmlFragmentToMarkdown(item.raw_html, linkBaseUrl, {
+      ...(imageReplacements.size > 0 ? { imageReplacements } : {}),
+    });
+    if (!bodyMarkdown.trim()) {
       throw new ImportMaterializerError(
-        `Item "${item.id}" has no extractable HTML or excerpt content.`,
-        'bad_request',
+        `content_unavailable: Item "${item.id}" produced empty Markdown from raw HTML.`,
+        'content_unavailable',
         422,
       );
     }

@@ -35,6 +35,7 @@ import {
   type VaultFolderIconValue,
   type VaultHolidaysConfig,
   type VaultKnowledgeConfig,
+  type VaultKnowledgeSource,
   type VaultPinnedDashboard,
 } from '@pocketagent/protocol';
 import {
@@ -541,6 +542,9 @@ export class NotesVaultConfigService {
   private feedSecrets: NotesFeedSecretStore | null = null;
   private readonly lastFingerprintByVault = new Map<string, string>();
   private readonly writeLocks = new Map<string, Promise<unknown>>();
+  private readonly knowledgeSourcesListeners = new Set<
+    (vaultId: string, prevSources: VaultKnowledgeSource[], nextSources: VaultKnowledgeSource[]) => void
+  >();
   private readonly unsubscribeCheck: () => void;
   private readonly unsubscribeCreated: () => void;
   private readonly unsubscribeDeleted: () => void;
@@ -579,12 +583,31 @@ export class NotesVaultConfigService {
     this.feedSecrets = feedSecrets;
   }
 
+  /**
+   * PA-341 rework: Subscribes to `knowledge.sources` edits applied via
+   * `patchConfig` so downstream services (such as `NotesImportTriageService`)
+   * can reset pagination cursors immediately when a source URL changes.
+   */
+  onKnowledgeSourcesChanged(
+    listener: (
+      vaultId: string,
+      prevSources: VaultKnowledgeSource[],
+      nextSources: VaultKnowledgeSource[],
+    ) => void,
+  ): () => void {
+    this.knowledgeSourcesListeners.add(listener);
+    return () => {
+      this.knowledgeSourcesListeners.delete(listener);
+    };
+  }
+
   close(): void {
     this.unsubscribeCheck();
     this.unsubscribeCreated();
     this.unsubscribeDeleted();
     this.lastFingerprintByVault.clear();
     this.writeLocks.clear();
+    this.knowledgeSourcesListeners.clear();
   }
 
   private requireNotesVaultRealPath(vaultId: string): { vaultId: string; realRoot: string } {
@@ -1259,7 +1282,28 @@ export class NotesVaultConfigService {
         changedAt: Date.now(),
       });
 
-      return this.buildResponseFromRaw(vaultId, afterRaw).response;
+      const afterResponse = this.buildResponseFromRaw(vaultId, afterRaw).response;
+
+      if (
+        request.patch.knowledge &&
+        Object.prototype.hasOwnProperty.call(request.patch.knowledge, 'sources') &&
+        this.knowledgeSourcesListeners.size > 0
+      ) {
+        const prevSources = normalizeVaultKnowledgeConfig(current.config.knowledge).sources;
+        const nextSources = normalizeVaultKnowledgeConfig(afterResponse.config.knowledge).sources;
+        for (const listener of this.knowledgeSourcesListeners) {
+          try {
+            listener(vaultId, prevSources, nextSources);
+          } catch (err) {
+            this.logger?.warn(
+              { vaultId, err: err instanceof Error ? err.message : String(err) },
+              'knowledge sources change listener failed',
+            );
+          }
+        }
+      }
+
+      return afterResponse;
     }, { skipSyncLock: internalOpts?.skipSyncLock });
   }
 

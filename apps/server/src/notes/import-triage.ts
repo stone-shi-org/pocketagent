@@ -9,6 +9,8 @@ import {
   MAX_IMPORT_SYNC_PAGES,
   isUnsafeConfigKey,
   normalizeVaultKnowledgeConfig,
+  type BatchUpdateImportStatus,
+  type BatchUpdateVaultImportRefusal,
   type BatchUpdateVaultImportsRequest,
   type BatchUpdateVaultImportsResponse,
   type ListVaultImportsQuery,
@@ -57,13 +59,26 @@ import type { NotesVaultConfigService } from './vault-config.js';
  *   subsequent incremental or backfill syncs.
  * - `raw_html` is automatically nulled out whenever an item transitions to
  *   `'imported'` or `'skipped'` (both in service SQL and via SQLite triggers).
- * - Incremental sync stops immediately once a full page or consecutive
- *   watermark hits already-known `external_id` / `canonical_url` rows (or
- *   already-clipped `note_knowledge_meta.source_url`), and NEVER overwrites an
- *   in-progress backfill cursor.
- * - Backfill sync saves `backfill_next_url` page-by-page so upstream
- *   `auth_required` pauses or restarts never lose cursor state or already
- *   fetched items.
+ * - Incremental sync persists a dedicated resume cursor (`incremental_next_url`,
+ *   `incremental_pending`) whenever a run stops before reaching a known-item
+ *   watermark (page cap, fetch error, or real auth pause with no usable items)
+ *   so the next incremental run resumes from that exact cursor (strictly
+ *   same-origin) with zero skipped items, while preserving any in-progress
+ *   backfill cursor.
+ * - When an upstream bridge returns HTTP 200 with usable cached items alongside
+ *   an advisory auth-required signal (`X-Bridge-Auth-Required: 1` or
+ *   `_bridge.authRequired`), sync records `auth_required = 1` for UI visibility
+ *   while continuing to follow valid same-origin `next_url` pages; sync only
+ *   pauses on real `auth_required` responses with no usable items.
+ * - Concurrent syncs for the same `(vaultId, sourceId)` are serialized via an
+ *   in-process mutex so cursors can never be rewound.
+ * - Editing a source URL (origin or path change) resets its backfill and
+ *   incremental cursors immediately.
+ * - Purged items (`skipped` with `raw_html = NULL`, restored items awaiting
+ *   refetch, and `deleted_upstream` items) cannot be approved directly:
+ *   `deleted_upstream` is refused outright, and purged `skipped` items must be
+ *   restored to `pending` (`needs_refetch = 1`) and refilled by sync/backfill/
+ *   push before approval.
  * - NEVER writes vault files and NEVER logs item titles, URLs, excerpts, HTML,
  *   collection names, or search query text.
  */
@@ -136,6 +151,40 @@ function plainTextToSimpleHtml(text: string): string {
     .slice(0, MAX_FEED_FULL_HTML_CHARS);
 }
 
+function isSameOriginUrl(sourceUrl: string, candidateUrl: string): boolean {
+  try {
+    const a = new URL(sourceUrl.trim());
+    const b = new URL(candidateUrl.trim());
+    return (
+      (a.protocol === 'http:' || a.protocol === 'https:') &&
+      (b.protocol === 'http:' || b.protocol === 'https:') &&
+      a.origin === b.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalizes a source's `http(s)://` URL to `<origin><pathname>` (ignoring
+ * trailing slashes on non-root paths and query/hash) so editing a source's
+ * origin or path deterministically invalidates stale pagination cursors.
+ */
+export function normalizeSourceUrlOriginAndPath(
+  rawUrl: string | null | undefined,
+): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const normPath =
+      parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
+    return `${parsed.origin}${normPath}`;
+  } catch {
+    return null;
+  }
+}
+
 function isAsciiWs(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
 }
@@ -148,7 +197,10 @@ function isAttrNameBoundary(code: number): boolean {
  * Strictly O(N) linear scanner extracting `href` attribute values from HTML
  * without catastrophic regex backtracking.
  */
-export function extractHtmlHrefValuesLinear(html: string, maxLinks = MAX_OUTBOUND_URLS_PER_ITEM * 2): string[] {
+export function extractHtmlHrefValuesLinear(
+  html: string,
+  maxLinks = MAX_OUTBOUND_URLS_PER_ITEM * 2,
+): string[] {
   if (!html) return [];
   const src = html.length > MAX_HTML_LINK_SCAN_CHARS ? html.slice(0, MAX_HTML_LINK_SCAN_CHARS) : html;
   const lower = src.toLowerCase();
@@ -397,6 +449,7 @@ function mapImportRowToDto(row: NoteImportItemRow): VaultImportItem {
     reason: row.reason,
     landedPath: row.landed_path,
     hasRawHtml: row.raw_html !== null && row.raw_html.length > 0,
+    needsRefetch: row.needs_refetch === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -411,6 +464,8 @@ function mapCursorRowToDto(
     sourceId: row.source_id,
     backfillNextUrl: row.backfill_next_url,
     backfillCompleted: row.backfill_completed === 1,
+    incrementalNextUrl: row.incremental_next_url,
+    incrementalPending: row.incremental_pending === 1,
     lastSyncAt: row.last_sync_at,
     lastSyncMode: row.last_sync_mode,
     authRequired: row.auth_required === 1,
@@ -472,18 +527,27 @@ function buildFilterWhereClauses(
   return { sql: clauses.join(' AND '), params };
 }
 
+interface ExistingDedupEntry {
+  id: string;
+  status: NoteImportItemStatusValue;
+  hasRawHtml: boolean;
+  needsRefetch: boolean;
+}
+
 interface DedupSets {
-  existingByExternalId: Map<string, { id: string; status: NoteImportItemStatusValue }>;
-  existingCanonicalUrls: Set<string>;
+  existingByExternalId: Map<string, ExistingDedupEntry>;
+  existingByCanonicalUrl: Map<string, ExistingDedupEntry>;
   clippedUrls: Set<string>;
 }
 
 interface IngestBatchStats {
   insertedCount: number;
+  refilledCount: number;
   autoSkippedCount: number;
   dedupedCount: number;
   knownCount: number;
   consecutiveKnown: number;
+  watermarkReached: boolean;
 }
 
 export class NotesImportTriageService {
@@ -494,6 +558,7 @@ export class NotesImportTriageService {
   private readonly logger?: NotesImportTriageServiceOptions['logger'];
   private readonly now: () => number;
   private readonly incrementalWatermark: number;
+  private readonly syncLocks = new Map<string, Promise<unknown>>();
 
   constructor(opts: NotesImportTriageServiceOptions) {
     this.db = opts.db;
@@ -506,6 +571,88 @@ export class NotesImportTriageService {
       1,
       opts.incrementalWatermark ?? DEFAULT_INCREMENTAL_CONSECUTIVE_WATERMARK,
     );
+  }
+
+  private async withSourceSyncLock<T>(
+    vaultId: string,
+    sourceId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = `${vaultId}\0${sourceId}`;
+    const prev = this.syncLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => gate);
+    this.syncLocks.set(key, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.syncLocks.get(key) === tail) {
+        this.syncLocks.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Resets backfill and incremental cursors for `(vaultId, sourceId)`.
+   * Called automatically when a source's URL origin or pathname changes.
+   */
+  resetCursorsForSource(
+    vaultId: string,
+    sourceId: string,
+    nextSourceUrl?: string | null,
+  ): void {
+    if (nextSourceUrl === undefined) {
+      this.db
+        .prepare('DELETE FROM note_import_cursors WHERE vault_id = ? AND source_id = ?')
+        .run(vaultId, sourceId);
+      return;
+    }
+    this.db
+      .prepare(
+        `UPDATE note_import_cursors
+            SET backfill_next_url = NULL,
+                backfill_completed = 0,
+                incremental_next_url = NULL,
+                incremental_pending = 0,
+                source_url = ?,
+                auth_required = 0,
+                last_error = NULL
+          WHERE vault_id = ? AND source_id = ?`,
+      )
+      .run(nextSourceUrl, vaultId, sourceId);
+  }
+
+  /**
+   * Compares previous and updated `knowledge.sources` arrays and clears
+   * backfill + incremental cursors for any source removed or whose URL origin
+   * or pathname changed.
+   */
+  resetCursorsForChangedSources(
+    vaultId: string,
+    prevSources: readonly VaultKnowledgeSource[],
+    nextSources: readonly VaultKnowledgeSource[],
+  ): void {
+    const nextById = new Map<string, VaultKnowledgeSource>();
+    for (const s of nextSources) {
+      nextById.set(s.id, s);
+    }
+    for (const prev of prevSources) {
+      const next = nextById.get(prev.id);
+      if (!next) {
+        this.resetCursorsForSource(vaultId, prev.id);
+        continue;
+      }
+      const prevIdentity = normalizeSourceUrlOriginAndPath(prev.urlOrQuery);
+      const nextIdentity = normalizeSourceUrlOriginAndPath(next.urlOrQuery);
+      if (prev.kind !== next.kind || prevIdentity !== nextIdentity) {
+        this.resetCursorsForSource(vaultId, prev.id, next.urlOrQuery);
+      }
+    }
   }
 
   private assertNotesVault(vaultId: string): void {
@@ -552,12 +699,14 @@ export class NotesImportTriageService {
   }
 
   private loadVaultDedupSets(vaultId: string, sourceId: string): DedupSets {
-    const existingByExternalId = new Map<string, { id: string; status: NoteImportItemStatusValue }>();
-    const existingCanonicalUrls = new Set<string>();
+    const existingByExternalId = new Map<string, ExistingDedupEntry>();
+    const existingByCanonicalUrl = new Map<string, ExistingDedupEntry>();
 
     const rows = this.db
       .prepare(
-        `SELECT id, source_id, external_id, canonical_url, status
+        `SELECT id, source_id, external_id, canonical_url, status,
+                CASE WHEN raw_html IS NOT NULL AND TRIM(raw_html) != '' THEN 1 ELSE 0 END AS has_raw_html,
+                needs_refetch
            FROM note_import_items
           WHERE vault_id = ?`,
       )
@@ -567,32 +716,40 @@ export class NotesImportTriageService {
       external_id: string;
       canonical_url: string;
       status: NoteImportItemStatusValue;
+      has_raw_html: number;
+      needs_refetch: number;
     }>;
 
     for (const row of rows) {
+      const entry: ExistingDedupEntry = {
+        id: row.id,
+        status: row.status,
+        hasRawHtml: row.has_raw_html === 1,
+        needsRefetch: row.needs_refetch === 1,
+      };
       if (row.source_id === sourceId) {
-        existingByExternalId.set(row.external_id, { id: row.id, status: row.status });
+        existingByExternalId.set(row.external_id, entry);
       }
       if (row.canonical_url) {
         const canonical = tryCanonicalizeFeedUrl(row.canonical_url);
-        if (canonical) {
-          for (const key of buildUrlDedupKeys(canonical)) {
-            existingCanonicalUrls.add(key);
+        const keys = canonical ? buildUrlDedupKeys(canonical) : [row.canonical_url.trim()];
+        for (const key of keys) {
+          if (!existingByCanonicalUrl.has(key)) {
+            existingByCanonicalUrl.set(key, entry);
           }
-        } else {
-          existingCanonicalUrls.add(row.canonical_url.trim());
         }
       }
     }
 
     const clippedUrls = this.loadClippedSourceUrls(vaultId);
-    return { existingByExternalId, existingCanonicalUrls, clippedUrls };
+    return { existingByExternalId, existingByCanonicalUrl, clippedUrls };
   }
 
   private getCursorRow(vaultId: string, sourceId: string): NoteImportCursorRow | null {
     const row = this.db
       .prepare(
         `SELECT vault_id, source_id, backfill_next_url, backfill_completed,
+                incremental_next_url, incremental_pending, source_url,
                 last_sync_at, last_sync_mode, auth_required, last_error
            FROM note_import_cursors
           WHERE vault_id = ? AND source_id = ?
@@ -607,14 +764,19 @@ export class NotesImportTriageService {
       .prepare(
         `INSERT INTO note_import_cursors (
            vault_id, source_id, backfill_next_url, backfill_completed,
+           incremental_next_url, incremental_pending, source_url,
            last_sync_at, last_sync_mode, auth_required, last_error
          ) VALUES (
            @vault_id, @source_id, @backfill_next_url, @backfill_completed,
+           @incremental_next_url, @incremental_pending, @source_url,
            @last_sync_at, @last_sync_mode, @auth_required, @last_error
          )
          ON CONFLICT (vault_id, source_id) DO UPDATE SET
            backfill_next_url = excluded.backfill_next_url,
            backfill_completed = excluded.backfill_completed,
+           incremental_next_url = excluded.incremental_next_url,
+           incremental_pending = excluded.incremental_pending,
+           source_url = excluded.source_url,
            last_sync_at = excluded.last_sync_at,
            last_sync_mode = excluded.last_sync_mode,
            auth_required = excluded.auth_required,
@@ -640,29 +802,92 @@ export class NotesImportTriageService {
          id, vault_id, source_id, external_id, canonical_url, collection_name,
          item_type, title, author, voteup_count, published_at, excerpt,
          raw_html, outbound_urls_json, status, proposed_category,
-         chosen_category, confidence, reason, landed_path, created_at, updated_at
+         chosen_category, confidence, reason, landed_path, needs_refetch,
+         created_at, updated_at
        ) VALUES (
          @id, @vault_id, @source_id, @external_id, @canonical_url, @collection_name,
          @item_type, @title, @author, @voteup_count, @published_at, @excerpt,
          @raw_html, @outbound_urls_json, @status, @proposed_category,
-         @chosen_category, @confidence, @reason, @landed_path, @created_at, @updated_at
+         @chosen_category, @confidence, @reason, @landed_path, @needs_refetch,
+         @created_at, @updated_at
        )`,
     );
     const markDeletedUpstreamStmt = this.db.prepare(
       `UPDATE note_import_items
           SET status = 'deleted_upstream',
               raw_html = NULL,
+              needs_refetch = 0,
               updated_at = ?
         WHERE id = ? AND vault_id = ? AND status = 'pending'`,
+    );
+    const refillHtmlStmt = this.db.prepare(
+      `UPDATE note_import_items
+          SET raw_html = ?,
+              outbound_urls_json = ?,
+              excerpt = CASE WHEN ? != '' THEN ? ELSE excerpt END,
+              needs_refetch = 0,
+              updated_at = ?
+        WHERE id = ?
+          AND vault_id = ?
+          AND status IN ('pending', 'approved')
+          AND (raw_html IS NULL OR TRIM(raw_html) = '' OR needs_refetch = 1)`,
     );
 
     const runTx = this.db.transaction((): IngestBatchStats => {
       let insertedCount = 0;
+      let refilledCount = 0;
       let autoSkippedCount = 0;
       let dedupedCount = 0;
       let knownCount = 0;
       let consecutiveKnown = params.startingConsecutiveKnown;
+      let watermarkReached =
+        params.stopAtWatermark !== undefined && consecutiveKnown >= params.stopAtWatermark;
 
+      const tryRefillExisting = (
+        existing: ExistingDedupEntry,
+        item: FullContentFeedItem,
+        resolvedHtml: string | null,
+      ): boolean => {
+        if (item.bridge?.deletedUpstream === true) {
+          if (existing.status === 'pending') {
+            markDeletedUpstreamStmt.run(now, existing.id, params.vaultId);
+            existing.status = 'deleted_upstream';
+            existing.hasRawHtml = false;
+            existing.needsRefetch = false;
+          }
+          return false;
+        }
+        if (
+          (existing.status === 'pending' || existing.status === 'approved') &&
+          (!existing.hasRawHtml || existing.needsRefetch) &&
+          resolvedHtml !== null
+        ) {
+          const outboundUrls = extractOutboundUrlsFromItem(item);
+          const excerpt = item.summary.trim().slice(0, MAX_EXCERPT_CHARS);
+          const info = refillHtmlStmt.run(
+            resolvedHtml,
+            JSON.stringify(outboundUrls),
+            excerpt,
+            excerpt,
+            now,
+            existing.id,
+            params.vaultId,
+          );
+          if (info.changes > 0) {
+            existing.hasRawHtml = true;
+            existing.needsRefetch = false;
+            refilledCount++;
+            consecutiveKnown = 0;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // Always scan every item on the already-fetched page: hitting the
+      // consecutive-known watermark mid-page flags `watermarkReached = true`
+      // to stop fetching subsequent pages, while still ingesting any remaining
+      // unknown or refillable items already present on this page.
       for (const item of params.items) {
         const externalId = (item.id || item.itemKey).trim().slice(0, MAX_EXTERNAL_ID_CHARS);
         if (!externalId) continue;
@@ -670,11 +895,17 @@ export class NotesImportTriageService {
         const canonicalUrl = item.url.trim().slice(0, MAX_OUTBOUND_URL_CHARS);
         const urlDedupKeys = canonicalUrl ? buildUrlDedupKeys(canonicalUrl) : [];
 
+        const resolvedHtml =
+          item.rawHtml !== null && item.rawHtml.trim().length > 0
+            ? item.rawHtml
+            : item.contentText && item.contentText.trim().length > 0
+              ? plainTextToSimpleHtml(item.contentText) || null
+              : null;
+
         const existingExt = params.dedup.existingByExternalId.get(externalId);
         if (existingExt) {
-          if (item.bridge?.deletedUpstream === true && existingExt.status === 'pending') {
-            markDeletedUpstreamStmt.run(now, existingExt.id, params.vaultId);
-            existingExt.status = 'deleted_upstream';
+          if (tryRefillExisting(existingExt, item, resolvedHtml)) {
+            continue;
           }
           dedupedCount++;
           knownCount++;
@@ -683,15 +914,26 @@ export class NotesImportTriageService {
             params.stopAtWatermark !== undefined &&
             consecutiveKnown >= params.stopAtWatermark
           ) {
-            break;
+            watermarkReached = true;
           }
           continue;
         }
 
-        const isKnownUrl = urlDedupKeys.some(
-          (key) => params.dedup.existingCanonicalUrls.has(key) || params.dedup.clippedUrls.has(key),
-        );
-        if (isKnownUrl) {
+        let matchedExistingByUrl: ExistingDedupEntry | undefined;
+        let isClippedUrl = false;
+        for (const key of urlDedupKeys) {
+          if (!matchedExistingByUrl) {
+            matchedExistingByUrl = params.dedup.existingByCanonicalUrl.get(key);
+          }
+          if (params.dedup.clippedUrls.has(key)) {
+            isClippedUrl = true;
+          }
+        }
+
+        if (matchedExistingByUrl) {
+          if (tryRefillExisting(matchedExistingByUrl, item, resolvedHtml)) {
+            continue;
+          }
           dedupedCount++;
           knownCount++;
           consecutiveKnown++;
@@ -699,7 +941,20 @@ export class NotesImportTriageService {
             params.stopAtWatermark !== undefined &&
             consecutiveKnown >= params.stopAtWatermark
           ) {
-            break;
+            watermarkReached = true;
+          }
+          continue;
+        }
+
+        if (isClippedUrl) {
+          dedupedCount++;
+          knownCount++;
+          consecutiveKnown++;
+          if (
+            params.stopAtWatermark !== undefined &&
+            consecutiveKnown >= params.stopAtWatermark
+          ) {
+            watermarkReached = true;
           }
           continue;
         }
@@ -713,13 +968,6 @@ export class NotesImportTriageService {
         const author = item.authors.join(', ').trim().slice(0, MAX_AUTHOR_CHARS);
         const excerpt = item.summary.trim().slice(0, MAX_EXCERPT_CHARS);
         const outboundUrls = extractOutboundUrlsFromItem(item);
-
-        const resolvedHtml =
-          item.rawHtml !== null
-            ? item.rawHtml
-            : item.contentText
-              ? plainTextToSimpleHtml(item.contentText) || null
-              : null;
 
         let status: NoteImportItemStatusValue = 'pending';
         let proposedCategory: string | null = null;
@@ -772,15 +1020,24 @@ export class NotesImportTriageService {
           confidence: null,
           reason,
           landed_path: null,
+          needs_refetch: 0,
           created_at: now,
           updated_at: now,
         });
 
         if (info.changes > 0) {
           insertedCount++;
-          params.dedup.existingByExternalId.set(externalId, { id, status });
+          const newEntry: ExistingDedupEntry = {
+            id,
+            status,
+            hasRawHtml: storedRawHtml !== null && storedRawHtml.trim().length > 0,
+            needsRefetch: false,
+          };
+          params.dedup.existingByExternalId.set(externalId, newEntry);
           for (const key of urlDedupKeys) {
-            params.dedup.existingCanonicalUrls.add(key);
+            if (!params.dedup.existingByCanonicalUrl.has(key)) {
+              params.dedup.existingByCanonicalUrl.set(key, newEntry);
+            }
           }
         } else {
           dedupedCount++;
@@ -789,10 +1046,12 @@ export class NotesImportTriageService {
 
       return {
         insertedCount,
+        refilledCount,
         autoSkippedCount,
         dedupedCount,
         knownCount,
         consecutiveKnown,
+        watermarkReached,
       };
     });
 
@@ -802,8 +1061,19 @@ export class NotesImportTriageService {
   /**
    * Syncs items from a configured `json_feed` or `rss` source into the durable
    * SQLite triage queue (`note_import_items`) and updates `note_import_cursors`.
+   * Serialized per `(vaultId, sourceId)` so concurrent sync calls never rewind
+   * backfill or incremental cursors.
    */
   async syncSource(
+    vaultId: string,
+    req: SyncVaultImportsRequest,
+  ): Promise<SyncVaultImportsResponse> {
+    return this.withSourceSyncLock(vaultId, req.sourceId, () =>
+      this.syncSourceUnlocked(vaultId, req),
+    );
+  }
+
+  private async syncSourceUnlocked(
     vaultId: string,
     req: SyncVaultImportsRequest,
   ): Promise<SyncVaultImportsResponse> {
@@ -840,7 +1110,20 @@ export class NotesImportTriageService {
       validCategoryIdsByLower.set(cat.id.toLowerCase(), cat.id);
     }
 
-    const existingCursor = this.getCursorRow(vaultId, source.id);
+    const rawExistingCursor = this.getCursorRow(vaultId, source.id);
+    const prevIdentity = normalizeSourceUrlOriginAndPath(rawExistingCursor?.source_url);
+    const currentIdentity = normalizeSourceUrlOriginAndPath(source.urlOrQuery);
+    const sourceUrlChanged =
+      rawExistingCursor !== null &&
+      prevIdentity !== null &&
+      currentIdentity !== null &&
+      prevIdentity !== currentIdentity;
+
+    if (sourceUrlChanged) {
+      this.resetCursorsForSource(vaultId, source.id, source.urlOrQuery);
+    }
+
+    const existingCursor = sourceUrlChanged ? this.getCursorRow(vaultId, source.id) : rawExistingCursor;
 
     if (
       mode === 'backfill' &&
@@ -856,6 +1139,7 @@ export class NotesImportTriageService {
         pagesFetched: 0,
         itemsSeen: 0,
         insertedCount: 0,
+        refilledCount: 0,
         autoSkippedCount: 0,
         dedupedCount: 0,
         stoppedEarly: false,
@@ -872,15 +1156,38 @@ export class NotesImportTriageService {
       mode === 'backfill' && req.resetCursor
         ? null
         : (existingCursor?.backfill_next_url ?? null);
+    if (currentBackfillNextUrl && !isSameOriginUrl(source.urlOrQuery, currentBackfillNextUrl)) {
+      currentBackfillNextUrl = null;
+    }
     let currentBackfillCompleted: number =
       mode === 'backfill' && req.resetCursor
         ? 0
         : (existingCursor?.backfill_completed ?? 0);
 
-    let nextPageUrl: string | undefined =
-      mode === 'backfill' && !req.resetCursor && existingCursor?.backfill_next_url
-        ? existingCursor.backfill_next_url
-        : undefined;
+    let currentIncrementalNextUrl: string | null =
+      mode === 'incremental' && req.resetCursor
+        ? null
+        : (existingCursor?.incremental_next_url ?? null);
+    if (
+      currentIncrementalNextUrl &&
+      !isSameOriginUrl(source.urlOrQuery, currentIncrementalNextUrl)
+    ) {
+      currentIncrementalNextUrl = null;
+    }
+    let currentIncrementalPending: number =
+      mode === 'incremental' && req.resetCursor
+        ? 0
+        : (existingCursor?.incremental_pending ?? 0);
+
+    let nextPageUrl: string | undefined;
+    if (mode === 'backfill') {
+      nextPageUrl = currentBackfillNextUrl ?? undefined;
+    } else {
+      nextPageUrl =
+        currentIncrementalPending === 1 && currentIncrementalNextUrl
+          ? currentIncrementalNextUrl
+          : undefined;
+    }
 
     const dedup = this.loadVaultDedupSets(vaultId, source.id);
     const visitedUrls = new Set<string>();
@@ -888,6 +1195,7 @@ export class NotesImportTriageService {
     let pagesFetched = 0;
     let itemsSeen = 0;
     let insertedCount = 0;
+    let refilledCount = 0;
     let autoSkippedCount = 0;
     let dedupedCount = 0;
     let consecutiveKnown = 0;
@@ -901,6 +1209,9 @@ export class NotesImportTriageService {
       source_id: source.id,
       backfill_next_url: currentBackfillNextUrl,
       backfill_completed: currentBackfillCompleted,
+      incremental_next_url: currentIncrementalNextUrl,
+      incremental_pending: currentIncrementalPending,
+      source_url: source.urlOrQuery,
       last_sync_at: null,
       last_sync_mode: null,
       auth_required: 0,
@@ -912,18 +1223,24 @@ export class NotesImportTriageService {
       if (visitedUrls.has(targetUrl)) {
         if (mode === 'backfill') {
           currentBackfillNextUrl = null;
-          currentBackfillCompleted = 1;
-          latestCursorRow = this.upsertCursorRow({
-            vault_id: vaultId,
-            source_id: source.id,
-            backfill_next_url: null,
-            backfill_completed: 1,
-            last_sync_at: this.now(),
-            last_sync_mode: mode,
-            auth_required: 0,
-            last_error: null,
-          });
+          currentBackfillCompleted = authRequired ? 0 : 1;
+        } else {
+          currentIncrementalNextUrl = null;
+          currentIncrementalPending = 0;
         }
+        latestCursorRow = this.upsertCursorRow({
+          vault_id: vaultId,
+          source_id: source.id,
+          backfill_next_url: currentBackfillNextUrl,
+          backfill_completed: currentBackfillCompleted,
+          incremental_next_url: currentIncrementalNextUrl,
+          incremental_pending: currentIncrementalPending,
+          source_url: source.urlOrQuery,
+          last_sync_at: this.now(),
+          last_sync_mode: mode,
+          auth_required: authRequired ? 1 : 0,
+          last_error: lastError,
+        });
         break;
       }
       visitedUrls.add(targetUrl);
@@ -934,23 +1251,73 @@ export class NotesImportTriageService {
         nextPageUrl !== undefined ? { pageUrl: nextPageUrl } : {},
       );
 
+      // Branch A: Fetch error or HTTP 401/503 auth failure -> preserve exact resume point.
       if (!page.ok) {
         ok = false;
-        authRequired = page.authRequired;
+        authRequired = authRequired || page.authRequired;
         lastError = (page.error ?? page.authReason ?? 'Feed sync failed.').slice(0, MAX_ERROR_CHARS);
-        // Preserve `currentBackfillNextUrl` and `currentBackfillCompleted` so
-        // auth pauses or transient failures resume cleanly from the failed page.
+        if (mode === 'incremental') {
+          // Keep resume point at the failed page (or null for page 1) so the next
+          // incremental run picks up right where this run was interrupted.
+          currentIncrementalNextUrl = nextPageUrl ?? null;
+          currentIncrementalPending = 1;
+        }
         latestCursorRow = this.upsertCursorRow({
           vault_id: vaultId,
           source_id: source.id,
           backfill_next_url: currentBackfillNextUrl,
           backfill_completed: currentBackfillCompleted,
+          incremental_next_url: currentIncrementalNextUrl,
+          incremental_pending: currentIncrementalPending,
+          source_url: source.urlOrQuery,
           last_sync_at: this.now(),
           last_sync_mode: mode,
-          auth_required: page.authRequired ? 1 : 0,
+          auth_required: authRequired ? 1 : 0,
           last_error: lastError,
         });
         break;
+      }
+
+      // Branch B: Real auth pause on HTTP 200 with NO usable items -> preserve resume point and stop.
+      if (page.authRequired && page.items.length === 0) {
+        ok = false;
+        authRequired = true;
+        lastError = (
+          page.authReason ??
+          page.error ??
+          'Upstream feed bridge requires re-authentication.'
+        ).slice(0, MAX_ERROR_CHARS);
+        if (mode === 'backfill') {
+          currentBackfillCompleted = 0;
+        } else {
+          currentIncrementalNextUrl = nextPageUrl ?? null;
+          currentIncrementalPending = 1;
+        }
+        latestCursorRow = this.upsertCursorRow({
+          vault_id: vaultId,
+          source_id: source.id,
+          backfill_next_url: currentBackfillNextUrl,
+          backfill_completed: currentBackfillCompleted,
+          incremental_next_url: currentIncrementalNextUrl,
+          incremental_pending: currentIncrementalPending,
+          source_url: source.urlOrQuery,
+          last_sync_at: this.now(),
+          last_sync_mode: mode,
+          auth_required: 1,
+          last_error: lastError,
+        });
+        break;
+      }
+
+      // Branch C: Usable page (including HTTP 200 cached pages with advisory authRequired).
+      // Record advisory authRequired for UI visibility without interrupting pagination.
+      if (page.authRequired) {
+        authRequired = true;
+        lastError = (
+          page.authReason ??
+          page.error ??
+          'Upstream feed bridge requires re-authentication.'
+        ).slice(0, MAX_ERROR_CHARS);
       }
 
       pagesFetched++;
@@ -968,76 +1335,81 @@ export class NotesImportTriageService {
       });
 
       insertedCount += batchStats.insertedCount;
+      refilledCount += batchStats.refilledCount;
       autoSkippedCount += batchStats.autoSkippedCount;
       dedupedCount += batchStats.dedupedCount;
       consecutiveKnown = batchStats.consecutiveKnown;
 
-      if (page.authRequired) {
-        ok = false;
-        authRequired = true;
-        lastError = (
-          page.authReason ??
-          page.error ??
-          'Upstream feed bridge requires re-authentication.'
-        ).slice(0, MAX_ERROR_CHARS);
-        if (mode === 'backfill') {
-          if (page.nextUrl && !visitedUrls.has(page.nextUrl)) {
-            currentBackfillNextUrl = page.nextUrl;
-          }
-          // Do not mark backfill completed while upstream requires re-login.
-          currentBackfillCompleted = 0;
-        }
-        latestCursorRow = this.upsertCursorRow({
-          vault_id: vaultId,
-          source_id: source.id,
-          backfill_next_url: currentBackfillNextUrl,
-          backfill_completed: currentBackfillCompleted,
-          last_sync_at: this.now(),
-          last_sync_mode: mode,
-          auth_required: 1,
-          last_error: lastError,
-        });
-        break;
-      }
-
+      // Enforce strictly same-origin next_url before persisting or following.
+      const nextIsSameOrigin =
+        page.nextUrl !== null && isSameOriginUrl(source.urlOrQuery, page.nextUrl);
       const nextIsCycle = page.nextUrl !== null && visitedUrls.has(page.nextUrl);
-      const validNextUrl = nextIsCycle ? null : page.nextUrl;
+      const validNextUrl = nextIsSameOrigin && !nextIsCycle ? page.nextUrl : null;
 
       if (mode === 'backfill') {
         currentBackfillNextUrl = validNextUrl;
-        currentBackfillCompleted = validNextUrl === null ? 1 : 0;
+        currentBackfillCompleted = validNextUrl === null && !authRequired ? 1 : 0;
         latestCursorRow = this.upsertCursorRow({
           vault_id: vaultId,
           source_id: source.id,
           backfill_next_url: currentBackfillNextUrl,
           backfill_completed: currentBackfillCompleted,
+          incremental_next_url: currentIncrementalNextUrl,
+          incremental_pending: currentIncrementalPending,
+          source_url: source.urlOrQuery,
           last_sync_at: this.now(),
           last_sync_mode: mode,
-          auth_required: 0,
-          last_error: null,
+          auth_required: authRequired ? 1 : 0,
+          last_error: lastError,
         });
         if (!validNextUrl) break;
         nextPageUrl = validNextUrl;
       } else {
         // Incremental mode strictly preserves any in-progress backfill cursor.
+        const fullPageAlreadyKnown =
+          page.items.length > 0 &&
+          batchStats.insertedCount === 0 &&
+          batchStats.refilledCount === 0;
+        const reachedKnownWatermark = fullPageAlreadyKnown || batchStats.watermarkReached;
+        const reachedEndOfFeed = page.items.length === 0 || validNextUrl === null;
+
+        if (reachedKnownWatermark || reachedEndOfFeed) {
+          currentIncrementalNextUrl = null;
+          currentIncrementalPending = 0;
+          stoppedEarly = reachedKnownWatermark;
+          latestCursorRow = this.upsertCursorRow({
+            vault_id: vaultId,
+            source_id: source.id,
+            backfill_next_url: currentBackfillNextUrl,
+            backfill_completed: currentBackfillCompleted,
+            incremental_next_url: null,
+            incremental_pending: 0,
+            source_url: source.urlOrQuery,
+            last_sync_at: this.now(),
+            last_sync_mode: mode,
+            auth_required: authRequired ? 1 : 0,
+            last_error: lastError,
+          });
+          break;
+        }
+
+        // Still discovering new items before reaching known watermark: persist the
+        // next page URL immediately so page cap, error, or auth pause resumes cleanly.
+        currentIncrementalNextUrl = validNextUrl;
+        currentIncrementalPending = 1;
         latestCursorRow = this.upsertCursorRow({
           vault_id: vaultId,
           source_id: source.id,
           backfill_next_url: currentBackfillNextUrl,
           backfill_completed: currentBackfillCompleted,
+          incremental_next_url: currentIncrementalNextUrl,
+          incremental_pending: 1,
+          source_url: source.urlOrQuery,
           last_sync_at: this.now(),
           last_sync_mode: mode,
-          auth_required: 0,
-          last_error: null,
+          auth_required: authRequired ? 1 : 0,
+          last_error: lastError,
         });
-
-        const fullPageAlreadyKnown = page.items.length > 0 && batchStats.insertedCount === 0;
-        const watermarkHit = consecutiveKnown >= this.incrementalWatermark;
-        if (page.items.length === 0 || fullPageAlreadyKnown || watermarkHit) {
-          stoppedEarly = fullPageAlreadyKnown || watermarkHit;
-          break;
-        }
-        if (!validNextUrl) break;
         nextPageUrl = validNextUrl;
       }
     }
@@ -1051,6 +1423,7 @@ export class NotesImportTriageService {
         pagesFetched,
         itemsSeen,
         insertedCount,
+        refilledCount,
         autoSkippedCount,
         dedupedCount,
         stoppedEarly,
@@ -1068,11 +1441,15 @@ export class NotesImportTriageService {
       pagesFetched,
       itemsSeen,
       insertedCount,
+      refilledCount,
       autoSkippedCount,
       dedupedCount,
       stoppedEarly,
       backfillCompleted: latestCursorRow.backfill_completed === 1,
-      nextUrl: latestCursorRow.backfill_next_url,
+      nextUrl:
+        mode === 'backfill'
+          ? latestCursorRow.backfill_next_url
+          : latestCursorRow.incremental_next_url,
       authRequired,
       adminUrl,
       error: lastError,
@@ -1115,7 +1492,11 @@ export class NotesImportTriageService {
     const configuredSource = knowledge.sources.find((s) => s.id === sourceId);
     const syntheticSource: VaultKnowledgeSource = configuredSource ?? {
       id: sourceId,
-      name: req.sourceName ?? (typeof feedDoc.title === 'string' && feedDoc.title.trim() ? feedDoc.title.trim().slice(0, 160) : sourceId),
+      name:
+        req.sourceName ??
+        (typeof feedDoc.title === 'string' && feedDoc.title.trim()
+          ? feedDoc.title.trim().slice(0, 160)
+          : sourceId),
       kind: 'json_feed',
       urlOrQuery: 'https://import-push.local/feed.json',
       tier: 'triage',
@@ -1159,6 +1540,7 @@ export class NotesImportTriageService {
         sourceId,
         receivedCount,
         insertedCount: stats.insertedCount,
+        refilledCount: stats.refilledCount,
         autoSkippedCount: stats.autoSkippedCount,
         dedupedCount: stats.dedupedCount,
         invalidCount,
@@ -1172,6 +1554,7 @@ export class NotesImportTriageService {
       sourceId,
       receivedCount,
       insertedCount: stats.insertedCount,
+      refilledCount: stats.refilledCount,
       autoSkippedCount: stats.autoSkippedCount,
       dedupedCount: stats.dedupedCount,
       invalidCount,
@@ -1202,9 +1585,9 @@ export class NotesImportTriageService {
       .prepare(
         `SELECT id, vault_id, source_id, external_id, canonical_url, collection_name,
                 item_type, title, author, voteup_count, published_at, excerpt,
-                CASE WHEN raw_html IS NOT NULL AND raw_html != '' THEN '1' ELSE NULL END AS raw_html,
+                CASE WHEN raw_html IS NOT NULL AND TRIM(raw_html) != '' THEN '1' ELSE NULL END AS raw_html,
                 outbound_urls_json, status, proposed_category, chosen_category,
-                confidence, reason, landed_path, created_at, updated_at
+                confidence, reason, landed_path, needs_refetch, created_at, updated_at
            FROM note_import_items
           WHERE ${where.sql}
           ORDER BY updated_at DESC, created_at DESC, id DESC
@@ -1274,6 +1657,7 @@ export class NotesImportTriageService {
     const cursorRows = this.db
       .prepare(
         `SELECT vault_id, source_id, backfill_next_url, backfill_completed,
+                incremental_next_url, incremental_pending, source_url,
                 last_sync_at, last_sync_mode, auth_required, last_error
            FROM note_import_cursors
           WHERE vault_id = ?
@@ -1298,9 +1682,20 @@ export class NotesImportTriageService {
   }
 
   /**
-   * Bulk-updates `status` (`pending` / `approved` / `skipped`) and/or
+   * Bulk-updates `status` (`pending` / `approved` / `skipped`), `restore`, and/or
    * `chosenCategory` by explicit item IDs or filtered selection.
-   * Automatically clears `raw_html` when transitioning to `'skipped'`.
+   *
+   * Safety & refusal rules:
+   * - `imported` items are terminal and always refused (`already_imported`).
+   * - `deleted_upstream` items cannot be approved or restored (`deleted_upstream`);
+   *   they may only be dismissed to `skipped`.
+   * - Items without `raw_html` (including purged `skipped` rows and restored
+   *   `pending` rows awaiting refetch) cannot be approved (`content_purged`).
+   * - Transitioning a purged `skipped` row to `pending` (or passing
+   *   `restore: true`) sets `needs_refetch = 1` so the next sync/backfill/push
+   *   refills `raw_html` rather than deduplicating it away.
+   * - Transitioning to `skipped` automatically nulls `raw_html` and clears
+   *   `needs_refetch`.
    */
   batchUpdateImports(
     vaultId: string,
@@ -1325,8 +1720,10 @@ export class NotesImportTriageService {
       );
     }
 
-    const effectiveStatus =
-      req.status ?? (req.chosenCategory === IMPORT_CATEGORY_SKIP ? 'skipped' : undefined);
+    const effectiveStatus: BatchUpdateImportStatus | undefined =
+      req.restore === true
+        ? 'pending'
+        : (req.status ?? (req.chosenCategory === IMPORT_CATEGORY_SKIP ? 'skipped' : undefined));
 
     if (req.chosenCategory === IMPORT_CATEGORY_SKIP && effectiveStatus === 'approved') {
       throw new ImportTriageError(
@@ -1336,49 +1733,204 @@ export class NotesImportTriageService {
       );
     }
 
-    const setClauses: string[] = ['updated_at = ?'];
-    const setParams: unknown[] = [this.now()];
+    interface CandidateRow {
+      id: string;
+      status: NoteImportItemStatusValue;
+      proposed_category: string | null;
+      chosen_category: string | null;
+      has_raw_html: number;
+    }
 
-    if (effectiveStatus !== undefined) {
-      setClauses.push('status = ?');
-      setParams.push(effectiveStatus);
-      if (effectiveStatus === 'skipped') {
-        setClauses.push('raw_html = NULL');
+    const now = this.now();
+    const updateRowStmt = this.db.prepare(
+      `UPDATE note_import_items
+          SET status = @status,
+              chosen_category = @chosen_category,
+              proposed_category = @proposed_category,
+              raw_html = CASE WHEN @clear_html = 1 THEN NULL ELSE raw_html END,
+              needs_refetch = @needs_refetch,
+              updated_at = @updated_at
+        WHERE vault_id = @vault_id AND id = @id`,
+    );
+
+    const runTx = this.db.transaction((): {
+      updated: string[];
+      refused: BatchUpdateVaultImportRefusal[];
+    } => {
+      const updated: string[] = [];
+      const refused: BatchUpdateVaultImportRefusal[] = [];
+      let candidates: Array<CandidateRow | { id: string; missing: true }>;
+
+      if (req.ids && req.ids.length > 0) {
+        const uniqueIds = Array.from(new Set(req.ids));
+        const placeholders = uniqueIds.map(() => '?').join(', ');
+        const fetched = this.db
+          .prepare(
+            `SELECT id, status, proposed_category, chosen_category,
+                    CASE WHEN raw_html IS NOT NULL AND TRIM(raw_html) != '' THEN 1 ELSE 0 END AS has_raw_html
+               FROM note_import_items
+              WHERE vault_id = ? AND id IN (${placeholders})`,
+          )
+          .all(vaultId, ...uniqueIds) as CandidateRow[];
+        const byId = new Map(fetched.map((r) => [r.id, r]));
+        candidates = uniqueIds.map((requestedId) => byId.get(requestedId) ?? { id: requestedId, missing: true });
+      } else {
+        const filter: VaultImportSelectionFilter = req.filter ?? {};
+        const built = buildFilterWhereClauses(vaultId, filter, {
+          excludeImportedWhenStatusOmitted: true,
+        });
+        candidates = this.db
+          .prepare(
+            `SELECT id, status, proposed_category, chosen_category,
+                    CASE WHEN raw_html IS NOT NULL AND TRIM(raw_html) != '' THEN 1 ELSE 0 END AS has_raw_html
+               FROM note_import_items
+              WHERE ${built.sql}
+              ORDER BY updated_at DESC, created_at DESC, id DESC`,
+          )
+          .all(...built.params) as CandidateRow[];
       }
-    }
-    if (req.chosenCategory !== undefined) {
-      setClauses.push('chosen_category = ?');
-      setParams.push(req.chosenCategory);
-    }
 
-    let whereSql: string;
-    let whereParams: unknown[];
+      for (const row of candidates) {
+        if ('missing' in row) {
+          refused.push({
+            id: row.id,
+            reason: 'not_found',
+            message: 'Import item not found in this vault.',
+          });
+          continue;
+        }
 
-    if (req.ids && req.ids.length > 0) {
-      const uniqueIds = Array.from(new Set(req.ids));
-      const placeholders = uniqueIds.map(() => '?').join(', ');
-      whereSql = `vault_id = ? AND status != 'imported' AND id IN (${placeholders})`;
-      whereParams = [vaultId, ...uniqueIds];
-    } else {
-      const filter: VaultImportSelectionFilter = req.filter ?? {};
-      const built = buildFilterWhereClauses(vaultId, filter, {
-        excludeImportedWhenStatusOmitted: true,
-      });
-      whereSql =
-        filter.status === 'imported'
-          ? `${built.sql} AND status != 'imported'`
-          : built.sql;
-      whereParams = built.params;
-    }
+        const hasRawHtml = row.has_raw_html === 1;
 
-    const info = this.db
-      .prepare(`UPDATE note_import_items SET ${setClauses.join(', ')} WHERE ${whereSql}`)
-      .run(...setParams, ...whereParams);
+        if (row.status === 'imported') {
+          refused.push({
+            id: row.id,
+            reason: 'already_imported',
+            message: 'Item has already been imported into the vault.',
+          });
+          continue;
+        }
+
+        if (row.status === 'deleted_upstream') {
+          if (effectiveStatus !== 'skipped') {
+            refused.push({
+              id: row.id,
+              reason: 'deleted_upstream',
+              message: 'Item was deleted upstream and cannot be approved or restored.',
+            });
+            continue;
+          }
+          const nextChosen =
+            req.chosenCategory !== undefined ? req.chosenCategory : row.chosen_category;
+          updateRowStmt.run({
+            vault_id: vaultId,
+            id: row.id,
+            status: 'skipped',
+            chosen_category: nextChosen,
+            proposed_category: row.proposed_category,
+            clear_html: 1,
+            needs_refetch: 0,
+            updated_at: now,
+          });
+          updated.push(row.id);
+          continue;
+        }
+
+        if (effectiveStatus === 'approved') {
+          if (!hasRawHtml) {
+            refused.push({
+              id: row.id,
+              reason: 'content_purged',
+              message:
+                'Full HTML content is unavailable or was purged; restore to pending and re-sync before approving.',
+            });
+            continue;
+          }
+          const nextChosen =
+            req.chosenCategory !== undefined ? req.chosenCategory : row.chosen_category;
+          updateRowStmt.run({
+            vault_id: vaultId,
+            id: row.id,
+            status: 'approved',
+            chosen_category: nextChosen,
+            proposed_category: row.proposed_category,
+            clear_html: 0,
+            needs_refetch: 0,
+            updated_at: now,
+          });
+          updated.push(row.id);
+          continue;
+        }
+
+        if (effectiveStatus === 'pending') {
+          const isRestore = row.status === 'skipped' || req.restore === true;
+          const nextProposed =
+            isRestore && row.proposed_category === IMPORT_CATEGORY_SKIP
+              ? null
+              : row.proposed_category;
+          const nextChosen =
+            req.chosenCategory !== undefined
+              ? req.chosenCategory
+              : isRestore && row.chosen_category === IMPORT_CATEGORY_SKIP
+                ? null
+                : row.chosen_category;
+          updateRowStmt.run({
+            vault_id: vaultId,
+            id: row.id,
+            status: 'pending',
+            chosen_category: nextChosen,
+            proposed_category: nextProposed,
+            clear_html: 0,
+            needs_refetch: hasRawHtml ? 0 : 1,
+            updated_at: now,
+          });
+          updated.push(row.id);
+          continue;
+        }
+
+        if (effectiveStatus === 'skipped') {
+          const nextChosen =
+            req.chosenCategory !== undefined ? req.chosenCategory : row.chosen_category;
+          updateRowStmt.run({
+            vault_id: vaultId,
+            id: row.id,
+            status: 'skipped',
+            chosen_category: nextChosen,
+            proposed_category: row.proposed_category,
+            clear_html: 1,
+            needs_refetch: 0,
+            updated_at: now,
+          });
+          updated.push(row.id);
+          continue;
+        }
+
+        // Category-only update (`effectiveStatus === undefined`) on pending/approved/skipped.
+        const nextChosen =
+          req.chosenCategory !== undefined ? req.chosenCategory : row.chosen_category;
+        updateRowStmt.run({
+          vault_id: vaultId,
+          id: row.id,
+          status: row.status,
+          chosen_category: nextChosen,
+          proposed_category: row.proposed_category,
+          clear_html: 0,
+          needs_refetch: row.status === 'pending' && !hasRawHtml ? 1 : 0,
+          updated_at: now,
+        });
+        updated.push(row.id);
+      }
+
+      return { updated, refused };
+    });
+
+    const outcome = runTx();
 
     this.logger?.info?.(
       {
         vaultId,
-        updatedCount: info.changes,
+        updatedCount: outcome.updated.length,
+        refusedCount: outcome.refused.length,
         targetStatus: effectiveStatus ?? null,
         hasChosenCategory: req.chosenCategory !== undefined,
         selectionKind: req.ids ? 'ids' : 'filter',
@@ -1389,13 +1941,16 @@ export class NotesImportTriageService {
     return {
       ok: true,
       vaultId,
-      updatedCount: info.changes,
+      updatedCount: outcome.updated.length,
+      updated: outcome.updated,
+      refused: outcome.refused,
     };
   }
 
   /**
    * Marks an item as `'imported'` with its landed vault-relative path and
-   * clears `raw_html` so SQLite retains only lightweight dedup metadata.
+   * clears `raw_html` and `needs_refetch` so SQLite retains only lightweight
+   * dedup metadata.
    */
   markItemImported(vaultId: string, itemId: string, landedPath: string): boolean {
     this.assertNotesVault(vaultId);
@@ -1405,6 +1960,7 @@ export class NotesImportTriageService {
             SET status = 'imported',
                 landed_path = ?,
                 raw_html = NULL,
+                needs_refetch = 0,
                 updated_at = ?
           WHERE vault_id = ? AND id = ?`,
       )
