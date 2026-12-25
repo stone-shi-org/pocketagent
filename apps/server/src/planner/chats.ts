@@ -6737,6 +6737,7 @@ export class PlannerChatService {
         if (this.reviewLoops?.isOrchestratorChat(chat.id)) {
           this.reviewLoops.onMcpToolCallResult(chat.id, {
             toolName: resolved.tool.name,
+            registryId: resolved.registryId,
             toolArgs: prepared.args,
             resultContent: outcome.content,
             isError: outcome.isError,
@@ -6745,6 +6746,7 @@ export class PlannerChatService {
         if (this.epicOrchestrations?.isOrchestratorChat(chat.id)) {
           this.epicOrchestrations.onMcpToolCallResult(chat.id, {
             toolName: resolved.tool.name,
+            registryId: resolved.registryId,
             toolArgs: prepared.args,
             resultContent: outcome.content,
             isError: outcome.isError,

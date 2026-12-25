@@ -96,6 +96,7 @@ import {
   hasImplementationApproval,
   hasJiraLabel,
   indicatesInReviewTransition,
+  isAuthorizedJiraMcpRegistry,
   isFailedReviewerOutcome,
   parseFailedReviewers,
   parseLabelsFromUpdateArgs,
@@ -1251,8 +1252,22 @@ export class EpicOrchestrationService {
 
     // Keep the server's observed epic label set and `review_enabled` flag
     // current with live human edits on Jira (skipped for `retry` / `test`
-    // triggers whose payloads carry stale labels).
+    // triggers whose payloads carry stale labels). Also clear a previously
+    // observed `In Review` flag if a human moved the epic back out of `In Review`.
     if (opts?.syncLabels !== false) {
+      const observedStatus = str(
+        asRecord(asRecord(asRecord(root['issue'])['fields'])['status'])['name'],
+      ).trim();
+      if (
+        observedStatus !== '' &&
+        !indicatesInReviewTransition(observedStatus) &&
+        liveEpic.jira_transitioned_in_review === 1
+      ) {
+        updateEpicOrchestration(this.db, liveEpic.id, {
+          jira_transitioned_in_review: 0,
+          updated_at: this.now(),
+        });
+      }
       const transition = this.applyObservedLabelsToLiveEpic(liveEpic, facts.labels);
       if (transition.kind === 'enabled') {
         const renderedReviewPrompt = renderEpicReferenceReviewPrompt({
@@ -2501,6 +2516,7 @@ export class EpicOrchestrationService {
     chatId: string,
     params: {
       toolName: string;
+      registryId?: string;
       toolArgs: Record<string, unknown>;
       resultContent: string;
       isError: boolean;
@@ -2508,7 +2524,7 @@ export class EpicOrchestrationService {
   ): void {
     if (params.isError) return;
     const epic = readEpicOrchestrationByChatId(this.db, chatId);
-    if (!epic) return;
+    if (!epic || !this.isOrchestrationLive(epic)) return;
 
     const toolLower = params.toolName.toLowerCase();
     const inner = asRecord(params.toolArgs['arguments']);
@@ -2516,7 +2532,21 @@ export class EpicOrchestrationService {
     const isEpicTarget = targetKey !== '' && targetKey === epic.epic_key.toUpperCase();
     const now = this.now();
 
-    if (toolLower === 'jira_add_comment') {
+    const authorizedJira = () => {
+      const hook = readWebhook(this.db, epic.webhook_id);
+      const cfg = hook ? parseEpicOrchestrationConfig(hook.epic_orchestration_json) : null;
+      const designatedRegistryId = cfg?.jiraMcpRegistryId?.trim() || null;
+      const workspaceId = this.deps.plannerChats.get(chatId)?.workspaceId;
+      return isAuthorizedJiraMcpRegistry(
+        this.deps.mcpRegistry,
+        workspaceId,
+        params.registryId,
+        designatedRegistryId,
+        toolLower,
+      );
+    };
+
+    if (toolLower === 'jira_add_comment' && authorizedJira()) {
       const createdId = extractCreatedCommentId(params.resultContent);
       if (createdId) {
         const ids = parseJsonStringArray(epic.bot_comment_ids_json);
@@ -2531,7 +2561,21 @@ export class EpicOrchestrationService {
       return;
     }
 
-    if (toolLower === 'jira_update_issue') {
+    if (toolLower === 'jira_get_issue' && isEpicTarget && authorizedJira()) {
+      const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
+      if (resultStatus !== '') {
+        const inReview = indicatesInReviewTransition(resultStatus) ? 1 : 0;
+        if (epic.jira_transitioned_in_review !== inReview) {
+          updateEpicOrchestration(this.db, epic.id, {
+            jira_transitioned_in_review: inReview,
+            updated_at: now,
+          });
+        }
+      }
+      return;
+    }
+
+    if (toolLower === 'jira_update_issue' && authorizedJira()) {
       const parsedLabels = parseLabelsFromUpdateArgs(inner);
       if (isEpicTarget) {
         const patch: Partial<EpicOrchestrationRow> = { updated_at: now };
@@ -2546,10 +2590,13 @@ export class EpicOrchestrationService {
         const transition = str(inner['transition']).trim();
         const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
         if (
-          transition &&
-          (indicatesInReviewTransition(transition) || indicatesInReviewTransition(resultStatus))
+          indicatesInReviewTransition(resultStatus) ||
+          (transition !== '' && indicatesInReviewTransition(transition))
         ) {
           patch.jira_transitioned_in_review = 1;
+          changed = true;
+        } else if ((resultStatus !== '' || transition !== '') && epic.jira_transitioned_in_review === 1) {
+          patch.jira_transitioned_in_review = 0;
           changed = true;
         }
         if (changed) {
@@ -2567,12 +2614,19 @@ export class EpicOrchestrationService {
       return;
     }
 
-    if (toolLower === 'jira_transition_issue' && isEpicTarget) {
+    if (toolLower === 'jira_transition_issue' && isEpicTarget && authorizedJira()) {
       const transitionArg = str(inner['transition_id']).trim();
       const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
       if (indicatesInReviewTransition(transitionArg) || indicatesInReviewTransition(resultStatus)) {
+        if (epic.jira_transitioned_in_review !== 1) {
+          updateEpicOrchestration(this.db, epic.id, {
+            jira_transitioned_in_review: 1,
+            updated_at: now,
+          });
+        }
+      } else if ((resultStatus !== '' || transitionArg !== '') && epic.jira_transitioned_in_review === 1) {
         updateEpicOrchestration(this.db, epic.id, {
-          jira_transitioned_in_review: 1,
+          jira_transitioned_in_review: 0,
           updated_at: now,
         });
       }

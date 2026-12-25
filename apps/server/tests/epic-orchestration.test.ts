@@ -341,9 +341,12 @@ async function startJiraTestMcpServer(opts?: {
 }): Promise<{
   url: string;
   calls: RecordedMcpCall[];
+  /** Optional status returned by `jira_get_issue`. */
+  issueStatuses: Record<string, string>;
   close: () => Promise<void>;
 }> {
   const calls: RecordedMcpCall[] = [];
+  const issueStatuses: Record<string, string> = {};
   const sessions = new Map<string, { server: McpServer; transport: StreamableHTTPServerTransport }>();
 
   const buildServer = (): McpServer => {
@@ -394,6 +397,34 @@ async function startJiraTestMcpServer(opts?: {
                 max_results: pageSize,
                 issues: page,
               }),
+            },
+          ],
+        };
+      },
+    );
+    server.registerTool(
+      'jira_get_issue',
+      {
+        description: 'Get a Jira issue.',
+        inputSchema: {
+          issue_key: z.string(),
+          fields: z.string().optional(),
+          comment_limit: z.number().optional(),
+        },
+        annotations: { readOnlyHint: true },
+      },
+      async (args) => {
+        calls.push({ tool: 'jira_get_issue', args });
+        const statusName = issueStatuses[args.issue_key];
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                statusName
+                  ? { key: args.issue_key, status: { name: statusName } }
+                  : { key: args.issue_key },
+              ),
             },
           ],
         };
@@ -529,6 +560,7 @@ async function startJiraTestMcpServer(opts?: {
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls,
+    issueStatuses,
     close: async () => {
       for (const s of sessions.values()) {
         await s.transport.close().catch(() => undefined);
@@ -5295,5 +5327,184 @@ describe('PA-200 epic orchestration end-to-end', () => {
     if (exhaustedCheck && !exhaustedCheck.ok) {
       expect(exhaustedCheck.error).toMatch(/all configured reviewers.*unavailable or rate-limited/i);
     }
+  });
+
+  it('accepts already-In Review epic status from jira_get_issue or labels-only jira_update_issue and clears it if status leaves In Review', async () => {
+    const done = { name: 'Done', category: 'Done', color: 'success' };
+    let step = 0;
+    const h = await setupHarness({
+      withMcp: true,
+      mcpSearchIssues: [
+        {
+          id: '13001',
+          key: 'PA-9961',
+          summary: 'Already done child',
+          status: done,
+          labels: [],
+          issuelinks: [],
+        },
+      ],
+      llmHandler: () => {
+        const getIssue = mcpQualifiedToolName(h.mcpRegistryId!, 'jira_get_issue');
+        const updateIssue = mcpQualifiedToolName(h.mcpRegistryId!, 'jira_update_issue');
+        switch (step++) {
+          case 0:
+            // Read epic PA-996 status (already In Review from an earlier run).
+            return toolCallReply(CALL_MCP_TOOL_NAME, {
+              tool: getIssue,
+              arguments: { issue_key: 'PA-996', fields: 'labels,status', comment_limit: 0 },
+            });
+          case 1:
+            // Remove agent-ready without calling jira_transition_issue or passing `transition`.
+            return toolCallReply(CALL_MCP_TOOL_NAME, {
+              tool: updateIssue,
+              arguments: {
+                issue_key: 'PA-996',
+                fields: JSON.stringify({ labels: ['ai-review', 'approve'] }),
+              },
+            });
+          default:
+            return textReply('PA-996 was already In Review; removed agent-ready.');
+        }
+      },
+    });
+    mcpServer!.issueStatuses['PA-996'] = 'In Review';
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-996', issueType: 'Epic', labels: ['agent-ready', 'approve', 'ai-review'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+    await waitFor(() => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded', 15_000);
+
+    expect(mcpServer!.calls.some((c) => c.tool === 'jira_transition_issue')).toBe(false);
+    expect(readEpicOrchestration(h.app.db, h.hookId, 'PA-996')?.jira_transitioned_in_review).toBe(1);
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.reason).toBeNull();
+    const events = await h.app.context.plannerChats.history(
+      readEpicOrchestration(h.app.db, h.hookId, 'PA-996')!.orchestrator_chat_id,
+    );
+    expect(events.some((e) => e.kind === 'notice' && e.text.includes('without completing Jira handoff'))).toBe(
+      false,
+    );
+
+    // Direct checks on PA-997: child target & decoy registry ignored; labels-only jira_update_issue
+    // with structured `issue.status.name` sets 1; non-In Review MCP/transition/live-human-webhook
+    // clears 1 back to 0 while stale replay (`syncLabels: false`) keeps 1.
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchestratorWsId,
+      title: 'Epic In-Review Guard',
+    });
+    const hook = readWebhook(h.app.db, h.hookId)!;
+    const epicConfig = JSON.parse(hook.epic_orchestration_json!);
+    h.app.context.epicOrchestrations.openOrResetOrchestration({
+      hook,
+      epicConfig,
+      epicKey: 'PA-997',
+      orchestratorChatId: chat.id,
+      worktreeCwd: h.app.projectDir,
+      branchName: 'epic/pa-997',
+      baseCommit: 'HEAD',
+      reviewEnabled: false,
+      defaultWorkerAgent: 'claude',
+      defaultWorkerModel: null,
+      deliveryId: 'epic-in-review-guard',
+      initialLabels: ['agent-ready', 'approve'],
+    });
+    const flag = () => readEpicOrchestration(h.app.db, h.hookId, 'PA-997')!.jira_transitioned_in_review;
+
+    // 1. Child ticket read returning In Review is ignored for the epic flag.
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-9971' } },
+      resultContent: JSON.stringify({ key: 'PA-9971', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
+
+    // 2. Unauthorized registry is ignored (even when targeting the epic).
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: 'decoy-registry-id',
+      toolArgs: { arguments: { issue_key: 'PA-997' } },
+      resultContent: JSON.stringify({ key: 'PA-997', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
+
+    // 3. Labels-only jira_update_issue (no `transition` arg) returning `issue.status.name: "In Review"` sets 1.
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_update_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-997', fields: JSON.stringify({ labels: ['approve'] }) } },
+      resultContent: JSON.stringify({
+        message: 'Issue updated successfully',
+        issue: { key: 'PA-997', status: { name: 'In Review' } },
+      }),
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+
+    // 4. Stale replay webhook (`syncLabels: false`) showing In Progress does NOT clear 1.
+    const inProgressPayload = JSON.parse(jiraPayload({ key: 'PA-997', issueType: 'Epic', labels: ['approve'] }));
+    const parsedInProgress = parseJiraEvent(inProgressPayload);
+    expect(parsedInProgress.ok).toBe(true);
+    const inProgressFacts = parsedInProgress.ok ? parsedInProgress.facts : (null as never);
+    h.app.context.epicOrchestrations.forwardHumanEventToLiveEpic(
+      h.hookId,
+      'PA-997',
+      inProgressFacts,
+      inProgressPayload,
+      { syncLabels: false },
+    );
+    expect(flag()).toBe(1);
+
+    // 5. Live human webhook (`syncLabels: true`) showing In Progress clears 1 back to 0.
+    h.app.context.epicOrchestrations.forwardHumanEventToLiveEpic(
+      h.hookId,
+      'PA-997',
+      inProgressFacts,
+      inProgressPayload,
+      { syncLabels: true },
+    );
+    expect(flag()).toBe(0);
+
+    // 6. jira_get_issue sets 1, then a non-In Review jira_transition_issue clears it back to 0.
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-997' } },
+      resultContent: JSON.stringify({ key: 'PA-997', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_transition_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-997', transition_id: '21' } },
+      resultContent: JSON.stringify({ ok: true, status: '21' }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
+
+    // 7. Labels-only jira_update_issue returning In Progress clears 1 back to 0.
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-997' } },
+      resultContent: JSON.stringify({ key: 'PA-997', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+    h.app.context.epicOrchestrations.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_update_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-997', fields: JSON.stringify({ labels: ['approve'] }) } },
+      resultContent: JSON.stringify({ issue: { key: 'PA-997', status: { name: 'In Progress' } } }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
   });
 });

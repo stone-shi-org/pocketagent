@@ -295,11 +295,11 @@ async function startJiraTestMcpServer(): Promise<{
   url: string;
   calls: RecordedMcpCall[];
   /** Labels `jira_get_issue` reports; unset makes it error (the server then fails closed). */
-  issue: { labels: string[] | null };
+  issue: { labels: string[] | null; status?: string | null };
   close: () => Promise<void>;
 }> {
   const calls: RecordedMcpCall[] = [];
-  const issue: { labels: string[] | null } = { labels: null };
+  const issue: { labels: string[] | null; status?: string | null } = { labels: null };
   const sessions = new Map<string, { server: McpServer; transport: StreamableHTTPServerTransport }>();
 
   const buildServer = (): McpServer => {
@@ -411,7 +411,13 @@ async function startJiraTestMcpServer(): Promise<{
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ result: JSON.stringify({ key: args.issue_key, labels: issue.labels }) }),
+              text: JSON.stringify({
+                result: JSON.stringify({
+                  key: args.issue_key,
+                  labels: issue.labels,
+                  ...(issue.status ? { status: { name: issue.status } } : {}),
+                }),
+              }),
             },
           ],
         };
@@ -4489,5 +4495,190 @@ describe('review-loop orchestration end-to-end (PA-198)', () => {
     if (allExhausted && !allExhausted.ok) {
       expect(allExhausted.error).toMatch(/all configured reviewers.*unavailable or rate-limited/i);
     }
+  });
+
+  it('tracks already-In Review status from jira_get_issue, labels-only jira_update_issue, and settlement read, while rejecting wrong issues/registries and clearing stale status', async () => {
+    // 1. Wrapped `{"result":"<json string>"}` responses unwrap while ignoring free-text description.
+    expect(
+      extractStatusNameFromMcpResult(
+        JSON.stringify({
+          result: JSON.stringify({
+            key: 'PA-303',
+            status: { name: 'In Review' },
+            description: 'Move to Done later',
+          }),
+        }),
+      ),
+    ).toBe('In Review');
+    expect(
+      extractStatusNameFromMcpResult(
+        JSON.stringify({
+          result: JSON.stringify({
+            key: 'PA-303',
+            description: 'Already In Review in prose only',
+            status: { name: 'In Progress' },
+          }),
+        }),
+      ),
+    ).toBe('In Progress');
+
+    // 2. End-to-end: when removeAgentReadyLabel reads a ticket that is already In Review,
+    //    both the label removal and In Review observation complete with no warning notice.
+    sdkDecisionForPrompt = () => ({ mode: 'complete', text: 'Done.' });
+    const h = await setupHarness({
+      registerMcp: true,
+      createOpenAiCustomProvider: true,
+      llmHandler: () => textReply('Finished without touching Jira MCP.'),
+    });
+    mcpServer!.issue.labels = ['ai-review', 'agent-ready', 'approve'];
+    mcpServer!.issue.status = 'In Review';
+
+    const d = await deliver(
+      h.app,
+      h.slug,
+      h.secret,
+      jiraPayload({ key: 'PA-303', labels: ['ai-review', 'agent-ready', 'approve'] }),
+    );
+    const deliveryId = d.json().deliveryId as string;
+    await waitFor(() => readWebhookDelivery(h.app.db, deliveryId)?.status === 'succeeded', 10_000);
+
+    expect(readReviewLoop(h.app.db, h.hookId, 'PA-303')?.jira_transitioned_in_review).toBe(1);
+    expect(readReviewLoop(h.app.db, h.hookId, 'PA-303')?.jira_removed_agent_ready).toBe(1);
+    expect(readWebhookDelivery(h.app.db, deliveryId)?.reason).toBeNull();
+    const getCall = mcpServer!.calls.find((c) => c.tool === 'jira_get_issue');
+    expect(getCall?.args.fields).toBe('labels,status');
+
+    // 3. Direct boundary checks on onMcpToolCallResult & forwardHumanEventToLiveLoop.
+    const chat = h.app.context.plannerChats.create({
+      workspaceId: h.orchWorkspaceId,
+      title: 'Review Loop In-Review Guard',
+    });
+    const now = Date.now();
+    upsertReviewLoop(h.app.db, {
+      id: crypto.randomUUID(),
+      webhook_id: h.hookId,
+      issue_key: 'PA-304',
+      orchestrator_chat_id: chat.id,
+      worktree_cwd: h.app.projectDir,
+      worker_session_id: null,
+      worker_agent_session_id: null,
+      worker_agent: 'claude',
+      worker_model: null,
+      reviewer_session_id: null,
+      reviewer_agent: null,
+      reviewer_model: null,
+      round: 0,
+      max_rounds: 2,
+      actions_used: 0,
+      max_actions: 6,
+      state: 'running',
+      last_reviewer_family: null,
+      last_review_verdict: null,
+      max_rounds_hit: 0,
+      workers_skip_permissions: 0,
+      reviewer_baseline_head: null,
+      reviewer_baseline_status: null,
+      reviewer_baseline_refs: null,
+      current_labels_json: JSON.stringify(['ai-review', 'agent-ready', 'approve']),
+      bot_comment_ids_json: JSON.stringify([]),
+      failed_reviewers_json: JSON.stringify([]),
+      jira_transitioned_in_review: 0,
+      jira_removed_agent_ready: 0,
+      delivery_id: null,
+      error: null,
+      created_at: now,
+      updated_at: now,
+      finished_at: null,
+    });
+    const flag = () => readReviewLoop(h.app.db, h.hookId, 'PA-304')!.jira_transitioned_in_review;
+
+    // Different issue key ignored.
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-999' } },
+      resultContent: JSON.stringify({ key: 'PA-999', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
+
+    // Unauthorized registry ignored.
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: 'decoy-registry-id',
+      toolArgs: { arguments: { issue_key: 'PA-304' } },
+      resultContent: JSON.stringify({ key: 'PA-304', status: { name: 'In Review' } }),
+      isError: false,
+    });
+    expect(flag()).toBe(0);
+
+    // Labels-only jira_update_issue (no `transition` arg) with structured `In Review` sets 1.
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_update_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: {
+        arguments: { issue_key: 'PA-304', fields: JSON.stringify({ labels: ['ai-review', 'approve'] }) },
+      },
+      resultContent: JSON.stringify({
+        message: 'Issue updated successfully',
+        issue: { key: 'PA-304', status: { name: 'In Review' } },
+      }),
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+
+    // Labels-only jira_update_issue without a status field preserves 1.
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_update_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: {
+        arguments: { issue_key: 'PA-304', fields: JSON.stringify({ labels: ['ai-review', 'approve'] }) },
+      },
+      resultContent: 'updated PA-304',
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+
+    // Stale replay (`syncLabels: false`) with In Progress keeps 1; live human webhook clears to 0.
+    const inProgressPayload = JSON.parse(jiraPayload({ key: 'PA-304', labels: ['ai-review', 'approve'] }));
+    const parsedInProgress = parseJiraEvent(inProgressPayload);
+    expect(parsedInProgress.ok).toBe(true);
+    const inProgressFacts = parsedInProgress.ok ? parsedInProgress.facts : (null as never);
+    h.app.context.reviewLoops.forwardHumanEventToLiveLoop(
+      h.hookId,
+      'PA-304',
+      inProgressFacts,
+      inProgressPayload,
+      { syncLabels: false },
+    );
+    expect(flag()).toBe(1);
+    h.app.context.reviewLoops.forwardHumanEventToLiveLoop(
+      h.hookId,
+      'PA-304',
+      inProgressFacts,
+      inProgressPayload,
+      { syncLabels: true },
+    );
+    expect(flag()).toBe(0);
+
+    // Wrapped jira_get_issue sets 1; non-In Review jira_transition_issue clears to 0.
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_get_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-304' } },
+      resultContent: JSON.stringify({
+        result: JSON.stringify({ key: 'PA-304', status: { name: 'In Review' } }),
+      }),
+      isError: false,
+    });
+    expect(flag()).toBe(1);
+    h.app.context.reviewLoops.onMcpToolCallResult(chat.id, {
+      toolName: 'jira_transition_issue',
+      registryId: h.mcpRegistryId!,
+      toolArgs: { arguments: { issue_key: 'PA-304', transition_id: '21' } },
+      resultContent: 'transitioned PA-304 -> 21',
+      isError: false,
+    });
+    expect(flag()).toBe(0);
   });
 });

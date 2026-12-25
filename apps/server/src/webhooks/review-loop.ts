@@ -713,17 +713,25 @@ export function extractStatusNameFromMcpResult(resultContent: string): string {
   const trimmed = resultContent.trim();
   if (!trimmed) return '';
   try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    let parsed: unknown = JSON.parse(trimmed);
+    for (let depth = 0; depth < 2 && typeof asRecord(parsed)['result'] === 'string'; depth++) {
+      try {
+        parsed = JSON.parse(asRecord(parsed)['result'] as string);
+      } catch {
+        break;
+      }
+    }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
-    const issue = asRecord(parsed['issue']);
+    const root = parsed as Record<string, unknown>;
+    const issue = asRecord(root['issue']);
     const issueFields = asRecord(issue['fields']);
-    const directFields = asRecord(parsed['fields']);
+    const directFields = asRecord(root['fields']);
     const candidates = [
       asRecord(issueFields['status'])['name'],
       asRecord(issue['status'])['name'],
       asRecord(directFields['status'])['name'],
-      asRecord(parsed['status'])['name'],
-      typeof parsed['status'] === 'string' ? parsed['status'] : undefined,
+      asRecord(root['status'])['name'],
+      typeof root['status'] === 'string' ? root['status'] : undefined,
       typeof issue['status'] === 'string' ? issue['status'] : undefined,
     ];
     for (const c of candidates) {
@@ -733,6 +741,42 @@ export function extractStatusNameFromMcpResult(resultContent: string): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * Verify that an MCP tool call result originated from the webhook's designated
+ * Jira MCP registry, or from the sole enabled registry advertising that tool or
+ * any allowlisted mutating Jira tool when no registry is pinned. Fails closed so
+ * an unrelated/read-only MCP server cannot spoof Jira status observations.
+ */
+export function isAuthorizedJiraMcpRegistry(
+  mcp:
+    | {
+        listEnabledTools: (
+          workspaceId: string | null,
+        ) => ReadonlyArray<{ registryId: string; qualifiedName: string }>;
+        resolveTool: (qualifiedName: string) => { tool: { name: string } } | null;
+      }
+    | undefined,
+  workspaceId: string | null | undefined,
+  registryId: string | undefined,
+  designatedRegistryId: string | null,
+  toolNameLower: string,
+): boolean {
+  if (!registryId) return false;
+  if (designatedRegistryId) return registryId === designatedRegistryId;
+  if (!mcp || workspaceId === undefined) return false;
+  const jiraRegistryIds = new Set<string>();
+  for (const entry of mcp.listEnabledTools(workspaceId)) {
+    const rawLower = mcp.resolveTool(entry.qualifiedName)?.tool.name.toLowerCase();
+    if (
+      rawLower &&
+      (rawLower === toolNameLower || ORCHESTRATOR_ALLOWED_JIRA_MUTATING_TOOLS.has(rawLower))
+    ) {
+      jiraRegistryIds.add(entry.registryId);
+    }
+  }
+  return jiraRegistryIds.size === 1 && jiraRegistryIds.has(registryId);
 }
 
 /**
@@ -1246,11 +1290,24 @@ export class ReviewLoopService {
 
     // Keep the server's observed label set current with live human edits on
     // Jira (skipped for `retry` / `test` triggers whose payloads carry stale labels).
+    // Also clear a previously observed `In Review` flag if a human moved the
+    // ticket back out of `In Review` mid-loop.
     if (opts?.syncLabels !== false) {
-      updateReviewLoop(this.db, liveLoop.id, {
+      const observedStatus = str(
+        asRecord(asRecord(asRecord(root['issue'])['fields'])['status'])['name'],
+      ).trim();
+      const patch: Partial<ReviewLoopRow> = {
         current_labels_json: JSON.stringify(facts.labels),
         updated_at: this.now(),
-      });
+      };
+      if (
+        observedStatus !== '' &&
+        !indicatesInReviewTransition(observedStatus) &&
+        liveLoop.jira_transitioned_in_review === 1
+      ) {
+        patch.jira_transitioned_in_review = 0;
+      }
+      updateReviewLoop(this.db, liveLoop.id, patch);
     }
 
     try {
@@ -1597,6 +1654,7 @@ export class ReviewLoopService {
     chatId: string,
     params: {
       toolName: string;
+      registryId?: string;
       toolArgs: Record<string, unknown>;
       resultContent: string;
       isError: boolean;
@@ -1604,13 +1662,29 @@ export class ReviewLoopService {
   ): void {
     if (params.isError) return;
     const loop = readReviewLoopByChatId(this.db, chatId);
-    if (!loop) return;
+    if (!loop || !this.isLoopLive(loop)) return;
 
     const toolLower = params.toolName.toLowerCase();
     const inner = asRecord(params.toolArgs['arguments']);
+    const targetKey = str(inner['issue_key']).trim().toUpperCase();
+    const isTarget = targetKey !== '' && targetKey === loop.issue_key.toUpperCase();
     const now = this.now();
 
-    if (toolLower === 'jira_add_comment') {
+    const authorizedJira = () => {
+      const hook = readWebhook(this.db, loop.webhook_id);
+      const cfg = hook ? parseReviewLoopConfig(hook.review_loop_json) : null;
+      const designatedRegistryId = cfg?.jiraMcpRegistryId?.trim() || null;
+      const workspaceId = this.deps.plannerChats.get(chatId)?.workspaceId;
+      return isAuthorizedJiraMcpRegistry(
+        this.deps.mcpRegistry,
+        workspaceId,
+        params.registryId,
+        designatedRegistryId,
+        toolLower,
+      );
+    };
+
+    if (toolLower === 'jira_add_comment' && isTarget && authorizedJira()) {
       const createdId = extractCreatedCommentId(params.resultContent);
       if (createdId) {
         const ids = parseJsonStringArray(loop.bot_comment_ids_json);
@@ -1625,7 +1699,21 @@ export class ReviewLoopService {
       return;
     }
 
-    if (toolLower === 'jira_update_issue') {
+    if (toolLower === 'jira_get_issue' && isTarget && authorizedJira()) {
+      const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
+      if (resultStatus !== '') {
+        const inReview = indicatesInReviewTransition(resultStatus) ? 1 : 0;
+        if (loop.jira_transitioned_in_review !== inReview) {
+          updateReviewLoop(this.db, loop.id, {
+            jira_transitioned_in_review: inReview,
+            updated_at: now,
+          });
+        }
+      }
+      return;
+    }
+
+    if (toolLower === 'jira_update_issue' && isTarget && authorizedJira()) {
       const patch: Partial<ReviewLoopRow> = { updated_at: now };
       let changed = false;
       const parsedLabels = parseLabelsFromUpdateArgs(inner);
@@ -1639,10 +1727,13 @@ export class ReviewLoopService {
       const transition = str(inner['transition']).trim();
       const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
       if (
-        transition &&
-        (indicatesInReviewTransition(transition) || indicatesInReviewTransition(resultStatus))
+        indicatesInReviewTransition(resultStatus) ||
+        (transition !== '' && indicatesInReviewTransition(transition))
       ) {
         patch.jira_transitioned_in_review = 1;
+        changed = true;
+      } else if ((resultStatus !== '' || transition !== '') && loop.jira_transitioned_in_review === 1) {
+        patch.jira_transitioned_in_review = 0;
         changed = true;
       }
       if (changed) {
@@ -1651,12 +1742,19 @@ export class ReviewLoopService {
       return;
     }
 
-    if (toolLower === 'jira_transition_issue') {
+    if (toolLower === 'jira_transition_issue' && isTarget && authorizedJira()) {
       const transitionArg = str(inner['transition_id']).trim();
       const resultStatus = extractStatusNameFromMcpResult(params.resultContent);
       if (indicatesInReviewTransition(transitionArg) || indicatesInReviewTransition(resultStatus)) {
+        if (loop.jira_transitioned_in_review !== 1) {
+          updateReviewLoop(this.db, loop.id, {
+            jira_transitioned_in_review: 1,
+            updated_at: now,
+          });
+        }
+      } else if ((resultStatus !== '' || transitionArg !== '') && loop.jira_transitioned_in_review === 1) {
         updateReviewLoop(this.db, loop.id, {
-          jira_transitioned_in_review: 1,
+          jira_transitioned_in_review: 0,
           updated_at: now,
         });
       }
@@ -2437,8 +2535,9 @@ export class ReviewLoopService {
         }
 
         if (jiraEnabled) {
+          const currentLoop = readReviewLoopByChatId(this.db, chatId) ?? loop;
           const missing: string[] = [];
-          if (loop.jira_transitioned_in_review !== 1) {
+          if (currentLoop.jira_transitioned_in_review !== 1) {
             missing.push(`${loop.issue_key} was not transitioned to In Review`);
           }
           if (needsLabelRemoval && !serverRemoved) {
@@ -2523,10 +2622,20 @@ export class ReviewLoopService {
 
     const got = await mcp.callTool(getTool, {
       issue_key: loop.issue_key,
-      fields: 'labels',
+      fields: 'labels,status',
       comment_limit: 0,
     });
     if (got.isError || !got.text) return false;
+    const liveStatus = extractStatusNameFromMcpResult(got.text);
+    if (liveStatus !== '') {
+      const inReview = indicatesInReviewTransition(liveStatus) ? 1 : 0;
+      if (loop.jira_transitioned_in_review !== inReview) {
+        updateReviewLoop(this.db, loop.id, {
+          jira_transitioned_in_review: inReview,
+          updated_at: this.now(),
+        });
+      }
+    }
     const labels = extractLabelsFromMcpIssueResult(got.text);
     if (labels === null) return false;
 

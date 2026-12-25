@@ -389,9 +389,10 @@ transitions as a signaling channel:
   `max_rounds_reached` vs `completed` state is derived durably from `max_rounds_hit` and
   `round >= max_rounds && last_review_verdict !== 'approved'`; when Jira MCP tools are enabled on the
   orchestrator workspace and the loop finishes without removing `agent-ready`, the server removes it
-  itself (`removeAgentReadyLabel`: reads the live labels with `jira_get_issue`, writes back all but
-  `agent-ready` with `jira_update_issue`, honours `jiraMcpRegistryId`, and fails closed if the registry
-  is ambiguous or the labels cannot be read, because `labels` replaces the whole list). The delivery
+  itself (`removeAgentReadyLabel`: reads the live labels and status with `jira_get_issue`, updates
+  `jira_transitioned_in_review` when the status is reported, writes back all but `agent-ready` with
+  `jira_update_issue`, honours `jiraMcpRegistryId`, and fails closed if the registry is ambiguous or
+  the labels cannot be read, because `labels` replaces the whole list). The delivery
   stays open meanwhile so the bot's own label change falls inside PA-197's echo window, and an `info`
   notice says the server did it, so the person can re-add the label for a fresh loop without removing it
   first. Whatever it could not complete (the `In Review` transition is still the model's) gets a visible
@@ -800,7 +801,12 @@ only ever cleared, never populated), and the queue now covers the burst it was m
   `planner_mailbox` before `evaluateJiraFilter` can drop label-removal events);
   `jira_transition_issue` allows only `{ issue_key, transition_id, comment? }` (refusing `fields`,
   `update_data`, and non-schema keys, and detecting `In Review` from `transition_id` or the JSON
-  result's structured `status` field rather than description text); `jira_add_comment` allows only
+  result's structured `status` field rather than description text); observing a structured `In Review`
+  status on the target issue from an authorized Jira MCP registry via `jira_get_issue` or a labels-only
+  `jira_update_issue` (e.g. on a re-run while the ticket is already `In Review`) also sets
+  `jira_transitioned_in_review = 1`, while observing a non-`In Review` status (via MCP result, a
+  non-`In Review` transition, or a live human Jira webhook) clears it back to `0` so an earlier read
+  cannot stay stale; `jira_add_comment` allows only
   `{ issue_key, body, visibility? }`; and `jira_edit_comment` allows only
   `{ issue_key, comment_id, body, visibility? }` for comment IDs authored by this orchestrator
   during the current loop (`review_loops.bot_comment_ids_json`, extracted strictly from top-level
