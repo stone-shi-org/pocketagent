@@ -112,28 +112,124 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
     }
 
     public var canSubmit: Bool {
-        guard profile != nil, !isSubmitting else { return false }
-        return canSubmit(hasVoiceMemo: false)
+        canSubmit(recordedMemo: nil, isRecordingVoiceMemo: false, isLocked: false)
     }
 
     public func canSubmit(hasVoiceMemo: Bool) -> Bool {
-        guard profile != nil, !isSubmitting else { return false }
-        let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasURL = resolvedURLString != nil
-        let hasFiles = !attachments.isEmpty || hasVoiceMemo
-        if destination.requiresVault && (selectedVaultID == nil || availableVaults.isEmpty) {
-            return false
-        }
-        switch destination {
-        case .notesClip:
-            return hasURL
-        case .dailyNote, .inboxNote, .pocketAgent:
-            return hasURL || !trimmedNote.isEmpty || hasFiles
+        let placeholderMemo: StagedVoiceMemo? = hasVoiceMemo
+            ? StagedVoiceMemo(
+                id: UUID(),
+                fileURL: URL(fileURLWithPath: "/dev/null"),
+                fileName: "voice-memo.m4a",
+                durationSeconds: 1,
+                byteCount: 1
+            )
+            : nil
+        return canSubmit(recordedMemo: placeholderMemo, isRecordingVoiceMemo: false, isLocked: false)
+    }
+
+    public func submissionValidation(
+        recordedMemo: StagedVoiceMemo?,
+        isRecordingVoiceMemo: Bool,
+        isLocked: Bool
+    ) -> CaptureSubmissionValidation {
+        let descriptors = makeStagedDescriptors(recordedMemo: recordedMemo)
+        let input = CaptureSubmissionInput(
+            destination: destination,
+            isLocked: isLocked,
+            hasServerProfile: profile != nil,
+            hasVault: selectedVaultID != nil && !availableVaults.isEmpty,
+            urlText: urlText,
+            noteText: noteText,
+            titleText: titleText,
+            isExistingChat: destination == .pocketAgent && !selectedChatID.isEmpty,
+            stagedAttachments: descriptors,
+            isRecordingVoiceMemo: isRecordingVoiceMemo
+        )
+        return CaptureDestinationPolicy.validate(input)
+    }
+
+    public func canSubmit(
+        recordedMemo: StagedVoiceMemo?,
+        isRecordingVoiceMemo: Bool,
+        isLocked: Bool
+    ) -> Bool {
+        guard !isSubmitting else { return false }
+        return submissionValidation(
+            recordedMemo: recordedMemo,
+            isRecordingVoiceMemo: isRecordingVoiceMemo,
+            isLocked: isLocked
+        ).isReady
+    }
+
+    /// Surfaces an inline destination compatibility or input warning whenever the user
+    /// has staged media or invalid input that blocks Save for the selected destination.
+    public func inlineBlockingHint(
+        recordedMemo: StagedVoiceMemo?,
+        isRecordingVoiceMemo: Bool,
+        isLocked: Bool
+    ) -> String? {
+        switch submissionValidation(
+            recordedMemo: recordedMemo,
+            isRecordingVoiceMemo: isRecordingVoiceMemo,
+            isLocked: isLocked
+        ) {
+        case .ready:
+            return nil
+        case .blocked(let blocker):
+            switch blocker {
+            case .attachmentsUnsupportedByDestination,
+                 .tooManyAttachments,
+                 .attachmentTooLarge,
+                 .invalidURLField:
+                return blocker.userMessage
+            case .locked, .noServerConfigured, .missingVault, .missingURLForClip, .emptyContent:
+                return nil
+            }
         }
     }
 
     public var remainingAttachmentSlots: Int {
-        max(0, SharePayloadExtractor.maxAttachments - attachments.count)
+        remainingAttachmentSlots(hasVoiceMemo: false)
+    }
+
+    public func remainingAttachmentSlots(hasVoiceMemo: Bool) -> Int {
+        CaptureDestinationPolicy.remainingAttachmentSlots(
+            stagedFileCount: attachments.count,
+            hasVoiceMemo: hasVoiceMemo,
+            destination: destination
+        )
+    }
+
+    /// Clears all staged in-memory attachments and composer input (used on Cancel / App Lock).
+    public func discardAllStagedContent() {
+        attachments.removeAll()
+        titleText = ""
+        urlText = ""
+        noteText = ""
+        errorMessage = nil
+    }
+
+    private func makeStagedDescriptors(recordedMemo: StagedVoiceMemo?) -> [StagedCaptureAttachmentDescriptor] {
+        var descriptors = attachments.map { item in
+            StagedCaptureAttachmentDescriptor(
+                id: item.id,
+                kind: .file,
+                fileName: item.payload.fileName,
+                byteCount: item.payload.data.count
+            )
+        }
+        if let memo = recordedMemo {
+            descriptors.append(
+                StagedCaptureAttachmentDescriptor(
+                    id: memo.id,
+                    kind: .voiceMemo,
+                    fileName: memo.fileName,
+                    byteCount: memo.byteCount
+                )
+            )
+        }
+        return descriptors
     }
 
     /// Populates hosts, vaults, and last destination synchronously from cached hints
@@ -278,39 +374,61 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
         isLocked: Bool
     ) async -> String? {
         guard !isLocked else {
-            errorMessage = "Unlock PocketAgent to capture."
+            errorMessage = CaptureSubmissionBlocker.locked.userMessage
             return nil
         }
         guard let profile else {
-            errorMessage = "Connect a PocketAgent server first."
+            errorMessage = CaptureSubmissionBlocker.noServerConfigured.userMessage
             return nil
         }
 
-        if voiceRecorder.isRecording {
+        // Only finalize an in-progress voice recording if the chosen destination can carry it;
+        // otherwise leave the recording intact and surface the destination policy blocker.
+        if voiceRecorder.isRecording && CaptureDestinationPolicy.supportsAttachments(destination) {
             voiceRecorder.stopRecording()
-        }
-
-        var allAttachments = attachments.map(\.payload)
-        if voiceRecorder.recordedMemo != nil {
-            do {
-                if let voicePayload = try voiceRecorder.loadAttachmentPayload() {
-                    if allAttachments.count >= SharePayloadExtractor.maxAttachments {
-                        errorMessage = "Remove an attachment to include the voice memo (max \(SharePayloadExtractor.maxAttachments))."
-                        return nil
-                    }
-                    allAttachments.append(voicePayload)
-                }
-            } catch {
-                errorMessage = error.localizedDescription
+            if voiceRecorder.recordedMemo == nil, let recError = voiceRecorder.errorMessage {
+                errorMessage = recError
                 return nil
             }
         }
 
-        guard canSubmit(hasVoiceMemo: voiceRecorder.recordedMemo != nil) else {
-            errorMessage = destination == .notesClip
-                ? "Enter a valid http:// or https:// URL to clip."
-                : "Add text, a URL, an attachment, or a voice memo."
+        let validation = submissionValidation(
+            recordedMemo: voiceRecorder.recordedMemo,
+            isRecordingVoiceMemo: voiceRecorder.isRecording,
+            isLocked: isLocked
+        )
+        let plan: CaptureCommitPlan
+        switch validation {
+        case .blocked(let blocker):
+            errorMessage = blocker.userMessage
             return nil
+        case .ready(let validPlan):
+            plan = validPlan
+        }
+
+        // Assemble ONLY the exact staged items listed in `plan` (never drop or silently ignore media).
+        var payloadsToSend: [CaptureAttachmentPayload] = []
+        if CaptureDestinationPolicy.supportsAttachments(plan.destination) {
+            for item in attachments where plan.sentFileAttachmentIDs.contains(item.id) {
+                payloadsToSend.append(item.payload)
+            }
+            if let sentMemoID = plan.sentVoiceMemoID {
+                guard let memo = voiceRecorder.recordedMemo, memo.id == sentMemoID else {
+                    errorMessage = "Recorded voice memo is no longer available."
+                    return nil
+                }
+                do {
+                    if let voicePayload = try voiceRecorder.loadAttachmentPayload() {
+                        payloadsToSend.append(voicePayload)
+                    } else {
+                        errorMessage = "Recorded voice memo could not be read."
+                        return nil
+                    }
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return nil
+                }
+            }
         }
 
         isSubmitting = true
@@ -322,46 +440,36 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
         let captureUUID = UUID()
         let captureID = "ios-\(captureUUID.uuidString.lowercased())"
         let hostID = profile.kind == .hub ? selectedHostID : nil
-        let chatID = destination == .pocketAgent && !selectedChatID.isEmpty ? selectedChatID : nil
-        let validURL = resolvedURLString
-        let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bodyText: String
-        if destination == .notesClip {
-            bodyText = trimmedNote
-        } else {
-            bodyText = SharePayloadExtractor.composeBodyText(
-                urlString: validURL,
-                sharedText: "",
-                userNote: trimmedNote,
-                title: titleText
-            )
-        }
-        let effectiveAttachments = destination == .notesClip ? [] : allAttachments
+        let chatID = plan.destination == .pocketAgent && !selectedChatID.isEmpty ? selectedChatID : nil
 
         let transport = URLSessionCaptureTransport(session: session, cookieProvider: cookieProvider)
         let result = await transport.send(
             profile: profile,
             hostID: hostID,
-            vaultID: destination.requiresVault ? selectedVaultID : nil,
+            vaultID: plan.destination.requiresVault ? selectedVaultID : nil,
             plannerChatID: chatID,
-            destination: destination,
+            destination: plan.destination,
             captureID: captureID,
-            urlString: validURL,
-            text: bodyText,
-            title: titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : titleText,
-            attachments: effectiveAttachments
+            urlString: plan.urlString,
+            text: plan.bodyText,
+            title: plan.title,
+            attachments: payloadsToSend
         )
 
         switch result {
         case .succeeded:
-            voiceRecorder.cleanupAfterCommit()
-            attachments.removeAll()
-            return destination.shortSuccessToast
+            applyPostCommitCleanup(
+                CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .delivered),
+                voiceRecorder: voiceRecorder
+            )
+            return plan.destination.shortSuccessToast
 
         case .deduplicated:
-            voiceRecorder.cleanupAfterCommit()
-            attachments.removeAll()
-            return destination == .notesClip ? "Already clipped in Notes" : "Already saved"
+            applyPostCommitCleanup(
+                CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .delivered),
+                voiceRecorder: voiceRecorder
+            )
+            return plan.destination == .notesClip ? "Already clipped in Notes" : "Already saved"
 
         case .connectivityFailure(_, let progress), .retryable(_, let progress), .needsAuth(let progress):
             let isNeedsAuth: Bool
@@ -370,7 +478,7 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
             } else {
                 isNeedsAuth = false
             }
-            let queuedAttachments = effectiveAttachments.enumerated().map { idx, att in
+            let queuedAttachments = payloadsToSend.enumerated().map { idx, att in
                 let uploadedID = progress.clearStagedAttachmentIDs
                     ? nil
                     : (progress.uploadedAttachmentIDs[idx] ?? att.uploadedAttachmentID)
@@ -386,35 +494,53 @@ public final class NativeQuickCaptureViewModel: ObservableObject {
                 captureID: captureID,
                 profileID: profile.id,
                 hostID: hostID,
-                vaultID: destination.requiresVault ? selectedVaultID : nil,
+                vaultID: plan.destination.requiresVault ? selectedVaultID : nil,
                 plannerChatID: progress.resolvedPlannerChatID ?? chatID,
-                destination: destination,
-                urlString: validURL,
-                text: bodyText,
-                title: titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : titleText,
+                destination: plan.destination,
+                urlString: plan.urlString,
+                text: plan.bodyText,
+                title: plan.title,
                 attachments: queuedAttachments
             )
             switch coordinator.queueStore.enqueue(draft) {
             case .enqueued:
-                voiceRecorder.cleanupAfterCommit()
-                attachments.removeAll()
+                applyPostCommitCleanup(
+                    CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .queuedOffline),
+                    voiceRecorder: voiceRecorder
+                )
                 coordinator.refreshPendingCounts()
                 return isNeedsAuth
                     ? "Saved offline — sign in to sync"
                     : "Saved offline — will send when online"
             case .deduplicated:
-                voiceRecorder.cleanupAfterCommit()
-                attachments.removeAll()
+                applyPostCommitCleanup(
+                    CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .queuedOffline),
+                    voiceRecorder: voiceRecorder
+                )
                 coordinator.refreshPendingCounts()
                 return "Already queued offline"
             case .rejected(let reason):
+                _ = CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .failed)
                 errorMessage = reason.errorDescription ?? "Could not queue capture offline."
                 return nil
             }
 
         case .permanentFailure(let message):
+            _ = CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .failed)
             errorMessage = message
             return nil
+        }
+    }
+
+    private func applyPostCommitCleanup(
+        _ cleanup: CapturePostCommitCleanup,
+        voiceRecorder: VoiceMemoRecorder
+    ) {
+        if !cleanup.fileAttachmentIDsToRemove.isEmpty {
+            attachments.removeAll { cleanup.fileAttachmentIDsToRemove.contains($0.id) }
+        }
+        if let memoID = cleanup.voiceMemoIDToCleanup {
+            voiceRecorder.cleanupCommittedMemo(id: memoID)
         }
     }
 
@@ -537,8 +663,28 @@ public struct NativeQuickCaptureView: View {
         self.onCompleted = onCompleted
     }
 
+    private var hasActiveOrStagedVoiceMemo: Bool {
+        voiceRecorder.recordedMemo != nil || voiceRecorder.isRecording
+    }
+
     private var canSubmitNow: Bool {
-        !appLock.isLocked && viewModel.canSubmit(hasVoiceMemo: voiceRecorder.recordedMemo != nil || voiceRecorder.isRecording)
+        viewModel.canSubmit(
+            recordedMemo: voiceRecorder.recordedMemo,
+            isRecordingVoiceMemo: voiceRecorder.isRecording,
+            isLocked: appLock.isLocked
+        )
+    }
+
+    private var inlineBlockingHint: String? {
+        viewModel.inlineBlockingHint(
+            recordedMemo: voiceRecorder.recordedMemo,
+            isRecordingVoiceMemo: voiceRecorder.isRecording,
+            isLocked: appLock.isLocked
+        )
+    }
+
+    private var remainingSlotsNow: Int {
+        viewModel.remainingAttachmentSlots(hasVoiceMemo: hasActiveOrStagedVoiceMemo)
     }
 
     public var body: some View {
@@ -547,6 +693,15 @@ public struct NativeQuickCaptureView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     headerCard
                     destinationCard
+                    if let hint = inlineBlockingHint {
+                        Label(hint, systemImage: "exclamationmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(PocketTheme.warn)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PocketTheme.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .accessibilityIdentifier("quickCapture.destinationHint")
+                    }
                     composerCard
                     voiceMemoCard
                     attachmentToolbar
@@ -574,6 +729,7 @@ public struct NativeQuickCaptureView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         voiceRecorder.discardRecording()
+                        viewModel.discardAllStagedContent()
                         onCancel()
                     }
                     .disabled(viewModel.isSubmitting)
@@ -605,7 +761,10 @@ public struct NativeQuickCaptureView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                showingCameraPicker = false
+                showingDocumentScanner = false
                 voiceRecorder.discardRecording()
+                viewModel.discardAllStagedContent()
                 onCancel()
             }
         }
@@ -618,7 +777,10 @@ public struct NativeQuickCaptureView: View {
             }
         }
         .onDisappear {
-            voiceRecorder.discardRecording()
+            if appLock.isLocked || (!showingCameraPicker && !showingDocumentScanner) {
+                voiceRecorder.discardRecording()
+                viewModel.discardAllStagedContent()
+            }
         }
         .sheet(isPresented: $showingCameraPicker) {
             CameraPhotoPicker(
@@ -800,7 +962,8 @@ public struct NativeQuickCaptureView: View {
 
     private var composerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if viewModel.destination == .notesClip {
+            if viewModel.destination == .notesClip
+                || !viewModel.urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "link")
                         .foregroundStyle(PocketTheme.textDim)
@@ -815,8 +978,10 @@ public struct NativeQuickCaptureView: View {
                 Divider()
             }
 
-            if viewModel.destination == .inboxNote
-                || (viewModel.destination == .pocketAgent && viewModel.selectedChatID.isEmpty) {
+            if CaptureDestinationPolicy.supportsDedicatedTitle(
+                viewModel.destination,
+                isExistingChat: viewModel.destination == .pocketAgent && !viewModel.selectedChatID.isEmpty
+            ) || !viewModel.titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 TextField("Title (optional)", text: $viewModel.titleText)
                     .font(.subheadline.weight(.medium))
                     .accessibilityIdentifier("quickCapture.titleField")
@@ -947,12 +1112,12 @@ public struct NativeQuickCaptureView: View {
                 .pocketGlassSurface(in: Capsule(), interactive: true)
             }
             .buttonStyle(.plain)
-            .disabled(viewModel.destination == .notesClip || viewModel.isSubmitting || appLock.isLocked)
+            .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || viewModel.isSubmitting || appLock.isLocked)
             .accessibilityIdentifier("quickCapture.voiceButton")
 
             PhotosPicker(
                 selection: $selectedPhotoItems,
-                maxSelectionCount: max(1, viewModel.remainingAttachmentSlots),
+                maxSelectionCount: max(1, remainingSlotsNow),
                 matching: .images
             ) {
                 Label("Photo", systemImage: "photo")
@@ -966,7 +1131,7 @@ public struct NativeQuickCaptureView: View {
                             .stroke(PocketTheme.border, lineWidth: 0.75)
                     )
             }
-            .disabled(viewModel.destination == .notesClip || viewModel.remainingAttachmentSlots == 0 || viewModel.isSubmitting || appLock.isLocked)
+            .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
             .accessibilityIdentifier("quickCapture.photoButton")
 
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
@@ -982,7 +1147,7 @@ public struct NativeQuickCaptureView: View {
                         .pocketGlassSurface(in: Capsule(), interactive: true)
                 }
                 .buttonStyle(.plain)
-                .disabled(viewModel.destination == .notesClip || viewModel.remainingAttachmentSlots == 0 || viewModel.isSubmitting || appLock.isLocked)
+                .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
                 .accessibilityIdentifier("quickCapture.cameraButton")
             }
 
@@ -999,7 +1164,7 @@ public struct NativeQuickCaptureView: View {
                         .pocketGlassSurface(in: Capsule(), interactive: true)
                 }
                 .buttonStyle(.plain)
-                .disabled(viewModel.destination == .notesClip || viewModel.remainingAttachmentSlots == 0 || viewModel.isSubmitting || appLock.isLocked)
+                .disabled(!CaptureDestinationPolicy.supportsAttachments(viewModel.destination) || remainingSlotsNow == 0 || viewModel.isSubmitting || appLock.isLocked)
                 .accessibilityIdentifier("quickCapture.scanButton")
             }
 
@@ -1073,7 +1238,7 @@ public struct NativeQuickCaptureView: View {
         let stamp = formatter.string(from: Date())
 
         for (index, item) in items.enumerated() {
-            guard viewModel.remainingAttachmentSlots > 0 else { break }
+            guard remainingSlotsNow > 0 else { break }
             if let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty {
                 let isPNG = raw.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
                 let mime = isPNG ? "image/png" : "image/jpeg"

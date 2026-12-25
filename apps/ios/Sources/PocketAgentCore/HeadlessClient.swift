@@ -370,8 +370,8 @@ public struct URLSessionHeadlessTransport: HeadlessHTTPTransport, @unchecked Sen
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.timeoutIntervalForRequest = 25
-            cfg.timeoutIntervalForResource = 35
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 22
             self.configuration = cfg
         }
     }
@@ -541,24 +541,31 @@ public enum HeadlessRequestBuilder {
 ///
 /// Strictly refuses execution when App Lock is locked or when signed out.
 public struct HeadlessClient: Sendable {
+    /// Shorter wall-clock budget for `AskPocketAgentIntent` SSE streams so background
+    /// Siri / Shortcuts invocations return a helpful status message before iOS cuts them off.
+    public static let defaultAskStreamTimeoutSeconds: TimeInterval = 18
+
     public let transport: HeadlessHTTPTransport
     public let cookieProvider: SessionCookieProvider
     public let lockChecker: HeadlessAppLockChecker
     public let queueStore: OfflineCaptureQueueStore?
     public let hintsStore: SharedCaptureHintsStore?
+    public let askStreamTimeoutSeconds: TimeInterval
 
     public init(
         transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
         cookieProvider: SessionCookieProvider,
         lockChecker: HeadlessAppLockChecker,
         queueStore: OfflineCaptureQueueStore? = nil,
-        hintsStore: SharedCaptureHintsStore? = nil
+        hintsStore: SharedCaptureHintsStore? = nil,
+        askStreamTimeoutSeconds: TimeInterval = HeadlessClient.defaultAskStreamTimeoutSeconds
     ) {
         self.transport = transport
         self.cookieProvider = cookieProvider
         self.lockChecker = lockChecker
         self.queueStore = queueStore
         self.hintsStore = hintsStore
+        self.askStreamTimeoutSeconds = max(0.05, askStreamTimeoutSeconds)
     }
 
     // MARK: - 1. Check Status
@@ -841,15 +848,31 @@ public struct HeadlessClient: Sendable {
             throw HeadlessClientError.invalidServerURL
         }
 
+        let resolvedAgentName = workspace?.name ?? "Pocket Agent"
         let box = LockedStreamOutcome()
-        let msgHTTP: HTTPURLResponse
+        let streamOutcome: AskStreamTaskOutcome
         do {
-            msgHTTP = try await transport.streamSSE(
-                for: msgReq,
-                originGuard: originGuard,
-                maxBytes: URLSessionHeadlessTransport.defaultMaxSSEBytes
-            ) { line in
-                box.consume(line)
+            streamOutcome = try await withThrowingTaskGroup(of: AskStreamTaskOutcome.self) { group in
+                let streamTransport = self.transport
+                let timeoutSeconds = self.askStreamTimeoutSeconds
+                group.addTask {
+                    let http = try await streamTransport.streamSSE(
+                        for: msgReq,
+                        originGuard: originGuard,
+                        maxBytes: URLSessionHeadlessTransport.defaultMaxSSEBytes
+                    ) { line in
+                        box.consume(line)
+                    }
+                    return .completed(statusCode: http.statusCode)
+                }
+                group.addTask {
+                    let nanos = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+                    try await Task.sleep(nanoseconds: nanos)
+                    return .timedOut
+                }
+                let first = try await group.next() ?? .timedOut
+                group.cancelAll()
+                return first
             }
         } catch let error as HeadlessClientError {
             throw error
@@ -858,7 +881,7 @@ public struct HeadlessClient: Sendable {
             if partial.needsApproval {
                 return HeadlessAskResult(
                     chatID: created.id,
-                    agentName: workspace?.name ?? "Pocket Agent",
+                    agentName: resolvedAgentName,
                     snippet: "",
                     needsApproval: true,
                     timedOut: false,
@@ -869,28 +892,53 @@ public struct HeadlessClient: Sendable {
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
                 return HeadlessAskResult(
                     chatID: created.id,
-                    agentName: workspace?.name ?? "Pocket Agent",
+                    agentName: resolvedAgentName,
                     snippet: HeadlessPlannerStreamOutcome.formatSnippet(partial.bestResponseText()),
                     needsApproval: false,
                     timedOut: true,
-                    dialog: "PocketAgent is still working — open PocketAgent to see the full reply."
+                    dialog: "\(resolvedAgentName) is still working — open PocketAgent to check."
                 )
             }
             throw HeadlessClientError.networkUnavailable(error.localizedDescription)
         }
 
-        if msgHTTP.statusCode == 401 || msgHTTP.statusCode == 403 {
+        let msgStatusCode: Int
+        switch streamOutcome {
+        case .timedOut:
+            let partial = box.snapshot()
+            if partial.needsApproval {
+                return HeadlessAskResult(
+                    chatID: created.id,
+                    agentName: resolvedAgentName,
+                    snippet: "",
+                    needsApproval: true,
+                    timedOut: false,
+                    dialog: HeadlessAskResult.approvalNeededMessage
+                )
+            }
+            return HeadlessAskResult(
+                chatID: created.id,
+                agentName: resolvedAgentName,
+                snippet: HeadlessPlannerStreamOutcome.formatSnippet(partial.bestResponseText()),
+                needsApproval: false,
+                timedOut: true,
+                dialog: "\(resolvedAgentName) is still working — open PocketAgent to check."
+            )
+        case .completed(let statusCode):
+            msgStatusCode = statusCode
+        }
+
+        if msgStatusCode == 401 || msgStatusCode == 403 {
             throw HeadlessClientError.signedOut
         }
-        guard (200...299).contains(msgHTTP.statusCode) else {
+        guard (200...299).contains(msgStatusCode) else {
             throw HeadlessClientError.serverError(
-                statusCode: msgHTTP.statusCode,
-                message: "Pocket Agent could not process the request (HTTP \(msgHTTP.statusCode))."
+                statusCode: msgStatusCode,
+                message: "Pocket Agent could not process the request (HTTP \(msgStatusCode))."
             )
         }
 
         let outcome = box.snapshot()
-        let resolvedAgentName = workspace?.name ?? "Pocket Agent"
 
         if outcome.needsApproval {
             return HeadlessAskResult(
@@ -1142,6 +1190,11 @@ public struct HeadlessClient: Sendable {
         }
         return msg
     }
+}
+
+private enum AskStreamTaskOutcome: Sendable {
+    case completed(statusCode: Int)
+    case timedOut
 }
 
 private final class LockedStreamOutcome: @unchecked Sendable {

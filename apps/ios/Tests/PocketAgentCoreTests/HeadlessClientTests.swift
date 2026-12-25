@@ -458,6 +458,51 @@ final class HeadlessClientTests: XCTestCase {
         XCTAssertTrue(delegate.didBlockCrossOriginRedirect)
     }
 
+    func testAskPocketAgentStreamTimeoutReturnsStillWorkingInsteadOfHanging() async throws {
+        let workspacesJSON = """
+        {
+          "workspaces": [
+            { "id": "ws-default", "name": "General", "isDefault": true }
+          ]
+        }
+        """
+
+        let slowTransport = FakeHeadlessTransport(
+            dataHandler: { req, _ in
+                if req.url?.path == "/api/planner/workspaces" {
+                    return (Data(workspacesJSON.utf8), Self.httpResponse(url: req.url!, status: 200))
+                }
+                if req.url?.path == "/api/planner/chats" {
+                    return (Data(#"{"id":"chat-slow"}"#.utf8), Self.httpResponse(url: req.url!, status: 201))
+                }
+                return (Data(), Self.httpResponse(url: req.url!, status: 404))
+            },
+            sseHandler: { req, _, _, onLine in
+                _ = onLine(#"data: {"kind":"text","id":"t1","text":"Working on it...","interim":true}"#)
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return Self.httpResponse(url: req.url!, status: 200)
+            }
+        )
+
+        let client = HeadlessClient(
+            transport: slowTransport,
+            cookieProvider: StaticCookieProvider(header: "pocketagent_sid=ok"),
+            lockChecker: StaticHeadlessAppLockChecker(locked: false),
+            askStreamTimeoutSeconds: 0.1
+        )
+        let started = Date()
+        let result = try await client.askPocketAgent(
+            profile: standaloneProfile,
+            prompt: "Run a long analysis"
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+        XCTAssertEqual(result.chatID, "chat-slow")
+        XCTAssertTrue(result.timedOut)
+        XCTAssertFalse(result.needsApproval)
+        XCTAssertTrue(result.dialog.contains("still working"))
+        XCTAssertTrue(result.dialog.contains("open PocketAgent"))
+    }
+
     func testSnippetTruncationPreservesMultiScalarEmoji() {
         let longEmoji = String(repeating: "a", count: 10) + "🚀🔥"
         let truncated = HeadlessPlannerStreamOutcome.formatSnippet(longEmoji, maxCodePoints: 11)

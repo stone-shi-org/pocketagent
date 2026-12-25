@@ -320,6 +320,7 @@ public enum CaptureQueueRejectionReason: Error, Equatable, LocalizedError, Senda
     case emptyContent
     case missingURLForClip
     case missingVaultForNotes
+    case attachmentsUnsupportedByDestination(CaptureDestination)
     case queueFull(maxItems: Int)
     case storageQuotaExceeded(maxBytes: Int)
     case attachmentTooLarge(fileName: String, maxBytes: Int)
@@ -335,6 +336,8 @@ public enum CaptureQueueRejectionReason: Error, Equatable, LocalizedError, Senda
             return "Notes Clip requires a valid http:// or https:// URL."
         case .missingVaultForNotes:
             return "Select a Notes vault before saving."
+        case .attachmentsUnsupportedByDestination(let destination):
+            return "\(destination.displayName) can't include attachments — remove them or pick Daily Note, Inbox, or Pocket Agent."
         case .queueFull(let maxItems):
             return "Offline capture queue is full (\(maxItems) items). Open PocketAgent to sync."
         case .storageQuotaExceeded:
@@ -857,6 +860,9 @@ public final class OfflineCaptureQueueStore: @unchecked Sendable {
     }
 
     private func validate(_ draft: CaptureDraft) -> CaptureQueueRejectionReason? {
+        if !CaptureDestinationPolicy.supportsAttachments(draft.destination) && !draft.attachments.isEmpty {
+            return .attachmentsUnsupportedByDestination(draft.destination)
+        }
         if draft.attachments.count > SharePayloadExtractor.maxAttachments {
             return .tooManyAttachments(maxCount: SharePayloadExtractor.maxAttachments)
         }
@@ -1334,6 +1340,15 @@ public struct URLSessionCaptureTransport: CaptureTransport, @unchecked Sendable 
         title: String?,
         attachments: [CaptureAttachmentPayload]
     ) async -> CaptureDeliveryResult {
+        if !CaptureDestinationPolicy.supportsAttachments(destination) && !attachments.isEmpty {
+            return .permanentFailure(
+                CaptureSubmissionBlocker.attachmentsUnsupportedByDestination(
+                    destination: destination,
+                    unsentCount: attachments.count,
+                    includesVoiceMemo: false
+                ).userMessage
+            )
+        }
         guard let baseURL = profile.url,
               let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
             return .permanentFailure("Invalid server URL.")

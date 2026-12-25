@@ -288,6 +288,10 @@ public enum SharePayloadExtractor {
         let hasText = !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedNote.isEmpty
         let hasAttachments = !payload.attachments.isEmpty
 
+        if !CaptureDestinationPolicy.supportsAttachments(destination) && hasAttachments {
+            return false
+        }
+
         switch destination {
         case .notesClip:
             return payload.hasValidURL

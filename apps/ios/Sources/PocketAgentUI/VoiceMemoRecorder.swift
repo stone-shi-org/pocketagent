@@ -197,16 +197,21 @@ public final class VoiceMemoRecorder: NSObject, ObservableObject {
         return try stagingStore.readAttachmentPayload(for: memo)
     }
 
-    /// Deletes the transient staging `.m4a` file immediately after upload or offline queue commit.
-    public func cleanupAfterCommit() {
-        if let memo = recordedMemo {
-            stagingStore.cleanup(memo: memo)
-            recordedMemo = nil
-        }
-        stagingStore.discardAllActive()
+    /// Deletes ONLY the specific staged `.m4a` file whose ID was confirmed sent or
+    /// durably written to `OfflineCaptureQueueStore`. Never deletes an unsent or newer memo.
+    public func cleanupCommittedMemo(id: UUID) {
+        guard let memo = recordedMemo, memo.id == id else { return }
+        stagingStore.cleanup(memo: memo)
+        recordedMemo = nil
         elapsedSeconds = 0
         normalizedLevel = 0
         meterSamples = Array(repeating: 0.08, count: 24)
+    }
+
+    /// Deletes the currently staged `.m4a` file after confirmed upload or offline queue commit.
+    public func cleanupAfterCommit() {
+        guard let memo = recordedMemo else { return }
+        cleanupCommittedMemo(id: memo.id)
     }
 
     private func startMeteringLoop() {

@@ -82,7 +82,7 @@ final class ShareComposeViewModel: ObservableObject {
                     ? (hints.lastHostID ?? hosts.first(where: \.isDefault)?.id ?? hosts.first?.id)
                     : nil
                 if let lastDest = hints.lastDestination,
-                   !(lastDest == .notesClip && !payload.hasValidURL) {
+                   !(lastDest == .notesClip && (!payload.hasValidURL || !attachmentPayloads.isEmpty)) {
                     self.destination = lastDest
                 }
                 let vaults = availableVaults
@@ -211,6 +211,17 @@ final class ShareComposeViewModel: ObservableObject {
             )
         }
 
+        guard CaptureDestinationPolicy.supportsAttachments(destination) || attachmentPayloads.isEmpty else {
+            toastMessage = CaptureSubmissionBlocker.attachmentsUnsupportedByDestination(
+                destination: destination,
+                unsentCount: attachmentPayloads.count,
+                includesVoiceMemo: false
+            ).userMessage
+            toastIsError = true
+            return false
+        }
+
+        let sentAttachments = CaptureDestinationPolicy.supportsAttachments(destination) ? attachmentPayloads : []
         let transport = URLSessionCaptureTransport(session: session, cookieProvider: keychain)
         let result = await transport.send(
             profile: profile,
@@ -222,7 +233,7 @@ final class ShareComposeViewModel: ObservableObject {
             urlString: payload.urlString,
             text: bodyText,
             title: titleText,
-            attachments: destination == .notesClip ? [] : attachmentPayloads
+            attachments: sentAttachments
         )
 
         switch result {
@@ -239,19 +250,14 @@ final class ShareComposeViewModel: ObservableObject {
             } else {
                 isNeedsAuth = false
             }
-            let queuedAttachments: [CaptureAttachmentPayload]
-            if destination == .notesClip {
-                queuedAttachments = []
-            } else {
-                queuedAttachments = attachmentPayloads.enumerated().map { idx, att in
-                    let uploadedID = progress.clearStagedAttachmentIDs ? nil : (progress.uploadedAttachmentIDs[idx] ?? att.uploadedAttachmentID)
-                    return CaptureAttachmentPayload(
-                        fileName: att.fileName,
-                        mimeType: att.mimeType,
-                        data: att.data,
-                        uploadedAttachmentID: uploadedID
-                    )
-                }
+            let queuedAttachments: [CaptureAttachmentPayload] = sentAttachments.enumerated().map { idx, att in
+                let uploadedID = progress.clearStagedAttachmentIDs ? nil : (progress.uploadedAttachmentIDs[idx] ?? att.uploadedAttachmentID)
+                return CaptureAttachmentPayload(
+                    fileName: att.fileName,
+                    mimeType: att.mimeType,
+                    data: att.data,
+                    uploadedAttachmentID: uploadedID
+                )
             }
             let draft = CaptureDraft(
                 id: captureUUID,
@@ -388,7 +394,7 @@ struct ShareComposeRootView: View {
                 Section("Destination") {
                     Picker("Destination", selection: $viewModel.destination) {
                         ForEach(CaptureDestination.allCases) { dest in
-                            if dest != .notesClip || viewModel.payload.hasValidURL {
+                            if dest != .notesClip || (viewModel.payload.hasValidURL && viewModel.attachmentPayloads.isEmpty) {
                                 Label(dest.displayName, systemImage: dest.systemImage).tag(dest)
                             }
                         }
